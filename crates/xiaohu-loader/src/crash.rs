@@ -52,6 +52,9 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             }
             // Keep the crash report even when stderr is full or closed.
             append_to_log(&report);
+            // A panic in a function the title calls cannot unwind: `abort`
+            // comes next and runs no handler. Instant where nothing waits.
+            xiaohu_core::logging::flush();
             stderr.push('\n');
             write_stderr_best_effort(&stderr);
         }));

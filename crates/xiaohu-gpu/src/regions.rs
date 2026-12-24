@@ -1272,6 +1272,13 @@ pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
     COHERENT.contains(at, len)
 }
 
+/// Whether these arguments of `XMemVirtualAlloc` reserve and commit one of
+/// the title's coherent heaps in one call (`crate::ontouch`).
+pub(crate) fn is_coherent_heap(kind: u32, flags: u64, protect: u32) -> bool {
+    const RESERVE_AND_COMMIT: u32 = 0x3000;
+    flags == 0x183 && protect == 0x2_2004 && kind & RESERVE_AND_COMMIT == RESERVE_AND_COMMIT
+}
+
 /// A reservation of `[base, base + len)` with protection `protect`: noted
 /// if it is labelled GPU coherent.
 fn coherent(base: usize, len: usize, protect: u32) {

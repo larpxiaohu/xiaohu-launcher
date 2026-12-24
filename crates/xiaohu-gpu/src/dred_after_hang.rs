@@ -188,6 +188,7 @@ pub(crate) fn hang_seen_before() -> Option<bool> {
 /// start enables DRED once. No-op when `init` was not called.
 pub(crate) fn note_device_removed(reason_hr: Option<u32>) {
     crate::indirect_batch::at_removal();
+    crate::upload_reserve::at_removal();
     let Some(state) = STATE.get() else {
         return;
     };
@@ -196,7 +197,7 @@ pub(crate) fn note_device_removed(reason_hr: Option<u32>) {
             Ok(count) => tracing::info!(
                 marker = HANG_SEEN_FILE_NAME,
                 count,
-                "GPU hang recorded on this PC (the indirect batch clamp turns on at the next start when XIAOHU_INDIRECT_BATCH_CLAMP is unset)"
+                "GPU hang recorded on this PC (the light indirect batch clamp turns on at the next start when XIAOHU_INDIRECT_BATCH_CLAMP is unset)"
             ),
             Err(err) => tracing::warn!(
                 marker = HANG_SEEN_FILE_NAME,

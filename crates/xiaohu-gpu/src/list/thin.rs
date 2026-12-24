@@ -2199,7 +2199,10 @@ fn try_merge_draws<const CAMERA: bool>(this: This, r: &Reader, target: u64, firs
             max = next;
             extra += 1;
         }
-        if state.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, None, Some(sig)) {
+        if state
+            .execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, None, Some(sig))
+            .ran()
+        {
             for _ in 0..extra {
                 crate::draw::add_drawn();
             }

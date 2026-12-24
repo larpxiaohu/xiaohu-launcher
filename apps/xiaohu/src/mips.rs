@@ -702,13 +702,29 @@ fn release_in_place_in(handle: u64, cpu_read_handles: &TrackedHandles<()>) {
     layer::release(handle);
 }
 
-/// The in-place handle `handle` holds the levels from entry `first` on.
-fn set_levels(handle: u64, first: u32) {
+/// The in-place handle `handle` holds the levels from entry `first` on. The
+/// end of the entries the layer lacks for that (`layer::set_levels`): none if
+/// it knows no such handle.
+fn set_levels(handle: u64, first: u32) -> Option<u32> {
     if layer::is_handle(handle) {
-        layer::set_levels(handle, first);
+        layer::set_levels(handle, first)
     } else {
         warn(Warn::NotHandle, || format!("an in-place texture's memory is no handle ({handle:#x})"));
+        None
     }
+}
+
+/// The levels, of a class of `entries` level entries, that need no read when
+/// an in-place set grows from `cur` levels to `w`. `end` is the end of the
+/// entries the layer lacks ([`set_levels`]).
+///
+/// The two agree unless an earlier growth did not arrive (no memory for its
+/// upload or its texture): the title counts its levels as held, the layer
+/// still shows the set before it. Reading from the title's count on would
+/// leave a gap, and the layer takes no set with a gap: this growth and every
+/// later one of the texture would be dropped, and it would stay coarse.
+fn held_for_growth(entries: u32, cur: u32, w: u32, end: Option<u32>) -> u32 {
+    end.map_or(cur, |end| entries.saturating_sub(end)).min(w)
 }
 
 /// In place of `tex_mip_residency_update_q(job) -> issued seq` 0x140122CE0,
@@ -913,12 +929,17 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
     } else if n < cur {
         // 0x1443C4945: in place -> in place, the slot texture's handle grows.
         let handle = self::memory(slot.texture());
-        set_levels(handle, class.first(w));
-        (handle, cur)
+        let end = set_levels(handle, class.first(w));
+        (handle, held_for_growth(class.entries(), cur, w, end))
     } else {
         // 0x1443C48C1: whole -> in place, every level into the new handle.
         (entry.memory(), 0)
     };
+    if held >= w {
+        // The layer has every level of it: nothing to read.
+        layer::issued(handle);
+        return;
+    }
     // The layer may have the new level set on the card: then no read.
     let wants = layer::wants_reads(handle);
     // 0x1443C4962
@@ -2918,6 +2939,25 @@ mod handle_table_tests {
             shifted: false,
             content: Some(layer::Content { path: 0xDEAD_BEEF, index: 7 }),
         }
+    }
+
+    #[test]
+    fn a_growth_after_one_that_never_arrived_reads_what_the_layer_lacks() {
+        // Seven level entries, 0 the finest; k levels start at entry 7 - k.
+        // Title and layer agree at three levels: only the new ones are read.
+        assert_eq!(held_for_growth(7, 3, 5, Some(4)), 3);
+        // The growth from three to five was lost: the title counts five, the
+        // layer still shows from entry 4 on. The next one brings those too.
+        assert_eq!(held_for_growth(7, 5, 6, Some(4)), 3);
+        // Nothing ever arrived (the end is the texture's level count, which
+        // may be past the entries): all of it is read.
+        assert_eq!(held_for_growth(7, 5, 6, Some(7)), 0);
+        assert_eq!(held_for_growth(7, 5, 6, Some(9)), 0);
+        // The layer holds as many as asked for: nothing is read.
+        assert_eq!(held_for_growth(7, 5, 6, Some(1)), 6);
+        assert_eq!(held_for_growth(7, 5, 6, Some(0)), 6);
+        // A handle the layer does not know: as the title counts.
+        assert_eq!(held_for_growth(7, 3, 5, None), 3);
     }
 
     #[test]

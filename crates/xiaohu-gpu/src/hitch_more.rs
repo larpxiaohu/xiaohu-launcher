@@ -82,7 +82,7 @@ pub(crate) fn init() {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn tsc() -> u64 {
+pub(crate) fn tsc() -> u64 {
     // SAFETY: rdtsc has no preconditions on x86_64.
     #[allow(unused_unsafe)]
     unsafe {
@@ -92,8 +92,21 @@ fn tsc() -> u64 {
 
 #[cfg(not(target_arch = "x86_64"))]
 #[inline]
-fn tsc() -> u64 {
+pub(crate) fn tsc() -> u64 {
     0
+}
+
+/// The calling thread's processor time so far, in the ticks of [`tsc`].
+pub(crate) fn own_cycles() -> Option<u64> {
+    let mut cycles = 0u64;
+    // SAFETY: the calling thread's own pseudo-handle.
+    let ok = unsafe {
+        windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            &mut cycles,
+        )
+    };
+    (ok != 0).then_some(cycles)
 }
 
 /// Counter ticks per microsecond from `start` to `now`; `None` until a second
@@ -140,7 +153,7 @@ pub(crate) fn role_of_tid(tid: u32) -> Option<Role> {
 /// when off or already known.
 #[inline]
 pub(crate) fn title_thread(role: Role) {
-    if !on() {
+    if !on() && !crate::threads_look::on() {
         return;
     }
     // SAFETY: no preconditions.
@@ -148,6 +161,11 @@ pub(crate) fn title_thread(role: Role) {
     if TID[role as usize].load(Ordering::Relaxed) != tid {
         register(role, tid);
     }
+}
+
+/// The threads noted so far, by [`Role`]; 0: none.
+pub(crate) fn role_tids() -> [u32; ROLES] {
+    std::array::from_fn(|i| TID[i].load(Ordering::Relaxed))
 }
 
 #[cold]
@@ -249,6 +267,11 @@ struct State {
     stats_failed: u32,
     /// Per role (and the process last): thread id and cycles at the window's start.
     cycles: [Option<(u32, u64)>; ROLES + 1],
+    /// The processors' time, all programs' and ours, at the window's start. It
+    /// moves in clock ticks of 15.6 ms: `processors_busy` and `of_them_ours`
+    /// of one frame are two to four looks at them; read the mean over many
+    /// frames (`process_cpu_us` is exact).
+    cpu: Option<crate::hitch_subphase::CpuTimesSample>,
     events: [Ring; EVENTS],
     pending: VecDeque<Pending>,
 }
@@ -263,6 +286,7 @@ impl State {
             stats_read: 0,
             stats_failed: 0,
             cycles: [None; ROLES + 1],
+            cpu: None,
             events: Default::default(),
             pending: VecDeque::new(),
         }
@@ -434,13 +458,15 @@ pub(crate) fn present(frame: u64, now: Instant, hitch: Option<Duration>) {
         thread_cycles(Role::Submit),
         process_cycles().map(|c| (0, c)),
     ];
-    let (window, due) = {
+    let cpu_now = crate::hitch_subphase::sample_cpu_times();
+    let (window, cpu_before, due) = {
         let mut st = state();
         let window = st.finish(now, cycles_now);
+        let cpu_before = std::mem::replace(&mut st.cpu, cpu_now);
         if let Some(elapsed) = hitch {
             st.hitch(frame, now.checked_sub(elapsed).unwrap_or(now), now);
         }
-        (window, st.due(now))
+        (window, cpu_before, st.due(now))
     };
     for (f, [audio_open, pipeline_wait]) in due {
         tracing::info!(
@@ -459,6 +485,10 @@ pub(crate) fn present(frame: u64, now: Instant, hitch: Option<Duration>) {
         0
     };
     let rate = TSC0.get().and_then(|&t0| tsc_rate(t0, (now, tsc())));
+    let processors = crate::hitch_subphase::logical_cpus();
+    let busy = cpu_before.zip(cpu_now).map(|(before, now)| {
+        crate::hitch_subphase::compute_cpu_busy_delta(before, now, frame_us, processors)
+    });
     let us = |i: usize| window.cycles[i].and_then(|c| cycles_to_us(c, rate));
     let mem = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let (vram_used_mb, vram_budget_mb) =
@@ -473,6 +503,9 @@ pub(crate) fn present(frame: u64, now: Instant, hitch: Option<Duration>) {
         render_cpu_us = us(1),
         submit_cpu_us = us(2),
         process_cpu_us = us(3),
+        processors,
+        processors_busy = busy.map(|b| (b.sys_cores * 10.0).round() / 10.0),
+        of_them_ours = busy.map(|b| (b.proc_cores * 10.0).round() / 10.0),
         tsc_mhz = rate.map(|r| r.round() as u64),
         shown = window.shown,
         refreshes = window.refreshes,

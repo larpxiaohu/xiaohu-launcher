@@ -52,9 +52,18 @@ static READERS: AtomicU64 = AtomicU64::new(0);
 /// Whether the drive of the title's files has moving heads.
 static DRIVE_SEEKS: OnceLock<Option<bool>> = OnceLock::new();
 
-fn clock_us() -> u64 {
+fn epoch() -> std::time::Instant {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn clock_us() -> u64 {
+    epoch().elapsed().as_micros() as u64
+}
+
+/// A time of [`clock_us`] as `crate::host::now_us` has it. No clock is read.
+fn on_the_hosts_clock(us: u64) -> u64 {
+    crate::host::us_of(epoch() + std::time::Duration::from_micros(us))
 }
 
 /// The storage module started `readers` threads.
@@ -169,6 +178,11 @@ pub fn load_state() -> LoadState {
 /// A sleep of `us` before a game tick (`crate::reflex`).
 pub(crate) fn reflex_slept(us: u64) {
     REFLEX_US.fetch_add(us, Relaxed);
+}
+
+/// All of them since the start, in microseconds.
+pub(crate) fn reflex_slept_so_far() -> u64 {
+    REFLEX_US.load(Relaxed)
 }
 
 impl Counts {
@@ -289,6 +303,10 @@ struct Watch {
     pass: u64,
     quiet: Option<Quiet>,
     open: Option<Open>,
+    /// The last present showed the world (and the one before it).
+    world: bool,
+    /// Always-on lightweight hitch log (>100 ms in world, <=1/5 s, <=200/session).
+    hitch: crate::hitch_light::HitchLight,
 }
 
 impl Watch {
@@ -300,14 +318,26 @@ impl Watch {
             pass: 0,
             quiet: None,
             open: Some(Open::at(true, 0, Counts::NONE)),
+            world: false,
+            hitch: crate::hitch_light::HitchLight::new(),
         }
     }
 
     /// The title presented a frame at `now_us`; `pass` is the last pass so
     /// far, `held` whether the title holds the game. Returns the stretch
-    /// that ended, and whether the screen has been dark long enough for the
-    /// boost.
-    fn present(&mut self, now_us: u64, pass: u64, held: bool, counts: Counts) -> (Option<Stretch>, bool) {
+    /// that ended, whether the screen has been dark long enough for the
+    /// boost, and any lightweight hitch line approved for this frame.
+    #[allow(clippy::too_many_arguments)]
+    fn present(
+        &mut self,
+        frame: u64,
+        now_us: u64,
+        pass: u64,
+        held: bool,
+        counts: Counts,
+        snap: Option<crate::hitch_light::Snap>,
+        take_landing_max_ns: impl FnOnce() -> u64,
+    ) -> (Option<Stretch>, bool, Option<crate::hitch_light::Report>) {
         let (last_us, before) = (self.last_us, self.before);
         let took = now_us.saturating_sub(last_us);
         let was_dark = self.quiet.is_some_and(|q| q.frames >= DARK_FRAMES);
@@ -319,6 +349,11 @@ impl Watch {
             q
         });
         let dark = self.quiet.filter(|q| q.frames >= DARK_FRAMES);
+        let world_shown = self.pass > 0 && !was_dark && dark.is_none();
+        self.world = world_shown;
+        let hitch = snap.and_then(|s| {
+            self.hitch.step(frame, now_us, took, world_shown, held, s, take_landing_max_ns)
+        });
         let mut told = None;
         if let Some(q) = dark.filter(|_| !was_dark) {
             // Dark since the first of these presents.
@@ -359,7 +394,7 @@ impl Watch {
         }
         (self.last_us, self.before, self.pass) = (now_us, counts, pass);
         let boost = dark.is_some_and(|q| now_us.saturating_sub(q.since_us) >= BOOST_US);
-        (told.filter(|s| s.us >= TELL_US), boost)
+        (told.filter(|s| s.us >= TELL_US), boost, hitch)
     }
 }
 
@@ -448,12 +483,29 @@ pub(crate) fn no_world() -> bool {
 }
 
 /// The title presented a frame (`crate::queue`, on its own thread).
-pub(crate) fn presented() {
+pub(crate) fn presented(frame: u64) {
     let now = clock_us();
     let pass = crate::draw::last_heap_pass();
     let held = crate::pager::held_for_streaming();
-    let (told, dark) =
-        WATCH.lock().unwrap_or_else(|e| e.into_inner()).present(now, pass, held, Counts::now(now));
+    let counts = Counts::now(now);
+    let (told, dark, hitch, took, world, storage) = {
+        let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let took = now.saturating_sub(w.last_us);
+        let ran = counts.since(w.before);
+        let storage = crate::long_frames::Storage { reads: ran.reads, busy_us: ran.busy_ns / 1_000 };
+        let snap = w.hitch.active().then(crate::hitch_light::Snap::now);
+        let (told, dark, hitch) = w.present(
+            frame,
+            now,
+            pass,
+            held,
+            counts,
+            snap,
+            crate::mips::take_landing_frame_max_ns,
+        );
+        (told, dark, hitch, took, w.world && !held, storage)
+    };
+    crate::long_frames::presented(frame, now, on_the_hosts_clock(now), took, world, storage);
     if crate::perf_flags::first_start() {
         NO_WORLD.store(dark, Relaxed);
     }
@@ -470,6 +522,10 @@ pub(crate) fn presented() {
             tracing::debug!("{text} (little was read: a menu, a map or a movie)");
         }
     }
+    if let Some(report) = hitch {
+        let live = crate::hitch_light::Live::sample(report.streaming_hold);
+        tracing::info!("{}", report.text(&live));
+    }
 }
 
 #[cfg(test)]
@@ -485,6 +541,8 @@ mod tests {
     struct Run {
         watch: Watch,
         at: u64,
+        frame: u64,
+        hitches: Vec<crate::hitch_light::Report>,
     }
 
     impl Run {
@@ -493,17 +551,22 @@ mod tests {
             let (mut told, mut boost) = (Vec::new(), false);
             for _ in 0..n {
                 self.at += ms * MS;
+                self.frame += 1;
                 let pass = self.watch.pass + u64::from(world);
-                let (t, b) = self.watch.present(self.at, pass, held, counts);
+                let snap = self.watch.hitch.active().then(crate::hitch_light::Snap::default);
+                let (t, b, h) = self.watch.present(self.frame, self.at, pass, held, counts, snap, || 0);
                 told.extend(t);
                 boost = b;
+                if let Some(h) = h {
+                    self.hitches.push(h);
+                }
             }
             (told, boost)
         }
 
         /// A run that has had its first world and a second of play.
         fn in_the_world() -> Run {
-            let mut r = Run { watch: Watch::new(), at: 0 };
+            let mut r = Run { watch: Watch::new(), at: 0, frame: 0, hitches: Vec::new() };
             r.play(100, 20, false, false, mb(0));
             let (told, _) = r.play(50, 20, true, false, mb(100));
             assert_eq!(told.len(), 1);
@@ -632,5 +695,32 @@ mod tests {
         ] {
             assert!(t.contains(part), "{part:?} in {t:?}");
         }
+    }
+
+    #[test]
+    fn hitch_light_ignores_boot_dark_and_first_world_frame_and_fires_in_play() {
+        let mut r = Run { watch: Watch::new(), at: 0, frame: 0, hitches: Vec::new() };
+        // Slow frames during boot (no world yet) must not log.
+        r.play(10, 250, false, false, mb(0));
+        // First world frame after boot (still ends the boot stretch) must not log.
+        r.play(1, 300, true, false, mb(10));
+        assert!(r.hitches.is_empty(), "boot and first world frame must not log");
+
+        // Normal world frames, then a 200 ms hitch in play: logs once.
+        r.play(5, 20, true, false, mb(10));
+        r.play(1, 200, true, false, mb(10));
+        assert_eq!(r.hitches.len(), 1);
+        assert_eq!(r.hitches[0].took_us, 200 * MS);
+
+        // Dark loading stretch with slow frames + slow first world frame after dark: must not log.
+        r.play(10, 600, false, false, mb(50));
+        r.play(1, 300, true, false, mb(50));
+        assert_eq!(r.hitches.len(), 1, "dark stretch and first frame back must not log");
+
+        // Next world frame > 100 ms (past 5 s cooldown): logs second hitch.
+        r.play(1, 150, true, false, mb(50));
+        assert_eq!(r.hitches.len(), 2);
+        assert_eq!(r.hitches[1].took_us, 150 * MS);
+        assert_eq!(r.hitches[1].seq, 2);
     }
 }

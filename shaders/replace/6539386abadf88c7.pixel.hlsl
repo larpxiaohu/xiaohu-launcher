@@ -3,6 +3,7 @@
 // Skinned foliage G-buffer PS (paired with mesh 89a622617919c92a).
 // Exact ABI & bit-exact semantics (-O3 -Gis); compiled for 1M and 2M view heaps.
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -99,7 +100,7 @@ static uint table_entry(uint table_base, uint byte_off) {
 
 static ByteAddressBuffer open_raw(uint e, out uint base_shift) {
     bool in_heap = (e >> 31u) != 0u;
-    uint slot = select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT));
+    uint slot = XIAOHU_ONE_SLOT(select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT)));
     uint sh_slot = select(in_heap, 0u, min(e, 2097151u));
     uint sh = view_shifts.Load(sh_slot << 2u);
     uint heap_off = (e << 4u) | ((e >> 26u) & 12u);
@@ -109,7 +110,7 @@ static ByteAddressBuffer open_raw(uint e, out uint base_shift) {
 
 static ByteAddressBuffer open_cbv(uint e, out uint base_off) {
     bool in_heap = (e >> 31u) != 0u;
-    uint slot = select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT));
+    uint slot = XIAOHU_ONE_SLOT(select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT)));
     base_off = select(in_heap, e << 4u, 0u);
     return ResourceDescriptorHeap[slot];
 }
@@ -126,7 +127,7 @@ static void quad_derivs(float v, out float dx, out float dy) {
 PSOut main(PSIn inp) {
     PSOut outv = (PSOut)0;
 
-    uint row = ud[4].y;
+    uint row = XIAOHU_HOST_ZERO(ud[4].y);
     uint4 ud2 = ud[2u + row];
     uint4 ud3 = ud[3u + row];
     uint t0_base = ud2.x;
@@ -148,7 +149,7 @@ PSOut main(PSIn inp) {
     }
 
     // 2. Sample albedo + alpha texture (Texture 0, sampler 82)
-    uint tex0_slot = min(tex_ids.x & 0x07ffffffu, TITLE_LIMIT);
+    uint tex0_slot = XIAOHU_ONE_SLOT(min(tex_ids.x & 0x07ffffffu, TITLE_LIMIT));
     Texture2D<float4> tex0 = ResourceDescriptorHeap[tex0_slot];
     SamplerState smp0 = SamplerDescriptorHeap[82u];
     float4 albedo = tex0.Sample(smp0, inp.tc0.xy);
@@ -413,12 +414,12 @@ PSOut main(PSIn inp) {
         lmul_n1(face_sign, inp.tc1.z)
     );
 
-    uint tex1_slot = min(tex_ids.z & 0x07ffffffu, TITLE_LIMIT);
+    uint tex1_slot = XIAOHU_ONE_SLOT(min(tex_ids.z & 0x07ffffffu, TITLE_LIMIT));
     Texture2D<float4> tex1 = ResourceDescriptorHeap[tex1_slot];
     SamplerState smp1 = SamplerDescriptorHeap[75u];
     float2 nm_rg = tex1.Sample(smp1, inp.tc0.xy).xy;
 
-    uint tex2_slot = min(tex_ids.y & 0x07ffffffu, TITLE_LIMIT);
+    uint tex2_slot = XIAOHU_ONE_SLOT(min(tex_ids.y & 0x07ffffffu, TITLE_LIMIT));
     Texture2D<float4> tex2 = ResourceDescriptorHeap[tex2_slot];
     SamplerState smp2 = SamplerDescriptorHeap[67u];
     float4 mat_s = tex2.Sample(smp2, inp.tc0.xy);

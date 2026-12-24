@@ -861,6 +861,8 @@ fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     if crate::perf_flags::mip_handles_ahead() {
         ensure_ahead_started();
     }
+    // The submission and the title's jobs wait for this lock.
+    let _raised = crate::ceiling::raise();
     with_locked_mips(MIPS.lock().unwrap_or_else(|e| e.into_inner()), f)
 }
 
@@ -1094,6 +1096,7 @@ fn ahead_pool() -> Option<&'static AheadQueue> {
                 xiaohu_tracy::thread_name(name);
                 crate::host::frame_thread();
                 crate::work_queue::set_below_normal_priority();
+                crate::ceiling::joins(crate::ceiling::Work::Lands);
             },
             |hosted: Weak<Hosted>| {
                 let _bg = crate::hitch::bg_alloc_scope();
@@ -1228,7 +1231,9 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
-        (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
+        (Some(_), Some(name)) if !store.reads_again(name, new, crate::cardmem::texture_swing().is_some()) => {
+            store.find(name, &r.key, r.range.texinfo)
+        }
         _ => None,
     };
     let (hosted, found, found_hashes) = match found {
@@ -2163,7 +2168,7 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let Some((buffer, at, data)) = crate::texevents::upload_memory(total, count == LOADED_BYTES) else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -2758,6 +2763,16 @@ impl<T: StoreTexture> Store<T> {
         }
     }
 
+    /// Whether a change that brings the levels `new` reads them although the
+    /// texture of `name` is kept: only while `XIAOHU_TEST_TEXTURE_SWING` takes
+    /// the detail down and up (`swinging`). Its way up asks for what it let go
+    /// seconds before; answered from the kept side it would land nothing, where
+    /// a drive comes to textures the card never had. A texture a handle shows
+    /// is shared, as in a drive.
+    fn reads_again(&self, name: Name, new: (u32, u32), swinging: bool) -> bool {
+        swinging && new.0 < new.1 && self.by_name.get(&name).is_some_and(|s| s.users == 0)
+    }
+
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -2991,6 +3006,7 @@ impl<T: StoreTexture> Store<T> {
         if asked == 0 {
             return;
         }
+        let asked = free_space_asked(asked, f.reserve(), crate::perf_flags::kept_trim_bound());
         // Snapshot before the block pass. Each new drop is credited once
         // here, even if its whole heap disappears before the next DXGI look.
         let asked = self.going.iter().fold(asked, |left, g| left.saturating_sub(g.2));
@@ -3080,6 +3096,17 @@ fn drop_reason(limit: u64, kept: u64, room: Option<Room>) -> Option<crate::cardm
         return Some(KeptDrop::Ceiling);
     }
     room.filter(|r| r.free < r.asked).map(|_| KeptDrop::Target)
+}
+
+/// The free space of the streamed textures' heaps for which kept textures go
+/// one by one, with the card's `deficit` ([`trim_deficit`]). Dropped so, they
+/// leave free space in heaps that stay, not less memory in use: `bound`
+/// (`XIAOHU_KEPT_TRIM_BOUND`) stops at the `reserve` the next textures take,
+/// and a use past the budget is left to the sweep that empties whole heaps
+/// ([`Store::compact`]). Without it, a use past the target from other pools
+/// asks for more free space than the heaps can have, and nothing is kept.
+fn free_space_asked(deficit: u64, reserve: u64, bound: bool) -> u64 {
+    if bound { deficit.min(reserve) } else { deficit }
 }
 
 /// Maximum kept textures evicted in a single `Store::trim` call while still
@@ -3434,6 +3461,14 @@ pub(crate) fn test_kept_resources() -> Vec<windows::Win32::Graphics::Direct3D12:
     let mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = mips.as_ref() else { return Vec::new() };
     m.store.kept.values().filter_map(|name| m.store.by_name.get(name)?.hosted.test_resource()).collect()
+}
+
+/// Runs `f` while this thread holds the handles' lock, for callers that must
+/// not wait for it.
+#[cfg(test)]
+pub(crate) fn test_with_lock_held(f: impl FnOnce()) {
+    let _held = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    f();
 }
 
 #[cfg(test)]
@@ -5888,6 +5923,10 @@ static MIPS_LANDING_ALLOC_STATS: crate::latency::LatencyStats = crate::latency::
 static MIPS_DRAIN_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 
 static MIPS_LANDING_NS: AtomicU64 = AtomicU64::new(0);
+/// Longest texture-landing allocation since the last present that saw a landing
+/// (`crate::hitch_light`). Updated before [`MIPS_MADE_LANDING`] so any present
+/// observing a landing count delta sees its duration.
+static MIPS_LANDING_FRAME_MAX_NS: AtomicU64 = AtomicU64::new(0);
 
 /// The textures made for streamed levels since the start, on every side, and
 /// the time the storage readers took to make theirs (`crate::loadwatch`).
@@ -5896,7 +5935,29 @@ pub(crate) fn made_so_far() -> (u64, u64) {
     (sides.iter().map(|n| n.load(Relaxed)).sum(), MIPS_LANDING_NS.load(Relaxed))
 }
 
+/// Texture landings made on storage threads since the start (`crate::hitch_light`).
+pub(crate) fn landings_so_far() -> u64 {
+    MIPS_MADE_LANDING.load(Relaxed)
+}
+
+/// Textures made on storage threads since the start, the time those threads
+/// took to make them, and the time submissions took to send what landed, both
+/// in microseconds (`crate::long_frames`).
+pub(crate) fn streamed_so_far() -> (u64, u64, u64) {
+    (MIPS_MADE_LANDING.load(Relaxed), MIPS_LANDING_NS.load(Relaxed) / 1_000, MIPS_DRAIN_STATS.sum_ns() / 1_000)
+}
+
+/// Takes and clears the longest texture-landing allocation duration in
+/// nanoseconds since the last call (called only on frames where
+/// [`landings_so_far`] moved).
+pub(crate) fn take_landing_frame_max_ns() -> u64 {
+    MIPS_LANDING_FRAME_MAX_NS.swap(0, Relaxed)
+}
+
 fn note_landing_made(ns: u64) {
+    if ns > MIPS_LANDING_FRAME_MAX_NS.load(Relaxed) {
+        MIPS_LANDING_FRAME_MAX_NS.fetch_max(ns, Relaxed);
+    }
     MIPS_MADE_LANDING.fetch_add(1, Relaxed);
     MIPS_LANDING_NS.fetch_add(ns, Relaxed);
     MIPS_LANDING_ALLOC_STATS.record_ns(ns);
@@ -6754,6 +6815,27 @@ mod store_content_tests {
         release(store, name, texture, frame);
     }
 
+    /// The bench's texture swing (`XIAOHU_TEST_TEXTURE_SWING`) reads again what
+    /// is only kept, and nothing else goes past the store.
+    #[test]
+    fn only_the_test_swing_reads_a_kept_texture_again() {
+        let (fine, other) = (name(3, 7, 2), name(3, 8, 2));
+        let texture = FakeTexture::made(1024);
+        let mut store = roomy();
+        keep(&mut store, fine, &texture, 10);
+        assert!(store.reads_again(fine, (2, 4), true));
+        assert!(!store.reads_again(fine, (2, 4), false), "the switch is off");
+        assert!(!store.reads_again(fine, (2, 2), true), "a drop of levels reads nothing");
+        assert!(!store.reads_again(other, (2, 4), true), "not in the store: read anyway");
+        assert!(store.find(fine, &[0; 14], 0).is_some());
+        assert!(!store.reads_again(fine, (2, 4), true), "shown by a handle: shared");
+        // Read again, the new texture takes the kept one's place.
+        release(&mut store, fine, &texture, 11);
+        let again = FakeTexture::made(1024);
+        enter(&mut store, fine, &again, 12);
+        assert!(store.by_name[&fine].hosted.same(&again) && store.kept.is_empty());
+    }
+
     #[test]
     fn retire_coarser_defaults_off_and_leaves_coarser_sets_untouched() {
         assert!(!retire_coarser_enabled());
@@ -6947,6 +7029,28 @@ mod store_content_tests {
         assert_consistent(&store);
         release(&mut store, coarse, &coarse_texture, 12);
         assert_eq!(store.kept.len(), 2);
+    }
+
+    #[test]
+    fn a_bound_trim_asks_for_the_reserve_and_no_more() {
+        const MB: u64 = 1 << 20;
+        // At or under the target the deficit is the reserve at most: no change.
+        for deficit in [0, 1, 300 * MB, 670 * MB] {
+            assert_eq!(free_space_asked(deficit, 670 * MB, true), deficit);
+        }
+        // 918 MB past the target by other pools, 1082 MB free in the heaps: the
+        // unbound rule drops every kept texture, the bound one none.
+        let (deficit, reserve, free) = ((918 + 670) * MB, 670 * MB, 1082 * MB);
+        let why = |bound| {
+            let asked = free_space_asked(deficit, reserve, bound);
+            drop_reason(1024 * MB, 100 * MB, Some(Room { free, asked }))
+        };
+        assert!(why(false).is_some());
+        assert!(why(true).is_none());
+        // Without the reserve free they go under both, and the ceiling always holds.
+        let short = Some(Room { free: 600 * MB, asked: free_space_asked(deficit, reserve, true) });
+        assert!(drop_reason(1024 * MB, 100 * MB, short).is_some());
+        assert!(drop_reason(1024 * MB, 1025 * MB, None).is_some());
     }
 
     #[test]

@@ -254,6 +254,37 @@ fn frame_length(data: &[u8], start: usize) -> Option<usize> {
     (bits > LENGTH_BITS as usize && bits != 0x7fff).then_some(bits)
 }
 
+/// Whether [`read_frame_into`] finds a whole frame at bit `start`: the last
+/// start of a buffer can be of a frame cut off by the buffer's end.
+pub fn has_frame(data: &[u8], start: usize) -> bool {
+    let Some(mut left) = frame_length(data, start) else {
+        return false;
+    };
+    let mut pos = start;
+    loop {
+        if pos.is_multiple_of(PACKET_BITS) {
+            // As in `Cursor::bit`: over the other streams' packets.
+            let previous = pos / PACKET_BITS;
+            if previous > 0 {
+                let Some(packet) = packet(data, previous - 1) else {
+                    return false;
+                };
+                pos = (previous + packet.skip as usize) * PACKET_BITS;
+            }
+            pos += HEADER_BITS;
+        }
+        let here = left.min(PACKET_BITS - pos % PACKET_BITS);
+        pos += here;
+        left -= here;
+        if pos.div_ceil(8) > data.len() {
+            return false;
+        }
+        if left == 0 {
+            return true;
+        }
+    }
+}
+
 /// Copy the frame including its length field and return the physical end bit.
 fn gather_frame(data: &[u8], start: usize, bits: usize, out: &mut Vec<u8>) -> Option<usize> {
     let need = bits.div_ceil(8);
@@ -3724,6 +3755,31 @@ mod tests {
 
         assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
         assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
+    }
+
+    /// `has_frame` says what `read_frame_into` finds: a whole frame, one over
+    /// a packet's edge, one the buffer's end cuts off, and no frame.
+    #[test]
+    fn has_frame_agrees_with_reading_the_frame() {
+        let mut data = vec![0u8; 2 * PACKET_BYTES];
+        data[0..4].copy_from_slice(&(2u32 << 26).to_be_bytes());
+        data[PACKET_BYTES..PACKET_BYTES + 4].copy_from_slice(&(2u32 << 26).to_be_bytes());
+        let over_edge = PACKET_BITS - 50;
+        let at_end = 2 * PACKET_BITS - 100;
+        let cut = 2 * PACKET_BITS - 40;
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 64);
+        put_bits(&mut data, over_edge, LENGTH_BITS, 90);
+        put_bits(&mut data, at_end, LENGTH_BITS, 100);
+        for start in [HEADER_BITS, over_edge, at_end] {
+            assert!(has_frame(&data, start), "{start}");
+            assert!(read_frame_into(&data, start, &mut Vec::new()).is_some(), "{start}");
+        }
+        put_bits(&mut data, cut, LENGTH_BITS, 41);
+        assert!(!has_frame(&data, cut));
+        assert!(read_frame_into(&data, cut, &mut Vec::new()).is_none());
+        put_bits(&mut data, HEADER_BITS, LENGTH_BITS, 0x7fff);
+        assert!(!has_frame(&data, HEADER_BITS), "the end of a packet's frames");
+        assert!(!has_frame(&data, 2 * PACKET_BITS + HEADER_BITS), "past the buffer");
     }
 
     #[test]

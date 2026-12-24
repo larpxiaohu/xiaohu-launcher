@@ -59,6 +59,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | **`Get-NVIDIA-VFG.cmd`** | Optional NVIDIA Video Effects (VFG, `nvidia-vfx` 0.2.0.0, ~210 MB) runtime into `nvidia-sdk\vfg`. |
 | **`Get-D3D12.cmd`** | Fetches Microsoft's signed **Direct3D 12 Agility SDK `1.620.2`** (`D3D12Core.dll`, SDK 620, ~25 MB) from `nuget.org` into `target\release\D3D12` (required on Windows 10 and Windows 11 for `ID3D12Device15`). |
 | **`REPORT.cmd`** | Generates a privacy-safe diagnostic summary of the latest run. |
+| **`TEST-FOR-US.cmd`** | Helps us test on cards, processors and monitors we do not have: starts the game twice, asks three short questions after each start, and makes one zip for you to send. |
 
 ### 3. NVIDIA GPUs: One-Time Shader Heap Setup
 
@@ -137,6 +138,7 @@ offline, and if something breaks, switch mods off first and try again.
 
 | Guide | What It Covers |
 | --- | --- |
+| **[Help & Quick Fixes](docs/help.md)** | One-page plain-English fixes for stutters, low FPS, slow first start, card resets, startup issues, picture/sound/controller problems, saves, updates, and `REPORT.cmd` |
 | **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Game folder layout, `nv-profile`, VRAM presets, laptop iGPU fix, migrating saves across VIctory / Darner / Xiaohu |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Fixes for `-2005270523`, `-1073741819`, `-1073740791`, `-2147483645`, and missing files |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, `bindings.ini` / `controls.ini`, native DualSense HID & adaptive triggers, `mods\` loader |

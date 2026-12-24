@@ -273,6 +273,8 @@ fn thin_list() -> Box<List> {
         earlier: Vec::new(),
         gate: Vec::new(),
         taken: std::sync::atomic::AtomicBool::new(false),
+        reset_at: std::sync::atomic::AtomicU64::new(0),
+        turn: Default::default(),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),

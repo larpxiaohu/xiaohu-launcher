@@ -329,6 +329,54 @@ fn the_classifier_sets_wave_and_tile_flags_atomically() {
     }
 }
 
+/// The structured build of `191ecaed66eea3b1` sums in the console's order where another order shows
+/// in the last bit: the blocker taps with a negative sine fold the other product into their
+/// multiply-add, and the last step of Mode 0's march adds the scaled jitter to the old step first.
+/// It is built with strict floats (`-Gis`), and no group barrier stands inside a branch.
+#[test]
+fn the_structured_classifier_keeps_the_order_of_the_sums() {
+    assert!(
+        CLASSIFY_STRUCTURED.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis"),
+        "the structured build must be compiled with strict floats"
+    );
+    let lines = code(CLASSIFY_STRUCTURED);
+    let taps: &[&str] = &[
+        "bool other = tap.y < 0.0f;",
+        "float dx = other ? fmad(tap.x, sx, fmul(tap.y, sy)) : fmad(tap.y, sy, fmul(tap.x, sx));",
+        "float dy = other ? fmad(fneg(tap.x), ty, fmul(tap.y, tx)) : fmad(tap.y, tx, fneg(fmul(tap.x, ty)));",
+    ];
+    find(&lines, taps).expect("the blocker taps' coordinates");
+    let fold: &[&str] = &[
+        "bool folded = !mode1 && step == 11u;",
+        "float k_fold = fmul(cs_scale, cs_jitter);",
+        "float fold_u = fadd(fmad(k_fold, step_u, step_u), pos_u);",
+        "float fold_v = fadd(fmad(k_fold, step_v, step_v), pos_v);",
+        "float fold_z = fadd(fmad(k_fold, step_z, step_z), pos_z);",
+        "pos_u = fadd(pos_u, step_u);",
+    ];
+    find(&lines, fold).expect("the last step of Mode 0, taken before the position moves on");
+    let used: &[&str] = &[
+        "float su = folded ? fold_u : fmad(step_u, cs_jitter, pos_u);",
+        "float sv = folded ? fold_v : fmad(step_v, cs_jitter, pos_v);",
+        "float sz = folded ? fold_z : fmad(step_z, cs_jitter, pos_z);",
+    ];
+    find(&lines, used).expect("the march's sample position");
+
+    // Every thread of the group passes the same barriers: each stands in the body of `main`.
+    let main = lines
+        .iter()
+        .position(|l| l.starts_with("void main("))
+        .expect("main");
+    let (mut depth, mut barriers) = (0i32, 0);
+    for l in &lines[main..] {
+        if l.contains("GroupMemoryBarrierWithGroupSync()") {
+            assert_eq!(depth, 1, "a group barrier inside a branch: {l}");
+            barriers += 1;
+        }
+        depth += l.matches('{').count() as i32 - l.matches('}').count() as i32;
+    }
+    assert_eq!(barriers, 3);
+}
 #[test]
 fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
     let lines = code(TRACE_SHADOW_RAYS);

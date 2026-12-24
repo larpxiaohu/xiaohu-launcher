@@ -48,8 +48,10 @@ pub use affinity::set_preload_cores;
 mod alloc_bg;
 mod allocators;
 mod cardmap_pool;
+mod ceiling;
 mod ambient;
 mod gi_fill;
+pub mod gi_fresh;
 pub mod refl_calm;
 pub mod refl_record;
 pub(crate) mod amdgen;
@@ -66,6 +68,7 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+mod adapter_ids;
 mod admission;
 pub mod cardmem;
 mod commit_pressure;
@@ -107,6 +110,7 @@ mod fsrfg;
 pub mod present_trace;
 mod presentq;
 mod mvfg;
+mod upscale_mask;
 mod upscale_sanitize;
 mod upscaler_prewarm;
 mod cache_space;
@@ -142,9 +146,20 @@ pub use loadwatch::{
     storage_ran, storage_readers, storage_waited, want_load_state,
 };
 mod hitch;
+mod hitch_light;
 mod hitch_more;
 mod hitch_subphase;
 mod hitch_waits;
+mod frame_links;
+mod long_frames;
+mod threads_look;
+mod picturewatch;
+
+/// Said by a storage reader at its start (`crate::ceiling`,
+/// `XIAOHU_LOCK_CEILING`): it lands streamed textures.
+pub fn lands_textures() {
+    ceiling::joins(ceiling::Work::Lands);
+}
 pub use hitch_more::audio_open as hitch_audio_open;
 pub use hitch_subphase::note_guest_thread as hitch_note_guest_thread;
 pub use hitch_waits::{
@@ -158,7 +173,7 @@ pub use hitch::{
     file_read as hitch_file_read, file_read_of as hitch_file_read_of,
 };
 mod perf_flags;
-pub use perf_flags::{ALLOC_OFF_FRAME_MIN_VRAM_MB, AllocOffFrameReason, CardmapBufPoolReason, NonNvidiaHardeningReason, ScratchPrewarmReason, SharedBufPoolReason, TexObjAheadMode, alias_hdr_isolate, alias_init, alias_refresh_epoch, alias_share_by_need, alias_share_narrow, alias_share_strict, alloc_off_frame, async_paging, barrier_dirty_stages, barrier_drop_covered, barrier_keep_indirect_reads, barrier_narrow_buffers, capture_async, capture_full, card_staging_32mb, cardmap_buf_pool, cardmem_fast_lower, cmd_alloc_spare, cmd_prewarm, compute_spec, critical_ideal_retry, decide_alloc_off_frame, decide_cardmap_buf_pool, decide_non_nvidia_hardening, decide_scratch_prewarm, defer_empty_drops, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, dlss_precreate, dstorage_barrier_prio, dstorage_land_protect, dstorage_zlib_lru, effective_sweep_budget_us, fence_wake_direct, fg_compact, fsr_kept_timer, full_view_clear, heap_grow_ahead, heap_grow_ahead_watermark_pct, heap_pass_preresolve, helper_prewarm, hitch_subphase, hitch_waits, hybrid_workers_requested, indirect_clamp_narrow, indirect_coalesce, indirect_separate_count, init_alias_hdr_isolate, init_alias_init, init_alias_refresh_epoch, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_alloc_off_frame, init_ambient_gather_tile128, init_async_paging, init_barrier_dirty_stages, init_barrier_drop_covered, init_barrier_narrow_buffers, init_block_layout_compare, init_capture_async, init_capture_full, init_card_staging_32mb, init_cardmap_buf_pool, init_cardmem_fast_lower, init_cmd_alloc_spare, init_cmd_prewarm, init_compute_spec, init_defer_empty_drops, init_defer_sampler_padding, init_desc_read_yield, init_direct_bindings_fast, init_dlss_precreate, init_dstorage_barrier_prio, init_dstorage_land_protect, init_dstorage_zlib_lru, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_fsr_kept_timer, init_full_view_clear, init_heap_grow_ahead, init_helper_prewarm, init_hitch_subphase, init_hitch_waits, init_indirect_clamp_narrow, init_indirect_coalesce, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mesh_warm_early, init_mips_wave_barriers, init_pager_slot_protect, init_pipeline_ahead, init_pool_pack, init_preresolve_world_gate, init_reflex_feed, init_reuse_copy_bounce, init_rt_post_scoped_barriers, init_rt_shadow_product, init_sampler_sanitize, init_scoped_barriers, init_scratch_on_card, init_scratch_prewarm, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_small_tex_align, init_stand_prefetch, init_stream_fast, init_submit_sweep_budget, init_sweep_budget, init_table_word_intern, init_tex_obj_ahead, init_tex_refill_dedup, init_tex_worker_pools, init_texevents_defer_blocked, init_thin_early_large, init_thin_pool_split, init_thin_tail_boost, init_twin_scratch, init_upload_heap_keep, init_upload_prep_offthread, init_vram_stock, init_vram_watermarks, init_vsync_divisor_hold, init_warm_siblings, init_watch_index_no_stall, keep_empty_tex_heaps, lazy_depth_twins, maybe_log_stream_fast_summary, mesh_warm_early, mesh_warm_early_cap, note_stream_fast_direct_mip_read, note_stream_fast_mask_completion, note_stream_fast_zlib_direct_retry, opt_fence_wait, pager_slot_protect, pipeline_ahead, pool_pack, preresolve_world_gate, prewarm_xma_codebooks, resolve_alloc_off_frame, resolve_cardmap_buf_pool, resolve_non_nvidia_hardening, resolve_scratch_prewarm, rt_post_scoped_barriers, rt_shadow_product, sampler_sanitize, scoped_barriers, scratch_on_card, scratch_prewarm, shared_buf_pool, small_card_stream_guard, small_tex_align, stream_fast, submit_sweep_budget_us, sweep_budget_us, table_word_intern, tex_obj_ahead, tex_refill_dedup, tex_worker_pools, texevents_defer_blocked, thin_pool_split, twin_scratch, upload_heap_keep, upload_prep_offthread, vram_stock, vram_watermarks, vsync_divisor_hold, warm_siblings, watch_index_no_stall};
+pub use perf_flags::{ALLOC_OFF_FRAME_MIN_VRAM_MB, AllocOffFrameReason, CardmapBufPoolReason, NonNvidiaHardeningReason, ScratchPrewarmReason, SharedBufPoolReason, TexObjAheadMode, alias_hdr_isolate, alias_init, alias_lists_let_go, alias_refresh_epoch, alias_share_by_need, alias_share_narrow, alias_share_strict, alias_zero_targets, alloc_off_frame, async_paging, barrier_dirty_stages, barrier_drop_covered, barrier_keep_indirect_reads, barrier_narrow_buffers, capture_async, capture_full, card_staging_32mb, cardmap_buf_pool, cardmem_fast_lower, cmd_alloc_spare, cmd_prewarm, compute_spec, critical_ideal_retry, decide_alloc_off_frame, decide_cardmap_buf_pool, decide_non_nvidia_hardening, decide_scratch_prewarm, defer_empty_drops, diag_hle_calls, diag_p1_ops, diag_topology, direct_bindings_fast, dlss_precreate, dstorage_barrier_prio, dstorage_land_protect, dstorage_zlib_lru, effective_sweep_budget_us, fence_wake_direct, fg_compact, fsr_kept_timer, full_view_clear, heap_grow_ahead, heap_grow_ahead_watermark_pct, heap_pass_preresolve, helper_prewarm, hitch_subphase, hitch_waits, hybrid_workers_requested, indirect_clamp_narrow, indirect_coalesce, indirect_separate_count, init_alias_hdr_isolate, init_alias_init, init_alias_lists_let_go, init_alias_refresh_epoch, init_alias_share_by_need, init_alias_share_narrow, init_alias_share_strict, init_alias_zero_targets, init_alloc_off_frame, init_ambient_gather_tile128, init_async_paging, init_barrier_dirty_stages, init_barrier_drop_covered, init_barrier_narrow_buffers, init_block_layout_compare, init_capture_async, init_capture_full, init_card_staging_32mb, init_cardmap_buf_pool, init_cardmem_fast_lower, init_cmd_alloc_spare, init_cmd_prewarm, init_compute_spec, init_defer_empty_drops, init_defer_sampler_padding, init_desc_read_yield, init_direct_bindings_fast, init_dlss_precreate, init_dstorage_barrier_prio, init_dstorage_land_protect, init_dstorage_zlib_lru, init_fence_wake_direct, init_fg_compact, init_fg_skip_unused_clock, init_fsr_kept_timer, init_full_view_clear, init_heap_grow_ahead, init_helper_prewarm, init_hitch_subphase, init_hitch_waits, init_indirect_clamp_narrow, init_indirect_coalesce, init_keep_empty_tex_heaps, init_lazy_depth_twins, init_mesh_warm_early, init_mips_wave_barriers, init_pager_slot_protect, init_pipeline_ahead, init_pool_pack, init_preresolve_world_gate, init_reflex_feed, init_reuse_copy_bounce, init_rt_post_scoped_barriers, init_rt_shadow_product, init_sampler_sanitize, init_scoped_barriers, init_scratch_on_card, init_scratch_prewarm, init_shared_buf_pool, init_skip_unregistered_heap_snapshot, init_small_card_stream_guard, init_small_tex_align, init_stand_prefetch, init_stream_fast, init_submit_sweep_budget, init_sweep_budget, init_table_word_intern, init_tex_obj_ahead, init_tex_refill_dedup, init_tex_worker_pools, init_texevents_defer_blocked, init_thin_early_large, init_thin_pool_split, init_thin_tail_boost, init_twin_scratch, init_upload_heap_keep, init_upload_prep_offthread, init_vram_stock, init_vram_watermarks, init_vsync_divisor_hold, init_warm_siblings, init_watch_index_no_stall, keep_empty_tex_heaps, lazy_depth_twins, maybe_log_stream_fast_summary, mesh_warm_early, mesh_warm_early_cap, note_stream_fast_direct_mip_read, note_stream_fast_mask_completion, note_stream_fast_zlib_direct_retry, opt_fence_wait, pager_slot_protect, pipeline_ahead, pool_pack, preresolve_world_gate, prewarm_xma_codebooks, resolve_alloc_off_frame, resolve_cardmap_buf_pool, resolve_non_nvidia_hardening, resolve_scratch_prewarm, rt_post_scoped_barriers, rt_shadow_product, sampler_sanitize, scoped_barriers, scratch_on_card, scratch_prewarm, shared_buf_pool, small_card_stream_guard, small_tex_align, stream_fast, submit_sweep_budget_us, sweep_budget_us, table_word_intern, tex_obj_ahead, tex_refill_dedup, tex_worker_pools, texevents_defer_blocked, thin_pool_split, twin_scratch, upload_heap_keep, upload_prep_offthread, vram_stock, vram_watermarks, vsync_divisor_hold, warm_siblings, watch_index_no_stall};
 mod resident_words;
 pub mod dxgi;
 pub use alloc_bg::init_test_free_ram;
@@ -223,6 +238,7 @@ mod rt_flags;
 pub use rt_flags::{init_rt_fast_trace, init_rt_tlas_fast_build};
 pub mod rt_shadow_composite;
 pub mod sampler;
+mod screenpath;
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
@@ -232,6 +248,7 @@ mod memdiag;
 mod shadow;
 mod safecopy;
 mod staging;
+mod upload_reserve;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]
@@ -255,6 +272,7 @@ mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+pub mod ontouch;
 mod work_queue;
 #[cfg(feature = "diagnostics")]
 mod writers;
@@ -265,14 +283,14 @@ pub use perf_flags::{
     format_cpu_fast_in_effect, format_cpu_fast_start_line, log_cpu_fast_switches,
 };
 pub use host::{
-    AllocatorCommit, TitleMemorySnapshot, WindowMessageHandler, alt_enter, apply_host_f32tof16,
+    AllocatorCommit, TitleMemorySnapshot, WindowChoice, WindowMessageHandler, alt_enter, apply_host_f32tof16,
     apply_host_native16, apply_window_icon, card_mapped_path, dispatch_presenter_message,
-    dxgi_budget_mb, erase_background, forget_title_window, is_borderless, is_noted_title_window,
+    dxgi_budget_mb, erase_background, forget_title_window, is_noted_title_window,
     is_title_window, native16_env_override, note_title_window, on_allocator_commit, on_alt_enter,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_screen_filled,
     on_title_memory, on_window_close, on_wine, presentation_hwnd, probe_device_f32tof16,
     probe_device_native16, raytracing_tier_current, raytracing_tier_text, report_removed_device,
-    set_borderless, set_startup_borderless, window_destroyed,
+    set_window_choice, window_choice, window_destroyed,
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use planes::present_picture_rect_norm;
@@ -380,3 +398,34 @@ pub(crate) fn warp_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 xiaohu_core::agility_for_tests!();
+
+#[cfg(test)]
+mod warp_lock_tests {
+    /// A test that makes a software device without [`crate::warp_test_lock`]
+    /// ends the whole test program now and then, in whatever test runs beside
+    /// it. Counted in the sources, file by file: a lock for every place that
+    /// asks for the software adapter.
+    #[test]
+    fn every_software_device_is_made_under_the_lock() {
+        fn walk(dir: &std::path::Path, asked: &mut usize, without: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).expect("the crate's sources") {
+                let path = entry.expect("a directory entry").path();
+                if path.is_dir() {
+                    walk(&path, asked, without);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).expect("a source file");
+                    let asks = text.matches(concat!(".EnumWarp", "Adapter()")).count();
+                    let locks = text.matches(concat!("crate::warp_", "test_lock()")).count();
+                    *asked += asks;
+                    if asks > locks {
+                        without.push(format!("{}: {asks} asked for, {locks} locks", path.display()));
+                    }
+                }
+            }
+        }
+        let (mut asked, mut without) = (0, Vec::new());
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut asked, &mut without);
+        assert!(asked > 0, "the search finds the places at all");
+        assert!(without.is_empty(), "software devices made without the lock: {without:#?}");
+    }
+}

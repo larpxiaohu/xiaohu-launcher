@@ -187,6 +187,9 @@ fn check(at: usize, len: usize, use_: Use) -> bool {
     {
         return answers(&r, use_);
     }
+    // A part of a title heap that waits for its first touch counts as
+    // committed: it is, before the kernel is asked.
+    xiaohu_gpu::ontouch::ensure(at, len);
     match query(at, now, ttl) {
         Some(r) => end <= r.end && answers(&r, use_),
         None => false,

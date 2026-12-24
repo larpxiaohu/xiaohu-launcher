@@ -1278,6 +1278,9 @@ pub(crate) struct Pending {
     /// Warm-map carry-over hint role (`CARRY_NONE`..=`CARRY_TIER2_RESIDENT`)
     /// under `XIAOHU_WARM_MAP_CARRY` (fits in cold padding before `base`).
     carry_kind: AtomicU8,
+    /// Title threads that stand still for it now ([`DoneWaiterGuard`]; fits in
+    /// cold padding before `base`).
+    blocked: AtomicU32,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -1350,6 +1353,7 @@ impl Pending {
             waited: AtomicBool::new(false),
             sibling: AtomicU8::new(SIBLING_NONE),
             carry_kind: AtomicU8::new(CARRY_NONE),
+            blocked: AtomicU32::new(0),
             base: None,
             new_shaders: AtomicU64::new(0),
         }
@@ -1388,6 +1392,7 @@ impl Pending {
             waited: AtomicBool::new(false),
             sibling: AtomicU8::new(SIBLING_NONE),
             carry_kind: AtomicU8::new(CARRY_NONE),
+            blocked: AtomicU32::new(0),
             base: Some(base.clone()),
             new_shaders: AtomicU64::new(0),
         }
@@ -1793,7 +1798,7 @@ impl Pending {
                         ) {
                             warm_mesh_hold(host_pso);
                         } else if should_collect_early_mesh(
-                            crate::perf_flags::mesh_warm_early(),
+                            crate::perf_flags::early_mesh_cap() > 0,
                             host_pso.mesh,
                             self.base.is_none(),
                             on_worker,
@@ -2463,6 +2468,17 @@ pub(super) fn current_compile_is_urgent() -> bool {
     p.waited.load(Ordering::Relaxed) || p.asked.load(Ordering::Relaxed) != u64::MAX
 }
 
+/// Whether a title thread stands still for the pipeline this thread makes: it
+/// makes it itself, or waits for it now ([`DoneWaiterGuard`]).
+pub(super) fn holds_up_the_title() -> bool {
+    if !is_pipeline_worker() {
+        return true;
+    }
+    let ptr = MAKING_HERE.with(std::cell::Cell::get);
+    // SAFETY: set by `Pending::make` on this thread and cleared on drop.
+    !ptr.is_null() && unsafe { &*ptr }.blocked.load(Ordering::Relaxed) > 0
+}
+
 /// Effective worker pool count for `XIAOHU_COMPILE_PERMITS`.
 pub(super) fn permit_worker_budget() -> usize {
     let live = WORKERS.load(Ordering::Relaxed) as usize;
@@ -3126,17 +3142,19 @@ static DONE_WAITERS: AtomicU64 = AtomicU64::new(0);
 
 /// RAII guard tracking an active pipeline completion waiter; must be
 /// constructed BEFORE locking `p.done` and checking `p.is_resolved()`.
-struct DoneWaiterGuard;
+struct DoneWaiterGuard<'a>(&'a Pending);
 
-impl DoneWaiterGuard {
-    fn enter() -> Self {
+impl<'a> DoneWaiterGuard<'a> {
+    fn enter(p: &'a Pending) -> Self {
         DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
+        p.blocked.fetch_add(1, Ordering::Relaxed);
+        Self(p)
     }
 }
 
-impl Drop for DoneWaiterGuard {
+impl Drop for DoneWaiterGuard<'_> {
     fn drop(&mut self) {
+        self.0.blocked.fetch_sub(1, Ordering::Relaxed);
         DONE_WAITERS.fetch_sub(1, Ordering::Release);
     }
 }
@@ -3220,7 +3238,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
             DISTINCT_DRAWN.fetch_add(1, Ordering::Relaxed);
             if !p.computes() {
                 super::created::note_drawn(&p.key);
-                if crate::perf_flags::mesh_warm_early()
+                if crate::perf_flags::early_mesh_cap() > 0
                     && p.evict_kind.load(Ordering::Relaxed) == KIND_MESH
                 {
                     super::created::note_early_mesh(&p.key);
@@ -3910,6 +3928,13 @@ static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
+
+/// In-play pipeline creations waited for by title threads and total blocked wait
+/// microseconds since the start (`crate::hitch_light`).
+pub(crate) fn waited_so_far() -> (u64, u64) {
+    let (from_blob, compiled) = super::blobs::in_play_counts();
+    (from_blob.n.saturating_add(compiled.n), BLOCKED_US.load(Ordering::Relaxed))
+}
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -3947,10 +3972,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    let translating = super::TRANSLATION_NS[0].load(Ordering::Relaxed);
     // Ensure dedicated NORMAL-priority urgent workers are immediately awake
     // whenever a title thread waits for any pipeline.
     notify_urgent();
-    let allow_here = !p.can_compile_drop() || super::blobs::warm_map_hit(&p.key);
+    let allow_here = (!p.can_compile_drop() || super::blobs::warm_map_hit(&p.key))
+        && !first_start::left_to_a_worker(p);
     let here = allow_here && claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -3962,12 +3989,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             bump(p);
         }
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        let _waiter = DoneWaiterGuard::enter();
+        let _waiter = DoneWaiterGuard::enter(p);
         let (lock, done) = &p.done;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
         while !p.is_resolved() && !p.dropped_while_compiled() {
             boost_maker(p);
+            first_start::hurry(p);
             held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
             if started.elapsed() >= said {
                 said *= 2;
@@ -3994,6 +4022,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
+                // By all threads meanwhile: reading or making translations, beside the driver's part.
+                translating_ms = super::TRANSLATION_NS[0].load(Ordering::Relaxed).saturating_sub(translating) / 1_000_000,
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
@@ -4433,7 +4463,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
-    let _waiter = DoneWaiterGuard::enter();
+    let _waiter = DoneWaiterGuard::enter(p);
     let (lock, done) = &p.done;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !p.is_resolved() && !p.dropped_while_compiled() {
@@ -4451,7 +4481,7 @@ fn until_made(p: &Pending, left: Duration) {
 /// first-frame grace waits.
 fn until_made_bounded(p: &Pending, left: Duration) {
     let started = Instant::now();
-    let _waiter = DoneWaiterGuard::enter();
+    let _waiter = DoneWaiterGuard::enter(p);
     let (lock, done) = &p.done;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !p.is_resolved() {
@@ -7048,7 +7078,16 @@ fn listed() {
         let mut tier2_items: Vec<TrickleItem> = Vec::new();
         let mut carry_verify_items: Vec<CarryVerifyItem> = Vec::new();
         let disk_shader_index = if !ranges.is_empty() {
-            let bytes_file = super::created::container_catalog();
+            let opened = super::created::container_catalog();
+            // Kept for the run, with `XIAOHU_CONTAINERS_MAPPED`, before the
+            // first container is taken from it; else let go of below.
+            let mut for_the_listing = None;
+            let bytes_file: &super::catalog::Catalog =
+                if opened.mapped() && super::catalog::containers_stay_mapped() {
+                    super::catalog::stay_mapped(opened)
+                } else {
+                    for_the_listing.insert(opened)
+                };
             catalog_bytes += bytes_file.len() as u64;
             catalogs_mapped += u8::from(bytes_file.mapped());
             let bytes: &[u8] = bytes_file.bytes();
@@ -7180,7 +7219,7 @@ fn listed() {
                 drop(stored);
                 None
             };
-            drop(bytes_file);
+            drop(for_the_listing);
             idx
         } else {
             None
@@ -7631,6 +7670,7 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
+    let put_off = first_start::queue_those_with_blobs();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();
     {
@@ -7644,6 +7684,7 @@ pub fn wait_until_all_made() {
     while WAITING.load(Ordering::Acquire) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
+    first_start::leave_those_without(put_off);
     // Keep the render-phase hold and watchdog feeder active across the opt-in
     // startup NVIDIA DXCache probe / multi-file indirect-clamp warm.
     feeder();
@@ -8006,8 +8047,12 @@ fn progress() {
                     if crate::perf_flags::mesh_warm_hold() {
                         log_hold_mesh_warm_summary();
                     }
-                    if crate::perf_flags::mesh_warm_early() && !preload_env_enabled() {
-                        run_early_mesh_warm_at_hold_end();
+                    if !preload_env_enabled() {
+                        if crate::perf_flags::mesh_warm_early() {
+                            run_early_mesh_warm_at_hold_end();
+                        } else if crate::perf_flags::entry_binds() {
+                            start_entry_binds();
+                        }
                     }
                     cold_smooth_summary_line("hold_end");
                     super::permits::summary_line("hold_end");
@@ -8054,6 +8099,7 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         end_hold();
+        drop_early_mesh_candidates();
         super::blobs::set_preload_priority(false);
         maybe_start_tier2_trickle();
         let _ = maybe_start_carry_verify();
@@ -9193,15 +9239,44 @@ fn worker_count_forced() -> bool {
 }
 
 /// Opt-in override allowing concurrent PSO compilation on Intel adapters
-/// (`XIAOHU_INTEL_PARALLEL_PSO=1` / `VICTORY_INTEL_PARALLEL_PSO=1`, or
-/// `XIAOHU_PIPELINE_WORKERS_FORCE=1`).
+/// (`XIAOHU_INTEL_WORKER_CAP=1`, `XIAOHU_INTEL_PARALLEL_PSO=1` /
+/// `VICTORY_INTEL_PARALLEL_PSO=1`, or `XIAOHU_PIPELINE_WORKERS_FORCE=1`).
 fn intel_parallel_pso_override() -> bool {
     worker_count_forced()
+        || crate::intelgen::intel_worker_cap()
         || first_non_blank_env(
             &["XIAOHU_INTEL_PARALLEL_PSO", "VICTORY_INTEL_PARALLEL_PSO"],
             |var| std::env::var(var).ok(),
         )
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+/// Maximum concurrent PSO workers on Intel when [`crate::intelgen::intel_worker_cap`]
+/// asks for several (`igc-default64.dll` can use up to ~2 GiB per concurrent compile):
+/// 2 on integrated UMA GPUs, 3 on `<= 16 GiB`, 4 on `<= 24 GiB`, and 6 above
+/// 24 GiB or when RAM is unknown. It also bounds a count asked for by name
+/// (`XIAOHU_PRELOAD_THREADS`, which the launcher sets to 4 on a PC with 16 GB);
+/// only `XIAOHU_PIPELINE_WORKERS_FORCE=1` goes past it.
+fn intel_ram_worker_cap(ram_gib: Option<u64>, uma: bool) -> usize {
+    if uma {
+        return 2;
+    }
+    match ram_gib {
+        Some(g) if g <= 16 => 3,
+        Some(g) if g <= 24 => 4,
+        _ => 6,
+    }
+}
+
+/// Bounds `(bg_workers, urgent_workers)` so total live parallel Intel PSO
+/// workers (`bg + urgent`) stay within `cap` when `XIAOHU_INTEL_WORKER_CAP=1`
+/// is active, keeping at least 1 background worker.
+fn bound_intel_parallel_pool(bg: usize, urgent: usize, cap: usize) -> (usize, usize) {
+    let cap = cap.max(1);
+    let urgent_cap = (if cap <= 3 { 1usize } else { 2 }).min(cap.saturating_sub(1));
+    let bounded_urgent = urgent.min(urgent_cap);
+    let bounded_bg = bg.min(cap.saturating_sub(bounded_urgent).max(1)).max(1);
+    (bounded_bg, bounded_urgent)
 }
 
 /// True once [`workers`] has serialized live PSO compilation to a single worker
@@ -9314,9 +9389,23 @@ fn worker_count() -> usize {
                 requested_workers = workers,
                 workers = 1,
                 urgent_workers = 0,
-                "host pipeline workers: Intel adapter detected; serializing PSO compilation to 1 worker / 0 urgent workers to avoid igc-default64.dll concurrent compile crashes (set VICTORY_INTEL_PARALLEL_PSO=1 or VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
+                "host pipeline workers: Intel adapter detected; serializing PSO compilation to 1 worker / 0 urgent workers to avoid igc-default64.dll concurrent compile crashes (XIAOHU_INTEL_WORKER_CAP=1 compiles several at a time, as memory allows)"
             );
             workers = 1;
+        } else if crate::intelgen::is_intel_host() && crate::intelgen::intel_worker_cap() && !force {
+            let ram_gib = total_phys.map(|b| b >> 30);
+            let uma = crate::host::host_is_uma();
+            let cap = intel_ram_worker_cap(ram_gib, uma);
+            if workers > cap {
+                tracing::info!(
+                    requested_workers = workers,
+                    workers = cap,
+                    ram_gib = ?ram_gib,
+                    uma,
+                    "host pipeline workers: Intel RAM/UMA parallel cap active (XIAOHU_INTEL_WORKER_CAP=1)"
+                );
+                workers = cap;
+            }
         } else if env_val.is_none() && !force && crate::amdgen::amd_worker_cap() && workers > 8 {
             tracing::info!(
                 requested_workers = workers,
@@ -9471,9 +9560,23 @@ fn preload_worker_counts(archive_on: bool) -> (usize, usize) {
         tracing::info!(
             requested_workers = workers,
             workers = 1,
-            "offline preload workers: Intel adapter detected; serializing PSO compilation to 1 worker to avoid igc-default64.dll concurrent compile crashes (set VICTORY_INTEL_PARALLEL_PSO=1 or VICTORY_PIPELINE_WORKERS_FORCE=1 to override)"
+            "offline preload workers: Intel adapter detected; serializing PSO compilation to 1 worker to avoid igc-default64.dll concurrent compile crashes (XIAOHU_INTEL_WORKER_CAP=1 compiles several at a time, as memory allows)"
         );
         return offline_worker_counts(workers, true);
+    } else if crate::intelgen::is_intel_host() && crate::intelgen::intel_worker_cap() && !force {
+        let ram_gib = total_phys.map(|b| b >> 30);
+        let uma = crate::host::host_is_uma();
+        let cap = intel_ram_worker_cap(ram_gib, uma);
+        if workers > cap {
+            tracing::info!(
+                requested_workers = workers,
+                workers = cap,
+                ram_gib = ?ram_gib,
+                uma,
+                "offline preload workers: Intel RAM/UMA parallel cap active (XIAOHU_INTEL_WORKER_CAP=1)"
+            );
+            workers = cap;
+        }
     } else if env_val.is_none() && !force && crate::amdgen::amd_worker_cap() && workers > 8 {
         tracing::info!(
             requested_workers = workers,
@@ -9513,27 +9616,48 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
-const HOLD_PRIORITY_NORMAL_DEFAULT: bool = true;
+/// The background workers' priority while the start's pipelines are made
+/// (`XIAOHU_PIPELINE_HOLD_PRIORITY`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoldPriority {
+    /// The title's own, from the first pipeline to the last.
+    Normal,
+    /// Below the title's all the time.
+    Below,
+    /// Below everything the title's way to its menu needs, and as `Normal`
+    /// from the moment it stands and waits for us ([`AT_PHASES`]). Two steps
+    /// below normal, not one: the storage readers the title waits for run one
+    /// below, and would have to share with the workers.
+    Menu,
+}
 
-fn parse_hold_priority_normal(value: Option<&str>) -> bool {
+fn parse_hold_priority(value: Option<&str>) -> HoldPriority {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("normal" | "1") => true,
-        Some("below" | "below_normal" | "0") => false,
-        _ => HOLD_PRIORITY_NORMAL_DEFAULT,
+        Some("below" | "below_normal" | "0") => HoldPriority::Below,
+        Some("menu") => HoldPriority::Menu,
+        _ => HoldPriority::Normal,
     }
 }
 
-/// Whether background workers run at NORMAL priority while the title is held
-/// at its menu (`XIAOHU_PIPELINE_HOLD_PRIORITY=normal|below`; defaults to
-/// `normal` matching our startup warmup policy).
-fn hold_priority_normal() -> bool {
-    static NORMAL: OnceLock<bool> = OnceLock::new();
-    *NORMAL.get_or_init(|| {
+fn hold_priority() -> HoldPriority {
+    static CHOSEN: OnceLock<HoldPriority> = OnceLock::new();
+    *CHOSEN.get_or_init(|| {
         let raw = std::env::var("XIAOHU_PIPELINE_HOLD_PRIORITY")
             .or_else(|_| std::env::var("VICTORY_PIPELINE_HOLD_PRIORITY"))
             .ok();
-        parse_hold_priority_normal(raw.as_deref())
+        parse_hold_priority(raw.as_deref())
     })
+}
+
+/// Priority of background work nobody waits for. `held`: the start's pipelines
+/// are being made; `at_phases`: the title stands until they are; `first_start`:
+/// `XIAOHU_FIRST_START` on a cold start, minutes of compiling beside the
+/// title's own start, which then goes first (the urgent workers stay).
+fn idle_item_priority(hold: HoldPriority, held: bool, at_phases: bool, first_start: bool) -> i32 {
+    if hold == HoldPriority::Menu && held && !at_phases {
+        return -2;
+    }
+    if hold != HoldPriority::Below && (held || at_phases) && !first_start { 0 } else { -1 }
 }
 
 fn explicit_worker_priority() -> Option<i32> {
@@ -9550,19 +9674,14 @@ fn desired_bg_priority(explicit: Option<i32>, urgent_item: bool) -> i32 {
     }
     // Full NORMAL priority when servicing an urgent requested pipeline, or
     // while the title is blocked on startup/batch-2 warmup unless opted down
-    // via `XIAOHU_PIPELINE_HOLD_PRIORITY=below`; BELOW_NORMAL for background
+    // via `XIAOHU_PIPELINE_HOLD_PRIORITY`; BELOW_NORMAL for background
     // gameplay compiles so they never contend with frame rendering.
-    if urgent_item
-        || (hold_priority_normal()
-            && (HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed))
-            // `XIAOHU_FIRST_START`: minutes of compiling beside the title's
-            // own start, which then goes first (the urgent workers stay).
-            && !(first_start::on() && is_cold_session()))
-    {
-        0
-    } else {
-        -1
+    if urgent_item {
+        return 0;
     }
+    let (held, at_phases) = (HOLD.load(Ordering::Relaxed), AT_PHASES.load(Ordering::Relaxed));
+    let first_start = (held || at_phases) && first_start::on() && is_cold_session();
+    idle_item_priority(hold_priority(), held, at_phases, first_start)
 }
 
 fn set_current_thread_priority(priority: i32) {
@@ -9834,22 +9953,52 @@ fn workers() -> bool {
             INTEL_SERIALIZED.store(true, Ordering::Release);
         }
         amd_guard::start(explicit);
+        let logical = xiaohu_core::sim_pc::logical_processors(4);
+        let total_phys = host_memory_status().map(|(total, _, _)| total);
+        // `XIAOHU_FIRST_START` with AMD and Intel cards: the launcher's own
+        // count (12 on most PCs) is no player's choice and does not lift the caps.
+        let chosen = worker_count_forced() || (worker_env_val().is_some() && !worker_count_is_for_play());
+        let first_pool = if !first_start::on() || chosen {
+            None
+        } else if intel_serialized && is_intel && crate::intelgen::intel_igc_lock() {
+            Some(first_start::intel_pool(logical, total_phys, crate::host::host_is_uma()))
+        } else if !is_intel && crate::amdgen::amd_worker_cap() {
+            Some(first_start::amd_pool(workers, urgent_count, logical, total_phys))
+        } else {
+            None
+        };
+        if let Some(pool) = first_pool {
+            tracing::info!(
+                ?pool,
+                requested_workers = workers,
+                requested_urgent = urgent_count,
+                logical,
+                total_ram_mb = total_phys.map(|t| t >> 20),
+                one_driver_compile_at_a_time = intel_serialized,
+                "pipelines (XIAOHU_FIRST_START): compile threads for this card"
+            );
+        }
         let amd_capped = worker_env_val().is_none()
             && !worker_count_forced()
             && crate::amdgen::amd_worker_cap();
-        let urgent_count = if amd_capped {
-            urgent_count.min(2)
+        let intel_cap = (is_intel
+            && allow_intel_parallel
+            && crate::intelgen::intel_worker_cap()
+            && !worker_count_forced())
+        .then(|| intel_ram_worker_cap(total_phys.map(|b| b >> 30), crate::host::host_is_uma()));
+        let (workers, urgent_count) = if let Some(pool) = first_pool {
+            (pool.bg, pool.urgent)
+        } else if let Some(cap) = intel_cap {
+            bound_intel_parallel_pool(workers, urgent_count, cap)
+        } else if amd_capped {
+            let urgent = urgent_count.min(2);
+            (workers.min(8usize.saturating_sub(urgent).max(1)), urgent)
         } else {
-            urgent_count
+            (workers, urgent_count)
         };
-        let workers = if amd_capped {
-            workers.min(8usize.saturating_sub(urgent_count).max(1))
-        } else {
-            workers
-        };
-        let logical = xiaohu_core::sim_pc::logical_processors(4);
-        let total_phys = host_memory_status().map(|(total, _, _)| total);
-        let extra_hold = if intel_serialized || amd_capped || worker_env_val().is_some() {
+        let extra_hold = if let Some(pool) = first_pool {
+            pool.extra
+        } else if intel_serialized || intel_cap.is_some() || amd_capped || worker_env_val().is_some() {
             0
         } else {
             let hold_target = hold_workers_for(logical, total_phys, workers);
@@ -9960,7 +10109,7 @@ fn workers() -> bool {
                     logical,
                     worker_env_val().is_some(),
                     intel_serialized,
-                    amd_capped,
+                    amd_capped || intel_cap.is_some() || first_pool.is_some(),
                 ),
                 spawn_failed,
             };
@@ -10391,7 +10540,8 @@ fn log_hold_mesh_warm_summary() {
 // ---------------------------------------------------------------------------
 
 /// Whether a startup-loaded mesh pipeline should be collected for compact
-/// sequential hold-end warm-up (`XIAOHU_MESH_WARM_EARLY`): strictly non-quad
+/// sequential warm-up at the hold's end (`XIAOHU_MESH_WARM_EARLY`) or behind
+/// it (`XIAOHU_ENTRY_BINDS`): strictly non-quad
 /// mesh PSOs built on preload workers during startup hold (`!offline`).
 #[inline]
 fn should_collect_early_mesh(
@@ -10446,14 +10596,25 @@ fn build_early_mesh_rank_table(
 }
 
 /// Sorts collected early-mesh candidates by chronological first-draw rank and
-/// retains at most `cap` lowest-rank entries.
-fn select_early_mesh_candidates<T>(mut items: Vec<(usize, T)>, cap: usize) -> Vec<T> {
+/// splits them into `(selected, dropped)` at `cap` so overflow entries can be
+/// released through [`crate::host::release_warmed_pso`].
+fn partition_early_mesh_candidates<T>(mut items: Vec<(usize, T)>, cap: usize) -> (Vec<T>, Vec<T>) {
     if cap == 0 || items.is_empty() {
-        return Vec::new();
+        return (Vec::new(), items.into_iter().map(|(_, item)| item).collect());
     }
     items.sort_by_key(|(rank, _)| *rank);
-    items.truncate(cap);
-    items.into_iter().map(|(_, item)| item).collect()
+    let rest = if items.len() > cap { items.split_off(cap) } else { Vec::new() };
+    (
+        items.into_iter().map(|(_, item)| item).collect(),
+        rest.into_iter().map(|(_, item)| item).collect(),
+    )
+}
+
+/// Sorts collected early-mesh candidates by chronological first-draw rank and
+/// retains at most `cap` lowest-rank entries.
+#[cfg(test)]
+fn select_early_mesh_candidates<T>(items: Vec<(usize, T)>, cap: usize) -> Vec<T> {
+    partition_early_mesh_candidates(items, cap).0
 }
 
 struct EarlyMeshRankTable {
@@ -10486,6 +10647,43 @@ unsafe impl Send for EarlyMeshCandidate {}
 
 static EARLY_MESH_CANDIDATES: Mutex<Vec<(usize, EarlyMeshCandidate)>> = Mutex::new(Vec::new());
 static EARLY_MESH_WARM_DONE: std::sync::Once = std::sync::Once::new();
+static ENTRY_BINDS_STOP: AtomicBool = AtomicBool::new(false);
+static ENTRY_BINDS_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct EntryBindsRunGuard;
+
+impl Drop for EntryBindsRunGuard {
+    fn drop(&mut self) {
+        ENTRY_BINDS_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+fn release_early_mesh_candidates(items: impl IntoIterator<Item = EarlyMeshCandidate>) {
+    for cand in items {
+        crate::host::release_warmed_pso(cand.pso);
+    }
+}
+
+fn drop_early_mesh_candidates() {
+    let raw = {
+        let mut guard = EARLY_MESH_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    release_early_mesh_candidates(raw.into_iter().map(|(_, cand)| cand));
+}
+
+/// Signals the background `XIAOHU_ENTRY_BINDS` thread to stop cleanly at
+/// shutdown (no-op when not running; bounded to 100 ms).
+pub(super) fn stop_entry_binds() {
+    ENTRY_BINDS_STOP.store(true, Ordering::Release);
+    if !ENTRY_BINDS_RUNNING.load(Ordering::Acquire) {
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while ENTRY_BINDS_RUNNING.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
 
 fn collect_early_mesh_candidate(key: &str, host_pso: &HostPipeline) {
     let table = early_mesh_rank_table();
@@ -10508,109 +10706,263 @@ fn collect_early_mesh_candidate(key: &str, host_pso: &HostPipeline) {
 /// allocator and list, then immediately drops all temporary D3D12 objects and
 /// candidate references before gameplay begins.
 fn run_early_mesh_warm_at_hold_end() {
+    EARLY_MESH_WARM_DONE.call_once(|| warm_early_meshes(false));
+}
+
+/// `XIAOHU_ENTRY_BINDS`: the same pipelines, bound on a thread of their own
+/// while the title goes from its start through the menu into the loading
+/// screen, so that no loading waits for it.
+///
+/// The host does work of its own at the first `SetPipelineState` of a mesh
+/// pipeline, 0.2 to 0.5 ms on average and up to 10. The first world binds
+/// about 480 of them for the first time (the loading scene's counted in), some
+/// 300 in its own first 0.2 s: 80 to 106 ms of the recording threads in its
+/// first frame, which took 53 to 84. A world
+/// loaded later, with them bound, comes in frames of 16 to 30 ms.
+fn start_entry_binds() {
+    EARLY_MESH_WARM_DONE.call_once(|| {
+        if ENTRY_BINDS_STOP.load(Ordering::Acquire) {
+            drop_early_mesh_candidates();
+            return;
+        }
+        ENTRY_BINDS_RUNNING.store(true, Ordering::Release);
+        let run_guard = EntryBindsRunGuard;
+        let bind_guard = super::host::EntryBindsGuard::enter();
+        let spawned = std::thread::Builder::new().name("xiaohu-entry-binds".into()).spawn(move || {
+            let _run_guard = run_guard;
+            let _bind_guard = bind_guard;
+            xiaohu_core::threads::hint_background();
+            // Below normal.
+            set_current_thread_priority(-1);
+            warm_early_meshes(true);
+        });
+        if let Err(e) = spawned {
+            drop_early_mesh_candidates();
+            tracing::warn!("pipelines (XIAOHU_ENTRY_BINDS): no thread ({e}); the first world binds its mesh pipelines itself");
+        }
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlyMeshStop {
+    Continue,
+    World,
+    Shutdown,
+    Budget,
+}
+
+#[inline]
+fn early_mesh_stop_reason(
+    behind: bool,
+    world_drawn: bool,
+    shutdown: bool,
+    spent_ns: u64,
+    budget_ns: u64,
+) -> EarlyMeshStop {
+    if behind && shutdown {
+        EarlyMeshStop::Shutdown
+    } else if behind && world_drawn {
+        EarlyMeshStop::World
+    } else if !hold_warm_within_budget(spent_ns, budget_ns) {
+        EarlyMeshStop::Budget
+    } else {
+        EarlyMeshStop::Continue
+    }
+}
+
+/// The pace of [`start_entry_binds`]: it rests often, as the host's locks it
+/// takes are those of the threads that draw the menu.
+#[derive(Default)]
+struct EntryBindsPace {
+    since_rest_ns: u64,
+}
+
+impl EntryBindsPace {
+    const WORK_NS: u64 = 4_000_000;
+    const REST: Duration = Duration::from_millis(1);
+
+    /// `ns` were spent on a pipeline: whether to rest now.
+    fn rests(&mut self, ns: u64) -> bool {
+        self.since_rest_ns = self.since_rest_ns.saturating_add(ns);
+        let rest = self.since_rest_ns >= Self::WORK_NS;
+        if rest {
+            self.since_rest_ns = 0;
+        }
+        rest
+    }
+}
+
+/// Binds the collected pipelines once. `behind`: on a thread of its own behind
+/// the hold ([`start_entry_binds`]), with rests, and no more of them once a
+/// world is drawn.
+fn warm_early_meshes(behind: bool) {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList6,
     };
     use windows::core::Interface;
 
-    EARLY_MESH_WARM_DONE.call_once(|| {
-        let cap = crate::perf_flags::mesh_warm_early_cap();
-        let raw = {
-            let mut guard = EARLY_MESH_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        let total_candidates = raw.len();
-        let source = early_mesh_rank_table().source.as_str();
-        let selected = select_early_mesh_candidates(raw, cap);
-        let target_count = selected.len();
-        if selected.is_empty() {
-            tracing::info!(
-                source,
-                candidates = total_candidates,
-                warmed = 0u64,
-                cap,
-                skipped_budget = 0u64,
-                skipped_err = 0u64,
-                ms = 0u64,
-                "pipelines (XIAOHU_MESH_WARM_EARLY): compact sequential hold-end mesh warm-up complete"
-            );
-            return;
-        }
-        let Some(host) = crate::host::host() else {
-            return;
-        };
-        let started = Instant::now();
-        let mut warmed = 0u64;
-        let mut skipped_budget = 0u64;
-        let mut skipped_err = 0u64;
-
-        // Temporary single allocator + list dropped at end of this block so
-        // zero warm-up D3D12 objects linger in worker TLS during gameplay.
-        {
-            // SAFETY: plain D3D12 direct command allocator creation on the live host device.
-            let alloc_res: windows::core::Result<ID3D12CommandAllocator> =
-                unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
-            let list_res = crate::allocators::closed_list(crate::allocators::DIRECT, &host.device);
-            let list6_res = list_res.as_ref().ok().and_then(|l| l.cast::<ID3D12GraphicsCommandList6>().ok());
-
-            if let (Ok(allocator), Ok(list), Some(list6)) = (alloc_res, list_res, list6_res) {
-                let mut spent_ns = 0u64;
-                for cand in selected {
-                    if !hold_warm_within_budget(spent_ns, HOLD_MESH_WARM_BUDGET_NS) {
-                        skipped_budget += 1;
-                        continue;
-                    }
-                    let t0 = Instant::now();
-                    // SAFETY: `list` is closed and never submitted to any queue,
-                    // so `allocator` has no in-flight GPU work and may be reset
-                    // before every dummy record; `cand.root` and `cand.pso`
-                    // remain alive through `Close()`.
-                    let ok = unsafe {
-                        allocator.Reset().is_ok()
-                            && list.Reset(&allocator, None).is_ok()
-                            && {
-                                list.SetGraphicsRootSignature(&cand.root);
-                                super::host::serialize_pso_bind(
-                                    windows::core::Interface::as_raw(&cand.pso) as usize,
-                                    || list.SetPipelineState(&cand.pso),
-                                );
-                                list6.DispatchMesh(1, 1, 1);
-                                list.Close().is_ok()
-                            }
-                    };
-                    let dt_ns = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                    spent_ns = spent_ns.saturating_add(dt_ns);
-                    if ok {
-                        warmed += 1;
-                        HOLD_MESH_WARM_COUNT.fetch_add(1, Ordering::Relaxed);
-                        MESH_WARM_STATS.record_ns(dt_ns);
-                    } else {
-                        skipped_err += 1;
-                        HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                if skipped_budget > 0 {
-                    HOLD_MESH_WARM_BUDGET_SKIPPED.fetch_add(skipped_budget, Ordering::Relaxed);
-                }
-            } else {
-                skipped_err = target_count as u64;
-                HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(skipped_err, Ordering::Relaxed);
-            }
-        }
-
+    let switch = if behind { "XIAOHU_ENTRY_BINDS" } else { "XIAOHU_MESH_WARM_EARLY" };
+    let cap = crate::perf_flags::early_mesh_cap();
+    let raw = {
+        let mut guard = EARLY_MESH_CANDIDATES.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    let total_candidates = raw.len();
+    let source = early_mesh_rank_table().source.as_str();
+    let (selected, overflow) = partition_early_mesh_candidates(raw, cap);
+    release_early_mesh_candidates(overflow);
+    let target_count = selected.len();
+    if selected.is_empty() {
         tracing::info!(
             source,
             candidates = total_candidates,
-            selected = target_count,
-            warmed,
+            warmed = 0u64,
             cap,
-            skipped_budget,
-            skipped_err,
-            ms = started.elapsed().as_millis() as u64,
-            budget_ms = HOLD_MESH_WARM_BUDGET_MS,
-            "pipelines (XIAOHU_MESH_WARM_EARLY): compact sequential hold-end mesh warm-up complete"
+            skipped_budget = 0u64,
+            skipped_err = 0u64,
+            ms = 0u64,
+            "pipelines ({switch}): compact sequential mesh warm-up complete"
         );
-    });
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        release_early_mesh_candidates(selected);
+        return;
+    };
+    let started = Instant::now();
+    let mut warmed = 0u64;
+    let mut skipped_budget = 0u64;
+    let mut skipped_err = 0u64;
+    // Left out as a world was already on the screen (or shutdown began).
+    let mut skipped_world = 0u64;
+    let mut worked_ns = 0u64;
+
+    // Keep the previously recorded candidate alive until the next reset or
+    // until the temporary allocator and command list are dropped below.
+    let mut prev: Option<EarlyMeshCandidate> = None;
+    let mut remaining: Vec<EarlyMeshCandidate> = Vec::new();
+
+    // Temporary single allocator + list dropped at end of this block so
+    // zero warm-up D3D12 objects linger in worker TLS during gameplay.
+    {
+        // SAFETY: plain D3D12 direct command allocator creation on the live host device.
+        let alloc_res: windows::core::Result<ID3D12CommandAllocator> =
+            unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+        let list_res = crate::allocators::closed_list(crate::allocators::DIRECT, &host.device);
+        let list6_res = list_res.as_ref().ok().and_then(|l| l.cast::<ID3D12GraphicsCommandList6>().ok());
+
+        if let (Ok(allocator), Ok(list), Some(list6)) = (alloc_res, list_res, list6_res) {
+            let mut spent_ns = 0u64;
+            let mut pace = EntryBindsPace::default();
+            let mut iter = selected.into_iter();
+            while let Some(cand) = iter.next() {
+                match early_mesh_stop_reason(
+                    behind,
+                    crate::draw::last_heap_pass() != 0,
+                    ENTRY_BINDS_STOP.load(Ordering::Acquire),
+                    spent_ns,
+                    HOLD_MESH_WARM_BUDGET_NS,
+                ) {
+                    EarlyMeshStop::Shutdown | EarlyMeshStop::World => {
+                        skipped_world += 1 + iter.len() as u64;
+                        remaining.push(cand);
+                        remaining.extend(iter);
+                        break;
+                    }
+                    EarlyMeshStop::Budget => {
+                        skipped_budget += 1 + iter.len() as u64;
+                        remaining.push(cand);
+                        remaining.extend(iter);
+                        break;
+                    }
+                    EarlyMeshStop::Continue => {}
+                }
+                let reset_t0 = Instant::now();
+                // SAFETY: `list` is closed and never submitted to any queue,
+                // so `allocator` has no in-flight GPU work and may be reset
+                // before every dummy record; `prev` is released only after the
+                // reset succeeds or the temporary list and allocator drop.
+                let reset_ok = unsafe {
+                    allocator.Reset().is_ok() && list.Reset(&allocator, None).is_ok()
+                };
+                let reset_ns = reset_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if !reset_ok {
+                    let left = 1 + iter.len() as u64;
+                    skipped_err += left;
+                    HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(left, Ordering::Relaxed);
+                    remaining.push(cand);
+                    remaining.extend(iter);
+                    break;
+                }
+                if let Some(old) = prev.take() {
+                    crate::host::release_warmed_pso(old.pso);
+                }
+                let bind_t0 = Instant::now();
+                // SAFETY: `list` is open on `allocator`; `cand.root` and
+                // `cand.pso` remain alive in `prev` until the next reset or
+                // until `list6`, `list`, and `allocator` are dropped.
+                let closed_ok = unsafe {
+                    list.SetGraphicsRootSignature(&cand.root);
+                    super::host::serialize_pso_bind(
+                        windows::core::Interface::as_raw(&cand.pso) as usize,
+                        || list.SetPipelineState(&cand.pso),
+                    );
+                    list6.DispatchMesh(1, 1, 1);
+                    list.Close().is_ok()
+                };
+                let dt_ns = reset_ns.saturating_add(bind_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                spent_ns = spent_ns.saturating_add(dt_ns);
+                prev = Some(cand);
+                if closed_ok {
+                    warmed += 1;
+                    HOLD_MESH_WARM_COUNT.fetch_add(1, Ordering::Relaxed);
+                    MESH_WARM_STATS.record_ns(dt_ns);
+                } else {
+                    // `list` may still be open or the device removed: stop
+                    // reusing this allocator/list immediately.
+                    let left = 1 + iter.len() as u64;
+                    skipped_err += left;
+                    HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(left, Ordering::Relaxed);
+                    remaining.extend(iter);
+                    break;
+                }
+                if behind
+                    && pace.rests(dt_ns)
+                    && !ENTRY_BINDS_STOP.load(Ordering::Acquire)
+                    && crate::draw::last_heap_pass() == 0
+                {
+                    std::thread::sleep(EntryBindsPace::REST);
+                }
+            }
+            worked_ns = spent_ns;
+            if skipped_budget > 0 {
+                HOLD_MESH_WARM_BUDGET_SKIPPED.fetch_add(skipped_budget, Ordering::Relaxed);
+            }
+        } else {
+            skipped_err = target_count as u64;
+            HOLD_MESH_WARM_ERR_SKIPPED.fetch_add(skipped_err, Ordering::Relaxed);
+            remaining = selected;
+        }
+    }
+    if let Some(old) = prev {
+        crate::host::release_warmed_pso(old.pso);
+    }
+    release_early_mesh_candidates(remaining);
+
+    tracing::info!(
+        source,
+        candidates = total_candidates,
+        selected = target_count,
+        warmed,
+        cap,
+        skipped_budget,
+        skipped_err,
+        skipped_world,
+        worked_ms = worked_ns / 1_000_000,
+        ms = started.elapsed().as_millis() as u64,
+        budget_ms = HOLD_MESH_WARM_BUDGET_MS,
+        "pipelines ({switch}): compact sequential mesh warm-up complete"
+    );
 }
 
 /// Records the first real `SetPipelineState` duration on a recording thread
@@ -10831,14 +11183,20 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+fn amd_glass_left_out_for(keep: bool, is_amd: bool, on_wine: bool, has_glass: bool) -> bool {
+    !keep && is_amd && !on_wine && has_glass
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(xiaohu_core::config::amd_glass_prepass) {
+    let keep = *KEEP.get_or_init(xiaohu_core::config::amd_glass_prepass);
+    if keep {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
     let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    let has_glass = shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS));
+    amd_glass_left_out_for(keep, is_amd, crate::host::on_wine(), has_glass)
 }
 
 /// Mesh shader that triggers a device removal on AMD RX 9000 (RDNA 4) cards.
@@ -11089,6 +11447,10 @@ mod amd_guard {
         in_compile: AtomicBool,
         crashed: AtomicBool,
         urgent: AtomicBool,
+        /// Work nobody waits for (`first_start::make_them`), which no counter holds.
+        spare: AtomicBool,
+        /// The worker's thread, whose creations nobody may wait for once it is parked.
+        thread: AtomicU32,
         fault_access: AtomicUsize,
         fault_addr: AtomicU64,
         rip_offset: AtomicU64,
@@ -11101,6 +11463,8 @@ mod amd_guard {
                 in_compile: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 urgent: AtomicBool::new(false),
+                spare: AtomicBool::new(false),
+                thread: AtomicU32::new(0),
                 fault_access: AtomicUsize::new(0),
                 fault_addr: AtomicU64::new(0),
                 rip_offset: AtomicU64::new(0),
@@ -11123,6 +11487,16 @@ mod amd_guard {
 
     impl Compile {
         pub(super) fn begin(p: &Arc<Pending>, urgent: bool) -> Self {
+            Self::enter(p, urgent, false)
+        }
+
+        /// For a pipeline put off (`first_start`): a crash in it costs that
+        /// thread and that pipeline, and none of the workers.
+        pub(super) fn begin_spare(p: &Arc<Pending>) -> Self {
+            Self::enter(p, false, true)
+        }
+
+        fn enter(p: &Arc<Pending>, urgent: bool, spare: bool) -> Self {
             if !INSTALLED.load(Ordering::Acquire) {
                 return Self { slot: None };
             }
@@ -11142,6 +11516,8 @@ mod amd_guard {
             if let Some(s) = slot {
                 let entry = &REGISTRY[s];
                 entry.urgent.store(urgent, Ordering::Relaxed);
+                entry.spare.store(spare, Ordering::Relaxed);
+                entry.thread.store(crate::host::thread_id(), Ordering::Relaxed);
                 *entry.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
                 entry.in_compile.store(true, Ordering::Release);
             }
@@ -11185,7 +11561,8 @@ mod amd_guard {
         }
     }
 
-    fn fingerprint() -> String {
+    /// Names the driver and the translator.
+    pub(super) fn fingerprint() -> String {
         let mut h = blake3::Hasher::new();
         h.update(crate::shader_cache::build_digest());
         if let Some(host) = crate::host::host() {
@@ -11230,6 +11607,34 @@ mod amd_guard {
                 .flat_map(str::split_whitespace);
             parts.next() == Some(key) && parts.next() == Some(tag.as_str())
         })
+    }
+
+    /// Whether the handler is in place: without it a crash in the compiler
+    /// ends the game.
+    pub(super) fn installed() -> bool {
+        INSTALLED.load(Ordering::Acquire)
+    }
+
+    /// Every pipeline of `listed` that ended the compiler once or more.
+    pub(super) fn parse_struck(listed: &str, fp: &str) -> HashSet<String> {
+        let tag = format!("fp={fp}");
+        let mut keys = parse_bad_keys(listed, fp);
+        keys.extend(listed.lines().filter_map(|line| {
+            let mut parts = line.trim_start().strip_prefix("# strike ")?.split_whitespace();
+            let key = parts.next()?;
+            (parts.next() == Some(tag.as_str())).then(|| key.to_owned())
+        }));
+        keys
+    }
+
+    /// What is not tried where nobody asks for it: one crash is enough.
+    pub(super) fn struck() -> HashSet<String> {
+        if !installed() {
+            return HashSet::new();
+        }
+        warm_bad_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or_else(HashSet::new, |text| parse_struck(&text, &fingerprint()))
     }
 
     pub(super) fn is_quarantined(key: &str) -> bool {
@@ -11530,6 +11935,8 @@ mod amd_guard {
                             let fault_access = entry.fault_access.load(Ordering::Relaxed);
                             let fault_addr = entry.fault_addr.load(Ordering::Relaxed);
                             let rip_offset = entry.rip_offset.load(Ordering::Relaxed);
+                            super::super::blobs::abandon_flights_of(entry.thread.load(Ordering::Relaxed));
+                            crash_journal::gone(entry.thread.load(Ordering::Relaxed));
                             let pending = entry.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
                             if let Some(p) = pending.as_deref() {
                                 let shaders = p
@@ -11549,6 +11956,12 @@ mod amd_guard {
                                 record_crash(&p.key, &shaders);
                                 p.set_failed();
                                 p.notify_done();
+                            }
+                            if entry.spare.load(Ordering::Relaxed) {
+                                tracing::warn!(
+                                    "pipelines (XIAOHU_FIRST_START): the thread for the ones put off is lost; the others are made when asked for"
+                                );
+                                continue;
                             }
                             BUSY.fetch_sub(1, Ordering::Relaxed);
                             if urgent {
@@ -11641,6 +12054,8 @@ fn preload_early_start() -> bool {
 /// flushed to disk during `preload --all`, before Stage 2 begins.
 pub type Tier1ReadyCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 
+#[path = "crash_journal.rs"]
+pub(super) mod crash_journal;
 #[path = "first_start.rs"]
 pub(super) mod first_start;
 #[path = "preload_process.rs"]
@@ -14759,7 +15174,8 @@ mod tests {
             hash: crate::draw::BAKE_PIXEL_SHADERS[0].to_owned(),
             hash_u64: xiaohu_core::pipeline_in_flight::parse_hex16(crate::draw::BAKE_PIXEL_SHADERS[0]),
             cull: false,
-            container: Vec::new(),
+            index_user: OnceLock::new(),
+            container: super::super::catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -14787,12 +15203,26 @@ mod tests {
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
 
-        assert!(parse_hold_priority_normal(Some("normal")));
-        assert!(parse_hold_priority_normal(Some(" 1 ")));
-        assert!(!parse_hold_priority_normal(Some("below")));
-        assert!(!parse_hold_priority_normal(Some("BELOW_NORMAL")));
-        assert!(!parse_hold_priority_normal(Some("0")));
-        assert_eq!(parse_hold_priority_normal(None), HOLD_PRIORITY_NORMAL_DEFAULT);
+        for normal in [None, Some("normal"), Some(" 1 "), Some("nonsense")] {
+            assert_eq!(parse_hold_priority(normal), HoldPriority::Normal);
+        }
+        for below in ["below", "BELOW_NORMAL", "0"] {
+            assert_eq!(parse_hold_priority(Some(below)), HoldPriority::Below);
+        }
+        assert_eq!(parse_hold_priority(Some(" Menu ")), HoldPriority::Menu);
+        use HoldPriority::{Below, Menu, Normal};
+        // (while the pipelines are made, once the title waits for them, in play)
+        for (hold, first, want) in [
+            (Normal, false, [0, 0, -1]),
+            (Normal, true, [-1, -1, -1]),
+            (Below, false, [-1, -1, -1]),
+            (Menu, false, [-2, 0, -1]),
+            (Menu, true, [-2, -1, -1]),
+        ] {
+            let got = [(true, false), (true, true), (false, false)].map(|(h, p)| idle_item_priority(hold, h, p, first));
+            assert_eq!(got, want, "{hold:?} first={first}");
+        }
+        assert_eq!(idle_item_priority(Normal, false, true, false), 0, "the title's second batch");
 
         let s = Duration::from_secs;
         assert_eq!(preload_exit_code(5, s(0), s(120)), None);
@@ -15523,6 +15953,12 @@ mod leave_out_tests {
         let parsed = parse_bad_keys(&text, fp);
         assert!(parsed.contains("pipe-a"));
         assert!(!parsed.contains("pipe-b"));
+
+        // Where nobody asks for a pipeline, one strike is enough.
+        let once = strike_line("pipe-c", fp, "compute 01");
+        let old = strike_line("pipe-d", "otherfp", "compute 02");
+        let struck = super::amd_guard::parse_struck(&format!("{text}{once}\n{old}\n# strike pipe-e"), fp);
+        assert_eq!(struck, std::collections::HashSet::from(["pipe-a".to_owned(), "pipe-c".to_owned()]));
     }
 
     #[test]
@@ -16006,6 +16442,58 @@ quad short
             HOLD_MESH_WARM_BUDGET_NS + 50_000_000,
             HOLD_MESH_WARM_BUDGET_NS
         ));
+    }
+
+    /// About 480 pipelines of 0.4 ms: a rest at least every 5 ms, and no
+    /// rest behind each of the many that cost next to nothing.
+    #[test]
+    fn entry_binds_rests_by_time_worked() {
+        use super::EntryBindsPace;
+        let mut pace = EntryBindsPace::default();
+        let rests = (0..480).filter(|_| pace.rests(400_000)).count();
+        assert_eq!(rests, 48);
+        assert_eq!((0..480).filter(|_| pace.rests(2_000)).count(), 0);
+        assert!(pace.rests(10_000_000), "one slow bind alone");
+        assert!(!pace.rests(3_999_999));
+        assert!(pace.rests(1));
+    }
+
+    #[test]
+    fn entry_binds_partitions_overflow_and_honors_stop_reasons() {
+        use super::{
+            EarlyMeshStop, HOLD_MESH_WARM_BUDGET_NS, early_mesh_stop_reason,
+            partition_early_mesh_candidates,
+        };
+        let (kept, dropped) = partition_early_mesh_candidates(
+            vec![(40, "late"), (5, "first"), (12, "second"), (99, "overflow")],
+            2,
+        );
+        assert_eq!(kept, vec!["first", "second"]);
+        assert_eq!(dropped, vec!["late", "overflow"]);
+        let (empty, all_dropped) = partition_early_mesh_candidates(vec![(1, "x")], 0);
+        assert!(empty.is_empty());
+        assert_eq!(all_dropped, vec!["x"]);
+
+        assert_eq!(
+            early_mesh_stop_reason(true, false, false, 0, HOLD_MESH_WARM_BUDGET_NS),
+            EarlyMeshStop::Continue
+        );
+        assert_eq!(
+            early_mesh_stop_reason(true, true, false, 0, HOLD_MESH_WARM_BUDGET_NS),
+            EarlyMeshStop::World
+        );
+        assert_eq!(
+            early_mesh_stop_reason(true, false, true, 0, HOLD_MESH_WARM_BUDGET_NS),
+            EarlyMeshStop::Shutdown
+        );
+        assert_eq!(
+            early_mesh_stop_reason(false, true, true, 0, HOLD_MESH_WARM_BUDGET_NS),
+            EarlyMeshStop::Continue
+        );
+        assert_eq!(
+            early_mesh_stop_reason(true, false, false, HOLD_MESH_WARM_BUDGET_NS, HOLD_MESH_WARM_BUDGET_NS),
+            EarlyMeshStop::Budget
+        );
     }
 
     #[test]
@@ -16855,7 +17343,8 @@ mod lru_tests {
             hash: name.to_owned(),
             hash_u64: u64::from_str_radix(name, 16).unwrap_or(0),
             cull,
-            container: Vec::new(),
+            index_user: OnceLock::new(),
+            container: super::super::catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -16963,6 +17452,36 @@ mod lru_tests {
             left_out_from(&ordinary, &[], false, true, false),
             Some("AMD leave-out workaround (XIAOHU_AMD_LEAVE_OUT=0 keeps it)")
         );
+    }
+
+    #[test]
+    fn amd_glass_prepass_is_kept_under_wine_and_skipped_only_on_native_windows_amd() {
+        assert!(amd_glass_left_out_for(false, true, false, true));
+        assert!(!amd_glass_left_out_for(false, true, true, true));
+        assert!(!amd_glass_left_out_for(true, true, false, true));
+        assert!(!amd_glass_left_out_for(false, false, false, true));
+        assert!(!amd_glass_left_out_for(false, true, false, false));
+    }
+
+    #[test]
+    fn intel_ram_worker_cap_bounds_uma_and_system_memory_tiers() {
+        assert_eq!(intel_ram_worker_cap(Some(16), true), 2);
+        assert_eq!(intel_ram_worker_cap(Some(32), true), 2);
+        assert_eq!(intel_ram_worker_cap(None, true), 2);
+        assert_eq!(intel_ram_worker_cap(Some(16), false), 3);
+        assert_eq!(intel_ram_worker_cap(Some(24), false), 4);
+        assert_eq!(intel_ram_worker_cap(Some(32), false), 6);
+        assert_eq!(intel_ram_worker_cap(None, false), 6);
+
+        // Live pool bounding keeps bg + urgent <= cap across all tiers.
+        assert_eq!(bound_intel_parallel_pool(2, 4, 2), (1, 1));
+        assert_eq!(bound_intel_parallel_pool(3, 2, 3), (2, 1));
+        // The launcher asks for 4 by name on a PC with 16 GB: three in all, not six.
+        assert_eq!(bound_intel_parallel_pool(4, 2, intel_ram_worker_cap(Some(15), false)), (2, 1));
+        assert_eq!(bound_intel_parallel_pool(4, 4, 4), (2, 2));
+        assert_eq!(bound_intel_parallel_pool(6, 4, 6), (4, 2));
+        assert_eq!(bound_intel_parallel_pool(1, 0, 1), (1, 0));
+        assert_eq!(bound_intel_parallel_pool(2, 0, 6), (2, 0));
     }
 
     #[test]

@@ -294,14 +294,23 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         return;
     };
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-    let noted = noted.get_or_insert_with(Noted::default);
-    if noted.keys.insert(key16) {
+    note_in(noted.get_or_insert_with(Noted::default), key16, record, shaders);
+}
+
+fn note_in(noted: &mut Noted, key16: [u8; 16], record: &Record, shaders: &[Arc<Shader>]) {
+    let new = noted.keys.insert(key16);
+    if new {
         noted.fresh.push((key16, record.body()));
+    }
+    // A listed creation whose container the store lacks (the store was damaged
+    // or removed) could be made ahead by no later start: it is stored again.
+    // Only once the store has been read: before, every container would be.
+    if new || noted.seeded_shaders {
         for s in shaders {
             if let Some(sh) = parse_shader_hash(&s.hash)
                 && noted.shaders.insert(sh)
             {
-                noted.fresh_shaders.push((sh, s.container.clone()));
+                noted.fresh_shaders.push((sh, s.container.to_vec()));
             }
         }
     }
@@ -929,22 +938,25 @@ pub(crate) fn list_bytes() -> Vec<u8> {
 /// otherwise. A mapping is of the whole file; the caller cuts it at the
 /// valid length its scan finds ([`super::catalog::Catalog::cut`]).
 pub(crate) fn list_catalog() -> super::catalog::Catalog {
-    catalog_in(FILE, list_bytes, |bytes| bytes.len() as u64)
+    catalog_in(FILE, list_bytes, super::catalog::mmap_enabled(), |bytes| bytes.len() as u64)
 }
 
 /// [`container_bytes`] for the start's listing, as [`list_catalog`]; cut at
-/// the last whole container at open.
+/// the last whole container at open. Mapped also where it is to stay so
+/// (`super::catalog::containers_stay_mapped`).
 pub(crate) fn container_catalog() -> super::catalog::Catalog {
-    catalog_in(SHADERS_FILE, container_bytes, |bytes| scan_shader_entries(bytes).1)
+    let mmap = super::catalog::mmap_enabled() || super::catalog::containers_stay_mapped();
+    catalog_in(SHADERS_FILE, container_bytes, mmap, |bytes| scan_shader_entries(bytes).1)
 }
 
 fn catalog_in(
     file: &str,
     copy: fn() -> Vec<u8>,
+    mmap: bool,
     valid_len: impl Fn(&[u8]) -> u64,
 ) -> super::catalog::Catalog {
     use super::catalog::Catalog;
-    if !super::catalog::mmap_enabled() {
+    if !mmap {
         return Catalog::from_vec(copy());
     }
     let Some(dir) = super::blobs::dir() else {
@@ -1916,6 +1928,31 @@ mod tests {
     }
 
     #[test]
+    fn a_container_the_store_lost_is_stored_again() {
+        let key = [7u8; 16];
+        let (kept, lost) = (
+            super::super::shader("vertex", b"synthetic container the store has"),
+            super::super::shader("pixel", b"synthetic container the store lost"),
+        );
+        let shaders = [Arc::clone(&kept), Arc::clone(&lost)];
+        let hash = |s: &Shader| parse_shader_hash(&s.hash).unwrap();
+        let mut noted = Noted { keys: HashSet::from([key]), ..Noted::default() };
+
+        // The store not read yet: nothing says one is lost.
+        note_in(&mut noted, key, &Record::new(false), &shaders);
+        assert!(noted.fresh.is_empty() && noted.fresh_shaders.is_empty());
+
+        noted.shaders = HashSet::from([hash(&kept)]);
+        noted.seeded_shaders = true;
+        for _ in 0..2 {
+            note_in(&mut noted, key, &Record::new(false), &shaders);
+        }
+        assert!(noted.fresh.is_empty(), "the creation itself is listed already");
+        let again: Vec<u64> = noted.fresh_shaders.iter().map(|(h, _)| *h).collect();
+        assert_eq!(again, [hash(&lost)]);
+    }
+
+    #[test]
     fn test_dirs_made_at_once_on_many_threads_are_all_different() {
         const THREADS: usize = 16;
         for _ in 0..50 {
@@ -2358,13 +2395,13 @@ mod tests {
             let scratch = DrawnTestDir::new();
             let dir = &scratch.0;
             let path = dir.join(SHADERS_FILE);
-            let whole = append(&path, 0, SHADERS_TAG, &[(hash_a, a.container.clone())]).unwrap();
+            let whole = append(&path, 0, SHADERS_TAG, &[(hash_a, a.container.to_vec())]).unwrap();
             let seeded_raw = std::fs::read(&path).unwrap();
             let fp = FileFingerprint::from_bytes(&seeded_raw);
             assert!(fp.matches_at(&path, whole), "mode={mode}: untouched seed matches");
 
             let replaced_path = dir.join("staged.bin");
-            let replaced_whole = append(&replaced_path, 0, SHADERS_TAG, &[(hash_b, b.container.clone())]).unwrap();
+            let replaced_whole = append(&replaced_path, 0, SHADERS_TAG, &[(hash_b, b.container.to_vec())]).unwrap();
             let replaced = std::fs::read(&replaced_path).unwrap();
             let _ = std::fs::remove_file(&replaced_path);
             assert_eq!(replaced.len(), seeded_raw.len());
@@ -2395,13 +2432,13 @@ mod tests {
 
             let noted = Mutex::new(Some(Noted::default()));
             seed_shaders_in(&noted, HashSet::from([hash_a]), whole, fp, false);
-            noted.lock().unwrap().as_mut().unwrap().fresh_shaders.push((hash_a, a.container.clone()));
+            noted.lock().unwrap().as_mut().unwrap().fresh_shaders.push((hash_a, a.container.to_vec()));
             let mut disk = None;
             assert!(matches!(save_to(dir, &mut disk, &noted), Some(Ok((0, 0)))), "mode={mode}");
 
             let mut stored = Vec::new();
             visit_shaders(&std::fs::read(&path).unwrap(), |_, body| stored.push(body.to_vec()));
-            assert_eq!(stored, [b.container.clone(), a.container.clone()], "mode={mode}: A written again");
+            assert_eq!(stored, [b.container.to_vec(), a.container.to_vec()], "mode={mode}: A written again");
         }
     }
 

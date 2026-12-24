@@ -11,7 +11,7 @@ param(
 )
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$bin = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'amd-sdk\FidelityFX\bin' }
+$bin = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'amd-sdk\FidelityFX\bin' }
 $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$Tag/Kits/FidelityFX"
 # What the game loads, and the SHA-256 of the copies tested (FidelityFX SDK v2.4.0).
 $files = [ordered]@{
@@ -23,11 +23,20 @@ $files = [ordered]@{
 function Get-File([string]$Url, [string]$To) {
     New-Item -ItemType Directory -Force (Split-Path $To) | Out-Null
     $part = "$To.part"
+    # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
+    $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
-    } else {
-        Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
+        $got = $LASTEXITCODE -eq 0
+    }
+    if (-not $got) {
+        try {
+            $web = New-Object Net.WebClient
+            $web.Headers['User-Agent'] = 'Xiaohu-Launcher'
+            if ($web.Proxy) { $web.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
+            $web.DownloadFile($Url, $part)
+        }
+        catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $Url ($($_.Exception.Message))" }
     }
     $part
 }
@@ -36,23 +45,23 @@ Write-Host "AMD FSR 3 / FSR 4 frame generation and FSR 3.1 / FSR 4 upscaler (Fid
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in $files.Keys) {
     $to = Join-Path $bin $name
-    if ((Test-Path $to) -and (Get-FileHash $to -Algorithm SHA256).Hash -eq $files[$name]) {
+    if ((Test-Path -LiteralPath $to) -and (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash -eq $files[$name]) {
         Write-Host "  $name already there"
         continue
     }
     $part = Get-File "$base/signedbin/$name" $to
-    $hash = (Get-FileHash $part -Algorithm SHA256).Hash
+    $hash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash
     if ($hash -ne $files[$name]) {
-        Remove-Item $part -Force
+        Remove-Item -LiteralPath $part -Force
         throw "$name is not the file this build was tested with (SHA-256 $hash); not kept"
     }
-    Move-Item $part $to -Force
-    $len = (Get-Item $to).Length
+    Move-Item -LiteralPath $part -Destination $to -Force
+    $len = (Get-Item -LiteralPath $to).Length
     Write-Host ("  {0}  {1}" -f $name, $(if ($len -ge 1MB) { '{0:N1} MB' -f ($len / 1MB) } else { '{0:N0} KB' -f ($len / 1KB) }))
 }
 try {
     $lic = Get-File "$base/docs/license.md" (Join-Path $bin 'amd-fidelityfx-license.md')
-    Move-Item $lic (Join-Path $bin 'amd-fidelityfx-license.md') -Force
+    Move-Item -LiteralPath $lic -Destination (Join-Path $bin 'amd-fidelityfx-license.md') -Force
     Write-Host "  licence: $(Join-Path $bin 'amd-fidelityfx-license.md')"
 } catch { Write-Host "  (AMD's licence text could not be fetched: $($_.Exception.Message))" }
 Write-Host ''

@@ -29,6 +29,9 @@ use crate::ir::{Exit, Inst, Program, Reg, Value};
 /// not told from one that does not end, and keeps the limit.
 const FOLLOWED: u32 = 1 << 20;
 
+/// The most words a mask of 32 bits names ([`Counted::walks_masked_words`]).
+pub(super) const MASK_WORDS: u32 = 32;
+
 #[derive(Clone, Copy)]
 enum Rel {
     Eq,
@@ -126,6 +129,21 @@ fn stepped(inst: &Inst) -> Option<(Value, u32)> {
     (step != 0).then_some((*from, step))
 }
 
+/// The scalar `inst` makes when it is `name` of the one scalar `from` and the constant `k`,
+/// which stands at source `at` (either where `None`).
+fn with_constant(inst: &Inst, name: &str, from: Value, k: u32, at: Option<usize>) -> Option<Value> {
+    if inst.name() != name {
+        return None;
+    }
+    let Fields::Sop { src, .. } = &inst.fields else { return None };
+    let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
+    let place = src.iter().position(|&op| immediate(op) == Some(k))?;
+    if *v != from || at.is_some_and(|at| at != place) {
+        return None;
+    }
+    inst.writes.iter().find(|w| matches!(w.0, Reg::S(_))).map(|w| w.1)
+}
+
 /// A program's values by the instruction that makes each.
 pub(super) struct Counted<'a> {
     p: &'a Program,
@@ -186,6 +204,28 @@ impl<'a> Counted<'a> {
             ("s_movk_i32", [], Some(k)) => Some(*k as i16 as i32 as u32),
             _ => None,
         }
+    }
+
+    /// Whether the loop at `header` walks the words of a list of bits that a mask of 32 bits
+    /// stands ahead of (a light cell of the title: 13 dwords, the mask and 12 words). Each pass
+    /// takes the word's number `w`, one for all lanes, tests bit `w & 31` of each lane's mask
+    /// before it reads the word, and goes on with `w + 1`; the last number is data. More than
+    /// [`MASK_WORDS`] passes only test the same bits of the mask again.
+    pub(super) fn walks_masked_words(&self, header: usize) -> bool {
+        let insts = &self.p.blocks[header].insts;
+        let made = |name: &str, from: Value, k: u32, at: Option<usize>| {
+            insts.iter().find_map(|i| with_constant(i, name, from, k, at))
+        };
+        insts
+            .iter()
+            .filter(|i| i.name() == "v_readfirstlane_b32")
+            .filter_map(|i| i.writes.first())
+            .any(|&(_, w)| {
+                let bit = made("s_and_b32", w, 31, None).and_then(|low| made("s_lshl_b32", low, 1, Some(0)));
+                bit.is_some_and(|bit| {
+                    insts.iter().any(|i| i.name() == "v_and_b32" && i.reads.iter().any(|r| r.1 == bit))
+                }) && self.p.blocks.iter().flat_map(|b| &b.insts).any(|i| stepped(i) == Some((w, 1)))
+            })
     }
 
     fn counter_bounds(&self, header: usize, at: usize, tested: Value) -> Option<(u32, u32, u32)> {
@@ -627,6 +667,46 @@ mod tests {
             }
         }
         None
+    }
+
+    /// Whether the one loop of `words` that reads a first lane walks masked words.
+    fn walks(words: &[u32]) -> bool {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, false, 8).expect("valid GFX10 test program");
+        let header = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == "v_readfirstlane_b32"))
+            .expect("the loop's first block");
+        Counted::new(&p).walks_masked_words(header)
+    }
+
+    #[test]
+    fn a_light_cells_words_are_told_by_the_mask_bit_of_the_words_own_number() {
+        let walk = [
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0x7E02_020A, // v_mov_b32 v1, s10
+            0x7E16_0501, // v_readfirstlane_b32 s11, v1       (header: the word's number)
+            0x870C_9F0B, // s_and_b32 s12, s11, 31
+            0x8F0C_0C81, // s_lshl_b32 s12, 1, s12
+            0x3604_000C, // v_and_b32 v2, s12, v0             (its bit of the cell's mask)
+            0x810D_810B, // s_add_i32 s13, s11, 1
+            0x7E02_020D, // v_mov_b32 v1, s13
+            0xBF06_0E0B, // s_cmp_eq_u32 s11, s14             (the last word: data)
+            0xBF84_FFF8, // s_cbranch_scc0 -8 (target = 2)
+            0xBF81_0000, // s_endpgm
+        ];
+        assert!(walks(&walk));
+        // A mask of 64 bits, a step of two words, or a bit of something else: not capped.
+        let mut other = walk;
+        other[3] = 0x870C_BF0B; // s_and_b32 s12, s11, 63
+        assert!(!walks(&other));
+        let mut other = walk;
+        other[6] = 0x810D_820B; // s_add_i32 s13, s11, 2
+        assert!(!walks(&other));
+        let mut other = walk;
+        other[3] = 0x870C_9F0E; // s_and_b32 s12, s14, 31
+        assert!(!walks(&other));
     }
 
     #[test]

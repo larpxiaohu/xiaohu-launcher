@@ -416,7 +416,7 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-fn logical_cpus() -> u32 {
+pub(crate) fn logical_cpus() -> u32 {
     static CPUS: OnceLock<u32> = OnceLock::new();
     *CPUS.get_or_init(|| {
         std::thread::available_parallelism()
@@ -425,7 +425,7 @@ fn logical_cpus() -> u32 {
     })
 }
 
-fn sample_cpu_times() -> Option<CpuTimesSample> {
+pub(crate) fn sample_cpu_times() -> Option<CpuTimesSample> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetProcessTimes, GetSystemTimes,

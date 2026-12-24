@@ -803,6 +803,186 @@ fn no_upload_memory() {
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
 
+/// Announced title ranges `[from, to)` that found no upload memory. The title
+/// announces bytes once: an announcement given up leaves the card with what it
+/// had there before (draw records of an earlier frame) until the title happens
+/// to write that memory again. So they are kept and announced again by the next
+/// submission ([`take_for_send`]), with the bytes as they are then, which are
+/// what the console's card would read.
+struct Owed {
+    any: AtomicBool,
+    /// How often something was added: a refusal, as [`Owed::pay`] sees it.
+    adds: AtomicU64,
+    ranges: Mutex<Vec<(usize, usize)>>,
+}
+
+static OWED: Owed = Owed::new();
+/// What was still owed when a taker of the queued copies ([`take_for_send`])
+/// began: it goes through the reserve (`crate::upload_reserve`) behind the
+/// submission's copies and ahead of its lists ([`pay_from_reserve`]).
+static DUE: Owed = Owed::new();
+
+/// The most of an owed range announced at once: a piece an arena in use can
+/// hold, where the whole might ask for a buffer of its own again.
+const OWED_PIECE: usize = 1 << 20;
+
+impl Owed {
+    const fn new() -> Self {
+        Self { any: AtomicBool::new(false), adds: AtomicU64::new(0), ranges: Mutex::new(Vec::new()) }
+    }
+
+    fn is_any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
+    /// Keeps `more`, joined with what is kept where they meet.
+    fn add(&self, more: impl IntoIterator<Item = (usize, usize)>) {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+        ranges.sort_unstable();
+        ranges.dedup_by(|next, last| {
+            let meet = next.0 <= last.1;
+            if meet {
+                last.1 = last.1.max(next.1);
+            }
+            meet
+        });
+        self.any.store(!ranges.is_empty(), Ordering::Release);
+        self.adds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// What is kept, no longer kept here.
+    fn take_all(&self) -> Vec<(usize, usize)> {
+        let mut ranges = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        self.any.store(false, Ordering::Release);
+        std::mem::take(&mut *ranges)
+    }
+
+    /// Announces what is kept with `announce` (address, bytes), piece by piece
+    /// and with no lock of this held. What is refused again comes back by
+    /// [`Owed::add`]. After that, pieces as long or longer stay kept without
+    /// asking: each ask is an allocation the host refuses, made under the
+    /// submission lock, and there can be thousands of ranges. Shorter ones may
+    /// still fit what is left of an arena.
+    fn pay(&self, mut announce: impl FnMut(usize, usize)) {
+        if !self.is_any() {
+            return;
+        }
+        let due = self.take_all();
+        let mut refused = usize::MAX;
+        let mut kept: Vec<(usize, usize)> = Vec::new();
+        for (from, to) in due {
+            for at in (from..to).step_by(OWED_PIECE) {
+                let len = OWED_PIECE.min(to - at);
+                if len >= refused {
+                    kept.push((at, at + len));
+                    continue;
+                }
+                let adds = self.adds.load(Ordering::Relaxed);
+                announce(at, len);
+                // (Another thread's refusal meanwhile counts too: memory is short.)
+                if self.adds.load(Ordering::Relaxed) != adds {
+                    refused = len;
+                }
+            }
+        }
+        if !kept.is_empty() {
+            self.add(kept);
+        }
+    }
+}
+
+/// No upload memory for these announced ranges now: they go up with a later
+/// submission ([`Owed`]).
+fn owe(ranges: impl IntoIterator<Item = (usize, usize)>) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            "the fed graphics heap: no upload memory for an announcement; it goes up with a later submission (said once)"
+        )
+    });
+    OWED.add(ranges);
+}
+
+/// Announces what is owed ([`Owed`]) again; whether some of it still found no
+/// upload memory.
+pub(crate) fn pay_owed() -> bool {
+    OWED.pay(|at, len| written(at, len, Event::Layer));
+    OWED.is_any()
+}
+
+/// Whether bytes are owed now, those due included.
+pub(crate) fn owes() -> bool {
+    OWED.is_any() || DUE.is_any()
+}
+
+/// Whether [`pay_from_reserve`] has something to send.
+pub(crate) fn is_due() -> bool {
+    DUE.is_any()
+}
+
+/// Sends what is due through the reserve, under the submission lock and behind
+/// the copies the submission took: the bytes are read here, so they are as new
+/// as any of those.
+pub(crate) fn pay_from_reserve(rounds: &mut crate::upload_reserve::Rounds<'_>) {
+    for (mut at, to) in DUE.take_all() {
+        while at < to {
+            // (Before the feed's lock: a full reserve is sent and waited for.)
+            let room = rounds.room((to - at).min(OWED_PIECE));
+            let end = at + room.len;
+            #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
+            let mut feed = feed();
+            let Some((start, stop, card)) = feed.heap.as_ref().map(|h| (h.start, h.end, h.shadow.buffer.clone()))
+            else {
+                return;
+            };
+            // With the check: into the model as well.
+            #[cfg(feature = "diagnostics")]
+            {
+                let pieces: Vec<(usize, usize)> =
+                    outside(at.max(start), end.min(stop), &feed.cards_own).into_iter().collect();
+                if let Some(model) = &mut feed.model {
+                    for (a, b) in pieces {
+                        take(a, model[a - start..b - start].as_mut_ptr(), b - a);
+                    }
+                }
+            }
+            into_room(rounds, &room, (start, stop), &card, at, end, &feed.cards_own);
+            drop(feed);
+            at = end;
+        }
+    }
+}
+
+/// Title bytes `[at, end)` but those of `skip` into `room`, and their copies to
+/// `card`, the copy of the heap `[start, stop)`. An announcement is owed as the
+/// title made it ([`owe`]) and can reach past either end of the heap: it is cut
+/// to it here, as [`written`] does. A copy past the end of `card` would remove
+/// the device.
+fn into_room(
+    rounds: &mut crate::upload_reserve::Rounds<'_>,
+    room: &crate::upload_reserve::Room,
+    (start, stop): (usize, usize),
+    card: &ID3D12Resource,
+    at: usize,
+    end: usize,
+    skip: &[(usize, usize)],
+) {
+    assert!(end - at <= room.len);
+    for (a, b) in outside(at.max(start), end.min(stop), skip) {
+        // SAFETY: `room.data` maps `room.len` bytes, and `[a, b)` lies in `[at, end)`.
+        take(a, unsafe { room.data.add(a - at) }, b - a);
+        rounds.push(crate::host::CopyUp {
+            class: CopyClass::Heap,
+            to: card.clone(),
+            from: room.buffer.clone(),
+            offset: room.offset + (a - at) as u64,
+            at: (a - start) as u64,
+            len: (b - a) as u64,
+        });
+    }
+}
+
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
 /// announcement is then either before it, and inside it, or after it, and
@@ -1488,14 +1668,61 @@ pub fn written(address: usize, len: usize, event: Event) {
             try_heap_early();
             return;
         };
-        match want.make() {
+        match want.make_or_owe() {
             Some(m) => made = Some(m),
             None => {
-                no_upload_memory();
+                owe([(a, end)]);
                 return;
             }
         }
         at = a;
+    }
+}
+
+/// Test only (`XIAOHU_TEST_STALE_PAGES`): `word` over the card's copy of
+/// `[address, address + len)`, in this announcement's place among the
+/// others. Title memory is neither read nor written.
+pub fn test_stale_bytes(address: usize, len: usize, word: u32) {
+    if !on() || mapped_base().is_some() {
+        return;
+    }
+    let mut made: Option<Made> = None;
+    loop {
+        let mut feed = feed();
+        let Some(heap) = &feed.heap else {
+            return;
+        };
+        let start = heap.start;
+        let (from, to) = (address.max(start), address.saturating_add(len).min(heap.end));
+        if from >= to {
+            return;
+        }
+        let want = match feed.staging.cut_from((to - from) as u64, &mut made) {
+            Ok(Piece { buffer, offset, data, arena }) => {
+                for i in 0..(to - from) / size_of::<u32>() {
+                    // SAFETY: `data` is mapped upload memory of `to - from`
+                    // bytes, this piece's own.
+                    unsafe { data.cast::<u32>().add(i).write_unaligned(word) };
+                }
+                // The check holds what went up against title memory.
+                #[cfg(feature = "diagnostics")]
+                if let Some(model) = &mut feed.model {
+                    for four in model[from - start..to - start].chunks_exact_mut(size_of::<u32>()) {
+                        four.copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+                feed.push_queued(Some(buffer), offset, arena, (from - start) as u64, (to - from) as u64);
+                drop(feed);
+                return;
+            }
+            Err(want) => want,
+        };
+        drop(feed);
+        made = want.make();
+        if made.is_none() {
+            no_upload_memory();
+            return;
+        }
     }
 }
 
@@ -1793,10 +2020,11 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
             IN_FLIGHT.finish(slot_idx, slot_gen);
         }
         if let Some((want, next_idx, next_at)) = wanted {
-            match want.make() {
+            match want.make_or_owe() {
                 Some(m) => made = Some(m),
                 None => {
-                    no_upload_memory();
+                    // This range from where it stood, and those behind it.
+                    owe(std::iter::once((next_at, buf[next_idx].1)).chain(buf[next_idx + 1..m].iter().copied()));
                     return;
                 }
             }
@@ -2912,7 +3140,7 @@ fn lie_line(frames: f64) {
 pub(crate) fn queued() -> bool {
     // The lanes first: a hand-over marks the feed before it clears its lane, so
     // one that lands between the two reads is seen in the feed.
-    let some = lanes::any_dirty() || QUEUED.load(Ordering::Acquire);
+    let some = lanes::any_dirty() || QUEUED.load(Ordering::Acquire) || OWED.is_any();
     if !some {
         lanes::note_missed();
     }
@@ -2942,7 +3170,19 @@ static LAST_QUEUED_CAP: AtomicUsize = AtomicUsize::new(256);
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+///
+/// What is announced while this runs is left for the next taker
+/// (`lanes::cut`), so that older bytes never go up after newer ones.
 pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
+    // Before the cut: what is owed was announced long ago, but takes its place
+    // in the order only here. Behind the cut it would be held back again.
+    // Refused again: it goes through the reserve, behind these copies. Taken
+    // ahead of the cut too: what is owed after it may be newer than a copy of
+    // the same bytes that is held back.
+    if pay_owed() && crate::upload_reserve::is_ready() {
+        DUE.add(OWED.take_all());
+    }
+    let cut = lanes::cut();
     lanes::drain_all_into_feed(false);
     let mut slot_wait = [(0usize, 0u64); IN_FLIGHT_SLOTS];
     let fresh = if heap_event_batch() {
@@ -2953,13 +3193,24 @@ pub(crate) fn take_for_send(number: u64) -> Option<TakenFeed> {
     let (mut queued, has_tls, arenas, to, snapshots, active_n) = {
         let mut feed = feed();
         lanes::note_missed();
-        QUEUED_BYTES.store(0, Ordering::Relaxed);
-        QUEUED.store(false, Ordering::Release);
         let has_tls = std::mem::take(&mut feed.has_tls_entries);
         if feed.queued.is_empty() {
+            QUEUED_BYTES.store(0, Ordering::Relaxed);
+            QUEUED.store(false, Ordering::Release);
             return None;
         }
-        let queued = std::mem::replace(&mut feed.queued, fresh);
+        let mut queued = std::mem::replace(&mut feed.queued, fresh);
+        let later = cut.map_or_else(Vec::new, |cut| lanes::hold_back(&mut queued, cut));
+        QUEUED_BYTES.store(later.iter().map(|q| q.len).sum(), Ordering::Relaxed);
+        QUEUED.store(!later.is_empty(), Ordering::Release);
+        if !later.is_empty() {
+            lanes::note_held_back(later.len());
+            feed.has_tls_entries = has_tls;
+            feed.queued.extend(later);
+        }
+        if queued.is_empty() {
+            return None;
+        }
         if heap_event_batch() {
             LAST_QUEUED_CAP.store(queued.len().next_power_of_two().clamp(64, 8192), Ordering::Relaxed);
         }
@@ -3391,6 +3642,105 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn owed_announcements_are_made_again_until_there_is_memory() {
+        let owed = Owed::new();
+        assert!(!owed.is_any());
+        owed.add([(0x5000, 0x6000), (0x1000, 0x2000), (0x3000, 0x3000)]);
+        owed.add([(0x1800, 0x2800)]);
+        assert!(owed.is_any());
+        let mut told = Vec::new();
+        owed.pay(|at, len| told.push((at, len)));
+        assert_eq!(told, [(0x1000, 0x1800), (0x5000, 0x1000)]);
+        assert!(!owed.is_any(), "each once");
+        owed.pay(|_, _| panic!("nothing is owed"));
+
+        // Refused again: owed again.
+        owed.add([(0x1000, 0x2000)]);
+        owed.pay(|at, len| owed.add([(at, at + len)]));
+        assert!(owed.is_any());
+
+        // After a refusal only shorter pieces are asked for; the rest stays owed.
+        let owed = Owed::new();
+        owed.add([(0x10000, 0x20000), (0x30000, 0x40000), (0x50000, 0x50100), (0x60000, 0x60100)]);
+        let mut asked = Vec::new();
+        owed.pay(|at, len| {
+            asked.push(at);
+            if len > 0x100 {
+                owed.add([(at, at + len)]);
+            }
+        });
+        assert_eq!(asked, [0x10000, 0x50000, 0x60000]);
+        let mut told = Vec::new();
+        owed.pay(|at, len| told.push((at, len)));
+        assert_eq!(told, [(0x10000, 0x10000), (0x30000, 0x10000)]);
+
+        // Handed over whole, in order.
+        let owed = Owed::new();
+        owed.add([(0x3000, 0x4000), (0x1000, 0x2000)]);
+        assert_eq!(owed.take_all(), [(0x1000, 0x2000), (0x3000, 0x4000)]);
+        assert!(!owed.is_any() && owed.take_all().is_empty());
+
+        // A long range in pieces that an arena in use can hold.
+        let owed = Owed::new();
+        owed.add([(0, 2 * OWED_PIECE + 5)]);
+        let mut told = Vec::new();
+        owed.pay(|at, len| told.push((at, len)));
+        assert_eq!(told, [(0, OWED_PIECE), (OWED_PIECE, OWED_PIECE), (2 * OWED_PIECE, 5)]);
+    }
+
+    #[test]
+    fn the_reserve_leaves_the_cards_own_bytes_alone() {
+        use crate::host::pix_test_support::mock_resource;
+        let title: Vec<u8> = (0..200u8).collect();
+        let heap = title.as_ptr() as usize;
+        let mut memory = vec![0xEEu8; 128];
+        let data = memory.as_mut_ptr();
+        let card = mock_resource();
+        let mut sent: Vec<(u64, u64, u64)> = Vec::new();
+        let mut send = |copies: Vec<crate::host::CopyUp>| {
+            sent.extend(copies.iter().map(|c| (c.offset, c.at, c.len)));
+        };
+        let mut rounds = crate::upload_reserve::Rounds::new(mock_resource(), data, 128, &mut send);
+        // `[100, 200)` of the heap is due; the card alone writes `[120, 140)`.
+        let room = rounds.room(100);
+        assert_eq!(room.len, 100);
+        into_room(&mut rounds, &room, (heap, heap + 200), &card, heap + 100, heap + 200, &[(heap + 120, heap + 140)]);
+        rounds.flush();
+        drop(rounds);
+        assert_eq!(sent, [(0, 100, 20), (40, 140, 60)]);
+        assert_eq!(memory[..20], title[100..120]);
+        assert_eq!(memory[40..100], title[140..200]);
+    }
+
+    #[test]
+    fn the_reserve_writes_nothing_past_the_ends_of_the_heap() {
+        use crate::host::pix_test_support::mock_resource;
+        let title: Vec<u8> = (0..200u8).collect();
+        let base = title.as_ptr() as usize;
+        let mut memory = vec![0xEEu8; 256];
+        let data = memory.as_mut_ptr();
+        let card = mock_resource();
+        let mut sent: Vec<(u64, u64, u64)> = Vec::new();
+        let mut send = |copies: Vec<crate::host::CopyUp>| {
+            sent.extend(copies.iter().map(|c| (c.offset, c.at, c.len)));
+        };
+        let mut rounds = crate::upload_reserve::Rounds::new(mock_resource(), data, 256, &mut send);
+        // The heap is `[50, 150)`; what is owed reaches past both its ends.
+        let heap = (base + 50, base + 150);
+        let room = rounds.room(200);
+        assert_eq!(room.len, 200);
+        into_room(&mut rounds, &room, heap, &card, base, base + 200, &[]);
+        // All of it behind the heap, and all of it ahead.
+        let room = rounds.room(40);
+        into_room(&mut rounds, &room, heap, &card, base + 150, base + 190, &[]);
+        into_room(&mut rounds, &room, heap, &card, base + 10, base + 50, &[]);
+        rounds.flush();
+        drop(rounds);
+        assert_eq!(sent, [(50, 0, 100)]);
+        assert_eq!(memory[50..150], title[50..150]);
     }
 
     #[test]

@@ -19,7 +19,15 @@
 //! (two minutes) no other place of the script asks this clock again either, so there is nothing
 //! it could compare. Should one ask within the lead, the log says so ([`Told`]).
 //!
-//! `watch` changes no answer and only says in the log what `short` would have done.
+//! `watch` changes no answer and only says in the log what `short` would have done, and `quick`
+//! before the scene.
+//!
+//! **`quick`** (never the default yet) does what `short` does and cuts two more waits of a fixed
+//! length. Right before the scene the same script stands still for 2,000 ms on a dark screen: it
+//! reads the clock ([`SETTLE_START`]) and asks nothing but the clock, once a frame, until they are
+//! over ([`SETTLE_CHECK`]). With a ready world it is told a clock past them ([`SETTLE_TOLD_MS`]).
+//! And the scene itself may end after [`QUICK_SHOWN_MS`], when its fade-in is over, not after
+//! [`SHOWN_MS`]. A drive that still reads keeps both at their full length.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -40,9 +48,19 @@ const FADE: u32 = 0x3CD_6350;
 const START: u32 = 0x1A_6530;
 const CHECKS: [u32; 2] = [0x1A_6542, 0x1A_65DF];
 const OVER: u32 = 0x1A_6170;
+/// The wait before the scene: the time is noted, then checked once a frame. The next time the
+/// script asks the clock is at [`START`], which is always told the true one.
+const SETTLE_START: u32 = 0x1A_6373;
+const SETTLE_CHECK: u32 = 0x1A_638D;
 
 /// The scene shows for at least this long, its fade-in of a second counted in.
 const SHOWN_MS: i32 = 2_000;
+/// The same with `quick`: the fade-in alone.
+const QUICK_SHOWN_MS: i32 = 1_000;
+/// The wait before the scene is over 2,000 ms after its start (traced: not at 1,991, at 2,001); told
+/// a little more, so that it does not matter whether the script asks for "more than" or "as much".
+const SETTLE_MS: i32 = 2_000;
+const SETTLE_TOLD_MS: i32 = SETTLE_MS + 50;
 /// So long after the start the script begins its fade-out (traced: between 6,995 and 7,015).
 const FADE_OUT_MS: i32 = 7_000;
 /// The signs of [`Ready`] have to hold for this long.
@@ -58,6 +76,37 @@ enum Mode {
     Keep = 0,
     Watch = 1,
     Short = 2,
+    Quick = 3,
+}
+
+impl Mode {
+    fn now() -> Mode {
+        match MODE.load(Relaxed) {
+            1 => Mode::Watch,
+            2 => Mode::Short,
+            3 => Mode::Quick,
+            _ => Mode::Keep,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Mode::Keep => "keep",
+            Mode::Watch => "watch",
+            Mode::Short => "short",
+            Mode::Quick => "quick",
+        }
+    }
+
+    /// Whether the scene's checks are told another time.
+    fn tells(self) -> bool {
+        matches!(self, Mode::Short | Mode::Quick)
+    }
+
+    /// The scene shows for at least this long.
+    fn shown_ms(self) -> i32 {
+        if self == Mode::Quick { QUICK_SHOWN_MS } else { SHOWN_MS }
+    }
 }
 
 fn parse(raw: &str) -> Option<Mode> {
@@ -65,6 +114,7 @@ fn parse(raw: &str) -> Option<Mode> {
         "keep" => Some(Mode::Keep),
         "watch" => Some(Mode::Watch),
         "" | "short" => Some(Mode::Short),
+        "quick" => Some(Mode::Quick),
         _ => None,
     }
 }
@@ -134,25 +184,74 @@ struct Found {
     reading_percent: u64,
 }
 
+/// The wait of a fixed length before the scene.
+struct Settle {
+    /// The script thread that waits.
+    thread: usize,
+    start_ms: i32,
+    ready: Ready,
+    /// The world was found ready after so long; what the check is told beyond the true time.
+    found: Option<(i32, i32)>,
+    /// The latest time the check was told, if it was not the true one.
+    told: Told,
+}
+
+impl Settle {
+    fn new(thread: usize, start_ms: i32) -> Settle {
+        Settle { thread, start_ms, ready: Ready::default(), found: None, told: Told(None) }
+    }
+
+    /// The check asks the time, once a frame. What it is told in place of `clock_ms`, if the world
+    /// is ready; the lead is given once and stays the same.
+    fn look(&mut self, clock_ms: i32, now_us: u64, state: LoadState) -> Option<i32> {
+        let waited_ms = clock_ms.wrapping_sub(self.start_ms);
+        if self.found.is_none()
+            && (0..SETTLE_MS).contains(&waited_ms)
+            && self.ready.look(now_us, state).is_ok()
+        {
+            self.found = Some((waited_ms, SETTLE_TOLD_MS - waited_ms));
+        }
+        self.found.map(|(_, lead_ms)| clock_ms.wrapping_add(lead_ms))
+    }
+
+    fn text(&self, mode: Mode) -> String {
+        let Some((after_ms, _)) = self.found else {
+            return format!(
+                "wait before the loading scene: its full 2 s (XIAOHU_LOAD_TIP={}): the world was not ready",
+                mode.word()
+            );
+        };
+        let (after, early) = (f64::from(after_ms) / 1000.0, f64::from(SETTLE_MS - after_ms) / 1000.0);
+        if mode == Mode::Quick {
+            format!("wait before the loading scene: over after {after:.1} s, {early:.1} s early (XIAOHU_LOAD_TIP=quick): the world was ready")
+        } else {
+            format!(
+                "wait before the loading scene: its full 2 s (XIAOHU_LOAD_TIP={}): `quick` would have ended it {early:.1} s earlier",
+                mode.word()
+            )
+        }
+    }
+}
+
 /// A scene being shown.
 struct Scene {
-    short: bool,
+    mode: Mode,
     /// The script thread that shows it.
     thread: usize,
     start_ms: i32,
     start_us: u64,
     ready: Ready,
     found: Option<Found>,
-    /// Frames from [`SHOWN_MS`] on in which the world was not ready, by [`Wait`].
+    /// Frames from [`Mode::shown_ms`] on in which the world was not ready, by [`Wait`].
     waits: [u32; WAITS.len()],
     /// The latest time the checks were told, if it was not the true one.
     told_ms: Option<i32>,
 }
 
 impl Scene {
-    fn new(short: bool, thread: usize, start_ms: i32, start_us: u64) -> Scene {
+    fn new(mode: Mode, thread: usize, start_ms: i32, start_us: u64) -> Scene {
         Scene {
-            short,
+            mode,
             thread,
             start_ms,
             start_us,
@@ -171,7 +270,8 @@ impl Scene {
         }
         let ready = self.ready.look(now_us, state);
         let after_us = now_us.saturating_sub(self.start_us);
-        if shown_ms < SHOWN_MS || after_us < SHOWN_MS as u64 * 1000 {
+        let least_ms = self.mode.shown_ms();
+        if shown_ms < least_ms || after_us < least_ms as u64 * 1000 {
             return;
         }
         match ready {
@@ -184,14 +284,14 @@ impl Scene {
 
     /// What a check is told in place of `clock_ms`; `None`: the true time.
     fn tell(&mut self, clock_ms: i32) -> Option<i32> {
-        let found = self.found.filter(|_| self.short)?;
+        let found = self.found.filter(|_| self.mode.tells())?;
         self.told_ms = Some(clock_ms.wrapping_add(found.lead_ms));
         self.told_ms
     }
 
     fn text(&self, now_us: u64) -> String {
         let shown = now_us.saturating_sub(self.start_us) as f64 / 1e6;
-        let mode = if self.short { "short" } else { "watch" };
+        let mode = self.mode.word();
         match self.found {
             Some(f) => {
                 let ready = format!(
@@ -201,7 +301,7 @@ impl Scene {
                     f.reading_percent
                 );
                 let lead = f64::from(f.lead_ms) / 1000.0;
-                if self.short {
+                if self.mode.tells() {
                     format!(
                         "loading scene: shown for {shown:.1} s, ended {lead:.1} s early (XIAOHU_LOAD_TIP={mode}): the \
                          world was {ready}"
@@ -220,7 +320,7 @@ impl Scene {
                 format!(
                     "loading scene: shown for {shown:.1} s, its full length (XIAOHU_LOAD_TIP={mode}): the world was not \
                      ready from {} s on: {}",
-                    SHOWN_MS / 1000,
+                    self.mode.shown_ms() / 1000,
                     if why.is_empty() { "no frame to look at".to_owned() } else { why.join(", ") }
                 )
             }
@@ -243,12 +343,13 @@ impl Told {
 
 #[derive(Default)]
 struct Watch {
+    settle: Option<Settle>,
     scene: Option<Scene>,
     told: Told,
 }
 
 static MODE: AtomicU8 = AtomicU8::new(Mode::Keep as u8);
-static WATCH: Mutex<Watch> = Mutex::new(Watch { scene: None, told: Told(None) });
+static WATCH: Mutex<Watch> = Mutex::new(Watch { settle: None, scene: None, told: Told(None) });
 
 fn now_us() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -266,14 +367,13 @@ pub(crate) fn answered(place: Place, thread: usize, answer: Option<u64>) -> Opti
     if place.script != SCRIPT {
         return None;
     }
-    let short = MODE.load(Relaxed) == Mode::Short as u8;
     let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());
-    step(&mut watch, short, place, thread, answer, now_us(), xiaohu_gpu::load_state)
+    step(&mut watch, Mode::now(), place, thread, answer, now_us(), xiaohu_gpu::load_state)
 }
 
 fn step(
     watch: &mut Watch,
-    short: bool,
+    mode: Mode,
     place: Place,
     thread: usize,
     answer: Option<u64>,
@@ -291,8 +391,19 @@ fn step(
     }
     // (The native gives a 32-bit number, widened with its sign.)
     let clock_ms = answer? as i32;
-    if place.at == START {
-        watch.scene = Some(Scene::new(short, thread, clock_ms, now_us));
+    if place.at == SETTLE_START && mode != Mode::Short {
+        watch.settle = Some(Settle::new(thread, clock_ms));
+    } else if place.at == SETTLE_CHECK
+        && let Some(settle) = watch.settle.as_mut().filter(|s| s.thread == thread)
+    {
+        let told = settle.look(clock_ms, now_us, state()).filter(|_| mode == Mode::Quick);
+        settle.told = Told(told);
+        return told.map(|told| i64::from(told) as u64);
+    } else if place.at == START {
+        if let Some(settle) = watch.settle.take_if(|s| s.thread == thread) {
+            tracing::info!("{}", settle.text(mode));
+        }
+        watch.scene = Some(Scene::new(mode, thread, clock_ms, now_us));
     } else if CHECKS.contains(&place.at)
         && let Some(scene) = watch.scene.as_mut().filter(|s| s.thread == thread)
     {
@@ -300,6 +411,15 @@ fn step(
             scene.look(clock_ms, now_us, state());
         }
         return scene.tell(clock_ms).map(|told| i64::from(told) as u64);
+    }
+    // (At START the wait before the scene is gone: that one is told the true time on purpose.)
+    let settle = watch.settle.as_mut().filter(|s| s.thread == thread);
+    if let Some(behind) = settle.and_then(|s| s.told.behind(clock_ms)) {
+        tracing::warn!(
+            at = format_args!("{:#x}", place.at),
+            behind_ms = behind,
+            "loading scene: its script asked the clock again before it had caught up with the shortened wait before it"
+        );
     }
     if let Some(behind) = watch.told.behind(clock_ms) {
         tracing::warn!(
@@ -318,7 +438,7 @@ pub(crate) fn asked(ini: Option<&str>, known_build: bool) -> bool {
     let raw = set("XIAOHU_LOAD_TIP").or_else(|| set("VICTORY_LOAD_TIP")).or_else(|| ini.map(str::to_owned));
     let raw = raw.unwrap_or_default();
     let mode = parse(&raw).unwrap_or_else(|| {
-        tracing::warn!("settings: load_tip={raw:?} is not keep or short, using short");
+        tracing::warn!("settings: load_tip={raw:?} is not keep, short or quick, using short");
         Mode::Short
     });
     if mode == Mode::Keep {
@@ -348,6 +468,10 @@ mod tests {
     /// Plays the script's loop as traced: fade-out from 7,000 ms, over from 7,967 ms on. Returns
     /// how long the scene truly took, what the head was told, and the watch.
     fn play(short: bool, state: impl Fn(i32) -> LoadState) -> (i32, Vec<i32>, Watch, String) {
+        play_as(if short { Mode::Short } else { Mode::Watch }, state)
+    }
+
+    fn play_as(short: Mode, state: impl Fn(i32) -> LoadState) -> (i32, Vec<i32>, Watch, String) {
         let mut watch = Watch::default();
         let at = |ms: i32| ms as u64 * 1000;
         let clock = |ms: i32| Some((BEGAN + ms) as u64);
@@ -445,7 +569,7 @@ mod tests {
         let mut watch = Watch::default();
         let clock = |ms: i32| Some((BEGAN + ms) as u64);
         let mut ask = |p: Place, thread, ms: i32| {
-            step(&mut watch, true, p, thread, clock(ms), ms as u64 * 1000, || IDLE)
+            step(&mut watch, Mode::Short, p, thread, clock(ms), ms as u64 * 1000, || IDLE)
         };
         // A check with no start seen.
         assert_eq!(ask(place(CLOCK, CHECKS[0]), 7, 0), None);
@@ -472,12 +596,90 @@ mod tests {
         assert_eq!(Told(Some(5)).behind(6), None);
     }
 
+    /// Plays the script's wait before the scene as traced: over at the first answer 2,000 ms after
+    /// the start, then the scene's start. Returns how long it truly took and the watch.
+    fn wait(mode: Mode, state: impl Fn(i32) -> LoadState) -> (i32, Watch, Option<String>) {
+        let mut watch = Watch::default();
+        let clock = |ms: i32| Some((BEGAN + ms) as u64);
+        let at = |ms: i32| ms as u64 * 1000;
+        assert_eq!(step(&mut watch, mode, place(CLOCK, SETTLE_START), 7, clock(0), at(0), || IDLE), None);
+        let mut ms = 0;
+        loop {
+            ms += FRAME_MS;
+            let told = step(&mut watch, mode, place(CLOCK, SETTLE_CHECK), 7, clock(ms), at(ms), || state(ms));
+            if told.map_or(ms, |t| t as i32 - BEGAN) >= 2_000 {
+                break;
+            }
+        }
+        let text = watch.settle.as_ref().map(|s| s.text(mode));
+        // The scene begins with the true time, whatever the wait was told, and nothing of it is left.
+        assert_eq!(step(&mut watch, mode, place(CLOCK, START), 7, clock(ms), at(ms), || unreachable!()), None);
+        assert_eq!(watch.scene.as_ref().unwrap().start_ms, BEGAN + ms);
+        assert!(watch.settle.is_none() && watch.told.0.is_none());
+        (ms, watch, text)
+    }
+
+    #[test]
+    fn quick_ends_the_wait_before_the_scene_once_the_world_is_ready() {
+        let (ms, _, text) = wait(Mode::Quick, |_| IDLE);
+        assert!((500..=540).contains(&ms), "{ms}");
+        assert!(text.unwrap().contains("s early (XIAOHU_LOAD_TIP=quick)"));
+        // Ready only after a second: half a quiet second later.
+        let (ms, ..) = wait(Mode::Quick, |ms| LoadState { pipelines: u64::from(ms < 1_000), ..IDLE });
+        assert!((1_490..=1_540).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn a_clock_asked_inside_the_shortened_wait_is_noticed() {
+        let mut watch = Watch::default();
+        let mut ask = |at: u32, ms: i32| {
+            step(&mut watch, Mode::Quick, place(CLOCK, at), 7, Some((BEGAN + ms) as u64), ms as u64 * 1000, || IDLE)
+        };
+        ask(SETTLE_START, 0);
+        for frame in 1..=40 {
+            ask(SETTLE_CHECK, frame * FRAME_MS);
+        }
+        // Another place of the script (seen in a player's log): the true time, and the log says so once.
+        let told = watch.settle.as_ref().unwrap().told.0.unwrap();
+        assert!(told > BEGAN + 40 * FRAME_MS + 1_000, "{told}");
+        let at = 41 * FRAME_MS;
+        let other = step(&mut watch, Mode::Quick, place(CLOCK, 0x19_E193), 7, Some((BEGAN + at) as u64), at as u64 * 1000, || unreachable!());
+        assert_eq!(other, None);
+        assert_eq!(watch.settle.as_ref().unwrap().told.0, None);
+    }
+
+    #[test]
+    fn the_wait_before_the_scene_keeps_its_length_otherwise() {
+        let busy = |ms: i32| LoadState { reading: true, reading_us: ms as u64 * 1000, ..IDLE };
+        let (ms, _, text) = wait(Mode::Quick, busy);
+        assert_eq!(ms, 2_000);
+        assert!(text.unwrap().contains("not ready"));
+        assert_eq!(wait(Mode::Quick, |_| LoadState { held: None, ..IDLE }).0, 2_000);
+        // `short` leaves it alone, `watch` says what `quick` would have done.
+        let (ms, _, text) = wait(Mode::Short, |_| IDLE);
+        assert_eq!((ms, text), (2_000, None));
+        let (ms, _, text) = wait(Mode::Watch, |_| IDLE);
+        assert_eq!(ms, 2_000);
+        assert!(text.unwrap().contains("`quick` would have ended it 1.5 s earlier"));
+    }
+
+    #[test]
+    fn quick_ends_the_scene_after_its_fade_in_and_fade_out() {
+        let (ms, told, ..) = play_as(Mode::Quick, |_| IDLE);
+        assert!((1_960..2_020).contains(&ms), "{ms}");
+        assert!(told.windows(2).all(|t| t[0] < t[1]));
+        assert!(told[..(999 / FRAME_MS) as usize].last().unwrap() - BEGAN < 1_000, "the fade-in is shown whole");
+        let busy = |ms: i32| LoadState { reading: true, reading_us: ms as u64 * 1000, ..IDLE };
+        assert!(play_as(Mode::Quick, busy).0 >= 7_967);
+    }
+
     #[test]
     fn the_settings_words() {
         assert_eq!(parse(""), Some(Mode::Short), "the default");
         assert_eq!(parse(" Keep "), Some(Mode::Keep));
         assert_eq!(parse("\"short\""), Some(Mode::Short));
         assert_eq!(parse("watch"), Some(Mode::Watch));
+        assert_eq!(parse("Quick"), Some(Mode::Quick));
         assert_eq!(parse("8"), None);
     }
 }

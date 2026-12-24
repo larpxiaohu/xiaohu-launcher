@@ -954,7 +954,10 @@ function Update-HostMemSnapshot($Run, [string]$Text, [regex]$HostMemRe) {
         $usedMB = [int]$hm.Groups[1].Value
         $budMB = [int]$hm.Groups[2].Value
         $Run.VramPeakMB = [math]::Max($Run.VramPeakMB, $usedMB)
-        if ($budMB -gt 0) { $Run.VramBudgetMB = $budMB }
+        if ($budMB -gt 0) {
+            $Run.VramBudgetMB = $budMB
+            if ($budMB -lt $Run.VramBudgetMinMB) { $Run.VramBudgetMinMB = $budMB }
+        }
     }
     if ($Text -match 'on the card (\d+):\s*([^;]+)') {
         $cardMB = [int]$Matches[1]
@@ -979,6 +982,176 @@ function Update-HostMemSnapshot($Run, [string]$Text, [regex]$HostMemRe) {
 }
 
 # The numbers of one run log (supports both Xiaohu v2.3 victory_gpu and Xiaohu/Xiaohu v3 xiaohu_gpu lines).
+# ---- What versions from 3.4.8 on say in the log ----------------------------------------------------------------
+# Their lines name what a long frame waited for, how the picture gets to the screen, refused memory and more. It is
+# gathered in $Run.News ($null: not one such line). Only numbers and fixed words are kept: no text of the log gets from
+# here into the report.
+$script:newsTargets = @{ 'victory_hle::modules::wasapi' = $true }
+foreach ($n in 'long_frames', 'screenpath', 'picturewatch', 'upload_reserve', 'pager', 'loadwatch', 'device', 'host', 'draw', 'descriptor::host', 'descriptor::stage') {
+    $script:newsTargets["victory_gpu::$n"] = $true
+}
+
+function Get-RunNews($Run) {
+    if (-not $Run.News) {
+        $Run.News = @{
+            Long = $null; Longest = $null; HeapsMs = 0.0; PipesMs = 0.0; Held = $null; Landed = $null
+            Hitches = 0; HitchMs = 0.0; FreeRamMB = -1
+            ScreenAt = $null; ScreenNow = ''; ScreenSecs = @{}; ScreenSize = ''; Waited = 0; Presents = 0; OtherScreen = $false
+            Refused = 0; Paid = 0; PaidMB = 0; PaidMs = 0.0; Without = 0; RefusedBeforeReset = $false
+            RescueStops = 0; RescueWaits = 0; RescueMB = 0
+            LightLines = 0; LightsLeast = -1; LightsMost = 0; Flashes = 0; FlashesInLine = 0; FlashWorst = ''
+            WaitBodies = 0; WaitCulls = 0; LateBusyPct = 0
+        }
+    }
+    return $Run.News
+}
+
+# The time since the last `screen:` line belongs to what that line said.
+function Add-ScreenTime($News, $Until) {
+    if ($News.ScreenNow -and $News.ScreenAt -and $Until) {
+        $News.ScreenSecs[$News.ScreenNow] = [double]$News.ScreenSecs[$News.ScreenNow] + [math]::Max(0.0, ($Until - $News.ScreenAt).TotalSeconds)
+        $News.ScreenAt = $Until
+    }
+}
+
+# Which reason a `screen:` line names first: that one counts.
+function Get-ScreenReason([string]$Text) {
+    if ($Text.StartsWith('it does not fill the screen')) { return 'window' }
+    if ($Text.StartsWith('it is kept one pixel short')) { return 'larger' }
+    if ($Text.StartsWith('the taskbar')) { return 'taskbar' }
+    if ($Text -match '^\d+ other window') { return 'in front' }
+    if ($Text.StartsWith('this screen hangs on another')) { return 'other card' }
+    if ($Text.StartsWith('its presents wait')) { return 'waits' }
+    return 'unknown'
+}
+
+# One log line of a target in $newsTargets.
+function Read-NewsLine($Run, [string]$Target, [string]$Msg, $At) {
+    $num = { param($s) [double]::Parse($s, $inv) }
+    switch ($Target) {
+        'victory_gpu::long_frames' {
+            if (-not $Msg.StartsWith('long frames: ')) { return }
+            $w = Get-RunNews $Run
+            if ($Msg -match '; since the start (\d+), (\d+) ms: memory or pipelines made on a frame thread (\d+) \((\d+) ms\), the card (\d+) \((\d+) ms\), the rest of the PC on the processors (\d+) \((\d+) ms\), unnamed (\d+) \((\d+) ms\)') {
+                $w.Long = @{ N = [int]$Matches[1]; Ms = [int]$Matches[2]; Made = [int]$Matches[3]; MadeMs = [int]$Matches[4]; Card = [int]$Matches[5]; CardMs = [int]$Matches[6]
+                    Others = [int]$Matches[7]; OthersMs = [int]$Matches[8]; Unnamed = [int]$Matches[9]; UnnamedMs = [int]$Matches[10] }
+            }
+            if ($Msg -match '; of (\d+) processors the game held ([\d.]+) in them and the rest of the PC \([^)]*\) ([\d.]+), in all frames ([\d.]+) and ([\d.]+)') {
+                $w.Held = @{ Of = [int]$Matches[1]; Game = & $num $Matches[2]; Rest = & $num $Matches[3]; GameAll = & $num $Matches[4]; RestAll = & $num $Matches[5] }
+            }
+            if ($Msg -match '; made in 10 ms ([\d.]+) in the long ones, ([\d.]+) in all') {
+                $w.Landed = @{ Long = & $num $Matches[1]; All = & $num $Matches[2] }
+            }
+            if ($Msg -match '; the longest, frame \d+, took ([\d.]+) ms: ([\d.]+) ms heaps made, ([\d.]+) ms pipelines waited for, ([\d.]+) ms waiting for the card, ([\d.]+) ms work on submissions, (\d+) storage reads \(([\d.]+) ms\)') {
+                $one = @{ Ms = & $num $Matches[1]; Heaps = & $num $Matches[2]; Pipes = & $num $Matches[3]; Card = & $num $Matches[4]; Subs = & $num $Matches[5]
+                    Reads = [int]$Matches[6]; ReadMs = & $num $Matches[7]; Textures = -1; After = -1.0 }
+                if ($Msg -match '; streamed textures in the longest: (\d+) made') { $one.Textures = [int]$Matches[1] }
+                if ($Msg -match '; the longest came ([\d.]+) s after') { $one.After = & $num $Matches[1] }
+                $w.HeapsMs += $one.Heaps; $w.PipesMs += $one.Pipes
+                if (-not $w.Longest -or $one.Ms -gt $w.Longest.Ms) { $w.Longest = $one }
+            }
+        }
+        'victory_gpu::screenpath' {
+            $now = ''
+            if ($Msg -match '^screen: your window (is|may be) drawn by Windows \(composed\): less smooth, because (.+?)\. What helps: ') {
+                $now = "$(if ($Matches[1] -eq 'is') { 'composed' } else { 'maybe' }): $(Get-ScreenReason $Matches[2])"
+            } elseif ($Msg.StartsWith('screen: the picture should go to the screen directly')) { $now = 'direct' }
+            if (-not $now) { return }
+            $w = Get-RunNews $Run
+            Add-ScreenTime $w $At
+            $w.ScreenNow = $now; $w.ScreenAt = $At
+            if ($Msg -match '\((\d+x\d+ of \d+x\d+)\)') { $w.ScreenSize = $Matches[1] }
+            if ($Msg.Contains('this screen hangs on another graphics chip')) { $w.OtherScreen = $true }
+            if ($Msg -match '\bwaited=(\d+) presents=(\d+)') { $w.Waited += [int]$Matches[1]; $w.Presents += [int]$Matches[2] }
+        }
+        'victory_gpu::picturewatch' {
+            if ($Msg -notmatch "^the title's lights, as it draws them: (.+)$") { return }
+            $w = Get-RunNews $Run
+            $w.LightLines++
+            foreach ($part in ($Matches[1] -split '; ')) {
+                if ($part -match '^lights near the camera (\d+) to (\d+),') {
+                    if ($w.LightsLeast -lt 0 -or [int]$Matches[1] -lt $w.LightsLeast) { $w.LightsLeast = [int]$Matches[1] }
+                    $w.LightsMost = [math]::Max($w.LightsMost, [int]$Matches[2])
+                }
+                if ($part -match ', (\d+) times gone for one to \d+ frames and back \(the most from (\d+) to (\d+)\)') {
+                    $w.Flashes += [int]$Matches[1]
+                    if ([int]$Matches[1] -gt $w.FlashesInLine) { $w.FlashesInLine = [int]$Matches[1]; $w.FlashWorst = "$($Matches[2]) to $($Matches[3])" }
+                }
+            }
+        }
+        'victory_gpu::upload_reserve' {
+            if (-not $Msg.StartsWith('upload memory ')) { return }
+            $w = Get-RunNews $Run
+            if ($Msg.StartsWith('upload memory was refused before the device removal')) {
+                $w.RefusedBeforeReset = $true
+                if ($Msg -match '\bwithout=(\d+)') { $w.Without = [math]::Max($w.Without, [int64]$Matches[1]) }
+                if ($Msg -match '\bpaid=(\d+)') { $w.Paid = [math]::Max($w.Paid, [int64]$Matches[1]) }
+            } elseif ($Msg.Contains('went up through the reserve')) {
+                if ($Msg -match '\btimes=(\d+)') { $w.Paid = [math]::Max($w.Paid, [int64]$Matches[1]) }
+                if ($Msg -match '\btotal_mb=(\d+)') { $w.PaidMB = [math]::Max($w.PaidMB, [int64]$Matches[1]) }
+                if ($Msg -match '\blongest_us=(\d+)') { $w.PaidMs = [math]::Max($w.PaidMs, [double]$Matches[1] / 1000.0) }
+            } elseif ($Msg.Contains('goes to the card without bytes') -and $Msg -match '\btimes=(\d+)') {
+                $w.Without = [math]::Max($w.Without, [int64]$Matches[1])
+            }
+        }
+        'victory_gpu::host' {
+            # After a reset every request fails (0x887A....): that is no lack of memory.
+            if ($Msg.StartsWith('host buffers: no upload buffer (') -and -not $Run.DeviceRemoved -and $Msg -notmatch '(?i)887A00' -and $Msg -match '\btimes=(\d+)') {
+                $times = [int64]$Matches[1]
+                $w = Get-RunNews $Run
+                $w.Refused = [math]::Max($w.Refused, $times)
+            }
+        }
+        'victory_gpu::pager' {
+            if ($Msg.StartsWith('streamed memory: the title waited for streaming with its pool full') -and $Msg -match '\bat_its_stop=(\d+) in_a_wait=(\d+)') {
+                $w = Get-RunNews $Run
+                $w.RescueStops = [int]$Matches[1]; $w.RescueWaits = [int]$Matches[2]
+                if ($Msg -match 'budget was raised to (\d+) MB') { $w.RescueMB = [math]::Max($w.RescueMB, [int]$Matches[1]) }
+            }
+        }
+        'victory_gpu::loadwatch' {
+            if ($Msg -match '^hitch: frame \d+ took ([\d.]+) ms') {
+                $w = Get-RunNews $Run
+                $w.Hitches++
+                $w.HitchMs = [math]::Max($w.HitchMs, (& $num $Matches[1]))
+                if ($Msg -match '; free RAM (\d+) MB' -and ($w.FreeRamMB -lt 0 -or [int]$Matches[1] -lt $w.FreeRamMB)) { $w.FreeRamMB = [int]$Matches[1] }
+            } elseif ($Msg -match '^loading:.*? ([\d.]+) s \([\d.]+ s without a world.*?MB of the files \((hard disk|SSD|drive of unknown kind)\).*?\((\d+)% of that waiting for the drive\)') {
+                # (Older versions write this one too. Over three minutes it is the first start, menus counted in.)
+                $secs = & $num $Matches[1]
+                if ($secs -gt $Run.LoadSecs -and $secs -le 180.0) { $Run.LoadSecs = $secs; $Run.LoadDrive = $Matches[2]; $Run.LoadDrivePct = [int]$Matches[3] }
+            }
+        }
+        'victory_gpu::device' {
+            if ($Msg.StartsWith('the screen does not hang on the card the game renders with')) { (Get-RunNews $Run).OtherScreen = $true }
+        }
+        'victory_gpu::draw' {
+            if ($Msg.StartsWith('heap pass: submissions with a program that poses bodies') -and $Msg -match '\bbody=(\d+) cull=(\d+)') {
+                $w = Get-RunNews $Run
+                $w.WaitBodies = [math]::Max($w.WaitBodies, [int64]$Matches[1]); $w.WaitCulls = [math]::Max($w.WaitCulls, [int64]$Matches[2])
+            }
+        }
+        # (The three below are in older logs too: no News for them.)
+        'victory_gpu::descriptor::host' {
+            if ($Msg.StartsWith('host view heap: title view writes in last minute') -and $Msg -match '\bpast_host_limit=(\d+)') {
+                $Run.ViewsPast += [int64]$Matches[1]
+                if ($Msg -match '\bhighest_ever=(\d+) host_title_limit=(\d+)') { $Run.ViewHighest = [int64]$Matches[1]; $Run.ViewLimit = [int64]$Matches[2] }
+            } elseif ($Msg.StartsWith('dynamic descriptor slots: no free run') -and $Msg -match '\bfailures=(\d+)') {
+                $Run.ViewsRefused = [math]::Max($Run.ViewsRefused, [int64]$Matches[1])
+            }
+        }
+        'victory_gpu::descriptor::stage' {
+            if ($Msg.StartsWith('staged views: the staged region is full')) { $Run.ViewsStagedFull = $true }
+        }
+        'victory_hle::modules::wasapi' {
+            if ($Msg.StartsWith('audio: the device ran dry')) { $null = Get-RunNews $Run }
+            elseif ($Msg.StartsWith('audio: the XMA decoder came late')) {
+                $w = Get-RunNews $Run
+                if ($Msg -match '\bpc_busy_percent=(\d+)') { $w.LateBusyPct = [math]::Max($w.LateBusyPct, [int]$Matches[1]) }
+            }
+        }
+    }
+}
+
 function Read-RunLog([string]$Path) {
     $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); HostFps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0; Over100 = 0; Over33 = 0; Micro33To50 = 0; HasHealth = $false; HasFrameTimeCounts = $false
         MedianMs = (New-Object Collections.Generic.List[double]); P95Ms = (New-Object Collections.Generic.List[double]); P99Ms = (New-Object Collections.Generic.List[double])
@@ -991,7 +1164,7 @@ function Read-RunLog([string]$Path) {
         # Startup / config
         BuildRev = ''; BuildProfile = ''; StartupConsole = ''; StartupDlssMode = ''; StartupDlssAvail = $null; StartupFgSummary = ''
         StartupDriver = ''; StartupVramMB = 0; StartupDxgiBudgetMB = 0; StartupRamTotalMB = 0; StartupRamAvailMB = 0; StartupCommitMB = 0
-        HitchSamples = 0; LongestHitchUs = 0; HitchFields = ''; TopologySummary = ''
+        HitchSamples = 0; LongestHitchUs = 0; HitchFields = ''; TopologySummary = ''; Cores = $null
         ShaderKey = ''; EffectiveSwitches = ''; StreamBound = ''; HwRtSwitch = ''; RtSwitches = @(); VsyncState = ''
         # Hitches & CPU saturation
         WorldHitches = (New-Object Collections.Generic.List[object]); AllHitches = (New-Object Collections.Generic.List[object])
@@ -1004,7 +1177,7 @@ function Read-RunLog([string]$Path) {
         # Frame-rate cap & pacing
         FpsCapEffective = ''; FpsCapSource = ''; TitleFrameRateCap = ''; FrameIntervalMs = $null; FrameIntervalTitleMs = $null; FrameIntervalOverridden = $false; LowFpsCapWarning = ''
         # Audio endpoint / WASAPI stall detection
-        AudioEndpoint = ''; AudioStalled = $false; AudioFallback = $false
+        AudioEndpoint = ''; AudioStalled = $false; AudioFallback = $false; AudioCameBack = 0; AudioDry = 0; AudioDryMs = 0; AudioDryWhy = ''; AudioDryWorst = -1; AudioLateVoices = 0
         # Button icons: what the start picked and why the title may keep its Xbox icons
         Prompts = ''; PromptsWarn = ''
         FgSkippedGenTotal = 0; FgSilentDrops = 0; FgShortfallFrames = 0; FgPresentsOn = 0; FgFramesShown = 0
@@ -1018,8 +1191,13 @@ function Read-RunLog([string]$Path) {
         # Memory / windows / MakeResident / caches
         RamWsPeak = 0; RamWsLast = 0; RamPrivLast = 0; AvailRamMin = [int64]::MaxValue; AvailRamLast = 0
         CommitLow = $false
+        LogVersion = ''; LogRamMB = 0; LogCommitLimitMB = [int64]0; LogCardMB = 0; HostGpuFailure = $false
+        OtherCommitPeakMB = [int64]0; OtherCommitPeakSysMB = [int64]0; OtherCommitPeakProcMB = [int64]0
+        FgUploadStutterBlocks = 0; FgUploadStutterGrows = 0; FgUploadStutterMaxMs = 0.0
+        CardBusyWorldCount = 0; CardBusy100Count = 0
+        WorldMakingMax = 0; WorldMakingBlocks = 0; LastMakingPending = 0; InPlayCompiledCount = 0; InPlayCompiledMs = 0.0
         PageFaultsTotal = [int64]0; PageFaultsPeakDelta = [int64]0
-        VramPeakMB = 0; VramBudgetMB = 0; Bar1Note = ''; Bar1CvvRefused = $false
+        VramPeakMB = 0; VramBudgetMB = 0; VramBudgetMinMB = [int]::MaxValue; VramOverBudgetBlocks = 0; Bar1Note = ''; Bar1CvvRefused = $false
         VramPoolsPeakRank = 0; VramPoolsCardMB = 0; VramPoolsTop = ''; VramPoolsFreeMB = $null; VramPoolsUnnamedMB = $null; VramPoolsSysUsedMB = 0; VramPoolsSysBudgetMB = 0
         UnsizedWinPeak = 0; UnsizedWinPeakMB = 0; UnsizedWinLast = 0; UnsizedWinLastMB = 0; HasUnsized = $false
         MakeResidentCount = 0; MakeResidentMs = 0.0; MakeResidentMaxMs = 0.0
@@ -1051,7 +1229,9 @@ function Read-RunLog([string]$Path) {
         InferredTitleHash = ''
         # Native mods loader (apps\xiaohu\src\mods.rs)
         ModsOff = $false; ModsLoaded = (New-Object Collections.Generic.List[string]); ModsFailed = (New-Object Collections.Generic.List[object])
-        IntelSerialized = $false }
+        IntelSerialized = $false
+        # What versions from 3.4.8 on say (Read-NewsLine), and the lines of it that older ones write too
+        News = $null; LoadSecs = 0.0; LoadDrive = ''; LoadDrivePct = 0; ViewHighest = [int64]0; ViewLimit = [int64]0; ViewsPast = [int64]0; ViewsRefused = [int64]0; ViewsStagedFull = $false }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
     # v2.3 host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being made) and <k> indirect"
@@ -1074,6 +1254,16 @@ function Read-RunLog([string]$Path) {
     # v3/Xiaohu VRAM / hostmem lines.
     $xiaohuVramRe = [regex]"video memory as the system counts it, .*?: the card's own: budget (\d+) MB, in use (\d+) MB"
     $xiaohuHostMemRe = [regex]"the card's own memory in use (\d+) of a budget of (\d+)"
+    $cardMemCountRe = [regex]"card memory, the system's count: the card's own in use (\d+) MB of a budget of (\d+) MB"
+    # Since 3.4.7, on every card, with the free memory of that moment. The line above it is not written below 10 GB of card
+    # memory, and does not say whether the PC was short of memory or the world was just being built.
+    $waitedUploadRe = [regex]'heaps made on a frame thread: .*?\bupload=(\d+)\b.*?; free memory (\d+) MB'
+    $ramReserveMB = 4096  # what the game leaves free before it makes such blocks ahead
+    $lastGrow = $null
+    $allocBgUploadRe = [regex]'\+(\d+) fg grows\) since last line;.*?\blast=upload 131072 KiB\b'
+    $commitMemRe = [regex]'process commit (\d+) MB; system commit (\d+) of (\d+) MB'
+    $inPlayPipeRe = [regex]'pipelines since the last line: in play: \d+ from their blob \([\d.]+ ms\), (\d+) compiled \(([\d.]+) ms\)'
+    $cardBusyRe = [regex]'the card about (\d+)% busy'
     $cpuRe = [regex]'^CPU over ([\d.]+) s wall: process ([\d.]+) CPU-s, system idle ([\d.]+)/([\d.]+) CPU-s'
     $lfRe = [regex]'^long frame ([\d.]+) ms:'
     $unsizedRe = [regex]'windows of title memory outside buffers: \d+ alive \d+ MB .*?of them (\d+) asked for without a length .*? (\d+) MB'
@@ -1088,6 +1278,7 @@ function Read-RunLog([string]$Path) {
         'group0_l3_bytes_mask=\[(?:\([0-9]+, [0-9]+\)(?:, )?)*\]'
     ) -join '|') + ')(?=\s|$)'
     $inBlock = $false; $lastFt = $null; $lastFg = $null; $past = $false; $hostMemBuf = $null
+    $last5sAt = $null; $last5sLong = 0.0; $last5sInWorld = $false
     $budgetSeconds = New-Object 'System.Collections.Generic.HashSet[string]'
     $keptSeconds = New-Object 'System.Collections.Generic.HashSet[string]'
     $errorKinds = [ordered]@{}
@@ -1110,6 +1301,7 @@ function Read-RunLog([string]$Path) {
             Update-HostMemSnapshot $r $hostMemBuf $xiaohuHostMemRe
             $hostMemBuf = $null
         }
+        if ($l -match '^(?:VIctory|xiaohu|Xiaohu): host GPU failure') { $r.HostGpuFailure = $true }
         if ($details) {
             if ($l -match '^# (?:victory|xiaohu|xiaohu) exit code: (-?\d+)$') { $r.ExitCode = $Matches[1]; continue }
             if ($l -match '^(?:(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)|host abort \(the process exits with code 3\))') {
@@ -1140,6 +1332,8 @@ function Read-RunLog([string]$Path) {
         }
         if ($r.Lines -le 3 -and ($l.StartsWith('# console=') -or ($l.StartsWith('# xiaohu=') -and $l -match '\bconsole='))) {
             $r.Header = $l
+            if (-not $r.LogVersion -and $l -match '^# xiaohu=v?(\d+\.\d+(?:\.\d+)*)\b') { $r.LogVersion = $Matches[1] }
+            if ($r.LogCardMB -eq 0 -and $l -match '\bcard_mb=(\d+)') { $r.LogCardMB = [int]$Matches[1] }
             if ($l -match '\bVICTORY_STREAM_BOUND=(\S+)') { $r.StreamBound = $Matches[1] }
             if ($l -match '\bVICTORY_HW_RT=(\S+)') { $r.HwRtSwitch = $Matches[1] }
             foreach ($rm in [regex]::Matches($l, '\b(VICTORY_HW_RT[A-Z0-9_]*)=([A-Za-z0-9_.,+-]+)')) {
@@ -1147,6 +1341,19 @@ function Read-RunLog([string]$Path) {
                 if ($r.RtSwitches -notcontains $pair) { $r.RtSwitches += $pair }
             }
             continue
+        }
+        if ($r.Lines -le 5 -and $l.StartsWith('# check:')) {
+            if ($r.LogRamMB -eq 0 -and $l -match '\bram_mb=(\d+)') { $r.LogRamMB = [int]$Matches[1] }
+            if ($r.LogCommitLimitMB -eq 0 -and $l -match '\bcommit_mb=(\d+)') { $r.LogCommitLimitMB = [int64]$Matches[1] }
+            if ($r.LogCardMB -eq 0 -and $l -match '\bcard_mb=(\d+)') { $r.LogCardMB = [int]$Matches[1] }
+            continue
+        }
+        if (-not $r.LogVersion -and ($l -match '^xiaohu\s+build v?(\d+\.\d+(?:\.\d+)*)\b' -or $l -match '^Xiaohu v(\d+\.\d+(?:\.\d+)*)\b')) {
+            $r.LogVersion = $Matches[1]
+        }
+        if ($l -match '^memory\s+(\d+) MB of RAM; commit limit (\d+) MB') {
+            $r.LogRamMB = [int]$Matches[1]
+            $r.LogCommitLimitMB = [int64]$Matches[2]
         }
         if ($l -match '^frame rate\s+the title''s settings held a cap of [\d.]+ frames a second: made ([\d.]+)') {
             $r.TitleFrameRateCap = $Matches[1]
@@ -1191,12 +1398,18 @@ function Read-RunLog([string]$Path) {
                 }
             }
         }
+        if (-not $r.Cores -and $nt -eq 'victory_hle::modules::placement' -and
+            $msg -match '^Xiaohu thread placement initialized .*?\bmode=(Fast|Hybrid|Title|Free)\b.*?\bhybrid=true p_cores=(\d+) e_cores=(\d+) lpe_cores=(\d+)(?: fast_processors=(\d+))?') {
+            $r.Cores = @{ Mode = $Matches[1]; Fast = [int]$Matches[2]; Slow = [int]$Matches[3]; LowPower = [int]$Matches[4]
+                FastProcessors = if ($Matches[5]) { [int]$Matches[5] } else { 0 } }
+        }
         if ($testerDiagnostics -and $nt -eq 'victory_hle::modules::placement' -and $msg.Contains('CPU topology and placement plan')) {
             $summary = foreach ($field in [regex]::Matches($msg, $topologyFields)) {
                 $field.Value.Trim()
             }
             $r.TopologySummary = $summary -join ' '
         }
+        if ($script:newsTargets.ContainsKey($nt)) { Read-NewsLine $r $nt $msg $at }
         if ($level -eq 'INFO') { $r.InfoLines++ } elseif ($level -eq 'WARN') { $r.WarnLines++ }
         if ($target -eq 'xiaohu_loader::console_insn' -or $target -eq 'victory_loader::console_insn') {
             if ($msg -match '^this processor lacks:\s*([a-z0-9, ]+?)(?:;\s*patched ahead of time:\s*([a-z0-9, ()]+?))?(?:\s+[a-z_]+=\S+)*\s*$') {
@@ -1302,6 +1515,41 @@ function Read-RunLog([string]$Path) {
         if (-not $r.CommitLow -and $msg -match 'Windows commit headroom (?:fell below|is low)|Low Windows commit headroom:') {
             $r.CommitLow = $true
         }
+        if (-not $r.LogVersion -and $msg -match 'Xiaohu v(\d+\.\d+(?:\.\d+)*): loaded ') {
+            $r.LogVersion = $Matches[1]
+        }
+        if ($nt -eq 'victory_gpu::host') {
+            if ($msg -match '^host device on .* adapter=(.+) own_memory_mb=(\d+)') {
+                $r.HostCard = $Matches[1].Trim()
+                $r.LogCardMB = [int]$Matches[2]
+                if ($r.StartupVramMB -eq 0) { $r.StartupVramMB = [int]$Matches[2] }
+            } elseif ($msg -eq 'host device on the software adapter (WARP)') {
+                $r.HostCard = 'WARP'
+            }
+        } elseif ($nt -eq 'victory_gpu::device') {
+            if ($msg -match 'Xiaohu host device: created on .*?\badapter=(.+?)\s+vendor=0x') {
+                if (-not $r.HostCard) { $r.HostCard = $Matches[1].Trim() }
+                if ($msg -match '\bown_memory_mb=(\d+)') {
+                    $r.LogCardMB = [int]$Matches[1]
+                    if ($r.StartupVramMB -eq 0) { $r.StartupVramMB = [int]$Matches[1] }
+                }
+            }
+        }
+        if ($msg.IndexOf('process commit ') -ge 0 -and $msg.IndexOf('system commit ') -ge 0) {
+            $cm2 = $commitMemRe.Match($msg)
+            if ($cm2.Success) {
+                $pCom = [int64]$cm2.Groups[1].Value
+                $sCom = [int64]$cm2.Groups[2].Value
+                $lCom = [int64]$cm2.Groups[3].Value
+                $otherCom = [math]::Max([int64]0, $sCom - $pCom)
+                if ($otherCom -gt $r.OtherCommitPeakMB) {
+                    $r.OtherCommitPeakMB = $otherCom
+                    $r.OtherCommitPeakSysMB = $sCom
+                    $r.OtherCommitPeakProcMB = $pCom
+                }
+                if ($lCom -gt $r.LogCommitLimitMB) { $r.LogCommitLimitMB = $lCom }
+            }
+        }
         if ($details) {
             if ($nt -eq 'victory_gpu::host') {
                 if ($msg -match '^host device on .* adapter=(.+) own_memory_mb=') {
@@ -1404,11 +1652,11 @@ function Read-RunLog([string]$Path) {
                 if (-not $r.Adapter -and $msg -match 'adapter="([^"]+)"') { $r.Adapter = $Matches[1] }
                 if (-not $r.HostCard -and $msg -match 'adapter="([^"]+)"') { $r.HostCard = $Matches[1] }
                 if ($msg -match 'driver=(\S+)' -and $Matches[1] -ne 'unknown') { $r.StartupDriver = $Matches[1] }
-                if ($msg -match 'vram_mb=(\d+)') { $r.StartupVramMB = [int]$Matches[1] }
-                if ($msg -match 'dxgi_budget_mb=(\d+)') { $r.StartupDxgiBudgetMB = [int]$Matches[1]; if ($r.VramBudgetMB -eq 0) { $r.VramBudgetMB = [int]$Matches[1] } }
-                if ($msg -match 'ram_total_mb=(\d+)') { $r.StartupRamTotalMB = [int]$Matches[1] }
+                if ($msg -match 'vram_mb=(\d+)') { $r.StartupVramMB = [int]$Matches[1]; if ($r.LogCardMB -eq 0) { $r.LogCardMB = [int]$Matches[1] } }
+                if ($msg -match 'dxgi_budget_mb=(\d+)') { $r.StartupDxgiBudgetMB = [int]$Matches[1]; if ($r.VramBudgetMB -eq 0) { $r.VramBudgetMB = [int]$Matches[1] }; if ([int]$Matches[1] -gt 0 -and [int]$Matches[1] -lt $r.VramBudgetMinMB) { $r.VramBudgetMinMB = [int]$Matches[1] } }
+                if ($msg -match 'ram_total_mb=(\d+)') { $r.StartupRamTotalMB = [int]$Matches[1]; if ($r.LogRamMB -eq 0) { $r.LogRamMB = [int]$Matches[1] } }
                 if ($msg -match 'ram_avail_mb=(\d+)') { $r.StartupRamAvailMB = [int]$Matches[1] }
-                if ($msg -match 'commit_limit_mb=(\d+)') { $r.StartupCommitMB = [int]$Matches[1] }
+                if ($msg -match 'commit_limit_mb=(\d+)') { $r.StartupCommitMB = [int]$Matches[1]; if ($r.LogCommitLimitMB -eq 0) { $r.LogCommitLimitMB = [int64]$Matches[1] } }
                 if ($msg -match 'shader_cache_key=([0-9a-f]{8,16})') { $r.ShaderKey = $Matches[1] }
                 if ($msg -match 'pipeline_lib=([a-z_]+)') { $r.PipeLibStatus = $Matches[1] }
             } elseif ($msg.StartsWith('startup switches')) {
@@ -1442,7 +1690,10 @@ function Read-RunLog([string]$Path) {
             }
             if ($msg -match 'vram=(\d+)/(\d+) MB') {
                 $r.VramPeakMB = [math]::Max($r.VramPeakMB, [int]$Matches[1])
-                if ([int]$Matches[2] -gt 0) { $r.VramBudgetMB = [int]$Matches[2] }
+                if ([int]$Matches[2] -gt 0) {
+                    $r.VramBudgetMB = [int]$Matches[2]
+                    if ([int]$Matches[2] -lt $r.VramBudgetMinMB) { $r.VramBudgetMinMB = [int]$Matches[2] }
+                }
             }
             if ($msg -match 'unsized_win=(\d+) \((\d+) MB\)') {
                 $r.HasUnsized = $true
@@ -1529,13 +1780,20 @@ function Read-RunLog([string]$Path) {
             if ($msg.IndexOf(' draws/frame, dropped ') -ge 0) {
                 $f = $fpsRe.Match($msg)
                 if ($f.Success) {
-                    if ($details -and [int]$f.Groups[2].Value -gt 0) { $r.Stage = 6 }
-                    if (-not $r.World -and [int]$f.Groups[2].Value -ge 1000) { $r.World = $at }
+                    $drw = [int]$f.Groups[2].Value
+                    $pend = [int]$f.Groups[4].Value
+                    $r.LastMakingPending = $pend
+                    if ($details -and $drw -gt 0) { $r.Stage = 6 }
+                    if (-not $r.World -and $drw -ge 1000) { $r.World = $at }
                     if ($r.World) {
                         $r.HostFps.Add([double]::Parse($f.Groups[1].Value, $inv))
                         $r.Dropped.Add([double]::Parse($f.Groups[3].Value, $inv))
-                        if ($details) { $r.Making.Add(@{ At = $at; Pending = [int]$f.Groups[4].Value }) }
+                        if ($details) { $r.Making.Add(@{ At = $at; Pending = $pend }) }
                         $r.DroppedIndirect.Add([double]::Parse($f.Groups[5].Value, $inv))
+                        if ($drw -ge 1000) {
+                            if ($pend -gt $r.WorldMakingMax) { $r.WorldMakingMax = $pend }
+                            if ($pend -ge 20) { $r.WorldMakingBlocks++ }
+                        }
                     }
                 }
                 continue
@@ -1543,13 +1801,28 @@ function Read-RunLog([string]$Path) {
             if ($msg.IndexOf(' draws/frame; dropped per frame: ') -ge 0) {
                 $f = $xiaohuFpsRe.Match($msg)
                 if ($f.Success) {
-                    if ($details -and [int]$f.Groups[2].Value -gt 0) { $r.Stage = 6 }
-                    if (-not $r.World -and [int]$f.Groups[2].Value -ge 1000) { $r.World = $at }
+                    $drw = [int]$f.Groups[2].Value
+                    $pend = [int]$f.Groups[4].Value
+                    $r.LastMakingPending = $pend
+                    if ($details -and $drw -gt 0) { $r.Stage = 6 }
+                    if (-not $r.World -and $drw -ge 1000) { $r.World = $at }
+                    if ($null -ne $last5sAt -and [math]::Abs(($at - $last5sAt).TotalSeconds) -le 2.0 -and $r.World) {
+                        $last5sInWorld = $true
+                    }
                     if ($r.World) {
                         $r.HostFps.Add([double]::Parse($f.Groups[1].Value, $inv))
                         $r.Dropped.Add([double]::Parse($f.Groups[3].Value, $inv))
-                        if ($details) { $r.Making.Add(@{ At = $at; Pending = [int]$f.Groups[4].Value }) }
+                        if ($details) { $r.Making.Add(@{ At = $at; Pending = $pend }) }
                         $r.DroppedIndirect.Add([double]::Parse($f.Groups[5].Value, $inv))
+                        if ($drw -ge 1000) {
+                            if ($pend -gt $r.WorldMakingMax) { $r.WorldMakingMax = $pend }
+                            if ($pend -ge 20) { $r.WorldMakingBlocks++ }
+                            $bm = $cardBusyRe.Match($msg)
+                            if ($bm.Success) {
+                                $r.CardBusyWorldCount++
+                                if ([int]$bm.Groups[1].Value -ge 100) { $r.CardBusy100Count++ }
+                            }
+                        }
                     }
                 }
                 continue
@@ -1557,16 +1830,43 @@ function Read-RunLog([string]$Path) {
             if ($msg.StartsWith('times between presents over ')) {
                 $iv = $xiaohuIntervalsRe.Match($msg)
                 if ($iv.Success) {
+                    $longMs = [double]::Parse($iv.Groups[5].Value, $inv)
+                    $last5sAt = $at
+                    $last5sLong = $longMs
+                    $last5sInWorld = [bool]$r.World
                     if ($details -and [int]$iv.Groups[1].Value -gt 0) { $r.Stage = 6 }
                     if ($r.World) {
                         $r.MedianMs.Add([double]::Parse($iv.Groups[2].Value, $inv))
                         $r.P95Ms.Add([double]::Parse($iv.Groups[3].Value, $inv))
                         $r.P99Ms.Add([double]::Parse($iv.Groups[4].Value, $inv))
-                        $r.Longest = [math]::Max($r.Longest, [double]::Parse($iv.Groups[5].Value, $inv))
+                        $r.Longest = [math]::Max($r.Longest, $longMs)
                         $r.StepMedianMs.Add([double]::Parse($iv.Groups[6].Value, $inv))
                         $r.StepP95Ms.Add([double]::Parse($iv.Groups[7].Value, $inv))
                         $r.StepMaxMs = [math]::Max($r.StepMaxMs, [double]::Parse($iv.Groups[8].Value, $inv))
                     }
+                }
+                continue
+            }
+            if ($msg.IndexOf("card memory, the system's count:") -ge 0) {
+                $cm = $cardMemCountRe.Match($msg)
+                if ($cm.Success) {
+                    $used = [int]$cm.Groups[1].Value
+                    $bud = [int]$cm.Groups[2].Value
+                    $r.VramPeakMB = [math]::Max($r.VramPeakMB, $used)
+                    if ($bud -gt 0) {
+                        $r.VramBudgetMB = $bud
+                        if ($r.StartupDxgiBudgetMB -eq 0) { $r.StartupDxgiBudgetMB = $bud }
+                        if ($bud -lt $r.VramBudgetMinMB) { $r.VramBudgetMinMB = $bud }
+                        if ($used -gt $bud) { $r.VramOverBudgetBlocks++ }
+                    }
+                }
+                continue
+            }
+            if ($msg.IndexOf('pipelines since the last line: in play:') -ge 0) {
+                $ip = $inPlayPipeRe.Match($msg)
+                if ($ip.Success) {
+                    $r.InPlayCompiledCount += [int]$ip.Groups[1].Value
+                    $r.InPlayCompiledMs += [double]::Parse($ip.Groups[2].Value, $inv)
                 }
                 continue
             }
@@ -1577,6 +1877,7 @@ function Read-RunLog([string]$Path) {
                     if ($bud -gt 0) {
                         $r.VramBudgetMB = $bud
                         if ($r.StartupDxgiBudgetMB -eq 0) { $r.StartupDxgiBudgetMB = $bud }
+                        if ($bud -lt $r.VramBudgetMinMB) { $r.VramBudgetMinMB = $bud }
                     }
                     $r.VramPeakMB = [math]::Max($r.VramPeakMB, $used)
                 }
@@ -1629,9 +1930,42 @@ function Read-RunLog([string]$Path) {
                 if ($tm.Success) {
                     $r.VramPeakMB = [math]::Max($r.VramPeakMB, [int]$tm.Groups[1].Value)
                     $r.VramBudgetMB = [int]$tm.Groups[2].Value
+                    if ([int]$tm.Groups[2].Value -gt 0 -and [int]$tm.Groups[2].Value -lt $r.VramBudgetMinMB) { $r.VramBudgetMinMB = [int]$tm.Groups[2].Value }
                 }
                 continue
             }
+        }
+        if ($nt -eq 'victory_gpu::alloc_bg') {
+            $ab = $allocBgUploadRe.Match($msg)
+            if ($ab.Success) {
+                $grows = [int]$ab.Groups[1].Value
+                if ($grows -gt 0 -and $null -ne $last5sAt -and $last5sInWorld -and $last5sLong -gt 150.0 -and [math]::Abs(($at - $last5sAt).TotalSeconds) -le 2.0) {
+                    $lastGrow = @{ At = $last5sAt; Grows = $grows; MaxBefore = $r.FgUploadStutterMaxMs }
+                    $r.FgUploadStutterBlocks++
+                    $r.FgUploadStutterGrows += $grows
+                    $r.FgUploadStutterMaxMs = [math]::Max($r.FgUploadStutterMaxMs, $last5sLong)
+                }
+            }
+            continue
+        }
+        if ($nt -eq 'victory_gpu::heaps' -and $msg.IndexOf('heaps made on a frame thread: ') -ge 0) {
+            $wu = $waitedUploadRe.Match($msg)
+            if ($wu.Success) {
+                # This line knows more than alloc_bg's of the same 5 s: it replaces what that one counted.
+                if ($null -ne $lastGrow -and $lastGrow.At -eq $last5sAt) {
+                    $r.FgUploadStutterBlocks--
+                    $r.FgUploadStutterGrows -= $lastGrow.Grows
+                    $r.FgUploadStutterMaxMs = $lastGrow.MaxBefore
+                }
+                $lastGrow = $null
+                $grows = [int]$wu.Groups[1].Value
+                if ($grows -gt 0 -and [int64]$wu.Groups[2].Value -lt $ramReserveMB -and $null -ne $last5sAt -and $last5sInWorld -and $last5sLong -gt 150.0 -and [math]::Abs(($at - $last5sAt).TotalSeconds) -le 2.0) {
+                    $r.FgUploadStutterBlocks++
+                    $r.FgUploadStutterGrows += $grows
+                    $r.FgUploadStutterMaxMs = [math]::Max($r.FgUploadStutterMaxMs, $last5sLong)
+                }
+            }
+            continue
         }
         if ($nt -eq 'victory_gpu::hostmem') {
             if ($msg.StartsWith("the layer's memory on the host device, MB")) {
@@ -1663,6 +1997,23 @@ function Read-RunLog([string]$Path) {
                 $r.AudioStalled = $true
                 $r.AudioFallback = $true
                 if (-not $r.AudioEndpoint -and $audioName) { $r.AudioEndpoint = $audioName }
+            } elseif ($msg -match 'audio: the WASAPI endpoint plays again') {
+                # Said only after a stall. A device that stops again is reported anew.
+                $r.AudioStalled = $false
+                $r.AudioFallback = $false
+                $r.AudioCameBack++
+            } elseif ($msg -match 'audio: the device ran dry') {
+                if ($msg -match '\bholes=(\d+) lost_ms=(\d+) longest_ms=(\d+)') {
+                    $r.AudioDry += [int]$Matches[1]
+                    $r.AudioDryMs += [int]$Matches[2]
+                    $dryWorst = [int]$Matches[3]
+                    if ($dryWorst -gt $r.AudioDryWorst -and $msg -match '\bcause="([^"]+)"') {
+                        $r.AudioDryWorst = $dryWorst
+                        $r.AudioDryWhy = $Matches[1]
+                    }
+                }
+            } elseif ($msg -match 'audio: the XMA decoder came late to emptied voices.*\blate=(\d+)') {
+                $r.AudioLateVoices += [int]$Matches[1]
             }
             continue
         }
@@ -2067,6 +2418,7 @@ function Read-RunLog([string]$Path) {
     }
     }
     finally { $reader.Dispose() }
+    if ($r.News) { Add-ScreenTime $r.News $r.Last }
     $r.Budget = [math]::Max($budgetSeconds.Count, $keptSeconds.Count)
     $r.FirstErrors = @($errorKinds.Values | ForEach-Object { if ($_.N -gt 1) { "$($_.N)x $($_.Text)" } else { $_.Text } })
     $r.UniqueWarnings = $warnKinds.Count
@@ -2691,12 +3043,8 @@ function Format-PictureLine($Run) {
         $parts = @()
         $outVal = if ($m -and $m['output']) { $m['output'] } else { '' }
         if ($d -and $d['output']) {
-            if ($outVal -match '\(([^)]+)\)$') {
-                $src = $Matches[1]
-                $outVal = "$($d['output']) ($src)"
-            } else {
-                $outVal = $d['output']
-            }
+            if (-not $outVal) { $outVal = $d['output'] }
+            elseif (-not $outVal.StartsWith($d['output'])) { $outVal = "$outVal, screen $($d['output'])" }
         }
         if ($outVal) { $parts += "output $outVal" }
         $renVal = if ($m -and $m['render']) { $m['render'] } else { '' }
@@ -2941,7 +3289,7 @@ function Format-WeatherLine($Run) {
 }
 
 # Public report vocabulary. Copied logs can contain personal text even in key names.
-$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|fast|hybrid|title|free|quality|balanced|performance)$'
+$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance)$'
 $reportSwitchNames = 'VICTORY_ADAPTER VICTORY_DLSS VICTORY_DLSS_MODE VICTORY_FLICKER_TRACE VICTORY_FPS_CAP
 VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAME_INTERVAL_MS VICTORY_FRAME_INTERVAL_US
 VICTORY_FRAME_RATE VICTORY_FSR_FRAMEGEN VICTORY_GAME_DIR VICTORY_HOME VICTORY_HW_RT VICTORY_LOG
@@ -2952,8 +3300,10 @@ VICTORY_UPSCALER VICTORY_VFG_X VICTORY_VSYNC XIAOHU_ADAPTER XIAOHU_AMD_BVH_FENCE
 XIAOHU_AMD_COHERENT_VIEWS XIAOHU_AMD_COMPARE_SPLIT XIAOHU_AMD_COMPILER_GUARD
 XIAOHU_AMD_GLASS_PREPASS XIAOHU_AMD_HEAP_FIRST_LANE XIAOHU_AMD_HEAP_INDEX_SPLIT
 XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LIVE_QUADS
-XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
-XIAOHU_AMD_WORKER_CAP XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
+XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_TRY XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
+XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
+XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
+XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH
 XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
 XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
 XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
@@ -2962,7 +3312,10 @@ XIAOHU_INTEL_IGC_LOCK XIAOHU_INTEL_MAX_CS_DXIL_KB XIAOHU_INTEL_MESH_REST
 XIAOHU_INTEL_NO_BACKGROUND_WORK XIAOHU_INTEL_SINGLE_SUBMIT XIAOHU_LOG XIAOHU_LOG_FILE
 XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING
 XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VSYNC' -split '\s+'
-$reportSettingNames = 'alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
+$reportSettingNames = 'aniso_16 display_mode dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
+even_frames steady_shadows reflection_rays room_light
+performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise vignette
+alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
 decoration_texture_shift deepsurface_quality desired_fps directional_screen_space_shadow_quality
 directional_shadow_quality dlss_preset ds5_icons ds5_triggers exposure first_person fps_pill
 frame_generation frame_generator frame_rate fur_display_quality gamma global_illumination_quality
@@ -3291,6 +3644,423 @@ function Get-VerdictHints($Run, $FolderFlags, [string[]]$Overlays, $ProgFree, $C
     return (($hints | Select-Object -First 3) -join '; ')
 }
 
+function ConvertTo-ReportVersion([string]$Text) {
+    if ($Text -and $Text -match '(\d+)\.(\d+)(?:\.(\d+))?') {
+        $p = if ($Matches[3]) { $Matches[3] } else { '0' }
+        try { return [version]"$($Matches[1]).$($Matches[2]).$p" } catch { return $null }
+    }
+    return $null
+}
+
+# Facts of a run that both wordings below stand on.
+function Get-OtherCommitFact($Run) {
+    $otherMB = [int64]$Run.OtherCommitPeakMB
+    $ramMB = [int64]$Run.LogRamMB
+    $limMB = [int64]$Run.LogCommitLimitMB
+    $high = $otherMB -gt 0 -and (
+        ($ramMB -gt 0 -and $otherMB -ge [math]::Max([int64]10240, [int64]([double]$ramMB * 0.75))) -or
+        ($limMB -gt 0 -and $otherMB -ge 12288 -and $otherMB -ge [int64]([double]$limMB * 0.50)) -or
+        ($ramMB -le 0 -and $otherMB -ge 24576)
+    )
+    return @{ High = [bool]$high; MB = $otherMB; RamMB = $ramMB; LimitMB = $limMB }
+}
+
+function Get-CardMemoryFact($Run, [int]$CardMB = 0) {
+    $size = if ([int]$Run.LogCardMB -gt 0) { [int]$Run.LogCardMB } elseif ($CardMB -gt 0) { $CardMB } else { 0 }
+    $min = if ([int]$Run.VramBudgetMinMB -lt [int]::MaxValue) { [int]$Run.VramBudgetMinMB } elseif ([int]$Run.VramBudgetMB -gt 0) { [int]$Run.VramBudgetMB } else { 0 }
+    $over = ([int]$Run.Budget -ge 5) -or ([int]$Run.Oom -gt 0) -or ([int]$Run.VramOverBudgetBlocks -ge 2) -or
+        ($min -gt 0 -and [int]$Run.VramPeakMB -gt $min -and [int]$Run.Budget -ge 1)
+    $shrunk = ($size -gt 0) -and ($min -gt 0) -and ($min -lt ([double]$size * 0.80)) -and (($size - $min) -ge 1536)
+    return @{ SizeMB = $size; MinBudgetMB = $min; Over = [bool]$over; Shrunk = [bool]$shrunk }
+}
+
+function Test-RunRayTracing($Run) {
+    return [bool](($Run.InEffectRt -and "$($Run.InEffectRt['in_effect'])" -eq 'yes') -or
+        ($Run.RtInit -eq 'DXR 1.1 active') -or ($Run.RtReplaceHwRt -eq $true) -or ($Run.RtReason -match '^on\b'))
+}
+
+function Get-ShaderBuildFact($Run, $ShaderBuild) {
+    $made = 0
+    if ($Run.InEffectShadersReady -and $Run.InEffectShadersReady['made'] -match '^\d+$') { $made = [int]$Run.InEffectShadersReady['made'] }
+    elseif ($Run.HasPipeCounts) { $made = [int]$Run.PipesMade }
+    return @{
+        Cold = [bool](($Run.InEffectShadersReady -and $Run.InEffectShadersReady['cold'] -in @('yes', 'true')) -or
+            ($Run.InEffectShaders -and $Run.InEffectShaders['cold'] -in @('yes', 'true')) -or
+            ($Run.HasPipeCounts -and [int]$Run.PipesLib -eq 0 -and [int]$Run.PipesMade -gt 20) -or
+            ([bool]$Run.ShaderCacheNote))
+        Made = $made
+        MakingInWorld = ([int]$Run.WorldMakingBlocks -ge 2) -or ([int]$Run.WorldMakingMax -ge 50)
+        CompiledInPlay = ([int]$Run.InPlayCompiledCount -ge 5) -or ([double]$Run.InPlayCompiledMs -ge 250.0)
+        EndedBuilding = (-not $Run.World) -and ([int]$Run.LastMakingPending -ge 50)
+        Unfinished = ($null -ne $ShaderBuild) -and ((-not $ShaderBuild.HasEnd) -or ($ShaderBuild.Outcome -eq 'cancelled'))
+    }
+}
+
+function Test-CardReset($Run, [bool]$SysCardReset = $false) {
+    return [bool](([bool]$Run.DeviceRemoved) -or [bool]$Run.HostGpuFailure -or
+        ($Run.Layer -and $Run.Layer.Summary -match 'host GPU failure') -or
+        ([int]$Run.Stall -gt 0) -or $SysCardReset)
+}
+
+# ---- What we found, for the player (logs from 3.4.8 on) ----------------------------------------------------------
+
+# Whether the log is of a version whose lines say what a long frame waited for: older ones are told as they always were.
+function Test-NewsLog($Run) {
+    if (-not $Run) { return $false }
+    if ($Run.News) { return $true }
+    $v = ConvertTo-ReportVersion "$($Run.LogVersion)"
+    return [bool]($v -and $v -ge [version]'3.4.8')
+}
+
+# Minutes with the world on the screen (the whole log where it was not reached).
+function Get-WorldMinutes($Run) {
+    $from = if ($Run.World) { $Run.World } else { $Run.First }
+    if (-not $from -or -not $Run.Last) { return 0.0 }
+    return [math]::Max(0.0, ($Run.Last - $from).TotalMinutes)
+}
+
+# The one thing that makes the card's work ('speed') or its memory ('memory') lighter with these settings.
+function Get-LighterStep($Run, [string]$Of) {
+    if (Test-RunRayTracing $Run) { return @{ Key = 'rt off'; Do = 'Turn ray tracing off in the F1 menu and start the game again.' } }
+    if ($Of -eq 'memory') {
+        if ($Run.FgOn) { return @{ Key = 'fg off'; Do = 'Turn frame generation off in the F1 menu.' } }
+        return @{ Key = 'smaller'; Do = 'Choose a smaller output size in the launcher.' }
+    }
+    return @{ Key = 'upscaler'; Do = 'Choose a faster upscaler setting in the F1 menu, Performance for instance.' }
+}
+
+$script:closePrograms = 'Close other programs before you play, first the browser and anything that records.'
+$script:growPageFile = 'Let Windows manage the size of the page file, on a drive with 40 GB free.'
+$script:sendReport = 'You need not change anything for this: send us this report.'
+
+# What the log proves, as findings for the player: Rank (higher first), Key (one thing to do; findings that share it are
+# told together), What, Do. A number or a line of the log stands behind each; what only may be is said so.
+function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]$SysCardReset = $false, $Link = $null) {
+    $found = New-Object System.Collections.Generic.List[object]
+    $add = { param([double]$Rank, [string]$Key, [string]$What, [string]$Do) $found.Add([pscustomobject]@{ Rank = $Rank; Key = $Key; What = $What; Do = $Do }) }
+    $times = { param($n) if ([int64]$n -eq 1) { 'once' } else { "$(([int64]$n).ToString('N0', $inv)) times" } }
+    $w = if ($Run.News) { $Run.News } else { Get-RunNews @{ News = $null } }
+    $minutes = Get-WorldMinutes $Run
+    $other = Get-OtherCommitFact $Run
+    $card = Get-CardMemoryFact $Run $CardMB
+
+    # Memory of the PC. Refused memory is the worst: it can also draw wrong or hang the card.
+    $refused = [math]::Max([int64]$w.Refused, [int64]$w.Paid + [int64]$w.Without)
+    $memoryDo = if ($other.High) { @{ Key = 'close'; Do = $script:closePrograms } } else { @{ Key = 'page file'; Do = $script:growPageFile } }
+    $reset = Test-CardReset $Run $SysCardReset
+    if ($reset) {
+        if ($w.RefusedBeforeReset) {
+            & $add 100 $memoryDo.Key 'The graphics card stopped answering or was reset. Before that, Windows had refused the game memory.' $memoryDo.Do
+        } else {
+            # (Every cause of these found so far was ours, none a driver's: no advice that would only cost time.)
+            & $add 100 'reset' 'The graphics card stopped answering or was reset. The log alone does not say why.' 'Send us this report, and say what you were doing.'
+        }
+    }
+    if ($refused -gt 0 -and -not ($reset -and $w.RefusedBeforeReset)) {
+        & $add 95 $memoryDo.Key "Windows refused the game memory $(& $times $refused), as it does when RAM and page file together are full. That can make long freezes." $memoryDo.Do
+    } elseif ($Run.CommitLow) {
+        & $add 90 $memoryDo.Key 'RAM and page file together were nearly full.' $memoryDo.Do
+    }
+    if ([int]$Run.FgUploadStutterBlocks -gt 0) {
+        & $add 82 'close' "The PC was short of free memory: $(& $times $Run.FgUploadStutterBlocks) in play a picture took over 150 ms (the longest $([int][math]::Round([double]$Run.FgUploadStutterMaxMs)) ms) while the game waited for new memory." $script:closePrograms
+    }
+    # What other programs hold is told only beside a shortage: alone it harms nobody.
+    if ($other.High -and ($refused -gt 0 -or $Run.CommitLow -or [int]$Run.FgUploadStutterBlocks -gt 0)) {
+        & $add 81 'close' "Other programs held about $(Format-CommitSize $other.MB) of memory." $script:closePrograms
+    }
+
+    # Long frames, by what they waited for. A handful in an hour is no finding.
+    $long = $w.Long
+    $some = { param([int]$n) $n -ge 5 -and $n * 2 -ge $long.N -and $n -ge $minutes * 0.5 }
+    $ofLong = { param([int]$n) "in $n of $($long.N) long frames (short freezes)" }
+    $held = $w.Held
+    $othersMean = $held -and ($held.Game + $held.Rest) -ge $held.Of * 0.85 -and $held.Rest -ge $held.Of * 0.5
+    $named = $false
+    if ($long) {
+        if (& $some $long.Others) {
+            & $add (60 + 20.0 * $long.Others / $long.N) 'close' "Your processor was full $(& $ofLong $long.Others), much of it with other programs or Windows itself." $script:closePrograms
+            $named = $true
+        } elseif ($othersMean -and (& $some ($long.Others + $long.Unnamed)) -and $long.N -ge 10) {
+            # They hold it in every frame, so the log names no single frame after them.
+            & $add 70 'close' "In the $($long.N) long frames (short freezes) your processor was as good as full, and on average $([int][math]::Round($held.Rest)) of its $($held.Of) threads worked for other programs or Windows, not for the game." $script:closePrograms
+            $named = $true
+        }
+    }
+
+    # The card's memory. (Less allowed than the card has is no harm while the game stays inside it.)
+    if ([int]$w.RescueStops + [int]$w.RescueWaits -gt 0) {
+        $step = Get-LighterStep $Run 'memory'
+        & $add 85 $step.Key "The graphics card's memory was too small for what the game had to load: $(& $times ($w.RescueStops + $w.RescueWaits)) it had to be given more room to go on. Things can appear late." $step.Do
+    }
+    if ($card.Over) {
+        $much = "$(if ([int]$Run.VramPeakMB -gt 0 -and $card.MinBudgetMB -gt 0) { " (up to $(Format-CommitSize $Run.VramPeakMB) used, down to $(Format-CommitSize $card.MinBudgetMB) allowed by Windows)" })"
+        if ($card.Shrunk) {
+            & $add 72 'close' "The graphics card's memory was full$much. The card has $(Format-CommitSize $card.SizeMB): Windows gives the game less when other programs use the card too." $script:closePrograms
+        } else {
+            $step = Get-LighterStep $Run 'memory'
+            & $add 72 $step.Key "The graphics card's memory was full$much." $step.Do
+        }
+    }
+
+    # The card's speed: a full card is good as long as the game runs well.
+    $fps = Get-Median $(if ($Run.Fps -and $Run.Fps.Count -gt 0) { $Run.Fps } else { $Run.HostFps })
+    $busyShare = if ([int]$Run.CardBusyWorldCount -ge 3) { [double]$Run.CardBusy100Count / [double]$Run.CardBusyWorldCount } else { 0.0 }
+    $slowCard = $busyShare -ge 0.3 -and $null -ne $fps -and $fps -lt 40.0
+    $cardLong = $long -and (& $some $long.Card)
+    if ($slowCard -or $cardLong) {
+        $step = Get-LighterStep $Run 'speed'
+        $say = @()
+        if ($cardLong) { $say += "The game waited for the graphics card $(& $ofLong $long.Card)." }
+        if ($slowCard) { $say += "The graphics card was fully busy in $([int][math]::Round(100.0 * $busyShare))% of the time, at $($fps.ToString('0', $inv)) rendered frames a second. It cannot do more with these settings." }
+        & $add $(if ($cardLong) { 60 + 20.0 * $long.Card / $long.N } else { 60 }) $step.Key ($say -join ' ') $step.Do
+        if ($cardLong) { $named = $true }
+    }
+
+    # Shaders, where they were built in play (behind a loading screen they disturb nobody).
+    $sh = Get-ShaderBuildFact $Run $ShaderBuild
+    $madeLong = $long -and (& $some $long.Made)
+    $pipesLong = $madeLong -and $w.PipesMs -gt $w.HeapsMs
+    if ($sh.MakingInWorld -or $sh.CompiledInPlay -or $sh.EndedBuilding -or $sh.Unfinished -or $pipesLong) {
+        $say = if ($pipesLong) { "The game was still building shaders $(& $ofLong $long.Made)." }
+            elseif ($sh.MakingInWorld -or $sh.CompiledInPlay) { 'The game was still building shaders while you played. That makes short freezes, and things appear late.' }
+            elseif ($sh.EndedBuilding) { "The game ended while it was still building shaders ($($Run.LastMakingPending) to go)." }
+            else { 'The launcher''s shader build was not finished.' }
+        & $add $(if ($pipesLong) { 60 + 20.0 * $long.Made / $long.N } else { 64 }) 'shaders' $say 'Press Prepare shaders in the launcher and let it run to its end once.'
+    }
+
+    # How the picture gets to the screen.
+    if ($w.OtherScreen) {
+        & $add 58 'screen on card' 'Your screen is connected to other graphics than the card the game runs on, so Windows has to copy every picture over.' 'Plug the screen into the graphics card; on a laptop, switch the screen to that card (MUX).'
+    }
+    $all = 0.0; foreach ($s in $w.ScreenSecs.Values) { $all += $s }
+    $top = $w.ScreenSecs.GetEnumerator() | Where-Object { $_.Key -ne 'direct' } | Sort-Object Value -Descending | Select-Object -First 1
+    $waits = $w.Presents -ge 60 -and $w.Waited * 2 -gt $w.Presents
+    if ($top -and $top.Value -ge 60.0 -and $top.Value * 2 -ge $all -and ($top.Key -like 'composed*' -or $waits)) {
+        $sure = $top.Key -like 'composed*'
+        $do = switch (($top.Key -split ': ')[1]) {
+            'window' { @('full screen', 'the game window does not fill the screen', 'Press Alt+Enter in the game once (full screen).') }
+            'larger' { @('smaller', 'the picture is larger than the screen', 'Choose an output size no larger than your screen.') }
+            'taskbar' { @('click', 'the taskbar stands in front of it', 'Click into the game once after it has started.') }
+            'in front' { @('overlay', 'an overlay or another window stands in front of it', 'Close overlays, and windows that lie over the game.') }
+            'waits' { @('overlay', 'pictures waited for their turn, though nothing was seen in front of the game', 'Close overlays.') }
+            default { $null }
+        }
+        if ($do) {
+            $say = if ($sure) { "Windows draws your game window instead of the game sending its pictures straight to the screen, because $($do[1]). Motion is less smooth that way." }
+                else { "Windows may be drawing your game window instead of the game sending its pictures straight to the screen: $($do[1]). Motion would be less smooth that way." }
+            & $add $(if ($sure) { 48 } else { 42 }) $do[0] $say $do[2]
+        }
+    }
+
+    # Sound. One gap or two come with a loading screen.
+    $dry = [int]$Run.AudioDry; $late = [int]$Run.AudioLateVoices
+    if ($dry -ge 5 -or $late -ge 5) {
+        $say = @()
+        if ($dry -ge 5) { $say += "The sound had $dry short gaps, heard as crackle." }
+        if ($late -ge 5) { $say += "$late single sounds came late or were cut short." }
+        $full = ($dry -ge 5 -and "$($Run.AudioDryWhy)" -eq 'all processors were taken') -or ($dry -lt 5 -and [int]$w.LateBusyPct -ge 90)
+        if ($full) { & $add 56 'close' "$($say -join ' ') Your processor was full then." $script:closePrograms }
+        elseif ($late -ge 5) { & $add 55 'sound' ($say -join ' ') 'Add the line XIAOHU_XMA_PRIORITY=2 to victory-settings.txt and try again.' }
+        else { & $add 55 'send' ($say -join ' ') $script:sendReport }
+    }
+
+    # The PC.
+    if ($Run.LoadDrive -eq 'hard disk' -and [int]$Run.LoadDrivePct -ge 50) {
+        & $add 50 'ssd' 'The game lies on a hard disk, and loading mostly waited for that drive.' 'Move the game to an SSD.'
+    }
+    if ($Link -and [int]$Link.Lanes -gt 0 -and (Get-Command Format-CardLink -ErrorAction SilentlyContinue) -and (Format-CardLink $Link).Advice) {
+        & $add 45 'slot' "The graphics card has only $([int]$Link.Lanes) lanes to the processor. The game sends it a lot of data, so this can cost frames." 'On a desktop PC, put the card into the slot nearest the processor.'
+    }
+
+    # Ours: nothing the player can do.
+    if ($w.FlashesInLine -ge 100) {
+        & $add 35 'send' "Lamps may have flickered: $(& $times $w.Flashes) some lights were missing for one to three frames." $script:sendReport
+    }
+    if ([int64]$Run.ViewsRefused -gt 0 -or [int64]$Run.ViewsPast -gt 0) {
+        & $add 30 'send' 'Things may have been missing in the picture: the game asked for more views of its data than this version has room for.' $script:sendReport
+    }
+    $ownLong = if ($long) { $long.Unnamed + $(if ($madeLong -and -not $pipesLong -and [int]$Run.FgUploadStutterBlocks -eq 0) { $long.Made } else { 0 }) } else { 0 }
+    if (-not $named -and $ownLong -ge 20 -and $ownLong * 2 -ge $long.N -and $ownLong -ge $minutes * 2.0) {
+        $lands = if ($w.Landed -and $w.Landed.All -gt 0 -and $w.Landed.Long -ge 2.0 * $w.Landed.All) { ' Many textures were loaded during them.' } else { '' }
+        & $add 20 'send' "The game had $($long.N) long frames (short freezes), and nothing on your PC explains most of them.$lands" $script:sendReport
+    }
+
+    # Findings with the same thing to do are told together, at the place of the most important one.
+    $told = New-Object System.Collections.Generic.List[object]
+    foreach ($f in ($found | Sort-Object Rank -Descending)) {
+        $same = $told | Where-Object { $_.Key -eq $f.Key } | Select-Object -First 1
+        if ($same) { $same.What += " $($f.What)" } else { $told.Add($f) }
+    }
+    return @($told | Select-Object -First 5)
+}
+
+function Format-PlayerFindings($Findings) {
+    $list = @($Findings | Where-Object { $_ })
+    if ($list.Count -eq 0) { return @('What we found: none of the causes we know in this run.') }
+    $out = @('What we found (the most important first):')
+    $n = 0
+    foreach ($f in $list) { $n++; $out += "$n. $($f.What) $($f.Do)" }
+    return $out
+}
+
+# The numbers behind it, for us: only what the log had.
+function Format-NewsNumbers($Run, $Link = $null) {
+    $w = if ($Run.News) { $Run.News } else { Get-RunNews @{ News = $null } }
+    $f1 = { param($v) ([double]$v).ToString('0.0', $inv) }
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($w.Long) {
+        $l = $w.Long
+        $out.Add("  long frames: $($l.N) in $(& $f1 (Get-WorldMinutes $Run)) min, $($l.Ms) ms lost: others $($l.Others) ($($l.OthersMs)), card $($l.Card) ($($l.CardMs)), made $($l.Made) ($($l.MadeMs)), unnamed $($l.Unnamed) ($($l.UnnamedMs))")
+        if ($w.Longest) {
+            $o = $w.Longest
+            $out.Add("  longest: $(& $f1 $o.Ms) ms: heaps $(& $f1 $o.Heaps), pipelines $(& $f1 $o.Pipes), card $(& $f1 $o.Card), submissions $(& $f1 $o.Subs), $($o.Reads) reads $(& $f1 $o.ReadMs)$(if ($o.Textures -ge 0) { ", $($o.Textures) textures" })$(if ($o.After -ge 0) { "; $(& $f1 $o.After) s after a load" })")
+        }
+    }
+    $cpu = @()
+    if ($w.Held) { $cpu += "of $($w.Held.Of) threads game / rest $(& $f1 $w.Held.Game) / $(& $f1 $w.Held.Rest) in long frames, $(& $f1 $w.Held.GameAll) / $(& $f1 $w.Held.RestAll) in all" }
+    if ($Run.Cores) { $cpu += "cores $($Run.Cores.Fast) fast $($Run.Cores.Slow) slow $($Run.Cores.LowPower) low-power, mode $($Run.Cores.Mode), $($Run.Cores.FastProcessors) fast threads" }
+    if ($cpu.Count) { $out.Add("  processor: $($cpu -join '; ')") }
+    if ($w.Landed) { $out.Add("  textures landed in 10 ms: $(& $f1 $w.Landed.Long) in long frames, $(& $f1 $w.Landed.All) in all") }
+    if ($w.Hitches) { $out.Add("  over 100 ms: $($w.Hitches) told, the longest $(& $f1 $w.HitchMs) ms$(if ($w.FreeRamMB -ge 0) { ", least free RAM then $($w.FreeRamMB) MB" })") }
+    if ($w.Refused -or $w.Paid -or $w.Without) { $out.Add("  upload memory: refused $($w.Refused)x; through the reserve $($w.Paid)x ($($w.PaidMB) MB, longest $(& $f1 $w.PaidMs) ms); sent without $($w.Without)x$(if ($w.RefusedBeforeReset) { '; before the reset' })") }
+    if ($w.RescueStops -or $w.RescueWaits) { $out.Add("  streaming rescue: $($w.RescueStops) at its stop, $($w.RescueWaits) in a wait, budget up to $($w.RescueMB) MB") }
+    $screen = @($w.ScreenSecs.GetEnumerator() | Sort-Object Value -Descending | ForEach-Object { "$($_.Key) $([int]$_.Value) s" })
+    if ($screen.Count) { $out.Add("  screen: $($screen -join ', ')$(if ($w.ScreenSize) { "; $($w.ScreenSize)" }); presents waited $($w.Waited) of $($w.Presents)$(if ($w.OtherScreen) { '; on other graphics' })") }
+    elseif ($w.OtherScreen) { $out.Add('  screen: on other graphics') }
+    if ($Link -and [int]$Link.Lanes -gt 0) { $out.Add("  card link: x$([int]$Link.Lanes) of x$([int]$Link.MaxLanes), generation $([int]$Link.MaxGen) at best") }
+    if ($Run.AudioDry -or $Run.AudioLateVoices) { $out.Add("  sound: dry $($Run.AudioDry)x $($Run.AudioDryMs) ms, longest $([math]::Max(0, [int]$Run.AudioDryWorst)); decoder late $($Run.AudioLateVoices)x, PC busy $($w.LateBusyPct)%") }
+    if ($w.LightLines) { $out.Add("  lights: $([math]::Max(0, $w.LightsLeast)) to $($w.LightsMost); gone and back $($w.Flashes)x, most in a line $($w.FlashesInLine)$(if ($w.FlashWorst) { " (from $($w.FlashWorst))" })") }
+    $views = @()
+    if ($Run.ViewLimit) { $views += "highest slot $($Run.ViewHighest) of $($Run.ViewLimit), past the end $($Run.ViewsPast)" }
+    if ($Run.ViewsRefused) { $views += "no free slot $($Run.ViewsRefused)x" }
+    if ($Run.ViewsStagedFull) { $views += 'staged region full' }
+    if ($w.WaitBodies -or $w.WaitCulls) { $views += "waiting at a submission: bodies $($w.WaitBodies), culls $($w.WaitCulls)" }
+    if ($views.Count) { $out.Add("  views: $($views -join '; ')") }
+    if ($Run.LoadDrive) { $out.Add("  loading: up to $(& $f1 $Run.LoadSecs) s from $($Run.LoadDrive), $($Run.LoadDrivePct)% of the readers' time waiting for it") }
+    if ($out.Count -eq 0) { return @() }
+    return @('Numbers for us:') + @($out)
+}
+
+# The same for logs up to 3.4.7: known causes in plain words at the top of the report, so a player can help themselves.
+# Uses only strictly validated numbers, resolutions, and version digits (never paths, names, or serials).
+function Get-PlainCauses($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]$SysCardReset = $false) {
+    $items = New-Object System.Collections.Generic.List[string]
+    $verRaw = if ($Run -and $Run.LogVersion -match '^(\d+\.\d+(?:\.\d+)*)$') { $Matches[1] } else { '' }
+    $verParsed = ConvertTo-ReportVersion $verRaw
+
+    if ($Run) {
+        # (1) Frame-thread 128 MB upload heap grows coinciding with >150 ms stutters = PC short of memory.
+        if ([int]$Run.FgUploadStutterBlocks -gt 0) {
+            $nBlk = [int]$Run.FgUploadStutterBlocks
+            $nGrw = [int]$Run.FgUploadStutterGrows
+            $maxMs = [int][math]::Round([double]$Run.FgUploadStutterMaxMs)
+            $timesWord = if ($nBlk -eq 1) { '1 time' } else { "$nBlk times" }
+            $growWord = if ($nGrw -eq 1) { '1 grow' } else { "$($nGrw.ToString('N0', $inv)) grows" }
+            $fix1 = if ($null -eq $verParsed -or $verParsed -lt [version]'3.4.7') {
+                'Close other programs before playing, keep free space on your page-file drive, and update to 3.4.7 or newer.'
+            } else {
+                'Close other programs before playing and keep free space on your page-file drive.'
+            }
+            $items.Add("- PC short of memory (stutters): $timesWord in play a frame over 150 ms (longest $maxMs ms) came with 128 MB memory blocks made on a frame thread ($growWord). $fix1")
+        }
+
+        # (2) Other programs holding much of the PC's committed memory (system commit minus process commit).
+        $other = Get-OtherCommitFact $Run
+        $otherMB = $other.MB; $ramMB = $other.RamMB; $limMB = $other.LimitMB
+        if ($other.High) {
+            $ctx2 = if ($ramMB -gt 0) { " (on $(Format-CommitSize $ramMB) RAM)" }
+                elseif ($limMB -gt 0) { " (out of a $(Format-CommitSize $limMB) commit limit)" }
+                else { '' }
+            $items.Add("- Other programs hold much of the PC's memory: about $(Format-CommitSize $otherMB) of committed memory was held by other programs$ctx2. Close browsers, editors, and other memory-heavy programs before playing.")
+        }
+
+        # (3) Card memory past Windows' budget, and/or budget far under the card's size (= other programs use the card).
+        $cardFact = Get-CardMemoryFact $Run $CardMB
+        $cardSizeMB = $cardFact.SizeMB; $minBudMB = $cardFact.MinBudgetMB; $overBudget = $cardFact.Over; $budgetShrunk = $cardFact.Shrunk
+        if ($overBudget -or $budgetShrunk) {
+            $overBits = @()
+            if ([int]$Run.VramPeakMB -gt 0) { $overBits += "peak $(Format-CommitSize $Run.VramPeakMB)" }
+            if ([int]$Run.Budget -gt 0) { $overBits += "$($Run.Budget) s over budget" }
+            if ([int]$Run.Oom -gt 0) {
+                $oomWord = if ([int]$Run.Oom -eq 1) { '1 pipeline refused' } else { "$($Run.Oom) pipelines refused" }
+                $overBits += "$oomWord for memory"
+            }
+            $overDesc = if ($overBits.Count -gt 0) { $overBits -join ', ' } else { 'usage passed the budget' }
+            if ($overBudget -and $budgetShrunk) {
+                $items.Add("- Card memory past budget and other programs use the card: card memory went past Windows' budget ($overDesc), and the budget fell to $(Format-CommitSize $minBudMB) on a $(Format-CommitSize $cardSizeMB) card because other programs are using it. Close browsers, video or recording apps, overlays, and other 3D programs before playing, or lower texture and output settings.")
+            } elseif ($budgetShrunk) {
+                $items.Add("- Other programs use the graphics card: Windows gave the game a budget of $(Format-CommitSize $minBudMB) on a $(Format-CommitSize $cardSizeMB) card, far under the card's size. Close browsers, video or recording apps, overlays, and other 3D programs before playing.")
+            } else {
+                $budPart = if ($minBudMB -gt 0) { " (budget $(Format-CommitSize $minBudMB))" } else { '' }
+                $items.Add("- Card memory past budget: the game went past the budget Windows gives ($overDesc)$budPart. Lower the output size, texture quality, or frame generation, or turn off ray tracing.")
+            }
+        }
+
+        # (4) Graphics card at 100% = settings too high (name ray tracing and output size).
+        if ([int]$Run.CardBusyWorldCount -ge 3 -and [int]$Run.CardBusy100Count -ge 3 -and
+            (([double]$Run.CardBusy100Count / [double]$Run.CardBusyWorldCount) -ge 0.30)) {
+            $pct100 = [int][math]::Round(100.0 * [double]$Run.CardBusy100Count / [double]$Run.CardBusyWorldCount)
+            $rtOn = Test-RunRayTracing $Run
+            $rawOut = ''
+            # The game's own size first: the display line holds the screen's, which can be larger.
+            if ($Run.InEffectMode -and $Run.InEffectMode['output']) { $rawOut = "$($Run.InEffectMode['output'])" }
+            elseif ($Run.InEffectDisplay -and $Run.InEffectDisplay['output']) { $rawOut = "$($Run.InEffectDisplay['output'])" }
+            elseif ($Run.SwapChainWidth -gt 0 -and $Run.SwapChainHeight -gt 0) { $rawOut = "$($Run.SwapChainWidth)x$($Run.SwapChainHeight)" }
+            elseif ($Run.DlssOutputSize) { $rawOut = "$($Run.DlssOutputSize)" }
+            $outRes = if ($rawOut -match '\b(\d{3,5}x\d{3,5})\b') { $Matches[1] } else { '' }
+            $setBits = @()
+            if ($rtOn) { $setBits += 'ray tracing on' }
+            if ($outRes) { $setBits += "output $outRes" }
+            $setCtx = if ($setBits.Count -gt 0) { " ($($setBits -join ', '))" } else { '' }
+            $fix4 = if ($rtOn) {
+                'Turn off ray tracing or lower the output size (or upscaler quality) in the launcher or F1 menu.'
+            } else {
+                'Lower the output size (or upscaler quality) and keep ray tracing off in the launcher or F1 menu.'
+            }
+            $items.Add("- Graphics card at 100%: the card ran at 100% in $pct100% of gameplay$setCtx, so settings are too high for it. $fix4")
+        }
+
+        # (5) Shaders still being built.
+        $shFact = Get-ShaderBuildFact $Run $ShaderBuild
+        $isCold = $shFact.Cold; $madeCount = $shFact.Made; $madeMany = $madeCount -ge 50; $makingInWorld = $shFact.MakingInWorld
+        $compiledInPlay = $shFact.CompiledInPlay; $endedBuilding = $shFact.EndedBuilding; $sbUnfinished = $shFact.Unfinished
+        if ($isCold -or $madeMany -or $makingInWorld -or $compiledInPlay -or $endedBuilding -or $sbUnfinished) {
+            $shBits = @()
+            if ($madeMany) { $shBits += "$($madeCount.ToString('N0', $inv)) new pipelines built" }
+            elseif ($isCold) { $shBits += 'cold shader cache' }
+            if ($compiledInPlay) { $shBits += "$($Run.InPlayCompiledCount) compiled during play ($([int][math]::Round([double]$Run.InPlayCompiledMs)) ms)" }
+            if ($makingInWorld) { $shBits += "up to $($Run.WorldMakingMax) still being made in play" }
+            elseif ($endedBuilding) { $shBits += "log ended with $($Run.LastMakingPending) still being made" }
+            if ($sbUnfinished) { $shBits += 'launcher shader pre-build unfinished' }
+            $shDesc = if ($shBits.Count -gt 0) { " ($($shBits -join '; '))" } else { '' }
+            $items.Add("- Shaders still being built: shaders and pipelines were still being compiled during this run$shDesc, which causes stutters and long waits. Let the launcher's shader build finish once, or keep playing a few minutes until the cache finishes saving.")
+        }
+
+        # (6) Graphics card was reset, with the version (fixed in 3.4.5 for one cause).
+        if (Test-CardReset $Run $SysCardReset) {
+            if ($verParsed -and $verParsed -lt [version]'3.4.5') {
+                $verClause = "version $verRaw; one cause of card resets was fixed in 3.4.5"
+                $fix6 = 'Update to the newest build and graphics driver, then test again.'
+            } elseif ($verParsed) {
+                $verClause = "version $verRaw; one cause was fixed in 3.4.5, so this is another cause"
+                $fix6 = 'Update your graphics driver, remove any card overclock, and share this report (test with ray tracing off too).'
+            } else {
+                $verClause = 'version not logged; one cause of card resets was fixed in 3.4.5'
+                $fix6 = 'Update to the newest build and graphics driver, and share this report if it happens again.'
+            }
+            $items.Add("- Graphics card was reset: the card stopped answering or was reset ($verClause). $fix6")
+        }
+    } elseif ($null -ne $ShaderBuild -and ((-not $ShaderBuild.HasEnd) -or ($ShaderBuild.Outcome -eq 'cancelled'))) {
+        $items.Add("- Shaders still being built: the launcher's shader build did not finish, which causes stutters and long waits when you play. Let the launcher's shader build finish once before starting the game.")
+    }
+
+    if ($items.Count -eq 0) { return @() }
+    $out = New-Object System.Collections.Generic.List[string]
+    $out.Add('What we found (known causes, in plain words):')
+    foreach ($it in $items) { $out.Add($it) }
+    return @($out)
+}
+
 # ---- The report ----------------------------------------------------------------------------------------------
 
 function Format-Bar1Tail([string]$Bar1Note, [bool]$CvvRefused, [string]$Windows) {
@@ -3301,6 +4071,22 @@ function Format-Bar1Tail([string]$Bar1Note, [bool]$CvvRefused, [string]$Windows)
         if ($Windows -match 'Windows 11') { return '; BAR1=off (Windows 11: turn on Resizable BAR in BIOS if available)' }
     }
     "; BAR1=$Bar1Note"
+}
+
+# Fast and slow cores and where the game's threads were put, from the run's start; '' on a processor with one kind.
+function Format-CoresLine($Cores) {
+    if (-not $Cores) { return '' }
+    $kinds = "$($Cores.Fast) fast, $($Cores.Slow) slow$(if ($Cores.LowPower -gt 0) { ", $($Cores.LowPower) low-power" })"
+    $where = switch ($Cores.Mode) {
+        'Fast' { 'the game was held to the fast ones (idle slow cores in the CPU line are no spare room for it)' }
+        'Hybrid' { 'the game used fast and slow ones' }
+        'Title' { 'the game used the console''s own placement' }
+        default { 'Windows placed the game''s threads' }
+    }
+    $tight = if ($Cores.Mode -eq 'Fast' -and $Cores.FastProcessors -gt 0 -and $Cores.FastProcessors -lt 10) {
+        "; they offer $($Cores.FastProcessors) threads, the game can use about 10: XIAOHU_HYBRID_POOLS=wide in victory-settings.txt is an untested try"
+    } else { '' }
+    "$kinds; $where$tight"
 }
 
 function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild = 0, [string]$OverrideCardName = '', [string]$OverrideDriver = '', [string]$OverrideShaderBuildDir = '') {
@@ -3398,6 +4184,8 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         if ($pParts.Count -gt 0) { & $say "Power:     $($pParts -join '; ')" }
     }
     $cardName = ''
+    $cardMemMB = 0
+    $cardLink = $null
     try {
         # Resolve (Name, DedicatedMB, DriverVersion) atomically from the same adapter so hybrid AMD iGPU + NVIDIA
         # dGPU laptops never report the iGPU name/driver with the dGPU's VRAM.
@@ -3422,7 +4210,9 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
             if ($card) { $name = $card.Name; $cardDrv = "$($card.DriverVersion)" }
         }
         $cardName = $name
+        if ($mb -le 0 -and $run -and $run.LogCardMB -gt 0) { $mb = $run.LogCardMB }
         if ($mb -le 0 -and $run -and $run.StartupVramMB -gt 0) { $mb = $run.StartupVramMB }
+        $cardMemMB = [int]$mb
         $regCard = Get-CardRegistryInfo $name
         $dispInfo = Get-DisplayInfo $name
         $wddmVer = if ($cardDrv) { $cardDrv } elseif ($run -and $run.StartupDriver) { $run.StartupDriver } elseif ($regCard.DriverVersion) { $regCard.DriverVersion } else { '' }
@@ -3441,7 +4231,12 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         } elseif ($drvDate) {
             $drvStr = "driver date $drvDate"
         }
-        if ($name) { & $say "Card:      $name$(if ($mb -gt 0) { ", $mb MB of its own memory" })$(if ($run -and $run.StartupDxgiBudgetMB -gt 0) { ", DXGI budget $($run.StartupDxgiBudgetMB) MB" })$(if ($drvStr) { ", $drvStr" })" }
+        $link = if ($checks -and (Get-Command Get-CardLink -ErrorAction SilentlyContinue)) { $cardLink = Get-CardLink $name; Format-CardLink $cardLink } else { $null }
+        if ($name) { & $say "Card:      $name$(if ($link -and $link.Short) { ", $($link.Short)" })$(if ($mb -gt 0) { ", $mb MB of its own memory" })$(if ($run -and $run.StartupDxgiBudgetMB -gt 0) { ", DXGI budget $($run.StartupDxgiBudgetMB) MB" })$(if ($drvStr) { ", $drvStr" })" }
+        if ($link -and $link.Advice) { & $say "Card link: $($link.Advice)" }
+        if ($selected -and $selected.ScreenOn -and $selected.Name -eq $name) {
+            & $say "Screen:    it hangs on $($selected.ScreenOn), not on the graphics card: Windows copies every shown picture over, generated ones too. A laptop's setting for the graphics card alone (MUX, 'discrete only'), or a screen plugged into the card, saves that."
+        }
         if ($checks -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
             $advBuild = if ($winBuild -gt 0) { $winBuild } else { Get-WindowsBuildNumber }
             $advCard = if ($OverrideCardName) { $OverrideCardName } else { $name }
@@ -3507,6 +4302,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         if ($ver -or $hash -or $logBuild) { & $say "Fork:      $(if ($ver) { $ver } else { 'version not known' })$(if ($hash) { ", $exeName SHA-256 $hash" })$logBuild" }
     }
     catch { }
+    $sbDataForCauses = $null
     try {
         $sbDir = if ($OverrideShaderBuildDir) { $OverrideShaderBuildDir } else { $script:ShaderBuildDirOverride }
         $sbLogPath = if ($sbDir) { Find-ShaderBuildLog -SearchDirs @($sbDir) } else { Find-ShaderBuildLog }
@@ -3517,13 +4313,25 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
                 foreach ($sbLine in @(Format-ShaderBuildReportLines $sbData $effCard $run)) {
                     & $say $sbLine
                 }
+                $sameFolder = $false
+                if ($LogPath) {
+                    try {
+                        $sameFolder = ([IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($sbLogPath))).Equals([IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($LogPath)), [StringComparison]::OrdinalIgnoreCase)
+                    } catch { }
+                }
+                if (-not $LogPath -or $sameFolder) { $sbDataForCauses = $sbData }
             }
         }
     }
     catch { }
 
     # The run.
-    if (-not $LogPath) { & $say 'Run log:   none found (start the game once through Xiaohu-Launcher.cmd or PLAY_FRAMEGEN.cmd).'; return $out }
+    if (-not $LogPath) {
+        & $say 'Run log:   none found (start the game once through Xiaohu-Launcher.cmd or PLAY_FRAMEGEN.cmd).'
+        $pc0 = @(Get-PlainCauses $null $cardMemMB $sbDataForCauses $false)
+        if ($pc0.Count -gt 0 -and $out.Count -ge 1) { $out.InsertRange(1, [string[]]$pc0) }
+        return $out
+    }
     if (-not $run) { & $say 'Run log:   could not be read.'; return $out }
     # Each line on its own: one that fails is left out, the others still come.
     $from = $null; $to = $null; $next = $null
@@ -3577,6 +4385,8 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         if ($wLine) { & $say "Weather:   $wLine" }
     } catch { }
     try {
+        $coresLine = Format-CoresLine $run.Cores
+        if ($coresLine) { & $say "Cores:     $coresLine" }
         if ($run.TopologySummary) { & $say "CPU placement at startup: $($run.TopologySummary)" }
         if ($run.HitchSamples) { & $say "Hitch explainer: $($run.HitchSamples) recorded; longest interval (subsystem thread times overlap): $($run.HitchFields)" }
         $swLine = Format-RunSwitchesLine $run
@@ -3599,7 +4409,10 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
             $aName = if ($run.AudioEndpoint) { $run.AudioEndpoint } else { 'unknown' }
             $aState = if ($run.AudioFallback) { 'STALLED -> switched to null sink (select active speakers/headphones in Windows)' }
                 elseif ($run.AudioStalled) { 'STALLED (0 frames consumed; select active speakers/headphones in Windows)' }
+                elseif ($run.AudioCameBack -gt 0) { "ok; stood still $($run.AudioCameBack)x and came back" }
                 else { 'ok' }
+            if ($run.AudioDry -gt 0) { $aState += "; ran dry $($run.AudioDry)x, $($run.AudioDryMs) ms in all; the longest: $($run.AudioDryWhy)" }
+            if ($run.AudioLateVoices -gt 0) { $aState += "; decoder late $($run.AudioLateVoices)x" }
             & $say "Audio:     $aName ($aState)"
         }
     } catch { }
@@ -3843,6 +4656,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         & $say "Stall:     $(if ($why) { ($why -join ', ') + ': the card stopped answering' } else { 'no card stall evidence' })"
     }
     catch { }
+    $sysCardReset = $false
     try {
         if ($from -and $to) {
             # From the run's start to $AfterMinutes after its end (an unclean restart after a stall is logged at the
@@ -3873,6 +4687,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
                 catch { }
             }
             if ($ev.Count) {
+                if (@($ev | Where-Object { $_.ProviderName -eq 'Display' -and $_.Id -eq 4101 }).Count -gt 0) { $sysCardReset = $true }
                 $first = $ev | Sort-Object TimeCreated | Select-Object -First 1
                 # The driver's own text (nvlddmkm, Display); the restarts are said in words.
                 $text = @()
@@ -3899,6 +4714,14 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         $hintsLine = Get-VerdictHints $run $folderFlags $overlays $progFree $cacheFree
         if ($hintsLine) { & $say "Verdict hints: $hintsLine" }
     } catch { }
+    try {
+        $plainCauses = if (Test-NewsLog $run) {
+            @(Format-PlayerFindings (Get-PlayerFindings $run $cardMemMB $sbDataForCauses $sysCardReset $cardLink)) + @(Format-NewsNumbers $run $cardLink)
+        } else { @(Get-PlainCauses $run $cardMemMB $sbDataForCauses $sysCardReset) }
+        if ($plainCauses.Count -gt 0 -and $out.Count -ge 1) {
+            $out.InsertRange(1, [string[]]$plainCauses)
+        }
+    } catch { }
     return $out
 }
 
@@ -3924,12 +4747,15 @@ function Invoke-Report {
     $ctx = New-PrivacyContext $games $script:ExtraNames
     $game =$games | Where-Object { try { Test-Path -LiteralPath $_ } catch { $false } } | Select-Object -First 1
     # Cleaned first, then cut to length (a cut inside a path would hide it from the rules).
-    $lines = @(Get-ReportLines $path "$game" | ForEach-Object {
+    $made = @(Get-ReportLines $path "$game")
+    # (The findings and their numbers come on top of the lines a report always had.)
+    $most = if ($made -contains 'Numbers for us:') { 90 } else { 70 }
+    $lines = @($made | ForEach-Object {
             $p = Protect-Text $_ $ctx
             if ($p -match '^(Tail: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
             elseif ($p -match '^(GPU fault: |Config: |Commit: |Hitches: |FrameWait: |Compiling: |Calling: |Last creation: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
-        } | Where-Object { $null -ne $_ } | Select-Object -First 70)
+        } | Where-Object { $null -ne $_ } | Select-Object -First $most)
     $lines | ForEach-Object { Write-Host $_ }
     if (-not $NoSave) {
         $text = ($lines -join "`r`n") + "`r`n"
@@ -4459,6 +5285,21 @@ function Invoke-SelfTest {
                 throw "dual-GPU laptop selected wrong card: $($picked | ConvertTo-Json -Compress)"
             }
             if (Test-CardWithoutDlss $picked.Name) { throw 'RTX 5090 Laptop mistakenly flagged as no-DLSS' }
+            if ($picked.ScreenOn -ne 'AMD Radeon(TM) 610M') { throw "the screen on the processor's graphics was not seen: '$($picked.ScreenOn)'" }
+            $ownScreen = Select-BestCard @([pscustomobject]@{ Name = 'NVIDIA GeForce RTX 4070'; DedicatedMB = [int64]12282; DriverVersion = '32.0.16.1088'; HasMonitor = $true }, $dualLaptop[0]) '' 0
+            if ($ownScreen.ScreenOn) { throw "a card with its own screen was told to have none: '$($ownScreen.ScreenOn)'" }
+            # PCI Express link words: full and x8 links say nothing more, x4 of generation 4 and x8 of 3 do.
+            foreach ($case in @(@(16, 16, 4, 'PCIe x16', $false), @(8, 8, 4, 'PCIe x8', $false), @(8, 16, 5, 'PCIe x8 (the card can x16)', $false),
+                    @(4, 16, 4, 'PCIe x4 (the card can x16)', $true), @(8, 16, 3, 'PCIe x8 (the card can x16)', $true), @(0, 0, 0, '', $false))) {
+                $lw = Format-CardLink @{ Lanes = $case[0]; MaxLanes = $case[1]; MaxGen = $case[2] }
+                if ($lw.Short -ne $case[3] -or [bool]$lw.Advice -ne $case[4]) { throw "card link words wrong for x$($case[0]) of x$($case[1]) gen $($case[2]): $($lw.Short) / $($lw.Advice)" }
+            }
+            # Fast and slow cores in plain words.
+            $tightCores = Format-CoresLine @{ Mode = 'Fast'; Fast = 8; Slow = 16; LowPower = 0; FastProcessors = 8 }
+            if ($tightCores -notlike '8 fast, 16 slow; the game was held to the fast ones*they offer 8 threads*') { throw "cores line wrong: $tightCores" }
+            if ((Format-CoresLine @{ Mode = 'Fast'; Fast = 8; Slow = 16; LowPower = 0; FastProcessors = 12 }) -like '*they offer*') { throw 'cores line calls 12 fast processors few' }
+            if ((Format-CoresLine @{ Mode = 'Hybrid'; Fast = 4; Slow = 8; LowPower = 2; FastProcessors = 8 }) -ne '4 fast, 8 slow, 2 low-power; the game used fast and slow ones') { throw 'hybrid cores line wrong' }
+            if (Format-CoresLine $null) { throw 'cores line without two kinds of core' }
             $pickedNamed = Select-BestCard $dualLaptop '610M' 0
             if (-not $pickedNamed -or $pickedNamed.Name -ne 'AMD Radeon(TM) 610M' -or $pickedNamed.DedicatedMB -ne 2048 -or $pickedNamed.DriverVersion -ne '32.0.21045.29003') {
                 throw 'VICTORY_ADAPTER override mixed card fields'
@@ -4718,6 +5559,36 @@ function Invoke-SelfTest {
         )) {
             if ($audioStallRep.IndexOf($needAudio) -lt 0) { $bad++; Write-Host "MISSING in audio-stall report: $needAudio`n$audioStallRep" }
         }
+        # The device stood still (sleep of the PC), the silent stand-in took over, the device came back: no fault to report.
+        $audioBackLog = Join-Path $dir 'victory-nvidia-audioback.log'
+        $audioBackRows = @(
+            "# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality",
+            "$(& $st 1)  INFO xiaohu_hle::modules::wasapi: audio: WASAPI spatial stream activated name=Speakers (USB DAC) sample_rate=48000 max_frames=480 max_dynamic=0 period_ms=10 has_event=true",
+            "$(& $st 4)  WARN xiaohu_hle::modules::wasapi: audio: WASAPI endpoint stalled (spatial stream: 0 frames consumed / EventHandle not signaled) name=Speakers (USB DAC) stalled_ms=1503 updates=11651",
+            "$(& $st 5)  WARN xiaohu_hle::modules::wasapi: audio: switching stalled WASAPI spatial stream to clock-paced null sink (silent fallback so the game does not stall) name=Speakers (USB DAC) stalled_ms=2506 updates=11651 host_passes=11651",
+            "$(& $st 8)  INFO xiaohu_hle::modules::wasapi: audio: the WASAPI endpoint plays again; the title's sound goes to it name=Speakers (USB DAC)"
+        )
+        [IO.File]::WriteAllLines($audioBackLog, $audioBackRows, (New-Object Text.UTF8Encoding($false)))
+        $script:Log = $audioBackLog; $script:GameDir = ''; $script:NoSave = $true
+        $audioBackRep = (@(Invoke-Report)) -join "`n"
+        if ($audioBackRep.IndexOf('Audio:     Speakers (USB DAC) (ok; stood still 1x and came back)') -lt 0 -or $audioBackRep.IndexOf('audio device stalled') -ge 0) {
+            $bad++; Write-Host "a sound device that came back is reported as stalled:`n$audioBackRep"
+        }
+        # A device that ran dry: counts add up, the cause is that of the longest hole.
+        $audioDryLog = Join-Path $dir 'victory-nvidia-audiodry.log'
+        $audioDryRows = @(
+            "# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: VICTORY_DLSS=1 VICTORY_DLSS_MODE=quality",
+            "$(& $st 1)  INFO xiaohu_hle::modules::wasapi: audio: WASAPI spatial stream activated name=Speakers (USB DAC) sample_rate=48000 max_frames=480 max_dynamic=0 period_ms=10 has_event=true",
+            "$(& $st 4)  INFO xiaohu_hle::modules::wasapi: audio: the device ran dry (heard as crackle or a dropout; the longest one is described) name=Speakers (USB DAC) holes=1 lost_ms=80 longest_ms=95 ran_ms=2 asked_again=true pc_busy_percent=99 cause=`"all processors were taken`"",
+            "$(& $st 8)  INFO xiaohu_hle::modules::wasapi: audio: the device ran dry (heard as crackle or a dropout; the longest one is described) name=Speakers (USB DAC) holes=2 lost_ms=20 longest_ms=25 ran_ms=20 asked_again=true pc_busy_percent=50 cause=`"the title's sound thread worked that long`"",
+            "$(& $st 9)  INFO xiaohu_hle::modules::wasapi: audio: the XMA decoder came late to emptied voices (single sounds may have been cut; XIAOHU_XMA_PRIORITY=2 puts it before other work) late=3 longest_ms=41 pc_busy_percent=99"
+        )
+        [IO.File]::WriteAllLines($audioDryLog, $audioDryRows, (New-Object Text.UTF8Encoding($false)))
+        $script:Log = $audioDryLog; $script:GameDir = ''; $script:NoSave = $true
+        $audioDryRep = (@(Invoke-Report)) -join "`n"
+        if ($audioDryRep.IndexOf('Audio:     Speakers (USB DAC) (ok; ran dry 3x, 100 ms in all; the longest: all processors were taken; decoder late 3x)') -lt 0) {
+            $bad++; Write-Host "a sound device that ran dry is not reported:`n$audioDryRep"
+        }
         # Unquoted tracing Display (%name) format emitted by wasapi.rs on real runs.
         $audioOkLog = Join-Path $dir 'victory-nvidia-audiook.log'
         $audioOkRows = @(
@@ -4843,6 +5714,7 @@ function Invoke-SelfTest {
         & $assertEq 'in-effect CPU fast' (Format-CpuFastLine $ieRun) 'on (default)'
         & $assertEq 'in-effect Weather' (Format-WeatherLine $ieRun) 'varied (environment / launcher); patched=yes'
         & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1; unlisted switches: 1; unknown settings.ini keys: 2'
+        & $assertEq 'the Radeon comparison names its step' (Format-RunSwitchesLine @{ InEffectSwitches = 'XIAOHU_AMD_TRY=rt XIAOHU_REPLACE_AMD_SET=safe,1/2'; InEffectUnknownSettings = @(); InferredUnknownSettings = @() }) 'XIAOHU_AMD_TRY=rt XIAOHU_REPLACE_AMD_SET=safe,1/2'
         & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler <redacted>-><redacted> (<redacted>); +1m15s ray_tracing off->on (restart)'
         & {
             $testerDiagnostics = $true
@@ -5339,6 +6211,276 @@ function Invoke-SelfTest {
         $script:CommitProcessesOverride = $svCp
         $script:CommitEvent2004Override = $svCe
         try { Remove-Item -LiteralPath $cpTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
+
+    # Plain-words known causes at the top of the report (causes 1-6, negatives, placement, and privacy).
+    $pcTmp = Join-Path $tempRoot ("victory-report-pc-" + [guid]::NewGuid().ToString('N'))
+    $svPcLog = $script:Log; $svPcGame = $script:GameDir; $svPcSb = $script:ShaderBuildDirOverride
+    try {
+        New-Item -ItemType Directory -Force $pcTmp | Out-Null
+        $pcEmptySb = Join-Path $pcTmp 'sb-empty'
+        New-Item -ItemType Directory -Force $pcEmptySb | Out-Null
+        $script:ShaderBuildDirOverride = $pcEmptySb
+        $pcBase = (Get-Date).AddMinutes(-10)
+        $pcSt = { param([int]$s) $pcBase.AddSeconds($s).ToString('yyyy-MM-ddTHH:mm:ss.000000Z', $inv) }
+
+        # 1. Clean run + near-miss negative checks (<=150ms, different 5s block, non-upload grow, normal commit/budget/busy, warm cache).
+        $cleanLog = Join-Path $pcTmp 'xiaohu-v3-clean.log'
+        [IO.File]::WriteAllLines($cleanLog, @(
+            '# xiaohu=v3.4.7 exe=victory.exe console=series-x build=release card_mb=12282 switches: XIAOHU_HW_RT=1',
+            '# check: ram_mb=32768 commit_mb=65536 card_mb=12282',
+            "$(& $pcSt 1)  INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter adapter=Test Card vendor=0x10de device=0x2786 own_memory_mb=12010",
+            "$(& $pcSt 2)  INFO victory::in_effect: in effect: mode: console=Series X; output=2560x1440; upscaler=DLSS quality; fg=off; fps_cap=60 fps",
+            "$(& $pcSt 2)  INFO xiaohu_gpu::host: in effect: display: output=2560x1440; tearing=on; window=borderless",
+            "$(& $pcSt 2)  INFO victory::in_effect: in effect: ray_tracing: asked=yes; in_effect=yes",
+            "$(& $pcSt 3)  INFO xiaohu_gpu::pipeline::make: in effect: shaders_ready: cached=6500; made=0; skipped=0; cold=no",
+            # Under-150 ms frame with upload grow -> must NOT trigger cause (1).
+            "$(& $pcSt 10)  INFO xiaohu_gpu::host: times between presents over 200 frames: shortest 12.0 ms, median 16.6, 95th percentile 20.0, 99th 25.0, longest 140.0; change from one to the next: median 0.3 ms, 95th percentile 2.0, largest 50.0",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::host: 60.0 fps, 16.6 ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 85% busy",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::host:   card memory, the system's count: the card's own in use 7500 MB of a budget of 11242 MB, the PC's shared with the card in use 300 MB of 15000 MB",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::alloc_bg:   alloc_bg heaps (XIAOHU_ALLOC_OFF_FRAME): +0 bg refills (+0 spare hits, +8 fg grows) since last line; total 1 bg refills, 0 spare hits, 8 fg grows (last=upload 131072 KiB, max=131072 KiB; card=0 upload=8)",
+            # >150 ms frame with non-upload grow -> must NOT trigger cause (1).
+            "$(& $pcSt 15)  INFO xiaohu_gpu::host: times between presents over 200 frames: shortest 12.0 ms, median 16.6, 95th percentile 20.0, 99th 25.0, longest 220.0; change from one to the next: median 0.3 ms, 95th percentile 2.0, largest 50.0",
+            "$(& $pcSt 15)  INFO xiaohu_gpu::host: 60.0 fps, 16.6 ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 88% busy",
+            "$(& $pcSt 15)  INFO xiaohu_gpu::alloc_bg:   alloc_bg heaps (XIAOHU_ALLOC_OFF_FRAME): +0 bg refills (+0 spare hits, +4 fg grows) since last line; total 1 bg refills, 0 spare hits, 12 fg grows (last=card 131072 KiB, max=131072 KiB; card=4 upload=8)",
+            # Upload grow in a DIFFERENT 5 s block (>2 s after a >150 ms frame) -> must NOT trigger cause (1).
+            "$(& $pcSt 20)  INFO xiaohu_gpu::host: times between presents over 200 frames: shortest 12.0 ms, median 16.6, 95th percentile 20.0, 99th 25.0, longest 260.0; change from one to the next: median 0.3 ms, 95th percentile 2.0, largest 50.0",
+            "$(& $pcSt 20)  INFO xiaohu_gpu::host: 60.0 fps, 16.6 ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 84% busy",
+            "$(& $pcSt 26)  INFO xiaohu_gpu::alloc_bg:   alloc_bg heaps (XIAOHU_ALLOC_OFF_FRAME): +0 bg refills (+0 spare hits, +4 fg grows) since last line; total 1 bg refills, 0 spare hits, 16 fg grows (last=upload 131072 KiB, max=131072 KiB; card=4 upload=12)",
+            "$(& $pcSt 30)  INFO xiaohu_gpu::shadow: memory: process 5000 MB private and resident; process commit 12000 MB; system commit 20000 of 65536 MB"
+        ), (New-Object Text.UTF8Encoding($false)))
+        $repClean = @(Get-ReportLines $cleanLog '')
+        if (@($repClean -like 'What we found*').Count -ne 0) {
+            $bad++; Write-Host ("clean run unexpectedly emitted plain causes: " + (@($repClean -like '- *') -join ' | '))
+        } else { Write-Host 'ok: clean run and near-misses emit no plain-words causes' }
+
+        # 1b. From 3.4.7 on the log says how much memory was free: a block made while the world is built on a PC with 7 GB
+        # free is no lack of memory; one on a card under 10 GB, where alloc_bg writes nothing, is.
+        foreach ($c in @(@{ Name = 'enough memory'; Free = 7256; AllocBg = $true; Want = 0 }, @{ Name = 'an 8 GB card, 900 MB free'; Free = 900; AllocBg = $false; Want = 1 })) {
+            $waitLog = Join-Path $pcTmp "xiaohu-v3-waited-$($c.Free).log"
+            $waitRows = @(
+                '# xiaohu=v3.4.8 exe=victory.exe console=series-s build=release',
+                "$(& $pcSt 10)  INFO xiaohu_gpu::host: times between presents over 75 frames: shortest 0.7 ms, median 45.4, 95th percentile 224.1, 99th 387.8, longest 568.3; change from one to the next: median 16.2 ms, 95th percentile 186.1, largest 553.2; total interval 5271545 us",
+                "$(& $pcSt 10)  INFO xiaohu_gpu::host: 14.2 fps, 70.3 ms/frame (16.3 ms preparing: copies 0.1 ms 0.2 MB; 0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 1662 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 38% busy"
+            )
+            if ($c.AllocBg) {
+                $waitRows += "$(& $pcSt 10)  INFO xiaohu_gpu::alloc_bg:   alloc_bg heaps (XIAOHU_ALLOC_OFF_FRAME): +7 bg refills (+0 spare hits, +3 fg grows) since last line; total 25 bg refills, 11 spare hits, 9 fg grows (last=upload 131072 KiB, max=178304 KiB; card=2 upload=3)"
+            }
+            $waitRows += "$(& $pcSt 10)  INFO xiaohu_gpu::heaps:   heaps made on a frame thread: +3 (384 MB) in 349.3 ms, the longest 255.1 ms (card=1 upload=2 readback=0 shared=0 gpu_upload=0); free memory $($c.Free) MB; empty upload heaps kept 1 (128 MB), 0 released late so far"
+            [IO.File]::WriteAllLines($waitLog, $waitRows, (New-Object Text.UTF8Encoding($false)))
+            $waitRep = @(Get-ReportLines $waitLog '')
+            $waitGot = @($waitRep -like '*. The PC was short of free memory:*').Count
+            if ($waitGot -ne $c.Want) { $bad++; Write-Host "cause (1), $($c.Name): $waitGot line(s), not $($c.Want)" }
+            else { Write-Host "ok: cause (1), $($c.Name)" }
+        }
+
+        # 2. Combined causes (1)-(4) at the top of the report + privacy check via full Invoke-Report.
+        $amdLikeLog = Join-Path $pcTmp 'xiaohu-v3-amdlike.log'
+        [IO.File]::WriteAllLines($amdLikeLog, @(
+            "# xiaohu=v3.4.6 exe=victory.exe console=series-x build=release card_mb=16304 switches: XIAOHU_HW_RT=1 VICTORY_MENU_ARGS=-Exe 'E:\Some Games\My Copy (v1)\game_scarlett_master.exe'",
+            '# check: ram_mb=31862 commit_mb=89206 card_mb=16304',
+            "$(& $pcSt 1)  INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter adapter=AMD Radeon RX 9060 XT vendor=0x1002 device=0x7590 own_memory_mb=16191",
+            "$(& $pcSt 2)  INFO victory::in_effect: in effect: mode: console=Series X; output=2560x1440; upscaler=FSR quality; fg=FSR 2x; fps_cap=60 fps",
+            "$(& $pcSt 2)  INFO xiaohu_gpu::host: in effect: display: output=3840x2160; tearing=on; window=borderless",
+            "$(& $pcSt 2)  INFO victory::in_effect: in effect: ray_tracing: asked=yes; in_effect=yes",
+            "$(& $pcSt 3)  INFO xiaohu_gpu::pipeline::make: in effect: shaders_ready: cached=9194; made=0; skipped=0; cold=no",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::host: times between presents over 140 frames: shortest 25.0 ms, median 34.0, 95th percentile 55.0, 99th 210.0, longest 464.2; change from one to the next: median 0.5 ms, 95th percentile 8.0, largest 420.0",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::host: 28.0 fps, 35.7 ms/frame (6.0 ms preparing: copies 0.2 ms 0.2 MB; 12.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4200 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 100% busy",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::host:   card memory, the system's count: the card's own in use 12753 MB of a budget of 10005 MB, the PC's shared with the card in use 894 MB of 15163 MB",
+            "$(& $pcSt 10)  INFO xiaohu_gpu::alloc_bg:   alloc_bg heaps (XIAOHU_ALLOC_OFF_FRAME): +0 bg refills (+0 spare hits, +12 fg grows) since last line; total 10 bg refills, 5 spare hits, 120 fg grows (last=upload 131072 KiB, max=178304 KiB; card=2 upload=118)",
+            "$(& $pcSt 15)  INFO xiaohu_gpu::host: times between presents over 135 frames: shortest 25.0 ms, median 35.0, 95th percentile 50.0, 99th 180.0, longest 310.0; change from one to the next: median 0.5 ms, 95th percentile 8.0, largest 280.0",
+            "$(& $pcSt 15)  INFO xiaohu_gpu::host: 27.0 fps, 37.0 ms/frame (6.0 ms preparing: copies 0.2 ms 0.2 MB; 12.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4300 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 100% busy",
+            "$(& $pcSt 15)  INFO xiaohu_gpu::host:   card memory, the system's count: the card's own in use 11300 MB of a budget of 11100 MB, the PC's shared with the card in use 894 MB of 15163 MB",
+            "$(& $pcSt 15)  INFO xiaohu_gpu::alloc_bg:   alloc_bg heaps (XIAOHU_ALLOC_OFF_FRAME): +0 bg refills (+0 spare hits, +14 fg grows) since last line; total 10 bg refills, 5 spare hits, 134 fg grows (last=upload 131072 KiB, max=178304 KiB; card=2 upload=132)",
+            "$(& $pcSt 20)  INFO xiaohu_gpu::host: 26.5 fps, 37.7 ms/frame (6.0 ms preparing: copies 0.2 ms 0.2 MB; 12.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4400 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 100% busy",
+            "$(& $pcSt 25)  INFO xiaohu_gpu::shadow: memory: process 5400 MB private and resident; process commit 11332 MB; system commit 67168 of 89206 MB"
+        ), (New-Object Text.UTF8Encoding($false)))
+        $script:Log = $amdLikeLog; $script:GameDir = ''
+        $repAmd = @(Invoke-Report)
+        $topOk = $repAmd.Count -ge 6 -and
+            $repAmd[1] -eq 'What we found (known causes, in plain words):' -and
+            $repAmd[2] -like '- PC short of memory (stutters):*2 times*464 ms*26 grows*3.4.7*' -and
+            $repAmd[3] -like "- Other programs hold much of the PC's memory:*54.5 GB*31.1 GB RAM*" -and
+            $repAmd[4] -like '- Card memory past budget and other programs use the card:*9.8 GB*15.8 GB card*' -and
+            $repAmd[5] -like '- Graphics card at 100%:*100% of gameplay*ray tracing on*output 2560x1440*'
+        if (-not $topOk) {
+            $bad++; Write-Host ("combined causes (1)-(4) mismatch: " + (($repAmd | Select-Object -First 7) -join ' | '))
+        } else { Write-Host 'ok: causes (1)-(4) appear in plain words at the top of the report' }
+        $topSlash = @($repAmd[1..5] | Where-Object { $_ -match '[\\/]' })
+        if ($topSlash.Count -gt 0) {
+            $bad++; Write-Host ("unexpected slash in plain causes: " + ($topSlash -join ' | '))
+        } else { Write-Host 'ok: plain-words causes contain no paths or slashes' }
+
+        # 3. Cause (3) split: budget shrunk without over-budget vs over-budget with normal budget.
+        $rShrunk = @{ LogVersion = '3.4.7'; LogCardMB = 16191; VramPeakMB = 8500; VramBudgetMB = 10000; VramBudgetMinMB = 10000; Budget = 0; Oom = 0; VramOverBudgetBlocks = 0 }
+        $cShrunk = @(Get-PlainCauses $rShrunk 16191 $null $false)
+        if ($cShrunk.Count -ne 2 -or $cShrunk[1] -notlike '- Other programs use the graphics card:*9.8 GB*15.8 GB card*') {
+            $bad++; Write-Host ("shrunk-only cause (3) mismatch: " + ($cShrunk -join ' | '))
+        } else { Write-Host 'ok: budget far under card size alone flags other programs using the card' }
+
+        $rOverOnly = @{ LogVersion = '3.4.7'; LogCardMB = 12010; VramPeakMB = 11500; VramBudgetMB = 11242; VramBudgetMinMB = 11242; Budget = 25; Oom = 0; VramOverBudgetBlocks = 5 }
+        $cOverOnly = @(Get-PlainCauses $rOverOnly 12010 $null $false)
+        if ($cOverOnly.Count -ne 2 -or $cOverOnly[1] -notlike '- Card memory past budget:*25 s over budget*') {
+            $bad++; Write-Host ("over-only cause (3) mismatch: " + ($cOverOnly -join ' | '))
+        } else { Write-Host 'ok: over-budget with normal budget flags card memory past budget only' }
+
+        # 4. Cause (5): shaders still being built (cold start + in-play compiles).
+        $coldLog = Join-Path $pcTmp 'xiaohu-v3-cold.log'
+        [IO.File]::WriteAllLines($coldLog, @(
+            '# xiaohu=v3.4.6 exe=victory.exe console=series-s build=release',
+            "$(& $pcSt 1)  INFO xiaohu_gpu::host:   pipelines since the last line: in play: 0 from their blob (0.0 ms), 2 compiled (310.0 ms)",
+            "$(& $pcSt 5)  INFO xiaohu_gpu::pipeline::make: in effect: shaders_ready: cached=1106; made=7293; skipped=0; cold=yes"
+        ), (New-Object Text.UTF8Encoding($false)))
+        $repCold = @(Get-ReportLines $coldLog '')
+        if ($repCold[1] -ne 'What we found (known causes, in plain words):' -or
+            $repCold[2] -notlike '- Shaders still being built:*7,293 new pipelines built*2 compiled during play (310 ms)*') {
+            $bad++; Write-Host ("cause (5) cold shaders mismatch: " + (($repCold | Select-Object -First 4) -join ' | '))
+        } else { Write-Host 'ok: cause (5) flags shaders still being built at the top' }
+
+        # 5. Cause (6): card reset on < 3.4.5, >= 3.4.5, and Display 4101 with version not logged.
+        $rstOld = @{ LogVersion = '3.4.4'; DeviceRemoved = 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)'; Stall = 0; HostGpuFailure = $false }
+        $cRstOld = @(Get-PlainCauses $rstOld 0 $null $false)
+        if ($cRstOld.Count -ne 2 -or $cRstOld[1] -notlike '- Graphics card was reset:*version 3.4.4; one cause of card resets was fixed in 3.4.5*Update to the newest build*') {
+            $bad++; Write-Host ("cause (6) <3.4.5 mismatch: " + ($cRstOld -join ' | '))
+        } else { Write-Host 'ok: cause (6) on <3.4.5 names version and 3.4.5 fix' }
+
+        $rstNew = @{ LogVersion = '3.4.6'; DeviceRemoved = 'DXGI_ERROR_DEVICE_REMOVED (0x887A0005)'; Stall = 0; HostGpuFailure = $false }
+        $cRstNew = @(Get-PlainCauses $rstNew 0 $null $false)
+        if ($cRstNew.Count -ne 2 -or $cRstNew[1] -notlike '- Graphics card was reset:*version 3.4.6; one cause was fixed in 3.4.5, so this is another cause*') {
+            $bad++; Write-Host ("cause (6) >=3.4.5 mismatch: " + ($cRstNew -join ' | '))
+        } else { Write-Host 'ok: cause (6) on >=3.4.5 distinguishes newer build from 3.4.5 fix' }
+
+        $rstSys = @{ LogVersion = ''; DeviceRemoved = ''; Stall = 0; HostGpuFailure = $false }
+        $cRstSys = @(Get-PlainCauses $rstSys 0 $null $true)
+        if ($cRstSys.Count -ne 2 -or $cRstSys[1] -notlike '- Graphics card was reset:*version not logged*3.4.5*') {
+            $bad++; Write-Host ("cause (6) Display 4101 mismatch: " + ($cRstSys -join ' | '))
+        } else { Write-Host 'ok: cause (6) detects Display 4101 card reset when version not logged' }
+    }
+    catch { $bad++; Write-Host "plain-causes self-test failed: $($_.Exception.Message)" }
+    finally {
+        $script:Log = $svPcLog; $script:GameDir = $svPcGame; $script:ShaderBuildDirOverride = $svPcSb
+        try { Remove-Item -LiteralPath $pcTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+    }
+
+    # What logs from 3.4.8 on prove, for the player: one made-up log for each cause, and a healthy one without advice.
+    $nwTmp = Join-Path $tempRoot ("victory-report-nw-" + [guid]::NewGuid().ToString('N'))
+    $svNwSb = $script:ShaderBuildDirOverride
+    try {
+        New-Item -ItemType Directory -Force (Join-Path $nwTmp 'sb-empty') | Out-Null
+        $script:ShaderBuildDirOverride = Join-Path $nwTmp 'sb-empty'
+        $nwBase = (Get-Date).AddMinutes(-15)
+        $nwSt = { param([int]$s) $nwBase.AddSeconds($s).ToString('yyyy-MM-ddTHH:mm:ss.000000Z', $inv) }
+        $nwRow = { param([int]$s, [string]$rest) "$(& $nwSt $s) $rest" }
+        # A log of ten minutes in the world with $Rows added; $Fps, $Busy: of its five-second lines.
+        $nwWrite = { param([string]$Name, [string[]]$Rows, [string]$Version = '3.4.8', [string]$Fps = '62.0', [int]$Busy = 100, [string]$Rt = 'no')
+            $p = Join-Path $nwTmp "xiaohu-v3-$Name.log"
+            $all = @("# xiaohu=v$Version exe=victory.exe console=series-s build=release card_mb=12282", '# check: ram_mb=32768 commit_mb=65536 card_mb=12282',
+                (& $nwRow 1 "INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter adapter=Test Card vendor=0x10de device=0x2786 own_memory_mb=12010"),
+                (& $nwRow 2 "INFO victory::in_effect: in effect: ray_tracing: asked=$Rt; in_effect=$Rt"))
+            foreach ($s in 10, 200, 400, 610) {
+                $all += (& $nwRow $s "INFO xiaohu_gpu::host: $Fps fps, 16.1 ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about $Busy% busy")
+            }
+            [IO.File]::WriteAllLines($p, @($all | Select-Object -First 7) + @($Rows) + @($all | Select-Object -Last 1), (New-Object Text.UTF8Encoding($false)))
+            return $p
+        }
+        # The line of long_frames.rs: frames and ms by cause (made, card, others, unnamed), processors held, the longest's heaps and pipelines.
+        $nwLong = { param([int[]]$n, [double[]]$held = @(8.0, 1.5, 8.7, 1.3), [string]$heaps = '0.0', [string]$pipes = '0.0', [string]$landed = '1.2')
+            $t = "memory or pipelines made on a frame thread $($n[0]) ($($n[0] * 40) ms), the card $($n[1]) ($($n[1] * 40) ms), the rest of the PC on the processors $($n[2]) ($($n[2] * 40) ms), unnamed $($n[3]) ($($n[3] * 40) ms)"
+            $sum = $n[0] + $n[1] + $n[2] + $n[3]
+            $h = @($held | ForEach-Object { $_.ToString('0.0', $inv) })
+            & $nwRow 500 ("INFO xiaohu_gpu::long_frames: long frames: $sum over 40 ms, $($sum * 40) ms lost over the usual 25.0; $t; the longest, frame 4200, took 105.0 ms: $heaps ms heaps made, $pipes ms pipelines waited for, 0.0 ms waiting for the card, 6.5 ms work on submissions, 3 storage reads (7.0 ms); since the start $sum, $($sum * 40) ms: $t; " +
+                "of 16 processors the game held $($h[0]) in them and the rest of the PC (Windows, drivers, other programs) $($h[1]), in all frames $($h[2]) and $($h[3]); streamed textures in the longest: 12 made in 3.0 ms of the readers' time, 1.0 ms sending; made a frame 9.0 in the long ones, 3.0 in all; made in 10 ms $landed in the long ones, 1.1 in all; the longest came 88.2 s after the last loading or streaming pause")
+        }
+        $nwScreen = { param([int]$s, [string]$say, [int]$waited = 0) & $nwRow $s "INFO xiaohu_gpu::screenpath: screen: $say waited=$waited presents=400 see_through=1 dxgi=`"no word`"" }
+        $nwDirect = 'the picture should go to the screen directly: the window fills it (3440x1440), nothing in its way'
+        $nwLights = { param([string]$end) & $nwRow 300 "INFO xiaohu_gpu::picturewatch: the title's lights, as it draws them: lights near the camera 12 to 240, 130.2 in the mean, over 9000 frames, $end; glows 5 to 90, 40.0 in the mean, over 9000 frames, never gone for one to 3 frames and back" }
+        $nwDry = { param([int]$holes, [string]$cause) & $nwRow 320 "INFO xiaohu_hle::modules::wasapi: audio: the device ran dry (heard as crackle or a dropout; the longest one is described) name=Jane Example Headset holes=$holes lost_ms=$($holes * 20) longest_ms=80 ran_ms=2 asked_again=true pc_busy_percent=97 cause=`"$cause`"" }
+        $nwLoad = { param([string]$drive, [int]$pct) & $nwRow 12 "INFO xiaohu_gpu::loadwatch: loading: 33.5 s (33.5 s without a world on the screen, 0.5 s held by the title for its streaming; 10519 frames, the longest 913 ms); 80620 storage reads, 2164 MB of the files ($drive), 4732 MB unpacked; of 12 readers 2.5 busy on average ($pct% of that waiting for the drive), all of them for 6.3 s, 0 reads by spare ones" }
+        $nwCommit = & $nwRow 100 'INFO xiaohu_gpu::shadow: memory: process 5000 MB private and resident; process commit 12000 MB; system commit 40000 of 65536 MB'
+        $nwBudget = { param([int]$used, [int]$allowed) foreach ($s in 100, 105, 110) { & $nwRow $s "INFO xiaohu_gpu::host:   card memory, the system's count: the card's own in use $used MB of a budget of $allowed MB, the PC's shared with the card in use 300 MB of 15000 MB" } }
+        $nwLowRam = @((& $nwRow 100 'INFO xiaohu_gpu::host: times between presents over 75 frames: shortest 0.7 ms, median 45.4, 95th percentile 224.1, 99th 387.8, longest 568.3; change from one to the next: median 16.2 ms, 95th percentile 186.1, largest 553.2'),
+            (& $nwRow 100 'INFO xiaohu_gpu::heaps:   heaps made on a frame thread: +3 (384 MB) in 349.3 ms, the longest 255.1 ms (card=1 upload=2 readback=0 shared=0 gpu_upload=0); free memory 900 MB; empty upload heaps kept 1 (128 MB), 0 released late so far'))
+        $nwPaid = & $nwRow 150 'WARN xiaohu_gpu::upload_reserve: upload memory refused: a submission''s bytes went up through the reserve before its lists (XIAOHU_UPLOAD_RESERVE) times=64 bytes=81920 rounds=1 us=900 total_mb=120 longest_us=191000'
+        $nwNoBuffer = { param([int]$s, [string]$err) & $nwRow $s "WARN xiaohu_gpu::host: host buffers: no upload buffer (the first 8 times, then at each doubling) error=$err size=65536 times=256" }
+        $nwRemoved = & $nwRow 600 'ERROR xiaohu_gpu::host: device removed: DXGI_ERROR_DEVICE_HUNG (0x887A0006); the process ends'
+        $nwRescue = & $nwRow 200 'INFO xiaohu_gpu::pager: streamed memory: the title waited for streaming with its pool full; the pool''s budget was raised to 2884 MB (in use 2499 MB) so that it can go on (XIAOHU_STREAM_RESCUE=0 turns this off) at_its_stop=2 in_a_wait=1'
+
+        $nwCases = @(
+            @{ Name = 'healthy'; Rows = @((& $nwLong @(0, 0, 1, 3)), (& $nwScreen 20 $nwDirect), (& $nwLights 'never gone for one to 3 frames and back'), (& $nwDry 1 'all processors were taken'), (& $nwLoad 'SSD' 66), $nwCommit
+                    (& $nwBudget 7000 7500)
+                    (& $nwRow 300 'INFO xiaohu_gpu::loadwatch: hitch: frame 14000 took 131.9 ms (1/200); frame heaps 0 (0.0 ms); pipelines waited 0 (0.0 ms blocked, 0 queued); tex landings 0 (max 0.0 ms); card waits 0 (0.0 ms); evictions 0; free RAM 6374 MB; card 7418/11242 MB; threads held 1 (CardWait=1)')
+                    (& $nwRow 300 'INFO xiaohu_gpu::descriptor::host: host view heap: title view writes in last minute writes=1040384 past_host_limit=0 past_portable_limit=0 highest_slot=341782 highest_ever=341782 host_title_limit=606782 portable_title_limit=606782')
+                    (& $nwRow 300 'INFO xiaohu_gpu::draw: heap pass: submissions with a program that poses bodies (body) or culls (cull) and picks views by index, with views waiting; not made here, they are null for it body=8192 cull=9523 made=false slots=0')); Want = @()
+                Numbers = @('  long frames: 4 in 10.0 min, 160 ms lost: others 1 (40), card 0 (0), made 0 (0), unnamed 3 (120)', '  processor: of 16 threads game / rest 8.0 / 1.5 in long frames, 8.7 / 1.3 in all', '  textures landed in 10 ms: 1.2 in long frames, 1.1 in all',
+                    '  over 100 ms: 1 told, the longest 131.9 ms, least free RAM then 6374 MB', '  screen: direct 590 s; presents waited 0 of 400', '  sound: dry 1x 20 ms, longest 80; decoder late 0x, PC busy 0%', '  lights: 12 to 240; gone and back 0x, most in a line 0',
+                    '  views: highest slot 341782 of 606782, past the end 0; waiting at a submission: bodies 8192, culls 9523', "  loading: up to 33.5 s from SSD, 66% of the readers' time waiting for it") }
+            @{ Name = 'other programs'; Rows = @(& $nwLong @(0, 0, 14, 1) @(4.0, 12.0, 8.7, 1.3)); Want = @('1. Your processor was full in 14 of 15 long frames*Close other programs*') }
+            @{ Name = 'other programs always'; Rows = @(& $nwLong @(0, 0, 0, 99) @(4.0, 12.0, 6.8, 8.8)); Want = @('1. In the 99 long frames*12 of its 16 threads worked for other programs or Windows*Close other programs*') }
+            @{ Name = 'few long frames in a long time'; Rows = @(& $nwLong @(0, 0, 4, 0) @(4.0, 12.0, 8.7, 1.3)); Want = @() }
+            @{ Name = 'shaders in long frames'; Rows = @(& $nwLong @(12, 0, 0, 3) @(8.0, 1.5, 8.7, 1.3) '2.0' '60.0'); Want = @('1. The game was still building shaders in 12 of 15 long frames*Prepare shaders*') }
+            @{ Name = 'shaders in play'; Rows = @(& $nwRow 100 'INFO xiaohu_gpu::host:   pipelines since the last line: in play: 0 from their blob (0.0 ms), 9 compiled (810.0 ms)'); Want = @('1. The game was still building shaders while you played.*Prepare shaders*') }
+            @{ Name = 'the card in long frames'; Rows = @(& $nwLong @(0, 12, 0, 3)); Want = @('1. The game waited for the graphics card in 12 of 15 long frames*upscaler setting*') }
+            @{ Name = 'a slow card'; Rows = @(); Fps = '24.0'; Rt = 'yes'; Want = @('1. The graphics card was fully busy in 100% of the time, at 24 rendered frames a second.*Turn ray tracing off*') }
+            @{ Name = 'a slow processor'; Rows = @(); Fps = '24.0'; Busy = 60; Want = @() }
+            @{ Name = 'our own long frames'; Rows = @(& $nwLong @(0, 0, 2, 40) @(5.0, 1.5, 8.7, 1.3) '0.0' '0.0' '9.0'); Want = @('1. The game had 42 long frames*nothing on your PC explains most of them. Many textures were loaded during them. You need not change anything*') }
+            @{ Name = 'refused memory'; Rows = @($nwPaid); Want = @('1. Windows refused the game memory 64 times*page file*'); Numbers = @('  upload memory: refused 0x; through the reserve 64x (120 MB, longest 191.0 ms); sent without 0x') }
+            @{ Name = 'refused memory, others hold much'; Rows = @((& $nwNoBuffer 150 'Not enough memory resources are available to complete this operation. (0x8007000E)'), $nwCommit); Want = @('1. Windows refused the game memory 256 times*Other programs held about 27.3 GB of memory. Close other programs*') }
+            @{ Name = 'refused after a reset only'; Rows = @($nwRemoved, (& $nwNoBuffer 601 'The GPU device instance has been suspended. (0x887A0005)')); Want = @('1. The graphics card stopped answering or was reset. The log alone does not say why. Send us this report*') }
+            @{ Name = 'refused before a reset'; Rows = @((& $nwRow 599 'WARN xiaohu_gpu::upload_reserve: upload memory refused: a submission goes to the card without bytes its lists may read; it can draw wrong or hang the card times=512 number=21544'), $nwRemoved,
+                    (& $nwRow 600 'ERROR xiaohu_gpu::upload_reserve: upload memory was refused before the device removal: submissions sent without bytes their lists may read (the last one''s number), and those whose bytes went through the reserve without=1310 last_without=22300 paid=0 bytes=0 longest_us=0')
+                ); Want = @('1. The graphics card stopped answering or was reset. Before that, Windows had refused the game memory.*page file*') }
+            @{ Name = 'short of memory'; Rows = $nwLowRam; Want = @('1. The PC was short of free memory: once in play a picture took over 150 ms (the longest 568 ms)*Close other programs*') }
+            @{ Name = 'nearly full'; Rows = @(& $nwRow 100 'WARN xiaohu_gpu::shadow: Low Windows commit headroom: only 1.4 GiB left'); Want = @('1. RAM and page file together were nearly full.*page file*') }
+            @{ Name = 'a small card'; Rows = @($nwRescue); Want = @("1. The graphics card's memory was too small*3 times*smaller output size*"); Numbers = @('  streaming rescue: 2 at its stop, 1 in a wait, budget up to 2884 MB') }
+            @{ Name = 'a full card'; Rows = @(& $nwBudget 11800 11242); Want = @("1. The graphics card's memory was full (up to 11.5 GB used, down to 11.0 GB allowed by Windows).*smaller output size*") }
+            @{ Name = 'a card others use'; Rows = @(& $nwBudget 8000 7500); Want = @("1. The graphics card's memory was full*when other programs use the card too. Close other programs*") }
+            @{ Name = 'a framed window'; Rows = @(& $nwScreen 20 'your window is drawn by Windows (composed): less smooth, because it does not fill the screen (1904x1041 of 3440x1440). What helps: Alt+Enter, or Window mode = Full screen in the F1 menu' 390); Want = @('1. Windows draws your game window*does not fill the screen*Press Alt+Enter*')
+                Numbers = @('  screen: composed: window 590 s; 1904x1041 of 3440x1440; presents waited 390 of 400') }
+            @{ Name = 'a framed window for a moment'; Rows = @((& $nwScreen 20 'your window is drawn by Windows (composed): less smooth, because it does not fill the screen (1904x1041 of 3440x1440). What helps: Alt+Enter'), (& $nwScreen 60 $nwDirect)); Want = @() }
+            @{ Name = 'a window in front'; Rows = @(& $nwScreen 20 'your window may be drawn by Windows (composed): less smooth, because 2 other window(s) stand in front of it, an overlay or another program. What helps: closing overlays or moving the other window away' 390); Want = @('1. Windows may be drawing your game window*Close overlays*') }
+            @{ Name = 'a window in front that costs nothing'; Rows = @(& $nwScreen 20 'your window may be drawn by Windows (composed): less smooth, because 2 other window(s) stand in front of it, an overlay or another program. What helps: closing overlays'); Want = @() }
+            @{ Name = 'a screen on other graphics'; Rows = @((& $nwRow 1 'INFO xiaohu_gpu::device: the screen does not hang on the card the game renders with: Windows copies every shown picture, generated ones too, to the other graphics screen_on="Jane Example Graphics"')
+                    (& $nwScreen 20 'your window may be drawn by Windows (composed): less smooth, because this screen hangs on another graphics chip than the one the game runs on. What helps: a socket that belongs to the graphics card' 390)); Want = @('1. Your screen is connected to other graphics*Plug the screen into the graphics card*') }
+            @{ Name = 'few lanes'; Rows = @(); Link = @{ Lanes = 4; MaxLanes = 16; MaxGen = 4 }; Want = @('1. The graphics card has only 4 lanes*slot nearest the processor*'); Numbers = @('  card link: x4 of x16, generation 4 at best') }
+            @{ Name = 'enough lanes'; Rows = @(); Link = @{ Lanes = 8; MaxLanes = 16; MaxGen = 4 }; Want = @() }
+            @{ Name = 'sound, a full processor'; Rows = @(& $nwDry 9 'all processors were taken'); Want = @('1. The sound had 9 short gaps*Your processor was full then. Close other programs*') }
+            @{ Name = 'sound, unknown'; Rows = @(& $nwDry 9 'the device did not ask for sound, or the title''s sound thread waited'); Want = @('1. The sound had 9 short gaps*send us this report*') }
+            @{ Name = 'a late sound decoder'; Rows = @(& $nwRow 330 'INFO xiaohu_hle::modules::wasapi: audio: the XMA decoder came late to emptied voices (single sounds may have been cut; XIAOHU_XMA_PRIORITY=2 puts it before other work) late=12 longest_ms=45 pc_busy_percent=60'); Want = @('1. 12 single sounds came late*XIAOHU_XMA_PRIORITY=2*') }
+            @{ Name = 'a hard disk'; Rows = @(& $nwLoad 'hard disk' 85); Want = @('1. The game lies on a hard disk*Move the game to an SSD.') }
+            @{ Name = 'lamps that flash'; Rows = @(& $nwLights '412 times gone for one to 3 frames and back (the most from 200 to 12)'); Want = @('1. Lamps may have flickered: 412 times*send us this report*'); Numbers = @('  lights: 12 to 240; gone and back 412x, most in a line 412 (from 200 to 12)') }
+            @{ Name = 'lamps, three flashes'; Rows = @(& $nwLights '3 times gone for one to 3 frames and back (the most from 200 to 12)'); Want = @() }
+            @{ Name = 'no room for views'; Rows = @(& $nwRow 300 'WARN xiaohu_gpu::descriptor::host: dynamic descriptor slots: no free run, what asked for it is not made n=8 failures=64'); Want = @('1. Things may have been missing in the picture*send us this report*'); Numbers = @('  views: no free slot 64x') }
+            # Everything at once: five at most, the worst first, one line for all that closing programs cures.
+            @{ Name = 'all together'; Rt = 'yes'; Fps = '24.0'; Link = @{ Lanes = 4; MaxLanes = 16; MaxGen = 4 }; Rows = @($nwRescue, $nwPaid, (& $nwLong @(0, 0, 14, 1) @(4.0, 12.0, 8.7, 1.3)), (& $nwDry 9 'all processors were taken'), (& $nwLoad 'hard disk' 85), (& $nwBudget 8000 7500)
+                    (& $nwScreen 20 'your window is drawn by Windows (composed): less smooth, because it does not fill the screen (1904x1041 of 3440x1440). What helps: Alt+Enter')) + $nwLowRam
+                Want = @('1. Windows refused the game memory*', "2. The graphics card's memory was too small*fully busy*Turn ray tracing off*", '3. The PC was short of free memory*Your processor was full in 14 of 15*memory was full*9 short gaps*Close other programs*', '4. The game lies on a hard disk*', '5. Windows draws your game window*') }
+        )
+        $nwBad = 0
+        foreach ($c in $nwCases) {
+            $rows = @($c.Rows | ForEach-Object { $_ })
+            $fps = if ($c.Fps) { $c.Fps } else { '62.0' }; $busy = if ($c.Busy) { $c.Busy } else { 100 }; $rt = if ($c.Rt) { $c.Rt } else { 'no' }
+            $run = Read-RunLog (& $nwWrite ($c.Name -replace '\W', '-') $rows '3.4.8' $fps $busy $rt)
+            $got = @(Format-PlayerFindings (Get-PlayerFindings $run 0 $null $false $c.Link) | Select-Object -Skip 1)
+            $right = $got.Count -eq @($c.Want).Count
+            for ($i = 0; $right -and $i -lt $got.Count; $i++) { if ($got[$i] -notlike $c.Want[$i]) { $right = $false } }
+            if (-not $right) { $nwBad++; Write-Host ("what the log proves, $($c.Name): " + $(if ($got.Count) { $got -join ' | ' } else { 'no finding' })) }
+            $numbers = @(Format-NewsNumbers $run $c.Link)
+            foreach ($n in @($c.Numbers | Where-Object { $_ })) { if ($numbers -notcontains $n) { $nwBad++; Write-Host ("numbers for us, $($c.Name): not found '$n' in " + ($numbers -join ' | ')) } }
+            foreach ($line in ($got + $numbers)) {
+                if ($line -match 'Jane|Example|[\\]|\w:/') { $nwBad++; Write-Host "what the log proves, $($c.Name): a name or a path came out: $line" }
+            }
+        }
+        # In the report: right under its first line, the numbers below; a log of 3.4.7 reads as it always did.
+        $nwRep = @(Get-ReportLines (& $nwWrite 'report-new' @(& $nwLong @(0, 0, 14, 1) @(4.0, 12.0, 8.7, 1.3))) '')
+        if ($nwRep[1] -ne 'What we found (the most important first):' -or $nwRep[2] -notlike '1. *' -or $nwRep -notcontains 'Numbers for us:') { $nwBad++; Write-Host ('report of a new log: ' + (($nwRep | Select-Object -First 6) -join ' | ')) }
+        $nwOld = @(Get-ReportLines (& $nwWrite 'report-old' @() '3.4.7' '24.0') '')
+        if ($nwOld[1] -ne 'What we found (known causes, in plain words):' -or $nwOld[2] -notlike '- Graphics card at 100%:*' -or $nwOld -contains 'Numbers for us:') { $nwBad++; Write-Host ('report of an old log: ' + (($nwOld | Select-Object -First 6) -join ' | ')) }
+        if ($nwBad) { $bad++; Write-Host "what the log proves: $nwBad wrong" } else { Write-Host "ok: what the log proves, for the player and for us ($($nwCases.Count) made-up logs; the healthy one brings no advice)" }
+    }
+    catch { $bad++; Write-Host "what-the-log-proves self-test failed: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" }
+    finally {
+        $script:ShaderBuildDirOverride = $svNwSb
+        try { Remove-Item -LiteralPath $nwTmp -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     }
 
     # Guard: no user-visible string in scripts\*.ps1 or root *.cmd may carry a hard-coded v3.<digit> version.

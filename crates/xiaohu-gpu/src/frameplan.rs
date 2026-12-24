@@ -6,7 +6,8 @@
 //! What a step can set: `stabilise` (off, notch, temporal, on, strong),
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
 //! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
-//! the same), `reflections` (record: the menu's Record Reflections,
+//! the same), `light` (`crate::gi_fresh`: 0 off, 1 on, 2 for longer),
+//! `reflections` (record: the menu's Record Reflections,
 //! `crate::refl_record`) and `record` (on, off: the pass recorder's
 //! continuous recording, `crate::passrec`).
 
@@ -62,6 +63,11 @@ fn take(what: &str, value: &str) -> bool {
         "calm_fast" => {
             let Ok(quick @ 0..=1) = value.parse::<u8>() else { return false };
             crate::refl_calm::ask_quick(quick != 0);
+            true
+        }
+        "light" => {
+            let Ok(mode @ 0..=2) = value.parse() else { return false };
+            crate::gi_fresh::ask(mode);
             true
         }
         "reflections" => {

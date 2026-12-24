@@ -4,3 +4,5 @@
 /release/
 /.rustc_info.json
 /xess/
+/tester-results/
+/Xiaohu-test-*.zip

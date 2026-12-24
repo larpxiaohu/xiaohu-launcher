@@ -106,6 +106,12 @@ pub(crate) fn current_controls() -> Controls {
     cache.controls.clone()
 }
 
+/// Whether `vk` is one of the left stick's keys (entries 16 to 19, as
+/// [`fox_pad`] reads them).
+pub(super) fn walks_with(vk: u8) -> bool {
+    vk != 0 && current_controls().keys[16..20].iter().any(|keys| keys.contains(&vk))
+}
+
 pub(crate) fn fox_capture() -> bool {
     if crate::settings::is_open() || crate::mapmouse::is_map_active() {
         return false;
@@ -200,7 +206,10 @@ pub(super) fn sample(keys: &[KeyState]) -> PadState {
     let keys = super::mouse::poll_keys_with_latch(keys);
     let keys = keys.as_ref();
     let on_map = crate::mapmouse::is_map_active();
-    let _ = crate::mousehook::refresh_hud_state_cache();
+    let (wheel_open, hud_menu) = crate::mousehook::refresh_hud_state_cache();
+    let _ = crate::mousehook::refresh_activity_stick(
+        c.mouse && !on_map && !wheel_open && !hud_menu.blocks_vehicle_overrides(),
+    );
     let now = Instant::now();
     let dt = m
         .last

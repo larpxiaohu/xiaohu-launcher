@@ -1261,6 +1261,9 @@ pub(crate) enum Texel {
     Rgba8,
     Bgra8,
     Rgb10a2,
+    /// As `Rgb10a2` on an HDR10 swap chain: PQ codes in BT.2020 primaries, white at the
+    /// interface's paper white ([`PqColours`]).
+    Pq10,
     /// Four half floats; the colours are made linear.
     Rgba16f,
 }
@@ -1284,6 +1287,42 @@ fn half(v: f32) -> u16 {
     ((exp as u16) << 10) | ((bits >> 13) & 0x3FF) as u16
 }
 
+/// Our 8-bit SDR colours as HDR10 codes, by the numbers `crate::planes` lays the title's
+/// interface over an HDR10 picture with: gamma 2.2, BT.709 to BT.2020, white at
+/// `XIAOHU_HDR_PAPER_WHITE`. The 8-bit values written as they are would be read as PQ:
+/// white as 10,000 nits (so as bright as the screen goes) and mid grey as 93.
+struct PqColours {
+    linear: [f32; 256],
+    /// The 10-bit code of a linear value `v` (1.0 = paper white) at `sqrt(v) * 4095`.
+    code: Vec<u32>,
+}
+
+impl PqColours {
+    const STEPS: usize = 4096;
+
+    fn new(paper_white: f32) -> Self {
+        Self {
+            linear: std::array::from_fn(|i| (i as f32 / 255.0).powf(2.2)),
+            code: (0..Self::STEPS)
+                .map(|i| {
+                    let root = i as f32 / (Self::STEPS - 1) as f32;
+                    (crate::hdrshot::nits_to_pq(root * root * paper_white) * 1023.0).round() as u32
+                })
+                .collect(),
+        }
+    }
+
+    fn rgb(&self, [r, g, b]: [u8; 3]) -> [u32; 3] {
+        let [r, g, b] = [r, g, b].map(|v| self.linear[v as usize]);
+        [
+            0.627_403_9 * r + 0.329_283 * g + 0.043_313_1 * b,
+            0.069_097_3 * r + 0.919_540_4 * g + 0.011_362_3 * b,
+            0.016_391_4 * r + 0.088_013_3 * g + 0.895_595_3 * b,
+        ]
+        .map(|v| self.code[((v.clamp(0.0, 1.0).sqrt() * (Self::STEPS - 1) as f32).round() as usize).min(Self::STEPS - 1)])
+    }
+}
+
 /// Writes `picture` into `to`, rows `pitch` bytes apart, as `texel`s.
 /// When `opaque_fallback` is true, straight-alpha pixels are composited onto
 /// deep obsidian `[14, 18, 26]` with alpha 255 so `CopyTextureRegion` produces
@@ -1302,6 +1341,8 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     });
     static ALPHA: std::sync::LazyLock<[u16; 256]> =
         std::sync::LazyLock::new(|| std::array::from_fn(|i| half(i as f32 / 255.0)));
+    static PQ: std::sync::LazyLock<PqColours> =
+        std::sync::LazyLock::new(|| PqColours::new(crate::hdr::paper_white()));
     for y in 0..picture.height as usize {
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
@@ -1320,8 +1361,12 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                 match texel {
                     Texel::Rgba8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([r, g, b, a]),
                     Texel::Bgra8 => out.add(4 * x).cast::<[u8; 4]>().write_unaligned([b, g, r, a]),
-                    Texel::Rgb10a2 => {
-                        let ten = |v: u8| u32::from(v) * 1023 / 255;
+                    Texel::Rgb10a2 | Texel::Pq10 => {
+                        let [r, g, b] = if texel == Texel::Pq10 {
+                            PQ.rgb([r, g, b])
+                        } else {
+                            [r, g, b].map(|v| u32::from(v) * 1023 / 255)
+                        };
                         let a2: u32 = if a == 0 {
                             0
                         } else if a < 96 {
@@ -1331,7 +1376,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         } else {
                             3
                         };
-                        let v = ten(r) | (ten(g) << 10) | (ten(b) << 20) | (a2 << 30);
+                        let v = r | (g << 10) | (b << 20) | (a2 << 30);
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
                     }
                     Texel::Rgba16f => {
@@ -1801,7 +1846,7 @@ float4 ps(V v) : SV_Target {
     pub(crate) struct Held(Arc<UploadSlot>, Vec<ID3D12Resource>);
 
     struct Drawn {
-        output: (u32, u32, i32, (u32, u32), (u32, u32, u32, u32)),
+        output: (u32, u32, i32, (u32, u32), (u32, u32, u32, u32), Texel),
         buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         pool: Vec<Arc<UploadSlot>>,
         number: u64,
@@ -1872,8 +1917,9 @@ float4 ps(V v) : SV_Target {
 
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
-    fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+    pub(super) fn texel(format: DXGI_FORMAT, hdr10: bool) -> Option<Texel> {
         Some(match format {
+            DXGI_FORMAT_R10G10B10A2_UNORM if hdr10 => Texel::Pq10,
             DXGI_FORMAT_R8G8B8A8_UNORM => Texel::Rgba8,
             DXGI_FORMAT_B8G8R8A8_UNORM => Texel::Bgra8,
             DXGI_FORMAT_R10G10B10A2_UNORM => Texel::Rgb10a2,
@@ -1890,7 +1936,7 @@ float4 ps(V v) : SV_Target {
         width: u32,
         height: u32,
     ) -> Option<Vec<Held>> {
-        let texel = texel(format)?;
+        let texel = texel(format, crate::hdr::hdr_active())?;
         let mut buffers = Vec::new();
         let mut occupied: Vec<(u32, u32, u32, u32)> = Vec::new();
         for &place in &PLACES {
@@ -1935,7 +1981,7 @@ float4 ps(V v) : SV_Target {
         let sq = squeeze_of(width, height);
         let bounds = overlay_bounds(width, height, crate::planes::picture_viewport([width, height]));
         let (bx, by, bw, bh) = bounds;
-        let output = (width, height, format.0, sq, bounds);
+        let output = (width, height, format.0, sq, bounds, texel);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -2077,6 +2123,31 @@ float4 ps(V v) : SV_Target {
 mod overlay_bounds_tests {
     use super::copy::overlay_bounds;
 
+    #[test]
+    fn an_hdr10_picture_gets_our_panels_at_paper_white_not_at_10000_nits() {
+        use super::Texel;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM};
+        // Only the swap chain that shows HDR10 is read as PQ: 10 bits of SDR stay as they were.
+        assert_eq!(super::copy::texel(DXGI_FORMAT_R10G10B10A2_UNORM, true), Some(Texel::Pq10));
+        assert_eq!(super::copy::texel(DXGI_FORMAT_R10G10B10A2_UNORM, false), Some(Texel::Rgb10a2));
+        assert_eq!(super::copy::texel(DXGI_FORMAT_R8G8B8A8_UNORM, true), Some(Texel::Rgba8));
+
+        let nits = |code: u32| crate::hdrshot::pq_to_nits(code as f32 / 1023.0);
+        for paper in [80.0f32, 150.0, 300.0] {
+            let pq = super::PqColours::new(paper);
+            assert_eq!(pq.rgb([0; 3]), [0; 3]);
+            for grey in [32u8, 64, 128, 200, 255] {
+                let [r, g, b] = pq.rgb([grey; 3]);
+                let want = paper * (f32::from(grey) / 255.0).powf(2.2);
+                assert!(r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1, "a grey stays grey: {r} {g} {b}");
+                assert!((nits(g) - want).abs() <= want * 0.02 + 0.01, "{grey} at {paper}: {} for {want}", nits(g));
+            }
+            // A pure BT.709 red is not a pure BT.2020 one.
+            let [r, g, b] = pq.rgb([255, 0, 0]);
+            assert!(r > g && g > b && b > 0);
+            assert!((nits(r) - paper * 0.6274).abs() <= paper * 0.02);
+        }
+    }
     #[test]
     fn overlay_bounds_uses_centred_picture_rect_when_cover_active() {
         assert_eq!(overlay_bounds(2560, 1440, None), (0, 0, 2560, 1440));

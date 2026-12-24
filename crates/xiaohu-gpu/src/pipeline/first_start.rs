@@ -13,14 +13,27 @@
 //!   catalog of its own reads those shaders from the title's archive
 //!   ([`super::collect_archive_listed`]) and queues them in first-use order;
 //! - a compute pipeline nothing ever dispatched is put off ([`put_off`]): the
-//!   world does not wait for it. It is made while no world is on the screen,
-//!   for its blob, one at a time. A dispatch that asks for it first waits for
-//!   it as for any other: nothing is left out of the picture;
+//!   world does not wait for it. It is made and kept in the background, one at
+//!   a time, from the end of the start's own work on. A dispatch that asks for
+//!   it first waits for it as for any other: nothing is left out of the picture;
+//! - ray tracing programs are never put off ([`traces_rays`]): which of them the
+//!   world asks for goes with its settings and the place, and each takes long;
+//! - on a start that finds its blobs, what was put off is made before the world
+//!   after all ([`queue_those_with_blobs`]). The first start of a new version is
+//!   one: its warm map is empty, so nothing told that the blobs were there. One
+//!   that has no blob after all stays put off ([`leave_those_without`]);
 //! - on a cold start the background workers stay below the title's threads,
 //!   which build their half of the world meanwhile;
 //! - the panel at the top says how far it is and about how long it takes.
 //!
 //! Graphics pipelines are never put off here: a draw without one is dropped.
+//!
+//! With AMD and Intel cards the switch is off unless asked for. There it also
+//! - holds the compile threads to what those drivers have been seen to stand
+//!   ([`amd_pool`], [`intel_pool`]);
+//! - makes the ones put off unasked only on AMD, under its guard
+//!   ([`may_make_unasked`]);
+//! - remembers over a crash what the compiler was at ([`crash_journal`]).
 
 use super::*;
 use crate::pipeline::{blobs, created, first_use};
@@ -70,6 +83,135 @@ fn lacks<'a>(keys: &HashSet<[u8; 16]>, listed: impl Iterator<Item = &'a String>)
     missing * 5 > all
 }
 
+/// The compile threads of a start on an AMD or Intel card: `extra` are there
+/// only while the start's pipelines are made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pool {
+    pub(super) bg: usize,
+    pub(super) urgent: usize,
+    pub(super) extra: usize,
+}
+
+const GIB: u64 = 1 << 30;
+
+/// AMD under Windows: 8 threads in all, urgent ones included. That many made
+/// a cold cache on an RX 9000 card without a crash; more have not been seen
+/// there, and its compiler is known to crash under load. 6 with 16 GiB of
+/// memory and 4 with less than 12 (a compile takes 400 to 600 MB).
+pub(super) fn amd_pool(bg: usize, urgent: usize, logical: usize, total_phys: Option<u64>) -> Pool {
+    let by_memory = match total_phys {
+        Some(t) if t < 12 * GIB => 4,
+        Some(t) if t <= 16 * GIB + GIB / 2 => 6,
+        _ => 8,
+    };
+    let total = logical.clamp(2, 8).min(by_memory);
+    let urgent = urgent.min(total / 2);
+    let bg = bg.clamp(1, total - urgent);
+    Pool { bg, urgent, extra: total - urgent - bg }
+}
+
+/// Intel: the driver still makes one pipeline at a time
+/// (`intelgen::igc_lock`), and the threads beside the one that waits for it
+/// translate what comes next. 2 where memory is short or shared with the
+/// card, else 3. One stays after the start, as without the switch.
+pub(super) fn intel_pool(logical: usize, total_phys: Option<u64>, uma: bool) -> Pool {
+    let short = uma || total_phys.is_none_or(|t| t <= 16 * GIB + GIB / 2);
+    let by_memory: usize = if short { 2 } else { 3 };
+    let total = by_memory.min((logical / 2).max(1));
+    Pool { bg: 1, urgent: 0, extra: total - 1 }
+}
+
+/// Whether a load from a blob takes Intel's compile lock too: with
+/// [`intel_pool`]'s extra threads it could else run beside a compile, which
+/// the one thread there was before never did. Not where the player asked for
+/// compiles side by side.
+pub(in crate::pipeline) fn one_driver_call() -> bool {
+    on()
+        && INTEL_SERIALIZED.load(Ordering::Acquire)
+        && another_may_compile(
+            HOLD.load(Ordering::Relaxed) || AT_PHASES.load(Ordering::Relaxed),
+            WORKERS.load(Ordering::Relaxed),
+        )
+}
+
+/// An extra thread leaves only after the compile it is at, which can outlast
+/// the start's hold by a minute.
+fn another_may_compile(holding: bool, workers: u64) -> bool {
+    holding || workers > 1
+}
+
+/// Whether `container` holds one of the title's ray tracing programs. A world
+/// stood 1.4 s for two of them (`CS_RaytracingResolve_*`) that no run had
+/// dispatched before. The title has 34 in all.
+fn traces_rays(container: &[u8]) -> bool {
+    crate::pipeline::entry_name(container).is_some_and(|name| name.contains("Raytrac"))
+}
+
+/// Whether this start finds its blobs: enough were loaded to tell, and hardly
+/// any had to be compiled.
+fn finds_blobs(loaded: u64, compiled: u64) -> bool {
+    loaded >= 64 && compiled.saturating_mul(20) <= loaded
+}
+
+/// Where the title waits for all its pipelines before the world: queues those
+/// put off with the rest if this start finds its blobs. They were put off
+/// because the warm map does not name them, and it names none on the first
+/// start of a version. Each is loaded, never compiled here: on the start after
+/// the first of all the ones put off are those that have no blob yet, hundreds
+/// of compiles before the world. Returns them for [`leave_those_without`].
+pub(super) fn queue_those_with_blobs() -> Vec<Arc<Pending>> {
+    let (loaded, compiled) =
+        (blobs::LOADED.load(Ordering::Relaxed), blobs::MADE.load(Ordering::Relaxed));
+    if !on() || pipelines_serialized() || !finds_blobs(loaded, compiled) {
+        return Vec::new();
+    }
+    let items = std::mem::take(&mut LATER.lock().unwrap_or_else(|e| e.into_inner()).items);
+    if items.is_empty() {
+        return items;
+    }
+    for p in &items {
+        if p.queue_state.load(Ordering::Acquire) == NOT_QUEUED {
+            // Made from its blob and kept, or let go again where it has none;
+            // compiled all the same once a dispatch asks (`Pending::make_with`).
+            p.carry_kind.store(CARRY_TIER2_RESIDENT, Ordering::Release);
+        }
+        queue(p, false);
+    }
+    tracing::info!(
+        queued = items.len(),
+        loaded,
+        compiled,
+        "pipelines (XIAOHU_FIRST_START): this start finds its blobs, those put off are made before the world too"
+    );
+    items
+}
+
+/// Whether nobody made `p` and nobody is about to.
+fn is_left(p: &Pending) -> bool {
+    !p.is_resolved()
+        && !p.warmed.load(Ordering::Acquire)
+        && p.queue_state.load(Ordering::Acquire) == NOT_QUEUED
+}
+
+/// Of those [`queue_those_with_blobs`] queued, now that the queue is empty: the
+/// ones without a blob are put off again, for the background ([`make_them`]).
+pub(super) fn leave_those_without(mut queued: Vec<Arc<Pending>>) {
+    queued.retain(|p| is_left(p));
+    if queued.is_empty() {
+        return;
+    }
+    let left = queued.len();
+    let start = {
+        let mut later = LATER.lock().unwrap_or_else(|e| e.into_inner());
+        later.items.append(&mut queued);
+        wants_a_thread(&mut later)
+    };
+    if start {
+        start_thread();
+    }
+    tracing::info!(left, "pipelines (XIAOHU_FIRST_START): of those put off these have no blob, they stay put off");
+}
+
 /// The pipelines put off, and whether the thread that makes them runs.
 struct Later {
     /// Every one ever put off (by address: `SHARED` keeps them for good).
@@ -103,6 +245,7 @@ pub(super) fn put_off(p: &Arc<Pending>) -> bool {
         || !two_tier()
         || preload_env_enabled()
         || !waits_for_nobody(&p.key)
+        || p.shaders.iter().any(|s| traces_rays(&s.container))
     {
         return false;
     }
@@ -112,30 +255,71 @@ pub(super) fn put_off(p: &Arc<Pending>) -> bool {
             PUT_OFF.fetch_add(1, Ordering::Relaxed);
             later.items.push(p.clone());
         }
-        // One driver compile at a time is the rule on Intel, and a crash in
-        // AMD's compiler is caught only on the pipeline workers: there they
-        // are made when a dispatch asks, on the usual ways.
-        let may = !pipelines_serialized() && !xiaohu_shader::emit::host_is_amd();
-        may && !later.items.is_empty() && !std::mem::replace(&mut later.running, true)
+        wants_a_thread(&mut later)
     };
     if start {
-        let spawned = std::thread::Builder::new().name("xiaohu-pipelines-later".into()).spawn(make_them);
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "pipelines (XIAOHU_FIRST_START): no thread for the ones put off; each is made when asked for");
-            LATER.lock().unwrap_or_else(|e| e.into_inner()).running = false;
-        }
+        start_thread();
     }
     true
 }
 
-/// A dispatch asks for `p` for the first time.
-pub(super) fn asked(p: &Arc<Pending>) {
-    let was_put_off = LATER
+/// Whether [`start_thread`] is to be called: there is work for [`make_them`],
+/// it may be done, and no thread is at it (from now on one counts as running).
+fn wants_a_thread(later: &mut Later) -> bool {
+    let windows_amd = xiaohu_shader::emit::host_is_amd() && !crate::host::on_wine();
+    // Intel by name too: with `XIAOHU_INTEL_WORKER_CAP` its compiles are not made one at a time.
+    let intel = pipelines_serialized() || crate::intelgen::is_intel_host();
+    let may = may_make_unasked(intel, windows_amd, amd_guard::installed());
+    may && !later.items.is_empty() && !std::mem::replace(&mut later.running, true)
+}
+
+fn start_thread() {
+    let spawned = std::thread::Builder::new().name("xiaohu-pipelines-later".into()).spawn(make_them);
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "pipelines (XIAOHU_FIRST_START): no thread for the ones put off; each is made when asked for");
+        LATER.lock().unwrap_or_else(|e| e.into_inner()).running = false;
+    }
+}
+
+/// Whether pipelines put off may be made before anything asks for them. Not
+/// with Intel's driver, or one compile at a time: a long one nobody needs would
+/// stand before one the title waits for, and Intel's compiler takes the game
+/// with it when it crashes; on AMD under Windows only where the guard catches that.
+/// Else each is made when a dispatch asks, on the usual ways.
+fn may_make_unasked(intel: bool, windows_amd: bool, guarded: bool) -> bool {
+    !intel && (!windows_amd || guarded)
+}
+
+fn was_put_off(p: &Arc<Pending>) -> bool {
+    LATER
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .seen
-        .contains(&(Arc::as_ptr(p) as usize));
-    if !was_put_off || p.is_resolved() || p.warmed.load(Ordering::Acquire) {
+        .contains(&(Arc::as_ptr(p) as usize))
+}
+
+/// Whether the title's thread that waits for `p` leaves its compile to a
+/// worker. It makes a compute pipeline itself as a rule, but AMD's guard
+/// catches a crash in the compiler on the workers alone, and without the
+/// switch this one would have been made there, before the world.
+pub(super) fn left_to_a_worker(p: &Arc<Pending>) -> bool {
+    on()
+        && needs_a_guarded_thread(
+            amd_guard::installed(),
+            WORKERS.load(Ordering::Relaxed),
+            // (One with its blob does not reach the compiler.)
+            || p.warmed.load(Ordering::Acquire) || blobs::warm_map_hit(&p.key),
+        )
+        && was_put_off(p)
+}
+
+fn needs_a_guarded_thread(guarded: bool, workers: u64, has_blob: impl FnOnce() -> bool) -> bool {
+    guarded && workers > 0 && !has_blob()
+}
+
+/// A dispatch asks for `p` for the first time.
+pub(super) fn asked(p: &Arc<Pending>) {
+    if !was_put_off(p) || p.is_resolved() || p.warmed.load(Ordering::Acquire) {
         return;
     }
     let nth = ASKED_FIRST.fetch_add(1, Ordering::Relaxed) + 1;
@@ -149,11 +333,29 @@ pub(super) fn asked(p: &Arc<Pending>) {
     }
 }
 
+/// Whether one may be made while a world is on the screen: on a PC with
+/// processors to spare, and memory for a compile (up to 600 MB) beside the game.
+/// The game keeps 12 busy in the city: with no more than that this thread, the
+/// lowest of all, could lose its processor inside a lock of the driver's.
+fn beside_a_world(logical: usize, available: Option<u64>) -> bool {
+    logical >= 16 && available.is_some_and(|a| a >= 4 * GIB)
+}
+
+/// How long the thread rests after one that took `took`: not at all in a menu
+/// or a load, as long again in the world.
+fn rest_after(no_world: bool, took: Duration) -> Duration {
+    if no_world { Duration::ZERO } else { took.clamp(Duration::from_millis(20), Duration::from_secs(5)) }
+}
+
 /// Whether one put off may be made now: nothing anybody waits for is being
-/// made, the PC has memory left, and no world is on the screen.
+/// made, and the PC has memory and time left.
 fn may_make() -> bool {
     LISTED_QUEUED.load(Ordering::Acquire)
-        && crate::loadwatch::no_world()
+        && (crate::loadwatch::no_world()
+            || beside_a_world(
+                xiaohu_core::sim_pc::logical_processors(4),
+                host_memory_status().map(|(_, available, _)| available),
+            ))
         && !trickle_should_pause(
             IN_WAIT.load(Ordering::Relaxed),
             queue_has_requested(),
@@ -178,10 +380,65 @@ fn take_smallest() -> Option<Arc<Pending>> {
     Some(later.items.swap_remove(at))
 }
 
+/// What [`make_them`] makes now: the pipeline's address and the thread.
+static NOW: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+/// A title thread waits for `p`: if [`make_them`] is at it, its thread goes on
+/// at the title's priority until it is made.
+pub(super) fn hurry(p: &Arc<Pending>) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
+    };
+    let now = NOW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((_, thread)) = now.filter(|&(at, _)| at == Arc::as_ptr(p) as usize) else {
+        return;
+    };
+    // SAFETY: a thread of this process, still at `p` while `NOW` is held; the
+    // handle is closed here.
+    unsafe {
+        let handle = OpenThread(THREAD_SET_INFORMATION, 0, thread);
+        if !handle.is_null() {
+            SetThreadPriority(handle, THREAD_PRIORITY_NORMAL);
+            CloseHandle(handle);
+        }
+    }
+}
+
+/// Takes `p` for this thread unless somebody asked for it meanwhile. A
+/// dispatch that asks from now on waits until it is made ([`wait_for`]).
+fn take_over(p: &Pending) -> bool {
+    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    p.queue_state.store(MAKING, Ordering::Release);
+    true
+}
+
+/// Makes `p` on this thread and keeps it, as the workers keep every compute
+/// pipeline: a blob alone still costs the dispatch that asks 0.4 to 1 s. It is
+/// not among the queued, so nothing that waits for those waits for it.
+fn make_and_keep(p: &Arc<Pending>) {
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Arc::as_ptr(p) as usize, crate::host::thread_id()));
+    if take_over(p) {
+        p.make(None);
+    }
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // ([`hurry`] may have raised it.)
+    set_current_thread_priority(LOW);
+}
+
+/// The priority of [`make_them`]'s thread: below the workers, two under normal.
+const LOW: i32 = -2;
+
 fn make_them() {
     IS_PIPELINE_WORKER.with(|c| c.set(true));
     xiaohu_core::threads::hint_background();
-    set_current_thread_priority(-1);
+    set_current_thread_priority(LOW);
+    // Nobody asks for these: one that ever ended the compiler is not tried.
+    let struck = amd_guard::struck();
     loop {
         while !may_make() {
             std::thread::sleep(Duration::from_millis(250));
@@ -195,29 +452,41 @@ fn make_them() {
             || p.queue_state.load(Ordering::Acquire) != NOT_QUEUED
             || left_out(&p.shaders).is_some()
             || crate::pipeline::skipped_shader(&p.shaders).is_some()
+            || struck.contains(&p.key)
+            || p.shaders.first().is_some_and(|s| crash_journal::suspected(s.stage, &s.hash))
         {
             continue;
         }
         let began = Instant::now();
-        // For its blob only: nothing is kept in memory for a pipeline nobody
-        // asks for, and a dispatch finds the blob.
-        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            blobs::unless_on_disk_all(true, true, || HostPipeline::preload_one(&p.shaders, None, false, &p.key))
-        }));
-        match made {
-            Ok((_, true)) => {
-                ON_DISK.fetch_add(1, Ordering::Relaxed);
-                p.warmed.store(true, Ordering::Release);
+        // With AMD's guard first for its blob: a crash in the driver parks this
+        // thread here, and nobody waits for the pipeline yet; the rest is made
+        // when asked for.
+        if amd_guard::installed() {
+            let _compile = amd_guard::Compile::begin_spare(&p);
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                blobs::unless_on_disk_all(true, true, || HostPipeline::preload_one(&p.shaders, None, false, &p.key))
+            }));
+            match made {
+                Ok((_, true)) => {
+                    ON_DISK.fetch_add(1, Ordering::Relaxed);
+                    p.warmed.store(true, Ordering::Release);
+                }
+                Ok((true, false)) => p.warmed.store(true, Ordering::Release),
+                // Refused or failed: a dispatch that asks says why.
+                Ok((false, false)) => continue,
+                Err(_) => {
+                    tracing::warn!(key = %p.key, "pipelines (XIAOHU_FIRST_START): making one put off panicked");
+                    continue;
+                }
             }
-            Ok((true, false)) => {
-                MADE_LATER.fetch_add(1, Ordering::Relaxed);
-                MADE_LATER_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
-                p.warmed.store(true, Ordering::Release);
-            }
-            // Refused or failed: a dispatch that asks says why.
-            Ok((false, false)) => {}
-            Err(_) => tracing::warn!(key = %p.key, "pipelines (XIAOHU_FIRST_START): making one put off panicked"),
         }
+        make_and_keep(&p);
+        let took = began.elapsed();
+        if p.get_live().is_some() {
+            MADE_LATER.fetch_add(1, Ordering::Relaxed);
+            MADE_LATER_MS.fetch_add(took.as_millis() as u64, Ordering::Relaxed);
+        }
+        std::thread::sleep(rest_after(crate::loadwatch::no_world(), took));
     }
 }
 
@@ -235,6 +504,10 @@ pub(in crate::pipeline) fn summary_line(when: &str) {
         already_on_disk = ON_DISK.load(Ordering::Relaxed),
         asked_before_made = ASKED_FIRST.load(Ordering::Relaxed),
         left,
+        compute_made = COMPUTE.made.load(Ordering::Relaxed),
+        compute_thread_s = COMPUTE.ns.load(Ordering::Relaxed) / 1_000_000_000,
+        graphics_made = GRAPHICS.made.load(Ordering::Relaxed),
+        graphics_thread_s = GRAPHICS.ns.load(Ordering::Relaxed) / 1_000_000_000,
         "pipelines (XIAOHU_FIRST_START): compute pipelines no dispatch is known to use, not waited for"
     );
 }
@@ -247,6 +520,8 @@ pub(in crate::pipeline) fn summary_line(when: &str) {
 /// of its shader; a graphics pipeline's are the shaders it brings that none
 /// before it had (its variants take next to nothing).
 struct Work {
+    /// Pipelines, for the log.
+    made: AtomicU64,
     queued: AtomicU64,
     done: AtomicU64,
     ns: AtomicU64,
@@ -254,7 +529,12 @@ struct Work {
 
 impl Work {
     const fn new() -> Work {
-        Work { queued: AtomicU64::new(0), done: AtomicU64::new(0), ns: AtomicU64::new(0) }
+        Work {
+            made: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
+            done: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+        }
     }
 
     fn read(&self) -> Seen {
@@ -287,6 +567,7 @@ pub(super) fn note_finished(p: &Pending, new_shaders: u64) {
     if on() {
         let (work, units) = work_of(p, new_shaders);
         work.done.fetch_add(units, Ordering::Relaxed);
+        work.made.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -427,6 +708,125 @@ pub(super) fn add_rows(panel: &mut crate::overlay::Panel, told: Told) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amd_never_gets_more_threads_than_have_been_seen_to_hold() {
+        let pool = |bg, urgent, extra| Pool { bg, urgent, extra };
+        // 8 cores, 32 GiB: the launcher asks for 12, and 4 urgent ones came on top.
+        assert_eq!(amd_pool(12, 4, 16, Some(32 * GIB)), pool(4, 4, 0));
+        // 6 cores, 32 GiB: as without the switch.
+        assert_eq!(amd_pool(4, 4, 12, Some(31 * GIB)), pool(4, 4, 0));
+        // 16 GiB (told a little under it): as without the switch.
+        assert_eq!(amd_pool(4, 2, 16, Some(16 * GIB - 1)), pool(4, 2, 0));
+        // A profile that asks for fewer in play gets the rest while the start lasts.
+        assert_eq!(amd_pool(2, 2, 12, Some(16 * GIB)), pool(2, 2, 2));
+        assert_eq!(amd_pool(12, 4, 16, Some(8 * GIB)), pool(2, 2, 0));
+        for logical in 1..=64 {
+            for gib in [4u64, 8, 12, 16, 24, 32, 64, 128] {
+                for (bg, urgent) in [(0, 0), (1, 0), (4, 2), (12, 4), (32, 4)] {
+                    let p = amd_pool(bg, urgent, logical, Some(gib * GIB));
+                    assert!(p.bg >= 1 && (2..=8).contains(&(p.bg + p.urgent + p.extra)), "{p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intel_translates_beside_the_one_compile() {
+        let extra = |logical: usize, gib: u64, uma: bool| intel_pool(logical, Some(gib * GIB), uma).extra;
+        assert_eq!(intel_pool(12, Some(32 * GIB), false), Pool { bg: 1, urgent: 0, extra: 2 });
+        assert_eq!(extra(12, 16, false), 1);
+        assert_eq!(extra(22, 32, true), 1, "shares its memory with the card");
+        assert_eq!(extra(4, 32, false), 1);
+        assert_eq!(extra(2, 32, false), 0);
+        assert_eq!(intel_pool(12, None, false).extra, 1);
+    }
+
+    #[test]
+    fn a_load_stands_back_until_the_last_extra_thread_has_left() {
+        assert!(another_may_compile(true, 1));
+        assert!(another_may_compile(false, 2), "still at a compile it began before the hold ended");
+        assert!(!another_may_compile(false, 1), "as without the switch");
+    }
+
+    #[test]
+    fn one_put_off_is_compiled_where_the_guard_sees_it() {
+        assert!(needs_a_guarded_thread(true, 8, || false));
+        assert!(!needs_a_guarded_thread(false, 8, || false), "NVIDIA, Intel, AMD without the guard");
+        assert!(!needs_a_guarded_thread(true, 0, || false), "nobody else would make it");
+        assert!(!needs_a_guarded_thread(true, 8, || true), "a load is quickest here");
+    }
+
+    #[test]
+    fn nothing_unasked_is_compiled_where_a_crash_would_end_the_game() {
+        assert!(may_make_unasked(false, false, false), "NVIDIA");
+        assert!(may_make_unasked(false, true, true), "AMD with the guard");
+        assert!(!may_make_unasked(false, true, false), "AMD without it");
+        assert!(!may_make_unasked(true, false, false), "Intel");
+    }
+
+    #[test]
+    fn ray_tracing_programs_are_never_put_off() {
+        for name in [
+            &b"\0x:CS_RaytracingResolve_b1139868_Wrapped\0"[..],
+            b"CS_RaytracingResolve_ae7b7f3c_Wrapped",
+            b"CS_RaytraceVBuffer_Voxels_0123abcd_Wrapped",
+            b"CS_LaserLightShadowRaytracing_0123abcd_Wrapped",
+        ] {
+            assert!(traces_rays(name));
+        }
+        assert!(!traces_rays(b"CS_BatchCullMeshlets_445ed429_Wrapped"));
+        assert!(!traces_rays(b"no name"));
+    }
+
+    #[test]
+    fn a_start_that_loads_its_blobs_puts_nothing_off() {
+        assert!(finds_blobs(3300, 0), "the first start of a version");
+        assert!(finds_blobs(3300, 6), "a few new programs in it");
+        assert!(!finds_blobs(0, 0), "nothing is known yet");
+        assert!(!finds_blobs(20, 0));
+        assert!(!finds_blobs(0, 3000), "the first start of all");
+        assert!(!finds_blobs(3000, 3000), "half of the programs are new");
+    }
+
+    #[test]
+    fn one_without_a_blob_is_put_off_again() {
+        let p = Pending::new(vec![crate::pipeline::shader("compute", b"compute-no-blob")], None);
+        assert!(is_left(&p), "let go by the worker that found no blob");
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!is_left(&p), "a dispatch asked meanwhile");
+        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        p.warmed.store(true, Ordering::Relaxed);
+        assert!(!is_left(&p), "its blob is there");
+        p.warmed.store(false, Ordering::Relaxed);
+        p.set_failed();
+        assert!(!is_left(&p), "refused: it has its answer");
+    }
+
+    #[test]
+    fn the_background_leaves_a_world_its_time() {
+        assert!(beside_a_world(16, Some(10 * GIB)));
+        assert!(!beside_a_world(8, Some(10 * GIB)));
+        assert!(!beside_a_world(12, Some(10 * GIB)), "the game keeps 12 busy");
+        assert!(!beside_a_world(16, Some(3 * GIB)));
+        assert!(!beside_a_world(16, None));
+        let ms = Duration::from_millis;
+        assert_eq!(rest_after(true, ms(900)), ms(0));
+        assert_eq!(rest_after(false, ms(900)), ms(900));
+        assert_eq!(rest_after(false, ms(1)), ms(20));
+        assert_eq!(rest_after(false, ms(60_000)), ms(5_000));
+    }
+
+    #[test]
+    fn one_a_dispatch_asked_for_is_left_to_it() {
+        let p = Pending::new(vec![crate::pipeline::shader("compute", b"compute-put-off")], None);
+        assert!(take_over(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!take_over(&p), "taken once");
+        p.queue_state.store(REQUESTED, Ordering::Relaxed);
+        assert!(!take_over(&p));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), REQUESTED);
+    }
 
     #[test]
     fn only_a_compute_nobody_dispatched_waits() {

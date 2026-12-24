@@ -244,6 +244,16 @@ pub(crate) fn within(kind: Kind) -> Zone {
     })
 }
 
+/// Whether the stages are timed (`XIAOHU_SUBMIT_STAGES`).
+pub(crate) fn timing() -> bool {
+    stages::on()
+}
+
+/// With [`timing`]: a thread waited `waited` for its turn at a queue.
+pub(crate) fn turn_waited(waited: std::time::Duration) {
+    stages::turn_waited(waited);
+}
+
 /// `f`, a host call of the layer's own ([`Kind::Host`]).
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
@@ -256,11 +266,14 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 /// Each thread keeps the places it is in; a place's own time stops while a
 /// place inside it runs and goes on after (self time, as the profiler's
 /// self column). One INFO line about every 5 s, at a title present: ms a
-/// frame per place, threads added up. Off: one relaxed load per call.
+/// frame per place, threads added up. A single stretch of a submission's stage
+/// of [`stages::LONG_US`] or more gets a line of its own at once, with how much
+/// of the submission the thread was on a processor: a submission that stood for
+/// one frame does not show in means of 5 s. Off: one relaxed load per call.
 mod stages {
     use super::Place;
-    use std::cell::RefCell;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::time::Instant;
 
     const PLACES: usize = Place::FrameWait as usize + 1;
@@ -273,10 +286,71 @@ mod stages {
         /// The places this thread is in, innermost last: (place, when its
         /// current stretch began).
         static STACK: RefCell<Vec<(usize, Instant)>> = const { RefCell::new(Vec::new()) };
+        /// This thread at the start of its submission.
+        static BEGAN: Cell<Option<Mark>> = const { Cell::new(None) };
+    }
+
+    /// From here on a stretch is told by itself.
+    pub(super) const LONG_US: u64 = 8_000;
+    /// Such lines in a session.
+    const MOST_LONG: u32 = 400;
+    static LONG_TOLD: AtomicU32 = AtomicU32::new(0);
+
+    /// The clock, the processor's counter, and the calling thread's processor
+    /// time in that counter's ticks.
+    #[derive(Clone, Copy)]
+    struct Mark {
+        at: Instant,
+        ticks: u64,
+        ran: u64,
+    }
+
+    impl Mark {
+        fn at(at: Instant) -> Option<Mark> {
+            Some(Mark { at, ticks: crate::hitch_more::tsc(), ran: crate::hitch_more::own_cycles()? })
+        }
+
+        /// The time from `self` to `now`, and how much of it the thread was on
+        /// a processor, in microseconds.
+        fn until(&self, now: &Mark) -> Option<(u64, u64)> {
+            let us = now.at.saturating_duration_since(self.at).as_micros() as u64;
+            let ticks = now.ticks.checked_sub(self.ticks).filter(|&t| t > 0)?;
+            let ran = now.ran.checked_sub(self.ran)?;
+            Some((us, ((us as f64 * ran as f64 / ticks as f64).round() as u64).min(us)))
+        }
+    }
+
+    fn is_long(place: usize, us: u64) -> bool {
+        us >= LONG_US && place <= Place::Sync as usize
+    }
+
+    #[cold]
+    fn say_long(what: std::fmt::Arguments<'_>, us: u64) {
+        if LONG_TOLD.fetch_add(1, Ordering::Relaxed) >= MOST_LONG {
+            return;
+        }
+        let of = BEGAN.with(Cell::get).zip(Mark::at(Instant::now())).and_then(|(from, now)| from.until(&now));
+        let (old, ran) = of.unwrap_or_default();
+        tracing::info!(
+            "submit stages (XIAOHU_SUBMIT_STAGES), a long one: {what} {:.1} ms; the thread's newest submission began \
+             {:.1} ms ago and had a processor for {:.1} ms of them; frame {}",
+            us as f64 / 1e3,
+            old as f64 / 1e3,
+            ran as f64 / 1e3,
+            crate::frame::current(),
+        );
+    }
+
+    /// A thread waited this long for a queue's turn.
+    pub(super) fn turn_waited(waited: std::time::Duration) {
+        let us = waited.as_micros() as u64;
+        if us >= LONG_US {
+            say_long(format_args!("the wait for a queue call or present of another thread"), us);
+        }
     }
 
     #[inline]
-    fn on() -> bool {
+    pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
             let on = crate::perf_flags::opt_in_with_alias("XIAOHU_SUBMIT_STAGES", "VICTORY_SUBMIT_STAGES");
@@ -286,7 +360,12 @@ mod stages {
     }
 
     fn add(place: usize, since: Instant, now: Instant) {
-        NS[place].fetch_add(now.saturating_duration_since(since).as_nanos() as u64, Ordering::Relaxed);
+        let took = now.saturating_duration_since(since);
+        NS[place].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+        let us = took.as_micros() as u64;
+        if is_long(place, us) {
+            say_long(format_args!("{}", name(place)), us);
+        }
     }
 
     /// Entering `place`: whether it is timed (the guard then calls [`leave`]).
@@ -299,6 +378,8 @@ mod stages {
         let place = place as usize;
         if place == Place::Present as usize {
             present(now);
+        } else if place == Place::Lock as usize {
+            BEGAN.with(|b| b.set(Mark::at(now)));
         }
         STACK.with(|s| {
             let mut s = s.borrow_mut();
@@ -413,6 +494,33 @@ mod stages {
         tracing::info!(
             "submit stages (XIAOHU_SUBMIT_STAGES) per frame over {frames} frames, ms of processor time a frame with threads added up (times entered a frame): Host::submit {submit_ms:.3}, the title's ExecuteCommandLists in all {title_ecl_ms:.3}{text}"
         );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::time::Duration;
+
+        #[test]
+        fn a_long_stretch_is_one_of_a_submission_and_not_a_wait_for_the_next_frame() {
+            assert!(is_long(Place::Steps as usize, 87_000));
+            assert!(is_long(Place::Execute as usize, LONG_US));
+            assert!(!is_long(Place::Execute as usize, LONG_US - 1));
+            for place in [Place::FrameWait, Place::Wait, Place::Present, Place::Queue] {
+                assert!(!is_long(place as usize, 87_000));
+            }
+        }
+
+        /// A counter of 4.7 GHz: 87 ms passed, the thread ran for 6 of them.
+        #[test]
+        fn the_share_on_a_processor_comes_from_the_counters_ticks() {
+            let at = Instant::now();
+            let from = Mark { at, ticks: 1_000, ran: 500 };
+            let now = |ticks, ran| Mark { at: at + Duration::from_millis(87), ticks, ran };
+            assert_eq!(from.until(&now(1_000 + 87 * 4_700_000, 500 + 6 * 4_700_000)), Some((87_000, 6_000)));
+            assert_eq!(from.until(&now(1_000, 500)), None, "no counter on this processor");
+            assert_eq!(from.until(&now(1_000 + 4_700_000, 400)), None);
+        }
     }
 }
 

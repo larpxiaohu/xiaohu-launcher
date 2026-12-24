@@ -148,6 +148,10 @@ pub(crate) struct LivePoolEntry {
     pub(crate) last_seen_frame: u64,
     pub(crate) shape: [u32; 3],
     pub(crate) flags: u32,
+    /// The title address of the texture that was last taken into use over
+    /// this one's memory while this one was live, until this one is taken
+    /// into use anew or its use after that is told ([`UsedAfterTaken`]).
+    pub(crate) taken_over: Option<usize>,
 }
 
 /// Runtime cross-pass / cross-frame live-overlap detector for alias-pool textures.
@@ -157,10 +161,26 @@ pub(crate) struct LivePoolEntry {
 /// If texture `A` remains in a defined layout while an overlapping peer `B`
 /// (`A.span.overlaps(B.span)`) is also live after a command list submission,
 /// emits a one-shot-per-pair conflict record naming both textures.
+///
+/// Such a pair alone is no fault: the title lets most textures go without a
+/// barrier, and the later of the two takes memory whose bytes nothing reads
+/// any more. It is one only if the title goes on using the earlier texture
+/// with what it held ([`UsedAfterTaken`]), which is told apart.
 #[derive(Default)]
 struct PoolOverlapTracker {
     live: HashMap<usize, LivePoolEntry>,
     reported_pairs: HashSet<(usize, usize)>,
+    /// The pairs told as [`UsedAfterTaken`].
+    used_pairs: HashSet<(usize, usize)>,
+}
+
+/// A list used `texture` with what it held, not taking it out of the
+/// undefined layout first, after the texture at title address `by` was
+/// taken into use over its memory: what the list read there is the other's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsedAfterTaken {
+    texture: LivePoolEntry,
+    by: usize,
 }
 
 /// Detected live-overlap conflict between two overlapping alias-pool textures.
@@ -178,20 +198,61 @@ impl PoolOverlapTracker {
     /// are then checked against every remaining live texture with an overlapping
     /// [`PoolSpan`]. Returns newly detected `(existing, incoming)` conflict pairs
     /// (deduplicated once per unordered `(addr_a, addr_b)` pair).
+    #[cfg(test)]
     fn apply_list(
         &mut self,
         updates: &[(usize, usize, PoolSpan, Option<u32>, [u32; 3], u32)],
         frame: u64,
     ) -> Vec<LiveOverlapConflict> {
+        self.apply(updates, &[], frame).0
+    }
+
+    /// As [`Self::apply_list`]. `anew`: for each of `updates`, whether the
+    /// list first took the texture out of the undefined layout (true past
+    /// its end), else it used what the texture held. Also the textures used
+    /// so after another took their memory, once a pair.
+    ///
+    /// Only a texture that becomes live, or is taken anew, is looked at
+    /// against the live ones: two that share memory were looked at together
+    /// when the later of them became live. `updates` come in the order the
+    /// list took them: of two over the same memory the later is told as the
+    /// one that took it.
+    fn apply(
+        &mut self,
+        updates: &[(usize, usize, PoolSpan, Option<u32>, [u32; 3], u32)],
+        anew: &[bool],
+        frame: u64,
+    ) -> (Vec<LiveOverlapConflict>, Vec<UsedAfterTaken>) {
+        let anew = |i: usize| anew.get(i).copied().unwrap_or(true);
+        let mut used = Vec::new();
+        for (i, &(raw, _, _, live_layout, _, _)) in updates.iter().enumerate() {
+            // (One the list only lets go is not used.)
+            if anew(i) || live_layout.is_none() {
+                continue;
+            }
+            let Some(entry) = self.live.get_mut(&raw) else { continue };
+            let Some(by) = entry.taken_over.take() else { continue };
+            let pair = (entry.address, by);
+            if self.used_pairs.len() < USED_PAIRS_MOST && self.used_pairs.insert(pair) {
+                used.push(UsedAfterTaken { texture: entry.clone(), by });
+            }
+        }
         for &(raw, _, _, live_layout, _, _) in updates {
             if live_layout.is_none() {
                 self.live.remove(&raw);
             }
         }
         let mut conflicts = Vec::new();
-        for &(raw, address, span, live_layout, shape, flags) in updates {
+        for (i, &(raw, address, span, live_layout, shape, flags)) in updates.iter().enumerate() {
             let Some(layout) = live_layout else { continue };
             if !span.has_overlap {
+                continue;
+            }
+            if !anew(i)
+                && let Some(entry) = self.live.get_mut(&raw)
+            {
+                entry.layout = layout;
+                entry.last_seen_frame = frame;
                 continue;
             }
             let first_live_frame = self.live.get(&raw).map_or(frame, |e| e.first_live_frame);
@@ -204,11 +265,13 @@ impl PoolOverlapTracker {
                 last_seen_frame: frame,
                 shape,
                 flags,
+                taken_over: None,
             };
-            for existing in self.live.values() {
+            for existing in self.live.values_mut() {
                 if existing.raw == raw || !existing.span.overlaps(span) {
                     continue;
                 }
+                existing.taken_over = Some(address);
                 let key = if existing.address <= address {
                     (existing.address, address)
                 } else {
@@ -234,7 +297,7 @@ impl PoolOverlapTracker {
             }
             self.live.insert(raw, incoming);
         }
-        conflicts
+        (conflicts, used)
     }
 
     fn remove(&mut self, raw: usize) {
@@ -247,6 +310,8 @@ static OVERLAP_TRACKER: OnceLock<Mutex<PoolOverlapTracker>> = OnceLock::new();
 /// Live-overlap pairs told at most (`PoolOverlapTracker::reported_pairs`);
 /// a normal start tells about 170.
 const REPORTED_PAIRS_MOST: usize = 2048;
+/// Pairs told as [`UsedAfterTaken`] at most.
+const USED_PAIRS_MOST: usize = 64;
 /// Live overlaps of pairs not told, seen after [`REPORTED_PAIRS_MOST`] were
 /// told: sightings, not pairs (the set is not grown past the cap, so a pair
 /// still live is counted again by each submission that touches it).
@@ -267,16 +332,35 @@ fn overlap_tracker() -> std::sync::MutexGuard<'static, PoolOverlapTracker> {
 }
 
 /// Records the post-list live layouts of pooled textures touched by one
-/// submitted command list and emits a one-shot `WARN` naming any overlapping
-/// pair that is simultaneously live across lists or frames.
+/// submitted command list and emits one line naming any overlapping
+/// pair that is simultaneously live across lists or frames, and one naming a
+/// texture used with what it held after another took its memory
+/// ([`PoolOverlapTracker::apply`], whose `anew` this is).
 pub(crate) fn note_submitted_pool_textures(
     updates: &[(usize, usize, PoolSpan, Option<u32>, [u32; 3], u32)],
+    anew: &[bool],
     frame: u64,
 ) {
     if updates.is_empty() {
         return;
     }
-    let conflicts = overlap_tracker().apply_list(updates, frame);
+    let (conflicts, used) = overlap_tracker().apply(updates, anew, frame);
+    for u in used {
+        let t = &u.texture;
+        tracing::info!(
+            pool_id = t.span.pool_id,
+            frame,
+            address = format_args!("{:#x}", t.address),
+            size_kb = t.span.size >> 10,
+            layout = t.layout,
+            flags = format_args!("{:#x}", t.flags),
+            mips = t.shape[0],
+            live_since_frame = t.first_live_frame,
+            taken_by = format_args!("{:#x}", u.by),
+            "alias pool: a texture is used with what it held after another was taken into use over its memory: what it \
+             shows there is the other's (told once a pair, {USED_PAIRS_MOST} at most)"
+        );
+    }
     for c in conflicts {
         let a = &c.existing;
         let b = &c.incoming;
@@ -302,6 +386,12 @@ pub(crate) fn note_submitted_pool_textures(
             "alias pool: live overlap detected between two textures sharing heap memory (one was not transitioned to UNDEFINED before the other became live; said once per pair)"
         );
     }
+}
+
+/// Whether a layout of the pool is alive, so that a texture may lie in one.
+#[inline]
+pub(crate) fn any_alive() -> bool {
+    POOLS_ALIVE.load(Relaxed) != 0
 }
 
 /// Removes a dropped pooled host texture from [`OVERLAP_TRACKER`].
@@ -971,6 +1061,8 @@ type Heaps = Arc<[ID3D12Heap]>;
 /// reservation. Nothing is placed in its heaps any more.
 struct Replaced {
     placement: u64,
+    /// The layout's id ([`Layout::id`]).
+    id: u64,
     /// Held here so that a resource placed in one is known by it
     /// ([`heap_of`]): no other heap has its address meanwhile.
     heaps: Heaps,
@@ -1024,6 +1116,12 @@ struct Looked {
 /// layout lives, none is made after the last; its release brings one more.
 const LOOKS: u64 = 10;
 const LOOK_AGAIN_MS: u64 = 1000;
+/// The looks after which a list never submitted is looked for that still
+/// holds a replaced layout ([`lists_due`]): by then what submissions held is
+/// long back.
+const LISTS_AFTER: u64 = 3;
+/// A look left such a layout behind ([`lists_due`]).
+static LISTS_DUE: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 struct State {
     /// By address.
@@ -1065,7 +1163,15 @@ impl State {
             } else {
                 Eviction::Owners(owners)
             };
-            self.replaced.push(Replaced { placement: l.placement, heaps, slots: 0, looks: 0, due: 0, eviction });
+            self.replaced.push(Replaced {
+                placement: l.placement,
+                id: l.id,
+                heaps,
+                slots: 0,
+                looks: 0,
+                due: 0,
+                eviction,
+            });
         }
         (dropped_ids, due)
     }
@@ -1156,6 +1262,14 @@ impl State {
                 .map(|layout| Ended { left: left(&layout), layout }),
         );
         Looked { ended, evict }
+    }
+
+    /// The layouts (by id) that something still holds [`LISTS_AFTER`] looks
+    /// or more after the title replaced them, with every title object of
+    /// theirs released.
+    fn left_behind(&self) -> Vec<u64> {
+        let left = |r: &&Replaced| r.looks >= LISTS_AFTER && matches!(r.eviction, Eviction::Handed);
+        self.replaced.iter().filter(left).map(|r| r.id).collect()
     }
 
     /// Tells [`replaced_due`] what there is to look at.
@@ -1471,10 +1585,25 @@ pub(crate) fn replaced_looked(now: u64, heaps: &[usize], slots: &[usize]) {
         let Some(s) = g.as_mut() else { return };
         let looked = s.looked(now, of, left);
         s.publish();
+        if crate::perf_flags::alias_lists_let_go() && !s.left_behind().is_empty() {
+            LISTS_DUE.store(true, Relaxed);
+        }
         looked
     };
     retire(evict);
     ended.into_iter().for_each(Ended::say);
+}
+
+/// The layouts (by id) the title replaced and released whose memory is still
+/// held, once after each look that found any: for the title's lists that were
+/// recorded and never submitted (`crate::list::let_go_of_replaced_pools`).
+/// `None`, at the cost of a load, otherwise.
+pub(crate) fn lists_due() -> Option<Vec<u64>> {
+    if !LISTS_DUE.load(Relaxed) || !LISTS_DUE.swap(false, Relaxed) {
+        return None;
+    }
+    let pools = state().as_ref().map(State::left_behind)?;
+    (!pools.is_empty()).then_some(pools)
 }
 
 fn raw(heap: &ID3D12Heap) -> usize {
@@ -1487,6 +1616,12 @@ fn retire(due: Vec<Heaps>) {
         HANDED.fetch_add(1, Relaxed);
         crate::host::retire(Evicted(heaps));
     }
+}
+
+/// Replaced alias-pool layouts evicted by the driver since the start
+/// (`crate::hitch_light`).
+pub(crate) fn evicted_so_far() -> u64 {
+    COUNT[EVICTED].load(Relaxed)
 }
 
 /// Layouts' heaps handed to retirement for eviction, counted as they are
@@ -1561,7 +1696,7 @@ impl Ended {
     /// Lets the layout's heaps go and says so: the line that tells whether
     /// view slots were what kept them.
     fn say(self) {
-        let Replaced { placement, heaps, slots, looks, .. } = self.layout;
+        let Replaced { placement, id, heaps, slots, looks, .. } = self.layout;
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
         drop(heaps);
@@ -1572,7 +1707,74 @@ impl Ended {
             self.left,
             if self.left == 0 { "freed" } else { "not freed, they hold it; not looked at again" },
         );
+        if self.left != 0 {
+            let alive: Vec<_> = {
+                let placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+                placed.iter().filter(|(of, _)| *of == id).filter_map(|(_, texture)| texture.upgrade()).collect()
+            };
+            // Of each, the holds of its host copy (one is this look's own),
+            // and the references to its resource beside the copy's.
+            let holds: Vec<(usize, u32)> = alive
+                .iter()
+                .map(|texture| {
+                    let others = crate::host::references(&texture.texture).saturating_sub(1);
+                    (Arc::strong_count(texture).saturating_sub(1), others)
+                })
+                .collect();
+            let first: Vec<String> = alive
+                .iter()
+                .zip(&holds)
+                .take(4)
+                .map(|(texture, (holds, others))| {
+                    format!(
+                        "{:#x} (format {}, layout {:?}, {holds} + {others})",
+                        texture.pool_addr(),
+                        texture.format(),
+                        texture.live_layout()
+                    )
+                })
+                .collect();
+            let staged = crate::descriptor::stage::waiting();
+            tracing::info!("{}", held_text(placement, self.left, &holds, staged, &first.join(", ")));
+        }
     }
+}
+
+/// The textures placed in the heaps of the pool's layouts, by the layout's
+/// id: for what holds a layout the title replaced long ago ([`Ended::say`]).
+static PLACED: Mutex<Vec<(u64, std::sync::Weak<crate::resource::HostTexture>)>> = Mutex::new(Vec::new());
+
+/// `texture` was made; noted if it lies in a heap of the pool's.
+pub(crate) fn note_placed(texture: &Arc<crate::resource::HostTexture>) {
+    let Some(span) = texture.pool_span() else { return };
+    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    // Those gone leave where the list would grow.
+    if placed.len() == placed.capacity() {
+        placed.retain(|(_, texture)| texture.strong_count() != 0);
+    }
+    placed.push((span.pool_id, Arc::downgrade(texture)));
+}
+
+/// What still holds the layout of placement `placement`, of whose `left`
+/// resources the textures named in `first` (the first few) have as many
+/// holds of their host copy, and as many other references to their resource,
+/// as `holds` has. A list that names a texture holds the copy (twice where a
+/// barrier names it) and takes no reference to the resource; a staged view,
+/// a view slot and a depth twin take one. The rest are buffers, or are held
+/// by references alone. `staged`: `crate::descriptor::stage::waiting`.
+fn held_text(placement: u64, left: usize, holds: &[(usize, u32)], staged: (usize, u64), first: &str) -> String {
+    format!(
+        "alias pool: what holds placement {placement}: {} of the {left} resources are textures whose host copy is held \
+         ({} holds; {} of them by lists alone, no view or twin refers to them), {} are buffers or held by views alone; \
+         {} ended staged views and sets wait, the oldest live list was made live {} lists ago{}{first}",
+        holds.len(),
+        holds.iter().map(|h| h.0).sum::<usize>(),
+        holds.iter().filter(|h| h.1 == 0).count(),
+        left.saturating_sub(holds.len()),
+        staged.0,
+        staged.1,
+        if first.is_empty() { "" } else { "; the first, by title address (holds + other references): " },
+    )
 }
 
 /// Outcome of a null-buffer `GetPrivateData` size query in [`pooled`]:
@@ -1936,6 +2138,60 @@ mod replaced_tests {
         (ended, evict)
     }
 
+    /// The line of what holds a replaced layout tells the textures lists
+    /// hold from the rest.
+    #[test]
+    fn the_line_of_a_layout_still_held_tells_who_holds_it() {
+        let text = held_text(7, 5, &[(1, 1), (2, 0)], (3, 40), "0x10 (format 28, layout None, 1 + 1)");
+        assert!(text.contains("placement 7: 2 of the 5 resources"), "{text}");
+        assert!(text.contains("(3 holds; 1 of them by lists alone"), "{text}");
+        assert!(text.contains("3 are buffers or held by views alone; 3 ended"), "{text}");
+        assert!(text.contains("made live 40 lists ago; the first"), "{text}");
+        assert!(text.ends_with("other references): 0x10 (format 28, layout None, 1 + 1)"), "{text}");
+        let none = held_text(7, 5, &[], (0, 0), "");
+        assert!(none.contains("5 are buffers or held by views alone"), "{none}");
+        assert!(none.ends_with("made live 0 lists ago"), "{none}");
+    }
+
+    /// Lists are asked to let go of a layout only after some looks, and never
+    /// while a title object of it lives.
+    #[test]
+    fn a_layout_is_left_behind_only_once_the_title_released_it() {
+        let mut s = with_owner();
+        s.layouts[0].id = 5;
+        s.replace(2, &[POOL]);
+        let look = |s: &mut State, now: u64| {
+            let begun = begin(s, now);
+            let _ = end(s, now, &begun, 9);
+        };
+        for i in 0..4 {
+            look(&mut s, i * 100_000);
+        }
+        assert_eq!(s.left_behind(), Vec::<u64>::new(), "the title still has an object of it");
+        assert!(s.gone(10, POOL.0));
+        look(&mut s, 500_000);
+        assert_eq!(s.left_behind(), [5], "released, and looked at since");
+
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.layouts[0].id = 6;
+        s.replace(2, &[POOL]);
+        look(&mut s, 0);
+        look(&mut s, 100_000);
+        assert_eq!(s.left_behind(), Vec::<u64>::new(), "submissions may still hold it");
+        look(&mut s, 200_000);
+        assert_eq!(s.left_behind(), [6]);
+    }
+
+    /// The layouts keep their id when they are replaced: what holds one is
+    /// looked for by it.
+    #[test]
+    fn a_replaced_layout_keeps_its_id() {
+        let mut s = laid_out(&[(POOL, 1)]);
+        s.layouts[0].id = 41;
+        s.replace(2, &[POOL]);
+        assert_eq!(s.replaced[0].id, 41);
+    }
+
     /// While a title object of a replaced layout lives, its slot may show it:
     /// looks keep the heaps. Its release evicts nothing by itself; the next
     /// look, due at once, lets go of what slots still showed and only then
@@ -2177,6 +2433,16 @@ pub(crate) fn hold_in_pool(resource: &ID3D12Resource, heap: &ID3D12Heap, pool_id
     true
 }
 
+/// Tags `resource` as one placed in layout `pool_id`, as [`hold_in_pool`]
+/// does.
+#[cfg(test)]
+pub(crate) fn tag_for_test(resource: &ID3D12Resource, pool_id: u64) {
+    let bytes = pool_id.to_le_bytes();
+    // SAFETY: plain 8-byte private data copy onto a live D3D12 resource.
+    unsafe { resource.SetPrivateData(&POOL_ID_KEY, bytes.len() as u32, Some(bytes.as_ptr().cast())) }
+        .expect("a live resource takes private data");
+}
+
 /// Returns the alias-pool layout id of `resource` if it was placed in a
 /// `poolheap` alias pool via [`hold_in_pool`]; `None` for committed resources,
 /// streamed textures, and `ownedslab` buffers.
@@ -2319,6 +2585,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     }
     if laid_out_new_pool && crate::perf_flags::helper_prewarm() {
         crate::alloc_bg::enqueue_helper_prewarm_once();
+    }
+    if laid_out_new_pool {
+        crate::upscaler_prewarm::behind_loading();
     }
     result
 }
@@ -5405,6 +5674,44 @@ mod kind_tests {
         // 6. Drop cleanup removes raw pointer from live map.
         tracker.remove(100);
         assert!(!tracker.live.contains_key(&100));
+    }
+
+    /// What a picture can show of an overlap: the earlier texture used again
+    /// with what it held after the later one took its memory. Not one let go
+    /// or taken anew, which is how the title uses nearly every pair.
+    #[test]
+    fn a_texture_used_after_another_took_its_memory_is_told_once() {
+        const READ: Option<u32> = Some(crate::barriers::LAYOUT_SHADER_RESOURCE);
+        let span = |offset| PoolSpan { pool_id: 1, heap: 0, offset, size: 4 << 20, has_overlap: true };
+        let a = |layout| (100, 0xa_0000, span(0), layout, [1, 1, 1], 0x5);
+        let b = |layout| (200, 0xb_0000, span(2 << 20), layout, [1, 1, 1], 0x5);
+        let mut tracker = PoolOverlapTracker::default();
+        let mut list = |update, anew: bool, frame| {
+            let (conflicts, used) = tracker.apply(&[update], &[anew], frame);
+            (conflicts.len(), used.into_iter().map(|u| (u.texture.address, u.by)).collect::<Vec<_>>())
+        };
+        // A is taken and used; B is taken over it.
+        assert_eq!(list(a(READ), true, 1), (0, vec![]));
+        assert_eq!(list(a(READ), false, 1), (0, vec![]));
+        assert_eq!(list(b(READ), true, 1), (1, vec![]));
+        // Let go, or taken anew first: nothing of B's is read as A's.
+        assert_eq!(list(a(None), false, 1), (0, vec![]));
+        assert_eq!(list(b(None), false, 1), (0, vec![]));
+        for frame in 2..4 {
+            assert_eq!(list(a(READ), true, frame), (0, vec![]));
+            assert_eq!(list(b(READ), true, frame), (0, vec![]));
+            assert_eq!(list(b(READ), false, frame), (0, vec![]));
+        }
+        // A used as it was left: told, once.
+        assert_eq!(list(a(READ), false, 4), (0, vec![(0xa_0000, 0xb_0000)]));
+        assert_eq!(list(a(READ), false, 4), (0, vec![]));
+        assert_eq!(list(b(READ), true, 5), (0, vec![]));
+        assert_eq!(list(a(READ), false, 5), (0, vec![]));
+        // Both taken by one list, B after A: what B holds is its own.
+        let mut tracker = PoolOverlapTracker::default();
+        assert_eq!(tracker.apply(&[a(READ), b(READ)], &[true, true], 1).0.len(), 1);
+        assert!(tracker.apply(&[b(READ)], &[false], 2).1.is_empty());
+        assert_eq!(tracker.apply(&[a(READ)], &[false], 2).1.len(), 1);
     }
 
     /// Pool #1's 2048x2048 12-mip colour compositing textures (both `f28` UNORM

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
+use xiaohu_core::menu_defaults;
 use xiaohu_game::hooks::SettingsManager;
 use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
@@ -22,9 +23,10 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys, input_with_state, is_open, wheel,
 };
+pub(crate) use menu::{InputTake, input_take, is_swallowed_vk, swallows_pad};
 pub use schema::menu_schema_json;
 #[cfg(test)]
-pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use menu::{SWALLOW_MAX, Swallow, SwallowMask};
 
 #[cfg(test)]
 pub(crate) fn set_menu_open_for_test(open: bool) {
@@ -113,6 +115,10 @@ pub(super) struct ExtraDef {
     pub(super) is_toggle: bool,
 }
 
+/// The rows for switches that were first to be had in `victory-settings.txt`
+/// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
+pub(super) const SWITCH_ROWS: [&str; 4] = ["steady_shadows", "reflection_rays", "room_light", "even_frames"];
+
 pub(super) const EXTRAS: &[ExtraDef] = &[
     ExtraDef {
         key: "performance_preset",
@@ -179,6 +185,58 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: true,
     },
     ExtraDef {
+        key: "steady_shadows",
+        victory_var: "XIAOHU_GI_FRESH",
+        xiaohu_var: Some("VICTORY_GI_FRESH"),
+        label_key: "setting.steady_shadows.label",
+        label_fallback: "Steadier shadows on moving things",
+        about_key: "setting.steady_shadows.about",
+        about_fallback: "Takes the dark grain out of the shade on and behind people and cars that move. Fine creases in the shade can look a bit softer. Changes at once. Needs ray tracing.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::GI_FRESH as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "reflection_rays",
+        victory_var: "XIAOHU_REFL_RAYS_HIGH",
+        xiaohu_var: Some("VICTORY_REFL_RAYS_HIGH"),
+        label_key: "setting.reflection_rays.label",
+        label_fallback: "Reflection rays",
+        about_key: "setting.reflection_rays.about",
+        about_fallback: "More shoots more rays for reflections on glass, floors and car paint, so they look cleaner. Costs about 0.5 ms a frame. Your own Global illumination quality and the Performance preset win over it. Takes effect after a restart. Needs ray tracing.",
+        choices: &[("normal", "0", "normal"), ("more", "1", "more")],
+        default_idx: menu_defaults::REFL_RAYS_HIGH as usize,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "room_light",
+        victory_var: "XIAOHU_AMBIENT_ROOM_NEAR",
+        xiaohu_var: Some("VICTORY_AMBIENT_ROOM_NEAR"),
+        label_key: "setting.room_light.label",
+        label_fallback: "Room light (experimental)",
+        about_key: "setting.room_light.about",
+        about_fallback: "Experimental: keeps rooms from turning milky while a window is in view and dark once it is not. Takes effect after a restart. Only for when ray tracing is off.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::AMBIENT_ROOM_NEAR as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "even_frames",
+        victory_var: "XIAOHU_FG_EVEN_SHOW",
+        xiaohu_var: Some("VICTORY_FG_EVEN_SHOW"),
+        label_key: "setting.even_frames.label",
+        label_fallback: "Even frames",
+        about_key: "setting.even_frames.about",
+        about_fallback: "With frame generation, the real frame often shows up too soon after the generated one, and then comes a longer gap. On spaces them evenly, so motion looks smoother. The picture reacts about 3 ms later (about 6 ms with a 30 fps cap). Works at 2x and does little with V-Sync. On by itself only with DLSS: for FSR or MVFG, choose Off and then On. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::FG_EVEN_SHOW as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
         key: "skip_intro",
         victory_var: "XIAOHU_SKIP_INTRO",
         xiaohu_var: Some("VICTORY_SKIP_INTRO"),
@@ -217,10 +275,25 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         xiaohu_var: Some("XIAOHU_DISPLAY_MODE"),
         label_key: "look.start.display_mode.label",
         label_fallback: "Window mode",
-        about_key: "look.start.display_mode.about",
-        about_fallback: "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing.",
+        about_key: if menu_defaults::WINDOW_FILLS_SCREEN {
+            "look.display_filled.about"
+        } else {
+            "look.start.display_mode.about"
+        },
+        about_fallback: if menu_defaults::WINDOW_FILLS_SCREEN {
+            "Automatic fills the screen, without a frame: the smoothest way, with black bars where the picture has another shape. Window keeps a window, which Windows draws less smoothly. Changes at once and is kept. Alt+Enter switches too."
+        } else {
+            "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing."
+        },
+        // The same order as `window_idx`. "Window" has a word of its own in the file: the empty line older
+        // versions wrote for it could not be told from no choice at all (`window_of_old`).
         choices: &[
-            ("windowed", "", "Window"),
+            (
+                "automatic",
+                "automatic",
+                if menu_defaults::WINDOW_FILLS_SCREEN { "Automatic (full picture)" } else { "auto" },
+            ),
+            ("windowed", "windowed", "Window"),
             ("borderless", "borderless", "Full screen"),
         ],
         default_idx: 0,
@@ -318,14 +391,14 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.mnk_mode.label",
         label_fallback: "Mouse & keyboard",
         about_key: "setting.mnk_mode.about",
-        about_fallback: "Mouse and keyboard input backend: off, on (bindings.ini), FoxHound (raw mouse curve + live controls.txt hot-reload; F2/F4 menus in v3), or Mapper (uses FoxHound controls.txt in v2.5.1; F4 profiles in v3). Saved to victory-settings.txt; takes effect at next start.",
+        about_fallback: "Mouse and keyboard input backend: off (controller only), on (default, bindings.ini + live F1 Controls), FoxHound (raw mouse curve + live controls.txt), or Mapper (FoxHound controls.txt). Saved to victory-settings.txt; takes effect at next start.",
         choices: &[
             ("off", "0", "off"),
             ("on", "1", "on"),
             ("foxhound", "foxhound", "FoxHound"),
             ("mapper", "mapper", "Mapper"),
         ],
-        default_idx: 0,
+        default_idx: 1,
         live: false,
         is_toggle: false,
     },
@@ -357,9 +430,9 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.ds5_icons.label",
         label_fallback: "DualSense button icons",
         about_key: "setting.ds5_icons.about",
-        about_fallback: "Show PlayStation DualSense button prompts instead of Xbox icons (off, on, or auto when a DualSense pad is detected). Takes effect at next start.",
-        choices: &[("off", "", "off"), ("on", "1", "on"), ("auto", "auto", "auto")],
-        default_idx: 0,
+        about_fallback: "Show PlayStation DualSense button prompts instead of Xbox icons (auto by default when a DualSense pad is detected, on to force PlayStation, or off to force Xbox). Takes effect at next start.",
+        choices: &[("off", "0", "off"), ("on", "1", "on"), ("auto", "", "auto")],
+        default_idx: 2,
         live: false,
         is_toggle: false,
     },
@@ -429,6 +502,9 @@ pub(super) fn extra_choice_label_key(disp: &str) -> Option<&'static str> {
         "auto" => Some("menu.choice.auto"),
         "full length" => Some("menu.choice.full_length"),
         "short" => Some("menu.choice.short"),
+        "normal" => Some("menu.choice.normal"),
+        "more" => Some("menu.choice.more"),
+        "Automatic (full picture)" => Some("look.display.automatic"),
         "Window" => Some("look.display.windowed"),
         "Full screen" => Some("look.display.borderless"),
         _ => None,
@@ -536,7 +612,7 @@ impl ExtraOpt {
         }
         let (_, _, disp) = self.def.choices[idx.min(self.def.choices.len() - 1)];
         let text = match extra_choice_label_key(disp) {
-            Some(k @ ("look.display.windowed" | "look.display.borderless")) => {
+            Some(k @ ("look.display.automatic" | "look.display.windowed" | "look.display.borderless")) => {
                 xiaohu_core::i18n::text(k).to_owned()
             }
             Some(k) => title_case_choice(xiaohu_core::i18n::text(k)),
@@ -550,7 +626,7 @@ impl ExtraOpt {
 
     pub(super) fn current_live_idx(&self) -> usize {
         match self.def.key {
-            "display_mode" => usize::from(xiaohu_gpu::is_borderless()),
+            "display_mode" => window_idx(xiaohu_gpu::window_choice()),
             "fps_pill" => usize::from(xiaohu_gpu::overlay::perf::pill_enabled()),
             "perf_panel" => usize::from(xiaohu_gpu::overlay::perf::stats_open()),
             _ => self.wanted,
@@ -622,6 +698,39 @@ impl ExtraOpt {
     }
 }
 
+/// The `display_mode` row's choice for a window choice.
+const fn window_idx(choice: xiaohu_gpu::WindowChoice) -> usize {
+    match choice {
+        xiaohu_gpu::WindowChoice::Automatic | xiaohu_gpu::WindowChoice::WindowOfOld => 0,
+        xiaohu_gpu::WindowChoice::Window => 1,
+        xiaohu_gpu::WindowChoice::FullScreen => 2,
+    }
+}
+
+/// The window choice of a `display_mode` row's choice.
+const fn window_choice_of(idx: usize) -> xiaohu_gpu::WindowChoice {
+    match idx {
+        1 => xiaohu_gpu::WindowChoice::Window,
+        2 => xiaohu_gpu::WindowChoice::FullScreen,
+        _ => xiaohu_gpu::WindowChoice::Automatic,
+    }
+}
+
+/// Whether the settings files hold a "Window" chosen in a version that had no word for it: an empty
+/// `XIAOHU_DISPLAY_MODE=` line (the menu, Alt+Enter and the launcher wrote it, each only when the player went back
+/// to the window), or `display_mode = windowed` in `settings.ini` with no line beside it. Whoever never touched
+/// the row has neither.
+fn window_of_old(ini: Option<&str>, victory: &[(String, String)]) -> bool {
+    // Of a name written twice the last line counts, as everywhere.
+    let last = |name: &str| victory.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+    let lines = [last("XIAOHU_DISPLAY_MODE"), last("VICTORY_DISPLAY_MODE")];
+    if lines.iter().any(Option::is_some) {
+        lines.into_iter().flatten().all(str::is_empty)
+    } else {
+        ini.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "windowed" | "window"))
+    }
+}
+
 fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
     let t = raw.trim();
     if def.key == "ray_tracing" {
@@ -644,7 +753,38 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive"
         )
     {
-        return Some(1);
+        return Some(window_idx(xiaohu_gpu::WindowChoice::FullScreen));
+    }
+    if def.key == "display_mode" && matches!(t.to_ascii_lowercase().as_str(), "auto" | "default") {
+        return Some(window_idx(xiaohu_gpu::WindowChoice::Automatic));
+    }
+    if def.key == "mnk_mode" {
+        return match t.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "pad" | "controller" | "gamepad" => Some(0),
+            "" | "1" | "on" | "true" | "yes" | "mnk" | "kbm" | "auto" | "default" => Some(1),
+            "foxhound" => Some(2),
+            "mapper" => Some(3),
+            _ => None,
+        };
+    }
+    if def.key == "ds5_icons" {
+        return match t.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "xbox" => Some(0),
+            "1" | "on" | "true" | "yes" | "playstation" | "ps" | "dualsense" => Some(1),
+            "" | "auto" | "default" => Some(2),
+            _ => None,
+        };
+    }
+    if SWITCH_ROWS.contains(&def.key) {
+        // The words the switches take, and `2` of the one that has it: it counts
+        // as on, and stays 2 until the row is changed (`xiaohu_gpu::gi_fresh`).
+        return match t.to_ascii_lowercase().as_str() {
+            "" | "default" => Some(def.default_idx),
+            "0" | "off" | "false" | "no" => Some(0),
+            "1" | "on" | "true" | "yes" => Some(1),
+            "2" | "strong" if def.key == "steady_shadows" => Some(1),
+            word => def.choices.iter().position(|c| c.0 == word),
+        };
     }
     if def.key == "mnk_preset" && t.eq_ignore_ascii_case("default") {
         // `default` now means the default preset (Suggested), never Modern PC.
@@ -691,6 +831,12 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
     }
 }
 
+/// Whether the row's value is handed on at the start. "Even frames" that nobody has chosen is not: its default is
+/// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator.
+fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
+    (def.live || def.key == "dlss_preset") && !(def.key == "even_frames" && source == Source::Default)
+}
+
 fn apply_extra(def: &ExtraDef, idx: usize) {
     match def.key {
         "dlss_preset" => {
@@ -707,13 +853,11 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
             };
             xiaohu_gpu::dlss::ask_preset(preset);
         }
-        "display_mode" => {
-            let on = idx == 1;
-            xiaohu_gpu::set_startup_borderless(on);
-            xiaohu_gpu::set_borderless(on);
-        }
+        "display_mode" => xiaohu_gpu::set_window_choice(window_choice_of(idx)),
         "fps_pill" => xiaohu_gpu::overlay::perf::set_pill_enabled(idx != 0),
         "perf_panel" => xiaohu_gpu::overlay::perf::set_stats_open(idx != 0),
+        "even_frames" => xiaohu_gpu::dlssfg::ask_even_show(idx != 0),
+        "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
         _ => {}
     }
 }
@@ -726,6 +870,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "upscaler_stabilise" => "XIAOHU_DLSS_STABILISE".to_owned(),
         "reflection_calm" => "XIAOHU_REFL_CALM".to_owned(),
         "upscaler_sharpening" => "VICTORY_NIS_SHARPEN".to_owned(),
+        "shadow_sharpness" => "XIAOHU_SHADOW_SHARPNESS".to_owned(),
         "resolution" => "VICTORY_RESOLUTION".to_owned(),
         "frame_generation" => "VICTORY_MENU_FRAMEGEN".to_owned(),
         "mfg_unlocker" => "XIAOHU_MFG_UNLOCKER".to_owned(),
@@ -927,6 +1072,12 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
         "frame_generator" => &["XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR"],
         "upscaler" => &["XIAOHU_UPSCALER"],
         "upscaler_mode" => &["XIAOHU_UPSCALER_SCALE", "VICTORY_UPSCALER_SCALE"],
+        "upscaler_stabilise" => &["VICTORY_DLSS_STABILISE"],
+        "reflection_calm" => &["VICTORY_REFL_CALM"],
+        "upscaler_sharpening" => &["XIAOHU_SHARPENING"],
+        "shadow_sharpness" => &["VICTORY_SHADOW_SHARPNESS"],
+        "exposure" => &["VICTORY_EXPOSURE"],
+        "texture_detail" => &["VICTORY_TEXTURE_DETAIL"],
         "resolution" => &["XIAOHU_RESOLUTION"],
         "frame_rate" => &[
             "XIAOHU_FRAME_RATE",
@@ -936,8 +1087,18 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
         ],
         "reflex" => &["XIAOHU_REFLEX"],
         "antilag2" => &["XIAOHU_ANTILAG2"],
-        "vsync" => &["VICTORY_VSYNC"],
+        "vsync" => &[
+            "VICTORY_VSYNC",
+            "XIAOHU_TEARING",
+            "VICTORY_TEARING",
+            "XIAOHU_NO_TEARING",
+            "VICTORY_NO_TEARING",
+        ],
         "draw_scale" => &["VICTORY_DRAW_SCALE"],
+        "first_person" => &["VICTORY_FIRST_PERSON"],
+        "weather" => &["VICTORY_WEATHER"],
+        "language" => &["VICTORY_LANGUAGE"],
+        "nvapi_cvv" => &["VICTORY_CVV"],
         _ => &[],
     };
     if let Err(e) = file::victory_txt::update_many_clearing_aliases(&refs, aliases) {
@@ -945,18 +1106,18 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
     }
 }
 
-/// Syncs an `EXTRAS` choice to `victory-settings.txt`, clearing its `XIAOHU_*`
-/// alias when already present so the newly saved choice is not shadowed.
+/// Syncs an `EXTRAS` choice to `victory-settings.txt`, clearing any shadowing
+/// `XIAOHU_*` / `VICTORY_*` alias keys already present in the file.
 pub(super) fn sync_victory_for_extra(
     def: &ExtraDef,
     victory_val: &str,
 ) -> std::io::Result<PathBuf> {
-    let mut aliases: Vec<&str> = Vec::new();
-    if let Some(xvar) = def.xiaohu_var
-        && !xvar.eq_ignore_ascii_case(def.victory_var)
-    {
-        aliases.push(xvar);
-    }
+    let read_keys = schema::extra_read_keys(def);
+    let aliases: Vec<&str> = read_keys
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !k.eq_ignore_ascii_case(def.victory_var))
+        .collect();
     file::victory_txt::update_many_clearing_aliases(&[(def.victory_var, victory_val)], &aliases)
 }
 
@@ -972,6 +1133,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_DLSS_STABILISE" => Some("VICTORY_DLSS_STABILISE"),
         "XIAOHU_REFL_CALM" => Some("VICTORY_REFL_CALM"),
         "XIAOHU_SHARPENING" => Some("VICTORY_NIS_SHARPEN"),
+        "XIAOHU_SHADOW_SHARPNESS" => Some("VICTORY_SHADOW_SHARPNESS"),
         "XIAOHU_EXPOSURE" => Some("VICTORY_EXPOSURE"),
         "XIAOHU_FRAME_GENERATION" => Some("VICTORY_FRAME_GENERATION"),
         "XIAOHU_MFG_UNLOCKER" => Some("VICTORY_MFG_UNLOCKER"),
@@ -1564,6 +1726,17 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        // A percentage from 0 to 100 (optional trailing '%'), or off.
+        Target::ShadowSharpness => match text.trim() {
+            t if t.eq_ignore_ascii_case("off") => Some(0.0),
+            t => t
+                .strip_suffix('%')
+                .unwrap_or(t)
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (0.0..=100.0).contains(v)),
+        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -1590,7 +1763,7 @@ fn env_with(
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
         Target::OutputSize { .. } => output_size_value(s, text.trim()),
-        Target::TextureDetail | Target::FirstPerson | Target::Vignette | Target::FilmGrain | Target::LensFlares => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
@@ -1665,6 +1838,7 @@ fn env_values(s: &Setting) -> String {
         Target::Upscaler => format!("{}, or 0 to 3", names()),
         Target::FrameGenerator => format!("{}, or 1 to 3", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+        Target::ShadowSharpness => "off, or a percentage from 0 to 100".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex | Target::ReflCalm => format!("{}, or 1 for on", names()),
         Target::Stabilise | Target::Weather | Target::Fov(_) => names(),
@@ -1674,7 +1848,7 @@ fn env_values(s: &Setting) -> String {
             format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
-        Target::FirstPerson | Target::Vignette | Target::FilmGrain | Target::LensFlares => format!("{}, or 0 or 1", names()),
+        Target::FirstPerson | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker | Target::Vsync => {
             "on, off, 1, 0, true, false, yes, no".to_owned()
         }
@@ -1747,6 +1921,7 @@ fn ours(target: Target, value: Option<f64>) {
             crate::console::current() == crate::console::Console::SeriesS,
         )),
         Target::Sharpening => xiaohu_gpu::sharpen::ask(value.unwrap_or(xiaohu_gpu::sharpen::DEFAULT)),
+        Target::ShadowSharpness => crate::sunreach::ask_percent(value),
         Target::Stabilise => xiaohu_gpu::stabilise::ask(xiaohu_gpu::stabilise::Mode::of_value(value)),
         Target::ReflCalm => xiaohu_gpu::refl_calm::ask_value(value),
         Target::Exposure => xiaohu_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -1765,6 +1940,7 @@ fn ours(target: Target, value: Option<f64>) {
             WEATHER_MODE.store(mode, Ordering::Release);
         }
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        Target::ScreenGradient => crate::screenfx::set(crate::screenfx::Effect::ScreenGradient, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
@@ -1826,6 +2002,7 @@ fn ours_status(target: Target) -> String {
         Target::MfgUnlocker => xiaohu_gpu::mfg::status(),
         Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
         Target::Sharpening => xiaohu_gpu::sharpen::status(),
+        Target::ShadowSharpness => crate::sunreach::status(),
         Target::Stabilise => xiaohu_gpu::stabilise::status(),
         Target::ReflCalm => xiaohu_gpu::refl_calm::status(),
         Target::Exposure => xiaohu_gpu::planes::exposure_status(),
@@ -1834,7 +2011,7 @@ fn ours_status(target: Target) -> String {
         Target::Aniso16 => xiaohu_gpu::sampler::aniso_16_status(),
         Target::NvapiCvv => xiaohu_gpu::nvapi::status(),
         Target::Vsync
-        | Target::Vignette | Target::FilmGrain | Target::LensFlares
+        | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares
         | Target::Language
         | Target::FirstPerson
         | Target::Weather
@@ -2110,6 +2287,105 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// What the screen gradient takes from the vignette, which removed both before the
+/// gradient had a row of its own: `None` where the player chose for the gradient, in
+/// `file` or by `XIAOHU_SETTING_SCREEN_GRADIENT` (victory-settings.txt, environment).
+fn legacy_screen_gradient_pick(file: &file::File, opts: &[Opt]) -> Option<Pick> {
+    if opts.iter().any(|o| {
+        o.def.key == "screen_gradient"
+            && o.wanted.is_some()
+            && matches!(o.source, Source::VictorySettings | Source::EnvOrLauncher | Source::Profile)
+    }) {
+        return None;
+    }
+    if file
+        .entries()
+        .filter(|e| e.key == "screen_gradient")
+        .last()
+        .is_some_and(|e| !e.value.eq_ignore_ascii_case("default"))
+    {
+        return None;
+    }
+    opts.iter()
+        .find(|o| o.def.key == "vignette")
+        .map(|o| o.wanted)
+}
+
+/// `victory-settings.txt` as this run found it ([`load`]), for the restart from
+/// the menu (`menu::restart_env_keys_to_clear`).
+static STARTUP_VICTORY: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+fn startup_victory() -> &'static [(String, String)] {
+    STARTUP_VICTORY.get().map_or(&[], Vec::as_slice)
+}
+
+fn resolve_extra_from_victory_and_env(
+    def: &ExtraDef,
+    victory_map: &[(String, String)],
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<(usize, Source)> {
+    let read_keys = schema::extra_read_keys(def);
+    let mut picked: Option<(usize, Source)> = None;
+    let mut saved_victory_idx: Option<usize> = None;
+    let mut any_victory_key_empty = false;
+    for rk in &read_keys {
+        if let Some((_, val)) = victory_map
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(rk))
+        {
+            if val.trim().is_empty() {
+                any_victory_key_empty = true;
+            } else if let Some(idx) = parse_extra(def, val) {
+                picked = Some((idx, Source::VictorySettings));
+                saved_victory_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    if picked.is_none() && any_victory_key_empty {
+        picked = Some((def.default_idx, Source::Default));
+    }
+    let env_pair = read_keys
+        .iter()
+        .filter(|k| k.starts_with("XIAOHU_"))
+        .chain(read_keys.iter().filter(|k| !k.starts_with("XIAOHU_")))
+        .find_map(|k| {
+            let val = env_lookup(k)?;
+            if val.trim().is_empty() {
+                return None;
+            }
+            let idx = parse_extra(def, &val)?;
+            Some((k.as_str(), idx))
+        });
+    if let Some((var_name, idx)) = env_pair {
+        let source = if saved_victory_idx == Some(idx) {
+            Source::VictorySettings
+        } else {
+            Source::from_env_source(xiaohu_core::config::env_source(var_name))
+        };
+        picked = Some((idx, source));
+    }
+    picked
+}
+
+fn unknown_key_warning(path: &Path, line: usize, key: &str) -> String {
+    let upper = key.to_ascii_uppercase();
+    if upper.starts_with("XIAOHU_") || upper.starts_with("VICTORY_") {
+        format!(
+            "settings: {} line {}: unknown key `{key}`, ignored (environment switches go in victory-settings.txt, not settings.ini)",
+            path.display(),
+            line,
+        )
+    } else {
+        format!(
+            "settings: {} line {}: unknown key `{key}`, ignored",
+            path.display(),
+            line,
+        )
+    }
+}
+
 pub fn load(path: PathBuf) {
     let (text, can_replace) = match read_text(&path) {
         Ok(text) => (text, true),
@@ -2186,6 +2462,7 @@ pub fn load(path: PathBuf) {
     // then victory-settings.txt, then env (`XIAOHU_*` / `VICTORY_*`).
     // Never lock options in the F1 menu — env only seeds the starting value.
     let victory_map = file::victory_txt::read_all();
+    let _ = STARTUP_VICTORY.set(victory_map.clone());
     let mut extras: Vec<ExtraOpt> = EXTRAS
         .iter()
         .map(|def| ExtraOpt {
@@ -2250,17 +2527,13 @@ pub fn load(path: PathBuf) {
         {
             unknown_keys.push(clean);
         }
-        tracing::warn!(
-            "settings: {} line {}: unknown key `{}`, ignored",
-            path.display(),
-            e.line,
-            e.key
-        );
+        tracing::warn!("{}", unknown_key_warning(&path, e.line, e.key));
     }
     for warn in crate::modules::gameinput::bindings::load_from_entries(controller_entries) {
         tracing::warn!("settings: {} [controller] {warn}", path.display());
     }
 
+    let mut old_window = false;
     for ex in &mut extras {
         if ex.def.key == "ray_tracing" {
             let ini_val = file
@@ -2303,46 +2576,23 @@ pub fn load(path: PathBuf) {
             };
             continue;
         }
-        if let Some((_, val)) = victory_map
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(ex.def.victory_var))
-        {
-            if val.trim().is_empty() {
-                ex.wanted = ex.def.default_idx;
-                ex.running = ex.def.default_idx;
-                ex.source = Source::Default;
-            } else if let Some(idx) = parse_extra(ex.def, val) {
-                ex.wanted = idx;
-                ex.running = idx;
-                ex.source = Source::VictorySettings;
-            }
-        }
-        let (first_var, second_var) = if ex.def.victory_var.starts_with("XIAOHU_") {
-            (ex.def.victory_var, ex.def.xiaohu_var)
-        } else if let Some(x) = ex.def.xiaohu_var {
-            (x, Some(ex.def.victory_var))
-        } else {
-            (ex.def.victory_var, None)
-        };
-        let env_pair = std::env::var(first_var)
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|val| (first_var, val))
-            .or_else(|| {
-                second_var.and_then(|v| {
-                    std::env::var(v)
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|val| (v, val))
-                })
-            });
-        if let Some((var_name, v)) = env_pair
-            && let Some(idx) = parse_extra(ex.def, &v)
+        if let Some((idx, source)) =
+            resolve_extra_from_victory_and_env(ex.def, &victory_map, &|k| std::env::var(k).ok())
         {
             ex.wanted = idx;
             ex.running = idx;
-            ex.source = Source::from_env_source(xiaohu_core::config::env_source(var_name));
+            ex.source = source;
+        }
+        // Not where the environment names a mode: that goes over the files.
+        if ex.def.key == "display_mode"
+            && matches!(ex.source, Source::Default | Source::SettingsIni)
+            && window_of_old(file.get("display_mode"), &victory_map)
+        {
+            ex.wanted = window_idx(xiaohu_gpu::WindowChoice::Automatic);
+            ex.running = ex.wanted;
+            // No choice of the row's: what Alt+Enter ends in is written, "Automatic" too.
+            ex.source = Source::Default;
+            old_window = true;
         }
     }
 
@@ -2418,11 +2668,24 @@ pub fn load(path: PathBuf) {
             ours(o.def.target, o.written());
         }
     }
+    if let Some(pick) = legacy_screen_gradient_pick(&file, &opts)
+        && let Some(o) = opts.iter_mut().find(|o| o.def.key == "screen_gradient")
+        && o.wanted != pick
+    {
+        o.wanted = pick;
+        o.running = pick;
+        ours(o.def.target, o.written());
+    }
     for ex in &extras {
-        if ex.def.key == "display_mode" {
-            xiaohu_gpu::set_startup_borderless(ex.wanted == 1);
+        if ex.def.key == "display_mode" && old_window {
+            tracing::info!(
+                "settings: Window mode: a window chosen in an older version; it stays one on a screen of the picture's \
+                 own size"
+            );
+            xiaohu_gpu::set_window_choice(xiaohu_gpu::WindowChoice::WindowOfOld);
+            continue;
         }
-        if ex.def.live || ex.def.key == "dlss_preset" {
+        if applied_at_start(ex.def, ex.source) {
             apply_extra(ex.def, ex.wanted);
         }
     }
@@ -2487,6 +2750,7 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     xiaohu_gpu::on_alt_enter(alt_enter_switched);
+    xiaohu_gpu::on_screen_filled(screen_filled);
     #[cfg(windows)]
     {
         xiaohu_gpu::on_presenter_message(Some(
@@ -2496,10 +2760,49 @@ pub fn load(path: PathBuf) {
 }
 
 /// Alt+Enter switched the window, on the window's thread (`xiaohu_gpu::on_alt_enter`).
-fn alt_enter_switched(borderless: bool) {
+fn alt_enter_switched(_borderless: bool) {
+    let to = window_idx(xiaohu_gpu::window_choice());
     if let Some(s) = state().as_mut() {
-        alt_enter_switched_state(s, borderless, true);
+        alt_enter_switched_state(s, to, true);
     }
+}
+
+/// "Automatic" filled a screen that stayed a framed window before (`xiaohu_gpu::on_screen_filled`, on the
+/// presenting thread: the files are left to one of its own). Said once: the choice is then in the files.
+fn screen_filled() {
+    let made = std::thread::Builder::new().name("xiaohu-window-mode".to_owned()).spawn(|| {
+        let first = state().as_mut().is_some_and(|s| keep_automatic(s, true));
+        if first {
+            tracing::info!("settings: Window mode: the screen is filled from now on, said on the screen once");
+            xiaohu_gpu::overlay::show_notice(
+                xiaohu_core::i18n::text("screen.notice_filled"),
+                std::time::Duration::from_secs(15),
+            );
+        }
+    });
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "settings: no thread to say that the screen is filled now");
+    }
+}
+
+/// Writes "Automatic" down for a player who has never chosen a window mode; false if there is a choice.
+fn keep_automatic(s: &mut State, sync_victory: bool) -> bool {
+    let automatic = window_idx(xiaohu_gpu::WindowChoice::Automatic);
+    let Some(ex) = s.extras.iter_mut().find(|ex| ex.def.key == "display_mode") else {
+        return false;
+    };
+    if ex.source != Source::Default || ex.wanted != automatic {
+        return false;
+    }
+    ex.source = Source::VictorySettings;
+    let def = ex.def;
+    let (ini_val, victory_val, _) = def.choices[automatic];
+    s.file.set_in_section(def.key, ini_val, "xiaohu");
+    let _ = save_file(&s.path, &mut s.file);
+    if sync_victory {
+        let _ = sync_victory_for_extra(def, victory_val);
+    }
+    true
 }
 
 fn display_mode_fixed_by_env() -> bool {
@@ -2512,25 +2815,26 @@ fn display_mode_fixed_by_env() -> bool {
 /// Keeps the mode Alt+Enter switched to in `settings.ini` (and
 /// `victory-settings.txt` when `sync_victory` is set) so the F1 menu's row
 /// shows what is on the screen and the next start opens in it. Nothing is kept
-/// while `XIAOHU_DISPLAY_MODE` fixes the option in the environment.
-fn alt_enter_switched_state(s: &mut State, borderless: bool, sync_victory: bool) {
-    if display_mode_fixed_by_env() {
-        return;
-    }
+/// while `XIAOHU_DISPLAY_MODE` is set from outside; the launcher also exports the
+/// player's own saved line under that name, and that one is kept up to date.
+/// `to` is the row's choice ([`window_idx`]); each is written with its own word, the window's too.
+fn alt_enter_switched_state(s: &mut State, to: usize, sync_victory: bool) {
     let Some(ex) = s.extras.iter_mut().find(|ex| ex.def.key == "display_mode") else {
         return;
     };
     if ex.env_fixed.is_some() {
         return;
     }
+    let player_owned = matches!(
+        ex.source,
+        Source::VictorySettings | Source::F1Menu | Source::AltEnter
+    );
+    if !player_owned && display_mode_fixed_by_env() {
+        return;
+    }
     let def = ex.def;
-    let wanted = if borderless { "borderless" } else { "windowed" };
-    let to = def
-        .choices
-        .iter()
-        .position(|(v, _, _)| *v == wanted)
-        .unwrap_or(def.default_idx);
-    if ex.wanted == to && ex.running == to {
+    // Nobody has chosen yet (or in an older version, `window_of_old`): "Automatic" is a choice then as well.
+    if ex.source != Source::Default && ex.wanted == to && ex.running == to {
         return;
     }
     let was_val = def.choices.get(ex.running).map_or("windowed", |c| c.0);
@@ -2538,14 +2842,10 @@ fn alt_enter_switched_state(s: &mut State, borderless: bool, sync_victory: bool)
     ex.running = to;
     ex.source = Source::AltEnter;
     let (ini_val, victory_val, label) = def.choices[to];
-    if to == def.default_idx {
-        s.file.remove(def.key);
-    } else {
-        s.file.set_in_section(def.key, ini_val, "xiaohu");
-    }
+    s.file.set_in_section(def.key, ini_val, "xiaohu");
     let _ = save_file(&s.path, &mut s.file);
     if sync_victory {
-        let _ = file::victory_txt::update(def.victory_var, victory_val);
+        let _ = sync_victory_for_extra(def, victory_val);
     }
     tracing::info!(
         "in effect: changed: key={}; was={}; now={}; source=Alt+Enter; when=now",
@@ -2836,6 +3136,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
             | Target::Stabilise
             | Target::ReflCalm
             | Target::Exposure
@@ -2848,7 +3149,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Vsync
             | Target::FirstPerson
             | Target::Weather
-            | Target::Vignette | Target::FilmGrain | Target::LensFlares
+            | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares
             | Target::Fov(_)
             | Target::Language
             | Target::DrawScale => None,
@@ -2875,6 +3176,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
             | Target::Stabilise
             | Target::ReflCalm
             | Target::Exposure
@@ -2887,7 +3189,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Vsync
             | Target::FirstPerson
             | Target::Weather
-            | Target::Vignette | Target::FilmGrain | Target::LensFlares
+            | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares
             | Target::Fov(_)
             | Target::Language
             | Target::DrawScale => {}
@@ -2902,6 +3204,29 @@ fn performance_cap(key: &str, title_value: f64) -> Option<f64> {
         _ => return None,
     };
     (title_value > limit).then_some(limit)
+}
+
+static MORE_REFLECTION_RAYS: AtomicBool = AtomicBool::new(false);
+
+/// Has the title trace more reflection rays (`XIAOHU_REFL_RAYS_HIGH`). Call
+/// before the title applies its settings, and only with ray tracing on.
+///
+/// The title takes the number of its rays from its global illumination
+/// quality. At medium, its own choice on both consoles, most of the glass
+/// gets one ray for 16 pixels and most floors and paint one for 8; at high it
+/// is one for 4 nearly everywhere (glass and paint measured 15 December
+/// 2026: 0.5 ms a frame more, no more card memory; the water's numbers in the
+/// title's table are the same).
+pub fn more_reflection_rays() {
+    MORE_REFLECTION_RAYS.store(true, Ordering::Relaxed);
+}
+
+/// What [`more_reflection_rays`] makes of a setting nobody chose: global
+/// illumination quality high (2) where the title has less. Never ultra, on
+/// which the title's own reflection programs draw bars, and nothing with the
+/// `performance` preset: who took that asked for speed.
+fn reflection_rays_raise(key: &str, title_value: f64, performance: bool) -> Option<f64> {
+    (!performance && key == "global_illumination_quality" && title_value < 2.0).then_some(2.0)
 }
 
 static INTERFACE_PLANE_AT_4K: AtomicBool = AtomicBool::new(false);
@@ -2993,7 +3318,8 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         let cap = if performance { performance_cap(o.def.key, was) } else { None };
-        match o.written().or(cap) {
+        let raise = if MORE_REFLECTION_RAYS.load(Ordering::Relaxed) { reflection_rays_raise(o.def.key, was, performance) } else { None };
+        match o.written().or(cap).or(raise) {
             None => {
                 if first
                     || o.title.is_none()
@@ -3103,6 +3429,11 @@ pub unsafe fn updating(manager: usize) {
     unsafe { count::entered(manager) };
 }
 
+/// Whether `def` may only change at a start, whatever hooks are there.
+fn waits_for_start(def: &Setting) -> bool {
+    matches!(def.when, When::Start(_))
+}
+
 /// The frame's ask is also where the world LOD scale is held
 /// ([`lod_scale_once`]): before any return, so a frame that hands nothing
 /// over still corrects the scale the title's LOD start-up or its
@@ -3161,6 +3492,13 @@ pub unsafe fn asking(manager: usize) {
         let Some(pick) = o.queued.take() else {
             continue;
         };
+        // Nothing queues such an option today. The title can stop when one
+        // changes under it ("Ray-traced local shadows"), so whatever asks
+        // for it, it waits for the next start.
+        if waits_for_start(o.def) {
+            tracing::warn!("settings: {} is not changed while the title runs: it waits for the next start", o.def.key);
+            continue;
+        }
         o.running = pick;
         if o.def.key == "scaling_mode" {
             // Also where the title takes no change (1/1 and the console
@@ -4417,8 +4755,27 @@ mod tests {
         EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, TEST_STATE_LOCK,
         alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
         env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, lod_want_value,
-        menu, parse, put, render_scale, scaled_draw_value, state,
+        menu, parse, put, reflection_rays_raise, render_scale, scaled_draw_value, state,
     };
+
+    // More reflection rays: the title's low and medium become high, what is as high or higher
+    // stays, and no other setting is touched.
+    #[test]
+    fn more_reflection_rays_raise_the_global_illumination_quality_alone() {
+        const KEY: &str = "global_illumination_quality";
+        let s = SETTINGS.iter().find(|s| s.key == KEY).expect("the setting exists");
+        let value = |text: &str| s.choices.iter().find(|c| c.text == text).expect("a choice").value;
+        for low in ["low", "medium"] {
+            assert_eq!(reflection_rays_raise(KEY, value(low), false), Some(value("high")), "{low}");
+            assert_eq!(reflection_rays_raise(KEY, value(low), true), None, "{low}: the performance preset");
+        }
+        for enough in ["high", "ultra"] {
+            assert_eq!(reflection_rays_raise(KEY, value(enough), false), None, "{enough}");
+        }
+        for other in SETTINGS.iter().filter(|s| s.key != KEY) {
+            assert_eq!(reflection_rays_raise(other.key, 0.0, false), None, "{}", other.key);
+        }
+    }
 
     // The strength the layer uses where none is set is one the menu offers,
     // and the one it names as the default (kept off unless the player opts in).
@@ -4846,20 +5203,119 @@ mod tests {
             live: false,
             applied: false,
         };
-        alt_enter_switched_state(&mut s, true, false);
+        // Out of a window left by an older version (no choice of the row's) into the filled screen.
+        alt_enter_switched_state(&mut s, AUTOMATIC, false);
+        let after_old = s.file.get("display_mode").map(str::to_owned);
+        alt_enter_switched_state(&mut s, FULL_SCREEN, false);
         let after_on = s.file.get("display_mode").map(str::to_owned);
         let file_on = std::fs::read_to_string(&path).unwrap_or_default();
-        alt_enter_switched_state(&mut s, true, false);
+        alt_enter_switched_state(&mut s, FULL_SCREEN, false);
         let after_again = s.file.get("display_mode").map(str::to_owned);
-        alt_enter_switched_state(&mut s, false, false);
+        alt_enter_switched_state(&mut s, WINDOW, false);
         let after_off = s.file.get("display_mode").map(str::to_owned);
         let file_off = std::fs::read_to_string(&path).unwrap_or_default();
+        alt_enter_switched_state(&mut s, AUTOMATIC, false);
+        let after_automatic = s.file.get("display_mode").map(str::to_owned);
         let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_old.as_deref(), Some("automatic"));
         assert_eq!(after_on.as_deref(), Some("borderless"));
         assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
         assert_eq!(after_again.as_deref(), Some("borderless"));
-        assert_eq!(after_off, None);
-        assert!(!file_off.contains("display_mode"), "{file_off:?}");
+        // A window gone back to is a choice, and is written as one.
+        assert_eq!(after_off.as_deref(), Some("windowed"));
+        assert!(file_off.contains("display_mode = windowed"), "{file_off:?}");
+        assert_eq!(after_automatic.as_deref(), Some("automatic"));
+    }
+
+    const AUTOMATIC: usize = super::window_idx(xiaohu_gpu::WindowChoice::Automatic);
+    const WINDOW: usize = super::window_idx(xiaohu_gpu::WindowChoice::Window);
+    const FULL_SCREEN: usize = super::window_idx(xiaohu_gpu::WindowChoice::FullScreen);
+
+    /// Every way the files of an older version can say "Window", and what is not one.
+    #[test]
+    fn a_window_chosen_in_an_older_version_is_told_from_no_choice() {
+        let file = |lines: &[(&str, &str)]| -> Vec<(String, String)> {
+            lines.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+        };
+        let old = |ini: Option<&str>, lines: &[(&str, &str)]| super::window_of_old(ini, &file(lines));
+        // Never touched, with other settings saved.
+        assert!(!old(None, &[]));
+        assert!(!old(None, &[("XIAOHU_VSYNC", ""), ("VICTORY_HW_RT", "1")]));
+        // The launcher and Alt+Enter left the empty line; the menu left `windowed` in settings.ini as well.
+        assert!(old(None, &[("XIAOHU_DISPLAY_MODE", "")]));
+        assert!(old(None, &[("XIAOHU_DISPLAY_MODE", " "), ("VICTORY_DISPLAY_MODE", "")]));
+        assert!(old(Some("windowed"), &[("XIAOHU_DISPLAY_MODE", "")]));
+        assert!(old(Some("windowed"), &[]));
+        // Of a name written twice the last line counts.
+        assert!(old(None, &[("XIAOHU_DISPLAY_MODE", "borderless"), ("XIAOHU_DISPLAY_MODE", "")]));
+        assert!(!old(None, &[("XIAOHU_DISPLAY_MODE", ""), ("XIAOHU_DISPLAY_MODE", "borderless")]));
+        // A mode by name is what it says, in whichever line.
+        for word in ["windowed", "borderless", "automatic"] {
+            assert!(!old(Some("windowed"), &[("XIAOHU_DISPLAY_MODE", word)]), "{word}");
+            assert!(!old(None, &[("XIAOHU_DISPLAY_MODE", ""), ("VICTORY_DISPLAY_MODE", word)]), "{word}");
+        }
+        assert!(!old(Some("borderless"), &[]));
+        assert!(!old(Some("automatic"), &[]));
+    }
+
+    #[test]
+    fn the_window_row_names_all_three_and_reads_the_old_words() {
+        let def = EXTRAS.iter().find(|e| e.key == "display_mode").unwrap();
+        assert_eq!(def.default_idx, AUTOMATIC);
+        assert_eq!([def.choices[AUTOMATIC].0, def.choices[WINDOW].0, def.choices[FULL_SCREEN].0], ["automatic", "windowed", "borderless"]);
+        // Each is written with a word: an empty line is what older versions left.
+        assert!(def.choices.iter().all(|c| !c.1.is_empty()));
+        for (word, idx) in [
+            ("automatic", AUTOMATIC),
+            ("Auto", AUTOMATIC),
+            ("windowed", WINDOW),
+            ("window", WINDOW),
+            ("borderless", FULL_SCREEN),
+            ("fullscreen", FULL_SCREEN),
+            ("exclusive", FULL_SCREEN),
+        ] {
+            assert_eq!(super::parse_extra(def, word), Some(idx), "{word}");
+        }
+        assert_eq!(super::parse_extra(def, ""), None);
+        for idx in [AUTOMATIC, WINDOW, FULL_SCREEN] {
+            assert_eq!(super::window_idx(super::window_choice_of(idx)), idx);
+        }
+    }
+
+    /// The player is told once that the screen is filled, and never when they have chosen.
+    #[test]
+    fn automatic_is_written_down_once_and_never_over_a_choice() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-settings-window-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let with = |wanted: usize, source: super::Source| State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            extras: EXTRAS
+                .iter()
+                .filter(|def| def.key == "display_mode")
+                .map(|def| ExtraOpt { def, wanted, running: wanted, env_fixed: None, source })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut never = with(AUTOMATIC, super::Source::Default);
+        let first = super::keep_automatic(&mut never, false);
+        let kept = never.file.get("display_mode").map(str::to_owned);
+        let second = super::keep_automatic(&mut never, false);
+        let mut window = with(WINDOW, super::Source::AltEnter);
+        let over_a_window = super::keep_automatic(&mut window, false);
+        let mut chosen = with(AUTOMATIC, super::Source::F1Menu);
+        let over_automatic = super::keep_automatic(&mut chosen, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first && !second);
+        assert_eq!(kept.as_deref(), Some("automatic"));
+        assert!(!over_a_window && !over_automatic);
+        assert_eq!(window.file.get("display_mode"), None);
     }
 
     /// `upscaler_mode` read from a variable of its own, so no other test
@@ -5233,7 +5689,7 @@ mod tests {
                 );
                 let named = !matches!(
                     def.target,
-                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                    Target::Field { .. } | Target::Sharpening | Target::ShadowSharpness | Target::Exposure
                 );
                 if named {
                     assert!(
@@ -5663,16 +6119,10 @@ mod tests {
         0
     }
 
-    /// A live draw-scale change can arrive before the first apply hook.
-    /// Capture the title's baseline from the manager's current block before
-    /// scaling the copy, so the title values are preserved even if the
-    /// manager never runs `applying` afterwards.
-    #[test]
-    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+    /// A settings manager of the test's own, its current block a copy of
+    /// `initial`; and its address.
+    fn fake_manager(initial: *const u8) -> (&'static xiaohu_game::hooks::SettingsManager, usize) {
         use xiaohu_game::hooks::{Function, SettingsManager};
-        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
-        let saved_queued = QUEUED.swap(false, Ordering::Relaxed);
         const NONE: Function = Function {
             rva: 0,
             entry: &[],
@@ -5692,9 +6142,71 @@ mod tests {
             Box::leak(Box::new([draw_scale_fake_set as Set as usize]));
         let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice())
             .as_mut_ptr() as usize;
-        // SAFETY: the first word of our manager, aligned (u128s).
-        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        // SAFETY: the first word of our manager, aligned (u128s), and its
+        // current block at +16; `initial` is a block of the caller's.
+        unsafe {
+            (at as *mut usize).write(vtable.as_ptr() as usize);
+            std::ptr::copy_nonoverlapping(initial, (at + 16) as *mut u8, BLOCK_SIZE);
+        }
+        (m, at)
+    }
 
+    /// From medium or higher back to low, the title's next frame reset stops
+    /// it: a change of "Ray-traced local shadows" does not reach the title,
+    /// one handed over with it does.
+    #[test]
+    fn an_option_of_the_next_start_never_reaches_the_running_title() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        let saved_queued = QUEUED.swap(false, Ordering::Relaxed);
+        let (shadows, water) = ("rt_local_shadows", "water_simulation_quality");
+        let mut opts = vec![field_opt(shadows, Some(2), Some(0.0)), field_opt(water, None, Some(1.0))];
+        opts[0].queued = Some(None);
+        opts[1].queued = Some(Some(0));
+        let mut initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let initial = initial.as_mut_ptr().cast::<u8>();
+        // SAFETY: this test owns a writable settings block.
+        unsafe {
+            put(initial, opts[0].def.target, 2.0);
+            put(initial, opts[1].def.target, 1.0);
+        }
+        let (m, at) = fake_manager(initial);
+        *state() = Some(State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            extras: Vec::new(),
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: Some(m),
+            live: true,
+            applied: true,
+        });
+        QUEUED.store(true, Ordering::Release);
+        // SAFETY: the fake manager is not busy, and its current block is readable.
+        let (shadows_now, water_now) = unsafe {
+            asking(at);
+            let current = (at + 16) as *mut u8;
+            (get(current, setting_by_key(shadows).target), get(current, setting_by_key(water).target))
+        };
+        let s = state().take().expect("the state is there");
+        LOD_WANT.store(saved_want, Ordering::Relaxed);
+        QUEUED.store(saved_queued, Ordering::Relaxed);
+        assert_eq!((shadows_now, water_now), (Some(2.0), Some(0.0)));
+        assert_eq!(s.opts[0].running, Some(2), "what the title draws with");
+        assert_eq!(s.opts[0].queued, None, "it is not asked for again in every frame");
+        assert_eq!(s.opts[1].running, Some(0));
+    }
+
+    /// A live draw-scale change can arrive before the first apply hook.
+    /// Capture the title's baseline from the manager's current block before
+    /// scaling the copy, so the title values are preserved even if the
+    /// manager never runs `applying` afterwards.
+    #[test]
+    fn draw_scale_handed_over_before_first_apply_uses_title_baseline() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        let saved_queued = QUEUED.swap(false, Ordering::Relaxed);
         let opts = vec![
             field_opt(LOD_KEY, None, None),
             field_opt("grass_lod", None, None),
@@ -5703,14 +6215,13 @@ mod tests {
         ];
         let mut initial = vec![0u128; BLOCK_SIZE.div_ceil(16)];
         let initial = initial.as_mut_ptr().cast::<u8>();
-        // SAFETY: this test owns a writable settings block and the fake
-        // manager's current block at +16.
+        // SAFETY: this test owns a writable settings block.
         unsafe {
             put(initial, opts[0].def.target, 2.0);
             put(initial, opts[1].def.target, 2.0);
             put(initial, opts[2].def.target, 0.0);
-            std::ptr::copy_nonoverlapping(initial, (at + 16) as *mut u8, BLOCK_SIZE);
         }
+        let (m, at) = fake_manager(initial);
 
         *state() = Some(State {
             path: PathBuf::new(),
@@ -5817,6 +6328,39 @@ mod hdr_settings_tests {
         assert_eq!(hdr_display("On", None), "On");
         assert_eq!(hdr_display("On", Some(false)), "On (unavailable: Windows HDR is off)");
         assert_eq!(hdr_display("Off", Some(false)), "Off (unavailable: Windows HDR is off)");
+    }
+
+    #[test]
+    fn the_switch_rows_read_the_words_their_switches_take() {
+        for key in super::SWITCH_ROWS {
+            let def = def(key);
+            for word in ["0", "off", "OFF", "false", "no"] {
+                assert_eq!(parse_extra(def, word), Some(0), "{key} {word}");
+            }
+            for word in ["1", "on", " On ", "true", "yes"] {
+                assert_eq!(parse_extra(def, word), Some(1), "{key} {word}");
+            }
+            for unset in ["", "default"] {
+                assert_eq!(parse_extra(def, unset), Some(def.default_idx), "{key} {unset:?}");
+            }
+            assert_eq!(parse_extra(def, "7"), None, "{key}");
+            assert_eq!(parse_extra(def, "2"), (key == "steady_shadows").then_some(1), "{key}");
+        }
+        assert_eq!(parse_extra(def("reflection_rays"), "more"), Some(1));
+        assert_eq!(parse_extra(def("reflection_rays"), "Normal"), Some(0));
+        assert_eq!(parse_extra(def("room_light"), "more"), None);
+    }
+
+    #[test]
+    fn even_frames_nobody_chose_is_left_to_frame_generation() {
+        let row = |key: &str| super::EXTRAS.iter().find(|def| def.key == key).unwrap();
+        let even = row("even_frames");
+        assert!(!super::applied_at_start(even, super::Source::Default));
+        for source in [super::Source::SettingsIni, super::Source::VictorySettings, super::Source::EnvOrLauncher] {
+            assert!(super::applied_at_start(even, source), "{source:?}");
+        }
+        assert!(super::applied_at_start(row("steady_shadows"), super::Source::Default));
+        assert!(!super::applied_at_start(row("room_light"), super::Source::SettingsIni));
     }
 
     #[test]
@@ -6007,5 +6551,203 @@ mod hdr_settings_tests {
         assert!(!super::reset_hold_due(shifted, t0 + super::RESET_DEBOUNCE));
         assert!(super::reset_hold_due(shifted, t1 + super::RESET_DEBOUNCE));
         assert!(super::reset_hold_due(None, t1));
+    }
+}
+
+#[cfg(test)]
+mod screen_gradient_legacy_tests {
+    use super::*;
+
+    fn empty_opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                running_env: None,
+                queued: None,
+                title: None,
+                env: None,
+                source: Source::Default,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn legacy_screen_gradient_follows_vignette_until_explicitly_set() {
+        let file = file::File::parse("vignette = off\n");
+        let mut opts = empty_opts();
+        let vignette = opts.iter().position(|o| o.def.key == "vignette").unwrap();
+        let gradient = opts.iter().position(|o| o.def.key == "screen_gradient").unwrap();
+        opts[vignette].wanted = parse(opts[vignette].def, "off").unwrap();
+
+        assert_eq!(
+            legacy_screen_gradient_pick(&file, &opts),
+            Some(opts[vignette].wanted)
+        );
+
+        opts[vignette].wanted = parse(opts[vignette].def, "on").unwrap();
+        assert_eq!(
+            legacy_screen_gradient_pick(&file, &opts),
+            Some(opts[vignette].wanted)
+        );
+
+        // Chosen outside settings.ini: not the vignette's to change.
+        for source in [Source::VictorySettings, Source::EnvOrLauncher] {
+            opts[gradient].wanted = parse(opts[gradient].def, "off").unwrap();
+            opts[gradient].source = source;
+            assert_eq!(legacy_screen_gradient_pick(&file, &opts), None);
+            // Set back to its default there, it follows again.
+            opts[gradient].wanted = None;
+            assert_eq!(legacy_screen_gradient_pick(&file, &opts), Some(opts[vignette].wanted));
+        }
+        opts[gradient].source = Source::Default;
+
+        let mut explicit = file.clone();
+        explicit.set("screen_gradient", "off", xiaohu_game::settings::Page::Picture);
+        opts[gradient].wanted = parse(opts[gradient].def, "off").unwrap();
+        assert_eq!(legacy_screen_gradient_pick(&explicit, &opts), None);
+        assert_eq!(
+            opts[gradient].wanted,
+            parse(opts[gradient].def, "off").unwrap()
+        );
+    }
+
+    #[test]
+    fn unknown_env_key_in_settings_ini_hints_victory_settings_txt() {
+        let p = Path::new("settings.ini");
+        let env_msg = unknown_key_warning(p, 3, "XIAOHU_SHADER_REPLACE");
+        assert!(env_msg.starts_with("settings: settings.ini line 3: unknown key `XIAOHU_SHADER_REPLACE`, ignored"));
+        assert!(env_msg.contains("victory-settings.txt"));
+
+        let legacy_env = unknown_key_warning(p, 4, "victory_nan_scrub");
+        assert!(legacy_env.contains("victory-settings.txt"));
+
+        let typo = unknown_key_warning(p, 5, "old_typo");
+        assert_eq!(typo, "settings: settings.ini line 5: unknown key `old_typo`, ignored");
+    }
+}
+
+#[cfg(test)]
+mod menu_audit_tests {
+    use super::*;
+
+    #[test]
+    fn sync_victory_clears_shadowing_aliases_for_opts_and_extras() {
+        let _guard = test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("menu-audit-alias-clear");
+        let seed = concat!(
+            "XIAOHU_SHARPENING=0.5\r\n",
+            "VICTORY_SHADOW_SHARPNESS=50%\r\n",
+            "XIAOHU_TEARING=0\r\n",
+            "VICTORY_HDR=1\r\n",
+            "VICTORY_HDR_MAX_NITS=1000\r\n",
+            "VICTORY_HDR_PAPER_WHITE=200\r\n",
+        );
+        std::fs::write(home.victory_settings(), seed).unwrap();
+
+        sync_victory_for_opt("upscaler_sharpening", Some("off"));
+        sync_victory_for_opt("shadow_sharpness", Some("75%"));
+        sync_victory_for_opt("vsync", Some("off"));
+
+        let hdr = EXTRAS.iter().find(|e| e.key == "hdr").unwrap();
+        let peak = EXTRAS.iter().find(|e| e.key == "hdr_peak").unwrap();
+        let pw = EXTRAS.iter().find(|e| e.key == "hdr_paper_white").unwrap();
+        sync_victory_for_extra(hdr, "0").unwrap();
+        sync_victory_for_extra(peak, "").unwrap();
+        sync_victory_for_extra(pw, "").unwrap();
+
+        let out = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(out.contains("VICTORY_NIS_SHARPEN=off\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_SHARPENING=\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_SHADOW_SHARPNESS=75%\r\n"), "{out:?}");
+        assert!(out.contains("VICTORY_SHADOW_SHARPNESS=\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_VSYNC=0\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_TEARING=\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_HDR=0\r\n"), "{out:?}");
+        assert!(out.contains("VICTORY_HDR=\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_HDR_MAX_NITS=\r\n"), "{out:?}");
+        assert!(out.contains("VICTORY_HDR_MAX_NITS=\r\n"), "{out:?}");
+        assert!(out.contains("XIAOHU_HDR_PAPER_WHITE=\r\n"), "{out:?}");
+        assert!(out.contains("VICTORY_HDR_PAPER_WHITE=\r\n"), "{out:?}");
+    }
+
+    #[test]
+    fn extras_resolve_victory_aliases_and_preserve_victory_source_for_display_mode() {
+        let peak = EXTRAS.iter().find(|e| e.key == "hdr_peak").unwrap();
+        let pw = EXTRAS.iter().find(|e| e.key == "hdr_paper_white").unwrap();
+        let disp = EXTRAS.iter().find(|e| e.key == "display_mode").unwrap();
+        let mnk = EXTRAS.iter().find(|e| e.key == "mnk_mode").unwrap();
+        let ds_icons = EXTRAS.iter().find(|e| e.key == "ds5_icons").unwrap();
+
+        let vmap = vec![
+            ("VICTORY_HDR_MAX_NITS".to_owned(), "1000".to_owned()),
+            ("VICTORY_HDR_PAPER_WHITE".to_owned(), "200".to_owned()),
+            ("XIAOHU_DISPLAY_MODE".to_owned(), "borderless".to_owned()),
+        ];
+        assert_eq!(
+            resolve_extra_from_victory_and_env(peak, &vmap, &|_| None),
+            Some((4, Source::VictorySettings))
+        );
+        assert_eq!(
+            resolve_extra_from_victory_and_env(pw, &vmap, &|_| None),
+            Some((4, Source::VictorySettings))
+        );
+        assert_eq!(
+            resolve_extra_from_victory_and_env(disp, &vmap, &|k| {
+                (k == "XIAOHU_DISPLAY_MODE").then(|| "borderless".to_owned())
+            }),
+            Some((2, Source::VictorySettings))
+        );
+        assert_eq!(parse_extra(mnk, "pad"), Some(0));
+        assert_eq!(parse_extra(mnk, "mnk"), Some(1));
+        assert_eq!(parse_extra(ds_icons, "0"), Some(0));
+        assert_eq!(parse_extra(ds_icons, "xbox"), Some(0));
+        assert_eq!(parse_extra(ds_icons, "playstation"), Some(1));
+        assert_eq!(parse_extra(ds_icons, ""), Some(2));
+    }
+
+    #[test]
+    fn alt_enter_persists_when_display_mode_was_saved_in_victory_settings() {
+        let _guard = test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("menu-audit-alt-enter");
+        let ini_path = home.path().join("settings.ini");
+        std::fs::write(&ini_path, "[xiaohu]\ndisplay_mode = borderless\n").unwrap();
+        std::fs::write(
+            home.victory_settings(),
+            "XIAOHU_DISPLAY_MODE=borderless\r\nVICTORY_DISPLAY_MODE=borderless\r\n",
+        )
+        .unwrap();
+        let mut extras: Vec<ExtraOpt> = EXTRAS
+            .iter()
+            .map(|def| ExtraOpt {
+                def,
+                wanted: def.default_idx,
+                running: def.default_idx,
+                env_fixed: None,
+                source: Source::Default,
+            })
+            .collect();
+        let dm = extras.iter_mut().find(|e| e.def.key == "display_mode").unwrap();
+        dm.wanted = 2;
+        dm.running = 2;
+        dm.source = Source::VictorySettings;
+        let mut s = State {
+            path: ini_path.clone(),
+            file: file::File::parse("[xiaohu]\ndisplay_mode = borderless\n"),
+            opts: Vec::new(),
+            extras,
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        alt_enter_switched_state(&mut s, 1, true);
+        let vic = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(vic.contains("XIAOHU_DISPLAY_MODE=windowed\r\n"), "{vic:?}");
+        assert!(vic.contains("VICTORY_DISPLAY_MODE=\r\n"), "{vic:?}");
+        assert_eq!(s.file.get("display_mode"), Some("windowed"));
     }
 }

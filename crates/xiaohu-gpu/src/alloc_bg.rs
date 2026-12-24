@@ -346,6 +346,10 @@ pub(crate) fn note_fg_heap_grow(kind: HeapGrowKind, bytes: u64) {
     FG_MAX_BYTES.fetch_max(bytes, Relaxed);
 }
 
+pub(crate) fn fg_heap_grows_total() -> u64 {
+    FG_HEAP_GROWS_TOTAL.load(Relaxed)
+}
+
 pub(crate) fn heap_grow_stats() -> HeapGrowStats {
     let fg_last_kind = HeapGrowKind::from_index(FG_LAST_KIND.load(Relaxed))
         .map_or("none", HeapGrowKind::name);
@@ -393,9 +397,9 @@ fn format_heap_grow_status_line(
 
 /// Emits one status line in the 5-second status block whenever `XIAOHU_ALLOC_OFF_FRAME=1`
 /// recorded background refills, buffer-maker spare hits, or foreground heap creations
-/// since the last report. Silent when `XIAOHU_ALLOC_OFF_FRAME` is off.
+/// since the last report. Silent when neither it nor `XIAOHU_UPLOAD_HEAP_AHEAD` is on.
 pub(crate) fn heap_grow_status_line() {
-    if !crate::perf_flags::alloc_off_frame() {
+    if !crate::perf_flags::alloc_off_frame() && !crate::perf_flags::upload_heap_ahead() {
         return;
     }
     let stats = heap_grow_stats();
@@ -681,12 +685,40 @@ enum Job<D, T, B, P = u32> {
     SharedScrub(D),
     TexPregrow(usize),
     DlssPrecreate(P),
+    EntryAhead,
     ScratchPrewarm,
     CmdPrewarm,
     HelperPrewarm,
     Texture(T),
     BufObj(B),
     TexObj(TexObjJob),
+}
+
+impl<D, T, B, P> Job<D, T, B, P> {
+    /// Asks the driver for memory, on locks that frame threads ask it with:
+    /// done at normal priority with `XIAOHU_LOCK_CEILING=2`
+    /// ([`crate::ceiling`]). A texture has its own ([`Job::Texture`], from
+    /// `1` on); what compiles shaders or clears memory is long and stays
+    /// below normal.
+    fn makes_memory(&self) -> bool {
+        match self {
+            Job::HeapRefill(..)
+            | Job::OwnedSlabRefill
+            | Job::DefaultHeapRefill(..)
+            | Job::CardMapBufRefill(_)
+            | Job::CmdAllocRefill(..)
+            | Job::TexPregrow(_)
+            | Job::BufObj(_)
+            | Job::TexObj(_) => true,
+            Job::SharedScrub(_)
+            | Job::DlssPrecreate(_)
+            | Job::EntryAhead
+            | Job::ScratchPrewarm
+            | Job::CmdPrewarm
+            | Job::HelperPrewarm
+            | Job::Texture(_) => false,
+        }
+    }
 }
 
 struct Queue<D, T, B, P = u32> {
@@ -701,6 +733,7 @@ struct Queue<D, T, B, P = u32> {
     tex_pregrows: VecDeque<usize>,
     tex_pool_queued: [bool; 3],
     dlss_precreates: VecDeque<P>,
+    entry_ahead_queued: bool,
     scratch_prewarm_queued: bool,
     cmd_prewarm_queued: bool,
     helper_prewarm_queued: bool,
@@ -726,6 +759,7 @@ impl<D, T, B, P> Queue<D, T, B, P> {
             tex_pregrows: VecDeque::new(),
             tex_pool_queued: [false; 3],
             dlss_precreates: VecDeque::new(),
+            entry_ahead_queued: false,
             scratch_prewarm_queued: false,
             cmd_prewarm_queued: false,
             helper_prewarm_queued: false,
@@ -747,6 +781,7 @@ impl<D, T, B, P> Queue<D, T, B, P> {
             && self.shared_scrub.is_none()
             && self.tex_pregrows.is_empty()
             && self.dlss_precreates.is_empty()
+            && !self.entry_ahead_queued
             && !self.scratch_prewarm_queued
             && !self.cmd_prewarm_queued
             && !self.helper_prewarm_queued
@@ -820,6 +855,10 @@ impl<D, T, B, P> Queue<D, T, B, P> {
         }
         self.dlss_precreates.push_back(job);
         true
+    }
+
+    fn push_entry_ahead(&mut self) -> bool {
+        !std::mem::replace(&mut self.entry_ahead_queued, true)
     }
 
     fn push_scratch_prewarm(&mut self) -> bool {
@@ -968,6 +1007,9 @@ impl<D, T, B, P> Queue<D, T, B, P> {
         if let Some(job) = self.dlss_precreates.pop_front() {
             return Some(Job::DlssPrecreate(job));
         }
+        if std::mem::take(&mut self.entry_ahead_queued) {
+            return Some(Job::EntryAhead);
+        }
         if self.scratch_prewarm_queued {
             self.scratch_prewarm_queued = false;
             return Some(Job::ScratchPrewarm);
@@ -1075,6 +1117,9 @@ fn worker_loop() {
             let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
     }
+    // It makes the loaded textures the next submission shows.
+    crate::ceiling::joins(crate::ceiling::Work::Lands);
+    let heaps_too = crate::ceiling::raises(crate::ceiling::Work::Keeps);
     let _bg = crate::hitch::bg_alloc_scope();
     let mut bufobj_ops: u64 = 0;
     loop {
@@ -1085,6 +1130,7 @@ fn worker_loop() {
             }
             q.pop()
         };
+        let _raised = (heaps_too && job.as_ref().is_some_and(Job::makes_memory)).then(crate::ceiling::raise);
         match job {
             Some(Job::HeapRefill(device, kind)) => {
                 if crate::heaps::refill_from_bg(&device, kind) {
@@ -1119,6 +1165,9 @@ fn worker_loop() {
             }
             Some(Job::DlssPrecreate(job)) => {
                 crate::dlss::run_precreate(job);
+            }
+            Some(Job::EntryAhead) => {
+                crate::host::stock_for_entry_from_bg();
             }
             Some(Job::ScratchPrewarm) => {
                 crate::host::prewarm_list_scratch_from_bg();
@@ -1443,6 +1492,24 @@ pub(crate) fn enqueue_dlss_precreate(job: crate::dlss::PrecreateJob) -> bool {
     queued
 }
 
+/// A world is about to appear behind the loading screen
+/// (`XIAOHU_ENTRY_AHEAD`): what its first two frames otherwise make on the
+/// title's recording threads is made here. Asked again for every world.
+pub(crate) fn enqueue_entry_ahead() -> bool {
+    // (The stock of upload heaps is begun here too: `crate::heaps::entry_target`.)
+    if !(crate::perf_flags::entry_ahead() || crate::perf_flags::upload_heap_stock()) || !ensure_workers() {
+        return false;
+    }
+    let queued = {
+        let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_entry_ahead()
+    };
+    if queued {
+        QUEUE.1.notify_one();
+    }
+    queued
+}
+
 static SCRATCH_PREWARM_ENQUEUED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1542,6 +1609,32 @@ mod tests {
         assert_eq!(q.pop(), Some(Job::Texture(10)));
         assert_eq!(q.pop(), Some(Job::BufObj(20)));
         assert_eq!(q.pop(), None);
+    }
+
+    /// `XIAOHU_LOCK_CEILING=2` raises the thread for the short jobs that ask
+    /// for memory, not for those that keep a processor for long.
+    #[test]
+    fn only_jobs_that_ask_for_memory_run_at_normal_priority() {
+        let made: [Job<u32, u32, u32>; 3] = [Job::HeapRefill(1, 0), Job::TexPregrow(0), Job::BufObj(1)];
+        assert!(made.iter().all(Job::makes_memory));
+        let long: [Job<u32, u32, u32>; 3] = [Job::HelperPrewarm, Job::SharedScrub(1), Job::DlssPrecreate(1)];
+        assert!(!long.iter().any(Job::makes_memory));
+    }
+
+    #[test]
+    fn entry_ahead_is_asked_once_until_taken_and_goes_before_the_resources() {
+        let mut q: Queue<u32, u32, u32> = Queue::new();
+        assert!(q.push_texture(10, 8));
+        assert!(q.push_entry_ahead());
+        assert!(!q.push_entry_ahead(), "one is waiting");
+        assert!(q.push_heap_refill(99, 0));
+        assert_eq!(q.pop(), Some(Job::HeapRefill(99, 0)));
+        assert_eq!(q.pop(), Some(Job::EntryAhead));
+        assert!(q.push_entry_ahead(), "the next world asks again");
+        assert!(!q.is_empty());
+        assert_eq!(q.pop(), Some(Job::EntryAhead));
+        assert_eq!(q.pop(), Some(Job::Texture(10)));
+        assert!(q.is_empty());
     }
 
     #[test]

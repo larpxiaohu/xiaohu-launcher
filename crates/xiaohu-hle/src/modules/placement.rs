@@ -47,6 +47,9 @@
 //!     `SetThreadSelectedCpuSets` over P+E (P-cores preferred for frame-critical
 //!     and single-core pins, compute-tile E-cores preferred for background pools;
 //!     LP-E still excluded on 3-tier CPUs).
+//!   - `wide`: as `soft`, but the title's pools and unpinned threads may use
+//!     P- and compute-tile E-cores alike (selected CPU sets are where a thread
+//!     typically runs, so `soft` may hold them to the P-cores).
 //! - `VICTORY_TITLE_UNPACK_AFFINITY`: alias for `fast` (`1`/`on`/`true`/`fast`),
 //!   `title`, `free`, or `off`/`0` (disables core binding unless overridden).
 //! - `VICTORY_X3D_CCD_PIN=1`: ensures dual-CCD Ryzen X3D placement selects
@@ -193,6 +196,11 @@ pub enum HybridPoolsPolicy {
     /// preferred for background pools) without restrictive hard masks (LP-E
     /// still excluded on 3-tier CPUs).
     Soft,
+    /// [`Self::Soft`] for processors with few fast processors (8P+16E without
+    /// halves, 4P+8E): the title's pools and unpinned threads may use P- and
+    /// E-cores alike, chosen by Windows; its single-core pins and the layer's
+    /// frame threads prefer P-cores; background pools prefer E-cores.
+    Wide,
 }
 
 /// Functional role of a title thread pool for hybrid P-core / E-core placement.
@@ -278,9 +286,88 @@ fn set_thread_selected_cpu_sets_fn() -> Option<SetThreadSelectedCpuSetsFn> {
     Some(unsafe { std::mem::transmute::<usize, SetThreadSelectedCpuSetsFn>(addr) })
 }
 
+/// Test switch (process environment only): `<fast>+<slow>`, for example `6+4`,
+/// makes a processor with one kind of core look to the placement like one with
+/// fast and slow cores.
+const SIMULATE_CORES: &str = "XIAOHU_SIMULATE_CORES";
+
+fn parse_simulated_cores(text: &str) -> Option<(usize, usize)> {
+    let (fast, slow) = text.split_once('+')?;
+    let count = |t: &str| t.trim().parse::<usize>().ok().filter(|n| (1..=32).contains(n));
+    Some((count(fast)?, count(slow)?))
+}
+
+/// `entries` with the first `fast` cores as the fast kind, halves and all, and
+/// each of the next `slow` processors as a slow core of its own; the rest is
+/// left out. Two such slow cores share one real core, so with both busy each
+/// is slower than a fast one. `None` where the processors are not all of one
+/// kind and group, or too few.
+fn simulate_core_kinds(entries: &[CpuSetEntry], fast: usize, slow: usize) -> Option<Vec<CpuSetEntry>> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by_key(|e| e.logical_processor);
+    let class = sorted.first()?.efficiency_class;
+    if sorted.iter().any(|e| e.group != 0 || e.efficiency_class != class) {
+        return None;
+    }
+    let mut cores: Vec<u8> = Vec::new();
+    for e in &sorted {
+        if !cores.contains(&e.core_index) {
+            cores.push(e.core_index);
+        }
+    }
+    let fast_cores = cores.get(..fast)?;
+    let mut left = slow;
+    let mut out = Vec::new();
+    for mut e in sorted {
+        if fast_cores.contains(&e.core_index) {
+            e.efficiency_class = 1;
+        } else if left > 0 {
+            left -= 1;
+            e.efficiency_class = 0;
+            e.core_index = e.logical_processor;
+        } else {
+            continue;
+        }
+        out.push(e);
+    }
+    (left == 0).then_some(out)
+}
+
+/// The made-up processors of `XIAOHU_SIMULATE_CORES`, if it is set and fits.
+fn simulated_cpu_sets() -> Option<&'static [CpuSetEntry]> {
+    static SETS: OnceLock<Option<Vec<CpuSetEntry>>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        let text = std::env::var(SIMULATE_CORES).ok().filter(|t| !t.trim().is_empty())?;
+        let made = parse_simulated_cores(&text)
+            .and_then(|(fast, slow)| simulate_core_kinds(&host_cpu_sets(), fast, slow));
+        if made.is_some() {
+            tracing::info!("test: the placement takes this processor for one with {text} fast and slow cores ({SIMULATE_CORES})");
+        } else {
+            tracing::warn!("{SIMULATE_CORES}: {text:?} does not fit this processor, ignored");
+        }
+        made
+    })
+    .as_deref()
+}
+
+/// Of each core in `entries`, its efficiency class and its processors.
+fn cores_of(entries: &[CpuSetEntry]) -> Vec<(u8, u64)> {
+    let mut cores: BTreeMap<u8, (u8, u64)> = BTreeMap::new();
+    for e in entries.iter().filter(|e| e.logical_processor < 64) {
+        cores.entry(e.core_index).or_insert((e.efficiency_class, 0)).1 |= 1u64 << e.logical_processor;
+    }
+    cores.into_values().collect()
+}
+
+/// The processors Windows describes to the current process, or the made-up
+/// ones of `XIAOHU_SIMULATE_CORES`.
+pub fn query_system_cpu_sets() -> Vec<CpuSetEntry> {
+    simulated_cpu_sets().map_or_else(host_cpu_sets, <[CpuSetEntry]>::to_vec)
+}
+
 /// Queries Windows `GetSystemCpuSetInformation` for the current process and
 /// returns all `CpuSetInformation` entries.
-pub fn query_system_cpu_sets() -> Vec<CpuSetEntry> {
+fn host_cpu_sets() -> Vec<CpuSetEntry> {
     let Some(query) = get_system_cpu_set_information_fn() else {
         return Vec::new();
     };
@@ -763,6 +850,7 @@ fn title_affinity_mode() -> TitleAffinityMode {
 /// Parses `XIAOHU_HYBRID_POOLS` / `VICTORY_HYBRID_POOLS`:
 /// - `pcore-first` / `pcore_first` / `pcore` / `1` / `on` / `true` -> [`HybridPoolsPolicy::PcoreFirst`]
 /// - `soft` / `cpuset` / `cpusets` -> [`HybridPoolsPolicy::Soft`]
+/// - `wide` -> [`HybridPoolsPolicy::Wide`]
 /// - unset / empty / `legacy` / `0` / `off` / `false` / unrecognized -> [`HybridPoolsPolicy::Legacy`]
 pub fn parse_hybrid_pools_policy(raw: Option<&str>) -> HybridPoolsPolicy {
     let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -782,6 +870,9 @@ pub fn parse_hybrid_pools_policy(raw: Option<&str>) -> HybridPoolsPolicy {
         || v.eq_ignore_ascii_case("cpusets")
     {
         return HybridPoolsPolicy::Soft;
+    }
+    if v.eq_ignore_ascii_case("wide") {
+        return HybridPoolsPolicy::Wide;
     }
     if v.eq_ignore_ascii_case("legacy")
         || v == "0"
@@ -881,12 +972,15 @@ fn hybrid_frame_thread_sets<'a>(topo: &'a CpuTopology, policy: HybridPoolsPolicy
 
 /// Pure selector for the soft CPU sets applied to newly created title threads in
 /// [`CreateThread`] under [`Mode::Hybrid`]:
-/// - [`HybridPoolsPolicy::Legacy`]: `compute_tile_sets` (P+E equally eligible).
+/// - [`HybridPoolsPolicy::Legacy`] / [`HybridPoolsPolicy::Wide`]: `compute_tile_sets`
+///   (P+E equally eligible).
 /// - [`HybridPoolsPolicy::PcoreFirst`] / [`HybridPoolsPolicy::Soft`]: `p_core_sets`
 ///   (P-cores preferred, soft spillover to E-cores allowed, avoiding `WaitOnAddress`
 ///   wakes onto E-cores when P-cores are free).
 fn hybrid_create_thread_sets<'a>(topo: &'a CpuTopology, policy: HybridPoolsPolicy) -> &'a [u32] {
-    if policy != HybridPoolsPolicy::Legacy && !topo.p_core_sets.is_empty() {
+    if !matches!(policy, HybridPoolsPolicy::Legacy | HybridPoolsPolicy::Wide)
+        && !topo.p_core_sets.is_empty()
+    {
         topo.p_core_sets.as_slice()
     } else {
         topo.compute_tile_sets.as_slice()
@@ -1394,12 +1488,82 @@ pub fn remap_title_affinity_mask_for(topo: &CpuTopology, mask: usize) -> usize {
     if out != 0 { out } else { mask }
 }
 
+/// What `XIAOHU_HYBRID_POOL_ROOM` gives a title pool that
+/// [`remap_title_affinity_mask_for`] left with fewer host processors than the
+/// console gave it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PoolRoom {
+    /// Default: nothing, the remap stands.
+    Off,
+    /// The P-cores' second halves beside the E-cores. The first halves stay
+    /// free of the pool: the title's main and render threads are bound to two
+    /// of them and the layer's frame threads (the frame generation pacer too)
+    /// prefer them, and a thread that has to wait for a processor shows a
+    /// generated picture late.
+    Halves,
+    /// Every P-core and compute-tile E-core processor.
+    All,
+}
+
+/// The host mask of a console pool that [`remap_title_affinity_mask_for`]
+/// left with fewer host processors than the console gave the pool, by `room`;
+/// never LP-E. A pool that has its console width keeps `mapped`, as do
+/// single-core pins, masks naming processors past the console's, and uniform
+/// processors. [`PoolRoom::Halves`] also leaves alone a pool that has P-cores
+/// already, P-cores without halves, and a mask that names no processor of the
+/// host (it is refused, and the thread keeps every P- and E-core).
+///
+/// Four E-cores beside six or eight P-cores (6P+4E, 8P+4E) are the common
+/// case: the recording threads' five console processors (`0x1F00`) become
+/// those four E-cores, a hard mask Windows cannot leave, shared with the
+/// background work steered there.
+fn widen_short_pool(topo: &CpuTopology, asked: usize, mapped: usize, room: PoolRoom) -> usize {
+    let width = asked.count_ones();
+    if !topo.is_hybrid || width < 2 || (asked as u64) >> CONSOLE_PROCESSORS != 0 {
+        return mapped;
+    }
+    let fast = lp_mask(&topo.p_core_lps);
+    let first_halves = lp_mask(&topo.p_core_primary_lps);
+    let slow = lp_mask(&topo.e_core_lps);
+    let held = mapped & (fast | slow);
+    if held.count_ones() >= width {
+        return mapped;
+    }
+    match room {
+        PoolRoom::All if fast | slow != 0 => fast | slow,
+        PoolRoom::Halves if held != 0 && held & fast == 0 && fast != first_halves => {
+            (fast & !first_halves) | slow
+        }
+        _ => mapped,
+    }
+}
+
+/// Parses `XIAOHU_HYBRID_POOL_ROOM`: off unless `halves` (or `1`) or `all`.
+fn parse_pool_room(value: Option<&std::ffi::OsStr>) -> PoolRoom {
+    let words = ["0", "off", "false", "no", "halves", "1", "on", "true", "yes", "all"];
+    match xiaohu_core::switch::word_in("XIAOHU_HYBRID_POOL_ROOM", value, &words) {
+        Some("halves" | "1" | "on" | "true" | "yes") => PoolRoom::Halves,
+        Some("all") => PoolRoom::All,
+        _ => PoolRoom::Off,
+    }
+}
+
+fn pool_room() -> PoolRoom {
+    static ROOM: OnceLock<PoolRoom> = OnceLock::new();
+    *ROOM.get_or_init(|| parse_pool_room(std::env::var_os("XIAOHU_HYBRID_POOL_ROOM").as_deref()))
+}
+
+/// The mask of [`HybridPoolsPolicy::Legacy`] for a title thread.
+fn legacy_title_mask(topo: &CpuTopology, mask: usize) -> usize {
+    widen_short_pool(topo, mask, remap_title_affinity_mask_for(topo, mask), pool_room())
+}
+
 /// Runtime Xbox title affinity mask remapper.
 pub fn remap_title_affinity_mask(mask: usize) -> usize {
     if mode() != Mode::Hybrid {
         return mask;
     }
-    remap_title_affinity_mask_for(topology(), mask)
+    legacy_title_mask(topology(), mask)
 }
 
 fn lp_mask(lps: &[u8]) -> usize {
@@ -1494,8 +1658,9 @@ pub fn classify_title_pool(
 /// / `SetThreadAffinityMask` request under [`HybridPoolsPolicy`].
 ///
 /// - Non-hybrid CPUs or zero mask: returns `mask` unchanged with no soft set.
-/// - [`HybridPoolsPolicy::Legacy`]: exact v3.1.6 remap (`remap_title_affinity_mask_for`),
-///   no soft CPU-set change.
+/// - [`HybridPoolsPolicy::Legacy`]: the v3.1.6 remap (`remap_title_affinity_mask_for`),
+///   widened where a pool would lose processors if `XIAOHU_HYBRID_POOL_ROOM`
+///   asks for it ([`widen_short_pool`]), no soft CPU-set change.
 /// - [`HybridPoolsPolicy::PcoreFirst`]:
 ///   - Single-core pins (`SingleCorePin` or `mask.count_ones() == 1`): identical
 ///     to legacy 1:1 pin through `[p_primary, p_smt, e, lpe]`.
@@ -1528,7 +1693,7 @@ pub fn plan_hybrid_affinity(
     }
     if policy == HybridPoolsPolicy::Legacy {
         return HybridAffinityPlan {
-            hard_mask: Some(remap_title_affinity_mask_for(topo, mask)),
+            hard_mask: Some(legacy_title_mask(topo, mask)),
             soft_target: SoftCpuSetTarget::None,
         };
     }
@@ -1587,13 +1752,16 @@ pub fn plan_hybrid_affinity(
                 }
             }
         }
-        HybridPoolsPolicy::Soft => {
+        HybridPoolsPolicy::Soft | HybridPoolsPolicy::Wide => {
             let hard_mask = if !topo.lpe_core_lps.is_empty() && compute_tile_mask != 0 {
                 Some(compute_tile_mask)
             } else {
                 None
             };
             let soft_target = match role {
+                TitlePoolRole::FrameCritical if policy == HybridPoolsPolicy::Wide => {
+                    SoftCpuSetTarget::ComputeTile
+                }
                 TitlePoolRole::SingleCorePin | TitlePoolRole::FrameCritical => {
                     if !topo.p_core_sets.is_empty() {
                         SoftCpuSetTarget::PCores
@@ -1738,6 +1906,9 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     /// relationship and size, flags, efficiency class, 20 reserved bytes,
     /// the group count at 30, the group's mask at 32 and its number at 40.
     const ENTRY: usize = 48;
+    if let Some(made_up) = simulated_cpu_sets() {
+        return Ok(cores_of(made_up));
+    }
     let mut found = Vec::new();
     for entry in described(CORE).ok_or(NoCores::NotTold)? {
         if entry.len() < ENTRY {
@@ -2289,6 +2460,21 @@ fn log_topology_plan(m: Mode, topo: &CpuTopology, ccd: &CcdTopology, pools: Hybr
     );
 }
 
+/// Processors the game keeps busy while walking with frame generation
+/// (9.0 to 9.3 measured on a 16-thread processor), rounded up.
+const BUSY_PROCESSORS: usize = 10;
+
+/// In [`Mode::Fast`] on a hybrid processor whose fast cores have fewer
+/// processors than the game keeps busy: how many they have, and how
+/// many the P- and compute-tile E-cores have together. Every title and frame
+/// thread is held to the first number while the rest can only take
+/// background work.
+fn tight_fast_cores(m: Mode, topo: &CpuTopology) -> Option<(usize, usize)> {
+    let fast = topo.p_core_lps.len();
+    (m == Mode::Fast && topo.is_hybrid && fast > 0 && fast < BUSY_PROCESSORS)
+        .then(|| (fast, fast + topo.e_core_lps.len()))
+}
+
 /// Reads the mode and, in [`Mode::Fast`] or [`Mode::Hybrid`], configures
 /// processor placement and registers the layer's frame-thread hook. Called
 /// once, before any title code runs.
@@ -2321,6 +2507,7 @@ pub fn start() {
             p_cores = topo.p_core_physical_count,
             e_cores = topo.e_core_physical_count,
             lpe_cores = topo.lpe_core_physical_count,
+            fast_processors = topo.p_core_sets.len(),
             dual_ccd = ccd.is_dual_ccd,
             asymmetric_l3 = ccd.asymmetric_l3,
             hybrid_pcore = hybrid_pcore_enabled(),
@@ -2331,6 +2518,15 @@ pub fn start() {
             offload_sets = offload_sets.map_or(0, |s| s.len()),
             "Xiaohu thread placement initialized"
         );
+        if let Some((fast, all)) = tight_fast_cores(m, topo) {
+            tracing::info!(
+                fast,
+                all,
+                busy = BUSY_PROCESSORS,
+                "thread placement: the game's threads are held to the fast cores, which have fewer processors than \
+                 the game can keep busy; to try the slow cores too: XIAOHU_HYBRID_POOLS=wide"
+            );
+        }
         if xiaohu_gpu::diag_topology() {
             log_topology_plan(m, topo, ccd, pools_policy);
         }
@@ -2345,6 +2541,7 @@ pub fn start() {
             lpe_lps = ?topo.lpe_core_lps,
             title_affinity = ?title_affinity_mode(),
             hybrid_pools = ?pools_policy,
+            pool_room = ?pool_room(),
             "thread placement: Intel hybrid P-core/E-core soft CpuSet placement active (LP-E excluded)"
         );
         if hybrid_workers_requested() {
@@ -2930,7 +3127,7 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
                     let policy = hybrid_pools_policy();
                     if policy == HybridPoolsPolicy::Legacy {
                         let m = if mask != 0 && (mask as u64) >> CONSOLE_PROCESSORS == 0 {
-                            clamp_to_process(remap_title_affinity_mask_for(topo, mask))
+                            clamp_to_process(legacy_title_mask(topo, mask))
                         } else {
                             mask
                         };
@@ -3130,7 +3327,7 @@ pub extern "system" fn SetThreadGroupAffinity(
                         let policy = hybrid_pools_policy();
                         if policy == HybridPoolsPolicy::Legacy {
                             let mapped =
-                                clamp_to_process(remap_title_affinity_mask_for(topo, raw));
+                                clamp_to_process(legacy_title_mask(topo, raw));
                             if mapped != 0 && mapped != raw {
                                 asked.mask = mapped;
                             }
@@ -3579,6 +3776,8 @@ mod tests {
             );
         }
 
+        assert_eq!(parse_hybrid_pools_policy(Some(" Wide ")), HybridPoolsPolicy::Wide);
+
         // Single-core pins.
         assert_eq!(classify_title_pool(1 << 0, Some(0), None), TitlePoolRole::SingleCorePin);
         assert_eq!(classify_title_pool(1 << 13, Some(15), None), TitlePoolRole::SingleCorePin);
@@ -3716,8 +3915,18 @@ mod tests {
         let all_e: usize = 0x0000_F000;
         let all_compute: usize = 0x0000_FFFF;
 
-        // Legacy crushes 5 recording threads (0x1F00) onto 4 E-cores.
+        // The plain remap puts 5 recording threads (0x1F00) on 4 E-cores. With room asked for the pool
+        // also gets the P-cores' second halves, or everything; the job pool (6 + 4 processors for 8)
+        // keeps its mask.
         assert_eq!(remap_title_affinity_mask_for(&t, 0x1F00), all_e);
+        for mask in [0x1F00usize, 0x3F00] {
+            let mapped = remap_title_affinity_mask_for(&t, mask);
+            assert_eq!(widen_short_pool(&t, mask, mapped, PoolRoom::Off), all_e, "{mask:#x}");
+            assert_eq!(widen_short_pool(&t, mask, mapped, PoolRoom::Halves), 0xFAAA, "{mask:#x}");
+            assert_eq!(widen_short_pool(&t, mask, mapped, PoolRoom::All), all_compute, "{mask:#x}");
+        }
+        let jobs = remap_title_affinity_mask_for(&t, 0x00FF);
+        assert_eq!(widen_short_pool(&t, 0x00FF, jobs, PoolRoom::All), jobs);
 
         // PcoreFirst: 0x00FF (8), 0x1F00 (5), 0x3F00 (6) all fit in 12 P-LPs (0 E-cores).
         for mask in [0x00FFusize, 0x1F00, 0x3F00] {
@@ -3850,6 +4059,221 @@ mod tests {
                 plan_hybrid_affinity(&t9800, 0x1F00, policy, TitlePoolRole::FrameCritical),
                 HybridAffinityPlan { hard_mask: Some(0x1F00), soft_target: SoftCpuSetTarget::None }
             );
+        }
+    }
+
+    /// `p` P-cores (two processors each with `halves`), then `e` E-cores, then
+    /// `lpe` low-power E-cores on a cache of their own, all in one group.
+    fn made_up(p: u8, halves: bool, e: u8, lpe: u8) -> Vec<CpuSetEntry> {
+        let mut out = Vec::new();
+        let mut add = |core: u8, class: u8, cache: u8| {
+            let lp = out.len() as u8;
+            out.push(CpuSetEntry {
+                id: 256 + u32::from(lp),
+                group: 0,
+                logical_processor: lp,
+                core_index: core,
+                last_level_cache: cache,
+                efficiency_class: class,
+            });
+        };
+        for core in 0..p {
+            for _ in 0..if halves { 2 } else { 1 } {
+                add(core, 2, 0);
+            }
+        }
+        for core in 0..e {
+            add(p + core, 1, 0);
+        }
+        for core in 0..lpe {
+            add(p + e + core, 0, 1);
+        }
+        out
+    }
+
+    const CONSOLE_POOLS: [usize; 4] = [0x00FF, 0x1F00, 0x3F00, 0x3FFF];
+
+    fn widened(topo: &CpuTopology, mask: usize) -> usize {
+        widen_short_pool(topo, mask, remap_title_affinity_mask_for(topo, mask), PoolRoom::All)
+    }
+
+    #[test]
+    fn a_uniform_processor_can_stand_in_for_one_with_fast_and_slow_cores() {
+        assert_eq!(parse_simulated_cores(" 6 + 4 "), Some((6, 4)));
+        for bad in ["6", "6+", "+4", "0+4", "6+0", "6+4+2", "six+4"] {
+            assert_eq!(parse_simulated_cores(bad), None, "{bad:?}");
+        }
+        // Eight cores with halves as 6+4: twelve fast processors, four slow ones, as on a real 6+4.
+        let host = made_up(8, true, 0, 0);
+        let made = simulate_core_kinds(&host, 6, 4).expect("16 processors hold 6+4");
+        let topo = classify_topology(&made);
+        assert_eq!((topo.p_core_physical_count, topo.e_core_physical_count), (6, 4));
+        assert_eq!(remap_title_affinity_mask_for(&topo, 0x1F00), 0xF000);
+        assert_eq!(fast_mask(&cores_of(&made)), Some(0x0FFF));
+        // 4+4 leaves the last four processors out; 8+4 does not fit, nor does a processor with two kinds.
+        assert_eq!(simulate_core_kinds(&host, 4, 4).map(|made| made.len()), Some(12));
+        assert_eq!(simulate_core_kinds(&host, 8, 4), None);
+        assert_eq!(simulate_core_kinds(&host, 9, 1), None);
+        assert_eq!(simulate_core_kinds(&made_up(6, true, 4, 0), 4, 4), None);
+        assert_eq!(simulate_core_kinds(&[], 1, 1), None);
+    }
+
+    #[test]
+    fn pool_room_is_off_unless_asked_for() {
+        let room = |v: &str| parse_pool_room(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(parse_pool_room(None), PoolRoom::Off);
+        for (v, want) in [
+            ("", PoolRoom::Off),
+            ("0", PoolRoom::Off),
+            ("off", PoolRoom::Off),
+            ("wide", PoolRoom::Off),
+            ("1", PoolRoom::Halves),
+            (" Halves ", PoolRoom::Halves),
+            ("ALL", PoolRoom::All),
+        ] {
+            assert_eq!(room(v), want, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn second_halves_go_only_to_pools_on_too_few_slow_cores() {
+        let halves = |topo: &CpuTopology, mask| {
+            widen_short_pool(topo, mask, remap_title_affinity_mask_for(topo, mask), PoolRoom::Halves)
+        };
+        let of = |p, two, e, lpe| classify_topology(&made_up(p, two, e, lpe));
+        for (topo, room) in [
+            (of(8, true, 4, 0), 0xF_AAAA_usize),
+            (of(6, true, 4, 0), 0xFAAA),
+            (of(4, true, 4, 0), 0xFAA),
+            (of(6, true, 4, 2), 0xFAAA),
+        ] {
+            assert_eq!(halves(&topo, 0x1F00), room);
+            assert_eq!(halves(&topo, 0x3F00), room);
+            // No first half of a P-core: main, render and the pacer are there.
+            assert_eq!(room & lp_mask(&topo.p_core_primary_lps), 0);
+            for mask in [0x00FFusize, 0x3FFF, 1, 1 << 1, 1 << 13] {
+                assert_eq!(halves(&topo, mask), remap_title_affinity_mask_for(&topo, mask), "{mask:#x}");
+            }
+        }
+        // P-cores without halves (6+4, 4+4), enough E-cores, one kind of core: unchanged.
+        for topo in [
+            of(6, false, 4, 0),
+            of(4, false, 4, 0),
+            of(2, true, 4, 0),
+            of(8, true, 8, 0),
+            of(8, true, 16, 0),
+            of(8, false, 12, 0),
+            of(4, true, 8, 2),
+            of(8, true, 0, 0),
+        ] {
+            for mask in CONSOLE_POOLS {
+                assert_eq!(halves(&topo, mask), remap_title_affinity_mask_for(&topo, mask), "{mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_all_room_a_pool_never_gets_fewer_processors_than_the_console_gave_it() {
+        // 8+16 and 6+8 with halves, 8+16 and 8+12 without: every pool had its width already.
+        for (p, halves, e) in [(8, true, 16), (6, true, 8), (8, false, 16), (8, false, 12)] {
+            let topo = classify_topology(&made_up(p, halves, e, 0));
+            for mask in CONSOLE_POOLS {
+                assert_eq!(widened(&topo, mask), remap_title_affinity_mask_for(&topo, mask), "{p}+{e} {mask:#x}");
+            }
+        }
+        // 4+8+2: the pool of all fourteen had twelve; the low-power cores stay out.
+        let small = classify_topology(&made_up(4, true, 8, 2));
+        assert_eq!(small.lpe_core_physical_count, 2);
+        assert_eq!(remap_title_affinity_mask_for(&small, 0x3FFF).count_ones(), 12);
+        assert_eq!(widened(&small, 0x3FFF), 0xFFFF);
+        assert_eq!(widened(&small, 0x1F00), 0xFF00);
+        // Four E-cores: the recording and sound pools had four processors for five and six.
+        let eight_four = classify_topology(&made_up(8, true, 4, 0));
+        assert_eq!(remap_title_affinity_mask_for(&eight_four, 0x1F00), 0xF_0000);
+        assert_eq!(widened(&eight_four, 0x1F00), 0xF_FFFF);
+        assert_eq!(widened(&eight_four, 0x3F00), 0xF_FFFF);
+        assert_eq!(widened(&eight_four, 0x00FF), 0x5555);
+        let four_four = classify_topology(&made_up(4, true, 4, 0));
+        assert_eq!(widened(&four_four, 0x1F00), 0xFFF);
+        assert_eq!(widened(&four_four, 0x00FF).count_ones(), 8);
+        for topo in [&small, &eight_four, &four_four] {
+            for mask in CONSOLE_POOLS {
+                let host = (topo.p_core_lps.len() + topo.e_core_lps.len()) as u32;
+                assert!(widened(topo, mask).count_ones() >= mask.count_ones().min(host), "{mask:#x}");
+            }
+            // Pins and masks past the console's processors are left alone.
+            for mask in (0..CONSOLE_PROCESSORS).map(|bit| 1usize << bit).chain([0xF_FFFF]) {
+                assert_eq!(widened(topo, mask), remap_title_affinity_mask_for(topo, mask), "{mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_pools_use_both_kinds_of_core_and_never_the_low_power_ones() {
+        for (p, halves, e, lpe) in [(8, false, 16, 0), (8, true, 16, 0), (6, true, 8, 0), (4, true, 8, 2)] {
+            let topo = classify_topology(&made_up(p, halves, e, lpe));
+            let compute = lp_mask(&topo.p_core_lps) | lp_mask(&topo.e_core_lps);
+            let hard_mask = (lpe > 0).then_some(compute);
+            let plan = |mask, role| plan_hybrid_affinity(&topo, mask, HybridPoolsPolicy::Wide, role);
+            for mask in CONSOLE_POOLS {
+                assert_eq!(
+                    plan(mask, TitlePoolRole::FrameCritical),
+                    HybridAffinityPlan { hard_mask, soft_target: SoftCpuSetTarget::ComputeTile }
+                );
+                assert_eq!(
+                    plan(mask, TitlePoolRole::Background),
+                    HybridAffinityPlan { hard_mask, soft_target: SoftCpuSetTarget::ECores }
+                );
+            }
+            assert_eq!(
+                plan(1, TitlePoolRole::SingleCorePin),
+                HybridAffinityPlan { hard_mask, soft_target: SoftCpuSetTarget::PCores }
+            );
+            assert_eq!(hybrid_create_thread_sets(&topo, HybridPoolsPolicy::Wide), topo.compute_tile_sets.as_slice());
+            assert_eq!(hybrid_frame_thread_sets(&topo, HybridPoolsPolicy::Wide), topo.p_core_sets.as_slice());
+        }
+    }
+
+    #[test]
+    fn fast_cores_are_called_tight_only_below_what_the_game_keeps_busy_in_fast_mode() {
+        let of = |p, halves, e, lpe| classify_topology(&made_up(p, halves, e, lpe));
+        assert_eq!(tight_fast_cores(Mode::Fast, &of(8, false, 16, 0)), Some((8, 24)));
+        assert_eq!(tight_fast_cores(Mode::Fast, &of(6, true, 8, 0)), None);
+        assert_eq!(tight_fast_cores(Mode::Fast, &of(4, true, 8, 2)), Some((8, 16)));
+        assert_eq!(tight_fast_cores(Mode::Fast, &of(8, true, 16, 0)), None);
+        assert_eq!(tight_fast_cores(Mode::Hybrid, &of(8, false, 16, 0)), None);
+        assert_eq!(tight_fast_cores(Mode::Fast, &of(8, false, 0, 0)), None);
+    }
+
+    #[test]
+    fn uniform_and_two_group_processors_keep_every_mask() {
+        let eight = classify_topology(&made_up(8, false, 0, 0));
+        let mut two_groups = made_up(32, true, 0, 0);
+        two_groups.extend(made_up(32, true, 0, 0).into_iter().map(|e| CpuSetEntry { id: e.id + 64, group: 1, ..e }));
+        let two_groups = classify_topology(&two_groups);
+        assert_eq!(two_groups.logical_count, 128);
+        for topo in [&eight, &two_groups] {
+            assert!(!topo.is_hybrid);
+            for mask in CONSOLE_POOLS.into_iter().chain([1, 1 << 13, 0]) {
+                assert_eq!(widened(topo, mask), mask);
+            }
+        }
+        // A made-up hybrid with its E-cores in a second group: a mask names group 0 only.
+        let mut split = made_up(8, true, 0, 0);
+        split.extend((0..16u8).map(|e| CpuSetEntry {
+            id: 512 + u32::from(e),
+            group: 1,
+            logical_processor: e,
+            core_index: e,
+            last_level_cache: 0,
+            efficiency_class: 1,
+        }));
+        let split = classify_topology(&split);
+        assert!(split.is_hybrid && split.e_core_lps.is_empty());
+        for mask in CONSOLE_POOLS {
+            let to = widened(&split, mask);
+            assert_eq!(to & !0xFFFF, 0, "{mask:#x}");
+            assert!(to.count_ones() >= mask.count_ones(), "{mask:#x}");
         }
     }
 

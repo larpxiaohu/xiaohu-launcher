@@ -3,6 +3,7 @@
 // Forward/translucent PS (paired with mesh 3b408d7e675fddc5)
 // Exact ABI & semantics; compiled for both 1,000,000 and 2,097,152 view heaps.
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -1235,7 +1236,7 @@ PSOut main(PSIn inp) {
   v7 = inp.in0.w;
   v8 = asuint(v7);
   v11 = ud[4u];
-  v12 = v11.y;
+  v12 = XIAOHU_HOST_ZERO(v11.y);
   v13 = (2u + v12);
   v14 = ud[v13];
   v15 = v14.y;
@@ -1253,7 +1254,7 @@ PSOut main(PSIn inp) {
   v30 = asuint(v29);
   v31 = (v30 >> 31u);
   v32 = (v31 != 0u);
-  v33 = select(v32, HEAP_VIEW_SLOT, v30);
+  v33 = XIAOHU_FIRST_LANE(select(v32, HEAP_VIEW_SLOT, v30));
   v34 = (v30 << 4u);
   v37 = select(v32, 0u, v30);
   v38 = min(v37, 2097151u);
@@ -1438,7 +1439,7 @@ PSOut main(PSIn inp) {
     v242 = asuint(v241);
     v243 = (v242 >> 31u);
     v244 = (v243 != 0u);
-    v245 = select(v244, HEAP_VIEW_SLOT, v242);
+    v245 = XIAOHU_FIRST_LANE(select(v244, HEAP_VIEW_SLOT, v242));
     v246 = (v242 << 4u);
     v249 = select(v244, 0u, v242);
     v250 = min(v249, 2097151u);
@@ -1489,7 +1490,7 @@ PSOut main(PSIn inp) {
     v300 = asuint(v299);
     v301 = (v300 >> 31u);
     v302 = (v301 != 0u);
-    v303 = select(v302, HEAP_VIEW_SLOT, v300);
+    v303 = XIAOHU_FIRST_LANE(select(v302, HEAP_VIEW_SLOT, v300));
     v304 = (v300 << 4u);
     v307 = select(v302, 0u, v300);
     v308 = min(v307, 2097151u);
@@ -1520,7 +1521,7 @@ PSOut main(PSIn inp) {
     v337 = asuint(v336);
     v338 = (v337 >> 31u);
     v339 = (v338 != 0u);
-    v340 = select(v339, HEAP_VIEW_SLOT, v337);
+    v340 = XIAOHU_FIRST_LANE(select(v339, HEAP_VIEW_SLOT, v337));
     v341 = (v337 << 4u);
     v342 = select(v339, v341, 0u);
     v345 = (v342 + 144u);
@@ -1652,7 +1653,7 @@ PSOut main(PSIn inp) {
     v477 = asuint(v476);
     v478 = (v477 >> 31u);
     v479 = (v478 != 0u);
-    v480 = select(v479, HEAP_VIEW_SLOT, v477);
+    v480 = XIAOHU_FIRST_LANE(select(v479, HEAP_VIEW_SLOT, v477));
     v481 = (v477 << 4u);
     v484 = select(v479, 0u, v477);
     v485 = min(v484, 2097151u);
@@ -1815,7 +1816,7 @@ PSOut main(PSIn inp) {
       v660 = (v659 << 2u);
       v662 = float4(asfloat(table_lists.Load(v660)), 0.0f, 0.0f, 0.0f);
       v663 = v662.x;
-      v664 = asuint(v663);
+      v664 = XIAOHU_FIRST_LANE(asuint(v663));
       { Texture2D<float4> _t = ResourceDescriptorHeap[min(v664, NULL_SLOT)]; v667 = _t.Load(int3(int(v17), int(v16), 0)); }
       v668 = v667.x;
       v669 = (0.0f < v668);
@@ -1860,7 +1861,7 @@ PSOut main(PSIn inp) {
       v705 = asuint(v704);
       v706 = (v705 >> 31u);
       v707 = (v706 != 0u);
-      v708 = select(v707, HEAP_VIEW_SLOT, v705);
+      v708 = XIAOHU_FIRST_LANE(select(v707, HEAP_VIEW_SLOT, v705));
       v709 = (v705 << 4u);
       v712 = select(v707, 0u, v705);
       v713 = min(v712, 2097151u);
@@ -1888,7 +1889,7 @@ PSOut main(PSIn inp) {
         v738 = asuint(v737);
         v739 = (v738 >> 31u);
         v740 = (v739 != 0u);
-        v741 = select(v740, HEAP_VIEW_SLOT, v738);
+        v741 = XIAOHU_FIRST_LANE(select(v740, HEAP_VIEW_SLOT, v738));
         v742 = (v738 << 4u);
         v745 = select(v740, 0u, v738);
         v746 = min(v745, 2097151u);
@@ -1918,7 +1919,7 @@ PSOut main(PSIn inp) {
         v775 = asuint(v774);
         v776 = (v775 >> 31u);
         v777 = (v776 != 0u);
-        v778 = select(v777, HEAP_VIEW_SLOT, v775);
+        v778 = XIAOHU_FIRST_LANE(select(v777, HEAP_VIEW_SLOT, v775));
         v779 = (v775 << 4u);
         v780 = select(v777, 0u, v775);
         v781 = min(v780, 2097151u);
@@ -1943,7 +1944,7 @@ PSOut main(PSIn inp) {
           v806 = (v805 << 2u);
           v808 = float4(asfloat(table_lists.Load(v806)), 0.0f, 0.0f, 0.0f);
           v809 = v808.x;
-          v810 = asuint(v809);
+          v810 = XIAOHU_FIRST_LANE(asuint(v809));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v810, NULL_SLOT)]; v813 = _t.Load(int3(int(v17), int(v16), 0)); }
           v814 = v813.x;
           v815 = (8u + v755);
@@ -2033,14 +2034,14 @@ PSOut main(PSIn inp) {
       v919 = (v918 & 65535u);
       v920 = mad(v642, v642, v864);
       v921 = rsqrt(v863);
-      v922 = (v507 >> 5u);
+      v922 = XIAOHU_FIRST_LANE((v507 >> 5u));
       { Texture2D<float4> _t = ResourceDescriptorHeap[min(v922, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v928 = _t.Sample(_s, float2(v126, v128)); }
       v929 = v928.x;
       v930 = asuint(v929);
       v931 = v928.y;
       v932 = asuint(v931);
       v933 = (v508 >> 5u);
-      { Texture2D<float4> _t = ResourceDescriptorHeap[min(v933, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v936 = _t.Sample(_s, float2(v126, v128)); }
+      { Texture2D<float4> _t = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(v933, TITLE_LIMIT))]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v936 = _t.Sample(_s, float2(v126, v128)); }
       v937 = v936.x;
       v938 = asuint(v937);
       v939 = v936.y;
@@ -2279,13 +2280,13 @@ PSOut main(PSIn inp) {
       if (v696) {
         v1199 = (v550 << 5u);
         v1200 = (v543 << 5u);
-        v1201 = (v1199 >> 5u);
+        v1201 = XIAOHU_FIRST_LANE((v1199 >> 5u));
         { Texture2D<float4> _t = ResourceDescriptorHeap[min(v1201, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v1204 = _t.Sample(_s, float2(v126, v128)); }
         v1205 = v1204.x;
         v1206 = asuint(v1205);
         v1207 = v1204.y;
         v1208 = asuint(v1207);
-        v1209 = (v1200 >> 5u);
+        v1209 = XIAOHU_FIRST_LANE((v1200 >> 5u));
         { Texture2D<float4> _t = ResourceDescriptorHeap[min(v1209, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v1212 = _t.Sample(_s, float2(v126, v128)); }
         v1213 = v1212.x;
         v1214 = asuint(v1213);
@@ -2328,7 +2329,7 @@ PSOut main(PSIn inp) {
         v1246 = asuint(v1245);
         v1247 = (v1246 >> 31u);
         v1248 = (v1247 != 0u);
-        v1249 = select(v1248, HEAP_VIEW_SLOT, v1246);
+        v1249 = XIAOHU_FIRST_LANE(select(v1248, HEAP_VIEW_SLOT, v1246));
         v1250 = (v1246 << 4u);
         v1253 = select(v1248, 0u, v1246);
         v1254 = min(v1253, 2097151u);
@@ -2376,7 +2377,7 @@ PSOut main(PSIn inp) {
         v1340 = asuint(v1339);
         v1343 = v1340;
       }
-      v1344 = (v650 >> 5u);
+      v1344 = XIAOHU_FIRST_LANE((v650 >> 5u));
       { Texture2D<float4> _t = ResourceDescriptorHeap[min(v1344, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(82u, 2047u)]; v1350 = _t.Sample(_s, float2(v126, v128)); }
       v1351 = v1350.x;
       v1352 = asuint(v1351);
@@ -2388,7 +2389,7 @@ PSOut main(PSIn inp) {
       v1358 = asuint(v1357);
       if (v696) {
         v1360 = (v1229 >> 5u);
-        { Texture2D<float4> _t = ResourceDescriptorHeap[min(v1360, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(82u, 2047u)]; v1363 = _t.Sample(_s, float2(v126, v128)); }
+        { Texture2D<float4> _t = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(v1360, TITLE_LIMIT))]; SamplerState _s = SamplerDescriptorHeap[min(82u, 2047u)]; v1363 = _t.Sample(_s, float2(v126, v128)); }
         v1364 = v1363.x;
         v1365 = asuint(v1364);
         v1366 = v1363.y;
@@ -2415,7 +2416,7 @@ PSOut main(PSIn inp) {
       v1384 = asuint(v1383);
       v1385 = (v1384 >> 31u);
       v1386 = (v1385 != 0u);
-      v1387 = select(v1386, HEAP_VIEW_SLOT, v1384);
+      v1387 = XIAOHU_FIRST_LANE(select(v1386, HEAP_VIEW_SLOT, v1384));
       v1388 = (v1384 << 4u);
       v1389 = select(v1386, v1388, 0u);
       { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v1387, NULL_SLOT)]; v1393 = asfloat(_b.Load4(v1389)); }
@@ -2441,7 +2442,7 @@ PSOut main(PSIn inp) {
         v1407 = asuint(v1406);
         v1408 = (v1407 >> 31u);
         v1409 = (v1408 != 0u);
-        v1410 = select(v1409, HEAP_VIEW_SLOT, v1407);
+        v1410 = XIAOHU_FIRST_LANE(select(v1409, HEAP_VIEW_SLOT, v1407));
         v1411 = (v1407 << 4u);
         v1414 = select(v1409, 0u, v1407);
         v1415 = min(v1414, 2097151u);
@@ -2476,7 +2477,7 @@ PSOut main(PSIn inp) {
           v1441 = asuint(v1440);
           v1442 = (v1441 >> 31u);
           v1443 = (v1442 != 0u);
-          v1444 = select(v1443, HEAP_VIEW_SLOT, v1441);
+          v1444 = XIAOHU_FIRST_LANE(select(v1443, HEAP_VIEW_SLOT, v1441));
           v1445 = (v1441 << 4u);
           v1446 = select(v1443, 0u, v1441);
           v1447 = min(v1446, 2097151u);
@@ -2504,7 +2505,7 @@ PSOut main(PSIn inp) {
             v1477 = asuint(v1476);
             v1478 = (v1477 >> 31u);
             v1479 = (v1478 != 0u);
-            v1480 = select(v1479, HEAP_VIEW_SLOT, v1477);
+            v1480 = XIAOHU_FIRST_LANE(select(v1479, HEAP_VIEW_SLOT, v1477));
             v1481 = (v1477 << 4u);
             v1482 = select(v1479, 0u, v1477);
             v1483 = min(v1482, 2097151u);
@@ -2840,7 +2841,7 @@ PSOut main(PSIn inp) {
             v1895 = asuint(v1894);
             v1896 = (v1895 >> 31u);
             v1897 = (v1896 != 0u);
-            v1898 = select(v1897, HEAP_VIEW_SLOT, v1895);
+            v1898 = XIAOHU_FIRST_LANE(select(v1897, HEAP_VIEW_SLOT, v1895));
             v1899 = (v1895 << 4u);
             v1900 = select(v1897, 0u, v1895);
             v1901 = min(v1900, 2097151u);
@@ -3195,7 +3196,7 @@ PSOut main(PSIn inp) {
         v2346 = asfloat(v2344);
         v2347 = trunc(v2346);
         v2348 = round(v2347);
-        v2349 = (v653 >> 5u);
+        v2349 = XIAOHU_FIRST_LANE((v653 >> 5u));
         { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v2349, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(75u, 2047u)]; v2355 = _t.Sample(_s, float3(v2340, v2333, v2348)); }
         v2356 = v2355.x;
         v2357 = v2355.y;
@@ -3222,13 +3223,13 @@ PSOut main(PSIn inp) {
       v2399 = saturate(v2398);
       v2400 = asuint(v2399);
       v2401 = (v652 >> 5u);
-      { Texture2D<float4> _t = ResourceDescriptorHeap[min(v2401, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(75u, 2047u)]; v2407 = _t.Sample(_s, float2(v126, v128)); }
+      { Texture2D<float4> _t = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(v2401, TITLE_LIMIT))]; SamplerState _s = SamplerDescriptorHeap[min(75u, 2047u)]; v2407 = _t.Sample(_s, float2(v126, v128)); }
       v2408 = v2407.x;
       v2409 = asuint(v2408);
       v2410 = v2407.y;
       v2411 = asuint(v2410);
       if (v696) {
-        v2413 = (v1236 >> 5u);
+        v2413 = XIAOHU_FIRST_LANE((v1236 >> 5u));
         { Texture2D<float4> _t = ResourceDescriptorHeap[min(v2413, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(75u, 2047u)]; v2416 = _t.Sample(_s, float2(v126, v128)); }
         v2417 = v2416.x;
         v2418 = asuint(v2417);
@@ -3349,7 +3350,7 @@ PSOut main(PSIn inp) {
         v2585 = asuint(v2584);
         v2586 = (v2585 >> 31u);
         v2587 = (v2586 != 0u);
-        v2588 = select(v2587, HEAP_VIEW_SLOT, v2585);
+        v2588 = XIAOHU_FIRST_LANE(select(v2587, HEAP_VIEW_SLOT, v2585));
         v2589 = (v2585 << 4u);
         v2592 = select(v2587, 0u, v2585);
         v2593 = min(v2592, 2097151u);
@@ -3404,7 +3405,7 @@ PSOut main(PSIn inp) {
           v2655 = (v2654 << 2u);
           v2657 = float4(asfloat(table_lists.Load(v2655)), 0.0f, 0.0f, 0.0f);
           v2658 = v2657.x;
-          v2659 = asuint(v2658);
+          v2659 = XIAOHU_FIRST_LANE(asuint(v2658));
           { Texture2D<uint4> _t = ResourceDescriptorHeap[min(v2659, NULL_SLOT)]; v2662 = _t.Load(int3(int(v2652), int(v2650), 0)); }
           v2663 = v2662.x;
           v2664 = (15u & v16);
@@ -3453,7 +3454,7 @@ PSOut main(PSIn inp) {
             v2692 = (v2691 << 2u);
             v2694 = float4(asfloat(table_lists.Load(v2692)), 0.0f, 0.0f, 0.0f);
             v2695 = v2694.x;
-            v2696 = asuint(v2695);
+            v2696 = XIAOHU_FIRST_LANE(asuint(v2695));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v2696, NULL_SLOT)]; v2699 = _t.Load(int3(int(v2688), int(v2689), 0)); }
             v2700 = v2699.x;
             v2701 = (0.0f < v2700);
@@ -3505,7 +3506,7 @@ PSOut main(PSIn inp) {
           v2752 = asuint(v2751);
           v2753 = (v2752 >> 31u);
           v2754 = (v2753 != 0u);
-          v2755 = select(v2754, HEAP_VIEW_SLOT, v2752);
+          v2755 = XIAOHU_FIRST_LANE(select(v2754, HEAP_VIEW_SLOT, v2752));
           v2756 = (v2752 << 4u);
           v2757 = select(v2754, v2756, 0u);
           v2760 = (v2757 + 2352u);
@@ -3520,7 +3521,7 @@ PSOut main(PSIn inp) {
           v2771 = asuint(v2770);
           v2772 = (v2771 >> 31u);
           v2773 = (v2772 != 0u);
-          v2774 = select(v2773, HEAP_VIEW_SLOT, v2771);
+          v2774 = XIAOHU_FIRST_LANE(select(v2773, HEAP_VIEW_SLOT, v2771));
           v2775 = (v2771 << 4u);
           v2778 = select(v2773, 0u, v2771);
           v2779 = min(v2778, 2097151u);
@@ -3549,7 +3550,7 @@ PSOut main(PSIn inp) {
           v2825 = asuint(v2824);
           v2826 = (v2825 >> 31u);
           v2827 = (v2826 != 0u);
-          v2828 = select(v2827, HEAP_VIEW_SLOT, v2825);
+          v2828 = XIAOHU_FIRST_LANE(select(v2827, HEAP_VIEW_SLOT, v2825));
           v2829 = (v2825 << 4u);
           v2830 = select(v2827, v2829, 0u);
           v2833 = (v2830 + 192u);
@@ -3583,7 +3584,7 @@ PSOut main(PSIn inp) {
               v2866 = (v2865 << 2u);
               v2868 = float4(asfloat(table_lists.Load(v2866)), 0.0f, 0.0f, 0.0f);
               v2869 = v2868.x;
-              v2870 = asuint(v2869);
+              v2870 = XIAOHU_FIRST_LANE(asuint(v2869));
               { Texture2D<float4> _t = ResourceDescriptorHeap[min(v2870, NULL_SLOT)]; v2873 = _t.Load(int3(int(v2744), int(v2745), 0)); }
               v2874 = v2873.x;
               v2875 = (v114 + 4480u);
@@ -3591,7 +3592,7 @@ PSOut main(PSIn inp) {
               v2877 = (v2876 << 2u);
               v2879 = float4(asfloat(table_lists.Load(v2877)), 0.0f, 0.0f, 0.0f);
               v2880 = v2879.x;
-              v2881 = asuint(v2880);
+              v2881 = XIAOHU_FIRST_LANE(asuint(v2880));
               { Texture2D<float4> _t = ResourceDescriptorHeap[min(v2881, NULL_SLOT)]; v2884 = _t.Load(int3(int(v2744), int(v2745), 0)); }
               v2885 = v2884.x;
               v2886 = asuint(v2885);
@@ -3673,7 +3674,7 @@ PSOut main(PSIn inp) {
           v2974 = asuint(v2973);
           v2975 = (v2974 >> 31u);
           v2976 = (v2975 != 0u);
-          v2977 = select(v2976, HEAP_VIEW_SLOT, v2974);
+          v2977 = XIAOHU_FIRST_LANE(select(v2976, HEAP_VIEW_SLOT, v2974));
           v2978 = (v2974 << 4u);
           v2981 = select(v2976, 0u, v2974);
           v2982 = min(v2981, 2097151u);
@@ -3697,7 +3698,7 @@ PSOut main(PSIn inp) {
           v3010 = asuint(v3009);
           v3011 = (v3010 >> 31u);
           v3012 = (v3011 != 0u);
-          v3013 = select(v3012, HEAP_VIEW_SLOT, v3010);
+          v3013 = XIAOHU_FIRST_LANE(select(v3012, HEAP_VIEW_SLOT, v3010));
           v3014 = (v3010 << 4u);
           v3017 = select(v3012, 0u, v3010);
           v3018 = min(v3017, 2097151u);
@@ -3722,7 +3723,7 @@ PSOut main(PSIn inp) {
           v3055 = (v3054 << 2u);
           v3057 = float4(asfloat(table_lists.Load(v3055)), 0.0f, 0.0f, 0.0f);
           v3058 = v3057.x;
-          v3059 = asuint(v3058);
+          v3059 = XIAOHU_FIRST_LANE(asuint(v3058));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v3059, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v3062 = _t.SampleLevel(_s, float2(v3052, v3045), 0.0f); }
           v3063 = v3062.x;
           v3064 = v3062.y;
@@ -3792,7 +3793,7 @@ PSOut main(PSIn inp) {
         v3139 = (v3138 << 2u);
         v3141 = float4(asfloat(table_lists.Load(v3139)), 0.0f, 0.0f, 0.0f);
         v3142 = v3141.x;
-        v3143 = asuint(v3142);
+        v3143 = XIAOHU_FIRST_LANE(asuint(v3142));
         { Texture2D<float4> _t = ResourceDescriptorHeap[min(v3143, NULL_SLOT)]; v3146 = _t.Load(int3(int(v17), int(v16), 0)); }
         v3147 = v3146.y;
         v3148 = asuint(v3147);
@@ -3808,7 +3809,7 @@ PSOut main(PSIn inp) {
           v3160 = asuint(v3159);
           v3161 = (v3160 >> 31u);
           v3162 = (v3161 != 0u);
-          v3163 = select(v3162, HEAP_VIEW_SLOT, v3160);
+          v3163 = XIAOHU_FIRST_LANE(select(v3162, HEAP_VIEW_SLOT, v3160));
           v3164 = (v3160 << 4u);
           v3167 = select(v3162, 0u, v3160);
           v3168 = min(v3167, 2097151u);
@@ -3849,7 +3850,7 @@ PSOut main(PSIn inp) {
         v3212 = asuint(v3211);
         v3213 = (v3212 >> 31u);
         v3214 = (v3213 != 0u);
-        v3215 = select(v3214, HEAP_VIEW_SLOT, v3212);
+        v3215 = XIAOHU_FIRST_LANE(select(v3214, HEAP_VIEW_SLOT, v3212));
         v3216 = (v3212 << 4u);
         v3219 = select(v3214, 0u, v3212);
         v3220 = min(v3219, 2097151u);
@@ -3875,7 +3876,7 @@ PSOut main(PSIn inp) {
         v3260 = select(min(abs(v3250), abs(v3253)) < asfloat(0x00800000u), 0.0f, (v3250) * (v3253));
         v3261 = asfloat(v648);
         v3266 = select(min(abs(v3250), abs(v3261)) < asfloat(0x00800000u), 0.0f, (v3250) * (v3261));
-        v3267 = (v651 >> 5u);
+        v3267 = XIAOHU_FIRST_LANE((v651 >> 5u));
         { Texture2D<float4> _t = ResourceDescriptorHeap[min(v3267, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v3270 = _t.Sample(_s, float2(v3260, v3266)); }
         v3271 = v3270.x;
         v3272 = v3270.y;
@@ -3956,7 +3957,7 @@ PSOut main(PSIn inp) {
             v3361 = asuint(v3360);
             v3362 = (v3361 >> 31u);
             v3363 = (v3362 != 0u);
-            v3364 = select(v3363, HEAP_VIEW_SLOT, v3361);
+            v3364 = XIAOHU_FIRST_LANE(select(v3363, HEAP_VIEW_SLOT, v3361));
             v3365 = (v3361 << 4u);
             v3366 = select(v3363, 0u, v3361);
             v3367 = min(v3366, 2097151u);
@@ -3982,7 +3983,7 @@ PSOut main(PSIn inp) {
             v3394 = asuint(v3393);
             v3395 = (v3394 >> 31u);
             v3396 = (v3395 != 0u);
-            v3397 = select(v3396, HEAP_VIEW_SLOT, v3394);
+            v3397 = XIAOHU_FIRST_LANE(select(v3396, HEAP_VIEW_SLOT, v3394));
             v3398 = (v3394 << 4u);
             v3399 = select(v3396, 0u, v3394);
             v3400 = min(v3399, 2097151u);
@@ -3999,7 +4000,7 @@ PSOut main(PSIn inp) {
             { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v3397, NULL_SLOT)]; v3416 = float4(asfloat(_b.Load(v3415)), 0.0f, 0.0f, 0.0f); }
             v3417 = v3416.x;
             v3418 = asuint(v3417);
-            v3419 = (v1228 >> 5u);
+            v3419 = XIAOHU_FIRST_LANE((v1228 >> 5u));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v3419, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v3422 = _t.Sample(_s, float2(v3260, v3266)); }
             v3423 = v3422.x;
             v3425 = v3422.y;
@@ -4060,7 +4061,7 @@ PSOut main(PSIn inp) {
               v3497 = asfloat(v646);
               v3502 = select(min(abs(v3487), abs(v3497)) < asfloat(0x00800000u), 0.0f, (v3487) * (v3497));
               v3503 = (v1230 >> 5u);
-              { Texture2D<float4> _t = ResourceDescriptorHeap[min(v3503, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v3506 = _t.Sample(_s, float2(v3496, v3502)); }
+              { Texture2D<float4> _t = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(v3503, TITLE_LIMIT))]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v3506 = _t.Sample(_s, float2(v3496, v3502)); }
               v3507 = v3506.x;
               v3508 = asuint(v3507);
               v3509 = v3506.y;
@@ -4266,7 +4267,7 @@ PSOut main(PSIn inp) {
               v3912 = (v3911 << 2u);
               v3914 = float4(asfloat(table_lists.Load(v3912)), 0.0f, 0.0f, 0.0f);
               v3915 = v3914.x;
-              v3916 = asuint(v3915);
+              v3916 = XIAOHU_FIRST_LANE(asuint(v3915));
               { Texture2D<uint4> _t = ResourceDescriptorHeap[min(v3916, NULL_SLOT)]; v3919 = _t.Load(int3(int(v17), int(v16), 0)); }
               v3920 = v3919.x;
               v3921 = (v114 + 1536u);
@@ -4277,7 +4278,7 @@ PSOut main(PSIn inp) {
               v3927 = asuint(v3926);
               v3928 = (v3927 >> 31u);
               v3929 = (v3928 != 0u);
-              v3930 = select(v3929, HEAP_VIEW_SLOT, v3927);
+              v3930 = XIAOHU_FIRST_LANE(select(v3929, HEAP_VIEW_SLOT, v3927));
               v3931 = (v3927 << 4u);
               v3934 = select(v3929, 0u, v3927);
               v3935 = min(v3934, 2097151u);
@@ -4525,7 +4526,7 @@ PSOut main(PSIn inp) {
               v4263 = asuint(v4262);
               v4264 = (v4263 >> 31u);
               v4265 = (v4264 != 0u);
-              v4266 = select(v4265, HEAP_VIEW_SLOT, v4263);
+              v4266 = XIAOHU_FIRST_LANE(select(v4265, HEAP_VIEW_SLOT, v4263));
               v4267 = (v4263 << 4u);
               v4268 = select(v4265, 0u, v4263);
               v4269 = min(v4268, 2097151u);
@@ -4551,7 +4552,7 @@ PSOut main(PSIn inp) {
               v4296 = asuint(v4295);
               v4297 = (v4296 >> 31u);
               v4298 = (v4297 != 0u);
-              v4299 = select(v4298, HEAP_VIEW_SLOT, v4296);
+              v4299 = XIAOHU_FIRST_LANE(select(v4298, HEAP_VIEW_SLOT, v4296));
               v4300 = (v4296 << 4u);
               v4301 = select(v4298, 0u, v4296);
               v4302 = min(v4301, 2097151u);
@@ -4568,7 +4569,7 @@ PSOut main(PSIn inp) {
               { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v4299, NULL_SLOT)]; v4318 = float4(asfloat(_b.Load(v4317)), 0.0f, 0.0f, 0.0f); }
               v4319 = v4318.x;
               v4320 = asuint(v4319);
-              v4321 = (v1228 >> 5u);
+              v4321 = XIAOHU_FIRST_LANE((v1228 >> 5u));
               { Texture2D<float4> _t = ResourceDescriptorHeap[min(v4321, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v4324 = _t.Sample(_s, float2(v3260, v3266)); }
               v4325 = v4324.x;
               v4327 = v4324.y;
@@ -4629,7 +4630,7 @@ PSOut main(PSIn inp) {
                 v4399 = asfloat(v646);
                 v4404 = select(min(abs(v4389), abs(v4399)) < asfloat(0x00800000u), 0.0f, (v4389) * (v4399));
                 v4405 = (v1230 >> 5u);
-                { Texture2D<float4> _t = ResourceDescriptorHeap[min(v4405, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v4408 = _t.Sample(_s, float2(v4398, v4404)); }
+                { Texture2D<float4> _t = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(v4405, TITLE_LIMIT))]; SamplerState _s = SamplerDescriptorHeap[min(67u, 2047u)]; v4408 = _t.Sample(_s, float2(v4398, v4404)); }
                 v4409 = v4408.x;
                 v4410 = asuint(v4409);
                 v4411 = v4408.y;
@@ -4835,7 +4836,7 @@ PSOut main(PSIn inp) {
                 v4814 = (v4813 << 2u);
                 v4816 = float4(asfloat(table_lists.Load(v4814)), 0.0f, 0.0f, 0.0f);
                 v4817 = v4816.x;
-                v4818 = asuint(v4817);
+                v4818 = XIAOHU_FIRST_LANE(asuint(v4817));
                 { Texture2D<uint4> _t = ResourceDescriptorHeap[min(v4818, NULL_SLOT)]; v4821 = _t.Load(int3(int(v17), int(v16), 0)); }
                 v4822 = v4821.x;
                 v4823 = (v114 + 1536u);
@@ -4846,7 +4847,7 @@ PSOut main(PSIn inp) {
                 v4829 = asuint(v4828);
                 v4830 = (v4829 >> 31u);
                 v4831 = (v4830 != 0u);
-                v4832 = select(v4831, HEAP_VIEW_SLOT, v4829);
+                v4832 = XIAOHU_FIRST_LANE(select(v4831, HEAP_VIEW_SLOT, v4829));
                 v4833 = (v4829 << 4u);
                 v4836 = select(v4831, 0u, v4829);
                 v4837 = min(v4836, 2097151u);
@@ -5178,11 +5179,11 @@ PSOut main(PSIn inp) {
               v5326 = asfloat(v5310);
               v5327 = trunc(v5326);
               v5328 = round(v5327);
-              v5329 = (v653 >> 5u);
+              v5329 = XIAOHU_FIRST_LANE((v653 >> 5u));
               { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v5329, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(75u, 2047u)]; v5332 = _t.Sample(_s, float3(v5295, v5292, v5328)); }
               v5333 = v5332.x;
               v5334 = v5332.y;
-              v5335 = (v1235 >> 5u);
+              v5335 = XIAOHU_FIRST_LANE((v1235 >> 5u));
               { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v5335, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(75u, 2047u)]; v5338 = _t.Sample(_s, float3(v5295, v5292, v5305)); }
               v5339 = v5338.z;
               v5340 = mad(v5334, 2.0f, -1.0f);
@@ -5518,7 +5519,7 @@ PSOut main(PSIn inp) {
             v5889 = (v5888 << 2u);
             v5891 = float4(asfloat(table_lists.Load(v5889)), 0.0f, 0.0f, 0.0f);
             v5892 = v5891.x;
-            v5893 = asuint(v5892);
+            v5893 = XIAOHU_FIRST_LANE(asuint(v5892));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v5893, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(66u, 2047u)]; v5899 = _t.SampleLevel(_s, float2(v3253, v3261), 0.0f); }
             v5900 = v5899.x;
             v5901 = mad(asfloat(0xbe99999au), v5874, 1.0f);
@@ -5648,7 +5649,7 @@ PSOut main(PSIn inp) {
           v6074 = asuint(v6073);
           v6075 = (v6074 >> 31u);
           v6076 = (v6075 != 0u);
-          v6077 = select(v6076, HEAP_VIEW_SLOT, v6074);
+          v6077 = XIAOHU_FIRST_LANE(select(v6076, HEAP_VIEW_SLOT, v6074));
           v6078 = (v6074 << 4u);
           v6079 = select(v6076, v6078, 0u);
           v6082 = (v6079 + 192u);
@@ -5663,7 +5664,7 @@ PSOut main(PSIn inp) {
           v6093 = asuint(v6092);
           v6094 = (v6093 >> 31u);
           v6095 = (v6094 != 0u);
-          v6096 = select(v6095, HEAP_VIEW_SLOT, v6093);
+          v6096 = XIAOHU_FIRST_LANE(select(v6095, HEAP_VIEW_SLOT, v6093));
           v6097 = (v6093 << 4u);
           v6098 = select(v6095, v6097, 0u);
           v6101 = (v6098 + 1840u);
@@ -5704,7 +5705,7 @@ PSOut main(PSIn inp) {
             v6132 = asuint(v6131);
             v6133 = (v6132 >> 31u);
             v6134 = (v6133 != 0u);
-            v6135 = select(v6134, HEAP_VIEW_SLOT, v6132);
+            v6135 = XIAOHU_FIRST_LANE(select(v6134, HEAP_VIEW_SLOT, v6132));
             v6136 = (v6132 << 4u);
             v6137 = select(v6134, v6136, 0u);
             { ByteAddressBuffer _b = ResourceDescriptorHeap[min(v6135, NULL_SLOT)]; v6141 = asfloat(_b.Load4(v6137)); }
@@ -5741,7 +5742,7 @@ PSOut main(PSIn inp) {
             v6189 = (v6188 << 2u);
             v6191 = float4(asfloat(table_lists.Load(v6189)), 0.0f, 0.0f, 0.0f);
             v6192 = v6191.x;
-            v6193 = asuint(v6192);
+            v6193 = XIAOHU_FIRST_LANE(asuint(v6192));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v6193, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v6199 = _t.SampleLevel(_s, float2(v6172, v6177), 0.0f); }
             v6200 = v6199.x;
             v6201 = v6199.y;
@@ -5752,7 +5753,7 @@ PSOut main(PSIn inp) {
             v6206 = (v6205 << 2u);
             v6208 = float4(asfloat(table_lists.Load(v6206)), 0.0f, 0.0f, 0.0f);
             v6209 = v6208.x;
-            v6210 = asuint(v6209);
+            v6210 = XIAOHU_FIRST_LANE(asuint(v6209));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v6210, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v6213 = _t.SampleLevel(_s, float2(v6184, v6186), 0.0f); }
             v6214 = v6213.x;
             v6215 = v6213.y;
@@ -5763,7 +5764,7 @@ PSOut main(PSIn inp) {
             v6220 = (v6219 << 2u);
             v6222 = float4(asfloat(table_lists.Load(v6220)), 0.0f, 0.0f, 0.0f);
             v6223 = v6222.x;
-            v6224 = asuint(v6223);
+            v6224 = XIAOHU_FIRST_LANE(asuint(v6223));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v6224, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v6227 = _t.SampleLevel(_s, float2(v6172, v6177), 0.0f); }
             v6228 = v6227.x;
             v6229 = v6227.y;
@@ -5774,7 +5775,7 @@ PSOut main(PSIn inp) {
             v6234 = (v6233 << 2u);
             v6236 = float4(asfloat(table_lists.Load(v6234)), 0.0f, 0.0f, 0.0f);
             v6237 = v6236.x;
-            v6238 = asuint(v6237);
+            v6238 = XIAOHU_FIRST_LANE(asuint(v6237));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v6238, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v6241 = _t.SampleLevel(_s, float2(v6184, v6186), 0.0f); }
             v6242 = v6241.x;
             v6243 = v6241.y;
@@ -6334,7 +6335,7 @@ PSOut main(PSIn inp) {
         v6998 = asuint(v6997);
         v6999 = (v6998 >> 31u);
         v7000 = (v6999 != 0u);
-        v7001 = select(v7000, HEAP_VIEW_SLOT, v6998);
+        v7001 = XIAOHU_FIRST_LANE(select(v7000, HEAP_VIEW_SLOT, v6998));
         v7002 = (v6998 << 4u);
         v7005 = select(v7000, 0u, v6998);
         v7006 = min(v7005, 2097151u);
@@ -6361,7 +6362,7 @@ PSOut main(PSIn inp) {
         v7044 = asuint(v7043);
         v7045 = (v7044 >> 31u);
         v7046 = (v7045 != 0u);
-        v7047 = select(v7046, HEAP_VIEW_SLOT, v7044);
+        v7047 = XIAOHU_FIRST_LANE(select(v7046, HEAP_VIEW_SLOT, v7044));
         v7048 = (v7044 << 4u);
         v7049 = select(v7046, v7048, 0u);
         v7052 = (v7049 + 528u);
@@ -6416,7 +6417,7 @@ PSOut main(PSIn inp) {
           v7114 = (v7113 << 2u);
           v7116 = float4(asfloat(table_lists.Load(v7114)), 0.0f, 0.0f, 0.0f);
           v7117 = v7116.x;
-          v7118 = asuint(v7117);
+          v7118 = XIAOHU_FIRST_LANE(asuint(v7117));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v7118, NULL_SLOT)]; v7123 = _t.SampleLevel(s0, float2(v7097, v7098), 1.0f); }
           v7124 = v7123.x;
           v7125 = asuint(v7124);
@@ -6508,7 +6509,7 @@ PSOut main(PSIn inp) {
           v7217 = asuint(v7216);
           v7218 = (v7217 >> 31u);
           v7219 = (v7218 != 0u);
-          v7220 = select(v7219, HEAP_VIEW_SLOT, v7217);
+          v7220 = XIAOHU_FIRST_LANE(select(v7219, HEAP_VIEW_SLOT, v7217));
           v7221 = (v7217 << 4u);
           v7224 = select(v7219, 0u, v7217);
           v7225 = min(v7224, 2097151u);
@@ -6718,7 +6719,7 @@ PSOut main(PSIn inp) {
           v7484 = asuint(v7483);
           v7485 = (v7484 >> 31u);
           v7486 = (v7485 != 0u);
-          v7487 = select(v7486, HEAP_VIEW_SLOT, v7484);
+          v7487 = XIAOHU_FIRST_LANE(select(v7486, HEAP_VIEW_SLOT, v7484));
           v7488 = (v7484 << 4u);
           v7491 = select(v7486, 0u, v7484);
           v7492 = min(v7491, 2097151u);
@@ -6862,7 +6863,7 @@ PSOut main(PSIn inp) {
           v7668 = (v7667 << 2u);
           v7670 = float4(asfloat(table_lists.Load(v7668)), 0.0f, 0.0f, 0.0f);
           v7671 = v7670.x;
-          v7672 = asuint(v7671);
+          v7672 = XIAOHU_FIRST_LANE(asuint(v7671));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v7672, NULL_SLOT)]; v7677 = float4(_t.SampleCmpLevelZero(s1, float2(v7648, v7656), v7664), 0.0f, 0.0f, 0.0f); }
           v7678 = v7677.x;
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v7672, NULL_SLOT)]; v7679 = float4(_t.SampleCmpLevelZero(s1, float2(v7646, v7656), v7664), 0.0f, 0.0f, 0.0f); }
@@ -6896,7 +6897,7 @@ PSOut main(PSIn inp) {
           v7710 = (v7709 << 2u);
           v7712 = float4(asfloat(table_lists.Load(v7710)), 0.0f, 0.0f, 0.0f);
           v7713 = v7712.x;
-          v7714 = asuint(v7713);
+          v7714 = XIAOHU_FIRST_LANE(asuint(v7713));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v7714, NULL_SLOT)]; v7719 = _t.SampleLevel(s0, float2(v7097, v7098), 1.0f); }
           v7720 = v7719.x;
           v7721 = asuint(v7720);
@@ -6969,7 +6970,7 @@ PSOut main(PSIn inp) {
           v7789 = asuint(v7788);
           v7790 = (v7789 >> 31u);
           v7791 = (v7790 != 0u);
-          v7792 = select(v7791, HEAP_VIEW_SLOT, v7789);
+          v7792 = XIAOHU_FIRST_LANE(select(v7791, HEAP_VIEW_SLOT, v7789));
           v7793 = (v7789 << 4u);
           v7796 = select(v7791, 0u, v7789);
           v7797 = min(v7796, 2097151u);
@@ -6999,7 +7000,7 @@ PSOut main(PSIn inp) {
             v7823 = asuint(v7822);
             v7824 = (v7823 >> 31u);
             v7825 = (v7824 != 0u);
-            v7826 = select(v7825, HEAP_VIEW_SLOT, v7823);
+            v7826 = XIAOHU_FIRST_LANE(select(v7825, HEAP_VIEW_SLOT, v7823));
             v7827 = (v7823 << 4u);
             v7828 = select(v7825, v7827, 0u);
             v7831 = (v7828 + 480u);
@@ -7032,7 +7033,7 @@ PSOut main(PSIn inp) {
           v7895 = asuint(v7894);
           v7896 = (v7895 >> 31u);
           v7897 = (v7896 != 0u);
-          v7898 = select(v7897, HEAP_VIEW_SLOT, v7895);
+          v7898 = XIAOHU_FIRST_LANE(select(v7897, HEAP_VIEW_SLOT, v7895));
           v7899 = (v7895 << 4u);
           v7900 = select(v7897, v7899, 0u);
           v7903 = (v7900 + 192u);
@@ -7043,7 +7044,7 @@ PSOut main(PSIn inp) {
           v7909 = (v7908 << 2u);
           v7911 = float4(asfloat(table_lists.Load(v7909)), 0.0f, 0.0f, 0.0f);
           v7912 = v7911.x;
-          v7913 = asuint(v7912);
+          v7913 = XIAOHU_FIRST_LANE(asuint(v7912));
           { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v7913, NULL_SLOT)]; v7918 = _t.SampleLevel(s0, float3(v7887, v7888, 0.0f), 0.0f); }
           v7919 = v7918.x;
           v7920 = v7918.y;
@@ -7087,7 +7088,7 @@ PSOut main(PSIn inp) {
           v7959 = asuint(v7958);
           v7960 = (v7959 >> 31u);
           v7961 = (v7960 != 0u);
-          v7962 = select(v7961, HEAP_VIEW_SLOT, v7959);
+          v7962 = XIAOHU_FIRST_LANE(select(v7961, HEAP_VIEW_SLOT, v7959));
           v7963 = (v7959 << 4u);
           v7966 = select(v7961, 0u, v7959);
           v7967 = min(v7966, 2097151u);
@@ -7111,7 +7112,7 @@ PSOut main(PSIn inp) {
           v7990 = (v7989 << 2u);
           v7992 = float4(asfloat(table_lists.Load(v7990)), 0.0f, 0.0f, 0.0f);
           v7993 = v7992.x;
-          v7994 = asuint(v7993);
+          v7994 = XIAOHU_FIRST_LANE(asuint(v7993));
           { Texture1D<float4> _t = ResourceDescriptorHeap[min(v7994, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v8000 = _t.SampleLevel(_s, v7987, 0.0f); }
           v8001 = v8000.x;
           v8003 = v8000.y;
@@ -7124,7 +7125,7 @@ PSOut main(PSIn inp) {
           v8013 = asuint(v8012);
           v8014 = (v8013 >> 31u);
           v8015 = (v8014 != 0u);
-          v8016 = select(v8015, HEAP_VIEW_SLOT, v8013);
+          v8016 = XIAOHU_FIRST_LANE(select(v8015, HEAP_VIEW_SLOT, v8013));
           v8017 = (v8013 << 4u);
           v8020 = select(v8015, 0u, v8013);
           v8021 = min(v8020, 2097151u);
@@ -7152,7 +7153,7 @@ PSOut main(PSIn inp) {
           v8064 = asuint(v8063);
           v8065 = (v8064 >> 31u);
           v8066 = (v8065 != 0u);
-          v8067 = select(v8066, HEAP_VIEW_SLOT, v8064);
+          v8067 = XIAOHU_FIRST_LANE(select(v8066, HEAP_VIEW_SLOT, v8064));
           v8068 = (v8064 << 4u);
           v8071 = select(v8066, 0u, v8064);
           v8072 = min(v8071, 2097151u);
@@ -7433,7 +7434,7 @@ PSOut main(PSIn inp) {
           v8625 = (v8624 << 2u);
           v8627 = float4(asfloat(table_lists.Load(v8625)), 0.0f, 0.0f, 0.0f);
           v8628 = v8627.x;
-          v8629 = asuint(v8628);
+          v8629 = XIAOHU_FIRST_LANE(asuint(v8628));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v8629, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v8632 = _t.SampleLevel(_s, float2(v8622, 1.0f), 0.0f); }
           v8633 = v8632.x;
           v8635 = v8632.y;
@@ -7738,7 +7739,7 @@ PSOut main(PSIn inp) {
         v9242 = (v9241 << 2u);
         v9244 = float4(asfloat(table_lists.Load(v9242)), 0.0f, 0.0f, 0.0f);
         v9245 = v9244.x;
-        v9246 = asuint(v9245);
+        v9246 = XIAOHU_FIRST_LANE(asuint(v9245));
         { Buffer<float4> _tb = ResourceDescriptorHeap[min(v9246, NULL_SLOT)]; v9250 = _tb.Load(1024u); }
         v9251 = v9250.x;
         v9252 = asuint(v9251);
@@ -7807,7 +7808,7 @@ PSOut main(PSIn inp) {
           v9332 = (v9331 << 2u);
           v9334 = float4(asfloat(table_lists.Load(v9332)), 0.0f, 0.0f, 0.0f);
           v9335 = v9334.x;
-          v9336 = asuint(v9335);
+          v9336 = XIAOHU_FIRST_LANE(asuint(v9335));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v9336, NULL_SLOT)]; v9339 = _t.Load(int3(int(v9324), int(v9329), 0)); }
           v9340 = v9339.y;
           v9341 = asuint(v9340);
@@ -7834,7 +7835,7 @@ PSOut main(PSIn inp) {
           v9369 = asuint(v9368);
           v9370 = (v9369 >> 31u);
           v9371 = (v9370 != 0u);
-          v9372 = select(v9371, HEAP_VIEW_SLOT, v9369);
+          v9372 = XIAOHU_FIRST_LANE(select(v9371, HEAP_VIEW_SLOT, v9369));
           v9373 = (v9369 << 4u);
           v9376 = select(v9371, 0u, v9369);
           v9377 = min(v9376, 2097151u);
@@ -7889,7 +7890,7 @@ PSOut main(PSIn inp) {
           v9435 = (v9434 << 2u);
           v9437 = float4(asfloat(table_lists.Load(v9435)), 0.0f, 0.0f, 0.0f);
           v9438 = v9437.x;
-          v9439 = asuint(v9438);
+          v9439 = XIAOHU_FIRST_LANE(asuint(v9438));
           v9442 = min(v9427, 134217727u);
           { Buffer<float4> _tb = ResourceDescriptorHeap[min(v9439, NULL_SLOT)]; v9443 = _tb.Load(v9442); }
           v9444 = v9443.x;
@@ -8025,7 +8026,7 @@ PSOut main(PSIn inp) {
             v9736 = asuint(v9735);
             v9737 = (v9736 >> 31u);
             v9738 = (v9737 != 0u);
-            v9739 = select(v9738, HEAP_VIEW_SLOT, v9736);
+            v9739 = XIAOHU_FIRST_LANE(select(v9738, HEAP_VIEW_SLOT, v9736));
             v9740 = (v9736 << 4u);
             v9743 = select(v9738, 0u, v9736);
             v9744 = min(v9743, 2097151u);
@@ -8042,7 +8043,7 @@ PSOut main(PSIn inp) {
             v10183 = asuint(v10182);
             v10184 = (v10183 >> 31u);
             v10185 = (v10184 != 0u);
-            v10186 = select(v10185, HEAP_VIEW_SLOT, v10183);
+            v10186 = XIAOHU_FIRST_LANE(select(v10185, HEAP_VIEW_SLOT, v10183));
             v10187 = (v10183 << 4u);
             v10190 = select(v10185, 0u, v10183);
             v10191 = min(v10190, 2097151u);
@@ -8066,13 +8067,13 @@ PSOut main(PSIn inp) {
             v11028 = f16tof32(v11024);
             v11086 = float4(asfloat(table_lists.Load(v9597)), 0.0f, 0.0f, 0.0f);
             v11087 = v11086.x;
-            v11088 = asuint(v11087);
+            v11088 = XIAOHU_FIRST_LANE(asuint(v11087));
             v13547 = float4(asfloat(table_lists.Load(v9609)), 0.0f, 0.0f, 0.0f);
             v13548 = v13547.x;
             v13549 = asuint(v13548);
             v13550 = (v13549 >> 31u);
             v13551 = (v13550 != 0u);
-            v13552 = select(v13551, HEAP_VIEW_SLOT, v13549);
+            v13552 = XIAOHU_FIRST_LANE(select(v13551, HEAP_VIEW_SLOT, v13549));
             v13553 = (v13549 << 4u);
             v13556 = select(v13551, 0u, v13549);
             v13557 = min(v13556, 2097151u);
@@ -8089,7 +8090,7 @@ PSOut main(PSIn inp) {
             v14066 = asuint(v14065);
             v14067 = (v14066 >> 31u);
             v14068 = (v14067 != 0u);
-            v14069 = select(v14068, HEAP_VIEW_SLOT, v14066);
+            v14069 = XIAOHU_FIRST_LANE(select(v14068, HEAP_VIEW_SLOT, v14066));
             v14070 = (v14066 << 4u);
             v14073 = select(v14068, 0u, v14066);
             v14074 = min(v14073, 2097151u);
@@ -8572,7 +8573,7 @@ PSOut main(PSIn inp) {
                           v10823 = mad(v10640, v10820, v10821);
                           v10824 = (-0.0f - v10780);
                           v10825 = mad(v10774, v10816, v10824);
-                          v10826 = (v10790 >> 5u);
+                          v10826 = XIAOHU_FIRST_LANE((v10790 >> 5u));
                           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v10826, TITLE_LIMIT)]; v10831 = float4(_t.SampleCmpLevelZero(s1, float2(v10822, v10823), v10825), 0.0f, 0.0f, 0.0f); }
                           v10832 = v10831.x;
                           v10833 = asuint(v10832);
@@ -8817,7 +8818,7 @@ PSOut main(PSIn inp) {
                           v10621 = mad(v10616, v10610, 0.5f);
                           v10622 = mad(v10616, v10614, 0.5f);
                           v10623 = float(v10620);
-                          v10624 = (v10489 >> 5u);
+                          v10624 = XIAOHU_FIRST_LANE((v10489 >> 5u));
                           { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v10624, TITLE_LIMIT)]; v10629 = float4(_t.SampleCmpLevelZero(s1, float3(v10621, v10622, v10623), v10618), 0.0f, 0.0f, 0.0f); }
                           v10630 = v10629.x;
                           v10631 = asuint(v10630);
@@ -9211,7 +9212,7 @@ PSOut main(PSIn inp) {
                             v13929 = (-0.0f - v13914);
                             v13930 = mad(v13929, v13923, 0.5f);
                             v13931 = mad(v13895, v13928, 0.5f);
-                            v13932 = (v13893 >> 5u);
+                            v13932 = XIAOHU_FIRST_LANE((v13893 >> 5u));
                             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v13932, TITLE_LIMIT)]; v13937 = _t.SampleLevel(s2, float2(v13931, v13930), 0.0f); }
                             v13938 = v13937.x;
                             v13939 = asuint(v13938);
@@ -9264,7 +9265,7 @@ PSOut main(PSIn inp) {
                             v13999 = (-0.0f - v13990);
                             v14000 = asfloat(v11017);
                             v14001 = mad(v13999, v14000, v11012);
-                            v14002 = (v13958 >> 5u);
+                            v14002 = XIAOHU_FIRST_LANE((v13958 >> 5u));
                             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v14002, TITLE_LIMIT)]; v14007 = _t.SampleLevel(s3, float2(v13995, v13997), v13994); }
                             v14008 = v14007.x;
                             v14009 = asuint(v14008);
@@ -9905,7 +9906,7 @@ PSOut main(PSIn inp) {
                                   v13354 = mad(v13350, v13348, 0.5f);
                                   v13355 = (-0.0f - v13353);
                                   v13356 = mad(v13355, v13348, 0.5f);
-                                  v13357 = (v13341 >> 5u);
+                                  v13357 = XIAOHU_FIRST_LANE((v13341 >> 5u));
                                   { Texture2D<float4> _t = ResourceDescriptorHeap[min(v13357, TITLE_LIMIT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v13362 = _t.SampleLevel(_s, float2(v13354, v13356), 0.0f); }
                                   v13363 = v13362.x;
                                   v13364 = asuint(v13363);
@@ -9943,7 +9944,7 @@ PSOut main(PSIn inp) {
                                   v13401 = select(min(abs(v13392), abs(v13390)) < asfloat(0x00800000u), 0.0f, (v13392) * (v13390));
                                   v13402 = saturate(v13401);
                                   v13407 = select(abs(v13402) < asfloat(0x00800000u), 0.0f, (v13402) * (v11041));
-                                  v13408 = (v13376 >> 5u);
+                                  v13408 = XIAOHU_FIRST_LANE((v13376 >> 5u));
                                   { Texture2D<float4> _t = ResourceDescriptorHeap[min(v13408, TITLE_LIMIT)]; v13413 = _t.SampleLevel(s3, float2(v13385, v13387), v13407); }
                                   v13414 = v13413.x;
                                   v13415 = asuint(v13414);
@@ -10316,7 +10317,7 @@ PSOut main(PSIn inp) {
                                 v12048 = (v12047 + asfloat(0x3fc00000u));
                                 v12049 = (v12039 * v12041);
                                 v12050 = (v12049 + asfloat(0x3fc00000u));
-                                v12051 = (v12001 >> 5u);
+                                v12051 = XIAOHU_FIRST_LANE((v12001 >> 5u));
                                 v12054 = (v12048 * 2.0f);
                                 v12055 = (v12054 - asfloat(0x40400000u));
                                 v12056 = (v12050 * 2.0f);
@@ -10449,7 +10450,7 @@ PSOut main(PSIn inp) {
                                 v12209 = (v12208 + asfloat(0x3fc00000u));
                                 v12210 = (v12159 * v12205);
                                 v12211 = (v12210 + asfloat(0x3fc00000u));
-                                v12212 = (v12172 >> 5u);
+                                v12212 = XIAOHU_FIRST_LANE((v12172 >> 5u));
                                 v12217 = (v12209 * 2.0f);
                                 v12218 = (v12217 - asfloat(0x40400000u));
                                 v12219 = (v12211 * 2.0f);
@@ -10795,7 +10796,7 @@ PSOut main(PSIn inp) {
                               v11322 = (v11321 + asfloat(0x3fc00000u));
                               v11323 = (v11313 * v11315);
                               v11324 = (v11323 + asfloat(0x3fc00000u));
-                              v11325 = (v11275 >> 5u);
+                              v11325 = XIAOHU_FIRST_LANE((v11275 >> 5u));
                               v11328 = (v11322 * 2.0f);
                               v11329 = (v11328 - asfloat(0x40400000u));
                               v11330 = (v11324 * 2.0f);
@@ -10919,7 +10920,7 @@ PSOut main(PSIn inp) {
                               v11459 = (v11458 + asfloat(0x3fc00000u));
                               v11460 = (v11428 * v11455);
                               v11461 = (v11460 + asfloat(0x3fc00000u));
-                              v11462 = (v11374 >> 5u);
+                              v11462 = XIAOHU_FIRST_LANE((v11374 >> 5u));
                               v11467 = (v11459 * 2.0f);
                               v11468 = (v11467 - asfloat(0x40400000u));
                               v11469 = (v11461 * 2.0f);
@@ -11797,7 +11798,7 @@ PSOut main(PSIn inp) {
           v15029 = (v15028 << 2u);
           v15031 = float4(asfloat(table_lists.Load(v15029)), 0.0f, 0.0f, 0.0f);
           v15032 = v15031.x;
-          v15033 = asuint(v15032);
+          v15033 = XIAOHU_FIRST_LANE(asuint(v15032));
           { Texture2D<float4> _t = ResourceDescriptorHeap[min(v15033, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(64u, 2047u)]; v15039 = _t.SampleLevel(_s, float2(v15020, v6914), 0.0f); }
           v15040 = v15039.x;
           v15041 = v15039.y;
@@ -11814,7 +11815,7 @@ PSOut main(PSIn inp) {
           v15063 = asuint(v15062);
           v15064 = (v15063 >> 31u);
           v15065 = (v15064 != 0u);
-          v15066 = select(v15065, HEAP_VIEW_SLOT, v15063);
+          v15066 = XIAOHU_FIRST_LANE(select(v15065, HEAP_VIEW_SLOT, v15063));
           v15067 = (v15063 << 4u);
           v15070 = select(v15065, 0u, v15063);
           v15071 = min(v15070, 2097151u);
@@ -11865,7 +11866,7 @@ PSOut main(PSIn inp) {
             v15173 = asuint(v15172);
             v15174 = (v15173 >> 31u);
             v15175 = (v15174 != 0u);
-            v15176 = select(v15175, HEAP_VIEW_SLOT, v15173);
+            v15176 = XIAOHU_FIRST_LANE(select(v15175, HEAP_VIEW_SLOT, v15173));
             v15177 = (v15173 << 4u);
             v15180 = select(v15175, 0u, v15173);
             v15181 = min(v15180, 2097151u);
@@ -11892,7 +11893,7 @@ PSOut main(PSIn inp) {
             v15220 = (v15219 << 2u);
             v15222 = float4(asfloat(table_lists.Load(v15220)), 0.0f, 0.0f, 0.0f);
             v15223 = v15222.x;
-            v15224 = asuint(v15223);
+            v15224 = XIAOHU_FIRST_LANE(asuint(v15223));
             { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v15224, NULL_SLOT)]; v15229 = _t.SampleLevel(s0, float3(v15216, v15217, 0.0f), 0.0f); }
             v15230 = v15229.x;
             v15231 = v15229.y;
@@ -12018,7 +12019,7 @@ PSOut main(PSIn inp) {
             v15392 = (v15391 << 2u);
             v15394 = float4(asfloat(table_lists.Load(v15392)), 0.0f, 0.0f, 0.0f);
             v15395 = v15394.x;
-            v15396 = asuint(v15395);
+            v15396 = XIAOHU_FIRST_LANE(asuint(v15395));
             { Texture3D<float4> _t = ResourceDescriptorHeap[min(v15396, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v15402 = _t.SampleLevel(_s, float3(v15102, v15149, v15116), 0.0f); }
             v15403 = v15402.x;
             v15405 = v15402.y;
@@ -12028,7 +12029,7 @@ PSOut main(PSIn inp) {
             v15411 = (v15410 << 2u);
             v15413 = float4(asfloat(table_lists.Load(v15411)), 0.0f, 0.0f, 0.0f);
             v15414 = v15413.x;
-            v15415 = asuint(v15414);
+            v15415 = XIAOHU_FIRST_LANE(asuint(v15414));
             { Texture3D<float4> _t = ResourceDescriptorHeap[min(v15415, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v15418 = _t.SampleLevel(_s, float3(v15102, v15149, v15116), 0.0f); }
             v15419 = v15418.x;
             v15420 = v15418.y;
@@ -12041,7 +12042,7 @@ PSOut main(PSIn inp) {
             v15428 = asuint(v15427);
             v15429 = (v15428 >> 31u);
             v15430 = (v15429 != 0u);
-            v15431 = select(v15430, HEAP_VIEW_SLOT, v15428);
+            v15431 = XIAOHU_FIRST_LANE(select(v15430, HEAP_VIEW_SLOT, v15428));
             v15432 = (v15428 << 4u);
             v15435 = select(v15430, 0u, v15428);
             v15436 = min(v15435, 2097151u);
@@ -12208,7 +12209,7 @@ PSOut main(PSIn inp) {
             v15696 = (v15695 << 2u);
             v15698 = float4(asfloat(table_lists.Load(v15696)), 0.0f, 0.0f, 0.0f);
             v15699 = v15698.x;
-            v15700 = asuint(v15699);
+            v15700 = XIAOHU_FIRST_LANE(asuint(v15699));
             { Texture2DArray<float4> _t = ResourceDescriptorHeap[min(v15700, NULL_SLOT)]; v15703 = _t.Load(int4(int(v15692), int(v15693), 0, 0)); }
             v15704 = v15703.x;
             v15705 = abs(v6040);
@@ -12684,7 +12685,7 @@ PSOut main(PSIn inp) {
                 v16492 = (v16490 || v16489);
                 v16498 = float4(asfloat(table_lists.Load(v16424)), 0.0f, 0.0f, 0.0f);
                 v16499 = v16498.x;
-                v16500 = asuint(v16499);
+                v16500 = XIAOHU_FIRST_LANE(asuint(v16499));
                 v16514 = (1.0f / v16321);
                 v16518 = (1.0f / v16322);
                 v16522 = select(abs(v16406) < asfloat(0x00800000u), 0.0f, (v16406) * (v16514));
@@ -12696,7 +12697,7 @@ PSOut main(PSIn inp) {
                 v16533 = asuint(v16532);
                 v16534 = (v16533 >> 31u);
                 v16535 = (v16534 != 0u);
-                v16536 = select(v16535, HEAP_VIEW_SLOT, v16533);
+                v16536 = XIAOHU_FIRST_LANE(select(v16535, HEAP_VIEW_SLOT, v16533));
                 v16537 = (v16533 << 4u);
                 v16540 = select(v16535, 0u, v16533);
                 v16541 = min(v16540, 2097151u);
@@ -12740,9 +12741,9 @@ PSOut main(PSIn inp) {
                 v16718 = float(v16577);
                 v16757 = float4(asfloat(table_lists.Load(v16461)), 0.0f, 0.0f, 0.0f);
                 v16758 = v16757.x;
-                v16759 = asuint(v16758);
+                v16759 = XIAOHU_FIRST_LANE(asuint(v16758));
                 v16771 = (v16568 << 5u);
-                v16772 = (v16771 >> 5u);
+                v16772 = XIAOHU_FIRST_LANE((v16771 >> 5u));
                 v16473 = 0u;
                 v16474 = 0u;
                 v16475 = 0u;
@@ -13139,7 +13140,7 @@ PSOut main(PSIn inp) {
               v17135 = (v17134 << 2u);
               v17137 = float4(asfloat(table_lists.Load(v17135)), 0.0f, 0.0f, 0.0f);
               v17138 = v17137.x;
-              v17139 = asuint(v17138);
+              v17139 = XIAOHU_FIRST_LANE(asuint(v17138));
               { Texture2D<float4> _t = ResourceDescriptorHeap[min(v17139, NULL_SLOT)]; v17144 = _t.SampleLevel(s5, float2(v15102, v15149), 0.0f); }
               v17145 = v17144.x;
               v17146 = asuint(v17145);
@@ -13155,7 +13156,7 @@ PSOut main(PSIn inp) {
               v17157 = asuint(v17156);
               v17158 = (v17157 >> 31u);
               v17159 = (v17158 != 0u);
-              v17160 = select(v17159, HEAP_VIEW_SLOT, v17157);
+              v17160 = XIAOHU_FIRST_LANE(select(v17159, HEAP_VIEW_SLOT, v17157));
               v17161 = (v17157 << 4u);
               v17164 = select(v17159, 0u, v17157);
               v17165 = min(v17164, 2097151u);
@@ -13273,7 +13274,7 @@ PSOut main(PSIn inp) {
               v17353 = asuint(v17352);
               v17354 = (v17353 >> 31u);
               v17355 = (v17354 != 0u);
-              v17356 = select(v17355, HEAP_VIEW_SLOT, v17353);
+              v17356 = XIAOHU_FIRST_LANE(select(v17355, HEAP_VIEW_SLOT, v17353));
               v17357 = (v17353 << 4u);
               v17360 = select(v17355, 0u, v17353);
               v17361 = min(v17360, 2097151u);
@@ -13326,7 +13327,7 @@ PSOut main(PSIn inp) {
               v17402 = asuint(v17401);
               v17403 = (v17402 >> 31u);
               v17404 = (v17403 != 0u);
-              v17405 = select(v17404, HEAP_VIEW_SLOT, v17402);
+              v17405 = XIAOHU_FIRST_LANE(select(v17404, HEAP_VIEW_SLOT, v17402));
               v17406 = (v17402 << 4u);
               v17409 = select(v17404, 0u, v17402);
               v17410 = min(v17409, 2097151u);
@@ -13538,7 +13539,7 @@ PSOut main(PSIn inp) {
             v17800 = (v17799 << 2u);
             v17802 = float4(asfloat(table_lists.Load(v17800)), 0.0f, 0.0f, 0.0f);
             v17803 = v17802.x;
-            v17804 = asuint(v17803);
+            v17804 = XIAOHU_FIRST_LANE(asuint(v17803));
             { Texture2D<float4> _t = ResourceDescriptorHeap[min(v17804, NULL_SLOT)]; v17809 = _t.SampleLevel(s5, float2(v17763, v17765), 0.0f); }
             v17810 = v17809.x;
             v17811 = asuint(v17810);
@@ -13683,7 +13684,7 @@ PSOut main(PSIn inp) {
             v18034 = (v18033 << 2u);
             v18036 = float4(asfloat(table_lists.Load(v18034)), 0.0f, 0.0f, 0.0f);
             v18037 = v18036.x;
-            v18038 = asuint(v18037);
+            v18038 = XIAOHU_FIRST_LANE(asuint(v18037));
             { Texture3D<float4> _t = ResourceDescriptorHeap[min(v18038, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(64u, 2047u)]; v18041 = _t.SampleLevel(_s, float3(v18017, v18014, v17866), 0.0f); }
             v18042 = v18041.x;
             v18043 = asuint(v18042);
@@ -13699,7 +13700,7 @@ PSOut main(PSIn inp) {
             v18053 = (v18052 << 2u);
             v18055 = float4(asfloat(table_lists.Load(v18053)), 0.0f, 0.0f, 0.0f);
             v18056 = v18055.x;
-            v18057 = asuint(v18056);
+            v18057 = XIAOHU_FIRST_LANE(asuint(v18056));
             { Texture3D<float4> _t = ResourceDescriptorHeap[min(v18057, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(64u, 2047u)]; v18060 = _t.SampleLevel(_s, float3(v18017, v18014, v17866), 0.0f); }
             v18061 = v18060.x;
             v18062 = asuint(v18061);
@@ -13879,7 +13880,7 @@ PSOut main(PSIn inp) {
               v18334 = (v18333 << 2u);
               v18336 = float4(asfloat(table_lists.Load(v18334)), 0.0f, 0.0f, 0.0f);
               v18337 = v18336.x;
-              v18338 = asuint(v18337);
+              v18338 = XIAOHU_FIRST_LANE(asuint(v18337));
               { Texture2D<float4> _t = ResourceDescriptorHeap[min(v18338, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v18344 = _t.SampleLevel(_s, float2(v17763, v17765), 0.0f); }
               v18345 = v18344.x;
               v18347 = v18344.y;
@@ -13892,7 +13893,7 @@ PSOut main(PSIn inp) {
               v18357 = asuint(v18356);
               v18358 = (v18357 >> 31u);
               v18359 = (v18358 != 0u);
-              v18360 = select(v18359, HEAP_VIEW_SLOT, v18357);
+              v18360 = XIAOHU_FIRST_LANE(select(v18359, HEAP_VIEW_SLOT, v18357));
               v18361 = (v18357 << 4u);
               v18364 = select(v18359, 0u, v18357);
               v18365 = min(v18364, 2097151u);
@@ -13911,7 +13912,7 @@ PSOut main(PSIn inp) {
               v18381 = (v18380 << 2u);
               v18383 = float4(asfloat(table_lists.Load(v18381)), 0.0f, 0.0f, 0.0f);
               v18384 = v18383.x;
-              v18385 = asuint(v18384);
+              v18385 = XIAOHU_FIRST_LANE(asuint(v18384));
               { Texture2D<float4> _t = ResourceDescriptorHeap[min(v18385, NULL_SLOT)]; SamplerState _s = SamplerDescriptorHeap[min(65u, 2047u)]; v18388 = _t.SampleLevel(_s, float2(v17763, v17765), 0.0f); }
               v18389 = v18388.x;
               v18390 = v18388.y;
@@ -13963,7 +13964,7 @@ PSOut main(PSIn inp) {
             v18452 = asuint(v18451);
             v18453 = (v18452 >> 31u);
             v18454 = (v18453 != 0u);
-            v18455 = select(v18454, HEAP_VIEW_SLOT, v18452);
+            v18455 = XIAOHU_FIRST_LANE(select(v18454, HEAP_VIEW_SLOT, v18452));
             v18456 = (v18452 << 4u);
             v18457 = select(v18454, v18456, 0u);
             v18460 = (v18457 + 2944u);
@@ -14004,7 +14005,7 @@ PSOut main(PSIn inp) {
               v18488 = asuint(v18487);
               v18489 = (v18488 >> 31u);
               v18490 = (v18489 != 0u);
-              v18491 = select(v18490, HEAP_VIEW_SLOT, v18488);
+              v18491 = XIAOHU_FIRST_LANE(select(v18490, HEAP_VIEW_SLOT, v18488));
               v18492 = (v18488 << 4u);
               v18495 = select(v18490, 0u, v18488);
               v18496 = min(v18495, 2097151u);
@@ -14061,7 +14062,7 @@ PSOut main(PSIn inp) {
                 v18547 = (v18546 << 2u);
                 v18549 = float4(asfloat(table_lists.Load(v18547)), 0.0f, 0.0f, 0.0f);
                 v18550 = v18549.x;
-                v18551 = asuint(v18550);
+                v18551 = XIAOHU_FIRST_LANE(asuint(v18550));
                 { Texture2D<uint4> _t = ResourceDescriptorHeap[min(v18551, NULL_SLOT)]; v18554 = _t.Load(int3(int(v18541), int(v18544), 0)); }
                 v18555 = v18554.x;
                 v18556 = select(v2721, v18555, v18443);
@@ -14070,7 +14071,7 @@ PSOut main(PSIn inp) {
                 v18559 = (v18558 << 2u);
                 v18561 = float4(asfloat(table_lists.Load(v18559)), 0.0f, 0.0f, 0.0f);
                 v18562 = v18561.x;
-                v18563 = asuint(v18562);
+                v18563 = XIAOHU_FIRST_LANE(asuint(v18562));
                 { Texture2D<uint4> _t = ResourceDescriptorHeap[min(v18563, NULL_SLOT)]; v18566 = _t.Load(int3(int(v18541), int(v18544), 0)); }
                 v18567 = v18566.x;
                 v18568 = select(v2721, v18567, v17739);
@@ -14220,7 +14221,7 @@ PSOut main(PSIn inp) {
             v18763 = asuint(v18762);
             v18764 = (v18763 >> 31u);
             v18765 = (v18764 != 0u);
-            v18766 = select(v18765, HEAP_VIEW_SLOT, v18763);
+            v18766 = XIAOHU_FIRST_LANE(select(v18765, HEAP_VIEW_SLOT, v18763));
             v18767 = (v18763 << 4u);
             v18770 = select(v18765, 0u, v18763);
             v18771 = min(v18770, 2097151u);

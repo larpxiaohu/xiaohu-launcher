@@ -120,47 +120,68 @@ fn desc1(output: &IDXGIOutput) -> Option<DXGI_OUTPUT_DESC1> {
     unsafe { output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok() }
 }
 
-/// Selects the first display currently in HDR10, otherwise the first available display.
-pub(crate) fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
-    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+/// One display of the system, as far as [`pick_output`] looks at it.
+#[derive(Clone, Copy)]
+struct Shown {
+    /// Its `HMONITOR` as a number.
+    monitor: isize,
+    hdr: bool,
+    /// It hangs on the card we draw with.
+    own: bool,
 }
 
-/// Queries the primary output's `DXGI_OUTPUT_DESC1`, checking the selected
-/// rendering adapter first and falling back to scanning outputs across all
-/// DXGI adapters (preferring an HDR10 output) when the rendering GPU has no
-/// direct display attached (e.g. hybrid iGPU+dGPU laptops or monitor on iGPU).
+/// The display the game shows on: the one its window is on (`window`, an `HMONITOR` as a
+/// number, 0 if not known). Without a match, as when Windows has just made its displays
+/// anew: the first of our card, else the first in HDR10, else the first.
+fn pick_output(all: &[Shown], window: isize) -> Option<usize> {
+    all.iter()
+        .position(|d| window != 0 && d.monitor == window)
+        .or_else(|| all.iter().position(|d| d.own))
+        .or_else(|| all.iter().position(|d| d.hdr))
+        .or((!all.is_empty()).then_some(0))
+}
+
+/// `DXGI_OUTPUT_DESC1` of the display the game shows on ([`pick_output`]), whichever
+/// adapter it hangs on: with two monitors the first one may be in HDR and the game's
+/// not, and a laptop's own screen often hangs on the processor's graphics.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     // SAFETY: DXGI calls on interfaces we own.
     unsafe {
-        let own = crate::dxgi::hardware_adapter().map(|(adapter, _, _)| adapter.EnumOutputs(0));
-        if let Some(Ok(output)) = &own
-            && let Some(d) = desc1(output)
-        {
-            return Some(d);
-        }
+        let own = crate::dxgi::hardware_adapter_with_luid().map(|(_, _, _, luid)| luid);
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let mut all = Vec::new();
         for a in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(a) else {
                 break;
             };
+            let ours = own.is_some() && adapter.GetDesc1().ok().map(|d| d.AdapterLuid) == own;
             for o in 0.. {
                 let Ok(output) = adapter.EnumOutputs(o) else {
                     break;
                 };
-                all.extend(desc1(&output));
+                if let Some(d) = desc1(&output) {
+                    let shown = Shown {
+                        monitor: d.Monitor.0 as isize,
+                        hdr: d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                        own: ours,
+                    };
+                    all.push((shown, d));
+                }
             }
         }
-        let picked = pick_output(&all, |d| {
-            d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-        })?;
-        if own.is_some() {
-            tracing::info!(
-                displays = all.len(),
-                "HDR: rendering adapter has no direct display; queried outputs across all DXGI adapters"
-            );
-        }
-        Some(all[picked])
+        let window = crate::host::shown_monitor();
+        let displays: Vec<Shown> = all.iter().map(|(shown, _)| *shown).collect();
+        let picked = pick_output(&displays, window)?;
+        tracing::info!(
+            displays = displays.len(),
+            in_hdr = displays.iter().filter(|d| d.hdr).count(),
+            picked,
+            hdr = displays[picked].hdr,
+            on_our_card = displays[picked].own,
+            the_windows = window != 0 && displays[picked].monitor == window,
+            "HDR: the display asked for its light"
+        );
+        Some(all[picked].1)
     }
 }
 
@@ -227,7 +248,7 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 
 #[cfg(test)]
 mod tests {
-    use super::{first_set_in, max_nits_of, paper_white_of, pick_output};
+    use super::{Shown, first_set_in, max_nits_of, paper_white_of, pick_output};
 
     #[test]
     fn the_xiaohu_name_decides_over_older_aliases() {
@@ -277,10 +298,22 @@ mod tests {
     }
 
     #[test]
-    fn hdr_multi_adapter_output_pick_prefers_hdr_display() {
-        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
-        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
-        assert_eq!(pick_output(&[true, false], |&h| h), Some(0));
-        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    fn the_display_asked_is_the_one_the_window_is_on() {
+        let d = |monitor, hdr, own| Shown { monitor, hdr, own };
+        // Two monitors on one card, the first in HDR, the game on the second, and the
+        // other way round: the first one was asked in both cases.
+        let two = [d(11, true, true), d(12, false, true)];
+        assert_eq!(pick_output(&two, 12), Some(1));
+        assert_eq!(pick_output(&two, 11), Some(0));
+        // A laptop's own screen on the processor's graphics, a television on the card.
+        let laptop = [d(21, false, false), d(22, true, true)];
+        assert_eq!(pick_output(&laptop, 21), Some(0));
+        // No window's display known, or one that is not listed: our card's first, else
+        // one in HDR, else the first.
+        assert_eq!(pick_output(&laptop, 0), Some(1));
+        assert_eq!(pick_output(&laptop, 99), Some(1));
+        assert_eq!(pick_output(&[d(1, false, false), d(2, true, false)], 0), Some(1));
+        assert_eq!(pick_output(&[d(1, false, false), d(2, false, false)], 0), Some(0));
+        assert_eq!(pick_output(&[], 11), None);
     }
 }

@@ -13,10 +13,14 @@
 //! - Monitors whether the active `IAudioClient` consumes queued frames and logs
 //!   a clear warning if it stalls for more than 1.5 seconds (always ON).
 //! - Automatically switches a stalled endpoint (> 2.5 s with zero consumption)
-//!   to an internal clock-paced null sink so the game never freezes
+//!   to an internal clock-paced null sink so the game never freezes. A spatial
+//!   stream that is asked for sound while the title's own thread stands is no
+//!   stalled endpoint, and one that had worked is taken back when it plays again
 //!   (`XIAOHU_AUDIO_FALLBACK` / `VICTORY_AUDIO_FALLBACK`: default `on`; `0`/`off`
 //!   disables the fallback while keeping stall detection; `null` forces the null
 //!   sink immediately).
+//! - Counts the periods in which the title gave a working spatial stream no
+//!   sound, and says so with the cause (always on, one line in 30 s at most).
 //! - Test-only simulation switch `XIAOHU_AUDIO_STALL_TEST=1` (default OFF):
 //!   simulates a dead, non-consuming WASAPI endpoint for bench reproduction.
 #![allow(non_snake_case)]
@@ -27,8 +31,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -1659,6 +1663,376 @@ extern "system" fn clk_get_characteristics(this: *mut AudioClockProxy, out: *mut
 // ISpatialAudioClient / ISpatialAudioObjectRenderStream / NullSpatialObject
 // ============================================================================
 
+/// Which stream the title's running update pass was begun on. The sink can
+/// change between the title's begin and its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpatialPass {
+    None,
+    Host,
+    Null,
+}
+
+/// Whether the title's end of a pass goes to the host's stream.
+fn end_reaches_host(pass: SpatialPass, null_active: bool) -> bool {
+    match pass {
+        SpatialPass::Host => true,
+        SpatialPass::Null => false,
+        SpatialPass::None => !null_active,
+    }
+}
+
+/// Passes the host's stream must have served to count as one that worked: a
+/// second of sound. An endpoint that never plays does not get there.
+const WORKED_PASSES: u64 = 100;
+/// The first wait before a stream that had worked is tried again, and the
+/// longest (each try that fails doubles it).
+const TAKE_BACK_FIRST: Duration = Duration::from_secs(2);
+const TAKE_BACK_MAX: Duration = Duration::from_secs(60);
+/// A try stops our pacing; the endpoint is back when it paced the title itself
+/// for at least [`TAKE_BACK_PASSES`] of this many periods. The first can still
+/// come from our last signal.
+const TAKE_BACK_PERIODS: u32 = 10;
+const TAKE_BACK_PASSES: u64 = 4;
+/// How long a try goes on without that. A stream Windows gave up (the PC slept,
+/// the device was unplugged) never plays again, only a new one does, and the
+/// title opens one by itself about 240 ms after the last signal: our pacing
+/// must stay away for longer than that.
+const TAKE_BACK_PAUSE: Duration = Duration::from_millis(500);
+
+/// One try, with our pacing stopped: whether the endpoint paces the title.
+/// Never true once the stream is stopped or released (`stop`).
+fn endpoint_paces_title(updates: &AtomicU64, stop: &AtomicBool, period: Duration) -> bool {
+    let began = Instant::now();
+    loop {
+        let before = updates.load(Ordering::Acquire);
+        std::thread::sleep(period * TAKE_BACK_PERIODS);
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if updates.load(Ordering::Acquire).saturating_sub(before) >= TAKE_BACK_PASSES {
+            return true;
+        }
+        if began.elapsed() >= TAKE_BACK_PAUSE {
+            return false;
+        }
+    }
+}
+
+/// What the watchdog of a spatial stream sees at one look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpatialLook {
+    Fine,
+    /// The endpoint asks for sound and the title's thread does not answer.
+    /// `first`: not seen before on this stream.
+    TitleBehind { first: bool, stood_ms: u64 },
+    Warn { stalled_ms: u64 },
+    GoNull { stalled_ms: u64 },
+}
+
+/// Tells an endpoint that takes no sound from a title that gives none.
+struct SpatialWatch {
+    updates: u64,
+    since: Instant,
+    looked: Instant,
+    warned: bool,
+    behind_said: bool,
+}
+
+impl SpatialWatch {
+    fn new(now: Instant, updates: u64) -> Self {
+        Self { updates, since: now, looked: now, warned: false, behind_said: false }
+    }
+
+    /// `asked`: whether the endpoint has signalled the title's event and
+    /// nobody has taken the signal.
+    fn look(
+        &mut self,
+        now: Instant,
+        updates: u64,
+        mode: FallbackMode,
+        asked: impl FnOnce() -> bool,
+    ) -> SpatialLook {
+        // Our own thread stood as long: the PC slept, or the whole process was
+        // held. That time says nothing about the endpoint.
+        let stood = now.saturating_duration_since(self.looked) >= Duration::from_secs(1);
+        self.looked = now;
+        if updates != self.updates || stood {
+            self.updates = updates;
+            self.since = now;
+            return SpatialLook::Fine;
+        }
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed < STALL_WARN_AFTER {
+            return SpatialLook::Fine;
+        }
+        let stalled_ms = elapsed.as_millis() as u64;
+        if asked() {
+            self.since = now;
+            let first = !std::mem::replace(&mut self.behind_said, true);
+            return SpatialLook::TitleBehind { first, stood_ms: stalled_ms };
+        }
+        if mode == FallbackMode::OnStall && elapsed >= STALL_FALLBACK_AFTER {
+            return SpatialLook::GoNull { stalled_ms };
+        }
+        if !std::mem::replace(&mut self.warned, true) {
+            return SpatialLook::Warn { stalled_ms };
+        }
+        SpatialLook::Fine
+    }
+}
+
+/// Whether `event` is signalled with nobody waiting for it. The signal is put
+/// back: the title's thread finds it when it comes to wait.
+fn event_left_signalled(event: usize) -> bool {
+    if event == 0 {
+        return false;
+    }
+    // SAFETY: the title's event, which lives as long as its stream; a wait
+    // without a timeout only asks.
+    unsafe {
+        if WaitForSingleObject(event as HANDLE, 0) != WAIT_OBJECT_0 {
+            return false;
+        }
+        SetEvent(event as HANDLE);
+    }
+    true
+}
+
+/// A pass this long after the one before is a stand (sleep of the PC, a long
+/// load), which the watchdog names itself: no run of lost periods.
+const STAND: Duration = Duration::from_secs(10);
+/// The endpoint wakes the title this unevenly at most.
+const UNEVEN: Duration = Duration::from_micros(500);
+/// How often the lost sound is said at most, after the first time.
+const DRY_SAID_EVERY: Duration = Duration::from_secs(30);
+
+/// Periods of the endpoint that went by without sound between two passes `gap`
+/// apart. A pass may come up to a period late: two of them can lie almost two
+/// periods apart with nothing lost.
+fn lost_periods(gap: Duration, period: Duration) -> u32 {
+    if period.is_zero() || gap >= STAND {
+        return 0;
+    }
+    let whole = gap.saturating_sub(UNEVEN).as_nanos() / period.as_nanos();
+    u32::try_from(whole).unwrap_or(u32::MAX).saturating_sub(1)
+}
+
+/// Processor time the calling thread has had, and the processor's clock, both
+/// in the clock's ticks; zeros where Windows does not say.
+fn thread_ticks() -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        type Query = extern "system" fn(HANDLE, *mut u64) -> i32;
+        static QUERY: OnceLock<Option<usize>> = OnceLock::new();
+        let Some(query) =
+            *QUERY.get_or_init(|| crate::host::function("kernel32.dll", "QueryThreadCycleTime"))
+        else {
+            return (0, 0);
+        };
+        // SAFETY: `kernel32.dll!QueryThreadCycleTime` has this ABI.
+        let query: Query = unsafe { std::mem::transmute(query) };
+        let mut had = 0u64;
+        // SAFETY: the calling thread's pseudo-handle and a local.
+        if query(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, &mut had) == 0 {
+            return (0, 0);
+        }
+        // SAFETY: every x86-64 processor has it.
+        (had, unsafe { std::arch::x86_64::_rdtsc() })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        (0, 0)
+    }
+}
+
+/// The longest run of lost periods: the gap in us (so that the longest
+/// compares highest), how much of it the title's thread ran, and whether the
+/// endpoint had asked again meanwhile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DryGap {
+    gap_us: u32,
+    ran_us: u32,
+    asked: bool,
+}
+
+impl DryGap {
+    fn pack(self) -> u64 {
+        let ran = (u64::from(self.ran_us) << 1) & 0xffff_ffff;
+        (u64::from(self.gap_us) << 32) | ran | u64::from(self.asked)
+    }
+
+    fn unpack(v: u64) -> Self {
+        Self { gap_us: (v >> 32) as u32, ran_us: (v as u32) >> 1, asked: v & 1 != 0 }
+    }
+}
+
+/// Sound the endpoint did not get in time. The title's sound thread, which has
+/// no time to spare, only counts; the watchdog says it. No lock between them.
+#[derive(Default)]
+struct DryNotes {
+    holes: AtomicU32,
+    lost: AtomicU32,
+    longest: AtomicU64,
+}
+
+impl DryNotes {
+    fn note(&self, lost: u32, gap: DryGap) {
+        self.lost.fetch_add(lost, Ordering::Relaxed);
+        self.longest.fetch_max(gap.pack(), Ordering::Relaxed);
+        self.holes.fetch_add(1, Ordering::Release);
+    }
+
+    fn take(&self) -> Option<(u32, u32, DryGap)> {
+        let holes = self.holes.swap(0, Ordering::Acquire);
+        (holes > 0).then(|| {
+            let lost = self.lost.swap(0, Ordering::Relaxed);
+            (holes, lost, DryGap::unpack(self.longest.swap(0, Ordering::Relaxed)))
+        })
+    }
+}
+
+/// The title's passes on the host's stream, one after the other.
+#[derive(Default)]
+struct PassClock {
+    last: Option<(Instant, (u64, u64))>,
+}
+
+impl PassClock {
+    /// A pass begins `now`; the periods lost before it, with the gap.
+    fn pass(
+        &mut self,
+        now: Instant,
+        ticks: (u64, u64),
+        period: Duration,
+        asked: impl FnOnce() -> bool,
+    ) -> Option<(u32, DryGap)> {
+        let (before, was) = self.last.replace((now, ticks))?;
+        let gap = now.saturating_duration_since(before);
+        let lost = lost_periods(gap, period);
+        if lost == 0 {
+            return None;
+        }
+        let gap_us = gap.as_micros() as u32;
+        let (had, clock) = (ticks.0.saturating_sub(was.0), ticks.1.saturating_sub(was.1));
+        let ran_us = if clock == 0 {
+            0
+        } else {
+            (u128::from(gap_us) * u128::from(had.min(clock)) / u128::from(clock)) as u32
+        };
+        Some((lost, DryGap { gap_us, ran_us, asked: asked() }))
+    }
+}
+
+/// Why the title's sound thread left the endpoint without sound, as far as the
+/// numbers tell.
+fn dry_cause(gap: DryGap, pc_busy_percent: u32) -> &'static str {
+    if gap.ran_us >= gap.gap_us / 2 {
+        "the title's sound thread worked that long"
+    } else if pc_busy_percent >= 90 {
+        "all processors were taken"
+    } else if gap.asked {
+        "the title's sound thread waited for something else (its mix, a lock)"
+    } else {
+        "the device did not ask for sound, or the title's sound thread waited"
+    }
+}
+
+/// Idle and whole time of all processors, in 100 ns.
+fn processor_times() -> (u64, u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut idle, mut kernel, mut user) = (zero, zero, zero);
+    // SAFETY: three writable locals.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetSystemTimes(&mut idle, &mut kernel, &mut user)
+    };
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    // Windows counts the idle time as kernel time too.
+    (ticks(idle), ticks(kernel).saturating_add(ticks(user)))
+}
+
+fn busy_percent(before: (u64, u64), now: (u64, u64)) -> u32 {
+    let (idle, whole) = (now.0.saturating_sub(before.0), now.1.saturating_sub(before.1));
+    if whole == 0 { 0 } else { (whole.saturating_sub(idle) * 100 / whole) as u32 }
+}
+
+/// The watchdog's side of [`DryNotes`]: gathers, and says it at once the first
+/// time and then every [`DRY_SAID_EVERY`] at most.
+struct DrySayer {
+    times: (u64, u64),
+    /// How busy the PC was in the last two looks.
+    busy: [u32; 2],
+    next: Option<Instant>,
+    holes: u32,
+    lost: u32,
+    longest: DryGap,
+    longest_busy: u32,
+    late_voices: u32,
+    late_voice_us: u32,
+}
+
+impl DrySayer {
+    fn new(times: (u64, u64)) -> Self {
+        Self {
+            times,
+            busy: [0; 2],
+            next: None,
+            holes: 0,
+            lost: 0,
+            longest: DryGap::default(),
+            longest_busy: 0,
+            late_voices: 0,
+            late_voice_us: 0,
+        }
+    }
+
+    /// Takes the notes over; whether it is time to say what was gathered.
+    fn gather(&mut self, now: Instant, times: (u64, u64), notes: &DryNotes, late: (u32, u32)) -> bool {
+        self.busy = [self.busy[1], busy_percent(self.times, times)];
+        self.times = times;
+        if let Some((holes, lost, longest)) = notes.take() {
+            self.holes = self.holes.saturating_add(holes);
+            self.lost = self.lost.saturating_add(lost);
+            if longest.gap_us > self.longest.gap_us {
+                self.longest = longest;
+                self.longest_busy = self.busy[0].max(self.busy[1]);
+            }
+        }
+        self.late_voices = self.late_voices.saturating_add(late.0);
+        self.late_voice_us = self.late_voice_us.max(late.1);
+        self.pending() && self.next.is_none_or(|next| now >= next)
+    }
+
+    fn pending(&self) -> bool {
+        self.holes > 0 || self.late_voices > 0
+    }
+
+    fn say(&mut self, now: Instant, endpoint_name: &str, period: Duration) {
+        if self.holes > 0 {
+            tracing::info!(
+                name = %endpoint_name,
+                holes = self.holes,
+                lost_ms = (period * self.lost).as_millis() as u64,
+                longest_ms = self.longest.gap_us / 1000,
+                ran_ms = self.longest.ran_us / 1000,
+                asked_again = self.longest.asked,
+                pc_busy_percent = self.longest_busy,
+                cause = dry_cause(self.longest, self.longest_busy),
+                "audio: the device ran dry (heard as crackle or a dropout; the longest one is described)"
+            );
+        }
+        if self.late_voices > 0 {
+            tracing::info!(
+                late = self.late_voices,
+                longest_ms = self.late_voice_us / 1000,
+                pc_busy_percent = self.busy[0].max(self.busy[1]),
+                "audio: the XMA decoder came late to emptied voices (single sounds may have been cut; XIAOHU_XMA_PRIORITY=2 puts it before other work)"
+            );
+        }
+        *self = Self { busy: self.busy, next: Some(now + DRY_SAID_EVERY), ..Self::new(self.times) };
+    }
+}
+
 struct SpatialStreamState {
     endpoint_name: String,
     bytes_per_sample: u32,
@@ -1668,6 +2042,13 @@ struct SpatialStreamState {
     title_event: usize,
     dummy_event: usize,
     updates: Arc<AtomicU64>,
+    /// Passes the host's stream served.
+    host_passes: Arc<AtomicU64>,
+    pass: SpatialPass,
+    /// One period of the endpoint, exactly.
+    period: Duration,
+    clock: PassClock,
+    dry: Arc<DryNotes>,
     null_active: Arc<AtomicBool>,
     watchdog_stop: Arc<AtomicBool>,
     mode: FallbackMode,
@@ -1684,22 +2065,27 @@ impl Drop for SpatialStreamState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_spatial_watchdog(
     endpoint_name: String,
     title_event: usize,
     period_ms: u64,
+    period: Duration,
     mode: FallbackMode,
     updates: Arc<AtomicU64>,
+    dry: Arc<DryNotes>,
+    host_passes: Arc<AtomicU64>,
     null_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new()
         .name("xiaohu-spatial-audio-watchdog".into())
         .spawn(move || {
-            let mut last_updates = updates.load(Ordering::Acquire);
-            let mut stall_since = Instant::now();
-            let mut warned = false;
+            let mut watch = SpatialWatch::new(Instant::now(), updates.load(Ordering::Acquire));
+            let mut sayer = DrySayer::new(processor_times());
             let pacer_period = Duration::from_millis(period_ms.clamp(5, 25));
+            let mut wait = TAKE_BACK_FIRST;
+            let mut next_try = Instant::now() + wait;
 
             if mode == FallbackMode::ForceNull {
                 null_active.store(true, Ordering::Release);
@@ -1711,6 +2097,28 @@ fn spawn_spatial_watchdog(
 
             while !stop.load(Ordering::Acquire) {
                 if null_active.load(Ordering::Acquire) {
+                    if mode == FallbackMode::OnStall
+                        && title_event != 0
+                        && host_passes.load(Ordering::Acquire) >= WORKED_PASSES
+                        && Instant::now() >= next_try
+                    {
+                        // The title goes on only if the endpoint signals it now.
+                        if endpoint_paces_title(&updates, &stop, pacer_period) {
+                            null_active.store(false, Ordering::Release);
+                            watch = SpatialWatch::new(Instant::now(), updates.load(Ordering::Acquire));
+                            wait = TAKE_BACK_FIRST;
+                            tracing::info!(
+                                name = %endpoint_name,
+                                "audio: the WASAPI endpoint plays again; the title's sound goes to it"
+                            );
+                            continue;
+                        }
+                        wait = (wait * 2).min(TAKE_BACK_MAX);
+                        next_try = Instant::now() + wait;
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
                     if title_event != 0 {
                         // SAFETY: event handle supplied by the title in activation params.
                         unsafe { SetEvent(title_event as HANDLE) };
@@ -1725,31 +2133,48 @@ fn spawn_spatial_watchdog(
                 }
 
                 let cur = updates.load(Ordering::Acquire);
-                if cur != last_updates {
-                    last_updates = cur;
-                    stall_since = Instant::now();
-                    continue;
+                let now = Instant::now();
+                if sayer.gather(now, processor_times(), &dry, super::audio::take_late_decodes()) {
+                    sayer.say(now, &endpoint_name, period);
                 }
-
-                let elapsed = stall_since.elapsed();
-                if !warned && elapsed >= STALL_WARN_AFTER {
-                    warned = true;
-                    tracing::warn!(
-                        name = %endpoint_name,
-                        stalled_ms = elapsed.as_millis() as u64,
-                        updates = cur,
-                        "audio: WASAPI endpoint stalled (spatial stream: 0 frames consumed / EventHandle not signaled; likely an inactive virtual or disconnected audio device — pick active speakers/headphones in Windows Sound settings)"
-                    );
+                match watch.look(now, cur, mode, || event_left_signalled(title_event)) {
+                    SpatialLook::Fine => {}
+                    SpatialLook::TitleBehind { first, stood_ms } => {
+                        if first {
+                            tracing::info!(
+                                name = %endpoint_name,
+                                stood_ms,
+                                updates = cur,
+                                "audio: the WASAPI endpoint asks for sound and the title's sound thread stands; the stream is kept (said once)"
+                            );
+                        }
+                    }
+                    SpatialLook::Warn { stalled_ms } => {
+                        tracing::warn!(
+                            name = %endpoint_name,
+                            stalled_ms,
+                            updates = cur,
+                            "audio: WASAPI endpoint stalled (spatial stream: 0 frames consumed / EventHandle not signaled; likely an inactive virtual or disconnected audio device — pick active speakers/headphones in Windows Sound settings)"
+                        );
+                    }
+                    SpatialLook::GoNull { stalled_ms } => {
+                        null_active.store(true, Ordering::Release);
+                        next_try = now + wait;
+                        tracing::warn!(
+                            name = %endpoint_name,
+                            stalled_ms,
+                            updates = cur,
+                            host_passes = host_passes.load(Ordering::Acquire),
+                            "audio: switching stalled WASAPI spatial stream to clock-paced null sink (silent fallback so the game does not stall)"
+                        );
+                    }
                 }
-                if mode == FallbackMode::OnStall && elapsed >= STALL_FALLBACK_AFTER {
-                    null_active.store(true, Ordering::Release);
-                    tracing::warn!(
-                        name = %endpoint_name,
-                        stalled_ms = elapsed.as_millis() as u64,
-                        updates = cur,
-                        "audio: switching stalled WASAPI spatial stream to clock-paced null sink (silent fallback so the game does not stall)"
-                    );
-                }
+            }
+            // What was gathered since it was last said: the stream ends here.
+            let now = Instant::now();
+            sayer.gather(now, processor_times(), &dry, (0, 0));
+            if sayer.pending() {
+                sayer.say(now, &endpoint_name, period);
             }
         });
 }
@@ -2005,6 +2430,13 @@ extern "system" fn sac_activate_stream(
             title_event,
             dummy_event,
             updates: Arc::new(AtomicU64::new(0)),
+            host_passes: Arc::new(AtomicU64::new(0)),
+            pass: SpatialPass::None,
+            period: Duration::from_nanos(
+                u64::from(max_frames) * 1_000_000_000 / u64::from(sample_rate.max(8_000)),
+            ),
+            clock: PassClock::default(),
+            dry: Arc::new(DryNotes::default()),
             null_active: Arc::new(AtomicBool::new(false)),
             watchdog_stop: Arc::new(AtomicBool::new(false)),
             mode,
@@ -2116,17 +2548,23 @@ extern "system" fn ss_get_service(
 }
 
 extern "system" fn ss_start(this: *mut SpatialStreamProxy) -> HRESULT {
-    let (name, title_event, period_ms, mode, updates, null_active, stop) = {
+    // Looks its function up now, not on the first pass of the sound thread.
+    let _ = thread_ticks();
+    let (name, title_event, period_ms, period, mode, updates, dry, host_passes, null_active, stop) = {
         let mut st = lock(unsafe { &(*this).state });
         st.watchdog_stop.store(true, Ordering::Release);
         let stop = Arc::new(AtomicBool::new(false));
         st.watchdog_stop = Arc::clone(&stop);
+        st.clock = PassClock::default();
         (
             st.endpoint_name.clone(),
             st.title_event,
             st.period_ms,
+            st.period,
             st.mode,
             Arc::clone(&st.updates),
+            Arc::clone(&st.dry),
+            Arc::clone(&st.host_passes),
             Arc::clone(&st.null_active),
             stop,
         )
@@ -2139,7 +2577,9 @@ extern "system" fn ss_start(this: *mut SpatialStreamProxy) -> HRESULT {
         f(host)
     };
     if hr >= 0 {
-        spawn_spatial_watchdog(name, title_event, period_ms, mode, updates, null_active, stop);
+        spawn_spatial_watchdog(
+            name, title_event, period_ms, period, mode, updates, dry, host_passes, null_active, stop,
+        );
     }
     hr
 }
@@ -2179,9 +2619,11 @@ extern "system" fn ss_begin_updating(
     frame_count: *mut u32,
 ) -> HRESULT {
     {
-        let st = lock(unsafe { &(*this).state });
+        let mut st = lock(unsafe { &(*this).state });
         st.updates.fetch_add(1, Ordering::Relaxed);
         if st.null_active.load(Ordering::Acquire) {
+            st.pass = SpatialPass::Null;
+            st.clock = PassClock::default();
             if !avail_dyn.is_null() {
                 unsafe { avail_dyn.write(st.max_dynamic) };
             }
@@ -2194,13 +2636,27 @@ extern "system" fn ss_begin_updating(
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *mut u32, *mut u32) -> HRESULT =
         unsafe { Host::method(host, 8) };
-    f(host, avail_dyn, frame_count)
+    let hr = f(host, avail_dyn, frame_count);
+    let mut st = lock(unsafe { &(*this).state });
+    if hr >= 0 {
+        st.pass = SpatialPass::Host;
+        st.host_passes.fetch_add(1, Ordering::Relaxed);
+        let (period, event) = (st.period, st.title_event);
+        let lost = st.clock.pass(Instant::now(), thread_ticks(), period, || event_left_signalled(event));
+        if let Some((lost, gap)) = lost {
+            st.dry.note(lost, gap);
+        }
+    } else {
+        st.pass = SpatialPass::None;
+    }
+    hr
 }
 
 extern "system" fn ss_end_updating(this: *mut SpatialStreamProxy) -> HRESULT {
     {
-        let st = lock(unsafe { &(*this).state });
-        if st.null_active.load(Ordering::Acquire) {
+        let mut st = lock(unsafe { &(*this).state });
+        let pass = std::mem::replace(&mut st.pass, SpatialPass::None);
+        if !end_reaches_host(pass, st.null_active.load(Ordering::Acquire)) {
             return S_OK;
         }
     }
@@ -2484,6 +2940,247 @@ mod tests {
         assert_eq!(sink.current_padding(t1), 3_400);
         // Requesting more than available space fails cleanly.
         assert!(sink.get_buffer(t1, 2_000).is_none());
+    }
+
+    /// Looks every 100 ms from `from` to `to` ms at a stream whose title makes
+    /// no update; what was seen besides `Fine`, with the time.
+    fn looks(
+        watch: &mut SpatialWatch,
+        t0: Instant,
+        (from, to): (u64, u64),
+        updates: u64,
+        asked: bool,
+    ) -> Vec<(u64, SpatialLook)> {
+        (from..=to)
+            .step_by(100)
+            .filter_map(|ms| {
+                let now = t0 + Duration::from_millis(ms);
+                let look = watch.look(now, updates, FallbackMode::OnStall, || asked);
+                (look != SpatialLook::Fine).then_some((ms, look))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spatial_endpoint_that_asks_for_nothing_gets_the_null_sink() {
+        let t0 = Instant::now();
+        let mut watch = SpatialWatch::new(t0, 0);
+        assert_eq!(
+            looks(&mut watch, t0, (100, 2_500), 0, false),
+            [
+                (1_500, SpatialLook::Warn { stalled_ms: 1_500 }),
+                (2_500, SpatialLook::GoNull { stalled_ms: 2_500 }),
+            ]
+        );
+    }
+
+    /// The title's thread stands (a long load, the end of the game) while the
+    /// endpoint asks for sound: the stream is kept, however long it takes.
+    /// Before, the sound was gone for the rest of the session.
+    #[test]
+    fn a_title_that_stands_does_not_cost_a_working_spatial_endpoint() {
+        let t0 = Instant::now();
+        let mut watch = SpatialWatch::new(t0, 11_651);
+        let seen = looks(&mut watch, t0, (100, 20_000), 11_651, true);
+        assert_eq!(seen[0], (1_500, SpatialLook::TitleBehind { first: true, stood_ms: 1_500 }));
+        assert!(
+            seen[1..].iter().all(|(_, look)| matches!(look, SpatialLook::TitleBehind { first: false, .. })),
+            "{seen:?}"
+        );
+    }
+
+    /// The hours the PC slept are not a stall of the endpoint.
+    #[test]
+    fn a_sleep_of_the_pc_is_not_a_stall_of_the_spatial_endpoint() {
+        let t0 = Instant::now();
+        let mut watch = SpatialWatch::new(t0, 500);
+        assert!(looks(&mut watch, t0, (100, 1_000), 500, false).is_empty());
+        let woken = 8 * 3_600_000;
+        assert!(looks(&mut watch, t0, (woken, woken + 1_400), 500, false).is_empty());
+        let played = t0 + Duration::from_millis(woken + 1_450);
+        assert_eq!(watch.look(played, 501, FallbackMode::OnStall, || false), SpatialLook::Fine);
+    }
+
+    #[test]
+    fn the_end_of_a_spatial_pass_goes_where_it_began() {
+        for null_active in [false, true] {
+            assert!(end_reaches_host(SpatialPass::Host, null_active));
+            assert!(!end_reaches_host(SpatialPass::Null, null_active));
+            assert_eq!(end_reaches_host(SpatialPass::None, null_active), !null_active);
+        }
+    }
+
+    /// Passes of a title's thread that comes late by 0, 5, 9, 20 and 80 ms, at
+    /// periods of 480 frames at 48 kHz, 512 at 48 kHz and 480 at 44.1 kHz.
+    #[test]
+    fn a_late_sound_thread_loses_the_periods_it_missed() {
+        for (frames, rate) in [(480u64, 48_000u64), (512, 48_000), (480, 44_100)] {
+            let period = Duration::from_nanos(frames * 1_000_000_000 / rate);
+            let t0 = Instant::now();
+            for (late_ms, lost) in [(0u64, 0u32), (5, 0), (9, 0), (20, 1), (80, 7)] {
+                let mut clock = PassClock::default();
+                assert_eq!(clock.pass(t0, (0, 0), period, || false), None, "the first pass");
+                assert_eq!(clock.pass(t0 + period, (0, 0), period, || false), None);
+                // Late for the third; the fourth is on time again.
+                let late = Duration::from_millis(late_ms);
+                let third = t0 + period * 2 + late;
+                let seen = clock.pass(third, (0, 0), period, || true);
+                assert_eq!(seen.map_or(0, |(lost, _)| lost), lost, "{late_ms} ms, {period:?}");
+                assert_eq!(clock.pass(third + period / 2, (0, 0), period, || false), None);
+            }
+        }
+        // Hours of sleep are no hole, and an unknown period says nothing.
+        assert_eq!(lost_periods(Duration::from_secs(3_600), Duration::from_millis(10)), 0);
+        assert_eq!(lost_periods(Duration::from_millis(80), Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn the_cause_of_a_hole_follows_the_numbers() {
+        let t0 = Instant::now();
+        let mut clock = PassClock::default();
+        clock.pass(t0, (1_000, 50_000), Duration::from_millis(10), || false);
+        // 40 ms on the clock, a quarter of it on the processor.
+        let (lost, gap) = clock
+            .pass(t0 + Duration::from_millis(40), (11_000, 90_000), Duration::from_millis(10), || true)
+            .unwrap();
+        assert_eq!((lost, gap), (2, DryGap { gap_us: 40_000, ran_us: 10_000, asked: true }));
+        assert_eq!(DryGap::unpack(gap.pack()), gap);
+        assert!(dry_cause(gap, 97).contains("all processors"));
+        assert!(dry_cause(gap, 40).contains("waited for something else"));
+        assert!(dry_cause(DryGap { asked: false, ..gap }, 40).contains("did not ask"));
+        assert!(dry_cause(DryGap { ran_us: 30_000, ..gap }, 97).contains("worked that long"));
+        assert_eq!(busy_percent((100, 1_000), (125, 1_100)), 75);
+        assert_eq!(busy_percent((100, 1_000), (100, 1_000)), 0);
+    }
+
+    /// The first hole is said at the next look, later ones together, and the
+    /// longest keeps the load of its own moment.
+    #[test]
+    fn holes_are_said_at_once_and_then_together() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let notes = DryNotes::default();
+        let mut sayer = DrySayer::new((0, 0));
+        assert!(!sayer.gather(at(0), (50, 100), &notes, (0, 0)));
+        let gap = |gap_us| DryGap { gap_us, ran_us: 0, asked: true };
+        notes.note(1, gap(30_000));
+        assert!(sayer.gather(at(1), (55, 200), &notes, (0, 0)));
+        assert_eq!((sayer.holes, sayer.lost, sayer.longest_busy), (1, 1, 95));
+        sayer.say(at(1), "test", Duration::from_millis(10));
+        assert!(!sayer.pending());
+
+        notes.note(7, gap(90_000));
+        notes.note(1, gap(25_000));
+        assert!(!sayer.gather(at(2), (155, 300), &notes, (3, 40_000)), "not yet");
+        assert!(!sayer.gather(at(3), (155, 400), &notes, (0, 0)));
+        assert!(sayer.gather(at(31), (155, 500), &notes, (0, 0)));
+        assert_eq!((sayer.holes, sayer.lost, sayer.longest), (2, 8, gap(90_000)));
+        assert_eq!(sayer.longest_busy, 95, "of the two looks at that hole");
+        assert_eq!((sayer.late_voices, sayer.late_voice_us), (3, 40_000));
+    }
+
+    #[test]
+    fn asking_for_a_left_signal_leaves_it_there() {
+        // SAFETY: an auto-reset event of the test's own, closed at its end.
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+            assert!(!event.is_null());
+            assert!(!event_left_signalled(0));
+            assert!(!event_left_signalled(event as usize));
+            SetEvent(event);
+            assert!(event_left_signalled(event as usize));
+            assert!(event_left_signalled(event as usize));
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_OBJECT_0);
+            assert!(!event_left_signalled(event as usize));
+            CloseHandle(event);
+        }
+    }
+
+    /// A try leaves the title time to give the dead stream up by itself, and
+    /// does not take back a stream the title has stopped.
+    #[test]
+    fn a_try_outlasts_the_wait_of_the_title_and_ends_with_the_stream() {
+        let updates = AtomicU64::new(0);
+        let period = Duration::from_millis(5);
+        let began = Instant::now();
+        assert!(!endpoint_paces_title(&updates, &AtomicBool::new(false), period));
+        assert!(began.elapsed() >= Duration::from_millis(400));
+
+        let stop = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    updates.fetch_add(1, Ordering::Release);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            assert!(!endpoint_paces_title(&updates, &stop, period));
+        });
+    }
+
+    /// The watchdog itself, with a title thread that updates once per signal:
+    /// the endpoint (here the test) stops and comes back, and so does its use.
+    #[test]
+    fn a_spatial_endpoint_that_plays_again_is_taken_back() {
+        // SAFETY: an auto-reset event; it is not closed, so that no thread of
+        // the test can signal a handle that is gone.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) } as usize;
+        let updates = Arc::new(AtomicU64::new(0));
+        let null_active = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let playing = Arc::new(AtomicBool::new(false));
+        let title = std::thread::spawn({
+            let (updates, stop) = (Arc::clone(&updates), Arc::clone(&stop));
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    // SAFETY: the test's event.
+                    if unsafe { WaitForSingleObject(event as HANDLE, 50) } == WAIT_OBJECT_0 {
+                        updates.fetch_add(1, Ordering::Release);
+                    }
+                }
+            }
+        });
+        let endpoint = std::thread::spawn({
+            let (playing, stop) = (Arc::clone(&playing), Arc::clone(&stop));
+            move || {
+                while !stop.load(Ordering::Acquire) {
+                    if playing.load(Ordering::Acquire) {
+                        // SAFETY: the test's event.
+                        unsafe { SetEvent(event as HANDLE) };
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        spawn_spatial_watchdog(
+            "test".into(),
+            event,
+            25,
+            Duration::from_millis(25),
+            FallbackMode::OnStall,
+            Arc::clone(&updates),
+            Arc::new(DryNotes::default()),
+            Arc::new(AtomicU64::new(WORKED_PASSES)),
+            Arc::clone(&null_active),
+            Arc::clone(&stop),
+        );
+        let becomes = |want: bool| {
+            let began = Instant::now();
+            while null_active.load(Ordering::Acquire) != want {
+                if began.elapsed() > Duration::from_secs(30) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            true
+        };
+        let went_null = becomes(true);
+        playing.store(true, Ordering::Release);
+        let came_back = becomes(false);
+        stop.store(true, Ordering::Release);
+        title.join().unwrap();
+        endpoint.join().unwrap();
+        assert!(went_null && came_back, "null: {went_null}, back: {came_back}");
     }
 
     #[test]

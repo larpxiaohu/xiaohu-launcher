@@ -117,8 +117,15 @@ static PRIMED_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    let maker = maker(device);
+    if !order_matters(crate::host::on_wine(), maker) {
         return;
+    }
+    if maker.is_none() {
+        tracing::warn!(
+            "static samplers: the card's maker is not known; made first and in a fixed order as for NVIDIA, whose \
+             cached pipelines sample through wrong samplers without it"
+        );
     }
     let mut roots = Vec::with_capacity(title().len());
     for w in title() {
@@ -281,14 +288,24 @@ fn run() -> u128 {
     *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
 }
 
-fn nvidia(device: &ID3D12Device) -> bool {
+/// Whether the order the samplers are made in matters: NVIDIA's driver on native Windows. A
+/// maker nobody could name counts as NVIDIA: the fixed order costs another card some 25 small
+/// objects, its absence gives an NVIDIA card wrong pictures from the second start on, kept in
+/// the cache under names that do not tell.
+fn order_matters(on_wine: bool, maker: Option<u32>) -> bool {
+    !on_wine && maker.is_none_or(|vendor| vendor == 0x10de)
+}
+
+/// The PCI vendor of the device's card; what was noted when the device was made if DXGI does
+/// not answer here.
+fn maker(device: &ID3D12Device) -> Option<u32> {
     // SAFETY: plain calls on live objects.
-    unsafe {
+    let told = unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x10de)
-    }
+            .and_then(|a| crate::adapter_ids::desc(&a))
+    };
+    told.map_or_else(|_| Some(crate::device::adapter_vendor_id()), |d| Some(d.VendorId)).filter(|&vendor| vendor != 0)
 }
 
 fn words(s: &StaticSampler) -> Words {
@@ -351,6 +368,16 @@ mod tests {
             min_lod: f32::from_bits(w[8]),
             max_lod: f32::from_bits(w[9]),
         }
+    }
+
+    #[test]
+    fn a_card_of_unknown_maker_gets_the_fixed_order() {
+        assert!(order_matters(false, Some(0x10de)));
+        assert!(order_matters(false, None));
+        assert!(!order_matters(false, Some(0x1002)));
+        assert!(!order_matters(false, Some(0x8086)));
+        assert!(!order_matters(true, Some(0x10de)));
+        assert!(!order_matters(true, None));
     }
 
     #[test]
@@ -460,7 +487,7 @@ mod tests {
     #[ignore = "needs an NVIDIA card on native Windows"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
-        if crate::host::on_wine() || !nvidia(device) {
+        if !order_matters(crate::host::on_wine(), maker(device)) {
             assert_eq!(identity(), b"unordered");
             eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
             return;

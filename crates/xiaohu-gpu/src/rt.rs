@@ -109,6 +109,9 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition, uav_barrier_for};
 use crate::sparse::{Class, Span, Sparse};
 
+mod kept_tops;
+pub(crate) use kept_tops::status_line as kept_tops_line;
+
 /// The pool's size, `XIAOHU_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -246,6 +249,11 @@ pub(crate) fn configure_rt_compact() {
 #[inline]
 fn rt_compact() -> bool {
     RT_COMPACT.get() == Some(&true)
+}
+
+/// Reads `XIAOHU_RT_KEEP_TOPS` and `XIAOHU_RT_CENSUS`.
+pub(crate) fn configure_kept_tops() {
+    kept_tops::configure();
 }
 
 static RT_FAST_BARRIERS: OnceLock<bool> = OnceLock::new();
@@ -544,12 +552,10 @@ const IDENTITY_TRANSFORM_WORDS: [u32; 12] = [
 ];
 
 /// Keeps the 24-bit `InstanceID` and clears the 8-bit `InstanceMask` in dword 12 (`d3.x`).
-#[cfg(any(test, feature = "diagnostics"))]
 const INSTANCE_ID_MASK: u32 = 0x00FF_FFFF;
 
 /// Classification of a raw 64-byte D3D12 TLAS instance description (`[u32; 16]`)
 /// prior to host BLAS table resolution.
-#[cfg(any(test, feature = "diagnostics"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstanceSanitizeClass {
     /// Finite, invertible 3x4 transform; either BLAS is non-zero or mask is already 0.
@@ -565,7 +571,6 @@ enum InstanceSanitizeClass {
 }
 
 /// Classifies a raw 64-byte instance description matching [`INSTANCES_SANITIZED`].
-#[cfg(any(test, feature = "diagnostics"))]
 fn classify_instance_desc(d: &[u32; 16]) -> InstanceSanitizeClass {
     for &w in &d[..12] {
         if (w & 0x7F80_0000) == 0x7F80_0000 {
@@ -1182,6 +1187,31 @@ impl BufferUse {
             Self::DecodedInputs => "ray tracing decoded inputs",
             Self::Instances => "ray tracing instances",
         }
+    }
+}
+
+#[cfg(test)]
+mod refused_top_tests {
+    use super::{Shown, Slots};
+
+    #[test]
+    fn a_refused_top_level_leaves_the_slots_that_show_it() {
+        let (resource, _) = crate::pieces::test_support::counted_resource();
+        let shown = |gpu: u64| Shown { resource: resource.clone(), gpu, span: None, holds: None };
+        let mut slots = Slots::default();
+        slots.built.insert(0x100, shown(0x100));
+        slots.built.insert(0x200, shown(0x200));
+        slots.by_handle.insert(1, (0x100, Some(shown(0x100))));
+        // One that shows the empty top level already, one made before there was any.
+        slots.by_handle.insert(2, (0x100, Some(shown(0x900))));
+        slots.by_handle.insert(3, (0x100, None));
+        slots.by_handle.insert(4, (0x200, Some(shown(0x200))));
+        let (old, handles) = slots.unshow(0x100);
+        assert_eq!(old.map(|s| s.gpu), Some(0x100));
+        assert_eq!(handles, [1]);
+        // The next slot made for it shows the empty one, and its next build is a first one.
+        assert!(!slots.built.contains_key(&0x100));
+        assert!(slots.built.contains_key(&0x200));
     }
 }
 
@@ -1993,6 +2023,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         return None;
     };
     list.note_rt_read();
+    if let Some(title) = title {
+        kept_tops::bound(title);
+    }
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
@@ -2781,6 +2814,18 @@ impl Slots {
     fn remove_stale(&mut self, stale: &[u64]) -> Vec<Shown> {
         stale.iter().filter_map(|h| self.by_handle.remove(h)?.1).collect()
     }
+
+    /// No structure stands at `dest` any more: what the slots made from now on would have shown
+    /// for it, and the handles of those that show it still.
+    fn unshow(&mut self, dest: u64) -> (Option<Shown>, Vec<u64>) {
+        let handles = self
+            .by_handle
+            .iter()
+            .filter(|(_, (title, now))| *title == dest && now.as_ref().is_some_and(|n| n.gpu == dest))
+            .map(|(&h, _)| h)
+            .collect();
+        (self.built.remove(&dest), handles)
+    }
 }
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
@@ -2962,6 +3007,60 @@ impl Drop for Remake {
     }
 }
 
+/// After a build call for `asked`: a top level of it whose build was refused has no record, and
+/// [`structure`] binds the empty one for it, but the view-heap slots still show the structure of
+/// the build before. While builds go on being refused (a want of memory) the title frees bottom
+/// levels that one names in the arena and builds others over them, and a ray would walk into
+/// those. So the slots show the empty one, from when the submissions counted now have finished
+/// ([`Unshow`]); the title gives a range of the arena back two fills after its last use at the
+/// earliest.
+fn unshow_refused(asked: &[u64]) {
+    let mut dests: Vec<u64> = {
+        let slots = heap_slots();
+        let Some(s) = slots.as_ref() else { return };
+        asked.iter().copied().filter(|dest| s.built.contains_key(dest)).collect()
+    };
+    if dests.is_empty() {
+        return;
+    }
+    {
+        let m = map_read();
+        dests.retain(|dest| !m.as_ref().and_then(|m| m.get(dest)).is_some_and(|s| s.top));
+    }
+    for dest in dests {
+        crate::host::retire(Unshow { dest });
+    }
+}
+
+/// Dropped once the submissions counted at a refused build have finished ([`unshow_refused`]):
+/// the slots that show the top level at `dest` show the empty one, unless it was built again
+/// meanwhile. Its next build is then a first one ([`shown_built`], [`Remake`]).
+struct Unshow {
+    dest: u64,
+}
+
+impl Drop for Unshow {
+    fn drop(&mut self) {
+        // (A top level the title allocates is on the card at its name.)
+        if top_stands(self.dest, self.dest) {
+            return;
+        }
+        let (old, handles) = match heap_slots().as_mut() {
+            Some(s) => s.unshow(self.dest),
+            None => return,
+        };
+        if let Some(old) = old {
+            old.retire();
+        }
+        for handle in handles {
+            // Only a slot that still holds a view of this top level.
+            if crate::descriptor::structure_view_at(handle) == Some(self.dest) {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+            }
+        }
+    }
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
@@ -3010,6 +3109,11 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             if !titles.contains(title) {
                 titles.push(*title);
             }
+        }
+    }
+    if kept_tops::census_on() {
+        for &title in &titles {
+            kept_tops::bound(title);
         }
     }
     if let Some(m) = map_read().as_ref() {
@@ -3354,6 +3458,12 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level: the title address of its instance array, and whether the card owns that memory.
+    listed: Option<(u64, bool)>,
+    /// Top level: what this build reads, to be compared with the next one's ([`kept_tops`]).
+    inputs: Option<kept_tops::Inputs>,
+    /// The generation of the structure this job made ([`Structure::generation`]).
+    generation: u64,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -3535,10 +3645,25 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let (scratches, entries) = read_build_batch_with(descs as u64, count, &mut read_title_bytes);
     let sorted = index_batch_scratches(scratches.len()).then(|| sorted_scratches(&scratches));
+    let asked: Vec<u64> = entries.iter().map(|e| e.1).collect();
     let mut jobs: Vec<Job> = Vec::new();
     for (i, dest, hdr, posts) in entries {
+        let copies = kept_tops::keeping().then(|| COPIES.with(|c| c.borrow().len()));
         if let Some(mut job) = job_with_header(dest, hdr) {
+            // Test only: as where memory for the build is refused, for some frames in a row.
+            if job.top && crate::perf_flags::test_rt_refuse_tops() && crate::frame::current() % 64 < 16 {
+                refuse_build(&mut jobs, dest, clear_destination);
+                continue;
+            }
             job.posts = posts;
+            kept_tops::census(&job);
+            if kept_tops::stands(list, &mut job, &jobs) {
+                // Nothing reads its instance array: no refresh of it either.
+                if let Some(copies) = copies {
+                    COPIES.with(|c| c.borrow_mut().truncate(copies));
+                }
+                continue;
+            }
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -3579,6 +3704,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
     }
     record(list, jobs, false);
+    unshow_refused(&asked);
 }
 
 /// Borrow ordered batches directly and preserve original descriptor order for unordered batches.
@@ -4619,6 +4745,15 @@ fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
+        if kept_tops::active() {
+            let unreadable = kept_tops::instance_copy_unreadable(
+                copy.owned(),
+                copy.fed(),
+                copy.has_open_upload_lock(),
+                copy.writes_pending(),
+            );
+            job.listed = Some((at, unreadable));
+        }
         #[cfg(feature = "diagnostics")]
         {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
@@ -5739,6 +5874,7 @@ fn record_jobs(
     let rt_mode = RtBarrierMode::for_list(l);
     let mut pass_wait = PassWait::with_prior(rt_mode == RtBarrierMode::Fast && handoff.prior_pre_valid);
     if jobs.iter().any(|j| j.cached.is_none() && !j.decodes.is_empty()) {
+        kept_tops::step(l, "layer: ray-tracing builds: inputs decoded");
         pass_wait.before_pass(l);
         ready.decode.bind(l);
         passes = true;
@@ -5758,6 +5894,7 @@ fn record_jobs(
     }
     if let Some((base, at)) = call.as_mut() {
         if jobs.iter().any(|j| !j.positions.is_empty()) {
+            kept_tops::step(l, "layer: ray-tracing builds: inputs decoded");
             pass_wait.before_pass(l);
             ready.positions.bind(l);
             passes = true;
@@ -5790,7 +5927,11 @@ fn record_jobs(
         array: u64,
     }
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
-    flush_before_tlas_instances(l, jobs.iter().any(|j| j.top));
+    let has_top = jobs.iter().any(|j| j.top);
+    if has_top {
+        kept_tops::step(l, "layer: ray-tracing builds: instance lists");
+    }
+    flush_before_tlas_instances(l, has_top);
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -6205,6 +6346,8 @@ fn record_jobs(
             let ready_flag = needs_ready
                 .then(|| batch_ready.get_or_insert_with(|| Arc::new(AtomicBool::new(false))).clone());
             let title_build_frame = (compact_on && job.title_slab && !updating).then_some(current_frame);
+            let generation = next_generation();
+            job.generation = generation;
             let structure = Structure {
                 resource,
                 gpu,
@@ -6219,7 +6362,7 @@ fn record_jobs(
                 range,
                 ranges,
                 compactable,
-                generation: next_generation(),
+                generation,
                 ready: ready_flag,
                 title_build_frame,
                 auto_compacted: false,
@@ -6417,7 +6560,14 @@ fn record_jobs(
             }
         }
     }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    crate::cardzones::own(
+        l,
+        match (kept_tops::census_on(), tops.is_empty()) {
+            (false, _) => "layer: ray-tracing structure builds",
+            (true, true) => "layer: ray-tracing builds: bottom levels",
+            (true, false) => "layer: ray-tracing builds: top levels",
+        },
+    );
     let defer_blas_post = rt_mode == RtBarrierMode::Fast && tops.is_empty() && next_is_top && post.is_none();
     let has_compute_writes = !writes.is_empty() || std::mem::take(&mut handoff.pending_compute_writes);
     let batch_limit = effective_rt_batch_limit(rt_serial_builds_enabled(), rt_max_batch());
@@ -6521,8 +6671,10 @@ fn record_jobs(
             handoff.pending_compute_writes = has_compute_writes;
         }
     }
+    kept_tops::step(l, "layer: ray-tracing builds: sizes and after");
     for (k, resource, gpu, span, holds) in &tops {
         shown_built(l, jobs[*k].dest, resource, *gpu, span, holds);
+        kept_tops::recorded(l, &mut jobs[*k]);
     }
     give_sizes(l, post.as_ref(), jobs, &descs);
     if let Some(flag) = batch_ready {

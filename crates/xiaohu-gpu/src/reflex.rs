@@ -71,12 +71,13 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
 
+pub(crate) mod band;
 pub(crate) mod feed;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
@@ -171,6 +172,9 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    /// Around a present that is not the title's own ([`band`]).
+    OutOfBandPresentStart = 11,
+    OutOfBandPresentEnd = 12,
 }
 
 struct Api {
@@ -183,6 +187,8 @@ struct Api {
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
     get_latency: Option<GetLatency>,
+    /// The out-of-band calls, where they are asked for.
+    band: Option<band::Calls>,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -470,6 +476,7 @@ fn load() -> Result<Api, String> {
             sleep: unused_sleep,
             marker: unused_marker,
             get_latency: None,
+            band: None,
         });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
@@ -514,7 +521,8 @@ fn load() -> Result<Api, String> {
         // SAFETY: find returned the non-null NVAPI entry with this header signature.
         unsafe { std::mem::transmute::<*mut c_void, GetLatency>(f) }
     });
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, get_latency })
+    let band = band::Calls::find(&find);
+    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, get_latency, band })
 }
 
 /// A frame's number (0: none, the frame goes without markers), and whether a
@@ -746,6 +754,10 @@ fn mark(frame: u64, kind: Kind) {
         return;
     }
     let Some(Ok(api)) = API.get() else { return };
+    if matches!(kind, Kind::OutOfBandPresentStart | Kind::OutOfBandPresentEnd) {
+        band::mark(api, frame, kind);
+        return;
+    }
     if api.streamline {
         if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
@@ -819,6 +831,27 @@ pub fn tick_begin() {
     // (The token holds the mode until the marker is out.)
     let Some(token) = Token::tick(&SUBMITTING, |frame| driver_sleep(frame, pacing)) else { return };
     mark(token.frame, Kind::SimulationStart);
+    if crate::present_trace::enabled() {
+        note_tick(&TICKS, token.frame, crate::present_trace::qpc_now());
+    }
+}
+
+/// When the newest ticks began, for the present trace: the number and the
+/// clock (QPC). Far more than the frames that can be on their way.
+type Ticks = [(AtomicU64, AtomicI64); 64];
+static TICKS: Ticks = [const { (AtomicU64::new(0), AtomicI64::new(0)) }; 64];
+
+fn note_tick(ticks: &Ticks, frame: u64, qpc: i64) {
+    let (number, at) = &ticks[frame as usize % ticks.len()];
+    number.store(0, Release);
+    at.store(qpc, Release);
+    number.store(frame, Release);
+}
+
+/// 0: no such tick, or not among the newest.
+fn tick_at(ticks: &Ticks, frame: u64) -> i64 {
+    let (number, at) = &ticks[frame as usize % ticks.len()];
+    if frame != 0 && number.load(Acquire) == frame { at.load(Acquire) } else { 0 }
 }
 
 /// The driver's sleep, unless it is turned off; `frame`: the tick's number,
@@ -1086,6 +1119,11 @@ pub(crate) struct Presentation<'a> {
     state: &'a State,
     marker: &'a dyn Fn(u64, Kind),
     submitted: bool,
+    /// The frame's present was left to another thread ([`handed`]): the
+    /// submit thread may be in a later frame by the time it is made.
+    handed: bool,
+    /// Marked as out of band: one of several presents of its frame ([`band`]).
+    out_of_band: bool,
 }
 
 impl<'a> Presentation<'a> {
@@ -1094,7 +1132,24 @@ impl<'a> Presentation<'a> {
         if frame != 0 {
             if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
         }
-        Self { frame, token: None, state, marker, submitted: false }
+        Self { frame, token: None, state, marker, submitted: false, handed: false, out_of_band: false }
+    }
+
+    /// The number to mark the frame's present with where another thread makes
+    /// it, once this one has ended the submission; 0: none.
+    pub(crate) fn number(&self) -> u64 {
+        if self.submitted { self.frame } else { 0 }
+    }
+
+    /// When the frame's game tick began, as the present trace's clock has it;
+    /// 0: not known, or no trace is written.
+    pub(crate) fn tick_qpc(&self) -> i64 {
+        tick_at(&TICKS, self.frame)
+    }
+
+    /// The present of frame `frame` ([`Presentation::number`]) alone.
+    fn handed_on(state: &'a State, marker: &'a dyn Fn(u64, Kind), frame: u64) -> Option<Self> {
+        (frame != 0).then_some(Self { frame, token: None, state, marker, submitted: true, handed: true, out_of_band: false })
     }
 
     #[cfg(test)]
@@ -1110,8 +1165,10 @@ impl<'a> Presentation<'a> {
     /// before tagging leaves both the tags and the markers without a token.
     pub(crate) fn pin(&mut self) -> u64 {
         if self.token.is_none() && self.frame != 0 {
+            // (A number from before a change of the mode is turned away by
+            // the marker itself.)
             self.token = Token::acquire(self.state, |frames| {
-                if frames.presenting == self.frame { self.frame } else { 0 }
+                if frames.presenting == self.frame || (self.handed && frames.active) { self.frame } else { 0 }
             });
         }
         self.token.as_ref().map_or(0, |token| token.frame)
@@ -1179,16 +1236,21 @@ impl<'a> Presentation<'a> {
             self.clear();
             return call();
         }
-        let cpu_pause_on = crate::perf_flags::reflex_cpu_pause();
+        let (start, end) = if self.out_of_band {
+            (Kind::OutOfBandPresentStart, Kind::OutOfBandPresentEnd)
+        } else {
+            (Kind::PresentStart, Kind::PresentEnd)
+        };
+        let cpu_pause_on = !self.out_of_band && crate::perf_flags::reflex_cpu_pause();
         if cpu_pause_on {
             let mut frames = self.state.lock();
             frames.last_presented_frame = frames.last_presented_frame.max(self.frame);
         }
-        (self.marker)(self.frame, Kind::PresentStart);
+        (self.marker)(self.frame, start);
         let present_started = cpu_pause_on.then(Instant::now);
         let result = call();
         let present_us = present_started.map(|started| started.elapsed().as_micros() as u64);
-        (self.marker)(self.frame, Kind::PresentEnd);
+        (self.marker)(self.frame, end);
         self.clear();
         if let Some(us) = present_us {
             on_frame_presented(us);
@@ -1222,6 +1284,13 @@ pub(crate) fn presentation() -> Presentation<'static> {
     crate::framewarp::on_present_begin();
     apply_mode();
     Presentation::begin(&SUBMITTING, &mark)
+}
+
+/// The present of frame `number` ([`Presentation::number`]) on a thread other
+/// than the title's: frame generation's pacer shows the frame's own picture
+/// after the title's present call has returned. None for 0.
+pub(crate) fn handed(number: u64) -> Option<Presentation<'static>> {
+    Presentation::handed_on(&SUBMITTING, &mark, number)
 }
 
 /// Mark a final list only after its signal succeeds, before registering the fence wait.
@@ -1359,7 +1428,10 @@ fn latency(reports: &mut [FrameTiming], last_frame_id: &mut u64) -> Option<Laten
         valid |= stats.gpu.add(r.gpu);
         // gpuActiveRenderTimeUs is a duration excluding idle time. Only
         // gpuRenderEndTime is an endpoint on the input sample's clock.
-        valid |= stats.total.add([r.input, r.gpu[1]]);
+        // No input marker is sent: the title reads the pads at the start of
+        // the simulation, right behind the driver's sleep.
+        let input = if r.input != 0 { r.input } else { r.sim[0] };
+        valid |= stats.total.add([input, r.gpu[1]]);
         if valid {
             stats.frames += 1;
             *last_frame_id = r.frame_id;
@@ -1393,10 +1465,74 @@ pub(crate) fn latency_line_for_test(reports: &mut [FrameTiming], last: &mut u64)
     latency(reports, last).map(|stats| stats.to_string())
 }
 
-fn latency_since_line() -> Option<Latency> {
+fn latency_since_line() -> Option<(Latency, Option<String>)> {
     static LAST: Mutex<u64> = Mutex::new(0);
     let mut reports = latency_reports(API.get()?.as_ref().ok()?)?;
-    latency(&mut reports, &mut LAST.lock().unwrap_or_else(PoisonError::into_inner))
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let slowest = slowest(&mut reports, *last);
+    latency(&mut reports, &mut last).map(|stats| (stats, slowest))
+}
+
+/// Only a frame over this is told by itself (as in `crate::long_frames`).
+const SLOW_US: u64 = 40_000;
+
+/// Of the reports behind frame `last`, the one whose present ended longest
+/// after that of the frame before, stage by stage beside the middle one of each
+/// stage: which thread of the title was late. `None` if it was not over
+/// [`SLOW_US`] and half over the middle one, or there are too few reports.
+///
+/// The reports are asked for once in 5 s for [`latency`] anyway and hold the
+/// newest 64 frames, so a slow frame may lie before them.
+fn slowest(reports: &mut [FrameTiming], last: u64) -> Option<String> {
+    const STAGES: usize = 6;
+    reports.sort_unstable_by_key(|r| r.frame_id);
+    let us = |from: u64, to: u64| if from == 0 { 0 } else { to.saturating_sub(from) };
+    let rows: Vec<(u64, [u64; STAGES])> = reports
+        .windows(2)
+        .filter(|w| w[0].frame_id > last && w[0].frame_id < w[1].frame_id && w[0].present[1] != 0 && w[1].present[1] != 0)
+        .map(|w| {
+            let r = &w[1];
+            let stages = [
+                us(w[0].present[1], r.present[1]),
+                us(r.sim[0], r.sim[1]),
+                us(r.sim[0], r.submit[0]),
+                us(r.submit[0], r.submit[1]),
+                us(r.present[0], r.present[1]),
+                us(r.gpu[0], r.gpu[1]),
+            ];
+            (r.frame_id, stages)
+        })
+        .collect();
+    if rows.len() < 16 {
+        return None;
+    }
+    let &(frame, slow) = rows.iter().max_by_key(|(_, s)| s[0])?;
+    let middle: [u64; STAGES] = std::array::from_fn(|i| {
+        let mut all: Vec<u64> = rows.iter().map(|(_, s)| s[i]).collect();
+        let at = all.len() / 2;
+        *all.select_nth_unstable(at).1
+    });
+    if slow[0] <= SLOW_US || slow[0] * 2 < middle[0] * 3 {
+        return None;
+    }
+    let ms = |i: usize| (slow[i] as f64 / 1e3, middle[i] as f64 / 1e3);
+    let mut out = format!(
+        "the slowest of {} frames, {frame}, came {:.1} ms behind the one before (the middle one {:.1})",
+        rows.len(),
+        ms(0).0,
+        ms(0).1
+    );
+    for (i, name) in [
+        (1, "its game tick took"),
+        (2, "from the tick's start to its first submission"),
+        (3, "from its first to its last submission"),
+        (4, "its present"),
+        (5, "from the card's start on it to the end"),
+    ] {
+        use std::fmt::Write as _;
+        let _ = write!(out, ", {name} {:.1} ({:.1})", ms(i).0, ms(i).1);
+    }
+    Some(out)
 }
 
 /// The log's lines of what was counted since the last, while the mode is
@@ -1424,9 +1560,13 @@ pub(crate) fn line() {
             longest as f64 / 1e3,
         );
     }
-    if let Some(stats) = latency_since_line() {
+    if let Some((stats, slowest)) = latency_since_line() {
         tracing::info!("  Reflex latency: {stats}");
+        if let Some(slowest) = slowest {
+            tracing::info!("  Reflex: {slowest}");
+        }
     }
+    band::line();
     cpu_pause_line();
     reflex_harden_line();
     tracing::debug!(
@@ -2574,6 +2714,47 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn a_present_left_to_another_thread_is_marked_with_its_own_frame() {
+        let state = State::new(Submitting { active: true, every_frame: true, ..Default::default() });
+        let marks = RefCell::new(Vec::new());
+        let mark = |frame: u64, kind: Kind| marks.borrow_mut().push((frame, kind));
+        let mut first = Presentation::begin(&state, &mark);
+        assert_eq!(first.number(), 0, "its submission has not ended");
+        first.submitted();
+        let number = first.number();
+        assert_eq!(number, 1);
+        drop(first);
+        // The submit thread is in the next frame when the picture is shown.
+        let next = Presentation::begin(&state, &mark);
+        let mut late = Presentation::handed_on(&state, &mark, number).expect("a number");
+        assert!(late.present(|| true));
+        drop(late);
+        assert_eq!(*marks.borrow(), [(1, Kind::SubmitEnd), (1, Kind::PresentStart), (1, Kind::PresentEnd)]);
+        assert_eq!(state.lock().presenting, next.frame, "the frame in hand is left alone");
+        assert_eq!(state.lock().users, 0);
+        // No markers with the mode off, or without a number.
+        state.lock().active = false;
+        let mut off = Presentation::handed_on(&state, &mark, number).expect("a number");
+        assert!(off.present(|| true));
+        assert_eq!(marks.borrow().len(), 3);
+        assert!(Presentation::handed_on(&state, &mark, 0).is_none());
+    }
+
+    #[test]
+    fn a_ticks_beginning_is_found_by_its_number_while_it_is_new() {
+        let ticks: Ticks = [const { (AtomicU64::new(0), AtomicI64::new(0)) }; 64];
+        assert_eq!(tick_at(&ticks, 0), 0);
+        assert_eq!(tick_at(&ticks, 7), 0);
+        for frame in 1..=70 {
+            note_tick(&ticks, frame, frame as i64 * 100);
+        }
+        assert_eq!(tick_at(&ticks, 70), 7_000);
+        assert_eq!(tick_at(&ticks, 7), 700);
+        assert_eq!(tick_at(&ticks, 6), 0, "a later tick has its place");
+        assert_eq!(tick_at(&ticks, 0), 0, "no frame has the number 0");
+    }
+
+    #[test]
     fn reflex_boost_env_promotes_on_without_overriding_off() {
         assert!(parse_boost(Some("1")));
         assert!(parse_boost(Some("true")));
@@ -2706,6 +2887,38 @@ mod tests {
     }
 
     #[test]
+    fn the_slowest_frame_is_told_stage_by_stage() {
+        // A frame every 20 ms; number 30 ended 45 ms later than due, by its tick.
+        let frame = |id: u64| {
+            let (late, tick) = if id >= 30 { (45_000, if id == 30 { 60_000 } else { 15_000 }) } else { (0, 15_000) };
+            let end = 1_000_000 + id * 20_000 + late;
+            FrameTiming {
+                frame_id: id,
+                sim: [end - tick - 12_000, end - 12_000],
+                submit: [end - 9_000, end - 1_500],
+                present: [end - 1_000, end],
+                gpu: [end - 8_000, end + 2_000],
+                ..Default::default()
+            }
+        };
+        let mut reports: Vec<_> = (1..=40).rev().map(frame).collect();
+        let text = slowest(&mut reports, 0).expect("one is slow");
+        assert_eq!(
+            text,
+            "the slowest of 39 frames, 30, came 65.0 ms behind the one before (the middle one 20.0), its game tick took \
+             60.0 (15.0), from the tick's start to its first submission 63.0 (18.0), from its first to its last \
+             submission 7.5 (7.5), its present 1.0 (1.0), from the card's start on it to the end 10.0 (10.0)"
+        );
+        assert_eq!(slowest(&mut reports, 30), None, "told with the line before");
+        let mut even: Vec<_> = (1..=29).map(frame).collect();
+        assert_eq!(slowest(&mut even, 0), None);
+        assert_eq!(slowest(&mut [], 0), None);
+        // Reports without presents (a repeat, a frame the driver lost) say nothing.
+        let mut bare = vec![FrameTiming { frame_id: 5, gpu: [1, 90_000], ..Default::default() }; 40];
+        assert_eq!(slowest(&mut bare, 0), None);
+    }
+
+    #[test]
     fn latency_snapshots_count_only_new_frames_in_any_ring_order() {
         let frame = |id| FrameTiming {
             frame_id: id,
@@ -2764,7 +2977,8 @@ mod tests {
         assert_eq!(summary.submit.millis(), Some((1, 1.0, 1.0)));
         assert_eq!(summary.driver_present.millis(), Some((2, 0.5, 0.75)));
         assert_eq!(summary.gpu.millis(), Some((2, 2.0, 3.0)));
-        assert_eq!(summary.total.millis(), Some((1, 8.5, 8.5)));
+        // The second has no input sample: from its simulation's start.
+        assert_eq!(summary.total.millis(), Some((2, 7.5, 8.5)));
         assert!(latency(&mut reports, &mut last).is_none());
     }
 

@@ -540,6 +540,14 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+/// The one persistent table, 0, of `slots` view slots at `start` (a test in a
+/// process of its own).
+#[cfg(test)]
+pub(crate) fn set_persistent_for_test(start: u64, slots: u64) {
+    let table = Table { start, end: start + 32 * slots, index: 0 };
+    assert!(PERSISTENT.set(Persistent::from_tables(vec![table], vec![1u64].into_boxed_slice())).is_ok());
+}
+
 /// The count of writes into persistent table `i` so far.
 #[inline]
 pub(crate) fn writes(i: u32) -> u64 {

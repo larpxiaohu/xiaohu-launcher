@@ -4216,6 +4216,35 @@ pub(crate) fn opt_heap_pass_claim_early() -> bool {
     )
 }
 
+/// `XIAOHU_RT_READ_IN_PLACE` (alias `VICTORY_RT_READ_IN_PLACE`, default off):
+/// the title's inputs of ray-tracing structure builds are read where they are,
+/// with the system asked only for what faults (`bvh.rs`, `read_input`).
+#[inline]
+pub(crate) fn rt_read_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_RT_READ_IN_PLACE",
+        "VICTORY_RT_READ_IN_PLACE",
+        "read the inputs of ray-tracing structure builds in place",
+    )
+}
+
+/// `XIAOHU_FEED_LANE_NEAR` (alias `VICTORY_FEED_LANE_NEAR`, default off): a
+/// thread's lane gathers its announcements in ordinary memory and writes them
+/// to upload memory at once when it hands them over (`heapfeed_lanes.rs`,
+/// `LaneState::land`).
+#[inline]
+pub(crate) fn feed_lane_near() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_FEED_LANE_NEAR",
+        "VICTORY_FEED_LANE_NEAR",
+        "gather a thread's announcements to the fed graphics heap in ordinary memory first",
+    )
+}
+
 /// `XIAOHU_HEAP_PASS_WAIT` (alias `VICTORY_HEAP_PASS_WAIT`, default on): a
 /// submission waits for the frame's heap pass while a recording thread still
 /// makes it (`crate::draw::wait_for_heap_pass`).
@@ -4245,6 +4274,22 @@ pub(crate) fn feed_lane_handover() -> bool {
     )
 }
 
+/// `XIAOHU_FEED_TAKE_ORDER` (alias `VICTORY_FEED_TAKE_ORDER`, default on): a
+/// submission takes the feed's copies up to its own place in their order and
+/// leaves later ones to the next, so that no later submission puts older bytes
+/// over newer ones (`heapfeed_lanes.rs`, `cut`). Apart from
+/// [`feed_lane_handover`], which it needs, so that it can go off alone.
+#[inline]
+pub(crate) fn feed_take_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_FEED_TAKE_ORDER",
+        "VICTORY_FEED_TAKE_ORDER",
+        "copies into the fed graphics heap keep their order from one submission to the next",
+    )
+}
+
 /// `XIAOHU_TEST_FEED_HANDOVER_STALL_MS` (test only, unset: none, at most 200):
 /// every 64th hand-over of a lane with announcements in it takes this long, as
 /// on a thread the system takes off its processor.
@@ -4260,6 +4305,95 @@ pub(crate) fn test_feed_handover_stall() -> Option<std::time::Duration> {
     })
 }
 
+/// `XIAOHU_PIECE_REST` (alias `VICTORY_PIECE_REST`, default on): the card
+/// memory of a released piece of streamed geometry is given again only once
+/// the lists recorded before its release have been sent and have run
+/// (`crate::pieces`, `Resting`). Off: once the submissions counted at the
+/// release have run.
+#[inline]
+pub(crate) fn piece_rest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_PIECE_REST",
+        "VICTORY_PIECE_REST",
+        "the card memory of released geometry rests until the lists recorded before its release have run",
+    )
+}
+
+/// `XIAOHU_TEST_PIECE_ZERO=1` (test only, unset: off): the card memory of a
+/// released piece is filled with zeros when it is free again, so that a list
+/// that still reads it draws nothing there.
+#[inline]
+pub(crate) fn test_piece_zero() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XIAOHU_TEST_PIECE_ZERO").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("test: the card memory of released geometry is filled with zeros once it is free (XIAOHU_TEST_PIECE_ZERO)");
+        }
+        on
+    })
+}
+
+/// `XIAOHU_TEST_RT_REFUSE_TOPS=1` (test only, unset: off): in 16 of every 64
+/// frames each top-level structure build is refused, as where there is no memory
+/// for it.
+#[inline]
+pub(crate) fn test_rt_refuse_tops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XIAOHU_TEST_RT_REFUSE_TOPS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("test: in 16 of every 64 frames top-level ray-tracing builds are refused (XIAOHU_TEST_RT_REFUSE_TOPS)");
+        }
+        on
+    })
+}
+
+/// `XIAOHU_TEST_SUBMIT_STALL_MS` (test only, unset: none, at most 200): every
+/// 16th submission takes this long between its start and its number.
+#[inline]
+pub(crate) fn test_submit_stall() -> Option<std::time::Duration> {
+    static STALL: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *STALL.get_or_init(|| {
+        let ms = std::env::var("XIAOHU_TEST_SUBMIT_STALL_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "test: every 16th submission is held up before it is counted (XIAOHU_TEST_SUBMIT_STALL_MS)");
+            std::time::Duration::from_millis(ms)
+        })
+    })
+}
+
+/// `XIAOHU_UPLOAD_RESERVE` (alias `VICTORY_UPLOAD_RESERVE`, default on): 8 MB of
+/// upload memory kept from the first submission on, through which bytes that
+/// found none go up ahead of the lists that read them (`crate::upload_reserve`).
+#[inline]
+pub(crate) fn upload_reserve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_UPLOAD_RESERVE",
+        "VICTORY_UPLOAD_RESERVE",
+        "upload memory kept for a submission's bytes that find none",
+    )
+}
+
+/// `XIAOHU_TEST_UPLOAD_REFUSE` (test only, unset: none, `2..=1000`): of the
+/// asks for upload memory whose bytes can be owed, one in so many is let
+/// through and the others are refused, as by a PC whose memory is used up.
+#[inline]
+pub(crate) fn test_upload_refuse() -> Option<u64> {
+    static EACH: OnceLock<Option<u64>> = OnceLock::new();
+    *EACH.get_or_init(|| {
+        let each = std::env::var("XIAOHU_TEST_UPLOAD_REFUSE").ok()?.trim().parse::<u64>().ok()?.min(1000);
+        (each > 1).then(|| {
+            tracing::warn!(each, "test: only one ask for upload memory in this many is let through (XIAOHU_TEST_UPLOAD_REFUSE)");
+            each
+        })
+    })
+}
+
 /// What a submission does about buffer views written since the last heap pass
 /// ([`heap_pass_catch_up`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4269,13 +4403,17 @@ pub(crate) enum CatchUp {
     /// Makes them for lists recorded before the frame count moved, unless a
     /// recording thread has begun the frame's pass: then waits for that one.
     Behind,
+    /// ... and for submissions with a program that poses bodies and picks
+    /// views by index (`crate::cullfirst::IndexUser::Body`).
+    Bodies,
     /// Makes them for every submission whose lists pick views by index.
     All,
 }
 
 /// `XIAOHU_HEAP_PASS_CATCH_UP` (alias `VICTORY_HEAP_PASS_CATCH_UP`, default
-/// `1`): `0` off, `1` lists recorded before the frame count moved, `2` every
-/// submission (`crate::draw::before_submission`).
+/// `1`): `0` off, `1` lists recorded before the frame count moved, `skin` those
+/// and lists that pose bodies, `2` every submission
+/// (`crate::draw::before_submission`).
 #[inline]
 pub(crate) fn heap_pass_catch_up() -> CatchUp {
     static MODE: OnceLock<CatchUp> = OnceLock::new();
@@ -4288,7 +4426,7 @@ pub(crate) fn heap_pass_catch_up() -> CatchUp {
         tracing::info!(
             ?mode,
             "heap pass: lists recorded before the frame count moved get the views written for them at their submission \
-             (XIAOHU_HEAP_PASS_CATCH_UP: 0 off, 1 those lists, 2 every submission)"
+             (XIAOHU_HEAP_PASS_CATCH_UP: 0 off, 1 those lists, skin also lists that pose bodies, 2 every submission)"
         );
         mode
     })
@@ -4298,8 +4436,20 @@ fn parse_catch_up(raw: Option<&str>) -> CatchUp {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => CatchUp::Off,
         Some("2" | "all") => CatchUp::All,
+        Some("skin") => CatchUp::Bodies,
         _ => CatchUp::Behind,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn heap_pass_catch_up_makes_views_for_bodies_only_when_asked() {
+    for unset in [None, Some(""), Some("1"), Some("on")] {
+        assert_eq!(parse_catch_up(unset), CatchUp::Behind, "{unset:?}");
+    }
+    assert_eq!(parse_catch_up(Some(" Skin ")), CatchUp::Bodies);
+    assert_eq!(parse_catch_up(Some("2")), CatchUp::All);
+    assert_eq!(parse_catch_up(Some("0")), CatchUp::Off);
 }
 
 /// `XIAOHU_TEST_FRAME_COUNT_HOLD_MS` (test only, unset: none, at most 200):
@@ -6034,6 +6184,63 @@ pub(crate) fn recorder_fast() -> bool {
     })
 }
 
+/// Keeps a second table list per root slot, of the layout before the last, so
+/// that fills of two layouts in turn are each built from the last fill of
+/// their own (`XIAOHU_TABLE_TWO_LAYOUTS`, alias `VICTORY_TABLE_TWO_LAYOUTS`,
+/// default OFF). The same words, found with less work.
+#[inline]
+pub(crate) fn table_two_layouts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_TABLE_TWO_LAYOUTS",
+        "VICTORY_TABLE_TWO_LAYOUTS",
+        "a second table list per root slot for fills of two layouts in turn",
+    )
+}
+
+/// Keeps the list a stage has of its own of a table (views in place of fed
+/// bytes) while the table's list stands (`XIAOHU_OWN_LIST_KEEP`, alias
+/// `VICTORY_OWN_LIST_KEEP`, default OFF).
+#[inline]
+pub(crate) fn own_list_keep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_OWN_LIST_KEEP",
+        "VICTORY_OWN_LIST_KEEP",
+        "a stage's own list of a table kept while the table stands",
+    )
+}
+
+/// `XIAOHU_RECORDER_FAST_CHECK` (alias `VICTORY_RECORDER_FAST_CHECK`, default
+/// OFF): one in how many answers of the recorder's fast paths is compared with
+/// the slow way's (`crate::draw`'s `recheck`); 0: none is. `1` is one in 61,
+/// a prime so that no order of draws hides one from it.
+#[inline]
+pub(crate) fn recorder_fast_check() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let x = std::env::var("XIAOHU_RECORDER_FAST_CHECK").ok();
+        let v = std::env::var("VICTORY_RECORDER_FAST_CHECK").ok();
+        let set = |raw: &Option<String>| raw.as_ref().is_some_and(|r| !r.trim().is_empty());
+        let raw = if set(&x) { x } else { v };
+        let every = parse_recorder_fast_check(raw.as_deref());
+        if every != 0 {
+            tracing::info!(one_in = every, "XIAOHU_RECORDER_FAST_CHECK");
+        }
+        every
+    })
+}
+
+fn parse_recorder_fast_check(raw: Option<&str>) -> u32 {
+    let raw = raw.map_or("", str::trim);
+    if ["1", "on", "true", "yes"].iter().any(|on| raw.eq_ignore_ascii_case(on)) {
+        return 61;
+    }
+    raw.parse().unwrap_or(0)
+}
+
 #[cfg(test)]
 thread_local! {
     static COPY_PRE_SEND_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -6270,6 +6477,26 @@ pub(crate) fn shader_old_clean() -> bool {
     })
 }
 
+/// Whether the compiled pipelines of display drivers this PC no longer runs
+/// are removed from the cache (`XIAOHU_BLOBS_OLD_CLEAN` /
+/// `VICTORY_BLOBS_OLD_CLEAN`, default OFF).
+pub(crate) fn blobs_old_clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let x = std::env::var("XIAOHU_BLOBS_OLD_CLEAN").ok();
+        let v = std::env::var("VICTORY_BLOBS_OLD_CLEAN").ok();
+        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
+        if let Some(raw) = bad {
+            tracing::warn!(
+                var = "XIAOHU_BLOBS_OLD_CLEAN",
+                value = raw,
+                "unrecognized switch value; leaving off"
+            );
+        }
+        on
+    })
+}
+
 /// Weighted shader-compile permits (`XIAOHU_COMPILE_PERMITS` /
 /// `VICTORY_COMPILE_PERMITS`, default OFF): gates cold driver PSO compiles by
 /// DXIL IR byte size and live available physical/commit memory, caps concurrent
@@ -6465,6 +6692,14 @@ pub(crate) fn warm_workers_scale() -> bool {
     })
 }
 
+/// `XIAOHU_ENDED_VIEWS` / `VICTORY_ENDED_VIEWS` (default ON): the two programs that
+/// blur a character's make-up read zeros past the end of their weights, as on the
+/// console (`pipeline::host::ended_views`).
+pub(crate) fn ended_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on_bool(&ON, "XIAOHU_ENDED_VIEWS", "VICTORY_ENDED_VIEWS")
+}
+
 /// `XIAOHU_WARM_DRAWN_FIRST` / `VICTORY_WARM_DRAWN_FIRST` (default ON): where
 /// more early pipelines are listed than are kept ready, the ones drawn in
 /// earlier runs are kept (`pipeline::make::choose_warm_places`).
@@ -6526,9 +6761,9 @@ pub(crate) fn first_start() -> bool {
     })
 }
 
-/// The pure part of [`first_start`]. With AMD and Intel cards the pipelines
-/// put off are made only when a dispatch asks (`pipeline/first_start.rs`), and
-/// no first start has been seen there: off unless asked for.
+/// The pure part of [`first_start`]. With AMD and Intel cards no first start
+/// has been seen with it, and what it does there beside the rest
+/// (`pipeline/first_start.rs`) is untried: off unless asked for.
 fn first_start_of(xiaohu: Option<&str>, victory: Option<&str>, other_card: bool) -> bool {
     if other_card {
         parse_default_off_bool(xiaohu, victory).0
@@ -6630,6 +6865,55 @@ pub fn archive_precompile() -> bool {
 pub(crate) fn trim_budget_on_demand() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_TRIM_BUDGET_ON_DEMAND"))
+}
+
+/// Past the card's target, drop kept mip textures one by one only until the
+/// heaps have the reserve free, not until they have the whole deficit
+/// (`XIAOHU_KEPT_TRIM_BOUND`, default OFF; `crate::mips`).
+pub(crate) fn kept_trim_bound() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_KEPT_TRIM_BOUND"))
+}
+
+/// Have one upload heap made ahead on a thread of ours, and kept while empty,
+/// on cards under 10 GB too (`XIAOHU_UPLOAD_HEAP_AHEAD`, default OFF;
+/// `crate::heaps`). With `XIAOHU_ALLOC_OFF_FRAME` on it changes nothing.
+pub(crate) fn upload_heap_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_UPLOAD_HEAP_AHEAD"))
+}
+
+/// Have the card heaps and list scratch chunks of the world's first frames
+/// made on a thread of ours while the loading screen still shows
+/// (`XIAOHU_ENTRY_AHEAD`, default OFF; `crate::alloc_bg::enqueue_entry_ahead`).
+pub(crate) fn entry_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_ENTRY_AHEAD"))
+}
+
+/// Have the mesh pipelines of the first world bound once on a thread of ours
+/// between the startup warm-up and that world (`XIAOHU_ENTRY_BINDS`, default
+/// OFF; `crate::pipeline`).
+pub(crate) fn entry_binds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_ENTRY_BINDS"))
+}
+
+/// Keep more than one empty upload heap while the PC has memory to spare
+/// (`XIAOHU_UPLOAD_HEAP_STOCK`, default ON; `crate::heaps`).
+pub(crate) fn upload_heap_stock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "XIAOHU_UPLOAD_HEAP_STOCK";
+        xiaohu_core::switch::default_on_value(name, std::env::var_os(name).as_deref())
+    })
+}
+
+/// Step the streaming pressure by time, not by every frame of a loading
+/// screen (`XIAOHU_PRESSURE_STEP_TIME`, default OFF; `crate::cardmem`).
+pub(crate) fn pressure_step_time() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_PRESSURE_STEP_TIME"))
 }
 
 /// Pre-allocates streamed mip host textures on the storage landing thread
@@ -7066,7 +7350,15 @@ pub(crate) fn log_warm_switches() {
         buf_commit_pool();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
+        tracing::info!(enabled = kept_trim_bound(), "XIAOHU_KEPT_TRIM_BOUND");
+        tracing::info!(enabled = pressure_step_time(), "XIAOHU_PRESSURE_STEP_TIME");
+        tracing::info!(enabled = upload_heap_ahead(), "XIAOHU_UPLOAD_HEAP_AHEAD");
+        tracing::info!(enabled = entry_ahead(), "XIAOHU_ENTRY_AHEAD");
+        tracing::info!(level = crate::ceiling::level(), "XIAOHU_LOCK_CEILING");
+        tracing::info!(enabled = entry_binds(), "XIAOHU_ENTRY_BINDS");
+        tracing::info!(enabled = upload_heap_stock(), "XIAOHU_UPLOAD_HEAP_STOCK");
         tracing::info!(enabled = recorder_fast(), "XIAOHU_RECORDER_FAST");
+        recorder_fast_check();
         tracing::info!(enabled = copy_pre_send(), "XIAOHU_COPY_PRE_SEND");
         tracing::info!(enabled = fed_mapped(), "XIAOHU_FED_MAPPED");
         tracing::info!(
@@ -7407,6 +7699,18 @@ mod tests {
             sw.source = CpuSwitchSource::Switch;
         }
         assert_eq!(format_cpu_fast_in_effect(&all_off), "off (all 13 by switch)");
+    }
+
+    #[test]
+    fn recorder_fast_check_parses_how_many() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("-4"), Some("often")] {
+            assert_eq!(super::parse_recorder_fast_check(off), 0, "{off:?}");
+        }
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert_eq!(super::parse_recorder_fast_check(Some(on)), 61, "{on:?}");
+        }
+        assert_eq!(super::parse_recorder_fast_check(Some("7")), 7);
+        assert_eq!(super::recorder_fast_check(), 0);
     }
 
     #[test]
@@ -9091,6 +9395,27 @@ pub fn mesh_warm_early() -> bool {
     mesh_warm_early_cap() > 0
 }
 
+/// The most mesh pipelines noted as drawn early and collected for the next
+/// start's warm-up, at the end of the hold (`XIAOHU_MESH_WARM_EARLY`) or
+/// behind it (`XIAOHU_ENTRY_BINDS`); 0 with both off.
+pub(crate) fn early_mesh_cap() -> usize {
+    early_mesh_cap_of(mesh_warm_early_cap(), entry_binds())
+}
+
+const fn early_mesh_cap_of(early: usize, binds: bool) -> usize {
+    if early == 0 && binds { MESH_WARM_EARLY_DEFAULT_CAP } else { early }
+}
+
+#[cfg(test)]
+#[test]
+fn entry_binds_collects_the_usual_number_unless_the_other_switch_names_one() {
+    assert_eq!(early_mesh_cap_of(0, false), 0);
+    assert_eq!(early_mesh_cap_of(0, true), MESH_WARM_EARLY_DEFAULT_CAP);
+    assert_eq!(early_mesh_cap_of(128, true), 128);
+    assert_eq!(early_mesh_cap_of(128, false), 128);
+    assert!(!entry_binds(), "off by default");
+}
+
 #[cfg(test)]
 #[test]
 fn cardmap_buf_pool_defaults_off_and_gates_on_10gb_vram() {
@@ -9689,10 +10014,11 @@ static UPLOAD_HEAP_KEEP: OnceLock<bool> = OnceLock::new();
 /// blocks were dropped and made again on a frame thread, 20 in a burst, for
 /// stutters of 0.3 to 0.9 s; `0` restores the release rules before it).
 ///
-/// Below `alloc_bg::RAM_PREALLOC_RESERVE` (4 GiB free RAM), keeps at most two
-/// empty upload heaps until 15 s idle (then 1/s off-thread), or releases all
-/// after 1 s idle under 1 GiB free (`crate::upload_keep`). Above 4 GiB free
-/// RAM, behaviour is unchanged.
+/// Below `alloc_bg::RAM_PREALLOC_RESERVE` (4 GiB free RAM), no empty upload
+/// heap goes before 5 s without use; two stay until 15 s, one under 1 GiB free
+/// (`crate::upload_keep`). At critical commit pressure two stay for 1 s and the
+/// rest go at once. Above 4 GiB free RAM (5 GiB once it was in force), the
+/// earlier rules hold.
 pub fn init_upload_heap_keep() {
     let on = env_default_on_bool(
         &UPLOAD_HEAP_KEEP,
@@ -9702,7 +10028,9 @@ pub fn init_upload_heap_keep() {
     tracing::info!(
         on,
         floor_mb = crate::upload_keep::FLOOR >> 20,
+        hold_s = crate::upload_keep::HOLD.as_secs(),
         idle_s = crate::upload_keep::IDLE.as_secs(),
+        critical_idle_s = crate::upload_keep::CRITICAL_IDLE.as_secs(),
         "perf: keep empty upload heaps that were needed lately (XIAOHU_UPLOAD_HEAP_KEEP)"
     );
 }
@@ -9710,6 +10038,69 @@ pub fn init_upload_heap_keep() {
 #[inline]
 pub fn upload_heap_keep() -> bool {
     UPLOAD_HEAP_KEEP.get().copied().unwrap_or(true)
+}
+
+static ALIAS_ZERO_TARGETS: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_ZERO_TARGETS` (alias `VICTORY_ALIAS_ZERO_TARGETS`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, a render target of the alias pool the title discards to be
+/// drawn into is cleared to zero first, as the console's discard reads.
+pub fn init_alias_zero_targets() {
+    env_bool_default_off_with_alias(
+        &ALIAS_ZERO_TARGETS,
+        "XIAOHU_ALIAS_ZERO_TARGETS",
+        "VICTORY_ALIAS_ZERO_TARGETS",
+        "zero alias-pool render targets discarded to be drawn into",
+    );
+}
+
+#[inline]
+pub fn alias_zero_targets() -> bool {
+    ALIAS_ZERO_TARGETS.get().copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn alias_zero_targets_switch_defaults_off_and_inits_on_startup() {
+    startup_test::check(
+        "XIAOHU_ALIAS_ZERO_TARGETS",
+        init_alias_zero_targets,
+        alias_zero_targets,
+    );
+}
+
+static ALIAS_LISTS_LET_GO: OnceLock<bool> = OnceLock::new();
+
+/// Resolve `XIAOHU_ALIAS_LISTS_LET_GO` (alias `VICTORY_ALIAS_LISTS_LET_GO`)
+/// on the startup thread (default OFF).
+///
+/// When enabled, a title list recorded long ago and never submitted that
+/// names textures of an alias pool the title has replaced and released lets
+/// go of them, and with them of the pool's heap (`crate::list`).
+pub fn init_alias_lists_let_go() {
+    env_bool_default_off_with_alias(
+        &ALIAS_LISTS_LET_GO,
+        "XIAOHU_ALIAS_LISTS_LET_GO",
+        "VICTORY_ALIAS_LISTS_LET_GO",
+        "recordings never submitted let go of a replaced alias pool",
+    );
+}
+
+#[inline]
+pub fn alias_lists_let_go() -> bool {
+    ALIAS_LISTS_LET_GO.get().copied().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn alias_lists_let_go_switch_defaults_off_and_inits_on_startup() {
+    startup_test::check(
+        "XIAOHU_ALIAS_LISTS_LET_GO",
+        init_alias_lists_let_go,
+        alias_lists_let_go,
+    );
 }
 
 static ALIAS_HDR_ISOLATE: OnceLock<bool> = OnceLock::new();

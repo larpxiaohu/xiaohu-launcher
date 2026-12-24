@@ -1,5 +1,9 @@
 # Test switches (v3.1.11)
 
+**The easy way: double-click `TEST-FOR-US.cmd`.** It picks the one or two tests that help most on your PC, starts the game
+with and without the change, asks a few questions, puts your settings back and makes one zip to send. (For a release:
+the list of its tests is `scripts\tester-tests.psd1`.) What follows is for doing it by hand.
+
 All of these are OFF unless you set them. Set one (or a pair, where said) at a time, play the same scene as
 without it, and send REPORT.cmd output for both. Value to turn one on: `1` unless written otherwise.
 
@@ -14,12 +18,19 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
 - `XIAOHU_LIVE_STREAM_BUDGET=1`: when Windows reports the card over its memory budget, the game is allowed to stream
   in less world data until it is back under (never below half the start budget). 8 GB cards that go over budget in
   long sessions.
+- `XIAOHU_PRESSURE_STEP_TIME=1`: near textures come back to full detail sooner after a loading screen. 8 GB cards on
+  which walls, roads and clothes look blurred for a minute or more after a load.
 
 ## Hitches (short freezes) while textures stream in
 - `XIAOHU_LOADED_TEX_AHEAD=1`: textures that finished loading are fully created on the loading thread before the
   game first uses them, instead of during drawing. Anyone with hitches when driving into new areas.
 - `XIAOHU_TRIM_BUDGET_ON_DEMAND=1`: skips a video-memory query while trimming textures when nothing needs trimming.
   Anyone with small regular hitches; very small CPU saving otherwise.
+- `XIAOHU_KEPT_TRIM_BOUND=1`: with video memory full, textures the game may ask for again are kept in space that stays
+  reserved anyway, instead of being thrown away and loaded again. Cards whose log says "past its budget".
+- `XIAOHU_UPLOAD_HEAP_AHEAD=1`: keeps one spare block for uploads ready in the PC's memory instead of making it in the
+  middle of a frame. Cards with 6 or 8 GB, in PCs with 16 GB of RAM or more, whose log has "heaps made on a frame
+  thread" with `upload=1`.
 
 ## Frame generation
 - `XIAOHU_FG_RECOVERY=1`: if frame generation fails several frames in a row after it had been working, it tries the
@@ -45,6 +56,13 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
 - `XIAOHU_FRAME_CACHE=1`: keeps the game's recording threads and the layer's frame threads on cores that share one L3
   cache (one CCX on a Ryzen 3000 such as the 3600; the P-cores under one cache on Intel 12th-14th gen). Ryzen 3000 and
   Intel hybrid players. No effect on CPUs whose cores already share one cache (for example the Ryzen 5 5600X).
+
+- `XIAOHU_HYBRID_POOLS=wide` (Intel with fast and slow cores, above all Core Ultra 200 and laptops with four or six
+  fast cores): lets the game's own threads use the slow cores too instead of crowding on the fast ones. Compare fps
+  and smoothness with and without it, with frame generation as you normally play.
+- `XIAOHU_HYBRID_POOL_ROOM=halves` (Intel with exactly four slow cores: 12600K, 12700K, 13400, 14400, 12450H, 12650H;
+  only while frame generation is on): the game's recording threads also get the second halves of the fast cores.
+  Compare fps and the evenness of the generated frames with and without it.
 
 ## Slow-frame log (for reports)
 - `XIAOHU_SLOW_FRAME_TRACE=1`: for every frame that takes over 50 ms, one log line says what that frame and the one

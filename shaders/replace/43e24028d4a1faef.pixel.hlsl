@@ -3,6 +3,7 @@
 // World/material 5-RT G-buffer PS (paired with mesh b7a81f5b96f4ca93).
 // Exact ABI & bit-exact semantics (-O3 -Gis); compiled for 1M and 2M view heaps.
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -116,7 +117,7 @@ static uint table_entry(uint table_base, uint byte_off) {
 
 static ByteAddressBuffer open_raw(uint e, out uint base_shift) {
     bool in_heap = (e >> 31u) != 0u;
-    uint slot = select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT));
+    uint slot = XIAOHU_ONE_SLOT(select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT)));
     uint sh_slot = select(in_heap, 0u, min(e, 2097151u));
     uint sh = view_shifts.Load(sh_slot << 2u);
     uint heap_off = (e << 4u) | ((e >> 26u) & 12u);
@@ -126,7 +127,7 @@ static ByteAddressBuffer open_raw(uint e, out uint base_shift) {
 
 static ByteAddressBuffer open_cbv(uint e, out uint base_off) {
     bool in_heap = (e >> 31u) != 0u;
-    uint slot = select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT));
+    uint slot = XIAOHU_ONE_SLOT(select(in_heap, HEAP_VIEW_SLOT, min(e, NULL_SLOT)));
     base_off = select(in_heap, e << 4u, 0u);
     return ResourceDescriptorHeap[slot];
 }
@@ -147,7 +148,7 @@ static float mad_unfused_exact(float x) {
 PSOut main(PSIn inp) {
     PSOut outv = (PSOut)0;
 
-    uint row = ud[4].y;
+    uint row = XIAOHU_HOST_ZERO(ud[4].y);
     uint4 ud2 = ud[2u + row];
     uint4 ud3 = ud[3u + row];
     uint t0_base = ud2.x;
@@ -233,7 +234,7 @@ PSOut main(PSIn inp) {
         float rv = mad(r_p0.y, rel_pos.y, r_p1.x);
         float rz = saturate(mad(r_p0.z, rel_pos.z, r_p1.y));
 
-        uint rtex_slot = min(table_entry(t0_base, 5184u), NULL_SLOT);
+        uint rtex_slot = XIAOHU_ONE_SLOT(min(table_entry(t0_base, 5184u), NULL_SLOT));
         Texture2D<float4> rtex = ResourceDescriptorHeap[rtex_slot];
         float r_depth = rtex.Sample(s1, float2(ru, rv)).x;
 
@@ -258,7 +259,7 @@ PSOut main(PSIn inp) {
         float sv = mad(r_s0.y, rel_pos.y, r_s1.x);
         float sz = saturate(mad(r_s0.z, rel_pos.z, r_s1.y));
 
-        uint stex_slot = min(table_entry(t0_base, 5216u), NULL_SLOT);
+        uint stex_slot = XIAOHU_ONE_SLOT(min(table_entry(t0_base, 5216u), NULL_SLOT));
         Texture2D<float4> stex = ResourceDescriptorHeap[stex_slot];
         rain_occ = stex.SampleCmpLevelZero(s0, float2(su, sv), sz);
     }
@@ -276,13 +277,13 @@ PSOut main(PSIn inp) {
     SamplerState smp75 = SamplerDescriptorHeap[75u];
     SamplerState smp66 = SamplerDescriptorHeap[66u];
 
-    Texture2D<float4> tex_mask = ResourceDescriptorHeap[min(tex_id01.y & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_mask = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(tex_id01.y & 0x07ffffffu, TITLE_LIMIT))];
     float4 mask_s = tex_mask.Sample(smp67, inp.tc0);
 
-    Texture2D<float4> tex_mr = ResourceDescriptorHeap[min(tex_id35.y & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_mr = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(tex_id35.y & 0x07ffffffu, TITLE_LIMIT))];
     float2 mr_rg = tex_mr.Sample(smp67, inp.tc0).xy;
 
-    Texture2D<float4> tex_alb = ResourceDescriptorHeap[min(tex_id01.x & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_alb = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(tex_id01.x & 0x07ffffffu, TITLE_LIMIT))];
     float3 alb_s = tex_alb.Sample(smp82, inp.tc0).xyz;
 
     // Normalize T, B, N (exact baseline f16-roundtripped values)
@@ -333,7 +334,7 @@ PSOut main(PSIn inp) {
         }
         float slice_idx = round(trunc(slice_raw));
 
-        Texture2DArray<float4> tex_det = ResourceDescriptorHeap[min(tex_id35.x & 0x07ffffffu, TITLE_LIMIT)];
+        Texture2DArray<float4> tex_det = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(tex_id35.x & 0x07ffffffu, TITLE_LIMIT))];
         float3 det_s;
         [branch]
         if (c192.z != 0.0f) {
@@ -341,7 +342,7 @@ PSOut main(PSIn inp) {
             quad_derivs(det_u, du_x, du_y);
             quad_derivs(det_v, dv_x, dv_y);
 
-            Texture2DArray<float4> tex_noise = ResourceDescriptorHeap[min(table_entry(t0_base, 5056u), NULL_SLOT)];
+            Texture2DArray<float4> tex_noise = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(table_entry(t0_base, 5056u), NULL_SLOT))];
             float noise_v = tex_noise.SampleLevel(smp66, float3(asfloat(0x3ca3d70au) * det_u, asfloat(0x3ca3d70au) * det_v, 0.0f), 0.0f).x;
             float n8 = 8.0f * noise_v;
             float nf = frac(n8);
@@ -373,7 +374,7 @@ PSOut main(PSIn inp) {
     }
 
     // 8. Base normal map & detail-normal RNM/blend
-    Texture2D<float4> tex_nm = ResourceDescriptorHeap[min(tex_id35.z & 0x07ffffffu, TITLE_LIMIT)];
+    Texture2D<float4> tex_nm = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(tex_id35.z & 0x07ffffffu, TITLE_LIMIT))];
     float2 nm_rg = tex_nm.Sample(smp75, inp.tc0).xy;
 
     float3 c160_xyz = asfloat(buf_cb2.Load3(min(cb2_off + 160u, 0x7fffffc0u)));
@@ -435,7 +436,7 @@ PSOut main(PSIn inp) {
     float c0_w = asfloat(buf_cb2.Load(min(cb2_off + 12u, 0x7fffffc0u)));
 
     float2 wet_uv = float2(mad(wet_scale, vp_cam.x - cam_orig.x, 0.5f), mad(wet_scale, vp_cam.y - cam_orig.y, 0.5f));
-    Texture2D<float4> tex_wet = ResourceDescriptorHeap[min(table_entry(t0_base, 3136u), NULL_SLOT)];
+    Texture2D<float4> tex_wet = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(table_entry(t0_base, 3136u), NULL_SLOT))];
     float wet_tex = tex_wet.SampleLevel(smp66, wet_uv, 0.0f).x;
 
     float v_neg_inv = -rsqrt(mad(vp_cam.z, vp_cam.z, mad(vp_cam.x, vp_cam.x, vp_cam.y * vp_cam.y)));

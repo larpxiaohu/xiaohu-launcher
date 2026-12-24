@@ -42,6 +42,8 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    // Pieces are placed in the smallest free space that takes them (`xiaohu_d3d12ma_set_fit`).
+    bool fit;
     BOOL prioritizeTargets;
     BOOL trackStreamedHeaps;
     SRWLOCK trackedLock;
@@ -117,6 +119,7 @@ extern "C" HRESULT xiaohu_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ada
     made->pools[1] = nullptr;
     made->pools[2] = nullptr;
     made->block = block;
+    made->fit = false;
     made->prioritizeTargets = prioritizeTargets;
     made->trackStreamedHeaps = trackStreamedHeaps;
     InitializeSRWLock(&made->trackedLock);
@@ -211,10 +214,12 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool_for(on_small, info->SizeInBytes, target)];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        const D3D12MA::ALLOCATION_FLAGS fit =
+            heaps->fit ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
+        in.Flags = grow ? fit : fit | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }
@@ -288,6 +293,13 @@ extern "C" HRESULT xiaohu_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, co
 // (`xiaohu_d3d12ma_keep_empty`); off, the allocator's default, they give them back as upstream does.
 extern "C" void xiaohu_d3d12ma_set_keep_empty(Heaps* heaps, int keep) {
     heaps->allocator->XiaohuSetKeepEmptyBlocks(keep != 0);
+}
+
+// Whether a piece goes into the smallest free space that takes it, which leaves larger spaces whole.
+// Off, the allocator looks among larger spaces first, which is a shorter search. Set before the
+// first piece.
+extern "C" void xiaohu_d3d12ma_set_fit(Heaps* heaps, int fit) {
+    heaps->fit = fit != 0;
 }
 
 extern "C" void xiaohu_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {

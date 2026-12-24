@@ -911,6 +911,74 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Lets the title go on from its stop over a streaming pool it takes for
+/// deadlocked, in the image at `base`, if it is a build we have it for
+/// (`xiaohu_game::hooks::StreamStop`): the breakpoint is caught, and where the
+/// pager raises the lowered budget for it (`xiaohu_hle::pager::rescue_at_stop`:
+/// cards of less than 7000 MB, or `XIAOHU_STREAM_RESCUE=1`) the title goes on
+/// behind it. Everywhere else the breakpoint goes on as it did. Placed only
+/// where the image's code matches the table byte for byte. Call before the
+/// title runs.
+pub fn stream_stop(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "a streaming pool that stays full while the title waits for it ends the title";
+    let Some(t) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_stop.as_ref()) else {
+        tracing::debug!("hook: none for this build (stream stop): {WITHOUT}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // the bytes lie in its code.
+    let code = unsafe { std::slice::from_raw_parts((base + t.code.rva) as *const u8, t.code.old.len()) };
+    if code != t.code.old {
+        tracing::warn!(
+            "hook: stream stop at title+{:#x} not placed: it is not the code expected; {WITHOUT}",
+            t.breaks
+        );
+        return;
+    }
+    let stop = xiaohu_loader::stream_stop::Stop { breaks: base + t.breaks, give_room: xiaohu_hle::pager::rescue_at_stop };
+    use xiaohu_loader::stream_stop::Install;
+    // SAFETY: the bytes just compared are the int3 and, behind it, the title's
+    // own jump to the function's end.
+    match unsafe { xiaohu_loader::stream_stop::install(stop) } {
+        Install::Done => tracing::debug!("hook: the title's stop over a full streaming pool at title+{:#x} is caught", t.breaks),
+        Install::AlreadyInstalled => tracing::debug!("hook: stream stop already in place"),
+        Install::RegistrationFailed => tracing::warn!(
+            "hook: stream stop at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
+            t.breaks
+        ),
+    }
+}
+
+#[cfg(test)]
+mod stream_stop_tests {
+    use super::RETAIL_BUILD;
+
+    /// The table's code says what its fields say: the pause byte the pager
+    /// reads, the jump to the int3, and a way on behind it to the place the
+    /// title goes to when it does not stop.
+    #[test]
+    fn the_stops_code_names_the_pause_and_a_way_on_behind_the_int3() {
+        let h = xiaohu_game::hooks::hooks(RETAIL_BUILD).expect("the build");
+        let t = h.stream_stop.expect("the build's entry");
+        let code = t.code.old;
+        assert_eq!(code.len(), 26);
+        let short = |at: usize| (t.code.rva + at + 2) as i64 + i64::from(code[at + 1] as i8);
+        // cmp al, 1 and ja: over 1 is the streaming pause.
+        assert_eq!(code[14..16], [0x3C, 0x01]);
+        assert_eq!(code[16], 0x77);
+        assert_eq!(short(16), t.breaks as i64);
+        assert!(xiaohu_hle::pager::STREAMING_PAUSE > code[15]);
+        // test bl, 1 and je past the int3 to the function's end.
+        assert_eq!(code[18..21], [0xF6, 0xC3, 0x01]);
+        assert_eq!(code[21], 0x74);
+        // The int3, and the jump behind it to that same place.
+        assert_eq!(t.breaks, t.code.rva + 23);
+        assert_eq!(code[23], 0xCC);
+        assert_eq!(code[24], 0xEB);
+        assert_eq!(short(24), short(21));
+    }
+}
+
 #[cfg(test)]
 mod frame_batch_take_tests {
     use super::RETAIL_BUILD;
@@ -3595,6 +3663,7 @@ pub fn own_upscaler_sizes(base: usize, mode: &xiaohu_game::hooks::UpscalerMode) 
         }
     }
     OWN_BOTH.store(true, Ordering::Release);
+    xiaohu_hle::dlss::own_sizes_placed();
     true
 }
 
@@ -4151,6 +4220,55 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// Takes out the title's limit on the camera's turn between two frames. It
+/// shortens the motion vectors of a fast turn, and upscaling and frame
+/// generation then smear or double the picture. Only where the player asks for
+/// it with `XIAOHU_TURN_LIMIT=0` (alias `VICTORY_TURN_LIMIT=0`): what else the
+/// title does with the limit was not compared in the game yet. Call before the
+/// title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let raw = std::env::var("XIAOHU_TURN_LIMIT")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            std::env::var("VICTORY_TURN_LIMIT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+    if !turn_limit_lifted(raw.as_deref()) {
+        return;
+    }
+    let Some(l) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet; the bytes are checked before they change.
+    match unsafe { xiaohu_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
+/// Whether `XIAOHU_TURN_LIMIT`'s value takes the limit out: an off word only.
+fn turn_limit_lifted(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_turn_limit_stays_unless_an_off_word_asks() {
+    for kept in [None, Some(""), Some(" "), Some("1"), Some("on"), Some("maybe")] {
+        assert!(!turn_limit_lifted(kept), "{kept:?}");
+    }
+    for lifted in ["0", " off ", "False", "no"] {
+        assert!(turn_limit_lifted(Some(lifted)), "{lifted}");
     }
 }
 
@@ -5522,7 +5640,8 @@ mod own_upscaler_size_tests {
     /// With the upscaler off and the render scale at 1/1, the title read address 0xc at
     /// title+0xbfb84c on every start (build 1.0.2.1). The title's own sizes are kept: the
     /// detours are not placed (at base 0, placing would read the image's code there) and no size
-    /// of ours replaces the title's, whatever scale is asked.
+    /// of ours replaces the title's, whatever scale is asked. Nor is a frame reset asked for the
+    /// scale: that reset alone, at the first frame, still ended every start of a player's.
     #[test]
     fn the_titles_own_sizes_are_kept_whatever_the_render_scale() {
         let mode = xiaohu_game::hooks::hooks(RETAIL_BUILD)
@@ -5531,8 +5650,10 @@ mod own_upscaler_size_tests {
         assert!(!own_upscaler_sizes(0, &mode));
         xiaohu_hle::dlss::ask_own_scale(Some((1, 1)));
         let kept = own_sizes_if_both(2560, 1440);
+        let reset = xiaohu_hle::dlss::own_scale_pending(xiaohu_hle::dlss::OWN);
         xiaohu_hle::dlss::ask_own_scale(None);
         assert_eq!(kept, None);
+        assert!(!reset, "a frame reset asked for a scale nothing reads");
     }
 
     #[test]

@@ -21,6 +21,7 @@
 // No [noinline]: AMD drivers reject leftover DXIL function calls.
 
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0)
 {
@@ -1212,7 +1213,7 @@ void main(
     out indices uint3 tris[128])
 {
     uint gid = gid3.x;
-    uint udShift = ud[4].y;
+    uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
     uint4 ud2 = ud[2u + udShift];
     uint4 ud3 = ud[3u + udShift];
     uint t0Base = ud2.x;
@@ -1652,7 +1653,7 @@ void main(
             wctx.tex1dCurve         = tex_slot(table_entry(t1Base, T1_CURVE_1D));
 
             uint rigBytes;
-            ByteAddressBuffer rigB = ResourceDescriptorHeap[wctx.rigBuf.slot];
+            ByteAddressBuffer rigB = ResourceDescriptorHeap[XIAOHU_SIZE_SLOT(wctx.rigBuf.slot)];
             rigB.GetDimensions(rigBytes);
             wctx.rootRigIdx    = (max(rigBytes, wctx.rigBuf.shift) - wctx.rigBuf.shift) / 80u - 1u;
             wctx.rootRigWord0  = raw_u1(wctx.rigBuf, wctx.rootRigIdx * 80u);

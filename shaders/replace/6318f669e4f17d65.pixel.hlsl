@@ -3,7 +3,7 @@
 // Hand-written native SM 6.6 replacement derived from the original program.
 //
 // Interface (exact match to translation):
-//   user data b0 space0: 12 dwords (ud[2].x = table A, ud[2].y = table B)
+//   user data b0 space0: 12 dwords (ud[2+z].x = table A, ud[2+z].y = table B, ud[2].z = Other(266) USER_ZERO)
 //   t252 space1: view table slot lists (SLOT_TABLES)
 //   t253 space1: per-slot raw buffer view shifts (SLOT_SHIFTS)
 //   s0..s2 space0: immediate samplers (s0 point clamp, s1 linear clamp, s2 linear wrap/clamp)
@@ -28,6 +28,7 @@
 //     v_mul_legacy_f32 zero/subnormal flush semantics.
 
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 
@@ -47,7 +48,7 @@ uint list_word(uint table_base, uint byte_off)
 
 uint table_slot(uint table_base, uint byte_off)
 {
-    return min(list_word(table_base, byte_off), NULL_SLOT);
+    return XIAOHU_ONE_SLOT(min(list_word(table_base, byte_off), NULL_SLOT));
 }
 
 uint view_shift(uint raw_word)
@@ -59,14 +60,14 @@ void open_cbv(uint raw_word, out ByteAddressBuffer buf, out uint base)
 {
     bool is_heap = (raw_word >> 31u) != 0u;
     base = is_heap ? (raw_word << 4u) : 0u;
-    uint slot = min(is_heap ? HEAP_VIEW_SLOT : raw_word, NULL_SLOT);
+    uint slot = XIAOHU_ONE_SLOT(min(is_heap ? HEAP_VIEW_SLOT : raw_word, NULL_SLOT));
     buf = ResourceDescriptorHeap[slot];
 }
 
 void open_raw(uint raw_word, out ByteAddressBuffer buf, out uint base)
 {
     bool is_heap = (raw_word >> 31u) != 0u;
-    uint slot = min(is_heap ? HEAP_VIEW_SLOT : raw_word, NULL_SLOT);
+    uint slot = XIAOHU_ONE_SLOT(min(is_heap ? HEAP_VIEW_SLOT : raw_word, NULL_SLOT));
     buf = ResourceDescriptorHeap[slot];
     uint heap_off = (raw_word << 4u) | ((raw_word >> 26u) & 12u);
     base = is_heap ? heap_off : view_shift(is_heap ? 0u : raw_word);
@@ -198,8 +199,11 @@ struct PsOutput
 
 PsOutput main(PsInput inp)
 {
-    uint tableA = ud[2].x;
-    uint tableB = ud[2].y;
+    // As the translation reads them: NVIDIA's drivers give old root constants for some reads at a
+    // row known to the compiler, and these two pick everything the final picture is made of.
+    uint row = 2u + XIAOHU_HOST_ZERO(ud[2].z);
+    uint tableA = ud[row].x;
+    uint tableB = ud[row].y;
 
     float2 uv = inp.tc0.xy;
     float exposure = inp.tc0.z;

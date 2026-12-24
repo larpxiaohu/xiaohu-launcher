@@ -874,9 +874,15 @@ pub fn resolve_settings_updates(
             || k == "VICTORY_TEST_FREE_RAM_MB"
             || k == "XIAOHU_SIMULATE_CPUS"
             || k == "XIAOHU_SIMULATE_RAM_MB"
+            || k == "XIAOHU_SIMULATE_CORES"
             || k == "XIAOHU_TEST_HEAP_PASS_STALL_MS"
             || k == "XIAOHU_TEST_FRAME_COUNT_HOLD_MS"
             || k == "XIAOHU_TEST_FEED_HANDOVER_STALL_MS"
+            || k == "XIAOHU_TEST_STALE_PAGES"
+            || k == "XIAOHU_TEST_UPLOAD_REFUSE"
+            || k == "XIAOHU_TEST_PIECE_ZERO"
+            || k == "XIAOHU_TEST_SUBMIT_STALL_MS"
+            || k == "XIAOHU_TEST_RT_REFUSE_TOPS"
         {
             continue;
         }
@@ -979,6 +985,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
         ("VICTORY_INTEL_INDIRECT_CUT", "XIAOHU_INTEL_INDIRECT_CUT"),
         ("VICTORY_INTEL_HEAP_RETIRE", "XIAOHU_INTEL_HEAP_RETIRE"),
+        ("VICTORY_INTEL_EVERY_THREAD_WAITS", "XIAOHU_INTEL_EVERY_THREAD_WAITS"),
+        ("VICTORY_INTEL_MESH_FOLD", "XIAOHU_INTEL_MESH_FOLD"),
+        ("VICTORY_INTEL_SHARED_ROOTS", "XIAOHU_INTEL_SHARED_ROOTS"),
         ("VICTORY_TEST_VENDOR", "XIAOHU_TEST_VENDOR"),
         ("VICTORY_PIPELINE_TRACE", "XIAOHU_PIPELINE_TRACE"),
         ("VICTORY_NVIDIA_SHADOW_REPLACE", "XIAOHU_NVIDIA_SHADOW_REPLACE"),
@@ -1249,7 +1258,23 @@ pub fn resolve_settings_updates(
         if is_truthy(pcore) || pcore.eq_ignore_ascii_case("hybrid") {
             set_mapped(&mut updates, "XIAOHU_CORES", "hybrid".to_owned());
         } else if pcore.eq_ignore_ascii_case("fast") {
-            set_mapped(&mut updates, "XIAOHU_CORES", "fast".to_owned());
+            // The launcher always sends `fast` without frame generation. A pool policy the player asked for only
+            // works in `hybrid`, so it would do nothing; processors with one kind of core read `hybrid` as `fast`.
+            // Only the words the placement knows: with any other it would keep `legacy` pools, which bind the
+            // recording threads to the slow cores.
+            const POLICIES: [&str; 10] =
+                ["pcore-first", "pcore_first", "pcore", "1", "on", "true", "soft", "cpuset", "cpusets", "wide"];
+            let pools_asked = match ["XIAOHU_HYBRID_POOLS", "VICTORY_HYBRID_POOLS"]
+                .iter()
+                .filter_map(|key| effective.get(*key))
+                .map(|v| v.trim())
+                .find(|v| !v.is_empty())
+            {
+                Some(v) => POLICIES.iter().any(|word| v.eq_ignore_ascii_case(word)),
+                None => effective.get("XIAOHU_HYBRID_WORKERS").is_some_and(|v| is_truthy(v)),
+            };
+            let cores = if pools_asked { "hybrid" } else { "fast" };
+            set_mapped(&mut updates, "XIAOHU_CORES", cores.to_owned());
         } else if is_falsy(pcore) || pcore.eq_ignore_ascii_case("free") {
             set_mapped(&mut updates, "XIAOHU_CORES", "free".to_owned());
         }
@@ -1607,6 +1632,28 @@ mod tests {
         assert_eq!(updates.get("XIAOHU_DS_TRIGGERS").map(String::as_str), Some("1"));
         assert_eq!(updates.get("XIAOHU_DS_LIGHTBAR").map(String::as_str), Some("amber"));
         assert_eq!(updates.get("XIAOHU_PROMPTS").map(String::as_str), Some("playstation"));
+    }
+
+    #[test]
+    fn a_hybrid_pool_policy_is_not_lost_to_the_launchers_fast_cores() {
+        let launcher = BTreeMap::from([("VICTORY_HYBRID_PCORE".to_owned(), "fast".to_owned())]);
+        let cores = |file: &str| {
+            resolve_settings_updates(&launcher, &parse_settings_file(file)).get("XIAOHU_CORES").cloned()
+        };
+        assert_eq!(cores("").as_deref(), Some("fast"));
+        assert_eq!(cores("XIAOHU_HYBRID_POOLS=legacy\n").as_deref(), Some("fast"));
+        assert_eq!(cores("XIAOHU_HYBRID_POOLS=0\n").as_deref(), Some("fast"));
+        assert_eq!(cores("XIAOHU_HYBRID_POOLS=wide\n").as_deref(), Some("hybrid"));
+        assert_eq!(cores("XIAOHU_HYBRID_POOLS=widee\n").as_deref(), Some("fast"), "an unknown word changes nothing");
+        assert_eq!(
+            cores("XIAOHU_HYBRID_POOLS=legacy\nXIAOHU_HYBRID_WORKERS=1\n").as_deref(),
+            Some("fast"),
+            "a named policy wins over the workers' one"
+        );
+        assert_eq!(cores("VICTORY_HYBRID_POOLS=soft\n").as_deref(), Some("hybrid"));
+        assert_eq!(cores("XIAOHU_HYBRID_WORKERS=1\n").as_deref(), Some("hybrid"));
+        // The player's own placement wins over both.
+        assert_eq!(cores("XIAOHU_CORES=fast\nXIAOHU_HYBRID_POOLS=wide\n").as_deref(), Some("fast"));
     }
 
     #[test]
@@ -2535,6 +2582,8 @@ mod pipeline_dir_tests {
             ("VICTORY_TEST_FREE_RAM_MB".to_owned(), "900".to_owned()),
             ("XIAOHU_SIMULATE_CPUS".to_owned(), "12".to_owned()),
             ("XIAOHU_SIMULATE_RAM_MB".to_owned(), "16259".to_owned()),
+            ("XIAOHU_SIMULATE_CORES".to_owned(), "6+4".to_owned()),
+            ("XIAOHU_TEST_STALE_PAGES".to_owned(), "1".to_owned()),
             ("XIAOHU_UPLOAD_HEAP_KEEP".to_owned(), "0".to_owned()),
         ];
         let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
@@ -2542,6 +2591,8 @@ mod pipeline_dir_tests {
         assert_eq!(updates.get("VICTORY_TEST_FREE_RAM_MB"), None);
         assert_eq!(updates.get("XIAOHU_SIMULATE_CPUS"), None);
         assert_eq!(updates.get("XIAOHU_SIMULATE_RAM_MB"), None);
+        assert_eq!(updates.get("XIAOHU_SIMULATE_CORES"), None);
+        assert_eq!(updates.get("XIAOHU_TEST_STALE_PAGES"), None);
         assert_eq!(updates.get("XIAOHU_UPLOAD_HEAP_KEEP").map(String::as_str), Some("0"));
     }
 

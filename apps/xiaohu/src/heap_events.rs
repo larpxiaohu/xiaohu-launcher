@@ -137,6 +137,48 @@ impl Drop for DrawPacketGuard {
     }
 }
 
+/// Ranges told to the feed. A test hears them as well ([`told`]).
+#[inline]
+fn tell(ranges: &[(usize, usize)], event: Event) {
+    #[cfg(test)]
+    told::hear(ranges, event);
+    match *ranges {
+        [(address, len)] => heapfeed::written(address, len, event),
+        _ => heapfeed::written_batch(ranges, event),
+    }
+}
+
+/// What this thread told the feed, with the bytes as they were then.
+#[cfg(test)]
+mod told {
+    use super::{Event, RefCell};
+
+    pub(super) type Heard = Vec<(Event, usize, Vec<u8>)>;
+
+    thread_local! {
+        static HEARD: RefCell<Option<Heard>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn hear(ranges: &[(usize, usize)], event: Event) {
+        HEARD.with(|heard| {
+            if let Some(heard) = heard.borrow_mut().as_mut() {
+                for &(address, len) in ranges {
+                    // SAFETY: only a test that listens gets here, and it
+                    // tells ranges of its own pool.
+                    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, len) }.to_vec();
+                    heard.push((event, address, bytes));
+                }
+            }
+        });
+    }
+
+    pub(super) fn listen(f: impl FnOnce()) -> Heard {
+        HEARD.with(|heard| *heard.borrow_mut() = Some(Vec::new()));
+        f();
+        HEARD.with(|heard| heard.borrow_mut().take()).unwrap_or_default()
+    }
+}
+
 /// Fixed-capacity stack accumulator that flushes to `heapfeed::written_batch`
 /// without heap allocations.
 struct StackBatch<const N: usize> {
@@ -168,7 +210,7 @@ impl<const N: usize> StackBatch<N> {
         if self.len > 0 {
             let n = self.len;
             self.len = 0;
-            heapfeed::written_batch(&self.buf[..n], self.event);
+            tell(&self.buf[..n], self.event);
         }
     }
 }
@@ -250,6 +292,107 @@ const BIND_WAITED: usize = 7;
 
 fn seen(what: usize, n: u64) {
     SEEN[what].fetch_add(n, Ordering::Relaxed);
+}
+
+/// `XIAOHU_COMPUTE_PAGES` (or `VICTORY_COMPUTE_PAGES`, default ON): the
+/// pages an async compute context has left and still holds go up with the
+/// batch that reads them ([`compute_enqueued`], [`compute_kicked`]). `0`:
+/// only its freed pages and its kept page do, as before; the pages left out
+/// are counted all the same.
+fn compute_pages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_COMPUTE_PAGES", "VICTORY_COMPUTE_PAGES").unwrap_or(true);
+        if !on {
+            tracing::warn!(
+                "heap events: constants in pages an async compute context has left and still holds do not go up with \
+                 its batches: the card reads the bytes before them (XIAOHU_COMPUTE_PAGES=0)"
+            );
+        }
+        on
+    })
+}
+
+/// `XIAOHU_TEST_STALE_PAGES` (test only, unset: none): this word goes over
+/// the card's copy of each page [`compute_pages`] is about, in the place
+/// where its bytes are due, as if the page's earlier life had left it there.
+/// With the switch on the title's bytes follow it at once.
+fn test_stale_pages() -> Option<u32> {
+    static WORD: OnceLock<Option<u32>> = OnceLock::new();
+    *WORD.get_or_init(|| {
+        let word = parse_stale(std::env::var("XIAOHU_TEST_STALE_PAGES").ok().as_deref())?;
+        tracing::warn!(
+            "test: {word:#x} is written over the pages async compute contexts left, before their bytes \
+             (XIAOHU_TEST_STALE_PAGES)"
+        );
+        Some(word)
+    })
+}
+
+/// `1`: a small number (as a count it is too many but ends, as a real number
+/// it is nothing); a hexadecimal number after `0x`: that word.
+fn parse_stale(raw: Option<&str>) -> Option<u32> {
+    match raw?.trim() {
+        "1" => Some(0x400),
+        word => u32::from_str_radix(word.strip_prefix("0x")?, 16).ok(),
+    }
+}
+
+/// What is done with a compute context's retired pages.
+#[derive(Clone, Copy)]
+struct ComputeWay {
+    /// [`compute_pages`].
+    send: bool,
+    /// [`test_stale_pages`].
+    stale: Option<u32>,
+}
+
+fn compute_way() -> ComputeWay {
+    ComputeWay { send: compute_pages(), stale: test_stale_pages() }
+}
+
+/// Since the start, by the indices below: the async compute contexts' kicks
+/// and the compute queues' batches; the pages (and their bytes) such a
+/// context had taken since its kick before, left and still held at the
+/// batch's enqueue, and those it had kept at its kick before and left since:
+/// what goes up with the batch only by [`compute_pages`].
+static COMPUTE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const ASYNC_KICKS: usize = 0;
+const ASYNC_BATCHES: usize = 1;
+const TAKEN_PAGES: usize = 2;
+const KEPT_PAGES: usize = 4;
+
+/// The pages a batch's context has left and still holds, on their way to the
+/// feed: `compute` for an async compute context's, which are counted.
+struct Retired {
+    out: StackBatch<32>,
+    compute: Option<ComputeWay>,
+}
+
+impl Retired {
+    fn new(compute: Option<ComputeWay>) -> Self {
+        Retired { out: StackBatch::new(Event::TransientRetired), compute }
+    }
+
+    /// The `len` bytes at `memory`; `kind`: [`TAKEN_PAGES`] or
+    /// [`KEPT_PAGES`].
+    fn push(&mut self, memory: usize, len: usize, kind: usize) {
+        if let Some(way) = self.compute {
+            COMPUTE[kind].fetch_add(1, Ordering::Relaxed);
+            COMPUTE[kind + 1].fetch_add(len as u64, Ordering::Relaxed);
+            if let Some(word) = way.stale {
+                heapfeed::test_stale_bytes(memory, len, word);
+            }
+            if !way.send {
+                return;
+            }
+        }
+        self.out.push(memory, len);
+    }
+
+    fn flush(&mut self) {
+        self.out.flush();
+    }
 }
 
 /// The flips between two lines of [`SEEN`].
@@ -582,6 +725,36 @@ fn print_seen() {
         n(BIND_WAITED),
         crate::record_room::refused(),
     );
+    print_compute();
+}
+
+/// The line of [`COMPUTE`]: in the log of every run when its pages have
+/// doubled since it was last there, or are more and 20 calls have passed (one
+/// each [`FLIPS_PER_LINE`] flips).
+fn print_compute() {
+    // The pages at the line before and the calls since; the update thread's.
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let n = |i: usize| COMPUTE[i].load(Ordering::Relaxed);
+    let (pages, said) = (n(TAKEN_PAGES) + n(KEPT_PAGES), SAID.load(Ordering::Relaxed));
+    let calls = CALLS.fetch_add(1, Ordering::Relaxed);
+    if pages == said || (pages < 2 * said && calls < 20) {
+        return;
+    }
+    SAID.store(pages, Ordering::Relaxed);
+    CALLS.store(0, Ordering::Relaxed);
+    tracing::info!(
+        "heap events: async compute, since the start: {} kicks, {} batches; pages left and still held when a batch \
+         reads them: {} taken for the batch ({:.2} MB), {} kept at the kick before ({:.2} MB); {} \
+         (XIAOHU_COMPUTE_PAGES)",
+        n(ASYNC_KICKS),
+        n(ASYNC_BATCHES),
+        n(TAKEN_PAGES),
+        n(TAKEN_PAGES + 1) as f64 / 1e6,
+        n(KEPT_PAGES),
+        n(KEPT_PAGES + 1) as f64 / 1e6,
+        if compute_pages() { "they went up with it" } else { "they did NOT go up with it" },
+    );
 }
 
 /// Each page on the freed chains of a batch's entries, the pages the title
@@ -659,37 +832,38 @@ unsafe fn walk_pages_with_pool(
     }
 }
 
-/// The pages on the freed chains of a batch's entries are final: each goes
-/// up whole, or below its mark if it was kicked (the bytes above went up
-/// at the kicks), and its mark is forgotten.
-///
-/// # Safety
-/// As [`walk_freed`].
-unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
-    if heapfeed::heap_event_batch() {
-        let mut out = StackBatch::<32>::new(Event::TransientRelease);
-        // SAFETY: by the contract.
-        unsafe {
-            walk_freed(t, image, batch, |pool, memory, page| {
-                if let Some((addr, len)) = release_page_range(pool, memory, page) {
-                    out.push(addr, len);
-                }
-            });
-        }
-        out.flush();
-    } else {
-        // SAFETY: by the contract.
-        unsafe { walk_freed(t, image, batch, release_page) };
-    }
-}
-
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
 /// page's memory (0: none), and the page it kept at its keep-enqueue
 /// before with the cursor it had there, if it has left that page since.
+///
+/// `by_mark`: a compute batch's, which may be enqueued on another thread
+/// while its context records on, so that the context is not asked. The
+/// batch's own kick has set the kept page's mark before it handed the batch
+/// on, and nothing clears it before the page's release.
 #[derive(Clone, Copy, Default)]
 struct Held {
     kept: usize,
     left: Option<(usize, usize)>,
+    by_mark: bool,
+}
+
+impl Held {
+    /// Whether the page at `memory`, first taken for the batch, is the one
+    /// its context kept: its kick told what the batch reads of it.
+    fn keeps(&self, pool: Option<&Pool>, memory: usize) -> bool {
+        if self.by_mark {
+            pool.and_then(|p| p.mark(memory)).is_some_and(|m| m.load(Ordering::Acquire) != 0)
+        } else {
+            memory == self.kept
+        }
+    }
+}
+
+/// The range of the page kept at the kick before, with the cursor it had
+/// there, if it is not released yet: its mark is still that cursor.
+fn left_range(pool: Option<&Pool>, (memory, cursor): (usize, usize)) -> Option<(usize, usize)> {
+    let mark = pool?.mark(memory)?;
+    (cursor > memory && mark.load(Ordering::Acquire) == cursor).then_some((memory, cursor - memory))
 }
 
 /// Inline flat table for `LAST_KEPT` (the title has <= 9 contexts): avoids
@@ -753,13 +927,19 @@ impl LastKeptFlat {
 static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
 static LAST_KEPT_FLAT: Mutex<LastKeptFlat> = Mutex::new(LastKeptFlat::new());
 
+/// The same of the async compute contexts at their last kick, but with the
+/// page's record in place of its memory. Apart from the graphics contexts',
+/// so that no key and no lock is shared.
+static LAST_KEPT_COMPUTE: Mutex<LastKeptFlat> = Mutex::new(LastKeptFlat::new());
+
 #[inline(always)]
 fn page_bloom_bit(memory: usize) -> u64 {
     1u64 << (((memory >> 16) ^ (memory >> 22)) & 63)
 }
 
-/// The pages a batch of the graphics queue names, at its enqueue. Its freed
-/// pages are final ([`release_freed`]). So are the pages its context
+/// The pages a batch names, at its enqueue. Its freed pages are final: each
+/// goes up whole, or below its mark if it was kicked (the bytes above went
+/// up at the kicks), and its mark is forgotten. So are the pages its context
 /// retired and still holds: a context changes page when the current one is
 /// full and drops only its own reference to the old one
 /// (`transient_alloc_new_page`), while every constants block bound from it
@@ -780,9 +960,11 @@ fn page_bloom_bit(memory: usize) -> u64 {
 /// below a retired page's last cursor lie bytes no list of this lifetime
 /// reads. Its release later sends it again.
 ///
+/// `retired` takes the pages retired and still held.
+///
 /// # Safety
 /// As [`walk_freed`].
-unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
+unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held, mut retired: Retired) {
     let tp = &t.transient;
     if heapfeed::heap_event_batch() {
         const FREED_INLINE: usize = 16;
@@ -791,7 +973,6 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         let mut freed_bloom = 0u64;
         let mut freed_spill: Vec<usize> = Vec::new();
         let mut released = StackBatch::<32>::new(Event::TransientRelease);
-        let mut retired = StackBatch::<32>::new(Event::TransientRetired);
         let fast = heap_events_fast();
         let pool = if fast { MARKS.pool(t, image) } else { None };
         // SAFETY: by the contract.
@@ -814,14 +995,14 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
                 walk_freed(t, image, batch, &mut on_freed);
             }
             released.flush();
-            let on_taken = |_: Option<&Pool>, memory: usize, page: usize| {
-                if memory != 0 && memory != held.kept {
+            let on_taken = |pool: Option<&Pool>, memory: usize, page: usize| {
+                if memory != 0 && !held.keeps(pool, memory) {
                     let maybe_freed = !fast || (freed_bloom & page_bloom_bit(memory)) != 0;
                     if !maybe_freed
                         || (!freed_inline[..freed_n].contains(&memory)
                             && (freed_spill.is_empty() || !freed_spill.contains(&memory)))
                     {
-                        retired.push(memory, page);
+                        retired.push(memory, page, TAKEN_PAGES);
                     }
                 }
             };
@@ -831,12 +1012,10 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
                 walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, on_taken);
             }
         }
-        if let Some((memory, cursor)) = held.left
-            && cursor > memory
-            && let Some(mark) = (if fast { pool } else { MARKS.pool(t, image) }).and_then(|p| p.mark(memory))
-            && mark.load(Ordering::Acquire) == cursor
+        if let Some(left) = held.left
+            && let Some((memory, len)) = left_range(if fast { pool } else { MARKS.pool(t, image) }, left)
         {
-            retired.push(memory, cursor - memory);
+            retired.push(memory, len, KEPT_PAGES);
         }
         retired.flush();
         return;
@@ -848,21 +1027,20 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
             freed.push(memory);
             release_page(pool, memory, page);
         });
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
+            if memory != 0 && !held.keeps(pool, memory) && !freed.contains(&memory) {
+                retired.push(memory, page, TAKEN_PAGES);
             }
         });
     }
     // The page kept at the keep-enqueue before, left since and not released
     // with this batch (its mark is still that cursor).
-    if let Some((memory, cursor)) = held.left
-        && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
-        && mark.load(Ordering::Acquire) == cursor
+    if let Some(left) = held.left
+        && let Some((memory, len)) = left_range(MARKS.pool(t, image), left)
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        retired.push(memory, len, KEPT_PAGES);
     }
+    retired.flush();
 }
 
 /// Computes the byte range `(memory, len)` to upload for a released page and
@@ -894,7 +1072,7 @@ fn release_page_range(pool: Option<&Pool>, memory: usize, page: usize) -> Option
 /// One released page at `memory`, `page` bytes.
 fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
     if let Some((addr, len)) = release_page_range(pool, memory, page) {
-        heapfeed::written(addr, len, Event::TransientRelease);
+        tell(&[(addr, len)], Event::TransientRelease);
     }
 }
 
@@ -967,7 +1145,7 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         }
     };
     if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+        tell(&[(state.cursor, top - state.cursor)], Event::TransientKick);
     }
     Some(state)
 }
@@ -1048,7 +1226,7 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
             seen(keeping.below_trim, (expected - now.cursor) as u64);
         }
     }
-    Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
+    Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory), by_mark: false }
 }
 
 /// In place of `frame_gpuqueue_enqueue_lists(batch, ...)`: a keep-enqueue
@@ -1066,13 +1244,32 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         // on this thread.
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { enqueue_pages(t, *image, batch, held) };
+        unsafe { enqueue_pages(t, *image, batch, held, Retired::new(None)) };
     }
     original(batch, b, c)
 }
 
+/// A compute queue's batch at its enqueue: its freed pages, and the pages
+/// its context took for it, left and still holds ([`enqueue_pages`]; a
+/// compute context binds and holds its constants' pages as a graphics one
+/// does, and its kick lets go of none). Not the kept page: the kick
+/// told it from its cursor up, which is all the batch reads of it, and the
+/// context may be writing below. What it writes there goes up at its next
+/// kick, when it leaves the page or at the release, each before the batch
+/// that reads it. A batch from a context's close has no page held: all are
+/// on its freed chains.
+///
+/// # Safety
+/// As [`walk_freed`].
+unsafe fn compute_enqueued(t: &HeapEvents, image: usize, batch: usize, way: ComputeWay) {
+    COMPUTE[ASYNC_BATCHES].fetch_add(1, Ordering::Relaxed);
+    let held = Held { by_mark: true, ..Held::default() };
+    // SAFETY: by the contract.
+    unsafe { enqueue_pages(t, image, batch, held, Retired::new(Some(way))) };
+}
+
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
-/// batch's freed pages are final; then the function.
+/// batch's pages ([`compute_enqueued`]); then the function.
 extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_BATCH) };
@@ -1081,7 +1278,7 @@ extern "system" fn enqueueing_batch(queue: usize, batch: usize, c: usize) -> u64
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the batch the title passed, alive for this call.
-        unsafe { release_freed(t, *image, batch) };
+        unsafe { compute_enqueued(t, *image, batch, compute_way()) };
     }
     original(queue, batch, c)
 }
@@ -1144,11 +1341,55 @@ extern "system" fn phase_submitting(ctx: usize) -> u64 {
     original(ctx)
 }
 
-/// In place of `cctx_kick_async_q(cmdbuf, &token, cctx)`: the kept page
-/// from its cursor at entry is final (the batch may be enqueued on another
-/// thread before the function returns); then the function, and if the
-/// cursor fell beyond the trim meanwhile on the same page, those bytes too,
-/// counted, with the mark lowered to the cursor.
+/// An async compute context's kick, before its batch is handed on: the kept
+/// page ([`kept`]), and the page kept at its kick before, below the cursor it
+/// had there, if the context has left it since and still holds it. That page
+/// is on no chain of the batch: it was taken for an earlier one. Without a
+/// reference left it is on the batch's freed chain and goes up with that
+/// (the references are the context's own, counted on its thread). The state
+/// of the kept page.
+///
+/// # Safety
+/// As [`kept`], on the context's thread.
+unsafe fn compute_kicked(t: &HeapEvents, image: usize, cmdbuf: usize, way: ComputeWay) -> Option<PageState> {
+    if COMPUTE[ASYNC_KICKS].fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!("heap events: the first kick of an async compute context (XIAOHU_COMPUTE_PAGES)");
+    }
+    // SAFETY: by the contract.
+    let now = unsafe { kept(t, image, cmdbuf) };
+    let before = keep_compute(cmdbuf, now);
+    if let Some((record, cursor)) = before
+        && now.is_none_or(|now| now.record != record)
+    {
+        let tp = &t.transient;
+        // SAFETY: a page record of the title's, which are made once and stay.
+        let (memory, held) =
+            unsafe { (load::<usize>(record + tp.page_memory_at), load::<u32>(record + tp.page_refs_at) != 0) };
+        if held && let Some((memory, len)) = left_range(MARKS.pool(t, image), (memory, cursor)) {
+            let mut retired = Retired::new(Some(way));
+            retired.push(memory, len, KEPT_PAGES);
+            retired.flush();
+        }
+    }
+    now
+}
+
+/// The page a compute context keeps now, for its next kick; the one before,
+/// its record and its cursor.
+fn keep_compute(cmdbuf: usize, now: Option<PageState>) -> Option<(usize, usize)> {
+    let mut last = LAST_KEPT_COMPUTE.lock().unwrap_or_else(PoisonError::into_inner);
+    match now {
+        Some(now) => last.insert(cmdbuf, (now.record, now.cursor)),
+        None => last.remove(cmdbuf),
+    }
+}
+
+/// In place of `cctx_kick_async_q(cmdbuf, &token, cctx)`: what the context
+/// kept and left is final from the cursor at entry ([`compute_kicked`]; the
+/// batch may be enqueued on another thread before the function returns);
+/// then the function, and if the cursor fell beyond the trim meanwhile on
+/// the same page, those bytes too, counted, with the mark lowered to the
+/// cursor.
 extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(KICK_ASYNC) };
@@ -1160,17 +1401,18 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
     };
     // SAFETY: the context's page state the title passed, alive for this
     // call and after it (its context's).
-    let entry = unsafe { kept(t, *image, cmdbuf) };
+    let entry = unsafe { compute_kicked(t, *image, cmdbuf, compute_way()) };
     let result = original(cmdbuf, token, cctx);
     if let Some(entry) = entry {
         // SAFETY: as above.
         let now = unsafe { page_state(t, cmdbuf) };
         let expected = trimmed(t, entry);
         if now.record == entry.record && now.cursor < expected {
-            heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
+            tell(&[(now.cursor, entry.cursor - now.cursor)], Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
             }
+            keep_compute(cmdbuf, Some(now));
             seen(ASYNC_KICK_ALLOCATED, (expected - now.cursor) as u64);
         }
     }
@@ -2068,6 +2310,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    // Said now, not at the first kick.
+    let _ = compute_way();
     heapfeed::hooked();
     if skip_clwb {
         tracing::info!(
@@ -2189,5 +2433,320 @@ mod tests {
             "bench_cpug_last_kept: btree={tree_ns:.2} ns/call -> flat8={flat_ns:.2} ns/call ({:.2}x)",
             tree_ns / flat_ns.max(0.01)
         );
+    }
+}
+
+/// The compute contexts' pages against a small model of the title's: a pool,
+/// its page records, contexts, batches of one entry each, laid out as the
+/// build's table says. The card's copy starts as an earlier life left it and
+/// takes only what is told.
+#[cfg(test)]
+mod compute_pages_tests {
+    use super::*;
+    use std::sync::MutexGuard;
+
+    const PAGE: usize = 0x1000;
+    const PAGES: usize = 8;
+    /// What the earlier life left on the card.
+    const STALE: u8 = 0xEE;
+    const NEW: ComputeWay = ComputeWay { send: true, stale: None };
+    const OLD: ComputeWay = ComputeWay { send: false, stale: None };
+
+    fn put<T>(at: usize, value: T) {
+        // SAFETY: a place in the model's own memory.
+        unsafe { (at as *mut T).write_unaligned(value) }
+    }
+
+    fn get<T: Copy>(at: usize) -> T {
+        // SAFETY: as above.
+        unsafe { load(at) }
+    }
+
+    /// Zeroed memory for the test program's life.
+    fn memory(bytes: usize) -> usize {
+        Box::leak(vec![0u64; bytes.div_ceil(8)].into_boxed_slice()).as_mut_ptr() as usize
+    }
+
+    struct Title {
+        table: HeapEvents,
+        image: usize,
+        pool: usize,
+        records: usize,
+        card: Vec<u8>,
+        told: told::Heard,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Context {
+        cmdbuf: usize,
+        batch: usize,
+        entry: usize,
+    }
+
+    /// The pool behind [`MARKS`] is made once, so the tests take turns.
+    fn title() -> (MutexGuard<'static, ()>, Title) {
+        static TURN: Mutex<()> = Mutex::new(());
+        static MADE: OnceLock<(usize, usize, usize)> = OnceLock::new();
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut table = xiaohu_game::hooks::hooks(xiaohu_game::KNOWN_BUILDS[0].blake3).unwrap().heap_events.unwrap();
+        (table.transient.pool_base, table.transient.pool_size) = (0, 8);
+        (table.transient.page_count, table.transient.page_size) = (16, 20);
+        let &(image, pool, records) = MADE.get_or_init(|| {
+            let (image, pool) = (memory(32), memory(PAGE * PAGES));
+            put(image, pool);
+            put(image + 8, PAGE * PAGES);
+            put(image + 16, PAGES as u32);
+            put(image + 20, PAGE as u32);
+            (image, pool, memory(PAGES * 0x58))
+        });
+        let marks = MARKS.pool(&table, image).unwrap();
+        assert_eq!((marks.base, marks.page, marks.marks.len()), (pool, PAGE, PAGES));
+        for i in 0..PAGES {
+            marks.marks[i].store(0, Ordering::Release);
+            put(records + i * 0x58, [0u8; 0x58]);
+            put(records + i * 0x58 + table.transient.page_memory_at, pool + i * PAGE);
+        }
+        (turn, Title { table, image, pool, records, card: vec![STALE; PAGE * PAGES], told: Vec::new() })
+    }
+
+    impl Title {
+        fn record(&self, page: usize) -> usize {
+            self.records + page * 0x58
+        }
+
+        /// What `f` tells the feed goes to the card.
+        fn hear(&mut self, f: impl FnOnce(&HeapEvents, usize)) {
+            let (table, image) = (self.table, self.image);
+            for (event, at, bytes) in told::listen(|| f(&table, image)) {
+                self.card[at - self.pool..][..bytes.len()].copy_from_slice(&bytes);
+                self.told.push((event, at, bytes));
+            }
+        }
+
+        fn context(&self) -> Context {
+            let mut c = Context { cmdbuf: memory(0xA0), batch: 0, entry: 0 };
+            self.open(&mut c);
+            c
+        }
+
+        /// A new batch with one entry.
+        fn open(&self, c: &mut Context) {
+            (c.batch, c.entry) = (memory(0x80), memory(0x80));
+            put(c.batch + self.table.transient.batch_entries_at, c.entry);
+        }
+
+        fn chain(&self, head: usize, next_at: usize, record: usize) {
+            let mut at = head;
+            while get::<usize>(at) != 0 {
+                at = get::<usize>(at) + next_at;
+            }
+            put(at, record);
+            put(record + next_at, 0usize);
+        }
+
+        /// The context's page is `page` from here on (`transient_alloc_new_page`).
+        fn turn_page(&self, c: &Context, page: usize) {
+            let tp = &self.table.transient;
+            let (before, record) = (get::<usize>(c.cmdbuf + tp.page_at), self.record(page));
+            assert_eq!(get::<u32>(record + tp.page_refs_at), 0);
+            put(record + tp.page_refs_at, 1u32);
+            self.chain(c.entry + tp.entry_taken_at, tp.page_next_taken_at, record);
+            put(c.cmdbuf + tp.page_at, record);
+            put(c.cmdbuf + tp.cursor_at, self.pool + (page + 1) * PAGE);
+            put(c.cmdbuf + tp.left_at, PAGE as u32);
+            if before != 0 {
+                self.unbind(c, (before - self.records) / 0x58);
+            }
+        }
+
+        /// Constants written in the current page and bound; their address.
+        fn bind(&self, c: &Context, byte: u8, len: usize) -> usize {
+            let tp = &self.table.transient;
+            let at = get::<usize>(c.cmdbuf + tp.cursor_at) - len;
+            put(c.cmdbuf + tp.cursor_at, at);
+            put(c.cmdbuf + tp.left_at, get::<u32>(c.cmdbuf + tp.left_at) - len as u32);
+            for i in 0..len {
+                put(at + i, byte);
+            }
+            let refs = get::<usize>(c.cmdbuf + tp.page_at) + tp.page_refs_at;
+            put(refs, get::<u32>(refs) + 1);
+            at
+        }
+
+        /// One reference to `page` less; the last puts it on the freed chain.
+        fn unbind(&self, c: &Context, page: usize) {
+            let tp = &self.table.transient;
+            let refs = self.record(page) + tp.page_refs_at;
+            put(refs, get::<u32>(refs) - 1);
+            if get::<u32>(refs) == 0 {
+                self.chain(c.entry + tp.entry_freed_at, tp.page_next_at, self.record(page));
+            }
+        }
+
+        /// The kick: told, trimmed, and the batch handed on.
+        fn kick(&mut self, c: &mut Context, way: ComputeWay) -> usize {
+            let cmdbuf = c.cmdbuf;
+            // SAFETY: the model's context, laid out as its table says.
+            self.hear(|t, image| unsafe {
+                compute_kicked(t, image, cmdbuf, way);
+            });
+            let batch = c.batch;
+            self.open(c);
+            batch
+        }
+
+        fn enqueue(&mut self, batch: usize, way: ComputeWay) {
+            // SAFETY: the model's batch, laid out as its table says.
+            self.hear(|t, image| unsafe { compute_enqueued(t, image, batch, way) });
+        }
+
+        fn on_card(&self, at: usize, len: usize) -> &[u8] {
+            &self.card[at - self.pool..][..len]
+        }
+    }
+
+    fn counted() -> [u64; 4] {
+        std::array::from_fn(|i| COMPUTE[TAKEN_PAGES + i].load(Ordering::Relaxed))
+    }
+
+    fn since(before: [u64; 4]) -> [u64; 4] {
+        let now = counted();
+        std::array::from_fn(|i| now[i] - before[i])
+    }
+
+    #[test]
+    fn a_page_the_context_filled_and_still_holds_goes_up_with_the_batch() {
+        for (way, right) in [(OLD, false), (NEW, true)] {
+            let (_turn, mut title) = title();
+            let mut c = title.context();
+            title.turn_page(&c, 0);
+            let first = title.bind(&c, 0x11, 64);
+            title.turn_page(&c, 1);
+            let second = title.bind(&c, 0x22, 64);
+            let before = counted();
+            let batch = title.kick(&mut c, way);
+            title.enqueue(batch, way);
+            assert_eq!(title.on_card(second, 64), [0x22; 64], "the kept page, both ways");
+            assert_eq!(title.on_card(first, 64), if right { [0x11; 64] } else { [STALE; 64] });
+            assert_eq!(since(before), [1, PAGE as u64, 0, 0], "counted both ways");
+        }
+    }
+
+    #[test]
+    fn a_page_kept_at_the_kick_before_and_left_since_goes_up_with_the_batch() {
+        for (way, right) in [(OLD, false), (NEW, true)] {
+            let (_turn, mut title) = title();
+            let mut c = title.context();
+            title.turn_page(&c, 0);
+            let first = title.bind(&c, 0x11, 64);
+            let batch = title.kick(&mut c, way);
+            title.enqueue(batch, way);
+            assert_eq!(title.on_card(first, 64), [0x11; 64]);
+            // Below the cursor of that kick, then on to the next page.
+            let second = title.bind(&c, 0x22, 128);
+            title.turn_page(&c, 1);
+            let third = title.bind(&c, 0x33, 64);
+            let before = counted();
+            let batch = title.kick(&mut c, way);
+            // Before the batch is handed on, whichever thread enqueues it.
+            assert_eq!(title.on_card(second, 128), if right { [0x22; 128] } else { [STALE; 128] });
+            title.enqueue(batch, way);
+            assert_eq!(title.on_card(third, 64), [0x33; 64]);
+            assert_eq!(title.on_card(second, 128), if right { [0x22; 128] } else { [STALE; 128] });
+            assert_eq!(since(before), [0, 0, 1, (first - title.pool) as u64]);
+        }
+    }
+
+    #[test]
+    fn pages_freed_with_the_batch_go_up_once_and_are_not_counted() {
+        for way in [OLD, NEW] {
+            let (_turn, mut title) = title();
+            let mut c = title.context();
+            title.turn_page(&c, 0);
+            title.bind(&c, 0x11, 64);
+            let batch = title.kick(&mut c, way);
+            title.enqueue(batch, way);
+            let second = title.bind(&c, 0x22, 64);
+            // Page 1 is taken and freed for this batch, page 0 was kept.
+            title.turn_page(&c, 1);
+            let third = title.bind(&c, 0x33, 64);
+            title.turn_page(&c, 2);
+            for page in [0, 0, 1] {
+                title.unbind(&c, page);
+            }
+            let (before, told) = (counted(), title.told.len());
+            let batch = title.kick(&mut c, way);
+            title.enqueue(batch, way);
+            assert_eq!(title.on_card(second, 64), [0x22; 64]);
+            assert_eq!(title.on_card(third, 64), [0x33; 64]);
+            assert_eq!(since(before), [0; 4]);
+            let releases = title.told[told..].iter().filter(|t| t.1 < title.pool + 2 * PAGE);
+            assert_eq!(releases.map(|t| t.0).collect::<Vec<_>>(), [Event::TransientRelease; 2]);
+            let pool = MARKS.pool(&title.table, title.image).unwrap();
+            assert_eq!(pool.marks[0].load(Ordering::Relaxed), 0, "forgotten at the release");
+        }
+    }
+
+    #[test]
+    fn what_the_context_writes_in_its_kept_page_waits_for_the_batch_that_reads_it() {
+        let (_turn, mut title) = title();
+        let mut c = title.context();
+        title.turn_page(&c, 0);
+        let first = title.bind(&c, 0x11, 64);
+        let batch = title.kick(&mut c, NEW);
+        // The context records on; only then another thread enqueues.
+        let second = title.bind(&c, 0x22, 64);
+        let told = title.told.len();
+        title.enqueue(batch, NEW);
+        assert_eq!(title.told.len(), told, "nothing of the page the context writes in");
+        assert_eq!(title.on_card(first, 64), [0x11; 64]);
+        assert_eq!(title.on_card(second, 64), [STALE; 64]);
+        let batch = title.kick(&mut c, NEW);
+        assert_eq!(title.on_card(second, 64), [0x22; 64]);
+        title.enqueue(batch, NEW);
+        // The close: all let go of, the rest goes up below the last cursor.
+        let third = title.bind(&c, 0x33, 64);
+        for _ in 0..4 {
+            title.unbind(&c, 0);
+        }
+        title.enqueue(c.batch, NEW);
+        assert_eq!(title.on_card(third, 64), [0x33; 64]);
+        assert_eq!(title.told.last().map(|t| (t.0, t.1, t.2.len())), Some((Event::TransientRelease, title.pool, second - title.pool)));
+    }
+
+    #[test]
+    fn a_page_in_its_next_life_is_not_taken_for_the_one_left() {
+        let (_turn, mut title) = title();
+        let mut c = title.context();
+        title.turn_page(&c, 0);
+        title.bind(&c, 0x11, 64);
+        let batch = title.kick(&mut c, NEW);
+        title.enqueue(batch, NEW);
+        // The close, and the same context again; another holds page 0 now.
+        title.unbind(&c, 0);
+        title.unbind(&c, 0);
+        title.enqueue(c.batch, NEW);
+        title.open(&mut c);
+        put(c.cmdbuf + title.table.transient.page_at, 0usize);
+        let other = title.context();
+        title.turn_page(&other, 0);
+        title.bind(&other, 0x44, 256);
+        title.turn_page(&c, 1);
+        title.bind(&c, 0x22, 64);
+        let (before, told) = (counted(), title.told.len());
+        let batch = title.kick(&mut c, NEW);
+        title.enqueue(batch, NEW);
+        assert_eq!(since(before), [0; 4]);
+        assert!(title.told[told..].iter().all(|t| t.1 >= title.pool + PAGE), "nothing of the other's page");
+    }
+
+    #[test]
+    fn stale_word_is_read() {
+        assert_eq!(parse_stale(None), None);
+        for off in ["", "0", "on", "0x", "0x1_0", "0x100000000"] {
+            assert_eq!(parse_stale(Some(off)), None, "{off:?}");
+        }
+        assert_eq!(parse_stale(Some(" 1 ")), Some(0x400));
+        assert_eq!(parse_stale(Some("0x7fffffff")), Some(0x7fff_ffff));
     }
 }

@@ -183,20 +183,59 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long one operation waits in all for files another program holds.
+const LOCKED_WAIT: Duration = Duration::from_millis(64);
+/// The same for an update of the title's. When it gives up the player's save
+/// is not made, and a virus scanner or a backup program can hold a file that
+/// was just written for longer than [`LOCKED_WAIT`].
+const LOCKED_WAIT_SUBMIT: Duration = Duration::from_secs(2);
+
 /// One budget per save operation, starting at its first transient error.
 /// A directory full of locked files must not cost one wait per file under SAVES.
-#[derive(Default)]
+///
+/// Removing what is not needed any more ([`SaveIo::tidy`]) has a budget of its
+/// own: a leftover that stays locked must not use up the wait of the save.
 struct SaveIo {
+    budget: Duration,
     deadline: std::cell::OnceCell<Instant>,
+    tidy_deadline: std::cell::OnceCell<Instant>,
+}
+
+impl Default for SaveIo {
+    fn default() -> Self {
+        Self::within(LOCKED_WAIT)
+    }
 }
 
 impl SaveIo {
+    fn within(budget: Duration) -> Self {
+        Self {
+            budget,
+            deadline: std::cell::OnceCell::new(),
+            tidy_deadline: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn for_submit() -> Self {
+        Self::within(LOCKED_WAIT_SUBMIT)
+    }
+
     fn retry<T>(&self, op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
         self.retry_with(op, Instant::now, std::thread::sleep)
     }
 
     fn retry_with<T>(
         &self,
+        op: impl FnMut() -> std::io::Result<T>,
+        now: impl Fn() -> Instant,
+        sleep: impl Fn(Duration),
+    ) -> std::io::Result<T> {
+        Self::retry_until(&self.deadline, self.budget, op, now, sleep)
+    }
+
+    fn retry_until<T>(
+        deadline: &std::cell::OnceCell<Instant>,
+        budget: Duration,
         mut op: impl FnMut() -> std::io::Result<T>,
         now: impl Fn() -> Instant,
         sleep: impl Fn(Duration),
@@ -205,7 +244,6 @@ impl SaveIo {
             ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
         };
 
-        const BUDGET: Duration = Duration::from_millis(64);
         const PAUSE: Duration = Duration::from_millis(4);
 
         loop {
@@ -227,7 +265,7 @@ impl SaveIo {
                 return Err(error);
             }
             let start = now();
-            let deadline = *self.deadline.get_or_init(|| start + BUDGET);
+            let deadline = *deadline.get_or_init(|| start + budget);
             if start >= deadline {
                 return Err(error);
             }
@@ -241,6 +279,18 @@ impl SaveIo {
 
     fn remove(&self, dir: &Path) -> std::io::Result<()> {
         self.retry(|| std::fs::remove_dir_all(dir))
+    }
+
+    /// Removes a folder nothing needs any more. What stays is removed at a
+    /// later scan, so this waits [`LOCKED_WAIT`] in all, also for an update.
+    fn tidy(&self, dir: &Path) -> std::io::Result<()> {
+        Self::retry_until(
+            &self.tidy_deadline,
+            LOCKED_WAIT,
+            || std::fs::remove_dir_all(dir),
+            Instant::now,
+            std::thread::sleep,
+        )
     }
 }
 
@@ -473,7 +523,7 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
                 committed.push(n);
             }
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = io.remove(&entry.path());
+            let _ = io.tidy(&entry.path());
         }
     }
     if committed.is_empty() {
@@ -544,7 +594,7 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
             continue;
         }
         for &old in &committed[i + 1..] {
-            let _ = io.remove(&dir.join(format!("v{old}")));
+            let _ = io.tidy(&dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
             dir: path,
@@ -663,7 +713,7 @@ fn commit(
         Ok(())
     })();
     if let Err(err) = committed {
-        let _ = io.remove(&staged);
+        let _ = io.tidy(&staged);
         return Err(err);
     }
     step();
@@ -780,7 +830,7 @@ fn containers(
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".gone") {
-            let _ = io.remove(&path);
+            let _ = io.tidy(&path);
         } else if file.contains('~') {
             let summary = match checked {
                 Some((dir, version)) if dir == path => version.map(Summary::from),
@@ -803,7 +853,7 @@ fn containers(
             if let Some(summary) = summary {
                 found.insert(path, summary);
             }
-        } else if let Some(name) = decode(&file) {
+        } else if let Some(name) = decode(&file).filter(|name| file_name(name) == file) {
             legacy.push((name, path));
         }
     }
@@ -812,8 +862,11 @@ fn containers(
     for (name, old) in legacy {
         let dir = container_dir(root, &name);
         if let Some(v) = found.get(&dir) {
-            if v.name == name {
-                let _ = io.remove(&old);
+            // The container is whole without this folder: one that cannot be
+            // read now is left for a later scan. It must not fail this one, and
+            // with it every save, nor use up the wait of a save.
+            if v.name == name && old_layout(&SaveIo::default(), &old).unwrap_or(false) {
+                let _ = io.tidy(&old);
             }
         } else if let Some(v) = migrate(io, &dir, &name, &old)? {
             found.insert(dir, Summary::from(&v));
@@ -848,9 +901,58 @@ fn container_summary(io: &SaveIo, root: &Path, name: &str) -> std::io::Result<Op
     }
 }
 
+/// Whether `old` can be a container of the old layout: a folder of blob files
+/// with encoded names and perhaps a `.display` file, nothing else.
+///
+/// By its name alone any folder of letters and digits could be one, so also a
+/// folder `backup` a player makes here to keep copies of the saves in. Moving
+/// that one would delete the copies: folders in it are not read as blobs, and
+/// the whole folder is removed at the end.
+fn old_layout(io: &SaveIo, old: &Path) -> std::io::Result<bool> {
+    let mut any = false;
+    for entry in io.retry(|| std::fs::read_dir(old))? {
+        let entry = entry?;
+        let file = entry.file_name();
+        let file = file.to_str();
+        // Made by Windows in any folder; never a blob, and nobody misses it.
+        if file.is_some_and(|f| {
+            f.eq_ignore_ascii_case("desktop.ini") || f.eq_ignore_ascii_case("thumbs.db")
+        }) {
+            continue;
+        }
+        let ours = entry.file_type()?.is_file()
+            && file.is_some_and(|f| {
+                f == ".display" || decode(f).is_some_and(|blob| file_name(&blob) == f)
+            });
+        // A copy of a version folder (`v12`) holds one of our manifests.
+        let version = ours
+            && file == Some(MANIFEST)
+            && parse_manifest(&io.retry(|| std::fs::read(entry.path()))?).is_some();
+        if !ours || version {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    dir = %old.display(),
+                    "game save: this folder is not one of the title's containers; left alone (said once)"
+                );
+            });
+            return Ok(false);
+        }
+        any = true;
+    }
+    Ok(any)
+}
+
 /// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
+/// a `.display` file) into a committed version, then removes it. A folder
+/// that is something else ([`old_layout`]) is not touched.
 fn migrate(io: &SaveIo, dir: &Path, name: &str, old: &Path) -> std::io::Result<Option<Version>> {
+    match old_layout(io, old) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
     let version = if let Some(v) = current_named(io, dir, name)? {
         v
     } else {
@@ -906,7 +1008,7 @@ fn migrate(io: &SaveIo, dir: &Path, name: &str, old: &Path) -> std::io::Result<O
             )
         })?
     };
-    match io.remove(old) {
+    match io.tidy(old) {
         Ok(()) => {
             tracing::debug!(container = name, "game save: moved to the versioned layout");
         }
@@ -1041,7 +1143,7 @@ impl Update {
     fn submit(&self) -> HRESULT {
         let _in_flight = SaveCommitGuard::enter();
         let _saves = saves_lock();
-        let io = SaveIo::default();
+        let io = SaveIo::for_submit();
         let mut corrupt_highest: Option<u64> = None;
         let current = match current(&io, &self.dir) {
             Ok(v) => v,
@@ -1142,7 +1244,7 @@ impl Update {
                     "game save: committed new version past unreadable directory"
                 );
             }
-            let _ = io.remove(&old.dir);
+            let _ = io.tidy(&old.dir);
             step();
         } else if let Some(prev_highest) = corrupt_highest {
             tracing::info!(
@@ -1364,6 +1466,191 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     assert_eq!(names, ["a", "b"]);
     assert_eq!(blobs[1].1, b"second");
     assert_eq!(found.len(), 1, "{found:?}");
+}
+
+/// A folder a player keeps copies of the saves in, beside the containers, is
+/// not a container of the old layout: it stays, with all that is in it, also
+/// when it has the name of a container. Before, it became an empty container
+/// and the folder was deleted with the copies.
+#[cfg(test)]
+#[test]
+fn a_folder_of_the_players_own_beside_the_containers_is_left_alone() {
+    let root = crash_tests::scratch("own-folder");
+    let io = SaveIo::default();
+    let slot = container_dir(&root, "Slot");
+    commit(&io, &slot, 1, "Slot", "", &[("a", Source::Data(b"now"))]).unwrap();
+    let copy = |to: &Path| {
+        std::fs::create_dir_all(to).unwrap();
+        for file in std::fs::read_dir(slot.join("v1")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+    };
+    let in_folders = root.join("backup").join(slot.file_name().unwrap()).join("v1");
+    let same_name = root.join("Slot").join(slot.file_name().unwrap()).join("v1");
+    let one_version = root.join("old-v1");
+    copy(&in_folders);
+    copy(&same_name);
+    copy(&one_version);
+    let zip = root.join("mine");
+    std::fs::create_dir(&zip).unwrap();
+    std::fs::write(zip.join("save.zip"), b"zip").unwrap();
+    std::fs::create_dir(root.join("New")).unwrap();
+
+    let names = || -> Vec<String> {
+        containers(&io, &root, None).unwrap().into_iter().map(|v| v.name).collect()
+    };
+    for _ in 0..2 {
+        assert_eq!(names(), ["Slot"]);
+        assert!(container_summary(&io, &root, "backup").unwrap().is_none());
+    }
+    for dir in [&in_folders, &same_name, &one_version] {
+        assert_eq!(std::fs::read(dir.join("0")).unwrap(), b"now", "{}", dir.display());
+    }
+    assert!(zip.join("save.zip").is_file());
+    assert!(root.join("New").is_dir());
+
+    // One of the old layout still moves, with the file Windows put in it.
+    let old = root.join(file_name("Old.slot"));
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join(file_name("b.1")), b"blob").unwrap();
+    std::fs::write(old.join("desktop.ini"), b"[x]").unwrap();
+    assert_eq!(names(), ["Old.slot", "Slot"]);
+    assert!(!old.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A folder with the name of a whole container that cannot be read now does
+/// not stop the containers from being listed, nor a save.
+#[cfg(all(test, windows))]
+#[test]
+fn an_unreadable_folder_beside_a_whole_container_does_not_stop_saves() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let root = crash_tests::scratch("own-folder-locked");
+    let slot = container_dir(&root, "Slot");
+    commit(&SaveIo::default(), &slot, 1, "Slot", "", &[("a", Source::Data(b"now"))]).unwrap();
+    let own = root.join("Slot");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join(MANIFEST), b"mine").unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(own.join(MANIFEST))
+        .unwrap();
+    let found = containers(&SaveIo::default(), &root, None).map(|found| found.len());
+    let update = Update {
+        name: "New".into(),
+        dir: container_dir(&root, "New"),
+        display: None,
+        changes: vec![("a".into(), Some(b"new".to_vec()))],
+    };
+    let hr = update.submit();
+    drop(held);
+    let kept = std::fs::read(own.join(MANIFEST));
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(found.unwrap(), 1);
+    assert_eq!(hr, S_OK);
+    assert_eq!(kept.unwrap(), b"mine");
+}
+
+/// A program that holds a file for a while (longer than the short wait,
+/// shorter than the one of an update) delays the save and does not lose it.
+#[cfg(all(test, windows))]
+#[test]
+fn a_file_held_for_a_while_delays_a_save_and_does_not_lose_it() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let root = crash_tests::scratch("held-a-while");
+    let other = container_dir(&root, "Other");
+    commit(&SaveIo::default(), &other, 1, "Other", "", &[("a", Source::Data(b"other"))]).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(other.join("v1/manifest"))
+        .unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(LOCKED_WAIT * 5);
+        drop(held);
+    });
+    let update = Update {
+        name: "New".into(),
+        dir: container_dir(&root, "New"),
+        display: None,
+        changes: vec![("a".into(), Some(b"new".to_vec()))],
+    };
+    let hr = update.submit();
+    release.join().unwrap();
+    let saved = update.dir.join("v1/manifest").is_file();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(hr, S_OK);
+    assert!(saved);
+}
+
+/// A leftover that stays locked does not use up the wait of what matters.
+#[cfg(all(test, windows))]
+#[test]
+fn removing_leftovers_has_a_wait_of_its_own() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let root = crash_tests::scratch("tidy");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(root.join("held"))
+        .unwrap();
+    let io = SaveIo::default();
+    assert!(io.tidy(&root).is_err());
+    let mut errors = [32, 5].into_iter();
+    let result = io.retry(|| {
+        errors
+            .next()
+            .map_or(Ok(7), |code| Err(std::io::Error::from_raw_os_error(code)))
+    });
+    drop(held);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(result.unwrap(), 7);
+}
+
+/// A container that cannot be read now is reported as that, not as one
+/// without blobs.
+#[cfg(all(test, windows))]
+#[test]
+fn enumerating_the_blobs_of_a_locked_container_is_an_error() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    extern "system" fn count(_: *const BlobInfo, context: *mut c_void) -> bool {
+        // SAFETY: the test passes its counter.
+        unsafe { *context.cast::<u32>() += 1 };
+        true
+    }
+    let root = crash_tests::scratch("enum-blobs-locked");
+    let c = Provider { root: root.clone() }.container("Slot");
+    let blobs = || {
+        let mut seen = 0u32;
+        let hr = enumerate_blobs(
+            std::ptr::null(),
+            &c,
+            std::ptr::null(),
+            (&raw mut seen).cast(),
+            Some(count),
+        );
+        (hr, seen)
+    };
+    assert_eq!(blobs(), (S_OK, 0), "a missing container has none");
+    commit(&SaveIo::default(), &c.dir, 1, "Slot", "", &[("a", Source::Data(b"1"))]).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(c.dir.join("v1/manifest"))
+        .unwrap();
+    let locked = blobs();
+    drop(held);
+    let after = blobs();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(locked, (NO_ACCESS, 0));
+    assert_eq!(after, (S_OK, 1));
 }
 
 /// If a crash happens after `migrate` commits `v1` to the new folder and before
@@ -1764,13 +2051,13 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Err(e) => return io_error(&dir, &e),
     }
     let gone = gone_path(&dir);
-    let _ = io.remove(&gone);
+    let _ = io.tidy(&gone);
     step();
     if let Err(e) = io.retry(|| std::fs::rename(&dir, &gone)) {
         return io_error(&dir, &e);
     }
     step();
-    let _ = io.remove(&gone);
+    let _ = io.tidy(&gone);
     S_OK
 }
 
@@ -2115,8 +2402,14 @@ extern "system" fn enumerate_blobs(
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
         let _saves = saves_lock();
-        let version = current_named(&SaveIo::default(), &c.dir, &c.name).ok().flatten();
-        version.map(|v| v.blobs).unwrap_or_default()
+        match current_named(&SaveIo::default(), &c.dir, &c.name) {
+            Ok(version) => version.map(|v| v.blobs).unwrap_or_default(),
+            // No whole version is no save, as in `containers`.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Vec::new(),
+            // Files that cannot be read now are not a save without blobs: the
+            // title could take the slot for an empty one and write over it.
+            Err(e) => return io_error(&c.dir, &e),
+        }
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
         let Some(size) = reportable_size(size) else {
@@ -2907,7 +3200,8 @@ fn wait_for_in_flight_saves_blocks_until_commit_guard_drops() {
     );
     drop(guard);
     done_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        // Tests beside this one save for up to `LOCKED_WAIT_SUBMIT` each.
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("wait_for_in_flight_saves must unblock once the save commit finishes");
     let _ = waiter.join();
 }

@@ -155,8 +155,9 @@ pub use bitcode::opt::{
 };
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, EXPOSURE_TABLE_ATOMICS_HASHES, INTEL_COMMITTED_GUARD,
-    INTEL_LDS_WAVE_FENCE, INTEL_TABLE_ATOMICS, TableAtomicsScope, barycentrics_emulated,
-    committed_guard_enabled, committed_guard_reason, parse_committed_guard_for,
+    INTEL_EVERY_THREAD_WAITS, INTEL_LDS_WAVE_FENCE, INTEL_MESH_FOLD, INTEL_TABLE_ATOMICS,
+    TableAtomicsScope, barycentrics_emulated, every_thread_waits, intel_mesh_fold,
+    parse_intel_group_forms, committed_guard_enabled, committed_guard_reason, parse_committed_guard_for,
     host_f32tof16, host_f32tof16_asked, host_float_bits, host_native16, host_nvidia,
     host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_promoted_zero,
     nvidia_promoted_zero_count, nvidia_user_zero,
@@ -174,7 +175,7 @@ pub use shader::{
     VIEW_STRIDE_BITS_ATOMIC, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
     view_title_limit,
 };
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
+pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot, mesh_fold_asked};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -687,6 +688,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(super) static TEST_NATIVE_BFE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SPARSE_TARGETS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_PAIRED_CHANNELS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    pub(super) static TEST_EVEN_BARRIERS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Whether `t252` view-table descriptor reads, handles, shifts, and table
@@ -740,6 +747,82 @@ pub fn native_bfe() -> bool {
         let alias = std::env::var("VICTORY_NATIVE_BFE").ok();
         parse_default_on_flag(primary.as_deref(), alias.as_deref())
     })
+}
+
+/// Whether the color exports of a pixel program whose signature leaves targets out go to
+/// the targets it has, in order (`lower::color_output`; on by default,
+/// `XIAOHU_SPARSE_TARGETS=0` / `VICTORY_SPARSE_TARGETS=0` turns it off: by the target's own
+/// number, as before). Folded into the shader cache key.
+pub fn sparse_targets() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_SPARSE_TARGETS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_SPARSE_TARGETS").ok();
+        let alias = std::env::var("VICTORY_SPARSE_TARGETS").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+/// Whether the console waves of a thread group of several, each run as two host waves of 32
+/// lanes, pass the same number of added group barriers whichever side of a branch a wave takes
+/// (`bitcode::Module::even_barriers`; on by default, `XIAOHU_EVEN_BARRIERS=0` /
+/// `VICTORY_EVEN_BARRIERS=0` turns it off). Folded into the shader cache key.
+pub fn even_barriers() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_EVEN_BARRIERS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_EVEN_BARRIERS").ok();
+        let alias = std::env::var("VICTORY_EVEN_BARRIERS").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn with_even_barriers<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_EVEN_BARRIERS.replace(Some(on));
+    let out = f();
+    TEST_EVEN_BARRIERS.set(prev);
+    out
+}
+
+#[cfg(test)]
+pub(super) fn with_sparse_targets<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_SPARSE_TARGETS.replace(Some(on));
+    let out = f();
+    TEST_SPARSE_TARGETS.set(prev);
+    out
+}
+
+/// Whether a color channel that a pixel program declares and does not give a value takes the
+/// value of the other channel of its pair, as the title's own 16-bit export code has it
+/// (`lower::color_channel`; on by default, `XIAOHU_PAIRED_CHANNELS=0` /
+/// `VICTORY_PAIRED_CHANNELS=0` turns it off: the channel is then not written, which the host
+/// leaves undefined). Folded into the shader cache key.
+pub fn paired_channels() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PAIRED_CHANNELS.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let primary = std::env::var("XIAOHU_PAIRED_CHANNELS").ok();
+        let alias = std::env::var("VICTORY_PAIRED_CHANNELS").ok();
+        parse_default_on_flag(primary.as_deref(), alias.as_deref())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn with_paired_channels<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let prev = TEST_PAIRED_CHANNELS.replace(Some(on));
+    let out = f();
+    TEST_PAIRED_CHANNELS.set(prev);
+    out
 }
 
 #[cfg(test)]
@@ -1538,6 +1621,18 @@ pub fn amd_loop_exit() -> bool {
         parse_bool_override(raw.as_deref().and_then(std::ffi::OsStr::to_str))
     });
     resolve_amd_bool(ovr, true)
+}
+
+/// Whether a walk over the words of a light cell ends after the 32 words its mask can name
+/// (`counted::Counted::walks_masked_words`), not at the stage's iteration limit: with a last word
+/// read before its bytes arrived, 512 or 4,096 words of up to 32 lights each keep the card for
+/// seconds. Off by default; `XIAOHU_LIGHT_WALK_CAP=1` / `VICTORY_LIGHT_WALK_CAP=1` turns it on.
+/// Folded into the shader cache key.
+pub fn light_walk_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_LIGHT_WALK_CAP", "VICTORY_LIGHT_WALK_CAP").unwrap_or(false)
+    })
 }
 
 /// Whether empty forward edge blocks are removed before `single_latches` so

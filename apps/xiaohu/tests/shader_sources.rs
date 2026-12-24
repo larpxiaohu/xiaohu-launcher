@@ -396,6 +396,63 @@ fn guarded_replacements_match_the_sources() {
     }
 }
 
+/// The code of `file` and of the shared headers it includes, comments left out.
+fn code_with_headers(dir: &std::path::Path, file: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(file).unwrap();
+    let mut code = String::new();
+    for line in text.lines().map(|line| line.split("//").next().unwrap()) {
+        let header = line
+            .trim()
+            .strip_prefix("#include \"")
+            .and_then(|rest| rest.strip_suffix('"'))
+            .filter(|name| *name != "host_forms.hlsli" && *name != "view_heap_layout.hlsli");
+        if let Some(name) = header {
+            code.push_str(&code_with_headers(dir, &dir.join(name)));
+        } else {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    code
+}
+
+/// The programs with a `portable/` build are the listed ones, and no pixel or mesh source reads
+/// the host's zero (row `ud[4]`, or `ud[3]` where there are four rows) without the macro that
+/// drops it for another maker's card: the root constant is not there, and what is read instead
+/// picks the tables.
+#[test]
+fn portable_replacements_match_the_sources() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let mut found = std::collections::BTreeSet::new();
+    for path in shader_sources::source_files(&dir).unwrap() {
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !name.ends_with(".hlsl") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        if source.lines().any(|line| line.trim() == "#include \"host_forms.hlsli\"") {
+            assert!(
+                source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\""),
+                "{name}: the build looks for the layout header in the file itself"
+            );
+            found.insert(name.split('.').next().unwrap().to_owned());
+        }
+        if name.ends_with(".compute.hlsl") {
+            continue;
+        }
+        let code = code_with_headers(&dir, &path);
+        let last_row = code.contains("ud[4u]") || code.contains("ud[4].y") || code.contains("= ud[3u];");
+        assert!(
+            !last_row || code.contains("XIAOHU_HOST_ZERO("),
+            "{name} reads the host's zero on every card"
+        );
+    }
+    let listed = xiaohu_gpu::shader_replace::portable_hashes();
+    let (stale, unlisted) = guard_list_mismatches(&hash_set(&listed), &found);
+    assert!(stale.is_empty(), "listed with a portable build, but no source includes host_forms.hlsli: {stale:?}");
+    assert!(unlisted.is_empty(), "sources with a portable build that are not listed: {unlisted:?}");
+}
+
 #[test]
 fn a_stale_guarded_hash_fails_the_comparison() {
     let found: std::collections::BTreeSet<String> = ["aaaa".to_owned()].into_iter().collect();

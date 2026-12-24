@@ -71,6 +71,7 @@ unsafe extern "C" {
     fn xiaohu_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
     fn xiaohu_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, min_age_ms: u64);
     fn xiaohu_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
+    fn xiaohu_d3d12ma_set_fit(heaps: *mut c_void, fit: i32);
     fn xiaohu_d3d12ma_pregrow(heaps: *mut c_void, pool_index: i32, grew: *mut i32) -> HRESULT;
     fn xiaohu_d3d12ma_demote_cold_heaps(heaps: *mut c_void, cold_ms: u64, out: *mut *mut c_void, cap: u32) -> u32;
     fn xiaohu_d3d12ma_restore_demoted_heaps(heaps: *mut c_void, out: *mut *mut c_void, cap: u32) -> u32;
@@ -107,6 +108,21 @@ const SMALL_CARD: u64 = 10 << 30;
 /// unknown, the default).
 pub(crate) fn block_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
+
+/// `XIAOHU_TEXHEAP_MB=<MiB>` (alias `VICTORY_TEXHEAP_MB`): the heap size in
+/// place of [`block_for`]'s, a power of two from 8 to 256. A smaller heap
+/// strands less free space beside its last texture and is sooner empty, and
+/// more heaps are made. A texture larger than a heap has one of its own.
+fn asked_block(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    ((8..=256).contains(&mb) && mb.is_power_of_two()).then_some(mb << 20)
+}
+
+/// `XIAOHU_TEXHEAP_FIT=1` (alias `VICTORY_TEXHEAP_FIT`): a texture goes into
+/// the smallest free space of the heaps that takes it.
+fn asked_fit(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// The heap size chosen at the allocator's making ([`block_for`]).
@@ -474,7 +490,10 @@ fn pool_index_for(how: u32, bytes: u64, is_target: bool) -> Option<usize> {
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     let alloc = ALLOCATOR.get_or_make(crate::host::now_ms, || make_allocator(host))?;
-    if crate::perf_flags::alloc_off_frame() || crate::perf_flags::buf_commit_pool() {
+    if crate::perf_flags::alloc_off_frame()
+        || crate::perf_flags::buf_commit_pool()
+        || crate::perf_flags::upload_heap_ahead()
+    {
         static PREWARM_ONCE: std::sync::Once = std::sync::Once::new();
         PREWARM_ONCE.call_once(|| {
             crate::heaps::prewarm(&host.device, host.gpu_upload_supported());
@@ -504,12 +523,23 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let dedicated = crate::dxgi::cap_dedicated_bytes(
                 adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64),
             );
-            // XIAOHU_SMALL_TEXTURE_HEAPS=1 takes the small heaps on any card.
-            let block = if std::env::var("XIAOHU_SMALL_TEXTURE_HEAPS").as_deref() == Ok("1") {
-                SMALL_CARD_BLOCK
-            } else {
-                block_for(dedicated)
-            };
+            // XIAOHU_TEXHEAP_MB=<8..=256 power of two> overrides heap size;
+            // otherwise XIAOHU_SMALL_TEXTURE_HEAPS=1 takes the small heaps on any card.
+            let texheap_mb = std::env::var("XIAOHU_TEXHEAP_MB")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("VICTORY_TEXHEAP_MB")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                });
+            let block = asked_block(texheap_mb.as_deref()).unwrap_or_else(|| {
+                if std::env::var("XIAOHU_SMALL_TEXTURE_HEAPS").as_deref() == Ok("1") {
+                    SMALL_CARD_BLOCK
+                } else {
+                    block_for(dedicated)
+                }
+            });
             CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
             let mut allocator = std::ptr::null_mut();
             let prioritize = std::env::var("XIAOHU_PLACED_TARGET_PRIORITY").as_deref() == Ok("1")
@@ -529,6 +559,19 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             // adapters by default or when XIAOHU_KEEP_EMPTY_TEX_HEAPS=1 is set;
             // other hosts' pools give them back as the allocator does upstream.
             xiaohu_d3d12ma_set_keep_empty(allocator, i32::from(keep_empty_enabled()));
+            let texheap_fit = std::env::var("XIAOHU_TEXHEAP_FIT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("VICTORY_TEXHEAP_FIT")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                });
+            let fit = asked_fit(texheap_fit.as_deref());
+            xiaohu_d3d12ma_set_fit(allocator, i32::from(fit));
+            if fit {
+                tracing::info!("placed textures: each goes into the smallest free space (XIAOHU_TEXHEAP_FIT)");
+            }
             Ok(Allocator { raw: allocator, block })
         })()
     };
@@ -593,23 +636,32 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block());
-    // SAFETY: the allocator and the device are live; `desc` is a whole
-    // description the caller holds; the out pointers are ours.
-    let made = unsafe {
+    let make = || {
         let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::TexHeap);
         let _trace = crate::slowtrace::Kind::Allocator.enter();
-        xiaohu_d3d12ma_texture(
-            allocator.raw,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+        // SAFETY: the allocator and the device are live; `desc` is a whole
+        // description the caller holds; the out pointers are ours.
+        unsafe {
+            xiaohu_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
+        .ok()
     };
+    // The most it may need is a whole new heap of the pool, or one of its own.
+    let need = || {
+        // SAFETY: a plain question about the caller's description.
+        block().max(unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes })
+    };
+    let made = crate::heaps::again_if_refused(need, make).map_or_else(|e| e.code(), |()| HRESULT(0));
     if made.is_err() || texture.is_null() {
         crate::cardmem::Refusal::Driver.record(1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1547,6 +1599,22 @@ mod tests {
         assert_eq!(pregrow_check_step(SMALL_CARD_BLOCK), 8 << 20);
         assert_eq!(pregrow_check_step(1 << 20), 4 << 20);
     }
+
+    #[test]
+    fn texheap_size_and_fit_switches_parse_and_default_off() {
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(asked_block(Some(" 8 ")), Some(8 << 20));
+        assert_eq!(asked_block(Some("16")), Some(16 << 20));
+        assert_eq!(asked_block(Some("256")), Some(256 << 20));
+        for refused in [None, Some(""), Some("4"), Some("24"), Some("512"), Some("on")] {
+            assert_eq!(asked_block(refused), None, "{refused:?}");
+        }
+        assert!(asked_fit(Some("On")) && asked_fit(Some("1")) && asked_fit(Some("true")));
+        assert!(!asked_fit(Some("0")) && !asked_fit(Some("off")) && !asked_fit(None));
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
 }
 
 #[cfg(test)]
@@ -1662,6 +1730,65 @@ mod spare_tests {
     fn keep_empty_in(allocator: *mut c_void, most: u64) {
         // SAFETY: the allocator is live.
         unsafe { xiaohu_d3d12ma_keep_empty(allocator, most, 0) };
+    }
+
+    /// With `xiaohu_d3d12ma_set_fit` a 1 MB texture takes the 1 MB hole and
+    /// leaves the 4 MB hole whole so a subsequent 4 MB texture stays in one
+    /// 8 MB heap; without, the 1 MB texture splits the 4 MB hole and forces a
+    /// second heap.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn a_fitting_piece_leaves_the_larger_space_whole() {
+        let (device, allocator) = device_and_allocator();
+        let make_desc = |w: u64, h: u32| D3D12_RESOURCE_DESC {
+            Width: w,
+            Height: h,
+            ..texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE)
+        };
+        let place_any = |desc: &D3D12_RESOURCE_DESC| -> ID3D12Resource {
+            let mut texture = std::ptr::null_mut();
+            let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+            // SAFETY: the allocator is live over `device`; out pointers are ours.
+            unsafe {
+                xiaohu_d3d12ma_texture(
+                    allocator,
+                    device.as_raw(),
+                    desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .unwrap();
+                ID3D12Resource::from_raw(texture)
+            }
+        };
+        let d1 = make_desc(512, 512);
+        let d2 = make_desc(1024, 512);
+        let d4 = make_desc(1024, 1024);
+
+        for (fit, expected_heaps) in [(0, 2), (1, 1)] {
+            keep_empty_in(allocator, 0);
+            // SAFETY: the allocator is live and no other thread uses it.
+            unsafe { xiaohu_d3d12ma_set_fit(allocator, fit) };
+            let small = place_any(&d1);
+            let wall = place_any(&d1);
+            let large = place_any(&d4);
+            let rest = place_any(&d2);
+            assert_eq!(heaps_and_empty(allocator)[0], 1, "fit {fit}: initial 8 MB fills 1 heap");
+            drop(small);
+            drop(large);
+            let again = place_any(&d1);
+            let probe4 = place_any(&d4);
+            assert_eq!(heaps_and_empty(allocator)[0], expected_heaps, "fit {fit}");
+            drop(probe4);
+            drop(again);
+            drop(wall);
+            drop(rest);
+        }
     }
 
     fn device_and_allocator() -> (ID3D12Device, *mut c_void) {

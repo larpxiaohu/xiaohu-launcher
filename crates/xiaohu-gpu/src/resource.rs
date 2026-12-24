@@ -2349,6 +2349,7 @@ fn hosted_with(this: This, make: bool, track_wait: bool) -> (Option<Made>, bool)
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
         idle::register(&host);
+        crate::poolheap::note_placed(&host);
         // A texture of the title's events: filled whole from title memory
         // now (what its last event left there), ahead of the next
         // submission, and fed from then on. Publish only after the
@@ -3724,7 +3725,9 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    // SAFETY: a plain question about a whole description.
+    let need = || unsafe { host.device.GetResourceAllocationInfo(0, &[plain]).SizeInBytes };
+    let mut made = crate::heaps::again_if_refused(need, || make(&casts));
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();

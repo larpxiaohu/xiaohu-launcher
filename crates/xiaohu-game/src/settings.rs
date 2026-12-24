@@ -45,6 +45,9 @@ pub enum Target {
     /// The upscaled picture's sharpening (`xiaohu_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Live Cascade 0 sun shadow sharpness (`xiaohu_hle::sunreach`): 0% stock
+    /// to 100% (100x narrower sun angular reach).
+    ShadowSharpness,
     /// The stabiliser of DLSS super resolution's picture
     /// (`xiaohu_gpu::stabilise`): 0 off, 1 the notch, 2 the temporal part,
     /// 3 both, 4 both with looser thresholds.
@@ -84,6 +87,9 @@ pub enum Target {
     /// The title's vignette (`xiaohu_hle::screenfx`): 0 left out, 1 as the
     /// title draws it.
     Vignette,
+    /// The title's screen gradient (`xiaohu_hle::screenfx`, `postfx_grad_*`):
+    /// 0 left out, 1 as the title draws it.
+    ScreenGradient,
     FilmGrain,
     LensFlares,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
@@ -110,6 +116,7 @@ impl Target {
             Target::Upscaler => Some("DLSS / XeSS / FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::ShadowSharpness => Some("off"),
             Target::Stabilise => Some("off"),
             Target::ReflCalm => Some("strong"),
             Target::Exposure => Some("0.0 EV"),
@@ -126,7 +133,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::Weather => Some("game"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::DrawScale => Some("100%"),
         }
@@ -143,6 +150,7 @@ impl Target {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
+            | Target::ShadowSharpness
             | Target::Stabilise
             | Target::ReflCalm
             | Target::Exposure
@@ -156,6 +164,7 @@ impl Target {
             | Target::FirstPerson
             | Target::Weather
             | Target::Vignette
+            | Target::ScreenGradient
             | Target::FilmGrain
             | Target::LensFlares
             | Target::Fov(_)
@@ -593,6 +602,28 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("XIAOHU_SHARPENING"),
     },
     Setting {
+        key: "shadow_sharpness",
+        page: Page::Picture,
+        label: "Shadow sharpness",
+        about: "Narrows the sun's angular reach for Cascade 0 shadows on an exponential 1x-100x curve (off = stock 1x, 50% = 10x, 100% = 100x) to remove the close-up soft-edge shadow aura. Zero GPU cost; off leaves shadows unchanged.",
+        target: Target::ShadowSharpness,
+        choices: &[
+            c("off", 0.0),
+            c("10%", 10.0),
+            c("20%", 20.0),
+            c("30%", 30.0),
+            c("40%", 40.0),
+            c("50%", 50.0),
+            c("60%", 60.0),
+            c("70%", 70.0),
+            c("80%", 80.0),
+            c("90%", 90.0),
+            c("100%", 100.0),
+        ],
+        when: When::Now,
+        env: Some("XIAOHU_SHADOW_SHARPNESS"),
+    },
+    Setting {
         key: "exposure",
         page: Page::Picture,
         label: "Exposure (EV)",
@@ -744,8 +775,18 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        about: "The darkened corners of the picture, also when aiming or moving fast. Off removes them. The edge gradient is controlled separately by Screen gradient (screen_gradient). Game build 1.0.2.1 only.",
         target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "screen_gradient",
+        page: Page::Picture,
+        label: "Screen gradient",
+        about: "The tinted top, bottom and side gradients the title lays over the picture. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::ScreenGradient,
         choices: SWITCH,
         when: When::Now,
         env: None,
@@ -920,6 +961,11 @@ pub const SETTINGS: &[Setting] = &[
     // picture keeps the old level until the renderer's resources are
     // made again. Seen on an RTX 5080: ultra set in the menu left the
     // shadows as they were, ultra from the start drew them blocky.
+    // And never while the title runs: from medium or higher back to low, its
+    // next frame reset stops it. It makes the object of its shadow masks
+    // (0x1484cea58, made at 0x145b28160) with 33 pictures, at low with one,
+    // but the number of lamps with a mask (0x1484cea50) stays at 30 once it
+    // was set, and 0x144eab820 reads past the end of the one.
     untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),

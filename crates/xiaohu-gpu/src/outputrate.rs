@@ -82,6 +82,29 @@ fn validate_rational(num: u32, den: u32) -> Option<RefreshRate> {
 }
 
 fn query_display_config_rate(device: &[u16; 32]) -> Option<RefreshRate> {
+    let r = active_path(device)?.targetInfo.refreshRate;
+    validate_rational(r.Numerator, r.Denominator)
+}
+
+/// The adapter the monitor of `hwnd` hangs on, by the display configuration; cached as
+/// [`monitor_refresh`] is.
+pub(crate) fn monitor_adapter(hwnd: usize) -> Option<windows::Win32::Foundation::LUID> {
+    type Known = ((usize, u64), Option<windows::Win32::Foundation::LUID>);
+    static CACHE: Mutex<Option<Known>> = Mutex::new(None);
+    let key = (hwnd, DISPLAY_REVISION.load(Relaxed));
+    let mut guard = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((cached_key, adapter)) = *guard
+        && cached_key == key
+    {
+        return adapter;
+    }
+    let adapter = monitor_device_name(hwnd).and_then(|dev| active_path(&dev)).map(|p| p.sourceInfo.adapterId);
+    *guard = Some((key, adapter));
+    adapter
+}
+
+/// The active display path whose source is the GDI device `device`.
+fn active_path(device: &[u16; 32]) -> Option<windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO> {
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
         DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
@@ -113,7 +136,7 @@ fn query_display_config_rate(device: &[u16; 32]) -> Option<RefreshRate> {
             return None;
         }
         paths.truncate(path_count as usize);
-        paths.iter().find_map(|path| {
+        paths.into_iter().find(|path| {
             let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                     r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
@@ -123,13 +146,8 @@ fn query_display_config_rate(device: &[u16; 32]) -> Option<RefreshRate> {
                 },
                 ..Default::default()
             };
-            if DisplayConfigGetDeviceInfo((&raw mut src_name).cast()) != 0
-                || !device_names_equal(&src_name.viewGdiDeviceName, device)
-            {
-                return None;
-            }
-            let r = path.targetInfo.refreshRate;
-            validate_rational(r.Numerator, r.Denominator)
+            DisplayConfigGetDeviceInfo((&raw mut src_name).cast()) == 0
+                && device_names_equal(&src_name.viewGdiDeviceName, device)
         })
     }
 }

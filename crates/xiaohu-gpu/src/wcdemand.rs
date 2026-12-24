@@ -34,6 +34,12 @@
 //! live and uncommitted, its pages committed one by one as they are touched,
 //! and a page the handler cannot commit either is recorded
 //! (`xiaohu_core::commit`) and left to the crash report.
+//!
+//! With `XIAOHU_TITLE_HEAPS_ON_TOUCH` the whole 64 KiB chunks of a large
+//! allocation are not committed here either: they wait for their first touch
+//! (`crate::ontouch`), which most never see, since what the GPU alone writes
+//! lives in the card's memory. Only the head and the tail, which a
+//! neighbour's pages may share, are committed when it is handed out.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -59,6 +65,9 @@ struct LiveRange {
     /// Its eager commit was refused: its pages are committed as they are
     /// touched ([`install`]'s handler).
     commit_failed: bool,
+    /// Bytes of it left to `crate::ontouch`: neither committed nor credited
+    /// here.
+    on_touch: u64,
 }
 
 /// Tries of a commit refused at the commit limit, again, after a yield
@@ -104,6 +113,13 @@ pub fn reserved(base: usize, len: usize, protect: u32) {
     // publishing `RANGE[1]` before `RANGE[0]` becomes non-zero.
     RANGE[0].store(base, Ordering::Release);
     install();
+    crate::ontouch::wc_heap(base, len, protect);
+}
+
+/// A test's heap is no longer the write-combined heap.
+#[cfg(test)]
+pub(crate) fn forget_for_test() {
+    RANGE[0].store(0, Ordering::Release);
 }
 
 /// The reserved `[base, end)` range of the on-demand write-combined heap, or
@@ -138,12 +154,27 @@ fn page_span(at: usize, len: usize) -> Option<(usize, usize)> {
 
 /// Tracks `(at, len)` in `live` before committing `[from, to)`, so a failed
 /// commit still protects the allocation's range from a neighbour's free.
+#[cfg(test)]
 fn commit_and_track(
     live: &mut BTreeMap<usize, LiveRange>,
     committed: &AtomicU64,
     peak: &AtomicU64,
     at: usize,
     len: usize,
+    commit: impl FnOnce(usize, usize) -> bool,
+) -> bool {
+    commit_part_and_track(live, committed, peak, at, len, 0, commit)
+}
+
+/// [`commit_and_track`] for an allocation of whose pages `commit` leaves
+/// `on_touch` bytes to `crate::ontouch`.
+fn commit_part_and_track(
+    live: &mut BTreeMap<usize, LiveRange>,
+    committed: &AtomicU64,
+    peak: &AtomicU64,
+    at: usize,
+    len: usize,
+    on_touch: u64,
     commit: impl FnOnce(usize, usize) -> bool,
 ) -> bool {
     let len = len.max(1);
@@ -156,6 +187,7 @@ fn commit_and_track(
             len,
             eager_commit_credit: 0,
             commit_failed: false,
+            on_touch,
         },
     ) && previous.eager_commit_credit > 0
     {
@@ -170,8 +202,9 @@ fn commit_and_track(
     true
 }
 
-/// Credits `bytes` committed eagerly to `range`.
+/// Credits `bytes`, less what is left to `crate::ontouch`, to `range`.
 fn credit(range: &mut LiveRange, committed: &AtomicU64, peak: &AtomicU64, bytes: u64) {
+    let bytes = bytes.saturating_sub(range.on_touch);
     range.eager_commit_credit = bytes;
     range.commit_failed = false;
     let now = committed.fetch_add(bytes, Relaxed) + bytes;
@@ -227,6 +260,21 @@ fn commit_pages(from: usize, bytes: usize) -> Result<(), std::io::Error> {
     error.map_or(Ok(()), Err)
 }
 
+/// [`commit_pages`] of `[from, from + bytes)` without `later`, the part of it
+/// that waits for its first touch (`crate::ontouch::allocated`).
+fn commit_around(from: usize, bytes: usize, later: Option<(usize, usize)>) -> Result<(), std::io::Error> {
+    let Some((a, b)) = later else {
+        return commit_pages(from, bytes);
+    };
+    if from < a {
+        commit_pages(from, a - from)?;
+    }
+    if b < from + bytes {
+        commit_pages(b, from + bytes - b)?;
+    }
+    Ok(())
+}
+
 /// Untracks `at` from `live`, subtracts its eager-committed bytes from
 /// `committed`, and returns the `[from, to)` page range not shared by any
 /// live neighbour.
@@ -262,8 +310,11 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         return;
     }
     let mut refused = None;
-    let ok = commit_and_track(&mut live(), &COUNTS[0], &COUNTS[1], at, len, |from, bytes| {
-        commit_pages(from, bytes).map_err(|e| refused = Some(e)).is_ok()
+    // Told before the allocation is tracked: nobody has its address yet.
+    let later = crate::ontouch::allocated(at, len);
+    let on_touch = later.map_or(0, |(a, b)| (b - a) as u64);
+    let ok = commit_part_and_track(&mut live(), &COUNTS[0], &COUNTS[1], at, len, on_touch, |from, bytes| {
+        commit_around(from, bytes, later).map_err(|e| refused = Some(e)).is_ok()
     });
     if ok {
         return;
@@ -282,7 +333,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         std::thread::yield_now();
         let mut again = None;
         let outcome = recommit_if_still_failed(&mut live(), &COUNTS[0], &COUNTS[1], at, len, |from, bytes| {
-            commit_pages(from, bytes).map_err(|e| again = Some(e)).is_ok()
+            commit_around(from, bytes, later).map_err(|e| again = Some(e)).is_ok()
         });
         match (outcome, again) {
             (Recommit::Refused, Some(e)) => error = e,
@@ -330,6 +381,9 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
+    if let Some(range) = live.get(&at).filter(|r| r.on_touch != 0) {
+        crate::ontouch::freed(at, range.len);
+    }
     let Some((from, to)) = untrack_and_decommit_range(&mut live, &COUNTS[0], at) else {
         return;
     };
@@ -409,8 +463,9 @@ fn refused_live_at(live: &BTreeMap<usize, LiveRange>, at: usize) -> bool {
 }
 
 /// Installs the handler for an access of the heap outside a live
-/// allocation, once.
-fn install() {
+/// allocation, once. (`crate::ontouch` has it installed before its own, which
+/// must be asked first.)
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -708,6 +763,25 @@ mod tests {
         assert!(!refused_live_at(&live, fine + 0x10));
         assert!(!refused_live_at(&live, refused - 1));
         assert!(!refused_live_at(&live, fine + 0x10_0000));
+    }
+
+    /// What is left to a first touch is neither credited nor taken back, and
+    /// the range is given back whole.
+    #[test]
+    fn a_part_left_to_its_first_touch_is_not_credited() {
+        let mut live = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        let (at, len) = (0x90010, 0x30000);
+        let left = 0x20000u64;
+        assert!(commit_part_and_track(&mut live, &committed, &peak, at, len, left, |from, bytes| {
+            assert_eq!((from, bytes), (0x90000, 0x31000));
+            true
+        }));
+        assert_eq!(committed.load(Relaxed), 0x11000);
+        assert_eq!(untrack_and_decommit_range(&mut live, &committed, at), Some((0x90000, 0xc1000)));
+        assert_eq!(committed.load(Relaxed), 0);
+        assert_eq!(peak.load(Relaxed), 0x11000);
     }
 
     #[test]

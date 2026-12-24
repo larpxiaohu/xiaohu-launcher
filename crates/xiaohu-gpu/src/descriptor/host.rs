@@ -2675,10 +2675,9 @@ impl HostHeap {
             }
             let handle = handle_base + u64::from(index) * step;
             let live_view = {
-                let _stripe = self.made_locks[self.stripes.at(index)]
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                // (Not while the slot-upkeep worker writes this slot: it does
+                // so with the stripe let go, [`AheadSlot`].)
+                let mut installed = self.lock_stripe(index);
                 let still_retired = self.kept.get(index as usize).is_some_and(|slot| {
                     slot.lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2697,6 +2696,10 @@ impl HostHeap {
                     self.null_kind[index as usize]
                         .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
                     self.make_null(index);
+                    // The copy the slot showed as a buffer goes with it: held on,
+                    // it would keep the pool's heap until the title writes the
+                    // slot again.
+                    self.buffer_users.publish(&mut installed, index, None, None, None);
                     self.note_buffer(index, None, By::Drain, prev_made);
                     crate::texevents::not_shown(handle);
                     nulled += 1;
@@ -6000,16 +6003,29 @@ fn left_null(_why: u8, _unordered: bool, _address: u64, _len: u64, _element: u64
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         let views = seen.entry((_why, _unordered, _element)).or_default();
         if views.insert((_address, _len)) && views.len().is_power_of_two() {
-            tracing::warn!(
-                views = views.len(),
-                unordered = _unordered,
-                element = _element,
-                first = _first,
-                len = _len,
-                address = format_args!("{_address:#x}"),
-                "buffer views left null: {}",
-                crate::nullviews::name(_why)
-            );
+            if _why == buffer_null::NO_ELEMENTS {
+                tracing::info!(
+                    views = views.len(),
+                    unordered = _unordered,
+                    element = _element,
+                    first = _first,
+                    len = _len,
+                    address = format_args!("{_address:#x}"),
+                    "buffer views left null: {}",
+                    crate::nullviews::name(_why)
+                );
+            } else {
+                tracing::warn!(
+                    views = views.len(),
+                    unordered = _unordered,
+                    element = _element,
+                    first = _first,
+                    len = _len,
+                    address = format_args!("{_address:#x}"),
+                    "buffer views left null: {}",
+                    crate::nullviews::name(_why)
+                );
+            }
         }
     }
 }
@@ -8104,8 +8120,7 @@ impl TextureSide {
     }
 
     /// Whether `other` is the same host side.
-    #[cfg(feature = "diagnostics")]
-    fn same(&self, other: &TextureSide) -> bool {
+    pub(crate) fn same(&self, other: &TextureSide) -> bool {
         fn same<T>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
             match (a, b) {
                 (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
@@ -12250,6 +12265,49 @@ mod tests {
             }
         }
         assert!(fit > 0 && unfit > 0, "{fit} fit, {unfit} do not");
+    }
+
+    /// The sweep of a replaced alias pool's slots does not write a slot
+    /// while the slot-upkeep worker has it reserved: the worker writes the
+    /// slot's descriptor with the stripe let go, and what it shows after.
+    #[test]
+    fn a_replaced_pools_sweep_waits_for_the_upkeep_workers_write() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Bind, 1 << 16) else { return };
+        const RETIRED: u64 = u64::MAX - 7;
+        static BYTES: [u8; 64] = [0; 64];
+        crate::poolheap::tag_for_test(&buffer, RETIRED);
+        heap.keep(0, Some(buffer));
+        assert!(heap.keeps(0));
+        // The slot showed a buffer: its copy is held beside the resource.
+        let copy = Shadow::test_fed(&BYTES);
+        let held = Arc::strong_count(&copy);
+        heap.buffer_users.publish(&mut heap.lock_stripe(0), 0, Some(copy.clone()), None, None);
+        assert_eq!(Arc::strong_count(&copy), held + 1);
+        // Records that name no view: the sweep makes the slot null.
+        let records = [0u128; 8];
+        let base = records.as_ptr() as u64;
+        let reserved = heap.ahead_slot.try_reserve(0).expect("no worker has a slot here");
+        std::thread::scope(|scope| {
+            let sweep = scope.spawn(|| heap.retire_pool_slots(&[RETIRED], base, 32));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while heap.ahead_slot.waiters.load(std::sync::atomic::Ordering::Acquire) == 0
+                && !sweep.is_finished()
+                && std::time::Instant::now() < until
+            {
+                std::thread::yield_now();
+            }
+            assert!(!sweep.is_finished(), "the sweep went on while the worker had the slot");
+            assert!(heap.keeps(0), "the sweep changed the slot while the worker had it");
+            drop(reserved);
+            assert_eq!(sweep.join().unwrap(), (1, 0));
+        });
+        assert!(!heap.keeps(0));
+        assert_eq!(Arc::strong_count(&copy), held, "the swept slot lets go of the buffer's copy too");
     }
 
     #[test]

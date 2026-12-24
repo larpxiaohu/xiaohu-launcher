@@ -1,8 +1,13 @@
 // 191ecaed66eea3b1 (nvidia-structured -O3 variant), compute: CS_ShadowRenderTiledCascades_9945271c_Wrapped.
-// Opt-in sidecar (XIAOHU_NVIDIA_SHADOW_REPLACE=structured): a structured rewrite of the main replacement
-// whose -O3 DXIL is about a quarter of its size, for the RTX 50 driver compiler that runs out of memory
-// on the main one. Like the main replacement here, the console-wave exchange marks are set atomically and
-// the tile flag word gets one read-modify-write per group.
+// xiaohu-dxc: -Gis
+// A structured rewrite of the main replacement whose -O3 DXIL is about a quarter of its size, for the RTX 50
+// driver compiler that was reported to run out of memory on the main one. Who runs it is decided in
+// crates/xiaohu-gpu/src/shader_replace.rs; XIAOHU_NVIDIA_SHADOW_REPLACE=structured asks for it on any card. Like the
+// main replacement here, the console-wave exchange marks are set atomically and the tile flag word gets one
+// read-modify-write per group.
+// Its values are the main replacement's to the bit. The compiled code of both was run thread by thread on the
+// processor over the same made-up tiles, once with fused multiply-adds and once without; that is what the
+// order of the sums marked "rounded first" and "Mode 0" below is for. Keep that order.
 // One group per tile of 16 x 16
 // pixels in the title's tile list: the tile's word (table 0 +0x780, a typed buffer, at the index table 1
 // +0x20 gives for the list plus the group) holds its x and y in tiles and 16 bits of flags. For each pixel
@@ -13,7 +18,7 @@
 // root; +0x7c0: four values). A tile with a pixel whose result is the mark -1 (0x7d94) gets bit 14 of
 // its flag word set.
 //
-// Structured -O3 form preserving exact mathematical/visual equivalence with the console program:
+// What was put in another form:
 // - Material-flag 27-way cascade (0x03e0..0x05ec) collapsed into static const MAT_FLAGS[32].
 // - Flat `if (live)` / `j_*` / `ex` register machine replaced with structured nested control flow and
 //   locally-scoped typed variables.
@@ -1161,8 +1166,12 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             for (uint k = 0u; k < 12u; ++k)
                             {
                                 float4 tap = PCSS_TAPS[k];
-                                float dx = fmad(tap.y, sy, fmul(tap.x, sx));
-                                float dy = fmad(tap.y, tx, fneg(fmul(tap.x, ty)));
+                                // The console folds the other product into the mad on the taps with a negative
+                                // sine (0x1e08, 0x1f38, 0x2024, 0x209c, 0x2188, 0x2274): which product is
+                                // rounded first shows in the last bit of the coordinate on a card that fuses.
+                                bool other = tap.y < 0.0f;
+                                float dx = other ? fmad(tap.x, sx, fmul(tap.y, sy)) : fmad(tap.y, sy, fmul(tap.x, sx));
+                                float dy = other ? fmad(fneg(tap.x), ty, fmul(tap.y, tx)) : fmad(tap.y, tx, fneg(fmul(tap.x, ty)));
                                 float u = fmad(tap.z, dx, sm_u);
                                 float v = fmad(tap.z, dy, sm_v);
                                 float d_s = tex(e_0_360).SampleLevel(samp_2, float2(u, v), 0.0f).x;
@@ -1596,6 +1605,13 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             [loop]
             for (uint step = 4u; step < 12u; ++step)
             {
+                // The last step of Mode 0 is summed in another order (0x3b4c..0x3b7c): the old step times
+                // scale and jitter, plus the old step, plus the old position.
+                bool folded = !mode1 && step == 11u;
+                float k_fold = fmul(cs_scale, cs_jitter);
+                float fold_u = fadd(fmad(k_fold, step_u, step_u), pos_u);
+                float fold_v = fadd(fmad(k_fold, step_v, step_v), pos_v);
+                float fold_z = fadd(fmad(k_fold, step_z, step_z), pos_z);
                 pos_u = fadd(pos_u, step_u);
                 pos_v = fadd(pos_v, step_v);
                 pos_z = fadd(pos_z, step_z);
@@ -1603,9 +1619,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 step_v = fmul(step_v, cs_scale);
                 step_z = fmul(step_z, cs_scale);
                 step_t = fmul(step_t, cs_scale);
-                float su = fmad(step_u, cs_jitter, pos_u);
-                float sv = fmad(step_v, cs_jitter, pos_v);
-                float sz = fmad(step_z, cs_jitter, pos_z);
+                float su = folded ? fold_u : fmad(step_u, cs_jitter, pos_u);
+                float sv = folded ? fold_v : fmad(step_v, cs_jitter, pos_v);
+                float sz = folded ? fold_z : fmad(step_z, cs_jitter, pos_z);
                 float samp = heap_tex(heap_off).SampleLevel(samp_4, float2(su, sv), 0.0f).x;
                 float contrib = eval_contact_step(
                     samp, sz, step_t, cs_thick_scale, s55_zbias,

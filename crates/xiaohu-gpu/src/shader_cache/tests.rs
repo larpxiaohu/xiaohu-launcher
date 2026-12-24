@@ -12,6 +12,19 @@ fn shader_writer_channel_bound_scales_with_ram() {
     assert_eq!(resolve_shader_writer_channel_bound(Some(0)), 256);
 }
 
+#[test]
+fn wait_pending_bounded_returns_promptly_when_empty_and_stops_at_budget() {
+    let zero = AtomicU64::new(0);
+    assert!(wait_pending_bounded(&zero, Duration::ZERO));
+    assert!(wait_pending_bounded(&zero, Duration::from_secs(1)));
+
+    let stuck = AtomicU64::new(3);
+    assert!(!wait_pending_bounded(&stuck, Duration::ZERO));
+    let started = std::time::Instant::now();
+    assert!(!wait_pending_bounded(&stuck, Duration::from_millis(25)));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
 fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> SettingsKeyInputs<'a> {
     SettingsKeyInputs {
         loop_limit: xiaohu_shader::emit::DEFAULT_LOOP_LIMIT,
@@ -66,6 +79,7 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         quad_mask_zero: false,
         deriv_lanes: false,
         road_sample_grad: false,
+        mesh_fold: false,
         extra_switches,
     }
 }
@@ -600,6 +614,43 @@ fn committed_guard_changes_amd_digests_without_touching_nvidia() {
         build_digest_from(&BuildKeyInputs { sources_digest, settings: nvidia }),
         build_digest_from(&BuildKeyInputs { sources_digest, settings: amd_guarded }),
     );
+}
+
+/// The settings part of the cache key as it was before the Intel group forms, for the settings
+/// of a card of another maker: hashed here in the order the key always had, with the two forms
+/// nowhere in it. An Intel card's key names each form.
+#[test]
+fn intel_group_forms_key_intel_cards_alone() {
+    use xiaohu_shader::emit::{
+        INTEL_COMMITTED_GUARD, INTEL_EVERY_THREAD_WAITS, INTEL_LDS_WAVE_FENCE, INTEL_MESH_FOLD,
+        INTEL_TABLE_ATOMICS, parse_intel_group_forms,
+    };
+    let extra = BTreeMap::new();
+    let digest = |forms: u8| {
+        let mut settings = base_settings(&extra);
+        settings.intel_forms = forms;
+        settings_digest_from(&settings)
+    };
+    // What the forms add on NVIDIA (nothing before, nothing now) and on AMD (the guard alone).
+    let others = parse_intel_group_forms(None, None, false);
+    assert_eq!(others, 0);
+    assert_eq!(digest(others), settings_digest_from(&base_settings(&extra)));
+    assert_eq!(digest(INTEL_COMMITTED_GUARD | others), digest(INTEL_COMMITTED_GUARD));
+    // An Intel card: each form gives a key of its own.
+    let intel = INTEL_COMMITTED_GUARD | INTEL_TABLE_ATOMICS | INTEL_LDS_WAVE_FENCE;
+    let keys = [
+        digest(intel),
+        digest(intel | INTEL_EVERY_THREAD_WAITS),
+        digest(intel | INTEL_MESH_FOLD),
+        digest(intel | INTEL_EVERY_THREAD_WAITS | INTEL_MESH_FOLD),
+    ];
+    for (k, a) in keys.iter().enumerate() {
+        assert!(!keys[..k].contains(a), "form set {k} shares a key");
+    }
+    // The names stay out of the list every PC's keys hash.
+    for name in ["XIAOHU_INTEL_EVERY_THREAD_WAITS", "XIAOHU_INTEL_MESH_FOLD"] {
+        assert!(!xiaohu_shader::SWITCHES.contains(&name), "{name}");
+    }
 }
 
 #[test]
@@ -1326,6 +1377,7 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
     assert!(!base.quad_mask_zero);
     assert!(!base.deriv_lanes);
     assert!(!base.road_sample_grad);
+    assert!(!base.mesh_fold);
 
     let sources = [0x55u8; 32];
     let d_off = settings_digest_from(&base);
@@ -1340,6 +1392,7 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
         ("quad_mask_zero", |s: &mut SettingsKeyInputs<'_>| s.quad_mask_zero = true),
         ("deriv_lanes", |s: &mut SettingsKeyInputs<'_>| s.deriv_lanes = true),
         ("road_sample_grad", |s: &mut SettingsKeyInputs<'_>| s.road_sample_grad = true),
+        ("mesh_fold", |s: &mut SettingsKeyInputs<'_>| s.mesh_fold = true),
     ] {
         let mut s = base;
         mutate(&mut s);
@@ -1365,6 +1418,8 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
         "VICTORY_DERIV_LANES",
         "XIAOHU_ROAD_SAMPLE_GRAD",
         "VICTORY_ROAD_SAMPLE_GRAD",
+        "XIAOHU_MESH_FOLD",
+        "VICTORY_MESH_FOLD",
     ];
     for val in ["0", "1"] {
         let got = collect_extra_switches(&names, |_| Some(OsString::from(val)));
@@ -1486,5 +1541,65 @@ fn a_kept_shader_the_translator_now_refuses_trips_the_canary() {
     );
     assert!(got.is_err());
     assert!(tripped.load(Ordering::Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_entry_kept_by_its_output_is_found_without_the_programs_rules() {
+    let dir = std::env::temp_dir().join(format!(
+        "xiaohu-shader-digest-rules-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+    let cache = Cache::open(&dir).unwrap();
+    let kept = encode(&dummy_host_shader(b"DXIL-KEPT".to_vec()));
+    let expected = digest_manifest::output_digest_of(&kept);
+    cache.write_bytes(&digest_cache_key("shader.dxil", &expected), &kept).unwrap();
+    let active = digest_manifest::ActiveDigestProfile {
+        prev_sources: Vec::new(),
+        profile: digest_manifest::DigestProfile {
+            settings_digest: [0x21; 32],
+            entries: vec![digest_manifest::DigestEntry {
+                container_hash: *blake3::hash(b"listed").as_bytes(),
+                base_digest: Some(expected),
+                quad_digest: None,
+            }],
+        },
+    };
+    let asked = std::cell::Cell::new(0);
+    let get = |container: &[u8], active| {
+        cached_replacing(
+            &cache,
+            "shader.dxil",
+            &[0xB0; 32],
+            true,
+            false,
+            &|| {
+                asked.set(asked.get() + 1);
+                [0x31; 32]
+            },
+            container,
+            active,
+            &[],
+            &[],
+            |_| false,
+            |_, _, _| panic!("unexpected canary mismatch"),
+            |_| Ok(dummy_host_shader(b"DXIL-TRANSLATED".to_vec())),
+        )
+        .unwrap()
+        .dxil
+    };
+    assert_eq!(get(b"listed", Some(&active)), b"DXIL-KEPT");
+    assert_eq!(asked.get(), 0, "unpacking the program for its rules was not needed");
+    // A program the list does not know, and any without a list, is found by them; asked once.
+    assert_eq!(get(b"unlisted", Some(&active)), b"DXIL-TRANSLATED");
+    assert_eq!(asked.get(), 1);
+    assert_eq!(get(b"another", None), b"DXIL-TRANSLATED");
+    assert_eq!(asked.get(), 2);
+    flush_writer();
     let _ = std::fs::remove_dir_all(&dir);
 }

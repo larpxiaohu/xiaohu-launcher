@@ -35,31 +35,25 @@ On NVIDIA cards, double-click `Fix-NVIDIA-ShaderHeap.cmd` to set the driver shad
 
 If Windows selects your integrated GPU, open **Settings → System → Display → Graphics**. Add `target\release\victory.exe` as a desktop app and select **High performance**.
 
-| GPU VRAM | Console profile | Recommended `options.ini` | Recommended `F10` Menu Settings |
+| GPU VRAM | Console profile | Recommended `victory-settings.txt` | Recommended `F1` / `F10` Menu Settings |
 |---|---|---|---|
-| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | Series X | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
-| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | Series S *(or Series X w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **Series S** | `stream_budget = 2500` (8 GB cards: auto `2500` if unset; 10 GB cards untouched unless set) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
-| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **Series S** | `stream_budget = 2500` (with `XIAOHU_AUTO_STREAM_BUDGET=1`: auto floor `2400`; below about 2200 the game misses roads and faces and may crash) | DLSS Performance, Texture Detail -2, close browsers/overlays |
+| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | Series X | *(default — automatic)* | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
+| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | Series S *(or Series X w/ budget)* | `XIAOHU_STREAM_BUDGET=3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **Series S** | *(automatic `2500` on 8 GB cards; 10 GB untouched unless `XIAOHU_STREAM_BUDGET` is set)* | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail `full` or `1 level down` |
+| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **Series S** | *(automatic `2500`; with `XIAOHU_AUTO_STREAM_BUDGET=1`: floor `2400`; below about 2200 the game misses roads and faces and may crash)* | DLSS Performance, Texture Detail `2 levels down`, close browsers/overlays |
 
-In the launcher, select **Mode 3** and click **Play**. **Mode 7 (LOW SPEC)** uses less texture memory on 8 GB graphics cards. **Mode 16** lowers memory use on PCs with 16 GB of system RAM.
+In the launcher, select **Mode 3** and click **Play**. **Mode 7 (LOW SPEC)** uses less texture memory on 8 GB graphics cards. **PLAY_16GB.cmd** (**Mode 8** in `PLAY_FRAMEGEN.cmd` or the 16 GB RAM option in `Xiaohu-Launcher.cmd`) lowers memory use on PCs with 16 GB of system RAM.
 
-### First launch — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `%LOCALAPPDATA%\victory\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
-```text
-pipelines: every queued one is made, the title gets its input
-```
-your controller, keyboard, and mouse will immediately work!
+### First launch — Wait for Shader Compilation at Startup!
+On first launch (or after clearing `%LOCALAPPDATA%\victory\cache`), startup compiles shaders for your GPU. On supported builds, menu input unlocks during warmup once the startup list is queued (`pipelines: the title gets its input during warmup` in the `%LOCALAPPDATA%\victory\logs\` log), while entering the world still waits until required pipelines finish; on unsupported builds or when preloading, input stays held until compilation reaches 100% (`pipelines: every queued one is made, the title gets its input`). You can also prepare common shaders ahead of time with **`PREPARE-SHADERS.cmd`** or **Prepare shaders** in `Xiaohu-Launcher.cmd`.
 
 ---
 
-## 3. Updating GPU Drivers or `victory.exe` (Clearing Shader Cache)
+## 3. Updating GPU Drivers or `victory.exe` (Shader Cache)
 
-Whenever you:
-- Update your **NVIDIA or AMD GPU driver**, OR
-- Update `victory.exe` to a version with shader translator fixes (such as the **AMD `amdxc64` crash fix**),
+Windows builds automatically detect GPU driver changes (`driver-stamp.bin`) and translator/build changes (via the shader cache key), re-verifying or rebuilding cached pipelines as needed. You normally do **not** need to delete `%LOCALAPPDATA%\victory\cache` after an update.
 
-**delete the `%LOCALAPPDATA%\victory\cache` folder** before launching! Old cached DXIL/pipeline blobs will otherwise continue to be loaded and can cause stutters or repeat crashes. *(Deleting `%LOCALAPPDATA%\victory\cache` never touches your saves — saves live in `%LOCALAPPDATA%\victory\data`.)*
+Only if stutters or shader crashes persist after updating your GPU driver or `victory.exe`, close the game and **delete `%LOCALAPPDATA%\victory\cache`** so pipelines rebuild from scratch. *(Deleting `%LOCALAPPDATA%\victory\cache` never touches your saves — saves live in `%LOCALAPPDATA%\victory\data`.)*
 
 ### Keep the same folder when you update
 
@@ -77,6 +71,8 @@ Old caches can be removed with Windows **Disk Cleanup > DirectX Shader Cache** (
 ## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Xiaohu)
 
 Saves are **100% compatible** across Darner, VIctory, FoxHound, and Xiaohu because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
+
+*(Tip: you can also use **`Xiaohu-Launcher.cmd` → Saves → Import Save Folder / Import Save Zip** or `.\target\release\victory.exe import-save`, which backs up your current saves automatically first.)*
 
 1. **Close the game completely.**
 2. Open your source save directory:

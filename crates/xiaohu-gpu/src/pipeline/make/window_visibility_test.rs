@@ -176,7 +176,9 @@ fn window_visibility_dispatch_records_its_wait() {
     let _release = ReleaseOnDrop(address);
     let before = count(SITE_WINDOW_VISIBILITY);
     assert!(
-        state.execute_indirect_with_sig::<false>(&list, (2, 12, 1), address as u64, None, None),
+        state
+            .execute_indirect_with_sig::<false>(&list, (2, 12, 1), address as u64, None, None)
+            .ran(),
         "indirect dispatch: not executed"
     );
     assert_eq!(count(SITE_WINDOW_VISIBILITY), before + 1, "indirect dispatch: no window visibility wait");

@@ -103,6 +103,16 @@ function Test-GameDir([string]$d) {
     } catch { return $false }
 }
 
+# cmd.exe in its own window, in $Dir. Not Start-Process: it takes its -WorkingDirectory for a pattern, so in a folder
+# called "[Repack] Xiaohu" every button failed with "the wildcard path did not resolve to a file".
+function Start-CmdWindow([string]$Arguments, [string]$Dir, [switch]$Hidden) {
+    $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, $Arguments)
+    $psi.WorkingDirectory = $Dir
+    $psi.UseShellExecute = $true
+    if ($Hidden) { $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden }
+    return [Diagnostics.Process]::Start($psi)
+}
+
 # Writes plain UTF-8 (no BOM) through a unique sibling temp file, flushed to disk and atomically renamed into place
 # (with bounded retries for antivirus sharing locks). Never falls back to a destructive in-place overwrite.
 function Write-AtomicUtf8File([string]$Path, [string]$Content) {
@@ -1051,7 +1061,7 @@ function Get-F1SettingsSchema([string]$ExePath, [string]$WorkingDir) {
     }
 }
 
-$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru')
+$SupportedLocales = @('en', 'de', 'fr', 'pl', 'tr', 'zh-CN', 'zh-TW', 'es', 'pt-BR', 'ru', 'it')
 
 function Resolve-LocaleTag([string]$Requested) {
     $t = "$Requested".Trim()
@@ -1114,14 +1124,17 @@ function Resolve-LocaleText([hashtable]$Messages, [string]$Key, [string]$Fallbac
 function Format-TitleCaseChoice([string]$Text) {
     if (-not $Text) { return '' }
     switch -Exact ($Text) {
-        'dlss' { return 'DLSS' }
-        'fsr'  { return 'FSR' }
-        'mvfg' { return 'MVFG' }
-        '2x'   { return '2X' }
-        '3x'   { return '3X' }
-        '4x'   { return '4X' }
-        '5x'   { return '5X' }
-        '6x'   { return '6X' }
+        'dlss'   { return 'DLSS' }
+        'dlaa'   { return 'DLAA' }
+        'native' { return 'Native / DLAA' }
+        'fsr'    { return 'FSR' }
+        'xess'   { return 'XeSS' }
+        'mvfg'   { return 'MVFG' }
+        '2x'     { return '2X' }
+        '3x'     { return '3X' }
+        '4x'     { return '4X' }
+        '5x'     { return '5X' }
+        '6x'     { return '6X' }
     }
     $sb = New-Object Text.StringBuilder $Text.Length
     $capNext = $true
@@ -1154,7 +1167,7 @@ function Format-F1ChoiceLabel([hashtable]$Messages, $ValSpec) {
     }
     if ($lk) {
         $raw = Resolve-LocaleText $Messages $lk ([string]$ValSpec.label_fallback)
-        if ($lk -eq 'look.display.windowed' -or $lk -eq 'look.display.borderless') {
+        if ($lk -in @('look.display.automatic', 'look.display.windowed', 'look.display.borderless')) {
             return $raw
         }
         return Format-TitleCaseChoice $raw
@@ -1326,12 +1339,14 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 $vid = [string]$v.id
                 if ($isIntelGpu) {
                     if ($sid -eq 'upscaler' -and $vid -ieq 'dlss') { continue }
-                    if ($sid -eq 'fg_type' -and $vid -in @('dlss', 'vfg')) { continue }
+                    if ($sid -in @('frame_generator', 'fg_type') -and $vid -in @('dlss', 'vfg')) { continue }
                     if ($sid -eq 'frame_generation' -and $vid -match '^[3-6]x$') { continue }
                 }
                 $lbl = Format-F1ChoiceLabel $msgs $v
                 if ($isIntelGpu -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
-                    $lbl = $lbl -replace 'DLSS\s*/\s*FSR', 'XeSS / FSR'
+                    $lbl = $lbl -replace 'DLSS\s*/\s*(?:XeSS\s*/\s*)?FSR', 'XeSS / FSR'
+                } elseif ($isIntelGpu -and $sid -in @('frame_generator', 'fg_type') -and $vid -ieq 'default') {
+                    $lbl = $lbl -replace 'DLSS\s*/\s*FSR', 'FSR'
                 }
                 [void]$choices.Add([pscustomobject]@{
                         Id    = $vid
@@ -1494,6 +1509,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
+    "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
   ],
@@ -1506,10 +1522,11 @@ function Get-SelfTestSchemaFixture {
       "key": "VICTORY_UPSCALER", "read_keys": ["VICTORY_UPSCALER", "XIAOHU_UPSCALER"],
       "kind": "choice", "default": "default", "restart_needed": false,
       "values": [
-        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": null, "label_detail_fallback": "DLSS / FSR", "label_fallback": "Default (DLSS / FSR)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_UPSCALER", "value": ""}, {"key": "VICTORY_PC_FSR", "value": ""}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}]},
+        {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": null, "label_detail_fallback": "DLSS / XeSS / FSR", "label_fallback": "Default (DLSS / XeSS / FSR)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_UPSCALER", "value": ""}, {"key": "VICTORY_PC_FSR", "value": ""}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}]},
         {"id": "off", "value": "off", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["off", "0"], "writes": [{"key": "VICTORY_UPSCALER", "value": ""}, {"key": "VICTORY_MENU_DLSS", "value": "off"}, {"key": "VICTORY_PC_FSR", "value": ""}], "match_when": [{"key": "VICTORY_MENU_DLSS", "values": ["off", "0"]}]},
         {"id": "dlss", "value": "dlss", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "DLSS", "aliases": ["dlss", "1"], "writes": [{"key": "VICTORY_UPSCALER", "value": "dlss"}, {"key": "VICTORY_PC_FSR", "value": ""}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}]},
-        {"id": "fsr", "value": "fsr", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "FSR", "aliases": ["fsr", "2"], "writes": [{"key": "VICTORY_UPSCALER", "value": "fsr"}, {"key": "VICTORY_PC_FSR", "value": "1"}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}], "match_when": [{"key": "VICTORY_PC_FSR", "values": ["1", "on", "true", "yes"]}]}
+        {"id": "fsr", "value": "fsr", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "FSR", "aliases": ["fsr", "2"], "writes": [{"key": "VICTORY_UPSCALER", "value": "fsr"}, {"key": "VICTORY_PC_FSR", "value": "1"}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}], "match_when": [{"key": "VICTORY_PC_FSR", "values": ["1", "on", "true", "yes"]}]},
+        {"id": "xess", "value": "xess", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "XeSS", "aliases": ["xess", "3"], "writes": [{"key": "VICTORY_UPSCALER", "value": "xess"}, {"key": "VICTORY_PC_FSR", "value": ""}], "clear_if": [{"key": "VICTORY_MENU_DLSS", "when_value": "off"}]}
       ]
     },
     {
@@ -1556,6 +1573,42 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "steady_shadows", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.steady_shadows.label", "label_fallback": "Steadier shadows on moving things",
+      "about_key": "setting.steady_shadows.about", "about_fallback": "Takes the dark grain out of the shade on and behind people and cars that move. Fine creases in the shade can look a bit softer. Changes at once. Needs ray tracing.",
+      "key": "XIAOHU_GI_FRESH", "read_keys": ["XIAOHU_GI_FRESH", "VICTORY_GI_FRESH"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_GI_FRESH", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes", "2", "strong"], "writes": [{"key": "XIAOHU_GI_FRESH", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "reflection_rays", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.reflection_rays.label", "label_fallback": "Reflection rays",
+      "about_key": "setting.reflection_rays.about", "about_fallback": "More shoots more rays for reflections on glass, floors and car paint, so they look cleaner. Costs about 0.5 ms a frame. Your own Global illumination quality and the Performance preset win over it. Takes effect after a restart. Needs ray tracing.",
+      "key": "XIAOHU_REFL_RAYS_HIGH", "read_keys": ["XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH"],
+      "kind": "choice", "default": "normal", "restart_needed": true,
+      "values": [
+        {"id": "normal", "value": "0", "label_key": "menu.choice.normal", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Normal", "aliases": ["0", "normal", "off", "false", "no"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "0"}]},
+        {"id": "more", "value": "1", "label_key": "menu.choice.more", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "More", "aliases": ["1", "more", "on", "true", "yes"], "writes": [{"key": "XIAOHU_REFL_RAYS_HIGH", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "room_light", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.room_light.label", "label_fallback": "Room light (experimental)",
+      "about_key": "setting.room_light.about", "about_fallback": "Experimental: keeps rooms from turning milky while a window is in view and dark once it is not. Takes effect after a restart. Only for when ray tracing is off.",
+      "key": "XIAOHU_AMBIENT_ROOM_NEAR", "read_keys": ["XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_AMBIENT_ROOM_NEAR", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_AMBIENT_ROOM_NEAR", "value": "1"}]}
+      ]
+    },
+    {
       "id": "frame_generation", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.frame_generation.label", "label_fallback": "Frame Generation",
@@ -1580,6 +1633,32 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no", "", "default"], "writes": [{"key": "XIAOHU_MFG_UNLOCKER", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_MFG_UNLOCKER", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "frame_generator", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.frame_generator.label", "label_fallback": "Frame Generator",
+      "about_key": "setting.frame_generator.about", "about_fallback": "Frame generation backend.",
+      "key": "VICTORY_MENU_FG_TYPE", "read_keys": ["VICTORY_MENU_FG_TYPE", "XIAOHU_FRAME_GENERATOR", "VICTORY_FRAME_GENERATOR"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id": "default", "value": "auto", "label_key": "menu.value.default", "label_detail_key": null, "label_detail_fallback": "DLSS / FSR", "label_fallback": "Default (DLSS / FSR)", "aliases": ["auto", "default", ""], "writes": [{"key": "VICTORY_MENU_FG_TYPE", "value": "auto"}]},
+        {"id": "dlss", "value": "dlss", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "DLSS", "aliases": ["dlss", "1"], "writes": [{"key": "VICTORY_MENU_FG_TYPE", "value": "dlss"}]},
+        {"id": "fsr", "value": "fsr", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "FSR", "aliases": ["fsr", "fsr3", "fsr4", "2"], "writes": [{"key": "VICTORY_MENU_FG_TYPE", "value": "fsr"}]},
+        {"id": "mvfg", "value": "mvfg", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "MVFG", "aliases": ["mvfg", "vfg", "3"], "writes": [{"key": "VICTORY_MENU_FG_TYPE", "value": "mvfg"}]}
+      ]
+    },
+    {
+      "id": "even_frames", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.even_frames.label", "label_fallback": "Even frames",
+      "about_key": "setting.even_frames.about", "about_fallback": "With frame generation, the real frame often shows up too soon after the generated one, and then comes a longer gap. On spaces them evenly, so motion looks smoother. The picture reacts about 3 ms later (about 6 ms with a 30 fps cap). Works at 2x and does little with V-Sync. On by itself only with DLSS: for FSR or MVFG, choose Off and then On. Changes at once.",
+      "key": "XIAOHU_FG_EVEN_SHOW", "read_keys": ["XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW"],
+      "kind": "toggle", "default": "on", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_FG_EVEN_SHOW", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_FG_EVEN_SHOW", "value": "1"}]}
       ]
     },
     {
@@ -1651,11 +1730,12 @@ function Get-SelfTestSchemaFixture {
       "id": "display_mode", "page": "xiaohu", "section": "display",
       "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
       "label_key": "look.start.display_mode.label", "label_fallback": "Window mode",
-      "about_key": "look.start.display_mode.about", "about_fallback": "Window or borderless full screen.",
-      "key": "XIAOHU_DISPLAY_MODE", "read_keys": ["XIAOHU_DISPLAY_MODE"],
-      "kind": "choice", "default": "windowed", "restart_needed": false,
+      "about_key": "look.display_filled.about", "about_fallback": "Automatic fills the screen.",
+      "key": "XIAOHU_DISPLAY_MODE", "read_keys": ["XIAOHU_DISPLAY_MODE", "VICTORY_DISPLAY_MODE"],
+      "kind": "choice", "default": "automatic", "restart_needed": false,
       "values": [
-        {"id": "windowed", "value": "", "label_key": "look.display.windowed", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Window", "aliases": ["", "windowed", "window"], "writes": [{"key": "XIAOHU_DISPLAY_MODE", "value": ""}]},
+        {"id": "automatic", "value": "automatic", "label_key": "look.display.automatic", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Automatic (full picture)", "aliases": ["automatic", "auto", "default"], "writes": [{"key": "XIAOHU_DISPLAY_MODE", "value": "automatic"}]},
+        {"id": "windowed", "value": "windowed", "label_key": "look.display.windowed", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Window", "aliases": ["windowed", "window", ""], "writes": [{"key": "XIAOHU_DISPLAY_MODE", "value": "windowed"}]},
         {"id": "borderless", "value": "borderless", "label_key": "look.display.borderless", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Full screen", "aliases": ["borderless", "fullscreen"], "writes": [{"key": "XIAOHU_DISPLAY_MODE", "value": "borderless"}]}
       ]
     },
@@ -2432,6 +2512,8 @@ function Invoke-UpdateHttpGetText {
         $req.Timeout = $TimeoutMs
         $req.ReadWriteTimeout = $TimeoutMs
         $req.AllowAutoRedirect = $true
+        # A proxy that asks for the Windows sign-in gets it, as the browser gives it.
+        try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
         $resp = $req.GetResponse()
         try {
             $code = [int]$resp.StatusCode
@@ -2462,6 +2544,17 @@ function Invoke-UpdateHttpGetText {
     }
 }
 
+# Plain words for what the drive or the folder refused during an update ('' when it was something else).
+function Get-UpdateDiskErrorText($Exception) {
+    for ($e = $Exception; $null -ne $e; $e = $e.InnerException) {
+        $code = [int64]$e.HResult -band 0xFFFF
+        if ($e -is [IO.IOException] -and $code -in 39, 112) { return 'The drive is full. Free about 1 GB on the drive of this folder, then try again.' }
+        if ($e -is [IO.PathTooLongException]) { return 'The path of this folder is too long for the update. Move the folder to a shorter place, for example C:\Games\Xiaohu, then try again.' }
+        if ($e -is [UnauthorizedAccessException]) { return "Windows does not let the launcher write here ($($e.Message)). Move the folder to a place of your own, for example C:\Games\Xiaohu, or allow the launcher in your virus scanner, then try again." }
+    }
+    return ''
+}
+
 function Invoke-UpdateHttpDownloadFile {
     param(
         [Parameter(Mandatory)][string]$Url,
@@ -2473,8 +2566,8 @@ function Invoke-UpdateHttpDownloadFile {
     )
     $headers = @{ 'User-Agent' = $UserAgent; 'Accept' = 'application/octet-stream' }
     $parent = Split-Path -Parent $OutPath
-    if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
     if ($null -ne $HttpDownload) {
+        if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
         try {
             $res = & $HttpDownload $Url $OutPath $headers $OnProgress
             if ($res -is [hashtable]) { return $res }
@@ -2485,6 +2578,7 @@ function Invoke-UpdateHttpDownloadFile {
         }
     }
     try {
+        if ($parent) { [void][IO.Directory]::CreateDirectory($parent) }
         try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
         $req = [System.Net.HttpWebRequest]::Create($Url)
         $req.Method = 'GET'
@@ -2493,6 +2587,8 @@ function Invoke-UpdateHttpDownloadFile {
         $req.Timeout = $TimeoutMs
         $req.ReadWriteTimeout = $TimeoutMs
         $req.AllowAutoRedirect = $true
+        # A proxy that asks for the Windows sign-in gets it, as the browser gives it.
+        try { if ($req.Proxy) { $req.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials } } catch { }
         $resp = $req.GetResponse()
         try {
             $total = [int64]$resp.ContentLength
@@ -2515,6 +2611,8 @@ function Invoke-UpdateHttpDownloadFile {
                         }
                     }
                 }
+                # Windows PowerShell's .NET ends the stream quietly when the connection drops: only the length tells.
+                if ($total -gt 0 -and $done -ne $total) { throw "the connection ended after $done of $total bytes" }
                 if ($null -ne $OnProgress) { try { & $OnProgress $done $total } catch { } }
                 return @{ Ok = $true; Bytes = $done; Offline = $false; Error = '' }
             } finally {
@@ -2526,6 +2624,8 @@ function Invoke-UpdateHttpDownloadFile {
         }
     } catch {
         try { if (Test-Path -LiteralPath $OutPath) { Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue } } catch { }
+        $why = Get-UpdateDiskErrorText $_.Exception
+        if ($why) { return @{ Ok = $false; Bytes = 0; Offline = $false; Error = $why } }
         return @{ Ok = $false; Bytes = 0; Offline = $true; Error = "Download failed (offline or connection interrupted): $($_.Exception.Message)" }
     }
 }
@@ -2593,7 +2693,8 @@ function Invoke-CheckReleaseUpdate {
 }
 
 function Get-SshKeygenPath {
-    $kg = 'C:\Windows\System32\OpenSSH\ssh-keygen.exe'
+    $win = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+    $kg = Join-Path $win 'System32\OpenSSH\ssh-keygen.exe'
     if (Test-Path -LiteralPath $kg -PathType Leaf) { return $kg }
     $cmd = Get-Command 'ssh-keygen' -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) { return $cmd.Source }
@@ -2606,29 +2707,33 @@ function Test-Ed25519FileSignature {
         [Parameter(Mandatory)][string]$SigPath,
         [Parameter(Mandatory)][string]$PubKeyPath,
         [Parameter(Mandatory)][string]$TempDir,
-        [string]$KeygenPath = ''
+        [string]$KeygenPath = '',
+        # Seconds for a 70 MB zip on an idle PC, minutes on one that is busy with something else.
+        [int]$TimeoutMs = 600000
     )
     if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return @{ Ok = $false; Output = ''; Error = "File to verify was not found: $FilePath" } }
     if (-not (Test-Path -LiteralPath $SigPath -PathType Leaf)) { return @{ Ok = $false; Output = ''; Error = "Signature file was not found: $SigPath" } }
     if (-not (Test-Path -LiteralPath $PubKeyPath -PathType Leaf)) { return @{ Ok = $false; Output = ''; Error = 'Release public key (RELEASE\release-key.pub) was not found.' } }
     $kg = if ($KeygenPath) { $KeygenPath } else { Get-SshKeygenPath }
-    if (-not $kg) { return @{ Ok = $false; Output = ''; Error = 'Windows OpenSSH ssh-keygen.exe was not found; cannot verify release signature.' } }
+    $byHand = 'Open Release notes and download the new version by hand.'
+    if (-not $kg) { return @{ Ok = $false; NoTool = $true; Output = ''; Error = "This Windows has no OpenSSH client (ssh-keygen.exe), so the launcher cannot check the update's signature. $byHand" } }
     $pubRaw = ''
     try { $pubRaw = ([IO.File]::ReadAllText($PubKeyPath, [Text.Encoding]::ASCII)).Trim() } catch { }
     if ($pubRaw -notmatch '^ssh-ed25519\s+[A-Za-z0-9+/=]+') {
         return @{ Ok = $false; Output = ''; Error = 'RELEASE\release-key.pub does not contain a valid ssh-ed25519 key.' }
     }
-    foreach ($p in @($kg, $FilePath, $SigPath, $TempDir)) {
-        if ($p -match '["&|<>%\r\n^]') {
-            return @{ Ok = $false; Output = ''; Error = 'Unsupported characters in path during signature verification.' }
-        }
-    }
     New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
     $allowed = Join-Path $TempDir ('allowed-signers-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     try {
         [IO.File]::WriteAllText($allowed, "victory-release $pubRaw`n", [Text.Encoding]::ASCII)
-        $arg = "/c `"`"$kg`" -Y verify -f `"$allowed`" -I victory-release -n file -s `"$SigPath`" < `"$FilePath`"`""
+        # The paths go in as variables: cmd puts them in once, between quotes, and reads nothing in them (a folder
+        # may be called "R&D" or "100%"). /d: no AutoRun commands of this PC in between.
+        $arg = '/d /v:off /c ""%XH_KEYGEN%" -Y verify -f "%XH_SIGNERS%" -I victory-release -n file -s "%XH_SIG%" < "%XH_FILE%""'
         $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, $arg)
+        $psi.EnvironmentVariables['XH_KEYGEN'] = $kg
+        $psi.EnvironmentVariables['XH_SIGNERS'] = $allowed
+        $psi.EnvironmentVariables['XH_SIG'] = $SigPath
+        $psi.EnvironmentVariables['XH_FILE'] = $FilePath
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
@@ -2636,12 +2741,18 @@ function Test-Ed25519FileSignature {
         $p = [Diagnostics.Process]::Start($psi)
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit(60000)) {
+        if (-not $p.WaitForExit($TimeoutMs)) {
+            # ssh-keygen too, not only the cmd around it: left alone it would keep the zip open.
+            try { foreach ($c in @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" -ErrorAction Stop)) { if ($c.Name -like 'ssh-keygen*') { [Diagnostics.Process]::GetProcessById([int]$c.ProcessId).Kill() } } } catch { }
             try { $p.Kill() } catch { }
-            return @{ Ok = $false; Output = ''; Error = 'Signature verification timed out.' }
+            [void]$p.WaitForExit(5000)
+            return @{ Ok = $false; Slow = $true; Output = ''; Error = 'Checking the signature took too long, so nothing was changed. This PC is very busy, or a virus scanner holds the file. Try again in a moment.' }
         }
         $combined = ("$($outTask.Result)`n$($errTask.Result)").Trim()
         $good = ($p.ExitCode -eq 0) -and ($combined -match 'Good "file" signature for victory-release')
+        if (-not $good -and $combined -match '(?i)(unknown|illegal) option|usage: ssh-keygen') {
+            return @{ Ok = $false; NoTool = $true; Output = $combined; Error = "The OpenSSH client of this Windows is too old to check the update's signature. $byHand" }
+        }
         if (-not $good) {
             return @{ Ok = $false; Output = $combined; Error = 'Release signature verification failed: the file was altered or not signed by the release key.' }
         }
@@ -2829,16 +2940,24 @@ function Expand-UpdateZipSafely([string]$ZipPath, [string]$DestDir) {
                 return @{ Ok = $false; ExtractedRoot = ''; Error = "Refused archive path escaping destination: $raw" }
             }
         }
+        # A release holds one folder with everything in it: its name is left out, it only makes the paths longer.
+        $man = @($za.Entries | Where-Object { $_.FullName -match '^[^/\\]+[/\\]RELEASE[/\\]MANIFEST\.txt$' } | Select-Object -First 1)
+        $top = if ($man.Count) { ($man[0].FullName -split '[/\\]')[0] + '\' } else { '' }
+        if ($top -and @($za.Entries | Where-Object { -not $_.FullName.Replace('/', '\').StartsWith($top, [StringComparison]::Ordinal) }).Count) { $top = '' }
         foreach ($entry in $za.Entries) {
             $raw = [string]$entry.FullName
             if (-not $raw -or $raw.EndsWith('/') -or $raw.EndsWith('\')) { continue }
-            $target = [IO.Path]::GetFullPath((Join-Path $DestDir ($raw.Replace('/', '\'))))
+            $target = [IO.Path]::GetFullPath((Join-Path $DestDir ($raw.Replace('/', '\').Substring($top.Length))))
+            if (-not $target.StartsWith($destFull, [StringComparison]::OrdinalIgnoreCase)) {
+                return @{ Ok = $false; ExtractedRoot = ''; Error = "Refused archive path escaping destination: $raw" }
+            }
             $pdir = Split-Path -Parent $target
             if ($pdir) { New-Item -ItemType Directory -Force -Path $pdir | Out-Null }
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
         }
     } catch {
-        return @{ Ok = $false; ExtractedRoot = ''; Error = "Could not extract update archive: $($_.Exception.Message)" }
+        $why = Get-UpdateDiskErrorText $_.Exception
+        return @{ Ok = $false; Disk = [bool]$why; ExtractedRoot = ''; Error = $(if ($why) { $why } else { "Could not extract update archive: $($_.Exception.Message)" }) }
     } finally {
         if ($null -ne $za) { $za.Dispose() }
     }
@@ -2859,18 +2978,182 @@ function Expand-UpdateZipSafely([string]$ZipPath, [string]$DestDir) {
 function Get-UpdateStagingDir([string]$InstallDir, [string]$GameDir = '') {
     # Always stage on the same drive as the install/game folder (never C:\Users\...\Temp when installed elsewhere).
     $base = Join-Path $InstallDir '.xiaohu-update'
-    return Join-Path $base ('staging-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    return Join-Path $base ('s-' + [guid]::NewGuid().ToString('N').Substring(0, 6))
 }
 
-function Remove-StaleUpdateStaging([string]$InstallDir) {
+# Held while an update is made: a second launcher window must neither start one nor clear away its files.
+function Open-UpdateLock([string]$InstallDir) {
+    $base = Join-Path $InstallDir '.xiaohu-update'
+    [void][IO.Directory]::CreateDirectory($base)
+    try { return [IO.File]::Open((Join-Path $base 'busy.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    catch [IO.IOException] { return $null }
+}
+
+# unfinished.txt: written before the first file is put in place, removed when the last one is. Found at a start, the
+# update was broken off (power cut, closed window): the launcher then asks for the update again without waiting a day.
+function Test-UpdateUnfinished([string]$InstallDir) {
+    return (Test-Path -LiteralPath (Join-Path $InstallDir '.xiaohu-update\unfinished.txt') -PathType Leaf)
+}
+function Clear-UpdateUnfinished([string]$InstallDir) {
+    try { [IO.File]::Delete((Join-Path $InstallDir '.xiaohu-update\unfinished.txt')) } catch { }
+}
+
+# An update that was broken off (power cut, window ended) left new files beside old ones: puts the old version back whole.
+# <staging>\u holds every old file that was or would be replaced, <staging>\added.txt names the files the old version did
+# not have. Call it with the lock held. $false: files are in use, everything stays for the next try.
+function Restore-UnfinishedUpdate([string]$InstallDir) {
+    $base = Join-Path $InstallDir '.xiaohu-update'
+    if (-not (Test-UpdateUnfinished $InstallDir)) { return $true }
+    $now = ''
+    try { $now = [IO.File]::ReadAllText((Join-Path $InstallDir 'VERSION')).Trim() } catch { }
+    # VERSION is the last file to be put in place: with the new number in it nothing is missing.
+    if ($now -and $now -ceq [IO.File]::ReadAllText((Join-Path $base 'unfinished.txt')).Trim()) { Clear-UpdateUnfinished $InstallDir; return $true }
+    foreach ($dir in [IO.Directory]::GetDirectories($base)) {
+        $undo = Join-Path $dir 'u'
+        $list = Join-Path $dir 'added.txt'
+        if (-not [IO.File]::Exists($list)) { continue }
+        # Another VERSION than the one kept: the player has unpacked a release by hand since. That one stays.
+        $was = ''
+        try { $was = [IO.File]::ReadAllText((Join-Path $undo 'VERSION')).Trim() } catch { }
+        if ($now -and $was -cne $now) { [IO.File]::Delete($list); continue }
+        $old = @([IO.Directory]::GetFiles($undo, '*', [IO.SearchOption]::AllDirectories) | ForEach-Object { $_.Substring($undo.Length + 1) })
+        $added = @([IO.File]::ReadAllLines($list) | Where-Object { $_ })
+        foreach ($rel in $old + $added) {
+            $dst = Join-Path $InstallDir $rel
+            if (-not [IO.File]::Exists($dst)) { continue }
+            try { [IO.File]::SetAttributes($dst, [IO.FileAttributes]::Normal); [IO.File]::Open($dst, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose() } catch { return $false }
+        }
+        # Broken off in here it starts again: a file leaves $undo only by its way home, VERSION as the last one.
+        try {
+            foreach ($rel in $added) { [IO.File]::Delete((Join-Path $InstallDir $rel)) }
+            foreach ($rel in @($old | Where-Object { $_ -ine 'VERSION' }) + @($old | Where-Object { $_ -ieq 'VERSION' })) {
+                $dst = Join-Path $InstallDir $rel
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+                [IO.File]::Delete($dst)
+                [IO.File]::Move((Join-Path $undo $rel), $dst)
+            }
+            [IO.File]::Delete($list)
+        } catch { return $false }
+    }
+    return $true
+}
+
+# At a start, and (-Now) when the window itself gives an update up. ready.txt: the update waits for its helper, which
+# takes the lock as soon as the window is gone; in between a second window must not take the files from under it.
+function Remove-StaleUpdateStaging([string]$InstallDir, [switch]$Now) {
     try {
         $base = Join-Path $InstallDir '.xiaohu-update'
         if (Test-Path -LiteralPath $base -PathType Container) {
-            Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
+            $lock = Open-UpdateLock $InstallDir
+            if ($null -eq $lock) { return }
+            try {
+                if (-not $Now -and (Test-UpdateUnfinished $InstallDir)) {
+                    foreach ($d in [IO.Directory]::GetDirectories($base)) {
+                        $age = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc((Join-Path $d 'ready.txt'))).TotalSeconds
+                        if ($age -ge 0 -and $age -lt 20) { return }
+                    }
+                }
+                if (-not (Restore-UnfinishedUpdate $InstallDir)) { return }
+                foreach ($d in [IO.Directory]::GetDirectories($base)) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+            } finally { $lock.Dispose() }
+            if (-not (Test-UpdateUnfinished $InstallDir)) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
         }
     } catch { }
 }
 
+# Puts the checked files in place, all of them or none. Each old file is kept in $UndoDir until the end and comes back
+# when a later one cannot be placed. Every step swaps a whole file, so a power cut never leaves half of one.
+# $Remove: files to take away (they go to $UndoDir too).
+function Install-UpdateFiles([string]$InstallDir, [string]$ExtractedRoot, [string[]]$RelPaths, [string]$UndoDir, [string[]]$Remove = @()) {
+    # First look whether every file can be replaced (a virus scanner lets go after a moment; a running game does not).
+    $tries = 0
+    foreach ($rel in @($RelPaths) + @($Remove)) {
+        $dst = Join-Path $InstallDir $rel
+        if (-not [IO.File]::Exists($dst)) { continue }
+        while ($true) {
+            try {
+                $attr = [IO.File]::GetAttributes($dst)
+                if ($attr -band [IO.FileAttributes]::ReadOnly) { [IO.File]::SetAttributes($dst, ($attr -band (-bnot [IO.FileAttributes]::ReadOnly))) }
+                [IO.File]::Open($dst, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None).Dispose()
+                break
+            } catch {
+                $why = Get-UpdateDiskErrorText $_.Exception.InnerException
+                if ($why) { return @{ Ok = $false; Error = "Nothing was changed. $why" } }
+                if ($tries -ge 10) { return @{ Ok = $false; Error = "Nothing was changed: $rel is in use by another program. Close the game, wait a moment, then try again." } }
+                $tries++
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    }
+    $done = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($rel in @($Remove)) {
+            $dst = Join-Path $InstallDir $rel
+            if (-not [IO.File]::Exists($dst)) { continue }
+            $old = Join-Path $UndoDir $rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($old))
+            [IO.File]::Move($dst, $old)
+            $done.Add(@($dst, $old))
+        }
+        foreach ($rel in @($RelPaths)) {
+            $src = Join-Path $ExtractedRoot $rel
+            $dst = Join-Path $InstallDir $rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dst))
+            if (-not [IO.File]::Exists($dst)) {
+                [IO.File]::Move($src, $dst)
+                $done.Add(@($dst, ''))
+                continue
+            }
+            $old = Join-Path $UndoDir $rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($old))
+            for ($n = 0; ; $n++) {
+                try { [IO.File]::Replace($src, $dst, $old); break } catch { }
+                # Replace can stop between its two renames: the old file then waits in $old.
+                if (-not [IO.File]::Exists($dst) -and [IO.File]::Exists($old)) { [IO.File]::Move($old, $dst) }
+                # Some drives (network, memory card) know no Replace: two renames then.
+                try {
+                    if ([IO.File]::Exists($old)) { [IO.File]::Delete($old) }
+                    [IO.File]::Move($dst, $old)
+                    try { [IO.File]::Move($src, $dst) } catch { [IO.File]::Move($old, $dst); throw }
+                    break
+                } catch { if ($n -ge 5) { throw }; Start-Sleep -Milliseconds 400 }
+            }
+            $done.Add(@($dst, $old))
+        }
+        return @{ Ok = $true; Error = '' }
+    } catch {
+        $why = Get-UpdateDiskErrorText $_.Exception
+        if (-not $why) { $why = $_.Exception.Message }
+        $left = 0
+        for ($i = $done.Count - 1; $i -ge 0; $i--) {
+            try {
+                if ($done[$i][1]) { if ([IO.File]::Exists($done[$i][0])) { [IO.File]::Delete($done[$i][0]) }; [IO.File]::Move($done[$i][1], $done[$i][0]) }
+                else { [IO.File]::Delete($done[$i][0]) }
+            } catch { $left++ }
+        }
+        if ($left) { return @{ Ok = $false; Broken = $true; Error = "The update stopped half way ($why) and $left files could not be put back. Close the game and update again." } }
+        return @{ Ok = $false; Error = "The update could not be put in place and the old version is back. $why" }
+    }
+}
+
+# Replacement shaders the version here brought along, that the new version has no more. The game loads every file in
+# that folder, so one taken out of the release must go here too. Only files that are unchanged since that version.
+function Get-DroppedShaderFiles([string]$InstallDir, $NewEntries) {
+    $old = Read-ReleaseManifestEntries (Join-Path $InstallDir 'RELEASE\MANIFEST.txt')
+    if (-not $old.Ok) { return @() }
+    $new = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in @($NewEntries)) { [void]$new.Add([string]$e.Path) }
+    return @(foreach ($e in $old.Entries) {
+            if ($e.Path -notlike 'target\shader-replace\*' -or $new.Contains($e.Path)) { continue }
+            $f = Join-Path $InstallDir $e.Path
+            if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash -eq $e.Hash) { $e.Path }
+        })
+}
+
+# It lies in <install>\.xiaohu-update\<staging>\ and finds every folder from its own place (%~dp0): the file is plain
+# ASCII and a folder name with letters outside ASCII written into it came out as "?" (nothing was copied and the
+# launcher did not come back). No delayed expansion: a "!" in a folder name stays. VERSION goes last and only when all
+# the others are there: an update that broke off here is offered again. It deletes no folder.
 function New-UpdateSwapHelperCmd {
     param(
         [Parameter(Mandatory)][string]$HelperPath,
@@ -2881,42 +3164,69 @@ function New-UpdateSwapHelperCmd {
         [Parameter(Mandatory)][string]$StagingDir,
         [switch]$NoRestart
     )
+    $here = [IO.Path]::GetFullPath([IO.Path]::GetDirectoryName($HelperPath)).TrimEnd('\')
+    $install = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+    $from = [IO.Path]::GetFullPath($ExtractedRoot).TrimEnd('\')
+    if ([IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($here)).TrimEnd('\') -ine $install) { throw "the update helper must lie two folders below $install" }
+    if (-not $from.StartsWith($here + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'the unpacked update must lie beside its helper' }
+    $sub = $from.Substring($here.Length + 1)
+    $names = @($DeferredRelPaths | ForEach-Object { $_.Replace('/', '\').TrimStart('\') })
+    foreach ($n in @($names) + $sub) { if ($n -match '[^\x20-\x7e]|["&|<>%^!*?]') { throw "the update helper cannot name this file: $n" } }
+
     $lines = New-Object System.Collections.Generic.List[string]
     $lines.Add('@echo off')
-    $lines.Add('setlocal enabledelayedexpansion')
-    $lines.Add("set `"INSTALL=$($InstallDir.TrimEnd('\'))`"")
-    $lines.Add("set `"SRC=$($ExtractedRoot.TrimEnd('\'))`"")
-    $lines.Add("set `"STAGING=$($StagingDir.TrimEnd('\'))`"")
+    $lines.Add('setlocal disabledelayedexpansion')
+    $lines.Add('for %%I in ("%~dp0..\..") do set "INSTALL=%%~fI"')
+    $lines.Add("set `"SRC=%~dp0$sub`"")
+    $lines.Add('set "BAD="')
     $lines.Add('set /a WAIT=0')
     $lines.Add(':waitloop')
     $lines.Add("tasklist /FI `"PID eq $WaitPid`" /NH 2>nul | findstr /R /C:`" $WaitPid `">nul")
     $lines.Add('if errorlevel 1 goto swap')
     $lines.Add('set /a WAIT+=1')
-    $lines.Add('if !WAIT! GEQ 40 goto swap')
+    $lines.Add('if %WAIT% GEQ 60 goto swap')
     $lines.Add('ping -n 2 127.0.0.1 >nul')
     $lines.Add('goto waitloop')
     $lines.Add(':swap')
-    foreach ($rel in @($DeferredRelPaths)) {
-        $norm = $rel.Replace('/', '\').TrimStart('\')
-        $parent = Split-Path -Parent $norm
-        if ($parent) {
-            $lines.Add("if not exist `"%INSTALL%\$parent`" mkdir `"%INSTALL%\$parent`"")
-        }
-        $lines.Add("copy /Y `"%SRC%\$norm`" `"%INSTALL%\$norm`" >nul")
-        $lines.Add('if errorlevel 1 (')
-        $lines.Add('  ping -n 2 127.0.0.1 >nul')
-        $lines.Add("  copy /Y `"%SRC%\$norm`" `"%INSTALL%\$norm`" >nul")
-        $lines.Add(')')
-    }
+    # The files are put in place with the lock held (handle 9), so that a launcher started meanwhile leaves them alone.
+    $lines.Add('set "RAN="')
+    $lines.Add('set /a WAIT=0')
+    $lines.Add(':locked')
+    $lines.Add('call :work 9>>"%~dp0..\busy.lock"')
+    $lines.Add('if defined RAN goto after')
+    $lines.Add('set /a WAIT+=1')
+    $lines.Add('if %WAIT% GEQ 30 goto after')
+    $lines.Add('ping -n 2 127.0.0.1 >nul')
+    $lines.Add('goto locked')
+    $lines.Add(':after')
     if (-not $NoRestart) {
-        $lines.Add('if exist "%INSTALL%\Xiaohu-Launcher.cmd" (')
-        $lines.Add('  start "" /D "%INSTALL%" cmd /c ""%INSTALL%\Xiaohu-Launcher.cmd""')
-        $lines.Add(')')
+        # Not started with "call" or a second cmd: both read the folder's name once more (%, &, brackets).
+        $lines.Add('if exist "%INSTALL%\scripts\launcher-gui.ps1" endlocal & "%INSTALL%\Xiaohu-Launcher.cmd"')
     }
-    $lines.Add('start "" /min cmd /c "ping -n 3 127.0.0.1 >nul & rd /s /q "%STAGING%" 2>nul"')
     $lines.Add('exit /b 0')
-    $parentDir = Split-Path -Parent $HelperPath
-    if ($parentDir) { New-Item -ItemType Directory -Force -Path $parentDir | Out-Null }
+    $lines.Add(':work')
+    $lines.Add('set "RAN=1"')
+    foreach ($n in @($names | Where-Object { $_ -ine 'VERSION' })) { $lines.Add("call :put `"$n`" `"$([IO.Path]::GetDirectoryName($n))`"") }
+    if ($names -contains 'VERSION') { $lines.Add('if not defined BAD call :put "VERSION" ""') }
+    $lines.Add('if not defined BAD del "%~dp0..\unfinished.txt" >nul 2>nul')
+    # Not finished: the ready mark goes, so that the launcher started now puts the old version back at once.
+    $lines.Add('if defined BAD del "%~dp0ready.txt" >nul 2>nul')
+    $lines.Add('exit /b 0')
+    $lines.Add(':put')
+    $lines.Add('if not "%~2"=="" if not exist "%INSTALL%\%~2\" mkdir "%INSTALL%\%~2"')
+    $lines.Add('set /a TRY=0')
+    $lines.Add(':again')
+    $lines.Add('attrib -R "%INSTALL%\%~1" >nul 2>nul')
+    # Moved, not copied: the unpacked file is on the disk already (flushed), a power cut cannot leave an empty one.
+    $lines.Add('move /Y "%SRC%\%~1" "%INSTALL%\%~1" >nul 2>nul && exit /b 0')
+    $lines.Add('set /a TRY+=1')
+    $lines.Add('if %TRY% GEQ 8 goto giveup')
+    $lines.Add('ping -n 2 127.0.0.1 >nul')
+    $lines.Add('goto again')
+    $lines.Add(':giveup')
+    $lines.Add('set "BAD=1"')
+    $lines.Add('exit /b 1')
+    [void][IO.Directory]::CreateDirectory($here)
     [IO.File]::WriteAllText($HelperPath, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
     return $HelperPath
 }
@@ -2950,11 +3260,31 @@ function Invoke-PrepareAndApplyUpdate {
         return @{ Ok = $false; Refused = $true; Stage = 'guard'; Error = 'Cannot verify release signature: local RELEASE\release-key.pub was not found.' }
     }
     $stage = if ($StagingDir) { $StagingDir } else { Get-UpdateStagingDir $InstallDir $GameDir }
+    $lock = $null
+    try { $lock = Open-UpdateLock $InstallDir }
+    catch {
+        $why = Get-UpdateDiskErrorText $_.Exception
+        return @{ Ok = $false; Stage = 'guard'; Error = $(if ($why) { $why } else { "Update failed: $($_.Exception.Message)" }) }
+    }
+    if ($null -eq $lock) { return @{ Ok = $false; Stage = 'guard'; Error = 'Another launcher window is updating this folder already. Let it finish.' } }
     $cleanup = {
         try { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
     }
+    $keepLock = $false
     try {
-        New-Item -ItemType Directory -Force -Path $stage | Out-Null
+        # An earlier try that was broken off goes back first: what lies here now must be one whole version.
+        if (-not (Restore-UnfinishedUpdate $InstallDir)) {
+            return @{ Ok = $false; Stage = 'guard'; Error = 'The last update did not finish and some of its files are in use. Close the game and other launcher windows, then try again.' }
+        }
+        [void][IO.Directory]::CreateDirectory($stage)
+        # The zip and the unpacked files lie side by side (about four times the zip); the old files are only moved.
+        $freeMB = [int64]-1
+        try { $freeMB = [int64]([IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($stage))).AvailableFreeSpace / 1MB) } catch { }
+        $needMB = [int64]([int64]$UpdateInfo.ZipSize * 5 / 1MB)
+        if ($freeMB -ge 0 -and $freeMB -lt $needMB) {
+            & $cleanup
+            return @{ Ok = $false; Stage = 'space'; Error = "The update needs about $needMB MB on the drive of this folder, and $freeMB MB are free. Free some space, then try again." }
+        }
         $zipName = if ($UpdateInfo.ZipName) { [IO.Path]::GetFileName([string]$UpdateInfo.ZipName) } else { 'release.zip' }
         $sigName = if ($UpdateInfo.SigName) { [IO.Path]::GetFileName([string]$UpdateInfo.SigName) } else { "$zipName.sig" }
         $zipLocal = Join-Path $stage $zipName
@@ -2966,11 +3296,11 @@ function Invoke-PrepareAndApplyUpdate {
             $tot = if ($total -gt 0) { $total } elseif ($UpdateInfo.ZipSize -gt 0) { [int64]$UpdateInfo.ZipSize } else { 0 }
             if ($tot -gt 0) {
                 $pct = [int][Math]::Min(65, 5 + [Math]::Floor(($done * 60.0) / $tot))
-                $mbDone = ($done / 1MB).ToString('0.1', [Globalization.CultureInfo]::InvariantCulture)
-                $mbTot = ($tot / 1MB).ToString('0.1', [Globalization.CultureInfo]::InvariantCulture)
+                $mbDone = ($done / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
+                $mbTot = ($tot / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
                 & $report 'download' $pct "Downloading $zipName ($mbDone / $mbTot MB)..."
             } else {
-                $mbDone = ($done / 1MB).ToString('0.1', [Globalization.CultureInfo]::InvariantCulture)
+                $mbDone = ($done / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)
                 & $report 'download' 35 "Downloading $zipName ($mbDone MB)..."
             }
         }
@@ -2990,15 +3320,15 @@ function Invoke-PrepareAndApplyUpdate {
         $vZip = Test-Ed25519FileSignature -FilePath $zipLocal -SigPath $sigLocal -PubKeyPath $pubKey -TempDir $stage -KeygenPath $KeygenPath
         if (-not $vZip.Ok) {
             & $cleanup
-            return @{ Ok = $false; Refused = $true; Stage = 'verify-zip'; Error = $vZip.Error }
+            return @{ Ok = $false; Refused = (-not $vZip.Slow); NoTool = [bool]$vZip.NoTool; Stage = 'verify-zip'; Error = $vZip.Error }
         }
 
         & $report 'extract' 82 'Extracting verified release archive...'
-        $extDir = Join-Path $stage 'extracted'
+        $extDir = Join-Path $stage 'x'
         $ext = Expand-UpdateZipSafely -ZipPath $zipLocal -DestDir $extDir
         if (-not $ext.Ok) {
             & $cleanup
-            return @{ Ok = $false; Refused = $true; Stage = 'extract'; Error = $ext.Error }
+            return @{ Ok = $false; Refused = (-not $ext.Disk); Stage = 'extract'; Error = $ext.Error }
         }
         $extRoot = $ext.ExtractedRoot
 
@@ -3021,21 +3351,52 @@ function Invoke-PrepareAndApplyUpdate {
             return @{ Ok = $false; Refused = $true; Stage = 'verify-hashes'; Error = $hashCheck.Error }
         }
 
-        & $report 'apply' 93 'Installing updated files (keeping settings, saves, mods, and caches)...'
-        $plan = Get-UpdateApplyPlan -InstallDir $InstallDir -ExtractedRoot $extRoot -ManifestEntries $man.Entries
-        foreach ($rel in $plan.Immediate) {
-            $src = Join-Path $extRoot $rel
-            $dst = Join-Path $InstallDir $rel
-            $dstParent = Split-Path -Parent $dst
-            if ($dstParent) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }
-            Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+        # The signature says who made the zip, not which version it is. An old release, rightly signed, offered under a
+        # new number would put known faults back: the version inside must be the one that was offered.
+        $zipVer = $null
+        if (@($man.Entries | Where-Object { $_.Path -ieq 'VERSION' }).Count) {
+            $zipVer = ConvertTo-UpdateSemVer ("$(@([IO.File]::ReadAllLines((Join-Path $extRoot 'VERSION')) | Where-Object { $_.Trim() })[0])")
+        }
+        $wantVer = ConvertTo-UpdateSemVer ([string]$UpdateInfo.RemoteVersion)
+        if ($null -eq $zipVer -or $null -eq $wantVer -or $zipVer.Major -ne $wantVer.Major -or $zipVer.Minor -ne $wantVer.Minor -or $zipVer.Patch -ne $wantVer.Patch) {
+            & $cleanup
+            $has = if ($zipVer) { "version $($zipVer.Text)" } else { 'no version number' }
+            return @{ Ok = $false; Refused = $true; Stage = 'verify-version'; Error = "The package offered as version $($UpdateInfo.RemoteVersion) has $has inside. Nothing was changed." }
         }
 
+        & $report 'apply' 93 'Installing updated files (keeping settings, saves, mods, and caches)...'
+        $plan = Get-UpdateApplyPlan -InstallDir $InstallDir -ExtractedRoot $extRoot -ManifestEntries $man.Entries
         $helperPath = Join-Path $stage 'apply-update.cmd'
         $null = New-UpdateSwapHelperCmd -HelperPath $helperPath -WaitPid $LauncherPid -InstallDir $InstallDir -ExtractedRoot $extRoot -DeferredRelPaths $plan.Deferred -StagingDir $stage -NoRestart:$NoRestart
+        $dropped = @(Get-DroppedShaderFiles $InstallDir $man.Entries)
+        # What Restore-UnfinishedUpdate needs, all of it before the first file is changed.
+        $undoDir = Join-Path $stage 'u'
+        foreach ($rel in $plan.Deferred) {
+            $f = Join-Path $InstallDir $rel
+            if (-not [IO.File]::Exists($f)) { continue }
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName((Join-Path $undoDir $rel)))
+            [IO.File]::Copy($f, (Join-Path $undoDir $rel), $true)
+        }
+        [IO.File]::WriteAllLines((Join-Path $stage 'added.txt'), [string[]]@(@($plan.Immediate) + @($plan.Deferred) | Where-Object { -not [IO.File]::Exists((Join-Path $InstallDir $_)) }))
+        # On the disk, not only in memory, before anything is renamed: a power cut must not leave empty files.
+        foreach ($f in @([IO.Directory]::GetFiles($extRoot, '*', [IO.SearchOption]::AllDirectories)) + @([IO.Directory]::GetFiles($undoDir, '*', [IO.SearchOption]::AllDirectories)) + (Join-Path $stage 'added.txt')) {
+            [IO.File]::SetAttributes($f, [IO.FileAttributes]::Normal)
+            $fs = [IO.File]::Open($f, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite)
+            try { $fs.Flush($true) } finally { $fs.Dispose() }
+        }
+        [IO.File]::WriteAllText((Join-Path $InstallDir '.xiaohu-update\unfinished.txt'), "$($zipVer.Text)`r`n")
+        $put = Install-UpdateFiles -InstallDir $InstallDir -ExtractedRoot $extRoot -RelPaths $plan.Immediate -UndoDir $undoDir -Remove $dropped
+        if (-not $put.Ok) {
+            if (-not $put.Broken) { Clear-UpdateUnfinished $InstallDir; & $cleanup }
+            return @{ Ok = $false; Refused = $false; Stage = 'apply'; Error = $put.Error }
+        }
+        [IO.File]::WriteAllText((Join-Path $stage 'ready.txt'), '')
         & $report 'ready' 100 "Ready to finish updating to Xiaohu v$($UpdateInfo.RemoteVersion)..."
+        # Held until this window is gone (Windows closes it then): the helper takes it over.
+        $keepLock = $true
         return @{
             Ok            = $true
+            Lock          = $lock
             Refused       = $false
             Stage         = 'ready'
             NewVersion    = [string]$UpdateInfo.RemoteVersion
@@ -3046,8 +3407,14 @@ function Invoke-PrepareAndApplyUpdate {
             Error         = ''
         }
     } catch {
-        & $cleanup
-        return @{ Ok = $false; Refused = $false; Stage = 'error'; Error = "Update failed: $($_.Exception.Message)" }
+        $why = Get-UpdateDiskErrorText $_.Exception
+        # The old files lie in the staging folder: it goes only when they are home.
+        $isBack = $false
+        try { $isBack = Restore-UnfinishedUpdate $InstallDir } catch { }
+        if ($isBack) { & $cleanup }
+        return @{ Ok = $false; Refused = $false; Stage = 'error'; Error = $(if ($why) { $why } else { "Update failed: $($_.Exception.Message)" }) }
+    } finally {
+        if ($null -ne $lock -and -not $keepLock) { $lock.Dispose() }
     }
 }
 
@@ -3101,22 +3468,48 @@ function Invoke-SelfTestHeadless {
         & $check ($model0.ItemsById['reflex'].Kind -eq 'choice' -and $model0.ItemsById['antilag2'].Kind -eq 'toggle' -and $model0.ItemsById['antilag2'].CurrentId -eq 'off' -and (-not $model0.ItemsById['antilag2'].RestartNeeded) -and $model0.ItemsById['antilag2'].Label -eq 'Radeon Anti-Lag 2') 'antilag2: toggle beside reflex, default off, restart_needed=false, localized label'
         $modelIntel = New-F1SettingsModel $schema $entries0 $locEn @{} 'Intel(R) Arc(TM) B580 Graphics'
         $intelUpIds = @($modelIntel.ItemsById['upscaler'].Choices | ForEach-Object { $_.Id })
+        $intelUpDefLabel = ($modelIntel.ItemsById['upscaler'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
         $intelFgIds = @($modelIntel.ItemsById['frame_generation'].Choices | ForEach-Object { $_.Id })
-        & $check ((-not $modelIntel.ItemsById.ContainsKey('reflex')) -and (-not $modelIntel.ItemsById.ContainsKey('antilag2')) -and (-not $modelIntel.ItemsById.ContainsKey('mfg_unlocker')) -and ($intelUpIds -notcontains 'dlss') -and ($intelUpIds -contains 'fsr') -and ($intelFgIds -notcontains '4x') -and ($intelFgIds -contains '2x')) 'Intel Arc F1 model hides NVIDIA Reflex, DLSS, 4x FG, MFG unlocker, and AMD Anti-Lag 2 while keeping FSR and 2x'
+        $intelFgTypeIds = @($modelIntel.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
+        $intelFgTypeDefLabel = ($modelIntel.ItemsById['frame_generator'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
+        & $check ((-not $modelIntel.ItemsById.ContainsKey('reflex')) -and (-not $modelIntel.ItemsById.ContainsKey('antilag2')) -and (-not $modelIntel.ItemsById.ContainsKey('mfg_unlocker')) -and ($intelUpIds -notcontains 'dlss') -and ($intelUpIds -contains 'fsr') -and ($intelUpIds -contains 'xess') -and ($intelUpDefLabel -eq 'Default (XeSS / FSR)') -and ($intelFgTypeIds -notcontains 'dlss') -and ($intelFgTypeIds -contains 'fsr') -and ($intelFgTypeIds -contains 'mvfg') -and ($intelFgTypeDefLabel -eq 'Default (FSR)') -and ($intelFgIds -notcontains '4x') -and ($intelFgIds -contains '2x')) 'Intel Arc F1 model hides NVIDIA Reflex, DLSS upscaler/frame_generator, 4x FG, MFG unlocker, and AMD Anti-Lag 2 while keeping XeSS/FSR and 2x'
+        & $check ((Resolve-LocaleTag 'it') -eq 'it' -and (Resolve-LocaleTag 'it-IT') -eq 'it') 'Resolve-LocaleTag supports Italian (it)'
+        & $check ((Format-TitleCaseChoice 'xess') -ceq 'XeSS' -and (Format-TitleCaseChoice 'dlaa') -ceq 'DLAA' -and (Format-TitleCaseChoice 'native') -ceq 'Native / DLAA') 'Format-TitleCaseChoice matches Rust casing for xess, dlaa, and native'
         $fgSecIds = @($model0.Pages[0].Sections[1].Items | ForEach-Object { $_.Id })
         $fgPos = [Array]::IndexOf($fgSecIds, 'frame_generation')
         & $check ($fgPos -ge 0 -and $fgSecIds[$fgPos + 1] -eq 'mfg_unlocker' -and $model0.ItemsById['mfg_unlocker'].Kind -eq 'toggle' -and $model0.ItemsById['mfg_unlocker'].CurrentId -eq 'off' -and $model0.ItemsById['mfg_unlocker'].RestartNeeded -and $model0.ItemsById['mfg_unlocker'].Label -eq 'MFG Unlocker: DLSS frame generation on RTX 20/30, 3x/4x on RTX 40 (beta)') 'mfg_unlocker: next to frame_generation in framegen, toggle, default off, restart_needed=true, localized label'
         $modelRtx40 = New-F1SettingsModel $schema $emptyEntries $locEn @{} 'NVIDIA GeForce RTX 4070'
         $rtx40FgIds = @($modelRtx40.ItemsById['frame_generation'].Choices | ForEach-Object { $_.Id })
         & $check ($modelRtx40.ItemsById.ContainsKey('mfg_unlocker') -and ($rtx40FgIds -contains '3x') -and ($rtx40FgIds -contains '4x')) 'RTX 40 F1 model exposes mfg_unlocker and 3x/4x frame_generation choices'
-        & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $model0.ItemsById['display_mode'].Choices[1].Label -eq 'Full screen') 'display_mode uses locales\en.json labels (Window mode / Full screen)'
+        $winLabels = @($model0.ItemsById['display_mode'].Choices | ForEach-Object { $_.Label }) -join ' | '
+        & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $winLabels -ceq 'Automatic (full picture) | Window | Full screen') "display_mode uses locales\en.json labels ($winLabels)"
+        # Window mode: no line = nobody has chosen; the empty line of older versions = a window gone back to; each choice has its word.
+        & $check ($model0.ItemsById['display_mode'].CurrentId -eq 'automatic') 'display_mode without a line reads as automatic'
+        $winDir = Join-Path $tmp 'window-mode'
+        New-Item -ItemType Directory -Force $winDir | Out-Null
+        $winSp = Join-Path $winDir $SettingsName
+        foreach ($case in @(@('XIAOHU_DISPLAY_MODE=', 'windowed'), @('VICTORY_DISPLAY_MODE=', 'windowed'), @('XIAOHU_DISPLAY_MODE=windowed', 'windowed'),
+                @('XIAOHU_DISPLAY_MODE=automatic', 'automatic'), @('XIAOHU_DISPLAY_MODE=borderless', 'borderless'), @('XIAOHU_VSYNC=', 'automatic'))) {
+            [IO.File]::WriteAllText($winSp, "$($case[0])`r`n", (New-Object Text.UTF8Encoding($false)))
+            $winGot = (New-F1SettingsModel $schema (Read-SettingsFile $winSp) $locEn @{}).ItemsById['display_mode'].CurrentId
+            & $check ($winGot -eq $case[1]) "a settings file with '$($case[0])' shows display_mode=$($case[1]) (got $winGot)"
+        }
+        foreach ($winPick in @('windowed', 'automatic', 'borderless')) {
+            [IO.File]::WriteAllText($winSp, "VICTORY_DISPLAY_MODE=borderless`r`nXIAOHU_DISPLAY_MODE=`r`n", (New-Object Text.UTF8Encoding($false)))
+            $winEntries = Read-SettingsFile $winSp
+            Apply-F1SettingToEntries $model0.ItemsById['display_mode'].Spec $winPick $winEntries $model0.Header
+            Write-SettingsFile $winSp $winEntries
+            $winLines = @([IO.File]::ReadAllLines($winSp))
+            $winBack = (New-F1SettingsModel $schema (Read-SettingsFile $winSp) $locEn @{}).ItemsById['display_mode'].CurrentId
+            & $check (($winLines -ccontains "XIAOHU_DISPLAY_MODE=$winPick") -and ($winLines -ccontains 'VICTORY_DISPLAY_MODE=') -and $winBack -eq $winPick) "display_mode=$winPick is written by its word, over the other name, and reads back"
+        }
         & $check ($model0.ItemsById['vsync'].Kind -eq 'toggle' -and $model0.ItemsById['vsync'].CurrentId -eq 'off' -and $model0.ItemsById['vsync'].RestartNeeded -and $model0.ItemsById['vsync'].Label -eq 'V-Sync (no tearing)') 'vsync: toggle, default off, restart_needed=true, localized label V-Sync (no tearing)'
         & $check ($model0.ItemsById['skip_intro'].Kind -eq 'choice' -and $model0.ItemsById['skip_intro'].CurrentId -eq 'auto' -and $model0.ItemsById['skip_intro'].RestartNeeded -and $model0.ItemsById['skip_intro'].Label -eq 'Skip intro movie') 'skip_intro: choice, default auto, restart_needed=true, localized label Skip intro movie'
         & $check ($model0.ItemsById['load_tip'].Kind -eq 'choice' -and $model0.ItemsById['load_tip'].CurrentId -eq 'short' -and $model0.ItemsById['load_tip'].RestartNeeded -and $model0.ItemsById['load_tip'].Label -eq 'Loading scene') 'load_tip: choice, default short, restart_needed=true, localized label Loading scene'
 
         # Verify German model mirrors German locale keys.
         $modelDe = New-F1SettingsModel $schema $emptyEntries $locDe @{}
-        & $check ($modelDe.Pages[0].Sections[0].Label -eq 'GRAFIK / UPSCALING' -and $modelDe.ItemsById['display_mode'].Label -eq 'Fenstermodus' -and $modelDe.ItemsById['display_mode'].Choices[1].Label -eq 'Vollbild') 'German model mirrors locales\de.json section and choice labels'
+        & $check ($modelDe.Pages[0].Sections[0].Label -eq 'GRAFIK / UPSCALING' -and $modelDe.ItemsById['display_mode'].Label -eq 'Fenstermodus' -and $modelDe.ItemsById['display_mode'].Choices[0].Label -eq 'Automatisch (volles Bild)' -and $modelDe.ItemsById['display_mode'].Choices[2].Label -eq 'Vollbild') 'German model mirrors locales\de.json section and choice labels'
 
         # 6. Round-trip victory-settings.txt preserving two foreign lines + a user comment, collapsing duplicates.
         $seed = @(
@@ -3224,6 +3617,44 @@ function Invoke-SelfTestHeadless {
         $mTipShort = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
         & $check ($mTipShort.ItemsById['load_tip'].CurrentId -eq 'short') 'load_tip=short round-trips via empty XIAOHU_LOAD_TIP='
 
+        # The rows for switches: their defaults, on and off, a value typed by hand, and what the row says of a restart.
+        foreach ($sw in @(
+                @('steady_shadows', 'XIAOHU_GI_FRESH', 'VICTORY_GI_FRESH', 'off', 'on', $false, 'Steadier shadows on moving things'),
+                @('reflection_rays', 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH', 'normal', 'more', $true, 'Reflection rays'),
+                @('room_light', 'XIAOHU_AMBIENT_ROOM_NEAR', 'VICTORY_AMBIENT_ROOM_NEAR', 'off', 'on', $true, 'Room light (experimental)'),
+                @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'))) {
+            $swId, $swVar, $swAlias, $swOff, $swOn, $swRestart, $swLabel, $swStart = $sw
+            if (-not $swStart) { $swStart = $swOff }
+            [IO.File]::WriteAllText($spIntro, "", (New-Object Text.UTF8Encoding($false)))
+            $swEntries = Read-SettingsFile $spIntro
+            $mSw = New-F1SettingsModel $schema $swEntries $locEn @{}
+            $swItem = $mSw.ItemsById[$swId]
+            & $check ($swItem.CurrentId -eq $swStart -and $swItem.RestartNeeded -eq $swRestart -and $swItem.Label -eq $swLabel) "${swId}: default $swStart, restart_needed=$swRestart, label $swLabel"
+            Apply-F1SettingToEntries $swItem.Spec $swOn $swEntries $mSw.Header
+            Write-SettingsFile $spIntro $swEntries
+            $mSwOn = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+            & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains "$swVar=1") -and $mSwOn.ItemsById[$swId].CurrentId -eq $swOn) "$swId=$swOn writes $swVar=1 and reads back"
+            Apply-F1SettingToEntries $mSwOn.ItemsById[$swId].Spec $swOff $swEntries $mSwOn.Header
+            Write-SettingsFile $spIntro $swEntries
+            $mSwOff = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+            & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains "$swVar=0") -and $mSwOff.ItemsById[$swId].CurrentId -eq $swOff) "$swId=$swOff writes $swVar=0 and reads back"
+            [IO.File]::WriteAllText($spIntro, "$swAlias=true`r`n", (New-Object Text.UTF8Encoding($false)))
+            $mSwHand = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+            & $check ($mSwHand.ItemsById[$swId].CurrentId -eq $swOn) "$swAlias=true typed by hand shows as $swOn"
+            foreach ($swTag in @('de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
+                $swMsgs = (Read-LocaleCatalog $repo $swTag).Messages
+                & $check ($swMsgs["setting.$swId.about"] -and $swMsgs["setting.$swId.about"] -cne $locEn.Messages["setting.$swId.about"]) "$swId is translated ($swTag)"
+            }
+        }
+        # A setting without a row any more: its saved line stays in the file through another change.
+        [IO.File]::WriteAllText($spIntro, "XIAOHU_SETTING_GRASS_LOD=2`r`n", (New-Object Text.UTF8Encoding($false)))
+        $goneEntries = Read-SettingsFile $spIntro
+        $mGone = New-F1SettingsModel $schema $goneEntries $locEn @{}
+        Apply-F1SettingToEntries $mGone.ItemsById['even_frames'].Spec 'on' $goneEntries $mGone.Header
+        Write-SettingsFile $spIntro $goneEntries
+        $goneLines = @(([IO.File]::ReadAllText($spIntro)) -split "`r`n")
+        & $check (-not $mGone.ItemsById.ContainsKey('grass_lod') -and $goneLines -ccontains 'XIAOHU_SETTING_GRASS_LOD=2' -and $goneLines -ccontains 'XIAOHU_FG_EVEN_SHOW=1') 'the saved line of a setting without a row stays in the file'
+
         # HDR rows: default off / auto / default paper white; on, 1000 nits, 200 nits round-trip; Auto and the
         # default write nothing; a hand-typed 150 reads as the default; an older VICTORY_HDR=1 reads as on.
         $dispIds = @($model0.Pages[0].Sections[2].Items | ForEach-Object { $_.Id })
@@ -3330,6 +3761,10 @@ function Invoke-SelfTestHeadless {
         & $check ((Get-RecommendedNvidiaShaderHeapMB 6144) -eq 1024 -and (Get-RecommendedNvidiaShaderHeapMB 8192) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 12288) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 0) -eq 2048) 'Get-RecommendedNvidiaShaderHeapMB selects 1024 MiB for 6 GB cards and 2048 MiB for 8 GB+ / unknown'
         $adv6Off = Get-VramCardAdvice 6144 $true '(auto)' $false
         $adv6On = Get-VramCardAdvice 6144 $true '(auto)' $true
+        $adv4 = Get-VramCardAdvice 4096 $true '(auto)' $false
+        & $check (($adv4 -match '4 GB class') -and ($adv4 -match 'about 3440 MB') -and ($adv4 -match '1280x720') -and ($adv6Off -match 'about 5160 MB') -and ($adv6Off -notmatch '4 GB class')) 'Get-VramCardAdvice says a 4 GB card is under what the game needs and names what Windows leaves'
+        $advOwn = Get-VramCardAdvice 512 $true '(auto)' $false
+        & $check (($advOwn -match 'integrated graphics') -and ($advOwn -notmatch 'Windows leaves')) 'Get-VramCardAdvice does not count integrated graphics as a 4 GB card'
         $adv8 = Get-VramCardAdvice 8188 $true '(auto)' $false
         $adv12 = Get-VramCardAdvice 12288 $false '' $false
         & $check (($adv6Off -match 'ray tracing off first') -and ($adv6Off -match 'frame generation off') -and ($adv6Off -match 'XIAOHU_TEXTURE_DETAIL=1') -and ($adv6Off -match '2500 MB') -and ($adv6Off -match '1024 MiB') -and ($adv6Off -match '6 GB card profile: off') -and ($adv6On -match '6 GB card profile: on')) 'Get-VramCardAdvice gives dedicated 6 GB advice and opt-in profile status'
@@ -3620,7 +4055,40 @@ function Invoke-SelfTestHeadless {
                     ($sAmd3['XIAOHU_LEAVE_OUT'] -eq '1111222233334444,cad3ecfdcdcf2a7d') -and
                     (-not $sAmdOptOut.ContainsKey('VICTORY_LEAVE_OUT')))
 
-                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk }
+                # Resolve-UpscalerSettings through the real order (options, Join-Settings, repair): what the start hands to
+                # victory.exe for each saved Upscaler choice. Off and a hand-set XIAOHU_UPSCALER must come out untouched.
+                $upRun = {
+                    param($Base, $Saved, $PcFsr, $Dlss, $EnvUp = '')
+                    $st = @{}; foreach ($k in $Base.Keys) { $st[$k] = $Base[$k] }
+                    Join-Settings $st $Saved @{}
+                    Resolve-UpscalerSettings $st @{} $PcFsr $Dlss $EnvUp
+                    "$($st['XIAOHU_UPSCALER'])/$($st['VICTORY_PC_FSR'])"
+                }
+                $amdBase = @{ VICTORY_PC_FSR = '1' }
+                $nvBase = @{ VICTORY_DLSS = '1' }
+                $svDefault = [ordered]@{ VICTORY_UPSCALER = ''; VICTORY_PC_FSR = '' }
+                $svDlss = [ordered]@{ VICTORY_UPSCALER = 'dlss'; VICTORY_PC_FSR = '' }
+                $svXess = [ordered]@{ VICTORY_UPSCALER = 'xess'; VICTORY_PC_FSR = '' }
+                $svFsr = [ordered]@{ VICTORY_UPSCALER = 'fsr'; VICTORY_PC_FSR = '1' }
+                $svHand = [ordered]@{ XIAOHU_UPSCALER = 'fsr'; VICTORY_UPSCALER = 'xess' }
+                $svHandOff = [ordered]@{ XIAOHU_UPSCALER = 'off'; VICTORY_PC_FSR = '' }
+                $upscalerBad = @(
+                    @('PC FSR card, nothing saved', '/1', (& $upRun $amdBase ([ordered]@{}) $true 'quality')),
+                    @('PC FSR card, Default', '/1', (& $upRun $amdBase $svDefault $true 'quality')),
+                    @('PC FSR card, DLSS', '/1', (& $upRun $amdBase $svDlss $true 'quality')),
+                    @('PC FSR card, XeSS', 'xess/1', (& $upRun $amdBase $svXess $true 'quality')),
+                    @('PC FSR card, FSR', '/1', (& $upRun $amdBase $svFsr $true 'quality')),
+                    @('PC FSR card, Off', '/', (& $upRun $amdBase $svDefault $true 'off')),
+                    @('PC FSR card, off by hand', 'off/', (& $upRun $amdBase $svHandOff $true 'quality')),
+                    @('NVIDIA, Default', '/', (& $upRun $nvBase $svDefault $false 'quality')),
+                    @('NVIDIA, DLSS', '/', (& $upRun $nvBase $svDlss $false 'quality')),
+                    @('NVIDIA, XeSS', 'xess/', (& $upRun $nvBase $svXess $false 'quality')),
+                    @('NVIDIA, Off beside an old XeSS line', '/', (& $upRun $nvBase $svXess $false 'off')),
+                    @('hand-set line wins', 'fsr/', (& $upRun $nvBase $svHand $false 'quality')),
+                    @('hand-set environment wins', '/', (& $upRun $nvBase $svXess $false 'quality' 'fsr'))
+                ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" }
+
+                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; UpscalerBad = @($upscalerBad) }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
@@ -3629,6 +4097,7 @@ function Invoke-SelfTestHeadless {
             & $check ($pfTestRes.BomMenuOk -and $pfTestRes.Utf16MenuOk) 'play-foxhound.ps1 Read-SettingsMenuFile reads UTF-8 BOM line 1, UTF-16LE, quoted values, and lowercase keys into Join-Settings'
             & $check ($pfTestRes.ShadowedOk) 'play-foxhound.ps1 Clear-ShadowedXiaohuSettings clears stale XIAOHU_FRAME_INTERVAL_MS/_US and XIAOHU_FRAMEGEN/_X while respecting -More'
             & $check ($pfTestRes.AmdLeaveOk) 'play-foxhound.ps1 Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into XIAOHU_LEAVE_OUT when set and honors XIAOHU_AMD_GLASS_PREPASS=1'
+            & $check (@($pfTestRes.UpscalerBad).Count -eq 0) "play-foxhound.ps1 Resolve-UpscalerSettings: Default keeps PC FSR, XeSS sticks, Off and hand-set XIAOHU_UPSCALER untouched $(@($pfTestRes.UpscalerBad) -join '; ')"
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
         }
@@ -4476,7 +4945,7 @@ function Invoke-SelfTestHeadless {
             [IO.File]::WriteAllText((Join-Path $pkgSrc 'VERSION'), "9.2.0`n", (New-Object Text.UTF8Encoding($false)))
             [IO.File]::WriteAllText((Join-Path $pkgSrc 'target\release\victory.exe'), 'NEW_EXE_920', (New-Object Text.UTF8Encoding($false)))
             [IO.File]::WriteAllText((Join-Path $pkgSrc 'scripts\launcher-gui.ps1'), 'NEW_LAUNCHER_920', (New-Object Text.UTF8Encoding($false)))
-            [IO.File]::WriteAllText((Join-Path $pkgSrc 'Xiaohu-Launcher.cmd'), 'NEW_CMD_920', (New-Object Text.UTF8Encoding($false)))
+            [IO.File]::WriteAllText((Join-Path $pkgSrc 'Xiaohu-Launcher.cmd'), "@echo NEW_CMD_920>`"%~dp0started.txt`"`r`n", (New-Object Text.UTF8Encoding($false)))
             [IO.File]::WriteAllText((Join-Path $pkgSrc 'victory-settings.txt'), 'SHOULD_NEVER_OVERWRITE_USER_SETTINGS', (New-Object Text.UTF8Encoding($false)))
             $manLines = New-Object System.Collections.Generic.List[string]
             $manLines.Add('# Xiaohu v9.2.0 (09 Dec 2026)')
@@ -4557,11 +5026,130 @@ function Invoke-SelfTestHeadless {
                 }
             }
             $launcherStillDeferred = ([IO.File]::ReadAllText((Join-Path $instDir 'scripts\launcher-gui.ps1')) -ceq 'OLD_LAUNCHER') -and ($resGood.Plan.Deferred -contains 'scripts\launcher-gui.ps1') -and ($resGood.Plan.Deferred -contains 'Xiaohu-Launcher.cmd')
+            try { $resGood.Lock.Dispose() } catch { }
             $helperExists = $resGood.HelperCmd -and (Test-Path -LiteralPath $resGood.HelperCmd -PathType Leaf)
             $helperText = if ($helperExists) { [IO.File]::ReadAllText($resGood.HelperCmd) } else { '' }
             $stageSameDrive = [IO.Path]::GetPathRoot($resGood.StagingDir) -ieq [IO.Path]::GetPathRoot($instDir)
-            & $check ($resGood.Ok -and $exeUpdated -and $allKept -and $launcherStillDeferred -and $helperExists -and $stageSameDrive -and ($helperText -like '*scripts\launcher-gui.ps1*') -and ($resGood.Plan.SkippedProtected -contains 'victory-settings.txt')) 'verified signed update replaces program files in place, keeps all user data + non-manifest files, stages on install drive, and writes deferred swap .cmd'
+            & $check ($resGood.Ok -and $exeUpdated -and $allKept -and $launcherStillDeferred -and $helperExists -and $stageSameDrive -and ($helperText -like '*scripts\launcher-gui.ps1*') -and ($resGood.Plan.SkippedProtected -contains 'victory-settings.txt') -and (Test-UpdateUnfinished $instDir)) 'verified signed update replaces program files in place, keeps all user data + non-manifest files, stages on install drive, and writes deferred swap .cmd'
+
+            # Case E: the whole way, helper and restart too, in folders as players name them.
+            $newInstall = {
+                param([string]$Dir)
+                foreach ($d in 'target\release', 'target\shader-replace', 'scripts', 'RELEASE') { [void][IO.Directory]::CreateDirectory((Join-Path $Dir $d)) }
+                Copy-Item -LiteralPath "$goodKey.pub" -Destination (Join-Path $Dir 'RELEASE\release-key.pub') -Force
+                foreach ($f in @{ 'VERSION' = '9.1.7'; 'target\release\victory.exe' = 'OLD_EXE_BYTES'; 'scripts\launcher-gui.ps1' = 'OLD_LAUNCHER'; 'Xiaohu-Launcher.cmd' = 'OLD_CMD'; 'target\shader-replace\gone.dxil' = 'OLD_SHADER'; 'target\shader-replace\mine.dxil' = 'MY_SHADER' }.GetEnumerator()) {
+                    [IO.File]::WriteAllText((Join-Path $Dir $f.Key), $f.Value)
+                }
+                $gone = (Get-FileHash -LiteralPath (Join-Path $Dir 'target\shader-replace\gone.dxil') -Algorithm SHA256).Hash
+                [IO.File]::WriteAllText((Join-Path $Dir 'RELEASE\MANIFEST.txt'), "# old`n$gone  target\shader-replace\gone.dxil`n$gone  target\shader-replace\mine.dxil`n")
+            }
+            $readIn = { param([string]$Dir, [string]$Rel) try { [IO.File]::ReadAllText((Join-Path $Dir $Rel)).Trim() } catch { '' } }
+            $oddNames = @('Xiaohu (1)', '[Repack] x', "it's here", 'Mods & Co', '100% game', 'Games!', 'a^b', ('Jos' + [char]0xe9), ([string][char]0x6e38 + [char]0x620f), ([string][char]0x0418 + [char]0x0433))
+            foreach ($odd in $oddNames) {
+                $dir = Join-Path $updRoot $odd
+                & $newInstall $dir
+                $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $updInfoBase -LauncherPid 2147483600 -KeygenPath $kgPath -HttpDownload $dlGood
+                $shown = $odd -replace '[^\x20-\x7e]', '?'
+                if ($res.Ok) {
+                    $res.Lock.Dispose()
+                    $hp = Start-CmdWindow "/d /c `"`"$($res.HelperCmd)`"`"" $dir -Hidden
+                    [void]$hp.WaitForExit(60000)
+                }
+                & $check ($res.Ok -and (& $readIn $dir 'VERSION') -eq '9.2.0' -and (& $readIn $dir 'scripts\launcher-gui.ps1') -ceq 'NEW_LAUNCHER_920' -and (& $readIn $dir 'target\release\victory.exe') -ceq 'NEW_EXE_920' -and
+                    (& $readIn $dir 'started.txt') -ceq 'NEW_CMD_920' -and -not (Test-UpdateUnfinished $dir)) "update, helper and restart work in a folder called '$shown'$(if (-not $res.Ok) { ": $($res.Error)" })"
+                if ($odd -eq $oddNames[0]) {
+                    & $check ((& $readIn $dir 'target\shader-replace\gone.dxil') -eq '' -and (& $readIn $dir 'target\shader-replace\mine.dxil') -ceq 'MY_SHADER') 'a replacement shader the new release dropped is taken away, a changed one stays'
+                    Remove-StaleUpdateStaging $dir
+                    & $check (-not (Test-Path -LiteralPath (Join-Path $dir '.xiaohu-update'))) 'the next start clears the finished update away'
+                }
+            }
+
+            # Case F: a rightly signed OLD release under a new number is refused.
+            $dir = Join-Path $updRoot 'replay'
+            & $newInstall $dir
+            $replay = $updInfoBase.Clone(); $replay.RemoteVersion = '9.9.0'
+            $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $replay -KeygenPath $kgPath -HttpDownload $dlGood -NoRestart
+            & $check ((-not $res.Ok) -and $res.Refused -and $res.Stage -eq 'verify-version' -and (& $readIn $dir 'target\release\victory.exe') -ceq 'OLD_EXE_BYTES') 'a signed package with another version inside than the one offered is refused'
+
+            # Case G: one file in use: nothing is changed at all. A file that cannot be placed later: everything comes back.
+            $dir = Join-Path $updRoot 'inuse'
+            & $newInstall $dir
+            $hold = [IO.File]::Open((Join-Path $dir 'target\release\victory.exe'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try { $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $updInfoBase -KeygenPath $kgPath -HttpDownload $dlGood -NoRestart } finally { $hold.Dispose() }
+            & $check ((-not $res.Ok) -and $res.Error -like 'Nothing was changed*' -and (& $readIn $dir 'target\shader-replace\gone.dxil') -ceq 'OLD_SHADER' -and -not (Test-UpdateUnfinished $dir)) 'an update with a file in use changes nothing and says so'
+            $srcDir = Join-Path $dir 'src'
+            [void][IO.Directory]::CreateDirectory($srcDir)
+            foreach ($n in 'a', 'b') { [IO.File]::WriteAllText((Join-Path $dir $n), "OLD_$n") }
+            foreach ($n in 'a', 'new') { [IO.File]::WriteAllText((Join-Path $srcDir $n), "NEW_$n") }
+            $res = Install-UpdateFiles -InstallDir $dir -ExtractedRoot $srcDir -RelPaths @('a', 'new', 'b') -UndoDir (Join-Path $dir 'undo')
+            & $check ((-not $res.Ok) -and (& $readIn $dir 'a') -ceq 'OLD_a' -and (& $readIn $dir 'b') -ceq 'OLD_b' -and -not [IO.File]::Exists((Join-Path $dir 'new'))) 'an update that fails half way puts the old files back'
+
+            # Case H: a second launcher window neither updates nor clears the files of the first.
+            $dir = Join-Path $updRoot 'twice'
+            & $newInstall $dir
+            $held = Open-UpdateLock $dir
+            try {
+                [void][IO.Directory]::CreateDirectory((Join-Path $dir '.xiaohu-update\s-first'))
+                $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $updInfoBase -KeygenPath $kgPath -HttpDownload $dlGood -NoRestart
+                Remove-StaleUpdateStaging $dir
+                & $check ((-not $res.Ok) -and $res.Error -like 'Another launcher*' -and (Test-Path -LiteralPath (Join-Path $dir '.xiaohu-update\s-first'))) 'a second launcher window leaves a running update alone'
+            } finally { $held.Dispose() }
+
+            # Case J: broken off after the files were placed, and in the middle of the helper: the next start puts the
+            # old version back whole. A second window leaves an update alone that waits for its helper.
+            foreach ($part in 'before the helper', 'in the helper', 'in the way back') {
+                $dir = Join-Path $updRoot "broken $part"
+                & $newInstall $dir
+                $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $updInfoBase -KeygenPath $kgPath -HttpDownload $dlGood -NoRestart
+                $placed = $res.Ok -and (& $readIn $dir 'target\release\victory.exe') -ceq 'NEW_EXE_920'
+                $res.Lock.Dispose()
+                if ($part -eq 'before the helper') {
+                    Remove-StaleUpdateStaging $dir
+                    & $check ($placed -and (& $readIn $dir 'target\release\victory.exe') -ceq 'NEW_EXE_920' -and (Test-Path -LiteralPath $res.HelperCmd)) 'a second launcher window leaves an update alone that waits for its helper'
+                }
+                if ($part -eq 'in the helper') { Copy-Item -LiteralPath (Join-Path $res.ExtractedRoot 'scripts\launcher-gui.ps1') -Destination (Join-Path $dir 'scripts\launcher-gui.ps1') -Force }
+                if ($part -eq 'in the way back') { Move-Item -LiteralPath (Join-Path $res.StagingDir 'u\target\release\victory.exe') -Destination (Join-Path $dir 'target\release\victory.exe') -Force }
+                Remove-StaleUpdateStaging $dir -Now
+                & $check ($placed -and (& $readIn $dir 'VERSION') -eq '9.1.7' -and (& $readIn $dir 'target\release\victory.exe') -ceq 'OLD_EXE_BYTES' -and (& $readIn $dir 'scripts\launcher-gui.ps1') -ceq 'OLD_LAUNCHER' -and
+                    (& $readIn $dir 'target\shader-replace\gone.dxil') -ceq 'OLD_SHADER' -and (Test-UpdateUnfinished $dir) -and @([IO.Directory]::GetDirectories((Join-Path $dir '.xiaohu-update'))).Count -eq 0) "an update broken off $part goes back to the whole old version and is offered again"
+            }
+            $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $updInfoBase -KeygenPath $kgPath -HttpDownload $dlGood -NoRestart
+            $res.Lock.Dispose()
+            [IO.File]::WriteAllText((Join-Path $dir 'VERSION'), "9.3.0`n")
+            Remove-StaleUpdateStaging $dir -Now
+            & $check ($res.Ok -and (& $readIn $dir 'target\release\victory.exe') -ceq 'NEW_EXE_920') 'a release unpacked by hand over a broken-off update stays'
+
+            # Case K: a signature check without an end stops, is not called a tampered file, and lets go of the zip.
+            $slowKg = Join-Path $updRoot 'ssh-keygen-slow.cmd'
+            [IO.File]::WriteAllText($slowKg, "@ping -n 6 127.0.0.1 >nul`r`n")
+            $slow = Test-Ed25519FileSignature -FilePath $goodZip -SigPath "$goodZip.sig" -PubKeyPath "$goodKey.pub" -TempDir $updRoot -KeygenPath $slowKg -TimeoutMs 700
+            & $check ((-not $slow.Ok) -and $slow.Slow -and $slow.Error -like '*too long*') 'a signature check that takes too long is refused and named as that'
+
+            # Case I: an OpenSSH too old to check signatures is not called a tampered file, and still refuses.
+            $dir = Join-Path $updRoot 'twice'
+            $oldKg = Join-Path $updRoot 'old-keygen.cmd'
+            [IO.File]::WriteAllText($oldKg, "@echo unknown option -- Y 1>&2`r`n@exit /b 1`r`n")
+            $res = Invoke-PrepareAndApplyUpdate -InstallDir $dir -UpdateInfo $updInfoBase -KeygenPath $oldKg -HttpDownload $dlGood -NoRestart
+            & $check ((-not $res.Ok) -and $res.NoTool -and $res.Error -like '*too old*' -and (& $readIn $dir 'target\release\victory.exe') -ceq 'OLD_EXE_BYTES') 'an old OpenSSH client is named as the reason and nothing is installed'
+            & $check ((Get-UpdateDiskErrorText (New-Object IO.IOException('x', -2147024784))) -like 'The drive is full*' -and (Get-UpdateDiskErrorText (New-Object IO.IOException('x'))) -eq '') 'a full drive is named as the reason, not the internet'
         }
+
+        # What a bare Windows lacks, and the scripts every player runs from a folder with brackets in its name.
+        $rtDir = Join-Path $tmp 'rt'; $rtSys = Join-Path $tmp 'rt-sys'
+        [void][IO.Directory]::CreateDirectory($rtDir); [void][IO.Directory]::CreateDirectory($rtSys)
+        $rtNone = Get-MissingRuntimeLine $rtDir $rtSys
+        [IO.File]::WriteAllText((Join-Path $rtSys 'VCRUNTIME140.dll'), 'x'); [IO.File]::WriteAllText((Join-Path $rtDir 'MSVCP140.dll'), 'x')
+        & $check ($rtNone -like '*VCRUNTIME140.dll, MSVCP140.dll*vc_redist*' -and (Get-MissingRuntimeLine $rtDir $rtSys) -eq '' -and (Get-MissingRuntimeLine $rtDir) -eq '') 'missing Visual C++ files are named with their download, and nothing is said when they are there'
+        $globs = @(foreach ($f in @(Get-ChildItem -LiteralPath $scripts -Filter 'get-*.ps1' -File) + @(Get-Item -LiteralPath (Join-Path $scripts 'play-foxhound.ps1'))) {
+                $tk = $null; $er = $null
+                $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tk, [ref]$er)
+                if ($er.Count) { "$($f.Name) does not parse" }
+                foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+                    $text = $c.Extent.Text
+                    if ($c.GetCommandName() -in 'Test-Path', 'Get-FileHash', 'Move-Item', 'Copy-Item', 'Get-Item', 'Remove-Item', 'Expand-Archive', 'Push-Location', 'Resolve-Path' -and $text -notmatch '-LiteralPath|Env:' -and $text -notmatch '^Copy-Item -Destination') { "$($f.Name): $text" }
+                }
+            })
+        & $check ($globs.Count -eq 0) "the start and download scripts take every path as it is written$(if ($globs.Count) { ": $($globs -join '; ')" })"
 
         # Last-run FPS extraction (host FPS and FG shown FPS).
         $fpsLinesHost = @(
@@ -4811,6 +5399,10 @@ $ReadPc = {
         $o.Built = (Get-Item -LiteralPath $exePath).LastWriteTime.ToString('d MMM yyyy, HH:mm', [Globalization.CultureInfo]::InvariantCulture)
         $o.BuiltPath = if ($exePath.StartsWith($Repo, [StringComparison]::OrdinalIgnoreCase)) { $exePath.Substring($Repo.Length).TrimStart('\') } else { [IO.Path]::GetFileName($exePath) }
     }
+    if ($o.Checks -and $exePath -and (Get-Command Get-MissingRuntimeLine -ErrorAction SilentlyContinue)) {
+        $noRuntime = Get-MissingRuntimeLine (Split-Path -Parent $exePath)
+        if ($noRuntime) { $o.CheckLines = @($noRuntime) + @($o.CheckLines) }
+    }
     if ($o.Checks -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
         try {
             $nvExe = $exePath
@@ -4947,7 +5539,10 @@ $RunSdkCmd = {
     param([string]$CmdPath, [string]$Repo, [string]$Label, [string]$ButtonName)
     $ErrorActionPreference = 'Continue'
     try {
-        $p = Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$CmdPath`"`"" -WorkingDirectory $Repo -PassThru -ErrorAction Stop
+        # (As Start-CmdWindow; this block runs on its own, without the functions here.)
+        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, "/c `"`"$CmdPath`"`"")
+        $psi.WorkingDirectory = $Repo; $psi.UseShellExecute = $true
+        $p = [Diagnostics.Process]::Start($psi)
         $p.WaitForExit()
         return @{ Ok = ($p.ExitCode -eq 0); Code = $p.ExitCode; Error = ''; Label = $Label; ButtonName = $ButtonName }
     } catch {
@@ -6055,10 +6650,10 @@ $Xaml = @'
               <Border x:Name="FlipCoverBox" Style="{StaticResource Card}" Padding="16,12" Margin="0,10,0,0">
                 <StackPanel>
                   <CheckBox x:Name="FlipCoverChk" Style="{StaticResource DarkCheck}" IsChecked="True"
-                            Content="Fill the screen for frame generation (recommended)"
-                            AutomationProperties.Name="Fill the screen for frame generation (recommended)"
-                            ToolTip="Covers the monitor around the centred game picture when frame generation is on so Windows does not drop generated frames. Untick to keep a regular window (XIAOHU_FLIP_COVER=0)."/>
-                  <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="28,3,0,0" Text="Covers the desktop around the game picture when frame generation is on so Windows does not drop generated frames. Untick to keep a regular window (saved in launcher.ini)."/>
+                            Content="Let the game fill the screen (recommended)"
+                            AutomationProperties.Name="Let the game fill the screen (recommended)"
+                            ToolTip="With Window mode on Automatic the game may fill the screen by itself, with black bars where the picture has another shape. Untick and it always opens in a window (XIAOHU_FLIP_COVER=0). Full screen chosen in Window mode is not affected."/>
+                  <TextBlock Style="{StaticResource Muted}" FontSize="12.5" Margin="28,3,0,0" Text="Smoother, above all with frame generation: Windows then shows every picture as it comes. There are black bars where the picture has another shape than the screen. Untick for a window at every start, or choose Window under Settings &gt; Window mode (saved in launcher.ini)."/>
                   <!-- 9 Dec 2026: the owner chose the RAM hybrid (16 GB profile) over the shader swap cap; the box is hidden and Play never passes the cap. -->
                   <StackPanel Visibility="Collapsed">
                     <CheckBox x:Name="PipeLruCapChk" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,8,0,0"
@@ -7122,7 +7717,7 @@ function Start-UpdateCheck([switch]$Manual) {
     }
     if (-not $Manual) {
         $ini = Read-LauncherIni $script:SettingsDir
-        if (-not (Test-ShouldAutoCheckUpdate $ini ([DateTime]::UtcNow))) { return }
+        if (-not (Test-ShouldAutoCheckUpdate $ini ([DateTime]::UtcNow)) -and -not (Test-UpdateUnfinished $repo)) { return }
     }
     $script:UpdateBusy = $true
     if ($ui.UpdateCheckBtn) { $ui.UpdateCheckBtn.IsEnabled = $false }
@@ -7161,15 +7756,17 @@ function Start-UpdateCheck([switch]$Manual) {
         }
         if ($res.HasUpdate) {
             $sub = if ($res.HasAssets) {
-                $mb = if ($res.ZipSize -gt 0) { " ($(($res.ZipSize / 1MB).ToString('0.1', [Globalization.CultureInfo]::InvariantCulture)) MB)" } else { '' }
+                $mb = if ($res.ZipSize -gt 0) { " ($(($res.ZipSize / 1MB).ToString('0.0', [Globalization.CultureInfo]::InvariantCulture)) MB)" } else { '' }
                 "Signed release package ready$mb. Updates program files in place and keeps your settings, saves, mods, and caches."
             } else {
                 "$($res.MissingError) Open Release notes to view the release."
             }
+            if (Test-UpdateUnfinished $repo) { $sub = "The last update did not finish. Please update again. $sub" }
             Show-UpdateBanner -Kind 'available' -Title "$($res.BannerText)" -Sub $sub -UpdateInfo $res
             Set-Status "$($res.BannerText)."
             if ($ui.UpdateHintText) { $ui.UpdateHintText.Text = "v$($res.RemoteVersion) available"; $ui.UpdateHintText.Visibility = 'Visible' }
         } else {
+            Clear-UpdateUnfinished $repo
             if ($isManual) {
                 Hide-UpdateBanner
                 $okMsg = "Xiaohu v$($res.LocalVersion) is up to date."
@@ -7225,6 +7822,7 @@ function Start-UpdateInstall {
     $script:UpdateProgressTimer.Start()
 
     $fnList = @(
+        'ConvertTo-UpdateSemVer', 'Get-UpdateDiskErrorText', 'Open-UpdateLock', 'Test-UpdateUnfinished', 'Clear-UpdateUnfinished', 'Restore-UnfinishedUpdate', 'Install-UpdateFiles', 'Get-DroppedShaderFiles',
         'Invoke-UpdateHttpDownloadFile', 'Get-SshKeygenPath', 'Test-Ed25519FileSignature',
         'Read-ReleaseManifestEntries', 'Test-ExtractedManifestHashes', 'Test-IsProtectedUserDataPath',
         'Test-IsDeferredUpdatePath', 'Get-UpdateApplyPlan', 'Expand-UpdateZipSafely',
@@ -7240,13 +7838,16 @@ function Start-UpdateInstall {
         if ($err -or -not $res -or -not $res.Ok) {
             Set-LaunchButtonsEnabled $true
             $why = if ($err) { $err } elseif ($res -and $res.Error) { [string]$res.Error } else { 'Update failed.' }
-            $title = if ($res -and $res.Refused) { 'Update refused: verification failed' } elseif ($res -and $res.Offline) { 'Update failed: offline' } else { 'Update failed' }
+            $title = if ($res -and $res.NoTool) { 'The update cannot be checked on this PC' } elseif ($res -and $res.Refused) { 'Update refused: verification failed' } elseif ($res -and $res.Offline) { 'Update failed: offline' } else { 'Update failed' }
             Show-UpdateBanner -Kind 'error' -Title $title -Sub $why
             Set-Status "$title -- $why"
             return
         }
+        # Given up here, the old version comes back (or at the next start, when its files are in use).
+        $giveUp = { try { $res.Lock.Dispose() } catch { }; Remove-StaleUpdateStaging $repo -Now }
         # Final check: never swap while the game runs.
         if (@(Get-GameProcesses -IncludeBuilds).Count -gt 0) {
+            & $giveUp
             Set-LaunchButtonsEnabled $true
             Show-UpdateBanner -Kind 'error' -Title 'Game started during update' -Sub 'Close the game and try updating again.'
             return
@@ -7254,9 +7855,10 @@ function Start-UpdateInstall {
         Show-UpdateBanner -Kind 'progress' -Title "Finishing update to Xiaohu v$($res.NewVersion)..." -Sub 'Restarting Xiaohu Launcher...' -Progress 100
         Set-Status "Restarting Xiaohu Launcher to finish updating to v$($res.NewVersion)..."
         try {
-            Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$($res.HelperCmd)`"`"" -WorkingDirectory $repo -WindowStyle Hidden | Out-Null
+            Start-CmdWindow "/d /c `"`"$($res.HelperCmd)`"`"" $repo -Hidden | Out-Null
             $window.Close()
         } catch {
+            & $giveUp
             Set-LaunchButtonsEnabled $true
             Show-UpdateBanner -Kind 'error' -Title 'Could not start update helper' -Sub $_.Exception.Message
             Set-Status "Could not start update helper: $($_.Exception.Message)"
@@ -8060,8 +8662,9 @@ function Sync-F1ControlsFromEntries($Entries) {
     }
     $loc = Read-LocaleCatalog $repo $wantLang
     $ini = Read-LauncherIni $script:SettingsDir
+    $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
-    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
     $script:F1Syncing = $true
     try {
         foreach ($id in @($script:F1Controls.Keys)) {
@@ -8331,7 +8934,7 @@ function Start-Preload {
     $script:PreloadStampBefore = if ($pf) { Get-FileStamp $pf } else { '' }
     $script:PreloadRefreshed = $false
     try {
-        $script:PreloadCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
+        $script:PreloadCmd = Start-CmdWindow $c.Arguments $repo
     } catch { Set-Status "Could not start shader preload ($($c.File)): $($_.Exception.Message)"; return }
     Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Preloading shaders (see the console window)'
@@ -8485,7 +9088,7 @@ function Start-PrepareShadersOverlay {
         $prepCmd = Join-Path $repo 'PREPARE-SHADERS.cmd'
         if (Test-Path -LiteralPath $prepCmd -PathType Leaf) {
             try {
-                $script:PreloadCmd = Start-Process -FilePath $env:ComSpec -ArgumentList "/c `"`"$prepCmd`"`"" -WorkingDirectory $repo -PassThru
+                $script:PreloadCmd = Start-CmdWindow "/c `"`"$prepCmd`"`"" $repo
                 Set-LaunchButtonsEnabled $false
                 Set-GameState 'warn' 'Preparing shaders (see the console window)'
                 Set-Status 'Opened PREPARE-SHADERS.cmd in a console window (optional; does not start the game).'
@@ -8839,7 +9442,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
         if ($launch.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $launch.Env['XIAOHU_FLIP_COVER'] } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
         if ($launch.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $env:XIAOHU_PIPELINE_LRU_CAP = $launch.Env['XIAOHU_PIPELINE_LRU_CAP'] } else { Remove-Item Env:XIAOHU_PIPELINE_LRU_CAP -ErrorAction SilentlyContinue }
-        $script:GameCmd = Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo -PassThru
+        $script:GameCmd = Start-CmdWindow $c.Arguments $repo
     } catch {
         Set-Status "Could not start $($c.File): $($_.Exception.Message)"
         return
@@ -9435,7 +10038,7 @@ $ui.CheckBtn.Add_Click({
                 if ($launch.Env.ContainsKey('GTA6_RENDER_SCALE')) { $env:GTA6_RENDER_SCALE = $launch.Env['GTA6_RENDER_SCALE'] } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
                 if ($launch.Env.ContainsKey('XIAOHU_FLIP_COVER')) { $env:XIAOHU_FLIP_COVER = $launch.Env['XIAOHU_FLIP_COVER'] } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
                 if ($launch.Env.ContainsKey('XIAOHU_PIPELINE_LRU_CAP')) { $env:XIAOHU_PIPELINE_LRU_CAP = $launch.Env['XIAOHU_PIPELINE_LRU_CAP'] } else { Remove-Item Env:XIAOHU_PIPELINE_LRU_CAP -ErrorAction SilentlyContinue }
-                Start-Process -FilePath $env:ComSpec -ArgumentList $c.Arguments -WorkingDirectory $repo | Out-Null
+                Start-CmdWindow $c.Arguments $repo | Out-Null
                 Set-Status "Started $($c.File) check in a console window."
             } finally {
                 if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }

@@ -100,6 +100,7 @@
 //   at 0x3818 rest on, as do the quads of the samples and quad reads.
 
 #include "view_heap_layout.hlsli"
+#include "loop_bounds.hlsli"
 
 static uint _151;
 
@@ -8560,7 +8561,7 @@ void comp_main()
                                     }
                                     // 0x6128-0x612c: left when the word is the highest (s65 == v66 in a lane of EXEC, which is never empty
                                     // here and holds the highest word in every lane).
-                                    if (_11157 != (_10871 >> 5u))
+                                    if (_11157 != XIAOHU_AT_MOST(_10871 >> 5u, _10892 + 31u))   // (at most 12 words a cell)
                                     {
                                         uint _11158 = _11157 + 1u;
                                         _11137 = _11138;

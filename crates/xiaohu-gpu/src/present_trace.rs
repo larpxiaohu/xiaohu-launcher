@@ -12,7 +12,16 @@
 //!   and `qpc_hz`),
 //! - frame kind (`real` / `generated`), present path, and title frame number,
 //! - DXGI `GetLastPresentCount` and `GetFrameStatistics` (`PresentCount`,
-//!   `PresentRefreshCount`, `SyncRefreshCount`, `SyncQPCTime`), and
+//!   `PresentRefreshCount`, `SyncRefreshCount`, `SyncQPCTime`),
+//! - `tick_qpc`, when the game tick that made the picture's frame began, right
+//!   behind Reflex's sleep and before the pads are read (0: not known, as with
+//!   Reflex off). `gpu_done_qpc - tick_qpc` is the age of the input in a
+//!   picture the card has finished, counted alike whatever Reflex is told,
+//! - `lists` with `XIAOHU_FG_EVEN_SHOW`: for a picture sent behind one of the title's
+//!   lists (path `ngx_fg_midframe`) that list's number, for one sent at its time the lists
+//!   the title had sent of the frame by then, for a frame's first generated picture the
+//!   lists the title sent since the last one's and how many in each of its submissions
+//!   (`204=25+31+...`), else 0, and
 //! - GPU completion QPC (`gpu_done_qpc`) from a lightweight D3D12 fence
 //!   signalled behind `Present` on the presenting queue, timestamped on the
 //!   background thread so pacing remains measurable even when Windows +
@@ -45,7 +54,10 @@ use windows::Win32::System::Threading::{
 use windows::core::{HRESULT, Interface};
 
 /// CSV header written as line 1 of every trace file.
-pub const CSV_HEADER: &str = "seq,qpc_hz,present_qpc,present_end_qpc,gpu_done_qpc,kind,path,title_frame,present_hr,last_present_count,stat_ok,stat_hr,stat_present_count,present_refresh_count,sync_refresh_count,sync_qpc\n";
+pub const CSV_HEADER: &str = "seq,qpc_hz,present_qpc,present_end_qpc,gpu_done_qpc,kind,path,title_frame,present_hr,last_present_count,stat_ok,stat_hr,stat_present_count,present_refresh_count,sync_refresh_count,sync_qpc,tick_qpc,lists\n";
+
+/// Submissions of a frame told apart in `lists`; the title makes eight.
+pub const CALLS: usize = 12;
 
 /// Bounded lock-free ring capacity (power of two).
 /// 8192 rows ~= 97 seconds at 84 Hz, ~800 KiB fixed memory when enabled.
@@ -114,17 +126,31 @@ pub(crate) struct PresentMeta {
     pub kind: PresentKind,
     pub path: PresentPath,
     pub title_frame: u64,
+    /// The picture's game tick (`Presentation::tick_qpc` in `crate::reflex`); 0: not known.
+    pub tick_qpc: i64,
+    /// The title's lists: see `lists` in the module's description.
+    pub lists: u32,
+    pub calls: [u16; CALLS],
 }
 
 impl PresentMeta {
+    /// With the picture's tick, unless one is known.
+    #[inline]
+    pub const fn or_tick(mut self, tick_qpc: i64) -> Self {
+        if self.tick_qpc == 0 {
+            self.tick_qpc = tick_qpc;
+        }
+        self
+    }
+
     #[inline]
     pub const fn plain(title_frame: u64) -> Self {
-        Self { kind: PresentKind::Real, path: PresentPath::Plain, title_frame }
+        Self { kind: PresentKind::Real, path: PresentPath::Plain, title_frame, tick_qpc: 0, lists: 0, calls: [0; CALLS] }
     }
 
     #[inline]
     pub const fn streamline(title_frame: u64) -> Self {
-        Self { kind: PresentKind::Real, path: PresentPath::Streamline, title_frame }
+        Self { kind: PresentKind::Real, path: PresentPath::Streamline, title_frame, tick_qpc: 0, lists: 0, calls: [0; CALLS] }
     }
 
     #[inline]
@@ -133,17 +159,37 @@ impl PresentMeta {
             kind: if interpolated { PresentKind::Generated } else { PresentKind::Real },
             path: PresentPath::NgxFg,
             title_frame,
+            tick_qpc: 0,
+            lists: 0,
+            calls: [0; CALLS],
         }
     }
 
     #[inline]
-    pub const fn ngx_fg_midframe(title_frame: u64) -> Self {
-        Self { kind: PresentKind::Real, path: PresentPath::NgxFgMidframe, title_frame }
+    pub const fn ngx_fg_midframe(interpolated: bool, title_frame: u64) -> Self {
+        Self { path: PresentPath::NgxFgMidframe, ..Self::ngx_fg(interpolated, title_frame) }
+    }
+
+    /// Sent behind the title's list `list` of the frame.
+    #[inline]
+    pub const fn behind_list(mut self, list: u32) -> Self {
+        self.lists = list;
+        self
+    }
+
+    /// The title sent `lists` lists in the frame that ends here (0: not counted).
+    #[inline]
+    pub fn behind_frame(mut self, lists: u32, calls: impl FnOnce() -> [u16; CALLS]) -> Self {
+        if lists != 0 && enabled() {
+            self.lists = lists;
+            self.calls = calls();
+        }
+        self
     }
 
     #[inline]
     pub const fn ngx_fg_catchup(title_frame: u64) -> Self {
-        Self { kind: PresentKind::Real, path: PresentPath::NgxFgCatchup, title_frame }
+        Self { kind: PresentKind::Real, path: PresentPath::NgxFgCatchup, title_frame, tick_qpc: 0, lists: 0, calls: [0; CALLS] }
     }
 }
 
@@ -166,13 +212,16 @@ pub struct TraceRow {
     pub kind: PresentKind,
     pub path: PresentPath,
     pub stat_ok: bool,
+    pub tick_qpc: i64,
+    pub lists: u32,
+    pub calls: [u16; CALLS],
 }
 
 /// Formats one CSV data row (with trailing newline) into `out`.
 pub fn write_csv_row<W: Write>(out: &mut W, qpc_hz: i64, row: &TraceRow) -> std::io::Result<()> {
-    writeln!(
+    write!(
         out,
-        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         row.seq,
         qpc_hz,
         row.present_qpc,
@@ -189,7 +238,14 @@ pub fn write_csv_row<W: Write>(out: &mut W, qpc_hz: i64, row: &TraceRow) -> std:
         row.present_refresh_count,
         row.sync_refresh_count,
         row.sync_qpc,
-    )
+        row.tick_qpc,
+        row.lists,
+    )?;
+    let calls = row.calls.iter().rposition(|&n| n != 0).map_or(0, |last| last + 1);
+    for (i, n) in row.calls[..calls].iter().enumerate() {
+        write!(out, "{}{n}", if i == 0 { '=' } else { '+' })?;
+    }
+    writeln!(out)
 }
 
 /// Owned Win32 event handle that is closed on drop.
@@ -833,6 +889,9 @@ fn record_slow(
         kind: meta.kind,
         path: meta.path,
         stat_ok,
+        tick_qpc: meta.tick_qpc,
+        lists: meta.lists,
+        calls: meta.calls,
     };
     let _ = session.push_row(row);
 }
@@ -893,6 +952,9 @@ mod tests {
             kind,
             path,
             stat_ok: true,
+            tick_qpc: sync_qpc - 500_000,
+            lists: 0,
+            calls: [0; CALLS],
         }
     }
 
@@ -961,6 +1023,21 @@ mod tests {
         assert_eq!(cols[10], "1");
         assert_eq!(cols[12], "7");
         assert_eq!(cols[15], "1234567");
+        assert_eq!(cols[16], "734567", "new columns stand behind the old");
+        assert_eq!(cols[17], "0");
+        row.lists = 57;
+        row.calls[..3].copy_from_slice(&[25, 0, 32]);
+        let mut buf = Vec::new();
+        write_csv_row(&mut buf, 10_000_000, &row).unwrap();
+        assert!(String::from_utf8(buf).unwrap().ends_with(",57=25+0+32\n"));
+    }
+
+    #[test]
+    fn a_pictures_own_tick_is_kept() {
+        let meta = PresentMeta::ngx_fg(true, 9);
+        assert_eq!(meta.or_tick(0).tick_qpc, 0);
+        assert_eq!(meta.or_tick(5).tick_qpc, 5);
+        assert_eq!(meta.or_tick(5).or_tick(7).tick_qpc, 5);
     }
 
     #[test]

@@ -61,9 +61,13 @@ extern "system" fn text_entry_async(
     max_length: u32,
 ) -> HRESULT {
     let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
-    tracing::debug!(title, description, max_length, "text entry: asked");
+    tracing::info!(max_length, "text entry: the title asks for a text, a window for it opens");
+    tracing::debug!(title, description, "text entry: asked");
     xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        match dialog::ask(&title, &description, &default, max_length) {
+        let typing = super::gameinput::text_entry::Window::open();
+        let typed = dialog::ask(&title, &description, &default, max_length);
+        drop(typing);
+        match typed {
             Some(typed) => {
                 tracing::debug!(length = typed.chars().count(), "text entry: done");
                 let mut bytes = limit(&typed, max_length).into_bytes();

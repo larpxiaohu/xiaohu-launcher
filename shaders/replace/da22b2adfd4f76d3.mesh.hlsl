@@ -15,6 +15,7 @@
 // No [noinline]: AMD drivers reject leftover DXIL function calls.
 
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0)
 {
@@ -205,7 +206,7 @@ void main(
     out vertices VertOut verts[128],
     out indices uint3 tris[128])
 {
-    uint z = ud[4].y; // USER_ZERO runtime constant (always 0, prevents constant-folding ud index)
+    uint z = XIAOHU_HOST_ZERO(ud[4].y); // USER_ZERO runtime constant (always 0, prevents constant-folding ud index)
     uint t1 = ud[2u + z].y;
     uint c4 = ud[3u + z].y;
 

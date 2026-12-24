@@ -234,11 +234,35 @@ fn sweep(cache: &Cache, keys: &[CacheKey], left: &mut u64) {
     }
 }
 
-/// Waits until all queued translated shader cache writes have completed.
-pub(crate) fn flush_writer() {
-    while PENDING_WRITES.load(Ordering::Relaxed) > 0 {
+/// Waits up to `max_wait` for `pending` to drop to zero. Returns `true` when
+/// drained, `false` if entries remain after `max_wait`.
+fn wait_pending_bounded(pending: &AtomicU64, max_wait: Duration) -> bool {
+    if pending.load(Ordering::Relaxed) == 0 {
+        return true;
+    }
+    if max_wait.is_zero() {
+        return false;
+    }
+    let began = std::time::Instant::now();
+    while pending.load(Ordering::Relaxed) > 0 {
+        if began.elapsed() >= max_wait {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
+    true
+}
+
+/// Waits until all queued translated shader cache writes have completed.
+pub(crate) fn flush_writer() {
+    flush_writer_bounded(Duration::MAX);
+}
+
+/// Waits up to `max_wait` for queued translated shader cache writes to
+/// complete, so process exit never hangs on slow disk I/O while leaving any
+/// already-published cache files intact (each entry is written atomically).
+pub(crate) fn flush_writer_bounded(max_wait: Duration) {
+    let _ = wait_pending_bounded(&PENDING_WRITES, max_wait);
     if let Some(cache) = CACHE.get() {
         let dropped = cache.dropped_writes();
         let corrupt = cache.corrupt_reads();
@@ -367,6 +391,7 @@ struct SettingsKeyInputs<'a> {
     quad_mask_zero: bool,
     deriv_lanes: bool,
     road_sample_grad: bool,
+    mesh_fold: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -410,6 +435,8 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "VICTORY_SHADER_D2",
     "XIAOHU_LOOP_REPORT",
     "XIAOHU_MESH_EDGE_FLAGS",
+    "XIAOHU_MESH_FOLD",
+    "VICTORY_MESH_FOLD",
     "XIAOHU_DEFER_DISCARDS",
     "VICTORY_DEFER_DISCARDS",
     "XIAOHU_DIRECT_BINDINGS",
@@ -632,6 +659,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.road_sample_grad {
         hash_tagged(hash, b"opt", b"road_sample_grad", &[1]);
     }
+    if settings.mesh_fold {
+        hash_tagged(hash, b"opt", b"mesh_fold", &[1]);
+    }
 
     for (&name, value) in settings.extra_switches {
         hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
@@ -722,6 +752,7 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         quad_mask_zero: xiaohu_shader::emit::quad_mask_zero(),
         deriv_lanes: xiaohu_shader::emit::deriv_lanes(),
         road_sample_grad: xiaohu_shader::emit::road_sample_grad(),
+        mesh_fold: xiaohu_shader::emit::mesh_fold_asked(),
         extra_switches: &extra_switches,
     };
     f(&settings)
@@ -928,13 +959,13 @@ fn translation(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
-        Some(cache) => cached(
+        Some(cache) => cached_by(
             cache,
             id,
             build(),
             xiaohu_shader::emit::host_uses_wave32(),
             xiaohu_shader::emit::differs_by_diagnostics(container),
-            &xiaohu_shader::emit::rules_for(container),
+            &|| xiaohu_shader::emit::rules_for(container),
             container,
             translate,
         ),
@@ -1133,14 +1164,17 @@ fn digest_cache_key(id: &'static str, expected_digest: &[u8; 16]) -> CacheKey {
 /// (`xiaohu_shader::emit::differs_by_diagnostics`). Only those entries are
 /// kept apart: every other translation is the same in both builds, which
 /// share them. `rules`: the digest of the rules by hash that apply to the
-/// container's program (`xiaohu_shader::emit::rules_for`).
-fn cached(
+/// container's program (`xiaohu_shader::emit::rules_for`). Asked only where a
+/// key made from the sources is needed: it unpacks and scans the program, which
+/// an entry kept by its output does without.
+#[allow(clippy::too_many_arguments)]
+fn cached_by(
     cache: &Cache,
     id: &'static str,
     build: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
-    rules: &[u8; 32],
+    rules: &dyn Fn() -> [u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -1158,10 +1192,28 @@ fn cached(
         active,
         prev_builds,
         dead_builds,
-        |len| !PRELOAD_READ_ONLY.load(Ordering::Relaxed) && digest_manifest::claim_canary_spot_check(len),
+        |(hash, len)| {
+            !PRELOAD_READ_ONLY.load(Ordering::Relaxed) && digest_manifest::claim_canary_spot_check(&hash, len)
+        },
         digest_manifest::trip_canary,
         translate,
     )
+}
+
+/// [`cached_by`] with the rules' digest at hand.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn cached(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    cached_by(cache, id, build, wave32, diagnostics, &|| *rules, container, translate)
 }
 
 /// [`cached_replacing`] that leaves every older file where it is.
@@ -1177,7 +1229,7 @@ fn cached_with_manifest(
     container: &[u8],
     active: Option<&digest_manifest::ActiveDigestProfile>,
     prev_builds: &[[u8; 32]],
-    should_spot_check: impl FnMut(usize) -> bool,
+    should_spot_check: impl FnMut(([u8; 32], usize)) -> bool,
     on_canary_mismatch: impl FnOnce(&[u8; 32], &[u8; 16], &[u8; 16]),
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -1187,7 +1239,7 @@ fn cached_with_manifest(
         build,
         wave32,
         diagnostics,
-        rules,
+        &|| *rules,
         container,
         active,
         prev_builds,
@@ -1199,7 +1251,8 @@ fn cached_with_manifest(
 }
 
 /// `dead_builds`: builds whose entry for this container goes once the
-/// container's output-keyed entry is on disk.
+/// container's output-keyed entry is on disk. `should_spot_check` is given the
+/// container's hash and length.
 #[allow(clippy::too_many_arguments)]
 fn cached_replacing(
     cache: &Cache,
@@ -1207,12 +1260,12 @@ fn cached_replacing(
     build: &[u8; 32],
     wave32: bool,
     diagnostics: bool,
-    rules: &[u8; 32],
+    rules: &dyn Fn() -> [u8; 32],
     container: &[u8],
     active: Option<&digest_manifest::ActiveDigestProfile>,
     prev_builds: &[[u8; 32]],
     dead_builds: &[[u8; 32]],
-    mut should_spot_check: impl FnMut(usize) -> bool,
+    mut should_spot_check: impl FnMut(([u8; 32], usize)) -> bool,
     on_canary_mismatch: impl FnOnce(&[u8; 32], &[u8; 16], &[u8; 16]),
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
@@ -1236,7 +1289,9 @@ fn cached_replacing(
         None
     };
 
+    let rules_once = std::cell::OnceCell::new();
     let source_key_for = |build_id: &[u8; 32]| {
+        let rules: &[u8; 32] = rules_once.get_or_init(rules);
         CacheKey::from_parts(
             id,
             SHADER_CACHE_VERSION,
@@ -1268,7 +1323,7 @@ fn cached_replacing(
             if verify_digest(&bytes) {
                 if let Some(shader) = decode(&bytes) {
                     if let Some((container_hash, expected)) = digest_lookup
-                        && should_spot_check(container.len())
+                        && should_spot_check((container_hash, container.len()))
                     {
                         let fresh = match translate(container) {
                             Ok(fresh) => fresh,
@@ -1401,7 +1456,7 @@ fn cached_replacing(
                 && digest_manifest::output_digest_of(&bytes) == expected
                 && let Some(shader) = decode(&bytes)
             {
-                if should_spot_check(container.len()) {
+                if should_spot_check((container_hash, container.len())) {
                     let fresh = match translate(container) {
                         Ok(fresh) => fresh,
                         Err(e) => {

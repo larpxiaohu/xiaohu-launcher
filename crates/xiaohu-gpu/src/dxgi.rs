@@ -995,7 +995,7 @@ pub(crate) fn ranked_hardware_adapters() -> Vec<SelectedAdapter<IDXGIAdapter1>> 
                 else {
                     break;
                 };
-                let Ok(desc) = adapter.GetDesc1() else { continue };
+                let Ok(desc) = crate::adapter_ids::desc(&adapter) else { continue };
                 if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                     continue;
                 }
@@ -1017,7 +1017,7 @@ pub(crate) fn ranked_hardware_adapters() -> Vec<SelectedAdapter<IDXGIAdapter1>> 
         if all.is_empty() {
             for i in 0.. {
                 let Ok(adapter) = factory.EnumAdapters1(i) else { break };
-                let Ok(desc) = adapter.GetDesc1() else { continue };
+                let Ok(desc) = crate::adapter_ids::desc(&adapter) else { continue };
                 if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                     continue;
                 }
@@ -1077,8 +1077,7 @@ pub fn selected_adapter() -> Option<&'static SelectedCardInfo> {
     SELECTED
         .get_or_init(|| {
             let (adapter, name, bytes, _) = hardware_adapter_with_luid()?;
-            // SAFETY: plain descriptor query on a live DXGI adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let desc = crate::adapter_ids::desc(&adapter).ok()?;
             let dedicated_vram_mb = cap_dedicated_mb(bytes >> 20);
             let effective_vram_mb =
                 vram_budget_override_mb().map_or(dedicated_vram_mb, |cap| dedicated_vram_mb.min(cap));
@@ -1289,6 +1288,14 @@ pub fn tearing_env_disabled() -> bool {
 /// Whether a previous tearing present was refused by DXGI.
 pub fn present_tearing_refused() -> bool {
     PRESENT_TEARING_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Whether a refused tearing present was refused for the tearing: the same
+/// present without it was taken. A present that fails both ways (its window
+/// is gone, no memory for a moment) says nothing of tearing, and the run
+/// keeps it.
+pub const fn tearing_was_the_cause(retry: windows::core::HRESULT) -> bool {
+    retry.0 >= 0
 }
 
 /// Latches that DXGI refused tearing so subsequent presents omit `DXGI_PRESENT_ALLOW_TEARING`.
@@ -1775,6 +1782,9 @@ mod tests {
             );
         }
         let invalid_call = windows::core::HRESULT(0x887A_0001_u32 as i32);
+        assert!(tearing_was_the_cause(windows::core::HRESULT(0)));
+        assert!(tearing_was_the_cause(windows::core::HRESULT(DXGI_STATUS_OCCLUDED_CODE as i32)));
+        assert!(!tearing_was_the_cause(invalid_call), "a window that is gone refuses both");
         assert_eq!(
             classify_present_result(invalid_call, true),
             PresentOutcome::TearingRefused(0x887A_0001)

@@ -745,6 +745,71 @@ enum Grid {
     Content,
 }
 
+impl Grid {
+    /// The most groups in x a record of this grid asks at a screen of this size; `None` where the size does not say.
+    fn groups(self, (width, height): (u32, u32)) -> Option<u32> {
+        let tiles = |side: u32| width.div_ceil(side).saturating_mul(height.div_ceil(side));
+        match self {
+            Grid::Tile8 => Some(tiles(8)),
+            Grid::FinalGather => Some(tiles(16).saturating_mul(8)),
+            Grid::Content => None,
+        }
+    }
+
+    /// Whether a record of this grid fits one dispatch at the largest scene seen (`None`: not known).
+    fn fits_one(self, scene: Option<(u32, u32)>) -> bool {
+        scene.and_then(|size| self.groups(size)).is_some_and(|groups| groups <= PART)
+    }
+}
+
+/// `XIAOHU_SPLIT_AS_MADE=1` (or `VICTORY_SPLIT_AS_MADE=1`, default OFF): a program of [`OVER`] whose record counts
+/// tiles of the screen runs as the title made it while the scene is small enough for one dispatch: no clamp, no wait
+/// behind it, no empty parts. A part with a count of its own takes the card 5.4 us even when it is empty.
+fn split_as_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_SPLIT_AS_MADE", "VICTORY_SPLIT_AS_MADE");
+        tracing::info!(on, "indirect: screen tile dispatches run as made where they fit one dispatch (XIAOHU_SPLIT_AS_MADE)");
+        on
+    })
+}
+
+/// The largest scene the title was given sizes for, each side by itself.
+struct LargestScene {
+    width: std::sync::atomic::AtomicU32,
+    height: std::sync::atomic::AtomicU32,
+}
+
+impl LargestScene {
+    const fn new() -> Self {
+        Self { width: std::sync::atomic::AtomicU32::new(0), height: std::sync::atomic::AtomicU32::new(0) }
+    }
+
+    /// (Nothing is rendered at a size that is none.)
+    fn note(&self, (width, height): (i32, i32)) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) {
+            self.width.fetch_max(width, Relaxed);
+            self.height.fetch_max(height, Relaxed);
+        }
+    }
+
+    fn get(&self) -> Option<(u32, u32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let size = (self.width.load(Relaxed), self.height.load(Relaxed));
+        (size.0 != 0 && size.1 != 0).then_some(size)
+    }
+}
+
+static SCENE: LargestScene = LargestScene::new();
+
+/// The title asks what to render at for an output of `output`, and is told `render`, before it makes anything of that
+/// size (`crate::dlss::render_size`). Only ever grows: work recorded for a larger scene may still be ahead of the card.
+pub(crate) fn note_scene(output: (i32, i32), render: (i32, i32)) {
+    SCENE.note(output);
+    SCENE.note(render);
+}
+
 /// Programs that can exceed [`PART`] groups in x, sorted by hash.
 const OVER: &[(&str, Grid)] = &[
     ("0ea6fac38d096770", Grid::Content),     // DenoiseShadowMaskLDSPacked
@@ -768,6 +833,64 @@ const OVER_EXTRA: &[(&str, Grid)] = &[
     ("1a90e86251be0059", Grid::Content), // IndirectApplyDiffusionInScattering
     ("731a39171b568298", Grid::Content), // IndirectApplyDiffusionInScattering_HeatHaze
 ];
+
+/// Programs of the water's reflections whose records pass [`PART`] groups in x
+/// only once those are traced on the full render-resolution grid
+/// (`XIAOHU_REFL_FULL_GRID`), sorted by hash. On the title's half grid a tile
+/// of 16 x 16 pixels asks for one or two groups, on the full one for four or
+/// eight, and there are up to four times the rays: with water all over the
+/// screen that passes the limit from about 2.1 million pixels on (2560 x 1440;
+/// 1920 x 1080 just fits). `FinalGather` is eight groups a tile, and as many as
+/// a ray for every pixel makes, 32 to a group. The opaque surfaces and the
+/// glass run most of them too, on their half grid.
+const OVER_WATER: &[(&str, Grid)] = &[
+    ("03e3e26783a5799b", Grid::Tile8),       // RayBudgeting_Cull_RayBinning
+    ("049459e0c78e0d50", Grid::Tile8),       // RayPrePass_Water
+    ("06bb6e728c7c99bf", Grid::FinalGather), // RayMiss
+    ("08e50a381bf0a55d", Grid::FinalGather), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    ("09a73f5bcb3ee2e8", Grid::Tile8),       // RayBudgeting_Fill
+    ("0fa0a1fcb90a8d21", Grid::FinalGather), // RaytraceVBuffer_ShaderBinning
+    ("11276d0c8bbe180a", Grid::Tile8),       // RayPrePass_Water_SSR
+    ("130d3d04172e5456", Grid::FinalGather), // ResolveScreenSpace
+    ("3257f01e42c55983", Grid::FinalGather), // ResolveVBuffer_Voxels
+    ("381b0f5373ee35d4", Grid::FinalGather), // ResolveVBuffer
+    ("381ef16494cc782d", Grid::FinalGather), // RaytraceVBuffer_ShaderBinning_WithFar
+    ("3b91b8b7fbd36f87", Grid::FinalGather), // ResolveGBuffer_Water
+    ("41d9434155880e8a", Grid::FinalGather), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    ("441c0b3940ddfa2d", Grid::Tile8),       // TemporalResolveWater
+    ("47ab71a31354a7c6", Grid::FinalGather), // RayMiss_Volumetrics
+    ("4be59685cba35bdf", Grid::FinalGather), // ResolveScreenSpace_GBufferSSR
+    ("526c84818961beb6", Grid::FinalGather), // RaytraceVBuffer_Voxels
+    ("697f2629f7dc5be0", Grid::FinalGather), // RaytraceVBuffer_Voxels_RayBinning
+    ("6d7fe7745ab9c6d8", Grid::FinalGather), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    ("780546beec578f2c", Grid::Tile8),       // TemporalResolveWater
+    ("8673201660135e58", Grid::Tile8),       // DeferredFallbacksWater_SkyProbe
+    ("88def822f75bd744", Grid::Tile8),       // RayBudgeting_Cull
+    ("8e5d070d8d4793ea", Grid::FinalGather), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    ("dd411d22d78b3625", Grid::Tile8),       // GenerateRayBins
+];
+
+static WATER_ON_FULL_GRID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title traces its water's reflections on the full grid from now on: the
+/// programs of [`OVER_WATER`] run in parts where their records may need it.
+pub(crate) fn water_on_the_full_grid() {
+    WATER_ON_FULL_GRID.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn water_grid(hash: &str) -> Option<Grid> {
+    OVER_WATER.binary_search_by_key(&hash, |&(h, _)| h).ok().map(|i| OVER_WATER[i].1)
+}
+
+/// Why a program of [`OVER_WATER`] runs as the title made it, if it does:
+/// always on the half grid (`full` false), as every program no bound is read
+/// for; on the full one where the largest scene fits one dispatch.
+fn water_as_made(grid: Grid, full: bool, screens: bool, scene: Option<(u32, u32)>) -> Option<Bound> {
+    if !full {
+        return Some(Bound::Unread);
+    }
+    (screens && grid.fits_one(scene)).then_some(Bound::Screen)
+}
 
 fn parse_default_on_switch(primary: Option<&str>, alias: Option<&str>) -> bool {
     let raw = primary
@@ -900,6 +1023,8 @@ pub(crate) fn split_plan(hash: &str, output: (u32, u32)) -> Option<SplitPlan> {
 /// decision is cached here: those are still evaluated on every use.
 pub(crate) struct FirstStageFacts {
     grid: Option<Grid>,
+    /// Its grid if it is one of [`OVER_WATER`].
+    water: Option<Grid>,
     extra_hash: Option<&'static str>,
     pub(crate) stores: bool,
     pub(crate) after_compute: Option<crate::barriers::Wait>,
@@ -927,6 +1052,7 @@ impl FirstStageFacts {
         };
         Self {
             grid,
+            water: water_grid(hash),
             extra_hash,
             stores,
             after_compute: crate::barriers::Wait::after_compute(hash),
@@ -940,8 +1066,40 @@ impl FirstStageFacts {
         }
     }
 
+    /// Why this program's dispatch runs as the title made it ([`Bound`]), if it does: its own bound, or, with
+    /// [`split_as_made`], a scene too small for its tiles to pass one dispatch. Only while the title's upscaler answer
+    /// is ours: only then is every scene size told ([`note_scene`]).
+    pub(crate) fn as_made(&self) -> Option<Bound> {
+        if let Some(grid) = self.water {
+            let full = WATER_ON_FULL_GRID.load(std::sync::atomic::Ordering::Relaxed);
+            return water_as_made(grid, full, full && crate::dlss::answers(), SCENE.get());
+        }
+        if self.bound.is_some() {
+            return self.bound;
+        }
+        if !split_as_made() {
+            return None;
+        }
+        let made = self.as_made_at(crate::dlss::answers(), SCENE.get());
+        if made.is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    largest_scene = ?SCENE.get(),
+                    "indirect: a screen tile dispatch runs as made (XIAOHU_SPLIT_AS_MADE; said once)"
+                );
+            });
+        }
+        made
+    }
+
+    /// [`Self::as_made`] with the switch and the largest scene given.
+    fn as_made_at(&self, screens: bool, scene: Option<(u32, u32)>) -> Option<Bound> {
+        self.bound.or_else(|| self.grid.filter(|grid| screens && grid.fits_one(scene)).map(|_| Bound::Screen))
+    }
+
     pub(crate) fn split_plan(&self, output: (u32, u32)) -> Option<SplitPlan> {
-        let grid = self.grid?;
+        let grid = self.grid.or(self.water)?;
         let no_aliased_count = crate::perf_flags::indirect_separate_count();
         let (plan, avoided) = split_mode().plan_grid_with_flags(grid, output, no_aliased_count);
         if let Some(hash) = self.extra_hash {
@@ -975,11 +1133,7 @@ impl SplitMode {
         if self == Self::Wine || !(1..=5120).contains(&width) || !(1..=2160).contains(&height) {
             return (plan, 0);
         }
-        let groups = match grid {
-            Grid::Content => return (plan, 0),
-            Grid::Tile8 => width.div_ceil(8) * height.div_ceil(8),
-            Grid::FinalGather => width.div_ceil(16) * height.div_ceil(16) * 8,
-        };
+        let Some(groups) = grid.groups((width, height)) else { return (plan, 0) };
         let expected_unconditional = groups.div_ceil(PART).min(capacity);
         // With `XIAOHU_INDIRECT_SEPARATE_COUNT` (default on off NVIDIA), never
         // pass the same buffer+offset as both `pArgumentBuffer` and `pCountBuffer`
@@ -1151,9 +1305,10 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Why a program outside [`OVER`] (and [`OVER_EXTRA`] when enabled) is executed
-/// as made (`None` if split).
+/// as made (`None` if split, or if [`FirstStageFacts::as_made`] says it at each
+/// record: [`OVER_WATER`]).
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if over_grid(hash, over_extra_enabled()).is_some() {
+    if over_grid(hash, over_extra_enabled()).is_some() || water_grid(hash).is_some() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
@@ -1810,6 +1965,72 @@ mod clamp_shader_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_dispatch_runs_as_made_only_where_the_largest_scene_fits() {
+        let made = |hash: &str, on: bool, scene| FirstStageFacts::from_parts(hash, true).as_made_at(on, scene);
+        let tiles = [
+            "1f1fbd86759b3da2", "34992f2b65a789a5", "71883e40620a567a", "b96880482a17f632", "c4183d3cbee28e8e",
+            "cad2edef5ecea3ba", "e4a9f58e3acfcf7b",
+        ];
+        let gathers = ["2dc364df5d3278b8", "940c2635dc1312f4"];
+        for hash in tiles.into_iter().chain(gathers) {
+            assert_eq!(made(hash, true, Some((1920, 1080))), Some(Bound::Screen), "{hash}");
+            assert_eq!(made(hash, false, Some((1920, 1080))), None, "{hash}: the switch is off");
+            assert_eq!(made(hash, true, None), None, "{hash}: no size was told");
+            assert_eq!(made(hash, true, Some((3840, 2160))), None, "{hash}: 4K passes one dispatch");
+            assert_eq!(made(hash, true, Some((u32::MAX, u32::MAX))), None, "{hash}");
+        }
+        // 57,600 tiles of 8, and 115,200 groups of the gather.
+        assert_eq!(made(tiles[0], true, Some((2560, 1440))), Some(Bound::Screen));
+        assert_eq!(made(gathers[0], true, Some((2560, 1440))), None);
+        // The partial last column brings each to 65,536 groups: one more than a dispatch holds.
+        assert_eq!(made("34992f2b65a789a5", true, Some((2041, 2048))), None);
+        assert_eq!(made("2dc364df5d3278b8", true, Some((2033, 1024))), None);
+        // What the screen does not bound stays in parts; what was exempt stays exempt.
+        for hash in ["0ea6fac38d096770", "559d9f0184e15fe3"] {
+            assert_eq!(made(hash, true, Some((640, 360))), None, "{hash}");
+        }
+        assert_eq!(made("3b471c122be79b3e", false, None), Some(Bound::Cpu));
+    }
+
+    #[test]
+    fn the_waters_programs_run_in_parts_only_on_the_full_grid_of_a_large_scene() {
+        assert!(OVER_WATER.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        for &(hash, grid) in OVER_WATER {
+            assert!(over_grid(hash, true).is_none(), "{hash} is split already");
+            assert!(BOUNDED.iter().all(|&(h, _)| h != hash), "{hash} has a bound");
+            // Asked at each record, not kept with the pipeline.
+            assert_eq!(bounded(hash), None, "{hash}");
+            // The half grid: as every program without a bound.
+            for scene in [None, Some((1920, 1080)), Some((3840, 2160))] {
+                assert_eq!(water_as_made(grid, false, false, scene), Some(Bound::Unread), "{hash}");
+            }
+            assert_eq!(water_as_made(grid, true, true, Some((1920, 1080))), Some(Bound::Screen), "{hash}");
+            assert_eq!(water_as_made(grid, true, true, Some((3840, 2160))), None, "{hash}");
+            // A scene nobody told the size of.
+            assert_eq!(water_as_made(grid, true, true, None), None, "{hash}");
+            assert_eq!(water_as_made(grid, true, false, Some((1920, 1080))), None, "{hash}");
+            assert!(FirstStageFacts::from_parts(hash, true).split_plan((3840, 2160)).is_some(), "{hash}");
+        }
+        // 115,200 groups at 2560 x 1440: the surfaces the water's rays hit.
+        assert_eq!(water_as_made(Grid::FinalGather, true, true, Some((2560, 1440))), None);
+    }
+
+    #[test]
+    fn the_largest_scene_only_grows_and_starts_unknown() {
+        let scene = LargestScene::new();
+        assert_eq!(scene.get(), None);
+        scene.note((0, 0));
+        scene.note((-1, 1080));
+        assert_eq!(scene.get(), None);
+        scene.note((1920, 1080));
+        scene.note((1120, 624));
+        assert_eq!(scene.get(), Some((1920, 1080)));
+        // Each side by itself: a portrait scene behind a landscape one.
+        scene.note((1080, 1920));
+        assert_eq!(scene.get(), Some((1920, 1920)));
+    }
 
     #[test]
     fn default_dispatches_record_four_calls() {

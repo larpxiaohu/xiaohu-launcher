@@ -720,7 +720,10 @@ fn virtual_alloc_with(
     // The write-combined heap is committed as the title allocates from it
     // (`xiaohu_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && xiaohu_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
-    if on_demand {
+    // The coherent heaps are committed as they are touched, if asked for
+    // (`xiaohu_gpu::ontouch`).
+    let on_touch = base.is_null() && xiaohu_gpu::ontouch::on_demand(asked_kind, flags, asked_protect, size);
+    if on_demand || on_touch {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
@@ -859,6 +862,15 @@ fn virtual_alloc_with(
     if on_demand {
         xiaohu_gpu::wcdemand::reserved(at as usize, size, protect);
     }
+    if on_touch && !xiaohu_gpu::ontouch::reserved(at as usize, size, protect) {
+        // Not followed there: committed whole, as the title asked.
+        // SAFETY: the reservation just made.
+        let done = unsafe { VirtualAlloc(at, size, MEM_COMMIT, protect) };
+        if done.is_null() {
+            tracing::error!(size, error = %std::io::Error::last_os_error(), "XMemVirtualAlloc: a heap could not be committed");
+            return std::ptr::null_mut();
+        }
+    }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE != 0 {
@@ -871,7 +883,7 @@ fn virtual_alloc_with(
             if !physical.reports_placeholders {
                 physical.reports_placeholders = allocation_region(start).as_ref().is_some_and(is_placeholder);
             }
-            physical.reservations.insert(start, size);
+            physical.insert_reservation(start, size);
             physical.placeholders.one(start, size);
         }
     }
@@ -898,6 +910,9 @@ pub extern "system" fn XMemVirtualQuery(
     out: *mut BasicInformation,
 ) -> BOOL {
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    // To the title a heap it committed is committed, whether its pages wait
+    // for their first touch here or not.
+    xiaohu_gpu::ontouch::ensure(address as usize, 1);
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
     unsafe {
@@ -1057,7 +1072,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
+            let free = || {
+                physical().release_reservation(address as usize, || VirtualFree(address, 0, MEM_RELEASE) != 0)
+            };
             if tracking() {
                 release_reservation(address as usize, free);
             } else {
@@ -1379,6 +1396,21 @@ impl Placeholders {
 }
 
 impl Physical {
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        if let Some(end) = base.checked_add(size) {
+            forget_allocations(&mut self.reservations, base, end);
+            self.reservations.insert(base, size);
+        }
+    }
+
+    fn release_reservation(&mut self, base: usize, release: impl FnOnce() -> bool) -> bool {
+        let released = release();
+        if released {
+            self.reservations.remove(&base);
+        }
+        released
+    }
+
     /// A release may cover just one piece of a reservation split by a
     /// mapping or private commit. Keep both surviving pieces usable.
     fn forget_range(&mut self, base: usize, len: usize) {
@@ -3943,6 +3975,38 @@ mod tests {
         });
         assert_eq!(total, Some(0), "nothing of another allocation is counted");
         assert!(reservations.is_empty(), "the stale reservation is forgotten");
+    }
+
+    #[test]
+    fn reused_physical_reservation_prunes_overlaps_and_keeps_neighbors() {
+        let mut physical = Physical::default();
+        for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
+            physical.insert_reservation(base * PAGE, pages * PAGE);
+        }
+        physical.insert_reservation(3 * PAGE, 5 * PAGE);
+        assert_eq!(physical.reservations.len(), 3);
+        assert_eq!(physical.wanted(PAGE), Some(0));
+        assert_eq!(physical.wanted(2 * PAGE), None);
+        assert_eq!(physical.wanted(7 * PAGE), Some(4));
+        assert_eq!(physical.wanted(8 * PAGE), None);
+        assert_eq!(physical.wanted(9 * PAGE), Some(0));
+        physical.insert_reservation(3 * PAGE, PAGE);
+        assert_eq!(physical.wanted(4 * PAGE), None);
+    }
+
+    #[test]
+    fn only_successful_physical_reservation_release_forgets_the_range() {
+        let mut physical = Physical::default();
+        physical.insert_reservation(PAGE, 2 * PAGE);
+        physical.insert_reservation(3 * PAGE, PAGE);
+        physical.release_reservation(PAGE, || false);
+        assert_eq!(physical.wanted(2 * PAGE), Some(1));
+        physical.release_reservation(PAGE, || true);
+        assert_eq!(physical.wanted(PAGE), None);
+        assert_eq!(physical.wanted(3 * PAGE), Some(0));
+        physical.insert_reservation(PAGE, PAGE);
+        assert_eq!(physical.wanted(PAGE), Some(0));
+        assert_eq!(physical.wanted(2 * PAGE), None);
     }
 
     /// A reservation the title releases is counted until then and forgotten

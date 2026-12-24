@@ -132,7 +132,7 @@ function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
         $Settings[$k] = $More[$k]
     }
     foreach ($k in $Menu.Keys) {
-        if ($k -like 'VICTORY_MENU_*') { continue }
+        if ($k -like 'VICTORY_MENU_*' -or $k -like 'XIAOHU_TEST_*' -or $k -like 'VICTORY_TEST_*') { continue }  # test switches: process environment only
         if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $Settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
         if ($Menu[$k]) { $Settings[$k] = $Menu[$k] } else { $Settings.Remove($k) }
     }
@@ -410,6 +410,22 @@ function Merge-AmdGlassLeaveOut([hashtable]$Settings, [bool]$AmdCard, [string]$E
         if (-not ($xParts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
             $Settings['XIAOHU_LEAVE_OUT'] = ($xParts + 'cad3ecfdcdcf2a7d') -join ','
         }
+    }
+}
+# Repairs two saved Upscaler choices after Join-Settings; every other start keeps what it had:
+# - Default, DLSS or XeSS writes an empty VICTORY_PC_FSR=, which also took away the VICTORY_PC_FSR=1 of cards that
+#   upscale with PC FSR (AMD, Intel): the start then ran with the upscaler off and no frame generation.
+# - XeSS (VICTORY_UPSCALER=xess) lost to VICTORY_MENU_DLSS / VICTORY_PC_FSR inside victory.exe.
+# Upscaler = Off ($Dlss 'off', also set for cards without DLSS) and an XIAOHU_UPSCALER set by hand are left alone.
+function Resolve-UpscalerSettings([hashtable]$Settings, [hashtable]$More, [bool]$PcFsr, [string]$Dlss, [string]$EnvUpscaler = '') {
+    if ($Dlss -eq 'off') { return }
+    $byHand = "$($Settings['XIAOHU_UPSCALER'])".Trim()
+    if (-not $byHand) { $byHand = "$EnvUpscaler".Trim() }
+    $named = if ($byHand) { $byHand } else { "$($Settings['VICTORY_UPSCALER'])".Trim() }
+    if ($named -in 'off', '0') { return }
+    if (-not $byHand -and $named -in 'xess', '3') { $Settings['XIAOHU_UPSCALER'] = 'xess' }
+    if ($PcFsr -and -not $Settings.ContainsKey('VICTORY_PC_FSR') -and -not ($More -and $More.ContainsKey('VICTORY_PC_FSR'))) {
+        $Settings['VICTORY_PC_FSR'] = '1'
     }
 }
 # End of Format-RestartArgs.
@@ -889,8 +905,8 @@ $xessDir = if ($env:XIAOHU_XESS_PATH) { $env:XIAOHU_XESS_PATH } elseif ($env:VIC
 $hasIntelXess = $intelCard -and (Test-Path -LiteralPath (Join-Path $xessDir 'libxess.dll') -PathType Leaf)
 $amdCard = $checks -and (Test-AmdCard $gpuName)
 $amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
-if ($intelCard) {
-    # NVIDIA Reflex is NVIDIA-only; never leave default Reflex boost wired on Intel cards.
+if ($intelCard -or $amdCard) {
+    # NVIDIA Reflex is NVIDIA-only; never leave default Reflex boost wired on AMD or Intel cards.
     $settings.Remove('VICTORY_REFLEX_BOOST')
 }
 $vfgDir = if ($checks) { Get-VfgDir $repo } elseif ($env:VICTORY_VFG_RUNTIME) { $env:VICTORY_VFG_RUNTIME } else { Join-Path $repo 'nvidia-sdk\vfg' }
@@ -981,7 +997,7 @@ if ($pcFsr) {
         }
         $settings.Remove('VICTORY_DLSS')
     }
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_upscaler_dx12.dll'))) {
         if ($reportDetails) { $launchReasons += 'AMD FidelityFX PC upscaler DLL missing.' }
         Write-Host "No AMD FidelityFX upscaler DLL in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches it from AMD"
         Write-Host '(about 85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).'
@@ -1000,7 +1016,7 @@ if (-not $pcFsr -and $Dlss -ne 'off') {
         elseif ($env:XIAOHU_DLSS_PATH) { $env:XIAOHU_DLSS_PATH }
         elseif ($env:VICTORY_STREAMLINE_DIR) { $env:VICTORY_STREAMLINE_DIR }
         else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
-    $hasDlss = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path (Join-Path $sl 'sl.interposer.dll')) }
+    $hasDlss = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
     if ($hasDlss) {
         # Absolute: the title is started from the repository's folder, where a relative path is not found.
         $sl = (Resolve-Path -LiteralPath $sl).ProviderPath
@@ -1042,7 +1058,7 @@ if ($effectiveFgType -in 'auto', 'fsr', 'fsr4' -and $fgAsked) {
     # Asked whatever is here: the layer checks the files and the card, and the start's notice (on the picture for
     # its first 30 s, and in this window) reports whether it runs.
     $settings.VICTORY_FSR_FRAMEGEN = if ($effectiveFgType -eq 'fsr4') { '4' } else { '1' }; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    if (-not (Test-Path (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $fx 'amd_fidelityfx_framegeneration_dx12.dll'))) {
         if ($reportDetails) { $launchReasons += 'AMD FSR 3 / FSR 4 frame generation files missing.' }
         Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).'
@@ -1204,6 +1220,7 @@ if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
 }
 $null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
 Join-Settings $settings $menu $More
+Resolve-UpscalerSettings $settings $More ([bool]$pcFsr) $Dlss "$env:XIAOHU_UPSCALER"
 Resolve-ReflexSettings $settings $menu $More
 Clear-ShadowedXiaohuSettings $settings $menu $More ([bool]$FixedStep) $fpsWanted
 # Self-heal stale VICTORY_UPSCALER=off / XIAOHU_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR
@@ -1411,12 +1428,22 @@ if (-not $victory) {
 }
 $xiaohuVer = if ($checks -and (Get-Command Get-XiaohuVersion -ErrorAction SilentlyContinue)) { Get-XiaohuVersion $repo } else { '' }
 $xiaohuBrand = if ($xiaohuVer) { "Xiaohu v$xiaohuVer" } else { 'Xiaohu' }
+if (@(Get-ChildItem -LiteralPath (Join-Path $repo '.xiaohu-update') -Filter 'added.txt' -Recurse -Depth 1 -File -Force -ErrorAction SilentlyContinue).Count) {
+    Write-Host 'The last update was broken off, so files of two versions lie here. Start Xiaohu-Launcher.cmd once: it puts them right.'
+}
 if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
+    # A release brings victory.exe along. Gone from there, it was not left to be built: say what happens to players.
+    if (Test-Path -LiteralPath (Join-Path $repo 'RELEASE\MANIFEST.txt') -PathType Leaf) {
+        Write-Host "The game program is missing: $(Join-Path $repo 'target\release\victory.exe')"
+        Write-Host 'Most often a virus scanner has put it away. Look in its list of quarantined files, restore the file and allow this folder.'
+        Write-Host 'Or the zip was not unpacked whole: unpack it again (right-click it, Extract All), then start again.'
+        exit 1
+    }
     # Not built yet: build here once (prefers crate `victory` if present, else Xiaohu's `xiaohu`).
     if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { Write-Host "No target\$Build\victory.exe, and no cargo to build it with: install Rust (README), then start this again."; exit 1 }
     $pkg = if (Test-Path -LiteralPath (Join-Path $repo 'apps\victory') -PathType Container) { 'victory' } else { 'xiaohu' }
     Write-Host "Building $xiaohuBrand ($pkg, a few minutes the first time) ..."
-    Push-Location $repo
+    Push-Location -LiteralPath $repo
     try {
         if ($Build -eq 'diag') { cargo build --locked --profile diag -p $pkg --features diagnostics }
         else { cargo build --release --locked -p $pkg }
@@ -1425,6 +1452,8 @@ if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
     if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) { Write-Host "The build did not make target\$Build\victory.exe."; exit 1 }
 }
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
+$noRuntime = if ($checks -and (Get-Command Get-MissingRuntimeLine -ErrorAction SilentlyContinue)) { Get-MissingRuntimeLine (Split-Path -Parent $victory) } else { '' }
+if ($noRuntime) { Write-Host $noRuntime; exit 1 }
 # VICTORY_PRELOAD_AUTO=1: whether the shaders need rebuilding before this start, read from the stamps beside the
 # library alone (no card open here).
 function Get-ShaderPreloadNeed([string]$LibDir, [string]$Victory) {
@@ -1535,7 +1564,7 @@ if (-not $settings['XIAOHU_DLSS_PATH'] -and -not $env:XIAOHU_DLSS_PATH) {
         elseif ($checks -and (Get-Command Get-DlssDir -ErrorAction SilentlyContinue)) { Get-DlssDir $repo }
         else { Join-Path $repo 'nvidia-sdk\Streamline\bin\x64' }
     if ($dlssWire -and (Test-Path -LiteralPath $dlssWire -PathType Container)) {
-        $hasDlssWire = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $dlssWire } else { (Test-Path (Join-Path $dlssWire 'nvngx_dlss.dll')) -or (Test-Path (Join-Path $dlssWire 'sl.interposer.dll')) }
+        $hasDlssWire = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $dlssWire } else { (Test-Path -LiteralPath (Join-Path $dlssWire 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $dlssWire 'sl.interposer.dll')) }
         if ($hasDlssWire) { $settings['XIAOHU_DLSS_PATH'] = (Resolve-Path -LiteralPath $dlssWire).ProviderPath }
     }
 }
@@ -1787,7 +1816,7 @@ if ($reportDetails) {
 if ($checkRead) { Write-RunLog "# check: $checkRead" }
 foreach ($line in $checkLines) { Write-RunLog "# check: $line" }
 if ($log) { Write-Host "Log: $log" }
-Push-Location $repo
+Push-Location -LiteralPath $repo
 try {
     $preloadArgs = @('preload')
     if ($settings.VICTORY_PRELOAD_USED -eq '0') { $preloadArgs += '--all' } else { $preloadArgs += '--used' }
@@ -1974,7 +2003,7 @@ $highPerformance = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
 $planMutex = $null
 $ownsPlanMutex = $false
 $restorePlan = $null
-Push-Location $repo
+Push-Location -LiteralPath $repo
 try {
     # Launcher equivalents of perf_flags::env_bool_default_off. Environment or -More.
     if ($checks -and ([string]$env:XIAOHU_WINDOWS_PERF_ADVICE).Trim() -in '1','on','true','yes') {

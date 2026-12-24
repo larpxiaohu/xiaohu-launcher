@@ -80,6 +80,7 @@
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 #include "view_heap_layout.hlsli"
+#include "loop_bounds.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -130,7 +131,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     // 0x98-0xb4: the thread's words.
     uint chunk = (n + 255u) >> 8u;
     uint first = chunk * t;
-    uint end = min(n, first + chunk);
+    uint end = XIAOHU_AT_MOST(min(n, first + chunk), first + 4096u);   // 1,048,576 tiles a list
     bool mine = first < end;                    // vcc
 
     // Pass 1, histogram of byte 2 of the inverted word of B (0xb8-0x11c).

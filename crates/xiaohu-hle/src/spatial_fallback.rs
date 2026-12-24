@@ -197,9 +197,10 @@ unsafe extern "system" fn hook_spatial_init(
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
         // SAFETY: the title's own flag byte in its mapped image, or null.
         let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
+        // Both are bytes to the title; the rest of the registers is left over.
         tracing::info!(
-            headphones,
-            device_changed,
+            headphones = headphones & 0xFF,
+            device_changed = device_changed & 0xFF,
             force_stereo = ?force_stereo,
             "audio: the title set up its spatial output on the default endpoint (no fallback)"
         );

@@ -7,6 +7,8 @@ pub(crate) fn copy(addr: usize, out: &mut [u8]) -> bool {
     if addr == 0 || out.is_empty() || addr.checked_add(out.len()).is_none() {
         return false;
     }
+    // The kernel's read does not fault into the handler that commits it.
+    xiaohu_gpu::ontouch::ensure(addr, out.len());
     let mut done = 0;
     // SAFETY: destination is valid slice `out`; kernel validates `addr`.
     let ok = unsafe {

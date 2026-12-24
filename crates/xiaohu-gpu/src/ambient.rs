@@ -74,6 +74,14 @@
 //!     when `hw_rt()` is true). Stops the RT-off diffuse stand-in from adding
 //!     light on or in a coplanar halo around directly sunlit indoor patches, and
 //!     closes the `title_open` / sky-cell-bleed reflection hole indoors.
+//! - `XIAOHU_AMBIENT_ROOM_NEAR` / `VICTORY_AMBIENT_ROOM_NEAR`:
+//!   - default OFF (`=1` / `on` / `true` enables when `!hw_rt()`, strictly off
+//!     when `hw_rt()` is true). The room's remembered light is that of what is
+//!     near: the sky and the street seen through a window are no part of it.
+//! - `XIAOHU_AMBIENT_SUN_HALO` / `VICTORY_AMBIENT_SUN_HALO`:
+//!   - default OFF (`=1` / `on` / `true` enables when `!hw_rt()`, strictly off
+//!     when `hw_rt()` is true). A patch of sun lights no surface it lies in: no
+//!     soft halo on the floor around it.
 
 use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -372,6 +380,18 @@ pub fn picture_switches() -> Vec<PictureSwitch> {
             forced_by_rt: hw_rt,
         },
         PictureSwitch {
+            name: "ambient_room_near",
+            value: on_off(room_near()),
+            env_keys: ("XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
+            name: "ambient_sun_halo",
+            value: on_off(sun_halo()),
+            env_keys: ("XIAOHU_AMBIENT_SUN_HALO", "VICTORY_AMBIENT_SUN_HALO"),
+            forced_by_rt: hw_rt,
+        },
+        PictureSwitch {
             name: "raymiss_keep",
             value: on_off(raymiss_keep()),
             env_keys: ("XIAOHU_RAYMISS_KEEP", "VICTORY_RAYMISS_KEEP"),
@@ -483,6 +503,74 @@ pub(crate) fn sun_guard() -> bool {
 }
 
 fn sun_guard_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
+    !hw_rt && opt_bool(raw, false)
+}
+
+/// `XIAOHU_AMBIENT_ROOM_NEAR` / `VICTORY_AMBIENT_ROOM_NEAR` (default OFF; `=1` /
+/// `on` / `true` enables when `!hw_rt()`, strictly OFF whenever `hw_rt()` is
+/// true): what the room's remembered light is the mean of.
+///
+/// `mean` takes all 64x36 cells alike, the sky and the street in a window among
+/// them, which the kept light counts up to 20: a window over a tenth of the
+/// picture makes the memory of a room at 0.1 about 1.5. [`room_fix`] then gives
+/// every surface darker than that memory up to 65 % of it, and the indoor
+/// reflections too: the room is milky while a window is in view, and dark again
+/// once it is not. The same number is what a ray's sky light is held against
+/// (`miss_meter`, `reflect_light_indoor`), so the window also hides the leak
+/// those look for. With this on a cell counts by its distance, the sky not at
+/// all, and a sun patch or lamp no more than four times what is usual there;
+/// where nearly nothing is near, the plain mean stays. The ceiling on the
+/// title's own light in `raise` stays that of the plain mean (kept in the
+/// memory's alpha): outdoors that light is the sky's, about three times what
+/// the surfaces send back and far more over dark ones, and a ceiling from the
+/// surfaces alone would darken shaded streets. The cells' own light,
+/// which the surroundings of a point are gathered from, is untouched. A cell of
+/// sky in `sky_map` says nothing of the surfaces beside it, so it is left out
+/// between cells unless there is nothing else.
+pub(crate) fn room_near() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let hw_rt = xiaohu_shader::emit::hw_rt();
+        let on = room_near_from(
+            env_os("XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR").as_deref(),
+            hw_rt,
+        );
+        if !hw_rt {
+            tracing::info!(on, "the room's light without what windows show (XIAOHU_AMBIENT_ROOM_NEAR)");
+        }
+        on
+    })
+}
+
+fn room_near_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
+    !hw_rt && opt_bool(raw, xiaohu_core::menu_defaults::AMBIENT_ROOM_NEAR)
+}
+
+/// `XIAOHU_AMBIENT_SUN_HALO` / `VICTORY_AMBIENT_SUN_HALO` (default OFF; `=1` /
+/// `on` / `true` enables when `!hw_rt()`, strictly OFF whenever `hw_rt()` is
+/// true): the one rule of [`sun_guard`] that is about the halo.
+///
+/// `gather` gives a point the mean of the cells around it by their distance,
+/// whichever way they lie. A patch of sun on a floor so lights the floor beside
+/// it, which it cannot: they are one plane. On the picture that is a soft glow
+/// half a metre wide and more around the patch, and too much light in it. With
+/// this on, a cell far brighter than the room counts for a point only as far as
+/// it stands above the point's own surface; walls and things beside the patch
+/// keep its light. Nothing else changes: the room's memory, and no light is
+/// taken away in `raise`, which is where [`sun_guard`] made squares.
+pub(crate) fn sun_halo() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let hw_rt = xiaohu_shader::emit::hw_rt();
+        let on = sun_halo_from(env_os("XIAOHU_AMBIENT_SUN_HALO", "VICTORY_AMBIENT_SUN_HALO").as_deref(), hw_rt);
+        if !hw_rt {
+            tracing::info!(on, "no halo around patches of sun (XIAOHU_AMBIENT_SUN_HALO)");
+        }
+        on
+    })
+}
+
+fn sun_halo_from(raw: Option<&OsStr>, hw_rt: bool) -> bool {
     !hw_rt && opt_bool(raw, false)
 }
 
@@ -946,6 +1034,10 @@ const SOURCE: &str = r#"
 #define PY 90
 #define POINTS_READY (PX * PY * 3)
 #define POINTS_SKY (POINTS_READY + 1)
+#ifdef AMBIENT_SUN_HALO
+// The mean of a point as it is without that switch, for `sky_map`.
+#define POINTS_PLAIN (POINTS_SKY + CELLS)
+#endif
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
@@ -999,6 +1091,15 @@ void keep(uint3 at : SV_DispatchThreadID) {
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 #endif
 }
+#ifdef AMBIENT_ROOM_NEAR
+// How far a cell is part of the room: by its distance where it was last placed
+// (the kept light is of that frame too), the sky and a cell never placed not at
+// all.
+float near_share(uint i) {
+    float4 at = cells[CELLS + 1 + i];
+    return at.w > 0.0 && at.z > 0.0 && at.z < 999.0 ? 1.0 / (1.0 + at.z * at.z / 64.0) : 0.0;
+}
+#endif
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
@@ -1032,12 +1133,49 @@ void mean() {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
 #endif
+#ifdef AMBIENT_ROOM_NEAR
+    float plain_luma = dot(max(now, 0.0), LUMA);
+    float near_log = 0.0, near_sum = 0.0;
+    // This one thread reads every cell twice more. Eight at a time, so that it
+    // waits for memory 288 times a loop, not 2304.
+    for (uint a = 0; a < CELLS; a += 8) {
+        [unroll]
+        for (uint a8 = 0; a8 < 8; a8++) {
+            float wa = near_share(a + a8);
+            near_log += wa * log2(max(dot(max(cells[a + a8].rgb, 0.0), LUMA), 1e-4));
+            near_sum += wa;
+        }
+    }
+    // From next to nothing near to enough by degrees: `now` is used unheld too.
+    if (near_sum > 4.0) {
+        float usual = max(exp2(near_log / near_sum) * 4.0, 0.05);
+        float3 near_light = 0;
+        for (uint b = 0; b < CELLS; b += 8) {
+            [unroll]
+            for (uint b8 = 0; b8 < 8; b8++) {
+                float3 cb = max(cells[b + b8].rgb, 0.0);
+                near_light += near_share(b + b8) * min(1.0, usual / max(dot(cb, LUMA), 1e-6)) * cb;
+            }
+        }
+        now = lerp(now, near_light / near_sum, smoothstep(4.0, 16.0, near_sum));
+    }
+#endif
 #ifdef AMBIENT_ROOM_FIX
     float was_luma = dot(max(was.rgb, 0.0), LUMA);
     float now_luma = dot(max(now, 0.0), LUMA);
     bool hard_cut = was.a > 0.0 && was_luma > 1.5 && now_luma < 0.35 && was_luma > now_luma * 8.0;
     float rate = now_luma < was_luma ? follow * 0.20 : follow;
+#ifdef AMBIENT_ROOM_NEAR
+    // The plain mean's brightness beside it, held by the same rules: what the
+    // title's own light is bounded by in `raise` (never 0, which says that no
+    // light is kept).
+    bool plain_cut = was.a > 1.5 && plain_luma < 0.35 && was.a > plain_luma * 8.0;
+    float plain_rate = plain_luma < was.a ? follow * 0.20 : follow;
+    float plain_held = (was.a > 0.0 && !plain_cut) ? lerp(was.a, plain_luma, plain_rate) : plain_luma;
+    cells[CELLS] = float4((was.a > 0.0 && !hard_cut) ? lerp(was.rgb, now, rate) : now, max(plain_held, 1e-6));
+#else
     cells[CELLS] = float4((was.a > 0.0 && !hard_cut) ? lerp(was.rgb, now, rate) : now, 1.0);
+#endif
 #elif defined(HOLD)
     float rate = dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
@@ -1066,6 +1204,15 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+#ifdef AMBIENT_SUN_HALO
+// How much of a cell of light `L` in the direction `dir` reaches a surface that
+// faces `n` (AMBIENT_SUN_HALO): all of it, unless it is far brighter than the
+// room and hardly above that surface.
+float above(float3 L, float room, float3 dir, float3 n) {
+    float bright = smoothstep(1.5, 3.0, dot(max(L, 0.0), LUMA) / room);
+    return 1.0 - bright * (1.0 - smoothstep(0.15, 0.45, dot(dir, n)));
+}
+#endif
 #ifdef AMBIENT_FAST
 #ifdef AMBIENT_GATHER_TILE128
 #define TILE_CELLS 128
@@ -1090,7 +1237,11 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     uint2 clamped_at = min(at.xy, uint2(PX - 1, PY - 1));
     int2 p_px = int2((float2(clamped_at) + 0.5) * size / float2(PX, PY));
     float3 p = seen(p_px, size);
-#ifdef AMBIENT_SUN_GUARD
+#ifdef AMBIENT_SUN_HALO
+    float room = max(dot(max(cells[CELLS].rgb, 0.0), LUMA), 0.02);
+    float2 plain = 0;
+#endif
+#if defined(AMBIENT_SUN_GUARD) || defined(AMBIENT_SUN_HALO)
     int2 np = clamp(p_px, int2(1, 1), max(int2(size) - 2, int2(1, 1)));
     float3 pc = seen(np, size);
     float3 nl = seen(np + int2(-1, 0), size), nr = seen(np + int2(1, 0), size);
@@ -1137,6 +1288,9 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
                 float3 dir = d * rsqrt(dd + 0.25 * r2);
 #ifdef AMBIENT_SUN_GUARD
                 w *= 1.0 - saturate(L4.a) * (1.0 - smoothstep(0.15, 0.45, dot(dir, n)));
+#elif defined(AMBIENT_SUN_HALO)
+                plain += w * float2(dot(L, LUMA), 1.0);
+                w *= above(L, room, dir, n);
 #endif
                 whole += w;
                 toward += w * dir;
@@ -1156,6 +1310,9 @@ void gather(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         points[at0] = float4(red / whole - light.r * toward, light.r);
         points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
         points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+#if defined(AMBIENT_SUN_HALO) && defined(INDOOR_LIGHT)
+        points[POINTS_PLAIN + at.y * PX + at.x] = float4(plain.x / max(plain.y, 1e-6), 0.0, 0.0, 0.0);
+#endif
 #if defined(AMBIENT_GUARD) || defined(INDOOR_LIGHT)
         if (at.x == 0 && at.y == 0) points[POINTS_READY].x = 1.0;
 #endif
@@ -1171,7 +1328,11 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 p_px = int2((float2(at.xy) + 0.5) * size / float2(PX, PY));
     float3 p = seen(p_px, size);
-#ifdef AMBIENT_SUN_GUARD
+#ifdef AMBIENT_SUN_HALO
+    float room = max(dot(max(cells[CELLS].rgb, 0.0), LUMA), 0.02);
+    float2 plain = 0;
+#endif
+#if defined(AMBIENT_SUN_GUARD) || defined(AMBIENT_SUN_HALO)
     int2 np = clamp(p_px, int2(1, 1), max(int2(size) - 2, int2(1, 1)));
     float3 pc = seen(np, size);
     float3 nl = seen(np + int2(-1, 0), size), nr = seen(np + int2(1, 0), size);
@@ -1198,6 +1359,9 @@ void gather(uint3 at : SV_DispatchThreadID) {
         float3 dir = d / sqrt(dd + 0.25 * r2);
 #ifdef AMBIENT_SUN_GUARD
         w *= 1.0 - saturate(L4.a) * (1.0 - smoothstep(0.15, 0.45, dot(dir, n)));
+#elif defined(AMBIENT_SUN_HALO)
+        plain += w * float2(dot(L, LUMA), 1.0);
+        w *= above(L, room, dir, n);
 #endif
         whole += w;
         toward += w * dir;
@@ -1213,6 +1377,9 @@ void gather(uint3 at : SV_DispatchThreadID) {
     points[at0] = float4(red / whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green / whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue / whole - light.b * toward, light.b);
+#if defined(AMBIENT_SUN_HALO) && defined(INDOOR_LIGHT)
+    points[POINTS_PLAIN + at.y * PX + at.x] = float4(plain.x / max(plain.y, 1e-6), 0.0, 0.0, 0.0);
+#endif
 #if defined(AMBIENT_GUARD) || defined(INDOOR_LIGHT)
     if (at.x == 0 && at.y == 0) points[POINTS_READY].x = 1.0;
 #endif
@@ -1595,7 +1762,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
 #ifdef AMBIENT_ROOM_FIX
+#ifdef AMBIENT_ROOM_NEAR
+    float top = max(max(dot(found, LUMA), max(mem_l, cells[CELLS].a) * level) * most, 1e-6);
+#else
     float top = max(max(dot(found, LUMA), mem_l * level) * most, 1e-6);
+#endif
 #elif defined(AMBIENT_SUN_GUARD)
     float top = max(max(dot(found, LUMA), dot(max(cells[CELLS].rgb, 0.0), LUMA) * level) * most, 1e-6);
 #else
@@ -1650,10 +1821,17 @@ void sky_map(uint3 at : SV_DispatchThreadID) {
             float3 was = unpack(light[p]);
             was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
             uint2 q = min(uint2((float2(p) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+#ifdef AMBIENT_SUN_HALO
+            // Without the sun patch's light a floor in a room would look lit by the open sky here, and
+            // `reflect_light_indoor` would let the sky's reflection through on it.
+            was_sum += dot(was, LUMA);
+            found_sum += max(points[POINTS_PLAIN + q.y * PX + q.x].x, 0.0);
+#else
             uint at0 = (q.y * PX + q.x) * 3;
             float3 f3 = max(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w), 0.0);
             was_sum += dot(was, LUMA);
             found_sum += dot(f3, LUMA);
+#endif
             cnt += 1.0;
         }
     }
@@ -1665,7 +1843,7 @@ void sky_map(uint3 at : SV_DispatchThreadID) {
         cell_found = found_sum / cnt;
         ratio = clamp(cell_was / max(cell_found, 1e-4), 0.0, 4.0);
     }
-#ifdef AMBIENT_SUN_GUARD
+#if defined(AMBIENT_SUN_GUARD) || defined(AMBIENT_ROOM_NEAR)
     points[POINTS_SKY + at.y * CX + at.x] = float4(ratio, cell_was, cell_found, cnt);
 #else
     points[POINTS_SKY + at.y * CX + at.x] = float4(ratio, cell_was, cell_found, 1.0);
@@ -1755,13 +1933,27 @@ void reflect_light_indoor(uint3 at : SV_DispatchThreadID) {
     float open_sky = smoothstep(0.6, 1.8, cell_was);
     float title_open = smoothstep(1.30, 2.20, diff_ratio) * (1.0 - sky_mismatch) * open_sky;
 #else
+#ifdef AMBIENT_ROOM_NEAR
+    // Between cells that hold a surface only, unless none does (a wire or a
+    // leaf before the sky).
+    float3 surfaces = 0;
+#endif
     for (int sk = 0; sk < 4; sk++) {
         int2 sq = clamp(s0 + int2(sk & 1, sk >> 1), int2(0, 0), int2(CX, CY) - 1);
         float bw = (sk & 1 ? sf.x : 1.0 - sf.x) * (sk >> 1 ? sf.y : 1.0 - sf.y);
         float4 sky_info = points[POINTS_SKY + uint(sq.y * CX + sq.x)];
         diff_ratio += bw * sky_info.x;
         cell_was += bw * sky_info.y;
+#ifdef AMBIENT_ROOM_NEAR
+        if (sky_info.w > 0.0) surfaces += bw * float3(sky_info.xy, 1.0);
+#endif
     }
+#ifdef AMBIENT_ROOM_NEAR
+    if (surfaces.z > 1e-4) {
+        diff_ratio = surfaces.x / surfaces.z;
+        cell_was = surfaces.y / surfaces.z;
+    }
+#endif
     // A pixel whose ray-miss radiance is 14..32x brighter than the title's own
     // diffuse sky irradiance at this cell is sky-occluded even if a very dark
     // indoor corner made diff_ratio noisy (outdoors: 1.4..7.3x, indoors: 50..8500x).
@@ -1851,6 +2043,8 @@ const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 const POINT_BYTES_GUARDED: u64 = (160 * 90 * 3 + 1) * 16;
 const POINT_BYTES_INDOOR: u64 = (160 * 90 * 3 + 1 + CELLS) * 16;
+/// What `AMBIENT_SUN_HALO` adds to [`POINT_BYTES_INDOOR`]: `POINTS_PLAIN`.
+const POINT_BYTES_PLAIN: u64 = 160 * 90 * 16;
 
 fn point_bytes_for(guarded: bool, indoor: bool) -> u64 {
     if indoor {
@@ -1880,6 +2074,8 @@ struct ShaderOpts {
     indoor_light: bool,
     room_fix: bool,
     sun_guard: bool,
+    room_near: bool,
+    sun_halo: bool,
 }
 
 impl ShaderOpts {
@@ -1896,6 +2092,8 @@ impl ShaderOpts {
             indoor_light: indoor_light(),
             room_fix: room_fix(),
             sun_guard: sun_guard(),
+            room_near: room_near(),
+            sun_halo: sun_halo(),
         }
     }
 }
@@ -1931,6 +2129,13 @@ fn shader_source_for(part: &str, opts: ShaderOpts) -> String {
     }
     if opts.sun_guard {
         src.push_str("#define AMBIENT_SUN_GUARD 1\n");
+    }
+    if opts.room_near {
+        src.push_str("#define AMBIENT_ROOM_NEAR 1\n");
+    }
+    // (The guard has the rule in it, with a mask of its own.)
+    if matches!(part, "GATHER" | "SKY_MAP") && opts.sun_halo && !opts.sun_guard {
+        src.push_str("#define AMBIENT_SUN_HALO 1\n");
     }
     src.push_str(SOURCE);
     src
@@ -2080,7 +2285,10 @@ fn make_with(
         reflect_indoor,
         fast: opts.fast,
         cells: made(CELL_BYTES)?,
-        points: made(point_bytes_for(opts.guard, opts.indoor_light))?,
+        points: made(
+            point_bytes_for(opts.guard, opts.indoor_light)
+                + if opts.sun_halo && !opts.sun_guard && opts.indoor_light { POINT_BYTES_PLAIN } else { 0 },
+        )?,
     })
 }
 
@@ -2101,6 +2309,13 @@ fn build() -> Option<Pass> {
     make(&host.device, |bytes| host.uav_buffer(crate::hostmem::Pool::Bind, bytes))
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for the indirect light"))
         .ok()
+}
+
+/// Builds the passes on the calling thread if a stand-in is on
+/// (`crate::upscaler_prewarm::behind_loading`); whether they are there. A
+/// recording thread that needs them meanwhile waits for this build only.
+pub(crate) fn prewarm() -> bool {
+    on() && PASS.get_or_init(build).is_some()
 }
 
 /// Whether the passes are built on a background thread (`XIAOHU_AMBIENT_ASIDE=1`
@@ -2649,7 +2864,7 @@ pub(crate) fn after_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2737,6 +2952,15 @@ mod tests {
         assert!(!sun_guard_from(Some(s("false")), false));
         assert!(!sun_guard_from(None, true));
         assert!(!sun_guard_from(Some(s("1")), true));
+
+        assert_eq!(room_near_from(None, false), xiaohu_core::menu_defaults::AMBIENT_ROOM_NEAR);
+        assert!(!room_near_from(None, true));
+        assert!(room_near_from(Some(s("1")), false));
+        assert!(!room_near_from(Some(s("0")), false));
+        assert!(!room_near_from(Some(s("1")), true));
+        assert!(!sun_halo_from(None, false));
+        assert!(sun_halo_from(Some(s("1")), false));
+        assert!(!sun_halo_from(Some(s("1")), true));
 
         assert!(!rt_shadow_skip_from(None, false));
         assert!(!rt_shadow_skip_from(Some(s("0")), false));
@@ -2869,6 +3093,8 @@ mod tests {
             indoor_light: false,
             room_fix: false,
             sun_guard: false,
+            room_near: false,
+            sun_halo: false,
         };
         let bloom_fix = ShaderOpts {
             fast: true,
@@ -2882,6 +3108,8 @@ mod tests {
             indoor_light: true,
             room_fix: false,
             sun_guard: false,
+            room_near: false,
+            sun_halo: false,
         };
         let launcher_room_fix = ShaderOpts {
             fast: true,
@@ -2895,11 +3123,26 @@ mod tests {
             indoor_light: true,
             room_fix: true,
             sun_guard: false,
+            room_near: false,
+            sun_halo: false,
         };
         let legacy_room_fix = ShaderOpts { room_fix: true, ..legacy };
         let bloom_room_fix = ShaderOpts { room_fix: true, ..bloom_fix };
         let launcher_sun_guard = ShaderOpts { sun_guard: true, ..launcher_room_fix };
         let legacy_sun_guard = ShaderOpts { sun_guard: true, ..legacy };
+        let launcher_room_near = ShaderOpts { room_near: true, ..launcher_room_fix };
+        let legacy_room_near = ShaderOpts { room_near: true, ..legacy };
+        let guard_and_near = ShaderOpts { room_near: true, ..launcher_sun_guard };
+        let launcher_sun_halo = ShaderOpts { sun_halo: true, ..launcher_room_fix };
+        let legacy_sun_halo = ShaderOpts { sun_halo: true, ..legacy };
+        // AMBIENT_SUN_HALO is in `gather` and `sky_map` alone, and in neither where the guard is.
+        for (part, _) in passes {
+            let same = shader_source_for(part, launcher_sun_halo) == shader_source_for(part, launcher_room_fix);
+            assert_eq!(same, !matches!(part, "GATHER" | "SKY_MAP"), "{part} with AMBIENT_SUN_HALO");
+            let both = ShaderOpts { sun_halo: true, ..launcher_sun_guard };
+            assert_eq!(shader_source_for(part, both), shader_source_for(part, launcher_sun_guard), "{part}");
+        }
+        assert!(!shader_source_for("KEEP", launcher_room_fix).contains("#define AMBIENT_ROOM_NEAR"));
         assert!(!shader_source_for("AIR", legacy).contains("#define AMBIENT_ROOM_FIX"));
         assert!(shader_source_for("AIR", launcher_room_fix).contains("#define AMBIENT_ROOM_FIX 1"));
         assert!(!shader_source_for("RAISE", launcher_room_fix).contains("#define AMBIENT_SUN_GUARD"));
@@ -2912,6 +3155,11 @@ mod tests {
             bloom_room_fix,
             launcher_sun_guard,
             legacy_sun_guard,
+            launcher_room_near,
+            legacy_room_near,
+            guard_and_near,
+            launcher_sun_halo,
+            legacy_sun_halo,
         ] {
             for (part, entry) in passes {
                 let src = shader_source_for(part, opts);
@@ -2933,9 +3181,22 @@ mod tests {
             let on = crate::host::compile(&shader_source_for(part, launcher_sun_guard), entry, s!("cs_5_1")).unwrap();
             assert_eq!(off, on, "untouched pass {part} must emit byte-identical DXBC");
         }
+        // AMBIENT_ROOM_NEAR is in `mean`, `raise`, `sky_map` and `reflect_light_indoor` alone.
+        for (part, entry) in passes {
+            if matches!(part, "RAISE" | "SKY_MAP" | "REFLECT_INDOOR") {
+                continue;
+            }
+            let off = crate::host::compile(&shader_source_for(part, launcher_room_fix), entry, s!("cs_5_1")).unwrap();
+            let on = crate::host::compile(&shader_source_for(part, launcher_room_near), entry, s!("cs_5_1")).unwrap();
+            // SAFETY: a literal of the list above.
+            let is_mean = unsafe { entry.as_bytes() } == b"mean";
+            assert_eq!(off == on, !is_mean, "{part} with AMBIENT_ROOM_NEAR");
+        }
         let wide = ShaderOpts { gather_tile128: true, ..bloom_room_fix };
         let src = shader_source_for("GATHER", wide);
         assert!(crate::host::compile(&src, s!("gather"), s!("cs_5_1")).is_ok());
+        let wide_halo = ShaderOpts { sun_halo: true, ..wide };
+        assert!(crate::host::compile(&shader_source_for("GATHER", wide_halo), s!("gather"), s!("cs_5_1")).is_ok());
         let wide_guard = ShaderOpts { sun_guard: true, ..wide };
         assert!(crate::host::compile(&shader_source_for("GATHER", wide_guard), s!("gather"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(NEUTRAL_SOURCE, s!("neutral"), s!("cs_5_1")).is_ok());
@@ -2945,7 +3206,7 @@ mod tests {
         c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
     }
 
-    fn unpack_rgb9e5(v: u32) -> [f32; 3] {
+    pub(crate) fn unpack_rgb9e5(v: u32) -> [f32; 3] {
         let scale = ((v >> 27) as f32 - 24.0).exp2();
         [
             (v & 511) as f32 * scale,
@@ -2954,7 +3215,7 @@ mod tests {
         ]
     }
 
-    fn pack_rgb9e5(c: [f32; 3]) -> u32 {
+    pub(crate) fn pack_rgb9e5(c: [f32; 3]) -> u32 {
         let c = c.map(|v| v.clamp(0.0, 65408.0));
         let top = c[0].max(c[1]).max(c[2]);
         let mut e = (top.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
@@ -2967,13 +3228,13 @@ mod tests {
         m[0] | (m[1] << 9) | (m[2] << 18) | ((e as u32) << 27)
     }
 
-    struct WarpHarness {
-        device: ID3D12Device,
+    pub(crate) struct WarpHarness {
+        pub(crate) device: ID3D12Device,
         queue: ID3D12CommandQueue,
         allocator: ID3D12CommandAllocator,
         fence: ID3D12Fence,
         fence_val: u64,
-        heap: ID3D12DescriptorHeap,
+        pub(crate) heap: ID3D12DescriptorHeap,
         step: u32,
         cpu0: usize,
         gpu0: u64,
@@ -2982,7 +3243,7 @@ mod tests {
     }
 
     impl WarpHarness {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
             use windows::Win32::Graphics::Dxgi::{
                 CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
@@ -3027,7 +3288,7 @@ mod tests {
             D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu0 + (slot * self.step) as usize }
         }
 
-        fn gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        pub(crate) fn gpu(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
             D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu0 + u64::from(slot * self.step) }
         }
 
@@ -3077,7 +3338,7 @@ mod tests {
             .expect("ambient make_with")
         }
 
-        fn make_tex2d(
+        pub(crate) fn make_tex2d(
             &self,
             w: u32,
             h: u32,
@@ -3141,7 +3402,7 @@ mod tests {
             (res.expect("tex3d"), desc)
         }
 
-        fn run_list(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+        pub(crate) fn run_list(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
             use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
             use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
             use windows::core::Interface;
@@ -3222,7 +3483,7 @@ mod tests {
             out
         }
 
-        fn upload_tex<T: Copy>(
+        pub(crate) fn upload_tex<T: Copy>(
             &mut self,
             tex: &ID3D12Resource,
             desc: &D3D12_RESOURCE_DESC,
@@ -3298,7 +3559,7 @@ mod tests {
             });
         }
 
-        fn read_tex<T: Copy + Default>(
+        pub(crate) fn read_tex<T: Copy + Default>(
             &mut self,
             tex: &ID3D12Resource,
             desc: &D3D12_RESOURCE_DESC,
@@ -3377,7 +3638,7 @@ mod tests {
             out
         }
 
-        fn set_srv_2d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+        pub(crate) fn set_srv_2d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
             // SAFETY: valid SRV descriptor creation into our shader-visible heap.
             unsafe {
                 self.device.CreateShaderResourceView(
@@ -3395,7 +3656,7 @@ mod tests {
             }
         }
 
-        fn set_uav_2d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
+        pub(crate) fn set_uav_2d(&self, slot: u32, tex: &ID3D12Resource, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) {
             // SAFETY: valid 2D UAV descriptor creation into our shader-visible heap.
             unsafe {
                 self.device.CreateUnorderedAccessView(
@@ -3467,7 +3728,140 @@ mod tests {
             indoor_light: true,
             room_fix,
             sun_guard,
+            room_near: false,
+            sun_halo: false,
         }
+    }
+
+    fn launcher_opts_near(room_near: bool) -> ShaderOpts {
+        ShaderOpts { room_near, ..launcher_opts(true) }
+    }
+
+    /// A room at 0.1 seen from 2 m, with `bright` light at depth `bright_depth`
+    /// over the right `columns` of 64: the room's memory after one frame, and
+    /// the light `raise` puts on a wall far from it, where the title had none.
+    fn room_with(warp: &mut WarpHarness, bright: f32, bright_depth: f32, columns: u32, room_near: bool) -> (f32, f32) {
+        let at = |i: u32| if i % 64 >= 64 - columns { (bright, bright_depth) } else { (0.1, 0.05) };
+        scene_with(warp, at, 0.0, room_near)
+    }
+
+    /// As [`room_with`], with the light and depth of each of the 64x36 texels
+    /// from `at`, and `title` the light the title's own program left everywhere.
+    fn scene_with(
+        warp: &mut WarpHarness,
+        at: impl Fn(u32) -> (f32, f32),
+        title: f32,
+        room_near: bool,
+    ) -> (f32, f32) {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+        };
+        const W: u32 = 64;
+        const H: u32 = 36;
+        let (depth, depth_desc) =
+            warp.make_tex2d(W, H, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let (radiance, rad_desc) = warp.make_tex2d(W, H, DXGI_FORMAT_R32G32B32A32_FLOAT, uav, state);
+        let (light, light_desc) = warp.make_tex2d(W, H, DXGI_FORMAT_R32_UINT, uav, state);
+        warp.set_srv_2d(0, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_uav_2d(1, &radiance, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        warp.set_uav_2d(2, &light, DXGI_FORMAT_R32_UINT);
+        let depths: Vec<f32> = (0..W * H).map(|i| at(i).1).collect();
+        let lights: Vec<[f32; 4]> = (0..W * H)
+            .map(|i| {
+                let l = at(i).0;
+                [l, l, l, 1.0]
+            })
+            .collect();
+        warp.upload_tex(
+            &depth,
+            &depth_desc,
+            &depths,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        warp.upload_tex(&radiance, &rad_desc, &lights, state, state);
+        let left = pack_rgb9e5([title, title, title]);
+        warp.upload_tex(&light, &light_desc, &vec![left; (W * H) as usize], state, state);
+        let words = default_words(W, H, DEFAULT_AMBIENT_LEVEL);
+        let pass = warp.make_pass(launcher_opts_near(room_near));
+        let heap = warp.heap.clone();
+        let (depth_gpu, rad_gpu, light_gpu) = (warp.gpu(0), warp.gpu(1), warp.gpu(2));
+        warp.run_list(|list| unsafe {
+            list.SetDescriptorHeaps(&[Some(heap)]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, depth_gpu);
+            list.SetComputeRootDescriptorTable(2, rad_gpu);
+            list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+            // The cells were placed by the frame before.
+            for pso in [&pass.place, &pass.keep] {
+                list.SetPipelineState(pso);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
+            }
+            list.SetPipelineState(&pass.mean);
+            list.Dispatch(1, 1, 1);
+            WarpHarness::uav_barrier(list);
+            let (gx, gy, gz) = gather_dispatch(pass.fast);
+            list.SetPipelineState(&pass.gather);
+            list.Dispatch(gx, gy, gz);
+            WarpHarness::uav_barrier(list);
+            list.SetComputeRootDescriptorTable(2, light_gpu);
+            list.SetPipelineState(&pass.raise);
+            list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+            WarpHarness::uav_barrier(list);
+        });
+        let mem = warp.read_buffer_f32x4(&pass.cells, CELLS, 1)[0];
+        let px: Vec<u32> = warp.read_tex(&light, &light_desc, state);
+        (test_luma([mem[0], mem[1], mem[2]]), test_luma(unpack_rgb9e5(px[((H / 2) * W + 4) as usize])))
+    }
+
+    #[test]
+    fn a_window_is_no_part_of_the_rooms_light() {
+        let mut warp = WarpHarness::new();
+        // The sky at 15 over a tenth of the picture (depth 0: no surface).
+        let (mem, wall) = room_with(&mut warp, 15.0, 0.0, 6, false);
+        assert!(mem > 1.0, "all cells alike: the window is most of the memory: {mem}");
+        assert!(wall > 0.5, "and lights every wall: {wall}");
+        let (mem, wall) = room_with(&mut warp, 15.0, 0.0, 6, true);
+        assert!((mem - 0.1).abs() < 0.01, "the room alone: {mem}");
+        assert!((0.05..0.15).contains(&wall), "a wall lit by the room: {wall}");
+        // A sunlit street 50 m off through the same window.
+        let (mem, _) = room_with(&mut warp, 15.0, 0.1 / 50.0, 6, true);
+        assert!(mem < 0.15, "the street hardly counts: {mem}");
+        // A patch of sun in the room itself counts, but does not rule.
+        let (mem, _) = room_with(&mut warp, 10.0, 0.05, 6, true);
+        assert!((0.1..0.25).contains(&mem), "a sun patch: {mem}");
+    }
+
+    #[test]
+    fn the_skys_light_on_shaded_ground_is_not_cut() {
+        let mut warp = WarpHarness::new();
+        // Dark ground in the shade under a strip of sky, which the title lit to
+        // 4.0 by the sky (what it was measured to do outdoors in the shade).
+        for near in [false, true] {
+            let at = |i: u32| if i % 64 >= 58 { (15.0, 0.0) } else { (0.1, 0.05) };
+            let (_, ground) = scene_with(&mut warp, at, 4.0, near);
+            assert!(ground > 3.8, "near={near}: the title's sky light stays: {ground}");
+        }
+    }
+
+    #[test]
+    fn a_room_with_no_window_and_a_picture_of_sky_keep_their_mean() {
+        let mut warp = WarpHarness::new();
+        let (plain, wall) = room_with(&mut warp, 0.1, 0.05, 6, false);
+        let (near, near_wall) = room_with(&mut warp, 0.1, 0.05, 6, true);
+        assert!((plain - near).abs() < 1e-3 && (wall - near_wall).abs() < 1e-3, "{plain} {near} {wall} {near_wall}");
+        // Nothing near at all: the plain mean, not nothing.
+        let (sky, _) = room_with(&mut warp, 3.0, 0.0, 64, true);
+        assert!((sky - 3.0).abs() < 0.05, "{sky}");
+        // Nine near cells of 2304 (they weigh 8.5): part of the way, no step.
+        let at = |i: u32| if i < 9 { (0.1, 0.05) } else { (3.0, 0.0) };
+        let (few, _) = scene_with(&mut warp, at, 0.0, true);
+        assert!((1.5..2.6).contains(&few), "{few}");
     }
 
     #[test]
@@ -4060,8 +4454,10 @@ mod tests {
         }
 
         let words = default_words(W, H, DEFAULT_AMBIENT_LEVEL);
-        let run_case = |warp: &mut WarpHarness, sun_guard: bool, rad_data: &[[f32; 4]]| -> (f32, Vec<u32>) {
-            let pass = warp.make_pass(launcher_opts_with_guard(true, sun_guard));
+        // The room's memory, the light left by `raise`, and the brightness `sky_map` compares the title's light with.
+        let run_opts = |warp: &mut WarpHarness, opts: ShaderOpts, rad_data: &[[f32; 4]]| -> (f32, Vec<u32>, Vec<f32>) {
+            let pass = warp.make_pass(opts);
+            let sky_map = pass.sky_map.as_ref().expect("sky_map pso");
             warp.upload_tex(
                 &radiance,
                 &rad_desc,
@@ -4103,6 +4499,9 @@ mod tests {
                 list.Dispatch(gx, gy, gz);
                 WarpHarness::uav_barrier(list);
                 list.SetComputeRootDescriptorTable(2, light_gpu);
+                list.SetPipelineState(sky_map);
+                list.Dispatch(8, 9, 1);
+                WarpHarness::uav_barrier(list);
                 list.SetPipelineState(&pass.raise);
                 list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
                 WarpHarness::uav_barrier(list);
@@ -4110,10 +4509,16 @@ mod tests {
             let mem = warp.read_buffer_f32x4(&pass.cells, CELLS, 1)[0];
             let mem_luma = test_luma([mem[0], mem[1], mem[2]]);
             let px: Vec<u32> = warp.read_tex(&light, &light_desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            (mem_luma, px)
+            let sky = warp.read_buffer_f32x4(&pass.points, 160 * 90 * 3 + 1, CELLS as usize);
+            (mem_luma, px, sky.iter().map(|cell| cell[2]).collect())
         };
 
         let luma_at = |px: &[u32], x: u32, y: u32| test_luma(unpack_rgb9e5(px[(y * W + x) as usize]));
+
+        let run_case = |warp: &mut WarpHarness, sun_guard: bool, rad_data: &[[f32; 4]]| {
+            let (mem, px, _) = run_opts(warp, launcher_opts_with_guard(true, sun_guard), rad_data);
+            (mem, px)
+        };
 
         // Reference dark room without sunlit patch.
         let (base_mem, base_px) = run_case(&mut warp, false, &rad_dim);
@@ -4135,6 +4540,34 @@ mod tests {
         assert!(off_halo2 > 0.55, "guard off should create strong 2-cell halo: {off_halo2}");
         assert!(off_halo4 > 0.35, "guard off should create 4-cell halo: {off_halo4}");
         assert!(off_halo6 > 0.25, "guard off should create 6-cell halo: {off_halo6}");
+
+        // The rule against the halo alone (XIAOHU_AMBIENT_SUN_HALO): the floor is as even beside
+        // the patch as far from it, the patch gets no more than the floor, the wall behind keeps
+        // its light, and the room's memory stays as it is without it.
+        let halo_opts = ShaderOpts { sun_halo: true, ..launcher_opts(true) };
+        let (halo_mem, halo_px, halo_sky) = run_opts(&mut warp, halo_opts, &rad_patch);
+        assert!((halo_mem - off_mem).abs() < 1e-3, "the memory is not its business: {halo_mem} vs {off_mem}");
+        let off_far = luma_at(&off_px, 10, 25);
+        assert!(off_halo1 - off_far > 0.3, "without it the floor glows beside the patch: {off_halo1} vs {off_far}");
+        let far = luma_at(&halo_px, 10, 25);
+        for x in [16, 18, 20, 21, 22, 32] {
+            let here = luma_at(&halo_px, x, 25);
+            assert!((here - far).abs() < 0.05, "an even floor at {x}: {here} vs {far}");
+        }
+        let (wall, off_wall) = (luma_at(&halo_px, 32, 6), luma_at(&off_px, 32, 6));
+        assert!((wall - off_wall).abs() < 0.1 * off_wall, "the wall keeps its light: {wall} vs {off_wall}");
+        // The test for the open sky sees what it saw without the rule: else the floor of a sunny room would
+        // pass for one outdoors, and the sky's reflection would be let through on it.
+        let (.., off_sky) = run_opts(&mut warp, launcher_opts(true), &rad_patch);
+        for (cell, (now, was)) in halo_sky.iter().zip(&off_sky).enumerate() {
+            assert!((now - was).abs() <= 0.01 * was, "the light found in cell {cell}: {now} vs {was}");
+        }
+        // A room without a patch of sun is lit as before.
+        let (_, plain_px, _) = run_opts(&mut warp, halo_opts, &rad_dim);
+        for (x, y) in [(10, 25), (32, 25), (32, 6)] {
+            let (now, was) = (luma_at(&plain_px, x, y), luma_at(&base_px, x, y));
+            assert!((now - was).abs() < 0.002, "no patch at {x} {y}: {now} vs {was}");
+        }
 
         // Guard ON: zero light added inside sunlit patch, halo gone across all floor cells
         // outside the patch, and room memory unchanged within tight tolerance.
@@ -4300,8 +4733,8 @@ mod tests {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         );
 
-        let run_window_seam = |warp: &mut WarpHarness, sun_guard: bool| -> f32 {
-            let pass = warp.make_pass(launcher_opts_with_guard(true, sun_guard));
+        let run_window_seam = |warp: &mut WarpHarness, opts: ShaderOpts| -> f32 {
+            let pass = warp.make_pass(opts);
             warp.upload_buffer_f32x4(&pass.cells, CELLS, &[[0.08, 0.08, 0.08, 1.0]]);
             let mut pts = vec![[0.0f32; 4]; (160 * 90 * 3) + 1 + CELLS as usize];
             for px in 0..(160 * 90) {
@@ -4347,9 +4780,11 @@ mod tests {
             test_luma([c[0], c[1], c[2]])
         };
 
-        let off_seam = run_window_seam(&mut warp, false);
+        let off_seam = run_window_seam(&mut warp, launcher_opts(true));
         assert!(off_seam > 2.5, "guard off should bleed window sky cell onto adjacent indoor floor: {off_seam}");
-        let on_seam = run_window_seam(&mut warp, true);
+        let on_seam = run_window_seam(&mut warp, launcher_opts_with_guard(true, true));
         assert!(on_seam < 0.15, "guard on must block sky-cell bilinear bleed onto indoor floor: {on_seam}");
+        let near_seam = run_window_seam(&mut warp, launcher_opts_near(true));
+        assert!(near_seam < 0.15, "a sky cell says nothing of the floor beside it: {near_seam}");
     }
 }

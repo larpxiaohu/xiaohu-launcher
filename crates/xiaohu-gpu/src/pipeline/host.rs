@@ -225,6 +225,43 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
     host
 }
 
+/// The cable mesh program (`MSNC_VS_Cable`). The title asks for conservative rasterization in
+/// one of its pipelines, that with pixel program `d42a2d8a9d2c954a`, whose cross-fade between
+/// levels of detail discards pixels by a dither.
+const CABLE_MESH: &str = "38ad582f523fd7cf";
+
+/// Whether a mesh pipeline of mesh program `mesh` is made without the conservative
+/// rasterization the title asks for.
+///
+/// AMD's Windows driver hangs RDNA 3 cards in the cable pipeline's draws: device removal
+/// reports end in them, and with this one flag off, and nothing else changed, the hangs there
+/// stopped. Distant power lines get slightly thinner. Unset, that is done for the cables on
+/// such a card (`rdna3`) alone; `XIAOHU_MESH_CONSERVATIVE` / `VICTORY_MESH_CONSERVATIVE`
+/// (`asked`) keeps what the title asks for everywhere (`1`) or leaves it out of every mesh
+/// pipeline on any card (`0`).
+fn conservative_left_out(asked: Option<bool>, rdna3: bool, mesh: &str) -> bool {
+    asked.map_or_else(|| rdna3 && mesh.eq_ignore_ascii_case(CABLE_MESH), |keep| !keep)
+}
+
+/// The rasterizer state of a mesh pipeline and the state text its blob is named by: with
+/// `leave_out`, conservative rasterization off where `raster` has it on, and the text saying
+/// so, so that the two pipelines never share a blob. Everything else, and a pipeline that does
+/// not ask for it, keeps both as they are.
+fn mesh_raster<'a>(
+    mut raster: D3D12_RASTERIZER_DESC,
+    state: std::borrow::Cow<'a, str>,
+    leave_out: bool,
+) -> (D3D12_RASTERIZER_DESC, std::borrow::Cow<'a, str>, bool) {
+    let changed = leave_out && raster.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+    if changed {
+        raster.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        let mut owned = state.into_owned();
+        owned.push_str(" conservative off");
+        return (raster, std::borrow::Cow::Owned(owned), true);
+    }
+    (raster, state, false)
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -758,8 +795,37 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+/// Programs with a table buffer they read past its end by design, counting on the zeros the
+/// console gives there: the program, the table and its entry. The entry is bound as a view of
+/// its own (as the translation's `slot_views` are), which ends where the title's does, never
+/// named by its bytes' place in the heap view, which does not end there.
+///
+/// PS_GaussianSeparableHorizontalRGBA and PS_GaussianSeparableVerticalRGBA, which blur a
+/// character's make-up: t78 holds pairs of an offset and a weight, 8 bytes each, and the loop
+/// runs over the count in the constants, which may be larger than the pairs there are. The
+/// bytes behind them were taken as weights, and the make-up spread over the whole face.
+///
+/// This is here and not in the translation because the translated code is the same either way
+/// (both forms of the word are read): nothing is translated or compiled again for it.
+const ENDED_VIEWS: [(u64, u8, u32); 2] = [
+    (0xfd67_a8f1_ed9d_bd52, 0, 0),
+    (0x99c7_7b68_6a2d_332c, 0, 0),
+];
+
+/// The [`ENDED_VIEWS`] of `program`, as `slot_views` names them.
+pub(super) fn ended_views(program: u64) -> Option<(u8, u32)> {
+    ENDED_VIEWS.iter().find(|e| e.0 == program).map(|e| (e.1, e.2))
+}
+
 impl Plan {
+    #[cfg(test)]
     pub(crate) fn of(t: &Translated, meta: &super::NativeMeta) -> Plan {
+        Self::with_ended(t, meta, None)
+    }
+
+    /// The plan of `t`, with `ended` among the table entries its translation takes as a view's
+    /// slot alone ([`ended_views`]).
+    pub(crate) fn with_ended(t: &Translated, meta: &super::NativeMeta, ended: Option<(u8, u32)>) -> Plan {
         use xiaohu_shader::RootType;
         use xiaohu_shader::emit::{
             SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLES, USER_GROUP_BASE, USER_MEMORY_BASE,
@@ -842,7 +908,8 @@ impl Plan {
                 halves.dedup();
                 let slot_bits = {
                     let mut bits = Vec::new();
-                    for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != xiaohu_shader::emit::EVERY_ENTRY) {
+                    let views = host.slot_views.iter().chain(&ended);
+                    for v in views.filter(|v| v.0 == slot && v.1 != xiaohu_shader::emit::EVERY_ENTRY) {
                         let at = v.1 as usize / 64;
                         if bits.len() <= at {
                             bits.resize(at + 1, 0u64);
@@ -1159,6 +1226,8 @@ pub(crate) struct StaticDispatchMeta {
     pub(crate) needs_exposure_check: bool,
     pub(crate) window_mask: bool,
     pub(crate) hair_resolve: bool,
+    /// The title's lights, counted for the log (`crate::picturewatch`).
+    pub(crate) lights: Option<crate::picturewatch::Lights>,
 }
 
 impl StaticDispatchMeta {
@@ -1189,6 +1258,10 @@ impl StaticDispatchMeta {
             && stages
                 .iter()
                 .any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7");
+        let lights = stages
+            .iter()
+            .filter(|_| !compute && !mesh)
+            .find_map(|s| crate::picturewatch::Lights::of(s.shader.stage, &s.shader.hash));
         Self {
             is_rt_shadow,
             ambient_role,
@@ -1198,6 +1271,7 @@ impl StaticDispatchMeta {
             needs_exposure_check,
             window_mask,
             hair_resolve,
+            lights,
         }
     }
 }
@@ -1222,6 +1296,44 @@ static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
     [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
 static FIRST_BIND_SERIALIZED: AtomicU64 = AtomicU64::new(0);
 static FIRST_BIND_CONTENDED: AtomicU64 = AtomicU64::new(0);
+/// True while the background `XIAOHU_ENTRY_BINDS` thread is active so its
+/// dummy first `SetPipelineState` calls cannot race a title recording thread
+/// on the same PSO, without leaving first-bind locking on during steady play.
+static ENTRY_BINDS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Keeps [`ENTRY_BINDS_ACTIVE`] raised for the lifetime of the background
+/// `XIAOHU_ENTRY_BINDS` pass.
+pub(super) struct EntryBindsGuard;
+
+impl EntryBindsGuard {
+    pub(super) fn enter() -> Self {
+        ENTRY_BINDS_ACTIVE.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for EntryBindsGuard {
+    fn drop(&mut self) {
+        ENTRY_BINDS_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindLockMode {
+    Off,
+    DuringEntryBinds,
+    Always,
+}
+
+const fn bind_lock_mode_of(explicit: bool, entry_binds: bool) -> BindLockMode {
+    if explicit {
+        BindLockMode::Always
+    } else if entry_binds {
+        BindLockMode::DuringEntryBinds
+    } else {
+        BindLockMode::Off
+    }
+}
 
 fn parse_first_bind_lock(primary: Option<&str>, alias: Option<&str>) -> bool {
     let raw = primary
@@ -1245,6 +1357,23 @@ fn first_bind_lock_enabled() -> bool {
     })
 }
 
+#[inline]
+fn bind_lock_mode() -> BindLockMode {
+    static MODE: OnceLock<BindLockMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        bind_lock_mode_of(first_bind_lock_enabled(), crate::perf_flags::entry_binds())
+    })
+}
+
+#[inline]
+fn first_bind_lock_active() -> bool {
+    match bind_lock_mode() {
+        BindLockMode::Off => false,
+        BindLockMode::Always => true,
+        BindLockMode::DuringEntryBinds => ENTRY_BINDS_ACTIVE.load(Ordering::Acquire),
+    }
+}
+
 fn first_bind_stripe(key: usize) -> usize {
     let mixed = ((key as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     ((mixed >> 58) as usize) & (FIRST_BIND_STRIPES - 1)
@@ -1252,12 +1381,13 @@ fn first_bind_stripe(key: usize) -> usize {
 
 impl FirstBind {
     /// Runs `bind` under the PSO's stripe lock until its first bind completes
-    /// (when `XIAOHU_PSO_FIRST_BIND_LOCK=1`), then locklessly on all subsequent
-    /// binds. When the switch is off, runs `bind` directly without touching
-    /// per-PSO atomic state.
+    /// (when `XIAOHU_PSO_FIRST_BIND_LOCK=1`, or while `XIAOHU_ENTRY_BINDS` is
+    /// actively binding in the background), then locklessly on all subsequent
+    /// binds. When both are off, runs `bind` directly without touching per-PSO
+    /// atomic state.
     #[inline]
     pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        if !first_bind_lock_enabled() || self.0.load(Ordering::Acquire) {
+        if !first_bind_lock_active() || self.0.load(Ordering::Acquire) {
             return bind();
         }
         self.run_slow(key, bind)
@@ -1299,11 +1429,8 @@ impl FirstBind {
     }
 }
 
-/// Runs `bind` under the stripe lock for `key` (when `XIAOHU_PSO_FIRST_BIND_LOCK`
-/// is active), used by off-path pre-warmers that hold a cloned `ID3D12PipelineState`
-/// without a reference to its owning [`HostPipeline`].
-pub(crate) fn serialize_pso_bind<R>(key: usize, bind: impl FnOnce() -> R) -> R {
-    if !first_bind_lock_enabled() {
+fn serialize_pso_bind_if<R>(active: bool, key: usize, bind: impl FnOnce() -> R) -> R {
+    if !active {
         return bind();
     }
     let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
@@ -1316,6 +1443,14 @@ pub(crate) fn serialize_pso_bind<R>(key: usize, bind: impl FnOnce() -> R) -> R {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
     };
     bind()
+}
+
+/// Runs `bind` under the stripe lock for `key` (when `XIAOHU_PSO_FIRST_BIND_LOCK`
+/// is active, or while `XIAOHU_ENTRY_BINDS` is running), used by off-path
+/// pre-warmers that hold a cloned `ID3D12PipelineState` without a reference to
+/// its owning [`HostPipeline`].
+pub(crate) fn serialize_pso_bind<R>(key: usize, bind: impl FnOnce() -> R) -> R {
+    serialize_pso_bind_if(first_bind_lock_active(), key, bind)
 }
 
 /// Emits one INFO line summarizing `XIAOHU_PSO_FIRST_BIND_LOCK` status and
@@ -1552,7 +1687,9 @@ enum Fallback<T> {
 /// stage if `gs`, once more without it (after `retrying`) if the host
 /// refused that. A creation `passed_over` says was passed over, the first
 /// or the one without the geometry stage, is neither tried again nor
-/// refused.
+/// refused. The twin of a creation whose compiler crashed
+/// (`super::blobs::TWIN_LOST`) is not tried without the stage: the host
+/// refused nothing, and its rectangles would be drawn as single triangles.
 fn with_rect_fallback<T>(
     gs: bool,
     mut make: impl FnMut(bool) -> windows::core::Result<T>,
@@ -1564,7 +1701,7 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) && e.code() != super::blobs::TWIN_LOST => {
             retrying();
             (make(false), false)
         }
@@ -1627,6 +1764,66 @@ fn host_is_amd(host: &crate::host::Host) -> bool {
     *IS_AMD.get_or_init(|| host.is_amd())
 }
 
+/// What every pipeline with this stage declares under `XIAOHU_INTEL_SHARED_ROOTS`: the stage's
+/// user-data dwords, then these root SRVs and UAVs.
+struct SharedRoot {
+    words: u32,
+    srvs: &'static [u8],
+    uavs: &'static [u8],
+}
+
+/// The shared root layout of a stage, if all it binds is in it: a program with constant views,
+/// static samplers or promoted views of its own keeps a root signature of its own. The largest
+/// pair takes 56 dwords and compute 49 (`the_largest_root_signatures_stay_within_their_budget`).
+fn shared_root(
+    visibility: D3D12_SHADER_VISIBILITY,
+    host: &xiaohu_shader::emit::HostShader,
+) -> Option<&'static SharedRoot> {
+    use crate::rt::{SLOT_INSTANCES, SLOT_POOL};
+    use xiaohu_shader::emit::{
+        SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES,
+        sites::{SLOT_RT_COUNTS, SLOT_RTAS},
+    };
+    static COMPUTE: SharedRoot = SharedRoot {
+        words: 24,
+        srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, SLOT_MEMORY, 3, SLOT_RTAS, SLOT_RTAS + 1, SLOT_RTAS + 2],
+        uavs: &[SLOT_FAULTS, SLOT_INSTANCES, SLOT_INSTANCES + 1, SLOT_RT_COUNTS, SLOT_POOL],
+    };
+    static VERTEX: SharedRoot =
+        SharedRoot { words: 20, srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3, 0], uavs: &[] };
+    static MESH: SharedRoot =
+        SharedRoot { words: 20, srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES, 2, 3], uavs: &[] };
+    static PIXEL: SharedRoot =
+        SharedRoot { words: 20, srvs: &[SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES], uavs: &[] };
+    let shared = match visibility {
+        D3D12_SHADER_VISIBILITY_ALL => &COMPUTE,
+        D3D12_SHADER_VISIBILITY_VERTEX => &VERTEX,
+        D3D12_SHADER_VISIBILITY_MESH => &MESH,
+        D3D12_SHADER_VISIBILITY_PIXEL => &PIXEL,
+        _ => return None,
+    };
+    let own = !host.root_cbvs.is_empty()
+        || !host.promoted_cbvs.is_empty()
+        || !host.promoted_srvs.is_empty()
+        || !host.static_samplers.is_empty()
+        || host.user_data_dwords() > shared.words
+        || host.root_srvs.iter().any(|s| !shared.srvs.contains(s))
+        || host.root_uavs.iter().any(|s| !shared.uavs.contains(s));
+    (!own).then_some(shared)
+}
+
+/// The shared root layouts of a pipeline's stages: all of them (a compute stage, or a vertex or
+/// mesh stage with a pixel stage) or none.
+fn shared_roots(
+    compute: bool,
+    stages: &[(D3D12_SHADER_VISIBILITY, &xiaohu_shader::emit::HostShader)],
+) -> Option<Vec<&'static SharedRoot>> {
+    if stages.len() != if compute { 1 } else { 2 } {
+        return None;
+    }
+    stages.iter().map(|&(visibility, host)| shared_root(visibility, host)).collect()
+}
+
 fn root_for_stages(
     device: &ID3D12Device,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
@@ -1682,8 +1879,15 @@ fn root_for_stages(
     } else {
         vec![None; stages.len()]
     };
+    let shared = if !is_amd && crate::intelgen::intel_shared_roots() {
+        let hosts: Vec<_> = stages.iter().map(|&(_, vis, _, t)| (vis, &t.host)).collect();
+        shared_roots(compute, &hosts)
+    } else {
+        None
+    };
     for (k, &(_, visibility, _, translated)) in stages.iter().enumerate() {
         let t = &translated.host;
+        let layout = shared.as_ref().map(|s| s[k]);
         // Log only: immediate samplers' secondary bias words (`crate::sampler`).
         crate::sampler::note_immediate(&t.samplers);
         let mut stage_b = StageBindings {
@@ -1695,16 +1899,32 @@ fn root_for_stages(
             root_uavs: Vec::new(),
         };
         let dwords = t.user_data_dwords();
-        if dwords > 0 && stage_b.user_data.is_none() {
-            stage_b.user_data = Some((params.len() as u32, dwords));
-            params.push(user_data_param(dwords, visibility));
+        if (dwords > 0 || layout.is_some()) && stage_b.user_data.is_none() {
+            // (a shared layout keeps the parameter's place where a program has no user data)
+            stage_b.user_data = (dwords > 0).then_some((params.len() as u32, dwords));
+            params.push(user_data_param(layout.map_or(dwords, |l| l.words), visibility));
         }
         for (slots, kind, out) in [
             (&t.root_cbvs, D3D12_ROOT_PARAMETER_TYPE_CBV, &mut stage_b.root_cbvs),
             (&t.root_srvs, D3D12_ROOT_PARAMETER_TYPE_SRV, &mut stage_b.root_srvs),
             (&t.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV, &mut stage_b.root_uavs),
         ] {
-            for &slot in slots {
+            // The views declared: the program's, or all of its shared layout's. What is bound
+            // stays the program's, in its order; the others are never read.
+            let declared: &[u8] = match (layout, kind) {
+                (Some(l), D3D12_ROOT_PARAMETER_TYPE_SRV) => l.srvs,
+                (Some(l), D3D12_ROOT_PARAMETER_TYPE_UAV) => l.uavs,
+                _ => slots,
+            };
+            let first = params.len() as u32;
+            out.extend(slots.iter().enumerate().map(|(i, &slot)| {
+                let at = match layout {
+                    Some(_) => declared.iter().position(|&d| d == slot).unwrap_or(i),
+                    None => i,
+                };
+                (slot, first + at as u32)
+            }));
+            for &slot in declared {
                 let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                 if tabled(kind, slot) {
                     let static_scratch = !uav
@@ -1729,7 +1949,6 @@ fn root_for_stages(
                         OffsetInDescriptorsFromTableStart: 0,
                     });
                     let param_idx = params.len();
-                    out.push((slot, param_idx as u32));
                     range_fixups.push((param_idx, range_idx));
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -1743,7 +1962,6 @@ fn root_for_stages(
                     });
                     continue;
                 }
-                out.push((slot, params.len() as u32));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: kind,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -2698,7 +2916,22 @@ impl HostPipeline {
         } else {
             std::borrow::Cow::Borrowed(g.describe_str())
         };
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+            let asked = *ASKED.get_or_init(|| {
+                xiaohu_core::switch::asked_either(
+                    "XIAOHU_MESH_CONSERVATIVE",
+                    "VICTORY_MESH_CONSERVATIVE",
+                )
+            });
+            let leave_out = conservative_left_out(asked, crate::host::is_windows_rdna3(), &ms.hash);
+            let (raster, state, changed) = mesh_raster(g.rasterizer, state, leave_out);
+            if changed {
+                tracing::info!(
+                    ?shaders,
+                    "host mesh pipeline: made without conservative rasterization (XIAOHU_MESH_CONSERVATIVE=1 keeps it)"
+                );
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let (c0, c1) = (code(0), code(1));
             let blob_key = super::blobs::finish_name_key(blob_prefix, &state);
@@ -2714,7 +2947,7 @@ impl HostPipeline {
                 }
                 (existing.0.clone(), Some(existing))
             } else {
-                let pso = match mesh_pipeline(host, &root, c0, c1, g, sample_mask, depth_bounds, blob_key, slot_slice) {
+                let pso = match mesh_pipeline(host, &root, c0, c1, g, raster, sample_mask, depth_bounds, blob_key, slot_slice) {
                     Ok(pso) => pso,
                     // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                     Err(_) if super::blobs::passed_over() => {
@@ -3174,13 +3407,15 @@ fn graphics_depth_bounds_pipeline(
 /// The stream names a triangle topology, which D3D12 does not need for a
 /// mesh shader but the debug layer wants to agree with the shader (1323).
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
-/// refuses others).
+/// refuses others). `raster` stands for the state's own ([`mesh_raster`]).
+#[allow(clippy::too_many_arguments)]
 fn mesh_pipeline(
     host: &crate::host::Host,
     root: &ID3D12RootSignature,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    raster: D3D12_RASTERIZER_DESC,
     sample_mask: u32,
     depth_bounds: bool,
     blob_key: [u8; 16],
@@ -3209,7 +3444,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -3228,7 +3463,7 @@ fn mesh_pipeline(
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
-            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
+            raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
@@ -3464,8 +3699,22 @@ fn track_pipeline_call<T>(
         xiaohu_core::logging::flush_pipeline_breadcrumb();
     }
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
-    let _igc = (!cached_blob).then(crate::intelgen::igc_lock).flatten();
-    let _blob = cached_blob.then(crate::intelgen::blob_load_lock).flatten();
+    // Never both locks. Which one a load from a blob takes changes once, when
+    // the start's pipelines are made.
+    let one_call = cached_blob && super::make::first_start::one_driver_call();
+    let _igc = (!cached_blob || one_call).then(crate::intelgen::igc_lock).flatten();
+    let _blob = (cached_blob && !one_call).then(crate::intelgen::blob_load_lock).flatten();
+    // After Intel's lock: what waits for it is not in the compiler yet.
+    let compiling = if cached_blob {
+        None
+    } else {
+        match super::make::crash_journal::ask(shaders) {
+            super::make::crash_journal::Asked::Go(compiling) => compiling,
+            super::make::crash_journal::Asked::LeftOut => {
+                return Err(windows::core::Error::from(super::blobs::TWIN_LOST));
+            }
+        }
+    };
     let child_trace = super::make::preload_process::child_active() && pipeline_trace_enabled();
     if child_trace {
         tracing::info!(pid = std::process::id(), tid, pipeline_kind, cached_blob,
@@ -3473,6 +3722,11 @@ fn track_pipeline_call<T>(
     }
     let guard = IN_FLIGHT.enter(tid, InFlightKind::Pipeline, shaders, started);
     let result = f();
+    if let Some(compiling) = compiling
+        && result.as_ref().is_err_and(device_gone)
+    {
+        compiling.lost();
+    }
     if child_trace {
         tracing::info!(pid = std::process::id(), tid, pipeline_kind,
             hr = result.as_ref().err().map_or(0, |e| e.code().0),
@@ -3493,6 +3747,13 @@ fn track_pipeline_call<T>(
         IN_FLIGHT.note_created();
     }
     result
+}
+
+/// Whether a creation failed because the device is gone, whatever it says.
+fn device_gone(error: &windows::core::Error) -> bool {
+    super::blobs::device_lost(error.code())
+        // SAFETY: a plain query.
+        || host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
 }
 
 /// Records the active shaders in [`IN_FLIGHT`] across a D3D12
@@ -3562,28 +3823,74 @@ pub(super) fn log_oom_refused_summary() {
     }
 }
 
-/// Retries a D3D12 `Create*PipelineState` call once after a 20 ms sleep when
-/// the driver returns `E_OUTOFMEMORY` (`0x8007000E`). When `cached` is true
-/// and the retry still fails with `E_OUTOFMEMORY`, returns the error so
+/// What all the longer waits of [`oom_waits`] may take in a run. A PC that
+/// stays out of memory waits no more after it.
+static OOM_PATIENCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(30_000);
+
+/// The pauses, in ms, before each new try of a creation that ran out of
+/// memory. A pipeline given up is given up for the run, and what is drawn
+/// with it stays missing, while the memory comes back as soon as the other
+/// compilers finish: a worker nobody waits for gives that seconds
+/// ([`oom_pause`]).
+fn oom_waits(patience_ms: u64) -> &'static [u64] {
+    const LONG: &[u64] = &[20, 250, 1000, 2000];
+    if patience_ms >= LONG.iter().sum::<u64>() { LONG } else { &LONG[..1] }
+}
+
+/// One pause of `ms` by `sleep`, in steps of 20 ms, ended after the first step
+/// a thread of the title is `held_up` by the creation at: a frame stands 80 ms
+/// for all the pauses of a creation, not seconds. How long it was.
+fn oom_pause(ms: u64, held_up: impl Fn() -> bool, mut sleep: impl FnMut(u64)) -> u64 {
+    let mut slept = 0;
+    while slept < ms && (slept == 0 || !held_up()) {
+        let step = (ms - slept).min(20);
+        sleep(step);
+        slept += step;
+    }
+    slept
+}
+
+/// Tries a D3D12 `Create*PipelineState` call again when the driver returns
+/// `E_OUTOFMEMORY` (`0x8007000E`), after each pause of [`oom_waits`]. When
+/// `cached` is true and the last try still fails with it, returns the error so
 /// `super::blobs::pipeline` drops the cached blob and retries without one.
 fn create_pso_with_oom_retry(
     cached: bool,
-    mut create: impl FnMut() -> windows::core::Result<ID3D12PipelineState>,
+    create: impl FnMut() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    match create() {
-        Ok(pso) => Ok(pso),
-        Err(e) if e.code().0 == E_OUTOFMEMORY_HR => {
-            let retries = PSO_OOM_RETRY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            tracing::warn!(
-                retries,
-                cached,
-                "host pipeline: Create*PipelineState returned E_OUTOFMEMORY, sleeping 20 ms and retrying"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            create()
+    use std::sync::atomic::Ordering::Relaxed;
+    let waits = oom_waits(OOM_PATIENCE_MS.load(Relaxed));
+    retry_on_oom(waits, create, |ms| {
+        let retries = PSO_OOM_RETRY.fetch_add(1, Relaxed) + 1;
+        tracing::warn!(
+            retries,
+            cached,
+            ms,
+            "host pipeline: Create*PipelineState returned E_OUTOFMEMORY, sleeping and retrying"
+        );
+        crate::heaps::give_back_kept_uploads(0);
+        let slept = oom_pause(ms, super::make::holds_up_the_title, |ms| {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        });
+        let _ = OOM_PATIENCE_MS.fetch_update(Relaxed, Relaxed, |left| Some(left.saturating_sub(slept)));
+    })
+}
+
+/// `create`, and again after each of `waits` while it fails for want of memory.
+fn retry_on_oom<T>(
+    waits: &[u64],
+    mut create: impl FnMut() -> windows::core::Result<T>,
+    mut pause: impl FnMut(u64),
+) -> windows::core::Result<T> {
+    let mut made = create();
+    for &ms in waits {
+        if !made.as_ref().is_err_and(|e| e.code().0 == E_OUTOFMEMORY_HR) {
+            break;
         }
-        Err(e) => Err(e),
+        pause(ms);
+        made = create();
     }
+    made
 }
 
 /// The bytes of shader code (none for an absent stage), zero-copy.
@@ -4229,6 +4536,57 @@ mod host_blend_tests {
     }
 
     #[test]
+    fn the_cables_lose_conservative_raster_on_rdna3_alone() {
+        use super::conservative_left_out;
+        const CABLE: &str = "38ad582f523fd7cf";
+        const OTHER: &str = "8f690b0f5dbbce02";
+        assert!(conservative_left_out(None, true, CABLE));
+        assert!(!conservative_left_out(None, false, CABLE));
+        assert!(!conservative_left_out(None, true, OTHER));
+        for rdna3 in [false, true] {
+            for mesh in [CABLE, OTHER] {
+                assert!(!conservative_left_out(Some(true), rdna3, mesh));
+                assert!(conservative_left_out(Some(false), rdna3, mesh));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_pipeline_without_conservative_raster_has_a_blob_of_its_own() {
+        use std::borrow::Cow;
+        use super::mesh_raster;
+        let mut g = super::GraphicsState::default();
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        g.rasterizer.DepthBias = 7;
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        let asked = g.describe();
+        let name = |state: &str| {
+            super::super::blobs::name("mesh triangles", b"root", &[b"ms", b"ps"], state)
+        };
+
+        let (kept, state, changed) = mesh_raster(g.rasterizer, Cow::Borrowed(asked.as_str()), false);
+        assert_eq!(kept.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON);
+        assert_eq!((state.as_ref(), changed), (asked.as_str(), false));
+
+        let (off, state, changed) = mesh_raster(g.rasterizer, Cow::Borrowed(asked.as_str()), true);
+        assert!(changed);
+        assert_eq!(off.ConservativeRaster, D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+        assert_ne!(name(&state), name(&asked));
+        // Nothing else of the rasterizer state moves.
+        let back = D3D12_RASTERIZER_DESC {
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON,
+            ..off
+        };
+        assert_eq!(back, g.rasterizer);
+
+        // A pipeline that never asked for it keeps its state and its blob.
+        g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+        let plain = g.describe();
+        let (same, state, changed) = mesh_raster(g.rasterizer, Cow::Borrowed(plain.as_str()), true);
+        assert_eq!((same, state.as_ref(), changed), (g.rasterizer, plain.as_str(), false));
+    }
+
+    #[test]
     fn d16_s8_depth_bias_scales_by_256_in_either_subobject_order() {
         #[repr(C)]
         struct RasterSub {
@@ -4513,6 +4871,38 @@ mod replacement_fallback_tests {
         assert!(apply_lean_root_fallback(&mut mixed, &mut mixed_leans, true));
         assert_eq!(mixed_leans, vec![true, true]);
         assert_eq!(mixed[1].3.code.resident().unwrap().to_vec(), vec![21]);
+    }
+
+    #[test]
+    fn an_ended_view_is_a_slot_of_its_own_in_the_plan() {
+        let table = |kind, table_offset_dwords| xiaohu_shader::UsedResource {
+            kind,
+            root: xiaohu_shader::RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 8,
+            slot: 0,
+        };
+        let meta = super::super::NativeMeta {
+            used: vec![table(xiaohu_shader::ResourceType::Srv, 0), table(xiaohu_shader::ResourceType::Cbv, 16)],
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        };
+        let t = translated(HwStage::Ps, vec![1], false);
+        let plain = Plan::of(&t, &meta);
+        assert!(!plain.tables[0].has_slot_views);
+        // PS_GaussianSeparableHorizontalRGBA: its weights are entry 0 of table 0.
+        let ended = ended_views(0xfd67_a8f1_ed9d_bd52);
+        assert_eq!(ended, Some((0, 0)));
+        let plan = Plan::with_ended(&t, &meta, ended);
+        assert!(plan.tables[0].has_slot_views && !plan.tables[0].every_slot);
+        assert_eq!(plan.tables[0].slot_and_named_mask0, 1);
+        assert_eq!(plan.tables[0].slot_bits, [1]);
+        assert_eq!(ended_views(0xfd67_a8f1_ed9d_bd53), None);
     }
 
     #[test]

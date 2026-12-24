@@ -52,6 +52,11 @@ impl LatencyStats {
         self.count.load(Relaxed)
     }
 
+    /// All the time recorded so far, in nanoseconds.
+    pub(crate) fn sum_ns(&self) -> u64 {
+        self.sum_ns.load(Relaxed)
+    }
+
     pub(crate) fn snapshot(&self) -> LatencySummary {
         let count = self.count.load(Relaxed);
         if count == 0 {

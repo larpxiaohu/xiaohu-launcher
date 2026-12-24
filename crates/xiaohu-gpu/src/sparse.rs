@@ -237,6 +237,22 @@ fn resolve_watermark_idle_us(
     }
 }
 
+/// Geometry was tile-mapped on a card large enough for whole buffers
+/// ([`geometry_whole`]): Windows gives the game less than the card has.
+static TILED_BY_BUDGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The card's size the idle timeout goes by, in MiB. With `by_budget`
+/// ([`TILED_BY_BUDGET`]) at most what Windows gives now: by the whole card's
+/// size a chunk of released geometry would stand for one to five minutes, and
+/// streamed textures be thrown out for it, as for the whole buffers.
+#[inline]
+fn idle_vram_mb(card_mb: Option<u64>, live_budget: Option<u64>, by_budget: bool) -> Option<u64> {
+    match live_budget {
+        Some(budget) if by_budget && budget > 0 => card_mb.map(|mb| mb.min(budget >> 20)),
+        _ => card_mb,
+    }
+}
+
 /// How long a mapped chunk stands with no user before it is unmapped, in
 /// microseconds. Overridable via `VICTORY_SPARSE_IDLE_MS` /
 /// `XIAOHU_SPARSE_IDLE_MS`; adapts to live DXGI VRAM headroom on `<= 10 GiB`
@@ -253,13 +269,15 @@ fn idle_us(host: &crate::host::Host) -> u64 {
         // Lock-free fast path under XIAOHU_VRAM_WATERMARKS: skip cardmem::figures() lock.
         return resolve_watermark_idle_us(None, u64::MAX, trim_pressure, low_reserve);
     }
-    let gib = cfg.vram_mb.map_or(0, |mb| (mb + 512) / 1024);
+    let live_budget = crate::cardmem::last_used_and_budget().map(|(_, budget)| budget);
+    let vram_mb = idle_vram_mb(cfg.vram_mb, live_budget, TILED_BY_BUDGET.load(Ordering::Relaxed));
+    let gib = vram_mb.map_or(0, |mb| (mb + 512) / 1024);
     let usage_and_budget = if gib <= 10 || cfg.card12 {
         crate::cardmem::figures().map(|f| (f.used, f.budget))
     } else {
         None
     };
-    resolve_idle_us_for_profile(None, cfg.vram_mb, usage_and_budget, cfg.card12)
+    resolve_idle_us_for_profile(None, vram_mb, usage_and_budget, cfg.card12)
 }
 
 /// Maximum number of idle chunks unmapped per [`send`] submission.
@@ -440,6 +458,11 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
+/// Buffers of `class` made whole since the start.
+pub(crate) fn made_whole(class: Class) -> u64 {
+    WHOLE[class as usize].load(Ordering::Relaxed)
+}
+
 /// Round a non-empty byte width up to whole chunks without overflowing.
 fn round_up_to_chunk(size: u64, chunk: u64) -> Option<u64> {
     if chunk == 0 {
@@ -535,6 +558,37 @@ fn geometry_whole_fits_for_profile(
     geometry_whole_fits(effective, physical_ram)
 }
 
+/// Whether the budget Windows gives this process now (`None` or 0: not known)
+/// is under what a whole geometry buffer needs. A card of 16 GB can be given
+/// 11 GB because other programs hold the rest: whole buffers, of which none is
+/// given back once made, then stand for hundreds of megabytes no piece uses
+/// while the streamed textures are thrown out for them.
+#[inline]
+fn budget_too_small_for_whole(live_budget: Option<u64>) -> bool {
+    live_budget.is_some_and(|b| b > 0 && b < GEOMETRY_WHOLE_VRAM)
+}
+
+/// What `XIAOHU_GEOMETRY_WHOLE` (alias `VICTORY_GEOMETRY_WHOLE`) says: `1`
+/// whole buffers by the card's size alone, `0` never whole, unset: by the live
+/// budget too, on an NVIDIA card ([`geometry_whole`]).
+fn geometry_whole_asked() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| xiaohu_core::switch::asked_either("XIAOHU_GEOMETRY_WHOLE", "VICTORY_GEOMETRY_WHOLE"))
+}
+
+/// Whether the geometry buffer about to be made is made whole. `fits`: the
+/// card's size and the PC's memory allow it
+/// ([`geometry_whole_fits_for_profile`]). `by_budget`: the live budget counts
+/// too when nothing is asked. Decided for each buffer as it is made, so those
+/// made after the budget fell are tile-mapped beside whole earlier ones.
+#[inline]
+fn geometry_whole(fits: bool, live_budget: Option<u64>, by_budget: bool, asked: Option<bool>) -> bool {
+    match asked {
+        Some(whole) => whole && fits,
+        None => fits && !(by_budget && budget_too_small_for_whole(live_budget)),
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -559,7 +613,12 @@ impl Sparse {
         } else {
             (0, 0, None, false)
         };
-        if class == Class::Geometry && geometry_whole_fits_for_profile(vram, ram, asked, card12) {
+        let fits = class == Class::Geometry && geometry_whole_fits_for_profile(vram, ram, asked, card12);
+        // The tile-mapped way is what every NVIDIA card under 14 GiB runs. On
+        // other makers' cards of 14 GiB and more it has not been run, so there
+        // it waits for `XIAOHU_GEOMETRY_WHOLE=0`.
+        let live_budget = if fits { crate::cardmem::figures().map(|f| f.budget) } else { None };
+        if fits && geometry_whole(fits, live_budget, host.is_discrete_nvidia(), geometry_whole_asked()) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(
@@ -602,7 +661,19 @@ impl Sparse {
         // Said only once a reserved buffer exists, so it never contradicts a
         // whole buffer made for another reason (tier, `XIAOHU_RT_WHOLE`,
         // `--card-budget`, 12 GB profile, or a failed creation).
-        if class == Class::Geometry && geometry_whole_fits_for_profile(vram, GEOMETRY_WHOLE_RAM, asked, card12) {
+        if fits {
+            TILED_BY_BUDGET.store(true, Ordering::Relaxed);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    budget_mb = live_budget.unwrap_or(0) >> 20,
+                    asked = ?geometry_whole_asked(),
+                    "streamed geometry: this buffer and later ones like it are tile-mapped, not committed whole, although \
+                     the card has 14 GiB: Windows gives this process less, or XIAOHU_GEOMETRY_WHOLE=0 (said once)"
+                );
+            });
+        } else if class == Class::Geometry && geometry_whole_fits_for_profile(vram, GEOMETRY_WHOLE_RAM, asked, card12) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(
@@ -1238,7 +1309,8 @@ mod tests {
 #[cfg(test)]
 mod span_tests {
     use super::{
-        geometry_whole_fits, geometry_whole_fits_for_profile, round_up_to_chunk, should_defer_idle_unmaps, span_chunks,
+        geometry_whole, geometry_whole_fits, geometry_whole_fits_for_profile, idle_vram_mb, resolve_idle_us, round_up_to_chunk,
+        should_defer_idle_unmaps, span_chunks,
     };
 
     /// Ample system RAM, so only the VRAM side decides.
@@ -1298,6 +1370,43 @@ mod span_tests {
         assert!(!geometry_whole_fits_for_profile(16_338 << 20, 16 << 30, None, false));
         // Ample RAM does not lift a 12 GB card (control for the VRAM side).
         assert!(!geometry_whole_fits(12 << 30, 32 << 30));
+    }
+
+    #[test]
+    fn geometry_is_tiled_once_windows_gives_a_16gb_card_less() {
+        let fits = geometry_whole_fits_for_profile(16_191 << 20, 31_862 << 20, None, false);
+        assert!(fits);
+        // At the start of the game the whole card is free; as the world loads
+        // other programs' share is taken off (the figures of a player's log).
+        let (start, world) = (Some(15_419 << 20), Some(11_336 << 20));
+        assert!(geometry_whole(fits, start, true, None));
+        assert!(!geometry_whole(fits, world, true, None));
+        // The boundary; no figures decide nothing.
+        assert!(!geometry_whole(fits, Some((14 << 30) - 1), true, None));
+        assert!(geometry_whole(fits, Some(14 << 30), true, None));
+        assert!(geometry_whole(fits, None, true, None));
+        assert!(geometry_whole(fits, Some(0), true, None));
+        // Where the budget is not to count, as before; the switch wins both ways.
+        assert!(geometry_whole(fits, world, false, None));
+        assert!(geometry_whole(fits, world, true, Some(true)));
+        assert!(!geometry_whole(fits, start, false, Some(false)));
+        // No switch makes a card whole that is too small for it.
+        assert!(!geometry_whole(false, start, true, Some(true)));
+    }
+
+    #[test]
+    fn geometry_tiled_for_the_budget_goes_back_by_the_budget() {
+        // The card and the budget of a player's log.
+        let (card, budget) = (Some(16_191), Some(11_336 << 20));
+        let idle = |by_budget| resolve_idle_us(None, idle_vram_mb(card, budget, by_budget), None);
+        assert_eq!(idle(false), 60_000_000);
+        assert_eq!(idle(true), 15_000_000, "as on a card of 12 GB");
+        // Never by more than the card has, and by the card where nothing is known.
+        assert_eq!(idle_vram_mb(card, Some(20 << 30), true), card);
+        for unknown in [None, Some(0)] {
+            assert_eq!(idle_vram_mb(card, unknown, true), card);
+        }
+        assert_eq!(idle_vram_mb(None, budget, true), None);
     }
 
     #[test]

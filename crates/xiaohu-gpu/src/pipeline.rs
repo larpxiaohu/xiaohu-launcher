@@ -75,7 +75,9 @@ pub(crate) struct Shader {
     pub(crate) hash_u64: u64,
     /// A program in the title's dependent depth/culling chain.
     pub(crate) cull: bool,
-    container: Vec<u8>,
+    /// [`Shader::index_user`].
+    index_user: OnceLock<crate::cullfirst::IndexUser>,
+    container: catalog::ContainerBytes,
     builder: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
@@ -112,7 +114,8 @@ impl std::fmt::Debug for Shader {
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
+/// For the memory lines: containers kept and their bytes (those in private
+/// memory, [`catalog::ContainerBytes`]), translations
 /// kept and the bytes of their host code in memory. Containers and
 /// translations are never let go; the host code is by [`evict_dxil`], and
 /// counted in again when [`Shader::dxil`] makes it again.
@@ -152,13 +155,15 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             .entry(*full.as_bytes())
             .or_insert_with(|| {
                 KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                let container = catalog::ContainerBytes::of(bytes);
+                KEPT[1].fetch_add(container.private() as u64, std::sync::atomic::Ordering::Relaxed);
                 Arc::new(Shader {
                     stage,
                     hash: full.to_hex()[..16].to_owned(),
                     hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
                     cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-                    container: bytes.to_vec(),
+                    index_user: OnceLock::new(),
+                    container,
                     builder: OnceLock::new(),
                     translated: OnceLock::new(),
                     quad: OnceLock::new(),
@@ -190,7 +195,8 @@ pub(super) fn shader_ephemeral(stage: &'static str, bytes: &[u8], full: blake3::
         hash: full.to_hex()[..16].to_owned(),
         hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
         cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
-        container: bytes.to_vec(),
+        index_user: OnceLock::new(),
+        container: catalog::ContainerBytes::of(bytes),
         builder: OnceLock::new(),
         translated: OnceLock::new(),
         quad: OnceLock::new(),
@@ -248,6 +254,8 @@ pub(crate) struct Code {
     /// A leaf lock: no other lock is taken, nothing is translated and
     /// nothing is freed while it is held.
     bytes: Mutex<Option<Arc<[u8]>>>,
+    /// [`Code::evict`] leaves it in memory ([`Code::pin`]).
+    pinned: bool,
     // A weak reference lets the last reader release a failed attempt and
     // never keeps evicted bytes alive on behalf of the shader table.
     reload: Mutex<std::sync::Weak<OnceLock<Result<Arc<[u8]>, String>>>>,
@@ -265,8 +273,15 @@ impl Code {
             digest: OnceLock::new(),
             len: bytes.len(),
             bytes: Mutex::new(Some(bytes)),
+            pinned: false,
             reload: Mutex::default(),
         }
+    }
+
+    /// Keeps the code in memory for the run: [`Shader::dxil`] could not make
+    /// the same bytes again.
+    fn pin(&mut self) {
+        self.pinned = true;
     }
 
     /// The code's length in bytes, kept in memory or not.
@@ -283,6 +298,9 @@ impl Code {
     /// Records the BLAKE3 digest outside the leaf lock before dropping the
     /// bytes so [`Code::get_or_reload`] can verify any future reload.
     fn evict(&self) -> Option<Arc<[u8]>> {
+        if self.pinned {
+            return None;
+        }
         if self.digest.get().is_none() {
             let bytes = self.resident()?;
             let _ = self.digest.get_or_init(|| *blake3::hash(&bytes).as_bytes());
@@ -418,7 +436,13 @@ fn evict_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
 impl Translated {
     pub(crate) fn plan(&self, shader: &Shader) -> Arc<host::Plan> {
         self.plan
-            .get_or_init(|| Arc::new(host::Plan::of(self, shader.native_meta())))
+            .get_or_init(|| {
+                // (A replacement's tables are its own.)
+                let ended = (!self.replaced && crate::perf_flags::ended_views())
+                    .then(|| host::ended_views(shader.hash_u64))
+                    .flatten();
+                Arc::new(host::Plan::with_ended(self, shader.native_meta(), ended))
+            })
             .clone()
     }
 }
@@ -436,6 +460,35 @@ impl Shader {
 
     pub(crate) fn container(&self) -> &[u8] {
         &self.container
+    }
+
+    /// What the program is to a heap it picks buffer views from by index,
+    /// found at its first such bind and said in the log for the first ones
+    /// that pose bodies or cull: a kind that never appears there picks none.
+    pub(crate) fn index_user(&self) -> crate::cullfirst::IndexUser {
+        use crate::cullfirst::IndexUser;
+        *self.index_user.get_or_init(|| {
+            let name = crate::cullfirst::program_name(&self.container);
+            let user = name.map_or(IndexUser::Other, crate::cullfirst::index_user);
+            static SAID: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+            let said = match user {
+                IndexUser::Other => return user,
+                IndexUser::Body => &SAID[0],
+                IndexUser::Cull => &SAID[1],
+            };
+            let programs = said.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if programs <= 16 || programs.is_power_of_two() {
+                tracing::info!(
+                    ?user,
+                    programs,
+                    stage = self.stage,
+                    hash = self.hash,
+                    name = name.unwrap_or("?"),
+                    "view heap: a program that poses bodies or culls picks buffer views by index"
+                );
+            }
+            user
+        })
     }
 
     /// Lazily decodes the console container's native program metadata in a
@@ -497,7 +550,7 @@ impl Shader {
                 if let Some(dir) = shader_save_dir() {
                     let _ = std::fs::create_dir_all(dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container[..]);
                     if let Ok(t) = &done
                         && let Some(code) = t.code.resident()
                     {
@@ -513,6 +566,11 @@ impl Shader {
                         t.replaced = applied.is_some();
                         if t.replaced {
                             t.code = Code::take(&mut t.host);
+                        } else if unlifted {
+                            // Its replacement was refused: this translation was made for one
+                            // (`unlifted` above). Made again, without that, it can be other
+                            // code, and the pipeline would be refused for good.
+                            t.code.pin();
                         }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
@@ -776,7 +834,8 @@ impl Shader {
             hash: hash.to_owned(),
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull: false,
-            container: Vec::new(),
+            index_user: OnceLock::new(),
+            container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
             translated: cell,
             quad: quad_cell,
@@ -816,7 +875,8 @@ impl Shader {
             hash: hash.to_owned(),
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull: false,
-            container: Vec::new(),
+            index_user: OnceLock::new(),
+            container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
             translated: cell,
             quad: OnceLock::new(),
@@ -1005,7 +1065,8 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
             hash_u64: first.hash_u64,
             cull: false,
-            container: Vec::new(),
+            index_user: OnceLock::new(),
+            container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
             translated,
             quad: OnceLock::new(),
@@ -1433,7 +1494,8 @@ mod cullfirst_tests {
             hash: hash.to_owned(),
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull,
-            container: Vec::new(),
+            index_user: OnceLock::new(),
+            container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -1914,6 +1976,12 @@ pub(crate) fn waiting_now() -> u64 {
     make::waiting()
 }
 
+/// In-play pipeline creations waited for by title threads and total blocked
+/// wait microseconds since the start (`make::waited_so_far`).
+pub(crate) fn waited_so_far() -> (u64, u64) {
+    make::waited_so_far()
+}
+
 /// When the title got its input, the hold above over
 /// (`make::input_given_at`); `None` before.
 pub fn input_given_at() -> Option<std::time::Instant> {
@@ -1971,10 +2039,19 @@ pub(crate) fn prepare_host() {
     blobs::prepare_host();
 }
 
+/// The run ends by itself, also on the ways that never reach
+/// [`save_pipeline_cache`] (the console window closed, the title's own
+/// `exit`): what the driver compiles now did not end it.
+pub fn note_orderly_end() {
+    make::crash_journal::close();
+}
+
 /// At the end of a run: the pipelines' blobs still queued are written
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    note_orderly_end();
+    make::stop_entry_binds();
     host::log_oom_refused_summary();
     make::mesh_warm_summary_line(true);
     make::warm_siblings_summary_line(true);
@@ -2311,6 +2388,17 @@ mod dxil_eviction_tests {
         assert!(t.host.dxil.is_empty());
         assert_eq!(&b.translated().expect("set by for_test").code.resident().expect("kept")[..], &[3; 30][..]);
         assert_eq!(evict_from(&[a, b]), (0, 0));
+    }
+
+    /// The translation of a program whose replacement was refused.
+    #[test]
+    fn eviction_leaves_code_that_cannot_be_made_again() {
+        let mut kept = translated(vec![4; 50], false);
+        kept.code.pin();
+        let s = Shader::for_test("pixel", "0000000000000004", kept, None);
+        assert_eq!(evict_from(&[s.clone()]), (0, 0));
+        let t = s.translated().expect("translation set by for_test");
+        assert_eq!(&s.dxil(t, false, false).expect("in memory")[..], &[4; 50][..]);
     }
 
     #[test]

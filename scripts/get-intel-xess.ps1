@@ -11,7 +11,7 @@ param(
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$dest = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'xess' }
+$dest = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'xess' }
 $tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
 $verNum = $Version.TrimStart('v')
 
@@ -29,11 +29,20 @@ $notices = [ordered]@{
 function Get-File([string]$Url, [string]$OutPath) {
     New-Item -ItemType Directory -Force (Split-Path $OutPath) | Out-Null
     $part = "$OutPath.part"
+    # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
+    $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not get $Url" }
-    } else {
-        Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
+        $got = $LASTEXITCODE -eq 0
+    }
+    if (-not $got) {
+        try {
+            $web = New-Object Net.WebClient
+            $web.Headers['User-Agent'] = 'Xiaohu-Launcher'
+            if ($web.Proxy) { $web.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
+            $web.DownloadFile($Url, $part)
+        }
+        catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $Url ($($_.Exception.Message))" }
     }
     $part
 }

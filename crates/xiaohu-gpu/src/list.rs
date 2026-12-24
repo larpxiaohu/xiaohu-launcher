@@ -131,6 +131,10 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// The frame of the title's last reset ([`recording_ends`]); 0 before it.
+    reset_at: std::sync::atomic::AtomicU64,
+    /// Whose the list is ([`Turn`]).
+    turn: Turn,
     /// Open PIX `BeginEvent` names and overflow count currently active on this
     /// title list, kept when `pix::forward_enabled()` so host list splits
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
@@ -164,6 +168,10 @@ static KEPT_DROPPED: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::ne
 
 impl Drop for List {
     fn drop(&mut self) {
+        // First: [`let_go_of_replaced_pools`] may be at this very list.
+        if crate::perf_flags::alias_lists_let_go() {
+            MADE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(std::ptr::from_ref(self) as usize));
+        }
         let front = std::mem::replace(self.thin.get_mut(), std::ptr::null_mut());
         if !front.is_null() {
             // SAFETY: made by `new_list` with `Box::into_raw`; the list was
@@ -481,6 +489,30 @@ pub(crate) fn with_recording(this: This, f: impl FnOnce(&crate::host::HostList) 
         }
         Some(())
     }
+}
+
+/// Whether recording list `this` already queued a deferred GPU write, deferred
+/// title copy, or opaque title-writing step overlapping `[address, address + len)`.
+/// Conservatively returns `true` when `this` is not one of our recording lists.
+pub(crate) fn has_deferred_write_to(this: This, address: u64, len: u64) -> bool {
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes a command list, ours or not: an object whose first field is
+    // its function table.
+    let table = unsafe { this.cast::<*const ()>().read() };
+    if !is_recording_table(table) {
+        return true;
+    }
+    if thin::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        thin::settle_for_rt(this);
+    }
+    // SAFETY: one of our lists, by its table; recording is single-threaded per list.
+    let list = unsafe { &*this.cast::<List>() };
+    let Some(host) = list.host.as_deref() else {
+        return true;
+    };
+    host.has_deferred_write_to(address, len)
 }
 
 /// Records an internal host compute pass on a title command list `this` that
@@ -1060,6 +1092,12 @@ static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(Spare
     states: Vec::new(),
     payload_bytes: 0,
 });
+
+/// For the once-a-minute memory line: recycled draw states kept, whose
+/// vectors stay as long as their longest recording made them.
+pub(crate) fn spare_states() -> u64 {
+    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).states.len() as u64
+}
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> Box<crate::draw::State> {
@@ -1962,6 +2000,16 @@ fn taking(list: &List, host: &crate::host::HostList) {
     let again = list.taken.swap(true, Relaxed);
     if !again {
         list.worked.store(!host.untouched(), Relaxed);
+        // (Must not happen: `let_go_of_replaced_pools`. What it drew is missing.)
+        if crate::perf_flags::alias_lists_let_go() && host.released() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "command lists: the title submits a recording that had let go of a replaced alias pool; it is \
+                     not run (said once; XIAOHU_ALIAS_LISTS_LET_GO)"
+                )
+            });
+        }
     }
     host.mark(crate::host::Repeat {
         syncs: list.syncs.load(Relaxed) > 0,
@@ -2610,6 +2658,8 @@ fn new_list(
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        reset_at: std::sync::atomic::AtomicU64::new(0),
+        turn: Turn::default(),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         cut_units: 0,
         thin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
@@ -2631,6 +2681,10 @@ fn new_list(
             unsafe { (*front).begin(this) };
         }
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    }
+    if crate::perf_flags::alias_lists_let_go() {
+        // The list's heap place does not move when it is handed out.
+        MADE.lock().unwrap_or_else(|e| e.into_inner()).insert(std::ptr::from_ref::<List>(&list) as usize);
     }
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
@@ -2659,11 +2713,206 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = xiaohu_tracy::zone!("list: close");
+    taken_back(&[this]);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
     }
+    if crate::perf_flags::alias_lists_let_go() && !this.is_null() {
+        // SAFETY: the title passes one of our lists. Nothing below touches it.
+        let list = unsafe { &*this.cast::<List>() };
+        if list.thin.load(std::sync::atomic::Ordering::Acquire).is_null() {
+            list.turn.stands();
+        }
+    }
     S_OK
+}
+
+/// Whose a title list is, between its close and its submission or next reset
+/// (`XIAOHU_ALIAS_LISTS_LET_GO`; always the title's with the switch off). The
+/// title gives a list to one thread at a time, so its calls take no lock; a
+/// thread of ours that is not in a call on the list may touch it only while
+/// it stands closed, and a call that comes meanwhile waits.
+#[derive(Default)]
+struct Turn(std::sync::atomic::AtomicU8);
+
+impl Turn {
+    /// In a call of the title's, being recorded, or submitted.
+    const TITLES: u8 = 0;
+    /// Closed, not submitted and not reset since.
+    const STANDS: u8 = 1;
+    /// [`Turn::let_go`] is at it.
+    const OURS: u8 = 2;
+
+    /// The title closed the list: its last touch of it in that call.
+    fn stands(&self) {
+        // Release: whoever finds it standing sees the recording whole.
+        self.0.store(Self::STANDS, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The title has the list again, once nothing of ours is at it.
+    fn take(&self) {
+        use std::sync::atomic::Ordering::Acquire;
+        // Acquire: pairs with the Release at the end of `let_go`.
+        while self.0.load(Acquire) != Self::TITLES {
+            if self.0.compare_exchange(Self::STANDS, Self::TITLES, Acquire, Acquire).is_ok() {
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// `f`, if the list stands closed, with the title kept out of it: whether
+    /// it emptied the list, which then does not stand any more.
+    fn let_go(&self, f: impl FnOnce() -> bool) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        /// Gives the list back, on unwind too.
+        struct Back<'a>(&'a std::sync::atomic::AtomicU8, u8);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Release);
+            }
+        }
+        if self.0.compare_exchange(Self::STANDS, Self::OURS, Acquire, Relaxed).is_err() {
+            return false;
+        }
+        let mut back = Back(&self.0, Self::TITLES);
+        let emptied = f();
+        if !emptied {
+            back.1 = Self::STANDS;
+        }
+        emptied
+    }
+}
+
+/// The title's lists, by address, with `XIAOHU_ALIAS_LISTS_LET_GO` on: put in
+/// before the title has one, taken out first thing at its end ([`List`]'s
+/// `Drop`), so an address in here is a list that lives while this is locked.
+/// Taken with no other lock of ours held.
+static MADE: std::sync::Mutex<std::collections::BTreeSet<usize>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The title is about to reset, close or submit `lists` ([`Turn::take`]).
+#[inline]
+pub(crate) fn taken_back(lists: &[This]) {
+    if !crate::perf_flags::alias_lists_let_go() {
+        return;
+    }
+    for &this in lists {
+        // SAFETY: the title passes our lists (null is tolerated).
+        if let Some(list) = unsafe { this.cast::<List>().as_ref() } {
+            list.turn.take();
+        }
+    }
+}
+
+/// Lists the title recorded and never submitted hold every texture they name
+/// until it resets them, which may be minutes later: it takes the list it gave
+/// back last. After a change of the upscaler's scale such lists keep the
+/// memory of the alias pool the title replaced. Here those that name a texture
+/// of a layout `crate::poolheap::lists_due` tells of, and have stood
+/// [`UNSENT_FRAMES`], let go of what they hold, as at the end of a submission.
+///
+/// The title cannot submit such a list any more: it has released every object
+/// of that layout, and a list may run only while what it names lives (on the
+/// console it would write into memory given out again; here into heaps evicted
+/// by then). One it submits all the same has a host list given back, which is
+/// not run ([`crate::host::HostList::released`]).
+///
+/// Called by a submission before it takes any lock.
+pub(crate) fn let_go_of_replaced_pools() {
+    let Some(pools) = crate::poolheap::lists_due() else { return };
+    let now = crate::frame::current().max(1);
+    let (mut lists, mut textures) = (0usize, 0usize);
+    {
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        for &at in made.iter() {
+            // SAFETY: in `MADE`, which is locked: the list lives.
+            let list = unsafe { &*(at as *const List) };
+            list.turn.let_go(|| {
+                let Some(held) = let_go(list, &pools, now) else { return false };
+                lists += 1;
+                textures += held;
+                true
+            });
+        }
+    }
+    if lists != 0 {
+        tracing::info!(
+            "command lists: recordings never submitted let go of alias pools the title replaced: {lists} lists, \
+             {textures} textures (XIAOHU_ALIAS_LISTS_LET_GO)"
+        );
+    }
+}
+
+/// `list`, which stands closed ([`Turn::let_go`]), lets go of its recording if
+/// that has stood long unsubmitted and names a texture of the layouts `pools`:
+/// how many textures it held.
+fn let_go(list: &List, pools: &[u64], now: u64) -> Option<usize> {
+    use std::sync::atomic::Ordering::Relaxed;
+    unsent_for(list.reset_at.load(Relaxed), list.taken.load(Relaxed), now)?;
+    let hosts = || list.earlier.iter().map(|part| &*part.host).chain(list.host.as_deref());
+    if !hosts().any(|host| host.names_pool(pools)) {
+        return None;
+    }
+    let textures: usize = hosts().map(crate::host::HostList::textures_named).sum();
+    crate::dlssfg::discard_recording(std::ptr::from_ref(list).cast());
+    // The memory it handed out to the title stays: another list may read it.
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+    for host in hosts() {
+        host.release();
+    }
+    Some(textures)
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::Turn;
+
+    #[test]
+    fn only_a_list_that_stands_closed_is_let_go_of_and_once() {
+        let turn = Turn::default();
+        assert!(!turn.let_go(|| unreachable!("being recorded")));
+        turn.stands();
+        assert!(!turn.let_go(|| false), "looked at, and left as it was");
+        assert!(turn.let_go(|| true));
+        assert!(!turn.let_go(|| unreachable!("emptied already")));
+        turn.stands();
+        turn.take();
+        assert!(!turn.let_go(|| unreachable!("submitted or reset")));
+        turn.take();
+    }
+
+    #[test]
+    fn the_title_waits_for_a_list_being_let_go_of() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let (turn, inside, done) = (Turn::default(), AtomicBool::new(false), AtomicBool::new(false));
+        turn.stands();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(turn.let_go(|| {
+                    inside.store(true, SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    done.store(true, SeqCst);
+                    true
+                }));
+            });
+            while !inside.load(SeqCst) {
+                std::thread::yield_now();
+            }
+            turn.take();
+            assert!(done.load(SeqCst), "not before it is done");
+        });
+    }
+
+    #[test]
+    fn a_panic_while_it_is_let_go_of_gives_the_list_back() {
+        let turn = Turn::default();
+        turn.stands();
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| turn.let_go(|| panic!("in a test"))));
+        assert!(run.is_err());
+        turn.take();
+    }
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
@@ -2672,11 +2921,54 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     reset_inner(this, pipeline)
 }
 
+/// Frames a recording may wait for its submission before its end without one
+/// is told ([`recording_ends`]).
+const UNSENT_FRAMES: u64 = 120;
+
+/// How long a recording begun at frame `begun` (0: none was) stood without a
+/// submission, at its end in frame `now`: none if it was submitted (`sent`)
+/// or did not stand long.
+fn unsent_for(begun: u64, sent: bool, now: u64) -> Option<u64> {
+    (begun != 0 && !sent).then(|| now.saturating_sub(begun)).filter(|&frames| frames >= UNSENT_FRAMES)
+}
+
+/// The title resets `list`: told (64 times at most) if the recording that
+/// ends stood long with no submission. Until now it held every texture it
+/// names, and with them the heap of an alias pool the title has replaced
+/// (`crate::poolheap`).
+fn recording_ends(list: &List) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let now = crate::frame::current().max(1);
+    let begun = list.reset_at.swap(now, Relaxed);
+    let Some(frames) = unsent_for(begun, list.taken.load(Relaxed), now) else { return };
+    let hosts = list.earlier.iter().map(|part| &*part.host).chain(list.host.as_deref());
+    let textures: usize = hosts.map(crate::host::HostList::textures_named).sum();
+    if textures != 0 && TOLD.fetch_add(1, Relaxed) < 64 {
+        tracing::info!(
+            "command lists: a recording never submitted ends after {frames} frames; it held {textures} textures until \
+             now (told 64 times at most)"
+        );
+    }
+}
+
+#[test]
+fn only_a_recording_that_stood_long_unsubmitted_is_told() {
+    assert_eq!(unsent_for(10, false, 10 + UNSENT_FRAMES), Some(UNSENT_FRAMES));
+    assert_eq!(unsent_for(10, true, 10 + UNSENT_FRAMES), None, "submitted");
+    assert_eq!(unsent_for(10, false, 9 + UNSENT_FRAMES), None, "not long");
+    assert_eq!(unsent_for(0, false, 5000), None, "never reset before");
+}
+
 fn reset_inner(this: This, pipeline: This) -> HRESULT {
     xiaohu_tracy::title_thread_name("title: records lists");
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::Recorder);
     recording_priority();
     let _zone = xiaohu_tracy::zone!("list: reset");
+    taken_back(&[this]);
+    // SAFETY: the title passes one of our lists, and neither records into it
+    // nor submits it during its reset.
+    recording_ends(unsafe { &*this.cast::<List>() });
     if crate::perf_flags::list_hot_inline() && crate::perf_flags::list_state_unlocked() {
         crate::dlssfg::discard_recording(this);
         // SAFETY: the title passes one of our lists, and neither records into
@@ -3064,8 +3356,12 @@ fn resolve_legacy_barrier<T, H>(
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// (`crate::barriers::title_transitions`).
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    transitions: &mut Vec<crate::barriers::Transition>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind == 0 {
         // A split barrier's first half: its second half transitions.
@@ -3075,7 +3371,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         }
         if crate::resource::host_side(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            transitions.push(crate::barriers::Transition {
+                resource: b.first as usize,
+                subresource,
+                before,
+                after: b.last as u32,
+            });
         }
         return None;
     }
@@ -3140,6 +3441,33 @@ fn legacy_barrier_records(
     barriers.iter().filter_map(translate).collect()
 }
 
+/// The barriers of one call that go to the host as they are, through
+/// `translate`, which puts texture transitions into `transitions` instead;
+/// `record` records those in batches. A batch ends at any other barrier, so
+/// that an aliasing barrier between two transitions, or the twin a UAV barrier
+/// makes, never comes to a transition that stands before it.
+fn translate_barrier_call(
+    barriers: &[Barrier],
+    transitions: &mut Vec<crate::barriers::Transition>,
+    mut translate: impl FnMut(&Barrier, &mut Vec<crate::barriers::Transition>) -> Option<Barrier>,
+    mut record: impl FnMut(&[crate::barriers::Transition]),
+) -> smallvec::SmallVec<[Barrier; 8]> {
+    const TRANSITION: u32 = 0;
+    transitions.clear();
+    let host = legacy_barrier_records(barriers, |b| {
+        if b.kind != TRANSITION && !transitions.is_empty() {
+            record(transitions);
+            transitions.clear();
+        }
+        translate(b, transitions)
+    });
+    if !transitions.is_empty() {
+        record(transitions);
+        transitions.clear();
+    }
+    host
+}
+
 /// # Safety
 /// For a nonzero count and a non-null pointer, the caller provides an
 /// initialized, readable slice of `count` barriers for the call.
@@ -3160,7 +3488,18 @@ unsafe fn record_barrier_call(
     } else {
         unsafe { std::slice::from_raw_parts(barriers, count as usize) }
     };
-    let mut host = legacy_barrier_records(barriers, |b| host_barrier(list, b));
+    thread_local! {
+        static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+            Default::default();
+    }
+    let mut host = TRANSITIONS.with_borrow_mut(|transitions| {
+        translate_barrier_call(
+            barriers,
+            transitions,
+            |b, transitions| host_barrier(list, b, transitions),
+            |batch| crate::barriers::title_transitions(list, batch),
+        )
+    });
     // Buffers have host copies, not resources the barrier can name:
     // a barrier on one waits for every shader write before it.
     if barriers.iter().any(|b| {
@@ -6361,7 +6700,7 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
             };
             (address, counter)
         };
-        let mut ran = false;
+        let mut outcome = crate::draw::IndirectOutcome::Dropped;
         if let Some(address) = address
             && (count.is_null() || counter.is_some())
         {
@@ -6374,10 +6713,10 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
                 maybe_cut(this, indirect_cut_units(kind, list_cut_mesh()));
             }
             with_work_indirect(this, |list, s| {
-                ran = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, Some(sig_cell));
+                outcome = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, Some(sig_cell));
             });
         }
-        if ran {
+        if !outcome.is_dropped() {
             return;
         }
         log_dropped_indirect(signature, stride, kind, max, address, !count.is_null());
@@ -6396,7 +6735,7 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
             .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
         (stride, args, address, counter)
     };
-    let mut ran = false;
+    let mut outcome = crate::draw::IndirectOutcome::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -6405,7 +6744,7 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         maybe_cut(this, indirect_cut_units(kind, list_cut_mesh()));
         with_work_indirect(this, |list, s| {
-            ran = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, None);
+            outcome = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, None);
         });
     } else {
         #[cfg(feature = "diagnostics")]
@@ -6415,7 +6754,7 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if !outcome.is_dropped() {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7265,6 +7604,8 @@ mod pix_table_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            reset_at: std::sync::atomic::AtomicU64::new(0),
+            turn: Turn::default(),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
             thin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
@@ -7880,8 +8221,38 @@ mod pix_table_tests {
 
 #[cfg(test)]
 mod legacy_barrier_tests {
-    use super::{Barrier, LegacyBarrierHost, This, UAV_BARRIER, legacy_barrier_records, resolve_legacy_barrier};
+    use super::{
+        Barrier, LegacyBarrierHost, This, UAV_BARRIER, legacy_barrier_records, resolve_legacy_barrier,
+        translate_barrier_call,
+    };
     use std::sync::Arc;
+
+    /// Transitions side by side are one batch; an aliasing or UAV barrier
+    /// between them ends it, before that barrier is looked at.
+    #[test]
+    fn a_batch_of_transitions_ends_at_any_other_barrier() {
+        let of = |kind: u32, id: usize| Barrier { kind, first: id as This, ..UAV_BARRIER };
+        let title = [of(0, 1), of(0, 2), of(1, 3), of(0, 4), of(2, 5), of(2, 6), of(0, 7), of(0, 8)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut left = vec![crate::barriers::Transition { resource: 99, subresource: 0, before: 0, after: 0 }];
+        let host = translate_barrier_call(
+            &title,
+            &mut left,
+            |b, transitions| {
+                if b.kind == 0 {
+                    let resource = b.first as usize;
+                    transitions.push(crate::barriers::Transition { resource, subresource: 0, before: 0, after: 0 });
+                    return None;
+                }
+                seen.borrow_mut().push(vec![b.first as usize]);
+                Some(*b)
+            },
+            |batch| seen.borrow_mut().push(batch.iter().map(|t| t.resource).collect()),
+        );
+        assert_eq!(*seen.borrow(), [vec![1, 2], vec![3], vec![4], vec![5], vec![6], vec![7, 8]]);
+        assert_eq!(host.iter().map(|b| b.first as usize).collect::<Vec<_>>(), [3, 5, 6]);
+        assert!(left.is_empty(), "nothing is left for the next call");
+    }
 
     #[test]
     fn legacy_barrier_storage_preserves_order_when_inline_and_when_spilled() {

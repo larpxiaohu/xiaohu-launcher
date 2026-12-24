@@ -64,6 +64,9 @@ pub enum Subsystem {
     PhysicalPages,
     /// A code page within `rel32` reach of the title's image.
     TlsNear,
+    /// A part of one of the title's heaps committed on first access
+    /// (`xiaohu_gpu::ontouch`).
+    TitleHeapFault,
 }
 
 impl Subsystem {
@@ -77,6 +80,7 @@ impl Subsystem {
             Subsystem::AliasPoolFault => "an alias pool page on first access",
             Subsystem::PhysicalPages => "the title's physical pages",
             Subsystem::TlsNear => "a code page near the title's image",
+            Subsystem::TitleHeapFault => "a part of a title heap on first access",
         }
     }
 
@@ -89,6 +93,7 @@ impl Subsystem {
             4 => Subsystem::AliasPoolFault,
             5 => Subsystem::PhysicalPages,
             6 => Subsystem::TlsNear,
+            7 => Subsystem::TitleHeapFault,
             _ => Subsystem::None,
         }
     }
@@ -867,7 +872,7 @@ pub fn format_crash_note(failure: Option<Failure>, commit: Option<SystemCommitMi
 mod tests {
     use super::*;
 
-    const ALL: [Subsystem; 7] = [
+    const ALL: [Subsystem; 8] = [
         Subsystem::None,
         Subsystem::Pager,
         Subsystem::WriteCombinedHeap,
@@ -875,6 +880,7 @@ mod tests {
         Subsystem::AliasPoolFault,
         Subsystem::PhysicalPages,
         Subsystem::TlsNear,
+        Subsystem::TitleHeapFault,
     ];
 
     #[test]
@@ -901,7 +907,7 @@ mod tests {
         labels.dedup();
         assert_eq!(labels.len(), ALL.len(), "labels are distinct");
         // A byte no subsystem is stored as reads as unknown.
-        assert_eq!(Subsystem::from_u8(7), Subsystem::None);
+        assert_eq!(Subsystem::from_u8(8), Subsystem::None);
         assert_eq!(Subsystem::from_u8(u8::MAX), Subsystem::None);
     }
 

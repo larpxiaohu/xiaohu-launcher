@@ -1192,6 +1192,61 @@ impl Shader {
             && !self.m.has_early_depth_blockers()
     }
 
+    /// Opt-in (`XIAOHU_MESH_FOLD=1` / `VICTORY_MESH_FOLD=1`, default OFF):
+    /// folds a 64..=128-thread triangle mesh shader on a Wave32 host into one
+    /// 32-lane wave iterating `threads / 32` times, including computed output
+    /// counts and thread 0's group-shared counts broadcast
+    /// ([`super::bitcode::Module::fold_mesh_wave32_with`]).
+    /// `XIAOHU_INTEL_MESH_FOLD=1` ([`super::intel_mesh_fold`]) asks for programs with constant
+    /// output counts and no group memory alone.
+    ///
+    /// Strictly switch-only: does nothing on any host when both are off so
+    /// existing shader outputs stay unchanged.
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        if !super::host_uses_wave32() || !(mesh_fold_asked() || super::intel_mesh_fold()) {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32_with(passes, self.t.i32, mesh_fold_asked()) {
+            self.threads = Some([32, 1, 1]);
+            #[cfg(test)]
+            MESH_FOLDS.set(MESH_FOLDS.get() + 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The barriers that threads which leave a compute program early go around
+    /// ([`super::bitcode::Module::every_thread_waits`]), where [`super::every_thread_waits`]
+    /// asks for them. A group no larger than the narrowest wave (16 lanes) arrives as one.
+    fn give_leavers_their_barriers(&mut self) {
+        let group = self.threads.map_or(0, |t| t.iter().product::<u32>());
+        if self.mesh.is_none()
+            && group > 16
+            && super::every_thread_waits()
+            && self.m.every_thread_waits().0 > 0
+        {
+            // (they ask the wave whether a lane of it stays)
+            self.flags |= flags::WAVE_OPS;
+        }
+    }
+
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
         self.finish_with_options(None, None).0
@@ -1272,6 +1327,15 @@ impl Shader {
         }
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
+        // After the clean-up passes: none counts or takes out barriers behind it.
+        self.give_leavers_their_barriers();
+        // After the clean-up passes and before the metadata and PSV0, which
+        // name the group size the fold may change. The fold removes the last
+        // call of a declaration the clean-up kept (the thread index in the
+        // group), which the validator refuses unused.
+        if self.try_fold_mesh_wave32() {
+            self.m.drop_unused_functions();
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -2722,4 +2786,850 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+/// Whether `XIAOHU_MESH_FOLD` (alias `VICTORY_MESH_FOLD`, default off) asks
+/// for [`Shader::try_fold_mesh_wave32`] on Wave32 hosts. Part of the shader
+/// cache key only when on ([`crate::SWITCHES`]).
+pub fn mesh_fold_asked() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_MESH_FOLD.with(|c| c.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_MESH_FOLD", "VICTORY_MESH_FOLD").unwrap_or(false)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MESH_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How many mesh shaders [`Shader::try_fold_mesh_wave32`] folded on this thread, for tests.
+    pub(crate) static MESH_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod mesh_fold_tests {
+    use super::*;
+    use super::super::bitcode::{Bin, Term, pred};
+
+    /// The host and the switch the fold sees on this thread, put back when dropped, a failed
+    /// assertion included.
+    struct Hosts(Option<bool>, Option<bool>, Option<bool>);
+
+    impl Hosts {
+        fn set(wave32: bool, intel: bool, switch: Option<bool>) -> Self {
+            use super::super::TEST_HOST_INTEL;
+            use super::super::lower::TEST_HOST_WAVE32;
+            Hosts(
+                TEST_HOST_WAVE32.replace(Some(wave32)),
+                TEST_HOST_INTEL.replace(Some(intel)),
+                TEST_MESH_FOLD.replace(switch),
+            )
+        }
+    }
+
+    impl Drop for Hosts {
+        fn drop(&mut self) {
+            use super::super::TEST_HOST_INTEL;
+            use super::super::lower::TEST_HOST_WAVE32;
+            TEST_HOST_WAVE32.set(self.0);
+            TEST_HOST_INTEL.set(self.1);
+            TEST_MESH_FOLD.set(self.2);
+        }
+    }
+
+    #[test]
+    fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32_only_under_switch() {
+        let make_mesh = |out_rows: u32, with_lds: bool, with_barrier: bool, with_quad: bool, with_uav_store: bool| {
+            let mut s = Shader::new(false);
+            s.threads = Some([128, 1, 1]);
+            s.mesh = Some(Mesh {
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+            });
+            for row in 0..out_rows {
+                s.outputs.push(SigElement {
+                    name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                    index: if row == 0 { 0 } else { row - 1 },
+                    kind: if row == 0 { 3 } else { 0 },
+                    comp: 9,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0xF,
+                    half: false,
+                });
+            }
+            if with_lds {
+                s.lds_dwords = 16;
+                let _ = s.lds();
+            }
+            let b = s.entry;
+            let void = s.t.void;
+            let i32t = s.t.i32;
+            let c128 = s.m.i32(128);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if with_barrier {
+                let m9 = s.m.i32(9);
+                s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+            }
+            if with_quad {
+                let lane0 = s.m.i32(0);
+                let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+            }
+            if with_uav_store {
+                let uav = s.root_uav_handle(0);
+                let zero = s.m.i32(0);
+                let undef = s.m.undef(i32t);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+            }
+            let z = s.m.i32(0);
+            let zero_f = s.m.f32(0);
+            for col in 0..4u8 {
+                let col = s.m.i8(col);
+                let args = [z, z, col, zero_f, tid];
+                s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            }
+            s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+            s.m.terminate(b, Term::Ret);
+            s
+        };
+        let rows_written = |s: &Shader| {
+            let mut vertices = Vec::new();
+            let mut primitives = Vec::new();
+            for lane in 0..32 {
+                for (code, row) in s.m.mesh_rows_of_lane(lane) {
+                    if code == 171 {
+                        vertices.push(row);
+                    } else {
+                        primitives.push(row);
+                    }
+                }
+            }
+            vertices.sort_unstable();
+            vertices.dedup();
+            primitives.sort_unstable();
+            (vertices, primitives)
+        };
+        let validate = |dxil: Vec<u8>, what: &str| {
+            use super::super::validator::Validator;
+            if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+                let mut copy = dxil;
+                v.validate(&mut copy)
+                    .unwrap_or_else(|e| panic!("{what}: DXIL validation failed: {e:?}"));
+            }
+        };
+
+        // 0. Switch OFF: never folds on NVIDIA or Intel.
+        for intel in [false, true] {
+            let _off = Hosts::set(true, intel, Some(false));
+            let mut s = make_mesh(1, false, false, false, false);
+            assert!(!s.try_fold_mesh_wave32(), "switch off, intel={intel}: must not fold");
+            assert_eq!(s.threads, Some([128, 1, 1]));
+        }
+
+        // 1. Waves of 64 (AMD): left as it is even with switch ON.
+        {
+            let _w64 = Hosts::set(false, false, Some(true));
+            let mut s_wave64 = make_mesh(1, false, false, false, false);
+            assert!(!s_wave64.try_fold_mesh_wave32());
+            assert_eq!(s_wave64.threads, Some([128, 1, 1]));
+        }
+
+        // 2. Waves of 32 with switch ON: folds, whatever its outputs' size.
+        let _on = Hosts::set(true, false, Some(true));
+        for rows in [1, 9, 16] {
+            let mut s = make_mesh(rows, false, false, false, false);
+            assert!(s.try_fold_mesh_wave32(), "{rows} rows");
+            assert_eq!(s.threads, Some([32, 1, 1]));
+            let (counts_b0, counts_all, flat_calls, reached) = s.m.mesh_fold_summary();
+            assert_eq!((counts_b0, counts_all), (1, 1), "setMeshOutputCounts once, in block 0");
+            assert_eq!(flat_calls, 1, "flattenedThreadIdInGroup once, in block 0");
+            assert!(reached >= 4, "entry, loop header, body, latch, exit");
+            let (vertices, primitives) = rows_written(&s);
+            let all: Vec<i64> = (0..128).collect();
+            assert_eq!(vertices, all, "{rows} rows: each pass writes its own 32 vertices");
+            assert_eq!(primitives, all, "{rows} rows: each primitive exactly once");
+            let dxil = s.finish();
+            assert!(!dxil.is_empty());
+            validate(dxil, "folded");
+        }
+
+        // The control: unfolded, one lane writes only its own row.
+        {
+            let _off = Hosts::set(true, false, Some(false));
+            let unfolded = make_mesh(1, false, false, false, false);
+            let five = vec![(171, 5), (171, 5), (171, 5), (171, 5), (169, 5)];
+            assert_eq!(unfolded.m.mesh_rows_of_lane(5), five);
+            validate(unfolded.finish(), "unfolded");
+        }
+
+        // Early return + waveReadLaneFirst: thread-dependent lane read refused;
+        // group-uniform lane read folds; early return without lane read folds.
+        let early_return = |read_first: bool| {
+            let mut s = make_mesh(1, false, false, false, false);
+            let i32t = s.t.i32;
+            let entry = s.entry;
+            let tid = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            if read_first {
+                let _ = s.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+            }
+            assert!(matches!(s.m.term(entry), Some(Term::Ret)), "the fixture ends in Ret");
+            let rest = s.m.new_block();
+            let early = s.m.new_block();
+            let k64 = s.m.i32(64);
+            let low = s.m.cmp(entry, super::super::bitcode::pred::IULT, tid, k64);
+            s.m.terminate(entry, Term::CondBr(low, early, rest));
+            s.m.terminate(early, Term::Ret);
+            s.m.terminate(rest, Term::Ret);
+            s
+        };
+        let mut thread_read = early_return(true);
+        assert!(!thread_read.try_fold_mesh_wave32(), "a lane read of the thread's value: no fold");
+        assert_eq!(thread_read.threads, Some([128, 1, 1]));
+        let mut folds = early_return(false);
+        assert!(folds.try_fold_mesh_wave32(), "an early return alone still folds");
+        let mut group_read = early_return(false);
+        {
+            let entry = group_read.entry;
+            let i32t = group_read.t.i32;
+            let x = group_read.m.i32(0);
+            let group = group_read.op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[x]);
+            let _ = group_read.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[group]);
+        }
+        assert!(group_read.try_fold_mesh_wave32(), "a lane read of the group's value folds");
+
+        // 3. Never folded: barrier after counts, quad ops, UAV stores,
+        //    stateful RayQuery intrinsics, and WaveSize(64) declarations.
+        let mut bad_rayquery = make_mesh(1, false, false, false, false);
+        {
+            let b = bad_rayquery.entry;
+            let i32t = bad_rayquery.t.i32;
+            let zero = bad_rayquery.m.i32(0);
+            let _ = bad_rayquery.op(b, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[zero]);
+        }
+        let mut bad_wave64 = make_mesh(1, false, false, false, false);
+        bad_wave64.wave_size = Some(64);
+
+        for (label, mut bad) in [
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+            ("allocateRayQuery", bad_rayquery),
+            ("wave_size_64", bad_wave64),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label}, XIAOHU_MESH_FOLD: no fold");
+            assert_eq!(bad.threads, Some([128, 1, 1]), "{label}");
+        }
+    }
+
+    /// Constant-count mesh fixtures exercising hoisted group values, thread
+    /// diamonds, early returns, uniform lane reads, 64/96-thread groups, and
+    /// `threadIdInGroup.x`.
+    fn pinned_fixture(kind: u32) -> Shader {
+        let threads = match kind {
+            4 => 64,
+            5 => 96,
+            _ => 128,
+        };
+        let mut s = Shader::new(false);
+        s.threads = Some([threads, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: threads,
+            max_primitives: threads,
+            topology: 2,
+        });
+        for row in 0..2u32 {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        let b = s.entry;
+        let (void, i32t) = (s.t.void, s.t.i32);
+        let n = s.m.i32(threads);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[n, n]);
+        let zero = s.m.i32(0);
+        let tid = if kind == 6 {
+            s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[zero])
+        } else {
+            s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        let group = s.op(b, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        let three = s.m.i32(3);
+        let scaled = s.m.bin(b, Bin::Mul, group, three);
+        let nothing = s.m.bin(b, Bin::And, scaled, zero);
+        let row = s.m.bin(b, Bin::Add, tid, nothing);
+        let write = |s: &mut Shader, blk: usize, row: V| {
+            let f0 = s.m.f32(0);
+            for col in 0..4u8 {
+                let col = s.m.i8(col);
+                let args = [zero, zero, col, f0, row];
+                s.op(blk, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+            }
+            s.op(blk, "emitIndices", Attr::NoUnwind, void, 169, &[row, zero, zero, zero]);
+        };
+        match kind {
+            1 => {
+                let (a, c, j) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+                let k64 = s.m.i32(64);
+                let low = s.m.cmp(b, pred::IULT, tid, k64);
+                s.m.terminate(b, Term::CondBr(low, a, c));
+                let x = s.m.bin(a, Bin::Or, row, zero);
+                s.m.terminate(a, Term::Br(j));
+                let y = s.m.bin(c, Bin::Xor, row, zero);
+                s.m.terminate(c, Term::Br(j));
+                let p = s.m.phi(j, i32t);
+                s.m.set_phi(p, vec![(x, a), (y, c)]);
+                write(&mut s, j, p);
+                s.m.terminate(j, Term::Ret);
+            }
+            2 => {
+                let (early, rest) = (s.m.new_block(), s.m.new_block());
+                let k64 = s.m.i32(64);
+                let low = s.m.cmp(b, pred::IULT, tid, k64);
+                s.m.terminate(b, Term::CondBr(low, early, rest));
+                write(&mut s, early, row);
+                s.m.terminate(early, Term::Ret);
+                write(&mut s, rest, row);
+                s.m.terminate(rest, Term::Ret);
+            }
+            3 => {
+                let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[group]);
+                let none = s.m.bin(b, Bin::And, first, zero);
+                let row = s.m.bin(b, Bin::Add, row, none);
+                write(&mut s, b, row);
+                s.m.terminate(b, Term::Ret);
+            }
+            _ => {
+                write(&mut s, b, row);
+                s.m.terminate(b, Term::Ret);
+            }
+        }
+        s
+    }
+
+    fn digest(s: &Shader) -> String {
+        blake3::hash(&s.m.write()).to_hex().to_string()
+    }
+
+    /// With `XIAOHU_MESH_FOLD` off, neither Intel nor NVIDIA changes any
+    /// shader's bitcode; with it on, Wave32 hosts fold constant-count shaders
+    /// identically to `Module::fold_mesh_wave32`, while Wave64 hosts stay untouched.
+    #[test]
+    fn switch_off_leaves_all_hosts_unchanged_and_switch_on_folds_wave32() {
+        for kind in 0..7u32 {
+            let built = digest(&pinned_fixture(kind));
+            for intel in [false, true] {
+                let _off = Hosts::set(true, intel, Some(false));
+                let mut s = pinned_fixture(kind);
+                assert!(!s.try_fold_mesh_wave32(), "kind {kind}, intel={intel}: off must not fold");
+                assert_eq!(digest(&s), built, "kind {kind}, intel={intel}: untouched when off");
+            }
+            let mut direct = pinned_fixture(kind);
+            let passes = direct.threads.map_or(0, |t| t[0] / 32);
+            let i32t = direct.t.i32;
+            assert!(direct.m.fold_mesh_wave32(passes, i32t), "kind {kind}");
+            let folded = digest(&direct);
+            assert_ne!(folded, built, "kind {kind}: fold transforms module");
+            for intel in [false, true] {
+                let _on = Hosts::set(true, intel, Some(true));
+                let mut s = pinned_fixture(kind);
+                assert!(s.try_fold_mesh_wave32(), "kind {kind}, intel={intel}: folds");
+                assert_eq!(s.threads, Some([32, 1, 1]));
+                assert_eq!(digest(&s), folded, "kind {kind}, intel={intel}: matches direct fold");
+            }
+            let _amd = Hosts::set(false, false, Some(true));
+            let mut s = pinned_fixture(kind);
+            assert!(!s.try_fold_mesh_wave32(), "kind {kind}: waves of 64, no fold");
+            assert_eq!(digest(&s), built);
+        }
+    }
+
+    /// The Intel switch folds what has constant counts, to the bytes `XIAOHU_MESH_FOLD` gives,
+    /// and leaves group memory to that one.
+    #[test]
+    fn the_intel_switch_folds_constant_counts_alone() {
+        use super::super::lower::{INTEL_MESH_FOLD, TEST_INTEL_FORMS};
+        struct Forms(Option<u8>);
+        impl Drop for Forms {
+            fn drop(&mut self) {
+                TEST_INTEL_FORMS.set(self.0);
+            }
+        }
+        let _hosts = Hosts::set(true, true, Some(false));
+        let _forms = Forms(TEST_INTEL_FORMS.replace(Some(INTEL_MESH_FOLD)));
+        for kind in 0..7u32 {
+            let mut direct = pinned_fixture(kind);
+            let passes = direct.threads.map_or(0, |t| t[0] / 32);
+            let i32t = direct.t.i32;
+            assert!(direct.m.fold_mesh_wave32(passes, i32t), "kind {kind}");
+            let mut s = pinned_fixture(kind);
+            assert!(s.try_fold_mesh_wave32(), "kind {kind}");
+            assert_eq!(s.threads, Some([32, 1, 1]), "kind {kind}");
+            assert_eq!(digest(&s), digest(&direct), "kind {kind}");
+        }
+        assert!(!computed_counts().try_fold_mesh_wave32(), "computed counts");
+        assert!(!group_shared(Store::Thread0).try_fold_mesh_wave32(), "group memory");
+        TEST_INTEL_FORMS.set(Some(0));
+        assert!(!pinned_fixture(0).try_fold_mesh_wave32(), "neither switch");
+    }
+
+    /// The barriers of threads that leave early come with a question to the wave, which the
+    /// program's flags declare (the validator refuses it otherwise). Without the Intel bit
+    /// nothing is touched.
+    #[test]
+    fn barriers_of_leavers_declare_wave_operations() {
+        use super::super::lower::{INTEL_EVERY_THREAD_WAITS, TEST_INTEL_FORMS};
+        struct Forms(Option<u8>);
+        impl Drop for Forms {
+            fn drop(&mut self) {
+                TEST_INTEL_FORMS.set(self.0);
+            }
+        }
+        let _forms = Forms(TEST_INTEL_FORMS.get());
+        for forms in [0, INTEL_EVERY_THREAD_WAITS] {
+            TEST_INTEL_FORMS.set(Some(forms));
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let (entry, i32t, void) = (s.entry, s.t.i32, s.t.void);
+            let (steps, end) = (s.m.new_block(), s.m.new_block());
+            let x = s.m.i32(0);
+            let id = s.op(entry, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[x]);
+            let c = s.m.cmp(entry, pred::EQ, id, x);
+            s.m.terminate(entry, Term::CondBr(c, end, steps));
+            let mode = s.m.i32(1 | 2 | 8);
+            s.op(steps, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            s.m.terminate(steps, Term::Br(end));
+            s.m.terminate(end, Term::Ret);
+            s.give_leavers_their_barriers();
+            assert_eq!(s.flags & flags::WAVE_OPS != 0, forms != 0, "forms {forms}");
+            assert_eq!(s.m.usage().wave_ops, forms != 0, "forms {forms}");
+        }
+    }
+
+    /// A mesh program of `threads` lanes with two output rows and no code yet.
+    fn mesh_program(threads: u32) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([threads, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: threads,
+            max_primitives: threads,
+            topology: 2,
+        });
+        for row in 0..2u32 {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        s
+    }
+
+    fn thread_id(s: &mut Shader, block: usize) -> V {
+        let i32t = s.t.i32;
+        s.op(block, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+    }
+
+    fn group_id(s: &mut Shader, block: usize) -> V {
+        let (i32t, x) = (s.t.i32, s.m.i32(0));
+        s.op(block, "groupId.i32", Attr::ReadNone, i32t, 94, &[x])
+    }
+
+    fn set_counts(s: &mut Shader, block: usize, vertices: V, primitives: V) {
+        let void = s.t.void;
+        s.op(block, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[vertices, primitives]);
+    }
+
+    fn barrier(s: &mut Shader, block: usize) {
+        let (void, mode) = (s.t.void, s.m.i32(9));
+        s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    fn branch_to_phi(s: &mut Shader, block: usize, tid: V, on_thread: bool) -> (usize, V) {
+        let group = group_id(s, block);
+        let (low, join) = (s.m.new_block(), s.m.new_block());
+        let (k4, k64) = (s.m.i32(4), s.m.i32(64));
+        let c = if on_thread {
+            s.m.cmp(block, pred::IULT, tid, k64)
+        } else {
+            s.m.cmp(block, pred::IULT, group, k4)
+        };
+        s.m.terminate(block, Term::CondBr(c, low, join));
+        s.m.terminate(low, Term::Br(join));
+        let i32t = s.t.i32;
+        let x = s.m.phi(join, i32t);
+        let zero = s.m.i32(0);
+        s.m.set_phi(x, vec![(zero, low), (k64, block)]);
+        (join, x)
+    }
+
+    fn low_row_or(s: &mut Shader, block: usize, tid: V, x: V) -> V {
+        let k63 = s.m.i32(63);
+        let low = s.m.bin(block, Bin::And, tid, k63);
+        s.m.bin(block, Bin::Or, low, x)
+    }
+
+    fn write_row(s: &mut Shader, block: usize, row: V) {
+        let void = s.t.void;
+        let (zero, f0) = (s.m.i32(0), s.m.f32(0));
+        for col in 0..4u8 {
+            let col = s.m.i8(col);
+            let args = [zero, zero, col, f0, row];
+            s.op(block, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+        }
+        s.op(block, "emitIndices", Attr::NoUnwind, void, 169, &[row, zero, zero, zero]);
+    }
+
+    fn write_rows_below(s: &mut Shader, block: usize, tid: V, n: V) {
+        let (write, done) = (s.m.new_block(), s.m.new_block());
+        let below = s.m.cmp(block, pred::IULT, tid, n);
+        s.m.terminate(block, Term::CondBr(below, write, done));
+        write_row(s, write, tid);
+        s.m.terminate(write, Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+    }
+
+    fn rows_of(s: &Shader, lanes: i64, group: i64) -> Vec<(i64, i64)> {
+        let mut lds = std::collections::HashMap::new();
+        let mut all: Vec<(i64, i64)> = (0..lanes).flat_map(|l| s.m.mesh_rows_in(l, group, &mut lds)).collect();
+        all.sort_unstable();
+        all
+    }
+
+    const GROUPS: [i64; 2] = [0, 63];
+
+    fn folds_alike(mut s: Shader, what: &str) {
+        let threads = s.threads.map_or(0, |t| t[0]);
+        let before = GROUPS.map(|g| rows_of(&s, i64::from(threads), g));
+        assert!(s.try_fold_mesh_wave32(), "{what}: folds");
+        assert_eq!(s.threads, Some([32, 1, 1]), "{what}");
+        assert!(s.m.mesh_counts_set_once_before_outputs(), "{what}: counts once, before outputs");
+        for (g, before) in GROUPS.iter().zip(before) {
+            assert_eq!(rows_of(&s, 32, *g), before, "{what}: the rows the program wrote in group {g}");
+        }
+    }
+
+    fn rows_below(n: i64) -> Vec<(i64, i64)> {
+        let mut rows: Vec<(i64, i64)> =
+            (0..n).flat_map(|r| [(169, r), (171, r), (171, r), (171, r), (171, r)]).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    #[test]
+    fn computed_counts_guard_the_rows_before_and_after_the_fold() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 2] =
+            [("in the entry block", computed_counts), ("thread 0's broadcast", || group_shared(Store::Thread0))];
+        for (what, make) in forms {
+            let mut s = make();
+            for (g, n) in GROUPS.iter().zip([65, 128]) {
+                assert_eq!(rows_of(&s, 128, *g), rows_below(n), "{what}: group {g} before the fold");
+            }
+            assert!(s.try_fold_mesh_wave32(), "{what}: folds");
+            for (g, n) in GROUPS.iter().zip([65, 128]) {
+                assert_eq!(rows_of(&s, 32, *g), rows_below(n), "{what}: group {g} after the fold");
+            }
+        }
+    }
+
+    fn computed_counts() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (k63, k65) = (s.m.i32(63), s.m.i32(65));
+        let low = s.m.bin(b, Bin::And, group, k63);
+        let n = s.m.bin(b, Bin::Add, low, k65);
+        let i32t = s.t.i32;
+        s.flags |= flags::WAVE_OPS;
+        let n = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[n]);
+        set_counts(&mut s, b, n, n);
+        write_rows_below(&mut s, b, tid, n);
+        s
+    }
+
+    fn counts_after_a_group_branch() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (other, join) = (s.m.new_block(), s.m.new_block());
+        let four = s.m.i32(4);
+        let few = s.m.cmp(b, pred::IULT, group, four);
+        s.m.terminate(b, Term::CondBr(few, other, join));
+        s.m.terminate(other, Term::Br(join));
+        let i32t = s.t.i32;
+        let n = s.m.phi(join, i32t);
+        let (k64, k128) = (s.m.i32(64), s.m.i32(128));
+        s.m.set_phi(n, vec![(k64, b), (k128, other)]);
+        set_counts(&mut s, join, n, n);
+        write_rows_below(&mut s, join, tid, n);
+        s
+    }
+
+    fn thread_counts() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let one = s.m.i32(1);
+        let n = s.m.bin(b, Bin::Add, tid, one);
+        set_counts(&mut s, b, n, n);
+        write_row(&mut s, b, tid);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    fn thread_phi_before_counts() -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let (other, join) = (s.m.new_block(), s.m.new_block());
+        let four = s.m.i32(4);
+        let few = s.m.cmp(b, pred::IULT, group, four);
+        s.m.terminate(b, Term::CondBr(few, other, join));
+        let zero = s.m.i32(0);
+        let same = s.m.bin(other, Bin::Or, tid, zero);
+        s.m.terminate(other, Term::Br(join));
+        let i32t = s.t.i32;
+        let row = s.m.phi(join, i32t);
+        s.m.set_phi(row, vec![(tid, b), (same, other)]);
+        let k128 = s.m.i32(128);
+        set_counts(&mut s, join, k128, k128);
+        write_row(&mut s, join, row);
+        s.m.terminate(join, Term::Ret);
+        s
+    }
+
+    fn phi_then_barrier(on_thread: bool) -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let tid = thread_id(&mut s, b);
+        let (join, x) = branch_to_phi(&mut s, b, tid, on_thread);
+        barrier(&mut s, join);
+        let k128 = s.m.i32(128);
+        set_counts(&mut s, join, k128, k128);
+        let row = low_row_or(&mut s, join, tid, x);
+        write_row(&mut s, join, row);
+        s.m.terminate(join, Term::Ret);
+        s
+    }
+
+    fn lane_read_of_a_phi_then_an_early_return(on_thread: bool) -> Shader {
+        let mut s = mesh_program(128);
+        let b = s.entry;
+        let k128 = s.m.i32(128);
+        set_counts(&mut s, b, k128, k128);
+        let tid = thread_id(&mut s, b);
+        let (join, x) = branch_to_phi(&mut s, b, tid, on_thread);
+        let i32t = s.t.i32;
+        s.flags |= flags::WAVE_OPS;
+        let read = s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let (out, rest) = (s.m.new_block(), s.m.new_block());
+        let k100 = s.m.i32(100);
+        let past = s.m.cmp(join, pred::IUGE, tid, k100);
+        s.m.terminate(join, Term::CondBr(past, out, rest));
+        s.m.terminate(out, Term::Ret);
+        let row = low_row_or(&mut s, rest, tid, read);
+        write_row(&mut s, rest, row);
+        s.m.terminate(rest, Term::Ret);
+        s
+    }
+
+    #[test]
+    fn the_switch_takes_a_phi_a_branch_on_the_thread_decides_as_the_threads() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn(bool) -> Shader); 2] = [
+            ("a phi, a barrier and the counts", phi_then_barrier),
+            ("a lane read of a phi, an early return", lane_read_of_a_phi_then_an_early_return),
+        ];
+        for (what, make) in forms {
+            let mut s = make(true);
+            assert!(!s.try_fold_mesh_wave32(), "{what}, on the thread: no fold");
+            assert_eq!(s.threads, Some([128, 1, 1]), "{what}");
+            folds_alike(make(false), &format!("{what}, on the group"));
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Store {
+        Thread0,
+        Thread127,
+        SlotPerThread,
+        BarrierOfThread0,
+        LoadOfTheThread,
+        AfterTheCounts,
+    }
+
+    fn group_shared(form: Store) -> Shader {
+        let mut s = mesh_program(128);
+        s.lds_dwords = 128;
+        let lds = s.lds();
+        let b = s.entry;
+        if let Store::AfterTheCounts = form {
+            let k128 = s.m.i32(128);
+            set_counts(&mut s, b, k128, k128);
+        }
+        let tid = thread_id(&mut s, b);
+        let group = group_id(&mut s, b);
+        let zero = s.m.i32(0);
+        let join = s.m.new_block();
+        if let Store::SlotPerThread = form {
+            let slot = s.m.element(b, lds, tid);
+            s.m.store(b, slot, tid);
+            s.m.terminate(b, Term::Br(join));
+        } else {
+            let writer = s.m.i32(if let Store::Thread127 = form { 127 } else { 0 });
+            let write = s.m.new_block();
+            let is_writer = s.m.cmp(b, pred::EQ, tid, writer);
+            s.m.terminate(b, Term::CondBr(is_writer, write, join));
+            let (k63, k65) = (s.m.i32(63), s.m.i32(65));
+            let low = s.m.bin(write, Bin::And, group, k63);
+            let n = s.m.bin(write, Bin::Add, low, k65);
+            let slot = s.m.element(write, lds, zero);
+            s.m.store(write, slot, n);
+            if let Store::BarrierOfThread0 = form {
+                barrier(&mut s, write);
+            }
+            s.m.terminate(write, Term::Br(join));
+        }
+        barrier(&mut s, join);
+        let slot0 = s.m.element(join, lds, zero);
+        let n = s.m.load(join, slot0);
+        let own = if let Store::LoadOfTheThread = form {
+            let slot = s.m.element(join, lds, tid);
+            Some(s.m.load(join, slot))
+        } else {
+            None
+        };
+        if !matches!(form, Store::AfterTheCounts) {
+            set_counts(&mut s, join, n, n);
+        }
+        let row = match own {
+            Some(x) => {
+                let none = s.m.bin(join, Bin::And, x, zero);
+                s.m.bin(join, Bin::Add, tid, none)
+            }
+            None => tid,
+        };
+        write_rows_below(&mut s, join, row, n);
+        s
+    }
+
+    #[test]
+    fn the_switch_folds_thread_0s_broadcast_of_the_counts() {
+        {
+            let _intel = Hosts::set(true, true, Some(false));
+            let mut s = group_shared(Store::Thread0);
+            assert!(!s.try_fold_mesh_wave32(), "no fold without the switch");
+        }
+        let _nvidia = Hosts::set(true, false, Some(true));
+        folds_alike(group_shared(Store::Thread0), "thread 0's broadcast");
+    }
+
+    #[test]
+    fn the_switch_refuses_group_shared_memory_the_first_pass_would_not_write_alike() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let folded: Vec<&str> = [
+            ("thread 127's store", Store::Thread127),
+            ("a slot per thread", Store::SlotPerThread),
+            ("a barrier only thread 0 reaches", Store::BarrierOfThread0),
+            ("a load of the thread's own slot before the counts", Store::LoadOfTheThread),
+            ("thread 0's store after counts set in the entry block", Store::AfterTheCounts),
+        ]
+        .into_iter()
+        .filter(|&(_, form)| group_shared(form).try_fold_mesh_wave32())
+        .map(|(what, _)| what)
+        .collect();
+        assert!(folded.is_empty(), "folded: {folded:?}");
+    }
+
+    #[test]
+    fn the_switch_folds_counts_computed_from_the_group() {
+        let forms: [(&str, fn() -> Shader); 2] = [
+            ("counts in the entry block", computed_counts),
+            ("counts after a branch on the group", counts_after_a_group_branch),
+        ];
+        for (what, make) in forms {
+            {
+                let _intel = Hosts::set(true, true, Some(false));
+                let mut s = make();
+                assert!(!s.try_fold_mesh_wave32(), "{what}: no fold without the switch");
+            }
+            let _nvidia = Hosts::set(true, false, Some(true));
+            folds_alike(make(), what);
+        }
+    }
+
+    #[test]
+    fn the_switch_refuses_counts_of_the_thread_and_counts_left_in_the_passes() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 2] = [
+            ("counts of tid + 1", thread_counts),
+            ("a phi of the thread's values before the counts", thread_phi_before_counts),
+        ];
+        for (what, make) in forms {
+            let mut s = make();
+            assert!(!s.try_fold_mesh_wave32(), "{what}: no fold");
+            assert_eq!(s.threads, Some([128, 1, 1]), "{what}");
+        }
+    }
+
+    fn finish_folded(s: Shader, what: &str) -> Option<Result<(), String>> {
+        use super::super::validator::Validator;
+        let before = MESH_FOLDS.get();
+        let mut dxil = s.finish();
+        assert!(MESH_FOLDS.get() > before, "{what}: folds in finish");
+        let mut v = Validator::load(Validator::default_path().as_deref()).ok()?;
+        Some(v.validate(&mut dxil))
+    }
+
+    #[test]
+    fn the_switch_forms_pass_dxil_validation_needs_dxil_dll() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let forms: [(&str, fn() -> Shader); 6] = [
+            ("constant counts", || pinned_fixture(1)),
+            ("counts in the entry block", computed_counts),
+            ("counts after a branch on the group", counts_after_a_group_branch),
+            ("a group phi, a barrier and the counts", || phi_then_barrier(false)),
+            ("a lane read, an early return", || lane_read_of_a_phi_then_an_early_return(false)),
+            ("thread 0's broadcast of the counts", || group_shared(Store::Thread0)),
+        ];
+        let mut validated = 0;
+        for (what, make) in forms {
+            match finish_folded(make(), what) {
+                Some(Ok(())) => validated += 1,
+                Some(Err(e)) => panic!("{what}: DXIL validation failed: {e}"),
+                None => {}
+            }
+        }
+        if validated == 0 {
+            eprintln!("no dxil.dll: the forms folded, none was validated (set XIAOHU_DXIL)");
+        }
+    }
 }

@@ -749,7 +749,9 @@ impl BindingRouter {
                         outcome.menu_actions |= crate::settings::TOGGLE;
                     }
                 }
-                pad.buttons &= !PRIVATE_BITS;
+                // A button of a `Create + <button>` combination is the
+                // combination's until it is let go, in the menu too.
+                pad.buttons &= !(PRIVATE_BITS | self.latched_chords[slot]);
                 continue;
             }
 
@@ -1199,6 +1201,35 @@ mod tests {
         assert_eq!(out3.menu_actions, crate::settings::TOGGLE);
         assert!(!out3.toggle_perf_panel);
         assert_eq!(pads_open[0].unwrap().buttons, A);
+    }
+
+    #[test]
+    fn what_closes_the_menu_stays_the_pads_own_button_until_it_is_let_go() {
+        let (table, warnings) =
+            BindingTable::parse_entries([("bind_b", "pad:a"), ("bind_create_x", "menu")]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut router = BindingRouter::new();
+        let mut keys = Vec::new();
+        let mut poll = |buttons: u32, own_buttons: bool| {
+            let mut pads = pad_with(buttons);
+            let out = router.apply_poll(&table, &mut pads, &mut keys, own_buttons, |_| 0);
+            (pads[0].unwrap().buttons, out.menu_actions)
+        };
+        // B closes the open menu; while the menu holds B back it stays B, so
+        // that the menu's mask takes it out. Bound again, it would be an A.
+        assert_eq!(poll(B, true), (B, 0));
+        assert_eq!(poll(B, true), (B, 0));
+        assert_eq!(poll(B, false), (A, 0));
+        assert_eq!(poll(0, false), (0, 0));
+
+        // Create + X closes the menu: X, which is none of the menu's buttons,
+        // must not reach the title while Create is still held back.
+        assert_eq!(poll(VIEW | CREATE_BIT, true), (VIEW, 0));
+        assert_eq!(poll(VIEW | CREATE_BIT | X, true), (VIEW, crate::settings::TOGGLE));
+        assert_eq!(poll(VIEW | CREATE_BIT | X, true), (VIEW, 0));
+        assert_eq!(poll(X, false), (0, 0));
+        assert_eq!(poll(0, false), (0, 0));
+        assert_eq!(poll(X, false), (X, 0));
     }
 
     #[test]

@@ -1484,6 +1484,16 @@ pub mod fg_telemetry {
         }
     }
 
+    /// Names the currently active frame generator for shortfall warning lines.
+    pub(crate) fn dropped_gen_label(running: Option<crate::dlssfg::Generator>) -> &'static str {
+        match running {
+            Some(crate::dlssfg::Generator::Dlss) => "DLSS Frame Generation",
+            Some(crate::dlssfg::Generator::Fsr) => "FSR Frame Generation",
+            Some(crate::dlssfg::Generator::Mvfg) => "MVFG Frame Generation",
+            None => "Frame Generation",
+        }
+    }
+
     /// Records generated frames dropped directly by the pacer/queue (e.g. resize,
     /// late frame overwrite, no inputs, no camera, or generation failure) so
     /// `skipped_gen=` surfaces exact drop causes even without Streamline `GetState`.
@@ -1494,6 +1504,7 @@ pub mod fg_telemetry {
         note_reason(reason);
         let skipped_total = SKIPPED_GEN_TOTAL.fetch_add(count, Relaxed) + count;
         if let Some(burst) = SHORTFALL_LIMIT.note(now_ms()) {
+            let label = dropped_gen_label(crate::dlssfg::running());
             tracing::warn!(
                 target: "xiaohu_gpu::streamline::untagged",
                 frame,
@@ -1502,7 +1513,7 @@ pub mod fg_telemetry {
                 events = burst,
                 skipped_total,
                 skipped_gen = skipped_total,
-                "DLSS Frame Generation: showed fewer generated frames than requested (skipped_total={skipped_total}, skipped_gen={skipped_total}, reason={reason})"
+                "{label}: showed fewer generated frames than requested (skipped_total={skipped_total}, skipped_gen={skipped_total}, reason={reason})"
             );
         }
     }
@@ -2110,6 +2121,24 @@ mod tests {
             vec![RescueStep::StayedAway { attempt: 1 }]
         );
         assert_eq!(r.phase, RescuePhase::Idle);
+    }
+
+    #[test]
+    fn dropped_gen_label_names_active_generator() {
+        use crate::dlssfg::Generator;
+        assert_eq!(
+            fg_telemetry::dropped_gen_label(Some(Generator::Dlss)),
+            "DLSS Frame Generation"
+        );
+        assert_eq!(
+            fg_telemetry::dropped_gen_label(Some(Generator::Fsr)),
+            "FSR Frame Generation"
+        );
+        assert_eq!(
+            fg_telemetry::dropped_gen_label(Some(Generator::Mvfg)),
+            "MVFG Frame Generation"
+        );
+        assert_eq!(fg_telemetry::dropped_gen_label(None), "Frame Generation");
     }
 
     #[test]

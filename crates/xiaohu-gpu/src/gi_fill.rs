@@ -1,5 +1,13 @@
-//! Fills the holes the title's screen-probe final gather leaves in its diffuse
-//! indirect light, right after the gather writes it.
+//! Fills the holes the title's screen-probe final gather leaves in its indirect
+//! light, right after the gather writes it.
+//!
+//! The names here are the wrong way round, and stay for the switches' sake: the
+//! gather's image at dword 96 ([`LIGHT`], "diffuse") is its light for ROUGH
+//! REFLECTIONS, the one at dword 112 ([`SPECULAR`]) its DIFFUSE light. Both get
+//! the same sums, so nothing is left out by that. But the first is zero on
+//! purpose wherever the title traces rays for the reflection: see
+//! [`rough_only`]. The final image of the speck removal ([`FINAL`]) is the
+//! rough reflections' as well.
 //!
 //! Licensed under GPL-3.0-or-later.
 //!
@@ -51,13 +59,63 @@ fn every_gather() -> bool {
     *ON.get_or_init(|| env_u32("XIAOHU_GI_FILL_EVERY_GATHER", "VICTORY_GI_FILL_EVERY_GATHER").unwrap_or(0) != 0)
 }
 
-/// The gather's diffuse light: table 1, dword 96 (a UAV).
+/// The gather's light for rough reflections (not its diffuse light): table 1, dword 96 (a UAV).
 pub(crate) const LIGHT: (u8, u32) = (1, 96);
 
 /// The three passes, built once: on first use, or ahead by [`prewarm`].
 static FILL_PASS: OnceLock<Option<Pass>> = OnceLock::new();
 static PACKED_PASS: OnceLock<Option<Pass>> = OnceLock::new();
 static DESPECKLE_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+static ROUGH_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+/// The title's marks of a pixel's surface beside the gather: table 1, dword 64 (an SRV of the stencil plane). Bit 2 of
+/// green: a rough surface, whose reflection is [`LIGHT`]'s.
+pub(crate) const MARKS: (u8, u32) = (1, 64);
+
+/// `XIAOHU_GI_FILL_ROUGH_ONLY=1` (or `VICTORY_GI_FILL_ROUGH_ONLY=1`, default OFF): mode 2 on [`LIGHT`] leaves out the
+/// pixels whose reflection the title traces. Their zeros are no holes: counted as such, they darken the rough pixels
+/// beside them (to three quarters in the mean, for 2 to 10 % of the rough pixels of three recorded frames).
+pub(crate) fn rough_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_ROUGH_ONLY", "VICTORY_GI_FILL_ROUGH_ONLY");
+        tracing::info!(on, "GI fill of the rough reflections leaves traced pixels out (XIAOHU_GI_FILL_ROUGH_ONLY)");
+        on
+    })
+}
+
+/// [`SMOOTH_SOURCE`], with the pixels not marked rough outside the image, as it were.
+fn rough_source() -> String {
+    SMOOTH_SOURCE
+        .replace("DescriptorTable(SRV(t0))\"", "DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1))\"")
+        .replace("Texture2D<float> depth : register(t0);", "Texture2D<float> depth : register(t0);\nTexture2D<uint4> marks : register(t1);")
+        .replace("= ok ? 1 : 0;", "= ok && (marks.Load(int3(q, 0)).y & 4u) != 0u ? 1 : 0;")
+        .replace("if (dc == 0.0) return;", "if (dc == 0.0 || inside[lt.y + 4][lt.x + 4] == 0) return;")
+}
+
+fn build_rough(device: &ID3D12Device) -> Option<Pass> {
+    make_from(device, &rough_source(), s!("smooth"))
+        .inspect_err(|error| tracing::warn!(%error, "GI fill: no pass for rough pixels alone; the plain one runs"))
+        .ok()
+}
+
+/// Whether `desc` is the image of [`MARKS`] for light of `light`'s size.
+pub(crate) fn fits_marks(desc: &D3D12_RESOURCE_DESC, light: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+    };
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && (desc.Width, desc.Height) == (light.Width, light.Height)
+        && desc.SampleDesc.Count == 1
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R24G8_TYPELESS
+                | DXGI_FORMAT_D24_UNORM_S8_UINT
+                | DXGI_FORMAT_R32G8X24_TYPELESS
+                | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+        )
+}
 
 fn build_fill(device: &ID3D12Device) -> Option<Pass> {
     make(device).inspect_err(|error| tracing::warn!(%error, "GI hole fill unavailable")).ok()
@@ -94,8 +152,20 @@ pub(crate) fn prewarm(device: &ID3D12Device) {
     let spawned = std::thread::Builder::new().name("xiaohu-gi-prewarm".into()).spawn(move || {
         let device = device;
         let start = std::time::Instant::now();
+        if on() && quick_both() {
+            QUICK_BOTH_PASS.get_or_init(|| build_quick_both(&device.0));
+        }
+        if despeckle_mode() == 3 {
+            LONE_PASS.get_or_init(|| build_lone(&device.0));
+        }
+        if despeckle_on() && quick() {
+            QUICK_DESPECKLE_PASS.get_or_init(|| build_quick_despeckle(&device.0));
+        }
         if on() {
             FILL_PASS.get_or_init(|| build_fill(&device.0));
+            if mode() == 2 && rough_only() {
+                ROUGH_PASS.get_or_init(|| build_rough(&device.0));
+            }
             if specular_on() {
                 PACKED_PASS.get_or_init(|| build_packed(&device.0));
             }
@@ -361,18 +431,22 @@ void smooth(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint3 at : SV
 }
 "#;
 
-/// The last spatial filter of the screen-probe indirect light
-/// (`ff6fdf23ce0b9048`): after it the light image (table 1, dword 72) is final
-/// and goes to the composite (`71883e40620a567a`).
+/// The last spatial filter of the reflections' rays (`ff6fdf23ce0b9048`):
+/// after it their image (table 1, dword 72) goes to the resolve over time
+/// (`71883e40620a567a`), which is what the switch's words "final indirect
+/// light" and "composite" are about. Both filters write one ray's colour into
+/// all of its two by two pixels, and on smooth surfaces they pass each ray
+/// through as it is. With ray tracing off as with it on, this is the one place
+/// between the rays and their history where a single hot ray is held.
 pub(crate) fn is_final_filter(hash: &str) -> bool {
     hash == "ff6fdf23ce0b9048"
 }
 
-/// The final indirect light image: table 1, dword 72 (a UAV) of the last filter.
+/// The image of [`is_final_filter`]: table 1, dword 72 (a UAV).
 pub(crate) const FINAL: (u8, u32) = (1, 72);
 
-/// Speck removal on the final indirect light (`XIAOHU_GI_DESPECKLE`, default
-/// `2` strong since 3.3.5; `1` normal; `0` off).
+/// Speck removal on [`FINAL`] (`XIAOHU_GI_DESPECKLE`, default `2` strong since
+/// 3.3.5; `1` normal; `0` off; `3` strong, and a lone hot ray leaves no spot).
 ///
 /// 17 Dec 2026: the band under a moving car in shade is the final indirect
 /// light's dark specks (1 render pixel each, ~5 % of the pixels next to the
@@ -384,14 +458,35 @@ pub(crate) fn despeckle_on() -> bool {
     despeckle_mode() != 0
 }
 
-/// `0` off, `1` on, `2` strong (wider reach, stricter speck bounds).
+/// `0` off, `1` on, `2` strong (wider reach, stricter speck bounds), `3` as
+/// `2` by a shader of its own ([`LONE`]).
 fn despeckle_mode() -> u32 {
     static MODE: OnceLock<u32> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = env_u32("XIAOHU_GI_DESPECKLE", "VICTORY_GI_DESPECKLE").unwrap_or(2).min(2);
-        tracing::info!(mode, "GI speck removal on the final indirect light (XIAOHU_GI_DESPECKLE: 0 off, 1 on, 2 strong)");
+        let mode = despeckle_mode_from(env_u32("XIAOHU_GI_DESPECKLE", "VICTORY_GI_DESPECKLE"));
+        tracing::info!(mode, "GI speck removal on the final indirect light (XIAOHU_GI_DESPECKLE: 0 off, 1 on, 2 strong, 3 strong without spots)");
         mode
     })
+}
+
+fn despeckle_mode_from(asked: Option<u32>) -> u32 {
+    asked.unwrap_or(2).min(3)
+}
+
+/// Mode 3's shader, and the side of its groups. If it cannot be made, mode 2
+/// runs.
+const LONE: &str = include_str!("gi_despeckle_lone.hlsl");
+const LONE_GROUP: u32 = 16;
+static LONE_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+fn lone_source() -> String {
+    format!("#define RS \"RootConstants(num32BitConstants=2, b0), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t0))\"\n{LONE}")
+}
+
+fn build_lone(device: &ID3D12Device) -> Option<Pass> {
+    make_from(device, &lone_source(), s!("despeckle"))
+        .inspect_err(|error| tracing::warn!(%error, "GI speck removal: no pass for mode 3; mode 2 runs"))
+        .ok()
 }
 
 const DESPECKLE_SOURCE: &str = r#"
@@ -482,6 +577,112 @@ void despeckle(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint3 at :
 }
 "#;
 
+/// The quick set of the passes: one shader for the diffuse and the packed specular light of mode 2, one for the speck
+/// removal. See the text's head for what differs and why the picture does not.
+const QUICK: &str = include_str!("gi_fill_quick.hlsl");
+/// Both quick passes' constants: width, height, `level`, one unused, and the numbers 1 to 8.
+const QUICK_CONSTANTS: u32 = 12;
+/// The sides of a quick pass's group.
+const QUICK_GROUP: u32 = 16;
+/// How far mode 2's sums go out in the quick shader: [`radius`] unset.
+const QUICK_REACH: u32 = 2;
+
+static QUICK_BOTH_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+static QUICK_DESPECKLE_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+/// `XIAOHU_GI_FILL_FAST=1` (or `VICTORY_GI_FILL_FAST=1`, default OFF): the fill of the diffuse and the specular light in
+/// one dispatch, and the speck removal, by shaders with the same sums and less work ([`QUICK`]). Where one cannot be
+/// made or does not fit (another `XIAOHU_GI_FILL_RADIUS`, no specular image), the plain passes run.
+pub(crate) fn quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST");
+        tracing::info!(on, "GI fill and speck removal with less work, the same picture (XIAOHU_GI_FILL_FAST)");
+        on
+    })
+}
+
+/// Whether [`both`] can stand for [`after`] and [`after_packed`]: mode 2 at the reach it is written for, and without
+/// [`rough_only`], which it does not know.
+pub(crate) fn quick_both() -> bool {
+    quick() && mode() == 2 && radius() == QUICK_REACH && specular_on() && !rough_only()
+}
+
+/// The fill's quick text; `apart`: reading images of their own (the check).
+fn quick_both_source(apart: bool) -> String {
+    let more = if apart { ", DescriptorTable(UAV(u2, numDescriptors = 2))" } else { "" };
+    let apart = if apart { "#define APART\n" } else { "" };
+    format!(
+        "#define RS \"RootConstants(num32BitConstants=12, b0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1)), \
+         DescriptorTable(SRV(t0)){more}\"\n#define REACH {QUICK_REACH}\n{apart}{QUICK}"
+    )
+}
+
+/// The speck removal's quick text, for a mode of [`despeckle_mode`].
+fn quick_despeckle_source(mode: u32, apart: bool) -> String {
+    let more = if apart { ", DescriptorTable(UAV(u2, numDescriptors = 2))" } else { "" };
+    let apart = if apart { "#define APART\n" } else { "" };
+    let reach = if mode >= 2 { 3 } else { 2 };
+    format!(
+        "#define RS \"RootConstants(num32BitConstants=12, b0), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t0)){more}\"\n\
+         #define DESPECKLE\n#define REACH {reach}\n{apart}{QUICK}"
+    )
+}
+
+fn quick_words([w, h]: [u32; 2], level: u32) -> [u32; QUICK_CONSTANTS as usize] {
+    [w, h, level, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+}
+
+fn build_quick_both(device: &ID3D12Device) -> Option<Pass> {
+    make_from(device, &quick_both_source(false), s!("fill_both"))
+        .inspect_err(|error| tracing::warn!(%error, "GI fill: no quick pass; the plain ones run"))
+        .ok()
+}
+
+fn build_quick_despeckle(device: &ID3D12Device) -> Option<Pass> {
+    make_from(device, &quick_despeckle_source(despeckle_mode(), false), s!("despeckle"))
+        .inspect_err(|error| tracing::warn!(%error, "GI speck removal: no quick pass; the plain one runs"))
+        .ok()
+}
+
+/// [`after`] and [`after_packed`] in one dispatch, over the diffuse light `image` and the specular light `specular`, both
+/// of `desc`'s size, with `depth`. False if it recorded nothing: the caller records the two.
+pub(crate) fn both(
+    list: &HostList,
+    desc: &D3D12_RESOURCE_DESC,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    specular: D3D12_GPU_DESCRIPTOR_HANDLE,
+    depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(host) = host() else { return false };
+    let Some(pass) = QUICK_BOTH_PASS.get_or_init(|| build_quick_both(&host.device)) else {
+        return false;
+    };
+    let size = [desc.Width as u32, desc.Height];
+    let words = quick_words(size, min_empty());
+    let l = &list.list;
+    crate::cardzones::own(list, "layer: GI hole fill");
+    crate::barriers::uav_wait(list);
+    crate::barriers::drop_covered::work(list);
+    crate::barriers::dirty_stages::mark_compute(list);
+    // SAFETY: the title's gather just wrote these UAVs; its heap remains set.
+    unsafe {
+        l.SetComputeRootSignature(&pass.root);
+        l.SetComputeRoot32BitConstants(0, QUICK_CONSTANTS, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, image);
+        l.SetComputeRootDescriptorTable(2, specular);
+        l.SetComputeRootDescriptorTable(3, depth);
+        l.SetPipelineState(&pass.pipeline);
+        l.Dispatch(size[0].div_ceil(QUICK_GROUP), size[1].div_ceil(QUICK_GROUP), 1);
+    }
+    crate::barriers::uav_wait(list);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(width = size[0], height = size[1], "GI hole and specular fill recorded in one quick pass (first time)");
+    });
+    true
+}
+
 /// Records the speck removal over the final indirect light `image` with
 /// `depth`. Replaces the list's compute root signature and pipeline; false if
 /// it recorded nothing.
@@ -491,11 +692,28 @@ pub(crate) fn despeckle(
     image: D3D12_GPU_DESCRIPTOR_HANDLE,
     depth: D3D12_GPU_DESCRIPTOR_HANDLE,
 ) -> bool {
-    let Some(pass) = DESPECKLE_PASS.get_or_init(|| build_despeckle(&host()?.device)) else {
+    let lone = if despeckle_mode() == 3 {
+        LONE_PASS.get_or_init(|| build_lone(&host()?.device)).as_ref()
+    } else {
+        None
+    };
+    let quick = if quick() && lone.is_none() {
+        QUICK_DESPECKLE_PASS.get_or_init(|| build_quick_despeckle(&host()?.device)).as_ref()
+    } else {
+        None
+    };
+    let plain = || DESPECKLE_PASS.get_or_init(|| build_despeckle(&host()?.device)).as_ref();
+    let Some(pass) = lone.or(quick).or_else(plain) else {
         return false;
     };
     let (w, h) = (desc.Width as u32, desc.Height);
-    let words = [w, h, u32::from(despeckle_mode() == 2)];
+    // (The plain pass takes the first three, mode 3's the first two.)
+    let words = quick_words([w, h], u32::from(despeckle_mode() >= 2));
+    let (count, group) = match (lone, quick) {
+        (Some(_), _) => (2, LONE_GROUP),
+        (None, Some(_)) => (QUICK_CONSTANTS, QUICK_GROUP),
+        (None, None) => (3, 8),
+    };
     let l = &list.list;
     crate::cardzones::own(list, "layer: GI speck removal");
     crate::barriers::uav_wait(list);
@@ -504,21 +722,23 @@ pub(crate) fn despeckle(
     // SAFETY: the title's filter just wrote this UAV; its heap remains set.
     unsafe {
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, count, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
         l.SetComputeRootDescriptorTable(2, depth);
         l.SetPipelineState(&pass.pipeline);
-        l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        l.Dispatch(w.div_ceil(group), h.div_ceil(group), 1);
     }
     crate::barriers::uav_wait(list);
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(width = w, height = h, "GI speck removal recorded (first time)"));
+    SAID.call_once(|| {
+        tracing::info!(width = w, height = h, quick = quick.is_some(), lone = lone.is_some(), "GI speck removal recorded (first time)");
+    });
     true
 }
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+pub(crate) struct Pass {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pipeline: ID3D12PipelineState,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -531,7 +751,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
     make_from(device, source, entry)
 }
 
-fn make_from(device: &ID3D12Device, source: &str, entry: windows::core::PCSTR) -> windows::core::Result<Pass> {
+pub(crate) fn make_from(device: &ID3D12Device, source: &str, entry: windows::core::PCSTR) -> windows::core::Result<Pass> {
     let code = crate::host::compile(source, entry, s!("cs_5_1"))?;
     let root = crate::root_sig_fallback::create_root_signature_or_text(device, &code, source)?;
     // SAFETY: `root` and `code` live through `CreateComputePipelineState`.
@@ -564,7 +784,7 @@ pub(crate) fn fits_view(words: Option<&[u32; 10]>) -> bool {
     words.is_none_or(|d| crate::resource::pc_format(d[0]) == 26 && d[4] == 0 && d[5] == 0)
 }
 
-/// The gather's packed specular light (table 1, dword 112, a UAV).
+/// The gather's packed diffuse light, whatever the name says (table 1, dword 112, a UAV).
 pub(crate) const SPECULAR: (u8, u32) = (1, 112);
 
 /// Mode 2 also on the packed specular light (`XIAOHU_GI_FILL_SPECULAR`,
@@ -622,18 +842,25 @@ pub(crate) fn after_packed(
 /// recorded nothing.
 /// `depth`: the scene's depth at the image's size, needed by mode 2 (without
 /// it mode 2 records nothing).
+/// `marks`: the view of [`MARKS`], for [`rough_only`] in mode 2; without it the plain pass runs.
 pub(crate) fn after(
     list: &HostList,
     desc: &D3D12_RESOURCE_DESC,
     image: D3D12_GPU_DESCRIPTOR_HANDLE,
     depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    marks: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
 ) -> bool {
     if mode() == 2 && depth.is_none() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::warn!("GI fill mode 2: no depth of the image's size in the gather's tables; nothing recorded"));
         return false;
     }
-    let Some(pass) = FILL_PASS.get_or_init(|| build_fill(&host()?.device)) else {
+    let rough = marks.filter(|_| mode() == 2).and_then(|marks| {
+        let pass = ROUGH_PASS.get_or_init(|| build_rough(&host()?.device)).as_ref()?;
+        Some((pass, marks))
+    });
+    let plain = || FILL_PASS.get_or_init(|| build_fill(&host()?.device)).as_ref();
+    let Some(pass) = rough.map(|(pass, _)| pass).or_else(plain) else {
         return false;
     };
     let (w, h) = (desc.Width as u32, desc.Height);
@@ -651,14 +878,20 @@ pub(crate) fn after(
         if let Some(depth) = depth.filter(|_| mode() == 2) {
             l.SetComputeRootDescriptorTable(2, depth);
         }
+        if let Some((_, marks)) = rough {
+            l.SetComputeRootDescriptorTable(3, marks);
+        }
         l.SetPipelineState(&pass.pipeline);
         l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
     }
     crate::barriers::uav_wait(list);
     static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| tracing::info!(width = w, height = h, "GI hole fill recorded (first time)"));
+    SAID.call_once(|| tracing::info!(width = w, height = h, rough_only = rough.is_some(), "GI hole fill recorded (first time)"));
     true
 }
+
+#[cfg(test)]
+mod check;
 
 #[cfg(test)]
 mod tests {
@@ -686,6 +919,166 @@ mod tests {
         assert!(crate::host::compile(SOURCE, s!("fill"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(SMOOTH_SOURCE, s!("smooth"), s!("cs_5_1")).is_ok());
         assert!(crate::host::compile(DESPECKLE_SOURCE, s!("despeckle"), s!("cs_5_1")).is_ok());
+    }
+
+    #[test]
+    fn the_pass_for_rough_pixels_alone_compiles_and_reads_the_marks() {
+        let source = rough_source();
+        assert_eq!(source.matches("register(t1)").count(), 1);
+        assert_eq!(source.matches("SRV(t1)").count(), 1);
+        assert_eq!(source.matches("marks.Load").count(), 1);
+        assert_eq!(source.matches("|| inside[lt.y + 4][lt.x + 4] == 0) return;").count(), 1);
+        assert!(crate::host::compile(&source, s!("smooth"), s!("cs_5_1")).is_ok());
+    }
+
+    /// On the software device: an even glow over a wall whose right half is traced, so empty there. The plain pass
+    /// darkens the rough pixels beside it; the marked one leaves them, and still fills a hole among them.
+    #[test]
+    fn traced_pixels_do_not_darken_the_rough_ones() {
+        use crate::ambient::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8_UINT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT};
+        const W: usize = 32;
+        const H: usize = 16;
+        const LIT: u32 = (13 << 6) | (13 << 17) | (13 << 27);
+        let hole = 8 * W + 6;
+        let mut given = [0u32; W * H];
+        let mut marked = [0u16; W * H];
+        for at in (0..W * H).filter(|at| at % W < 16) {
+            given[at] = if at == hole { 0 } else { LIT };
+            marked[at] = 4 << 8;
+        }
+        let mut warp = WarpHarness::new();
+        let (writes, reads) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let from = D3D12_RESOURCE_STATE_COPY_DEST;
+        let (w, h, plain) = (W as u32, H as u32, D3D12_RESOURCE_FLAG_NONE);
+        let (light, light_desc) =
+            warp.make_tex2d(w, h, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, writes);
+        let (depth, depth_desc) = warp.make_tex2d(w, h, DXGI_FORMAT_R32_FLOAT, plain, from);
+        let (marks, marks_desc) = warp.make_tex2d(w, h, DXGI_FORMAT_R8G8_UINT, plain, from);
+        warp.upload_tex(&depth, &depth_desc, &[0.05f32; W * H], from, reads);
+        warp.upload_tex(&marks, &marks_desc, &marked, from, reads);
+        warp.set_uav_2d(0, &light, DXGI_FORMAT_R11G11B10_FLOAT);
+        warp.set_srv_2d(1, &depth, DXGI_FORMAT_R32_FLOAT);
+        warp.set_srv_2d(2, &marks, DXGI_FORMAT_R8G8_UINT);
+        let heap = warp.heap.clone();
+        let tables = [0, 1, 2].map(|slot| warp.gpu(slot));
+        let words = [w, h, 2, 3];
+        let mut left = |source: &str, used: usize| -> Vec<u32> {
+            let pass = make_from(&warp.device, source, s!("smooth")).expect("the pass");
+            warp.upload_tex(&light, &light_desc, &given, writes, writes);
+            // SAFETY: an open list; the views, the heap and the pass outlive the wait at its end.
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+                for (at, table) in (1u32..).zip(&tables[..used]) {
+                    list.SetComputeRootDescriptorTable(at, *table);
+                }
+                list.SetPipelineState(&pass.pipeline);
+                list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+            });
+            warp.read_tex(&light, &light_desc, writes)
+        };
+        let red = |v: u32| v & 0x7ff;
+        let was = left(SMOOTH_SOURCE, 2);
+        assert!(red(was[8 * W + 15]) < red(LIT), "the plain pass darkens the edge");
+        let is = left(&rough_source(), 3);
+        for at in 0..W * H {
+            if at == hole {
+                // (To 0.88 of the light: the pass counts the hole itself in the mean.)
+                assert!((red(LIT) - 24..=red(LIT)).contains(&red(is[at])), "the hole is filled: {:#x}", is[at]);
+            } else {
+                assert_eq!(is[at], given[at], "pixel {} {}", at % W, at / W);
+            }
+        }
+    }
+
+    #[test]
+    fn speck_removal_modes() {
+        assert_eq!([None, Some(0), Some(1), Some(2), Some(3), Some(9)].map(despeckle_mode_from), [2, 0, 1, 2, 3, 3]);
+        assert!(crate::host::compile(&lone_source(), s!("despeckle"), s!("cs_5_1")).is_ok());
+        assert!(LONE.contains(&format!("[numthreads({LONE_GROUP}, {LONE_GROUP}, 1)]")));
+    }
+
+    /// On the software device: dark paint with one hot ray, held by its two by two pixels, and a bright mirror image
+    /// further right. Mode 2 makes a wide spot of the ray, mode 3 paint; the bright side stays. Once with a ray
+    /// everywhere, once as smooth paint has them: every other two by two empty.
+    #[test]
+    fn a_lone_hot_ray_leaves_no_spot() {
+        use crate::ambient::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT};
+        const W: usize = 64;
+        const H: usize = 32;
+        // Powers of two in R11G11B10_FLOAT: the exponents alone.
+        let grey = |exponent: u32| (exponent << 6) | (exponent << 17) | (exponent << 27);
+        let (paint, bright, ray) = (grey(14), grey(19), grey(21));
+        let red = |v: u32| (1.0 + (v & 63) as f32 / 64.0) * 2f32.powi(((v >> 6) & 31) as i32 - 15);
+        assert_eq!([paint, bright, ray].map(red), [0.5, 16.0, 64.0]);
+        // (The ray lies inside one group of both passes. Groups write into the image others read, so what is asked
+        // below holds whichever goes first.)
+        let hot = |x: usize, y: usize| (20..22).contains(&x) && (20..22).contains(&y);
+        let empty = |x: usize, y: usize| (x / 2 + y / 2) % 2 == 1;
+        let given = [false, true].map(|holes| -> Vec<u32> {
+            (0..W * H)
+                .map(|at| {
+                    if holes && empty(at % W, at / W) {
+                        0
+                    } else if hot(at % W, at / W) {
+                        ray
+                    } else if at % W >= 48 {
+                        bright
+                    } else {
+                        paint
+                    }
+                })
+                .collect()
+        });
+        let mut warp = WarpHarness::new();
+        let (writes, reads) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        let from = D3D12_RESOURCE_STATE_COPY_DEST;
+        let (w, h) = (W as u32, H as u32);
+        let (light, light_desc) =
+            warp.make_tex2d(w, h, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, writes);
+        let (depth, depth_desc) = warp.make_tex2d(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, from);
+        warp.upload_tex(&depth, &depth_desc, &[0.05f32; W * H], from, reads);
+        warp.set_uav_2d(0, &light, DXGI_FORMAT_R11G11B10_FLOAT);
+        warp.set_srv_2d(1, &depth, DXGI_FORMAT_R32_FLOAT);
+        let heap = warp.heap.clone();
+        let tables = [0, 1].map(|slot| warp.gpu(slot));
+        let words = [w, h, 1];
+        let mut left = |source: &str, count: u32, group: u32, given: &[u32]| -> Vec<f32> {
+            let pass = make_from(&warp.device, source, s!("despeckle")).expect("the pass");
+            warp.upload_tex(&light, &light_desc, given, writes, writes);
+            // SAFETY: an open list; the views, the heap and the pass outlive the wait at its end.
+            warp.run_list(|list| unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, count, words.as_ptr().cast(), 0);
+                for (at, table) in (1u32..).zip(tables) {
+                    list.SetComputeRootDescriptorTable(at, table);
+                }
+                list.SetPipelineState(&pass.pipeline);
+                list.Dispatch(w.div_ceil(group), h.div_ceil(group), 1);
+            });
+            let pixels: Vec<u32> = warp.read_tex(&light, &light_desc, writes);
+            pixels.into_iter().map(red).collect()
+        };
+        let around: Vec<usize> =
+            (0..W * H).filter(|at| (16..26).contains(&(at % W)) && (16..26).contains(&(at / W))).collect();
+        for (holes, given) in [false, true].into_iter().zip(&given) {
+            let strong = left(DESPECKLE_SOURCE, 3, 8, given);
+            let there = strong[20 * W + 20];
+            assert!(there > 4.0, "mode 2 lowers the ray to a mean it is part of: {there}");
+            assert!(around.iter().filter(|at| strong[**at] > 1.0).count() > 16, "and lifts the paint beside it");
+            let lone = left(&lone_source(), 2, LONE_GROUP, given);
+            let most = if holes { 1.3 } else { 0.75 };
+            for at in around.iter().copied().filter(|at| given[*at] != 0) {
+                assert!((0.45..most).contains(&lone[at]), "holes={holes}: paint at {} {}: {}", at % W, at / W, lone[at]);
+            }
+            for at in (0..W * H).filter(|at| at % W >= 52 && given[*at] != 0) {
+                assert_eq!(lone[at], 16.0, "holes={holes}: the bright side at {} {}", at % W, at / W);
+            }
+        }
     }
 
     #[test]

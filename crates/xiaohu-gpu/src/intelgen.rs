@@ -68,10 +68,23 @@ pub(crate) fn test_vendor_intel() -> bool {
     parse_test_vendor_intel(raw.as_deref())
 }
 
-/// Whether Intel runtime workarounds default ON for this host: true on real
-/// Intel adapters (`VendorId == 0x8086`) or when forced via `XIAOHU_TEST_VENDOR=intel`.
+/// Whether Windows Intel (`igc-default64.dll` / `igd12um64xeh`) runtime
+/// workarounds default ON: true on native Windows Intel adapters (`!on_wine`)
+/// or when explicitly forced via `XIAOHU_TEST_VENDOR=intel`. Off under
+/// Wine/Proton (Mesa ANV).
+pub(crate) fn is_intel_host_for(intel_adapter: bool, on_wine: bool, test_vendor: bool) -> bool {
+    (intel_adapter && !on_wine) || test_vendor
+}
+
+/// Whether Intel runtime workarounds default ON for this host: true on native
+/// Windows Intel adapters (`VendorId == 0x8086`, not under Wine/Proton) or
+/// when forced via `XIAOHU_TEST_VENDOR=intel`.
 pub(crate) fn is_intel_host() -> bool {
-    crate::device::is_intel_adapter() || test_vendor_intel()
+    is_intel_host_for(
+        crate::device::is_intel_adapter(),
+        crate::host::on_wine(),
+        test_vendor_intel(),
+    )
 }
 
 /// Pure parser for an Intel-only boolean switch value.
@@ -104,18 +117,42 @@ pub(crate) fn intel_no_background_work() -> bool {
     )
 }
 
+/// `XIAOHU_INTEL_WORKER_CAP=1` (off by default): several pipelines are compiled at a time on an
+/// Intel card, as many as the PC's memory allows (`pipeline/make.rs`, `intel_ram_worker_cap`).
+/// The one switch for it: it also takes the place of `XIAOHU_INTEL_PARALLEL_PSO=1` and leaves
+/// [`intel_igc_lock`] off, behind which the workers would wait for each other.
+pub(crate) fn intel_worker_cap() -> bool {
+    parse_intel_bool("XIAOHU_INTEL_WORKER_CAP", "VICTORY_INTEL_WORKER_CAP", false)
+}
+
+/// `XIAOHU_INTEL_SHARED_ROOTS=1` (off by default, never on an AMD card): pipelines take one of
+/// four root signatures instead of one cut to their own views (`pipeline/host.rs`,
+/// `shared_root`), so a change of pipeline seldom changes the root signature and the arguments
+/// that stand stay set. Off because the root signature is part of what names a compiled
+/// pipeline: turning it on or off compiles all of them again, for processor time alone.
+pub(crate) fn intel_shared_roots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_intel_bool("XIAOHU_INTEL_SHARED_ROOTS", "VICTORY_INTEL_SHARED_ROOTS", false))
+}
+
 /// Whether a process-wide re-entrant mutex serializes all cold D3D12
 /// `Create*PipelineState` calls across all threads (pipeline workers, recording,
 /// submit, present, overlay, upscaler) with priority inheritance for `BELOW_NORMAL`
 /// threads, plus a separate lightweight lock for cached-blob loads.
-/// Default: ON on Intel, OFF on NVIDIA/AMD.
+/// Default: ON on Intel unless [`intel_worker_cap`] asks for several compiles at a time,
+/// OFF on NVIDIA/AMD.
 /// Override: `XIAOHU_INTEL_IGC_LOCK=0|1`.
 pub(crate) fn intel_igc_lock() -> bool {
     parse_intel_bool(
         "XIAOHU_INTEL_IGC_LOCK",
         "VICTORY_INTEL_IGC_LOCK",
-        is_intel_host(),
+        igc_lock_default(is_intel_host(), intel_worker_cap()),
     )
+}
+
+/// [`intel_igc_lock`] where its own switch says nothing.
+fn igc_lock_default(is_intel: bool, several_at_a_time: bool) -> bool {
+    is_intel && !several_at_a_time
 }
 
 /// Pure parser for `XIAOHU_INTEL_MAX_CS_DXIL_KB` (returns `0` when disabled,
@@ -461,7 +498,7 @@ pub(crate) fn copy_resource_compatible(
 /// logs and crash reports always show which fixes were active.
 pub(crate) fn log_intel_switches(is_intel: bool, device_id: u32) {
     let test_vendor = test_vendor_intel();
-    let effective_intel = is_intel || test_vendor;
+    let effective_intel = is_intel_host_for(is_intel, crate::host::on_wine(), test_vendor);
     let intel_gen = if is_intel {
         generation(device_id).map_or("unknown", IntelGen::label)
     } else if test_vendor {
@@ -484,6 +521,10 @@ pub(crate) fn log_intel_switches(is_intel: bool, device_id: u32) {
         indirect_cut = u8::from(intel_indirect_cut()),
         heap_retire = u8::from(intel_heap_retire()),
         mesh_rest = crate::mesh_rest::mode().label(),
+        worker_cap = u8::from(intel_worker_cap()),
+        shared_roots = u8::from(intel_shared_roots()),
+        every_thread_waits = u8::from(xiaohu_shader::emit::every_thread_waits()),
+        mesh_fold = u8::from(xiaohu_shader::emit::intel_mesh_fold()),
         "intel switches: effective settings"
     );
 }
@@ -521,6 +562,18 @@ pub(crate) fn active_intel_switches_summary() -> String {
     let mr = crate::mesh_rest::mode();
     if mr != crate::mesh_rest::Mode::Off {
         active.push(format!("mesh_rest={}", mr.label()));
+    }
+    if intel_worker_cap() {
+        active.push("worker_cap=1".to_owned());
+    }
+    if intel_shared_roots() {
+        active.push("shared_roots=1".to_owned());
+    }
+    if xiaohu_shader::emit::every_thread_waits() {
+        active.push("every_thread_waits=1".to_owned());
+    }
+    if xiaohu_shader::emit::intel_mesh_fold() {
+        active.push("mesh_fold=1".to_owned());
     }
     if active.is_empty() {
         "none".to_owned()
@@ -570,6 +623,22 @@ mod tests {
         assert!(!parse_test_vendor_intel(Some("nvidia")));
         assert!(!parse_test_vendor_intel(Some("amd")));
         assert!(!parse_test_vendor_intel(None));
+
+        // Windows Intel driver workarounds stay off under Wine/ANV unless forced via test vendor.
+        assert!(is_intel_host_for(true, false, false));
+        assert!(!is_intel_host_for(true, true, false));
+        assert!(is_intel_host_for(false, true, true));
+        assert!(!is_intel_host_for(false, false, false));
+    }
+
+    #[test]
+    fn several_compiles_at_a_time_need_the_compiler_lock_off() {
+        assert!(igc_lock_default(true, false), "Intel: one compile at a time");
+        assert!(!igc_lock_default(true, true), "the workers would wait for each other");
+        assert!(!igc_lock_default(false, false), "other makers: no lock");
+        // The lock's own switch still decides.
+        assert!(parse_intel_bool_val(Some("1"), igc_lock_default(true, true)));
+        assert!(!parse_intel_bool_val(Some("0"), igc_lock_default(true, false)));
     }
 
     #[test]

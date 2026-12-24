@@ -56,6 +56,39 @@ step when editing such a read.
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## Builds for a card of another maker
+
+43 of these programs load on NVIDIA only (`NVIDIA_ONLY` in `shader_replace.rs`). They were written against the
+translation an NVIDIA card gets, and another card's differs in more than speed:
+- **The host's zero** (`Other(266)`, `USER_ZERO`: `ud[4].y`, or the last dword of the user data) is declared by NVIDIA's
+  graphics translations only. On another card it lies past the root constants, and `ud[2 + ud[4].y]` picks the tables
+  with whatever is found there. Write it `XIAOHU_HOST_ZERO(ud[4].y)`.
+- **A pixel program's heap index** read from a buffer sits in a per-lane register, and AMD's Windows driver can make a
+  handle outside the heap from it: a page fault. Write the index `XIAOHU_FIRST_LANE(...)`, or `XIAOHU_ONE_SLOT(...)` for
+  a finished slot, but never one that may differ between lanes (`NonUniformResourceIndex`).
+- **A buffer's size** asked through the handle its loads use makes AMD's compiler read a null pointer. Make that handle
+  with `ResourceDescriptorHeap[XIAOHU_SIZE_SLOT(slot)]`.
+
+The macros are in `host_forms.hlsli`. A source that includes it (in the `.hlsl` itself, beside `view_heap_layout.hlsli`)
+is compiled once more with `XIAOHU_PORTABLE_FORMS`, and always with `-Gis`, into `portable/` and
+`heap-2097152/portable/`. Without the define each macro is its argument, so the ordinary build stays as it was.
+`XIAOHU_REPLACE_AMD_SET` loads these builds, and a program that needs one never loads its ordinary build off NVIDIA.
+When packaging, take both folders along.
+
+A pixel program's inputs must sit in the registers the translation has them in, also the ones it does not read: that
+a mesh program and a pixel program are joined by name alone was measured on an NVIDIA card only (`6695d7f5e3f6d351`).
+
+## Builds with an end for every loop
+
+The translation leaves every loop that does not count to a literal after 4,096 turns (compute), 512 (pixel) or 256
+(vertex, mesh). A source written by hand has only the ends it was given. Where a loop's number of turns is read from
+title memory (a record count, the last word of a light list, a slice), write it `XIAOHU_AT_MOST(count, cap)` ahead of
+the loop, or `XIAOHU_AT_LEAST` for a first turn that can be negative: one frame of old bytes there is four billion
+turns, and a removed device. Pick the cap from the data's own shape where it has one (a light cell is 13 dwords: 12
+words), else 4,096. The macros are in `loop_bounds.hlsli`; a source that includes it (in the `.hlsl` itself) is
+compiled once more with `XIAOHU_LOOP_BOUNDS` into `loop-bounds/` and `heap-2097152/loop-bounds/`, which
+`XIAOHU_REPLACE_LOOP_BOUNDS=1` loads. Without the define each macro is its first argument.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

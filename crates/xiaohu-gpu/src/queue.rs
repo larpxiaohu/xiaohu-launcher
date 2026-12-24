@@ -263,6 +263,18 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether some queue holds things back at a wait: lists the title has handed
+/// over and no host submission has counted yet. Looks without waiting, so any
+/// lock may be held: yes if the list of queues is held now, as something is
+/// then being given to a queue or taken off it.
+pub(crate) fn holding() -> bool {
+    match WAITING.try_lock() {
+        Ok(waiting) => !waiting.is_empty(),
+        Err(std::sync::TryLockError::Poisoned(e)) => !e.into_inner().is_empty(),
+        Err(std::sync::TryLockError::WouldBlock) => true,
+    }
+}
+
 // Queues wait for fences, and a list is cut into host lists at its waits
 // for memory values (`crate::list::cut`): a queue runs a submission part by
 // part ([`submit_cut`]), standing at each wait until the value is in
@@ -1068,6 +1080,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // `XIAOHU_ALIAS_LISTS_LET_GO`: these are the queue's from here on;
+        // others that will never come let go of a pool long replaced. No
+        // lock of ours is held yet.
+        crate::list::taken_back(lists);
+        crate::list::let_go_of_replaced_pools();
         // `XIAOHU_THIN_LISTS`: each list translated to its end first.
         crate::list::thin_submitted(lists);
         // Lists recorded before the frame's heap pass was begun, or while
@@ -1688,7 +1705,7 @@ extern "system" fn present<const MODS: bool>(
     crate::frameplan::presented(frame);
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
-    crate::loadwatch::presented();
+    crate::loadwatch::presented(frame);
     if let Some(hook) = HLE_COUNT_PRESENT.get() {
         hook(frame);
     }

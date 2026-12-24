@@ -55,7 +55,8 @@
 //!   ([`upload_bound`]): a making past the bound waits for a submission or a
 //!   cancellation, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]).
+//!   afterwards ([`upload`]). Bytes that find none are owed and go up with a
+//!   later submission ([`Owed`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
 //!   released where the title ends it: `gbuf_release`, which every buffer
@@ -69,12 +70,15 @@
 //!   streaming allocator takes back, a block or a small page's slots
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
 //!   for. A released piece's space, and an own buffer's slots, are free
-//!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   again once the lists recorded before the release have run
+//!   ([`Resting`]). The title releases memory and waits for no GPU work, and
+//!   nothing of its ties a release to the lists that name the buffer. The
+//!   submissions counted at the release do not cover them all: a list may
+//!   stand in a queue at a wait, or its submission may not have its number
+//!   yet. Given again before it runs, the space holds another piece's bytes
+//!   when it does, as copies go up ahead of the lists of their submission. The
+//!   console's card finds the old bytes there until the memory is handed out
+//!   and written again.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -306,9 +310,10 @@ struct Piece {
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
-    /// A bind was answered from it (diagnostics).
+    /// The count of frames when a bind was last answered from it, plus one (0:
+    /// none since its last fill; diagnostics).
     #[cfg(feature = "diagnostics")]
-    bound: bool,
+    bound: u64,
 }
 
 impl Piece {
@@ -329,14 +334,67 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// What rests until no list recorded before its release can read it
+/// ([`Resting`]).
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
-    /// started before the release may still read them.
+    /// recorded before the release may still read them.
     Units(u32, u32, u32, Option<crate::sparse::Span>),
     /// An own buffer's slots.
     Own(u32),
 }
+
+/// How far the count of frames moves until every list recorded before a release
+/// has been sent. The count is the submitting thread's (`crate::frame::current`)
+/// and moves behind the present of the frame before. While the title's render
+/// thread records frame M the count is M-2 at least (it waits for the present
+/// before the last, no more: `crate::slotfree`), and frame M's lists have all
+/// been sent once it is M+1; a present lets go of what its queue still holds.
+const REST_FRAMES: u64 = 3;
+/// Where no frame begins (a load that presents nothing) a space counts as sent
+/// after this long, and only while no submission is on its way or runs and no
+/// queue holds one ([`State::settle`]). Frames that take 0.3 to 1 s are seen on
+/// PCs short of memory, their lists recorded and not sent yet: this is longer.
+const REST_LONGEST: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A released space ([`Rest`]), in two steps: until the lists recorded before
+/// the release have been sent, then until the submissions counted by then have
+/// finished.
+struct Resting {
+    /// The count of frames at the release (`crate::frame::global_plus_one`),
+    /// and when it was.
+    frame: u64,
+    at: std::time::Instant,
+    /// The second step: the last submission counted when the first ended. The
+    /// one counted at the release itself without `XIAOHU_PIECE_REST`.
+    sent: Option<u64>,
+    rest: Rest,
+}
+
+impl Resting {
+    /// Whether the lists recorded before the release have been sent, with the
+    /// count of frames at `frame`; `quiet`: nothing is being sent or runs.
+    fn all_sent(&self, frame: u64, now: std::time::Instant, quiet: bool) -> bool {
+        frame >= self.frame.saturating_add(REST_FRAMES)
+            || (quiet && now.saturating_duration_since(self.at) >= REST_LONGEST)
+    }
+}
+
+/// Bytes of a piece that found no upload memory: `len` of them from `at` on.
+/// They are sent once, at the making or a fill, and would stay what the space
+/// held before for as long as the piece lives: another mesh's indices or
+/// vertices, which draws and ray-tracing builds read as this one's. So the next
+/// submission asks again ([`pay_owed`]), and so on until there is memory; the
+/// system copy holds the bytes while the piece lives.
+struct Owed {
+    address: u64,
+    id: u64,
+    at: u64,
+    len: usize,
+}
+
+/// The most of an owed range sent at once.
+const OWED_PIECE: usize = 1 << 20;
 
 struct Upload {
     buffer: ID3D12Resource,
@@ -357,9 +415,15 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    /// Released spaces, in the order of their release.
+    resting: VecDeque<Resting>,
     /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
+    /// What found no upload memory yet.
+    owed: Vec<Owed>,
+    /// What was still owed when a submission took the copies ([`take`]): it
+    /// goes through the reserve behind them ([`pay_from_reserve`]).
+    due: Vec<Owed>,
     /// Queued bytes plus reservations still being prepared outside `STATE`.
     bytes: u64,
     upload: Option<Upload>,
@@ -377,9 +441,20 @@ static DRAINED: Condvar = Condvar::new();
 /// Lock-free hint that `State::copies` is non-empty: updated under [`STATE`],
 /// checked by [`take`] before locking `STATE`.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
-/// Submission number of the oldest entry in `State::resting` (`u64::MAX` when
-/// empty): updated under [`STATE`], checked by [`take`] before locking `STATE`.
+/// As [`HAS_COPIES`], for `State::owed` ([`pay_owed`]).
+static HAS_OWED: AtomicBool = AtomicBool::new(false);
+/// As [`HAS_COPIES`], for `State::due` ([`pay_from_reserve`]).
+static HAS_DUE: AtomicBool = AtomicBool::new(false);
+/// The submission the oldest entry of `State::resting` waits for (`u64::MAX`
+/// with none, or none yet): updated under [`STATE`], checked by [`take`] before
+/// locking `STATE`.
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The count of frames at which the oldest entry with no such submission yet
+/// gets one (`u64::MAX` with none): as [`NEXT_REST`].
+static NEXT_SENT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Pieces released (and their bytes) while lists handed over before had no
+/// number yet, since the start ([`say_unsent`]).
+static UNSENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// D3D12 buffers, sparse spans, and host-copy wrappers settled by
 /// [`State::settle`], dropped *outside* the [`STATE`] mutex guard (and
@@ -401,6 +476,22 @@ impl SettledDrops {
     fn is_empty(&self) -> bool {
         self.spans.is_empty() && self.buffers.is_empty() && self.shadows.is_empty()
     }
+}
+
+/// Bytes of the large buffers' units pieces hold, those resting behind a
+/// submission among them, and the large buffers made (none is let go).
+static UNITS_HELD: AtomicU64 = AtomicU64::new(0);
+static LARGE_BUFFERS: AtomicU64 = AtomicU64::new(0);
+
+/// For the once-a-minute memory line: bytes the pieces hold of the large
+/// buffers, the large buffers, and how many of those are whole (their
+/// [`LARGE`] bytes on the card whatever pieces hold).
+pub(crate) fn held() -> [u64; 3] {
+    [
+        UNITS_HELD.load(Relaxed),
+        LARGE_BUFFERS.load(Relaxed),
+        crate::sparse::made_whole(crate::sparse::Class::Geometry),
+    ]
 }
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -447,18 +538,49 @@ impl State {
         }
     }
 
-    /// What waited for submissions that have now finished is free again.
+    /// What no list recorded before its release can read any more is free
+    /// again ([`Resting`]).
     /// Returns settled buffers/spans/shadows to be dropped *outside* [`STATE`].
     fn settle(&mut self) -> SettledDrops {
-        let finished = crate::host::submissions().1;
+        // In this order: a list goes from a queue's hold to its submission's
+        // way to its number, and then to the count, so it is seen at one of them.
+        let frame = crate::frame::global_plus_one();
+        let waits = crate::queue::holding() || crate::host::registered();
+        let (started, finished) = crate::host::submissions();
+        self.settle_at(frame, std::time::Instant::now(), waits, (started, finished))
+    }
+
+    /// [`State::settle`] with the count of frames at `frame`, whether a list
+    /// handed over `waits` for its number, and the submissions counted and
+    /// finished.
+    fn settle_at(
+        &mut self,
+        frame: u64,
+        now: std::time::Instant,
+        waits: bool,
+        (started, finished): (u64, u64),
+    ) -> SettledDrops {
+        let quiet = !waits && started <= finished;
+        // (Released in this order, so behind one not sent none is.)
+        let unsent = self.first_unsent();
+        for r in self.resting.range_mut(unsent..) {
+            if !r.all_sent(frame, now, quiet) {
+                break;
+            }
+            r.sent = Some(started);
+        }
         let mut dropped = SettledDrops::default();
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+        while self.resting.front().is_some_and(|r| r.sent.is_some_and(|sent| sent <= finished)) {
+            let Some(Resting { rest, .. }) = self.resting.pop_front() else { break };
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
+                    if crate::perf_flags::test_piece_zero() {
+                        self.zero(slot, first, n);
+                    }
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
                         give(free, first, n);
+                        UNITS_HELD.fetch_sub(u64::from(n) * UNIT, Relaxed);
                     }
                     if let Some(span) = span {
                         dropped.spans.push(span);
@@ -487,8 +609,45 @@ impl State {
                 }
             }
         }
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Release);
+        self.note_next();
         dropped
+    }
+
+    /// The place in `resting` of the first in its first step (its length with
+    /// none). Those in their second lie ahead of it. Looked up, not walked to: a
+    /// reload releases tens of thousands of pieces, and each release asks.
+    fn first_unsent(&self) -> usize {
+        self.resting.partition_point(|r| r.sent.is_some())
+    }
+
+    /// What [`take`] asks before it locks [`STATE`].
+    fn note_next(&self) {
+        let next = self.resting.front().and_then(|r| r.sent).unwrap_or(u64::MAX);
+        let sent = self.resting.get(self.first_unsent()).map_or(u64::MAX, |r| r.frame.saturating_add(REST_FRAMES));
+        NEXT_REST.store(next, Release);
+        NEXT_SENT.store(sent, Release);
+    }
+
+    /// Test only (`XIAOHU_TEST_PIECE_ZERO`): zeros over `n` units free from now
+    /// on, ahead of what the next piece there sends up.
+    fn zero(&mut self, slot: u32, first: u32, n: u32) {
+        let Some(to) = self.buffers.get(&slot).map(|b| b.resource.clone()) else { return };
+        let Some(from) = crate::host::host().and_then(|h| h.zero_card_buffer().cloned()) else { return };
+        let (mut at, end) = (u64::from(first) * UNIT, u64::from(first + n) * UNIT);
+        while at < end {
+            let len = (end - at).min(crate::host::Host::ZERO_CARD_BYTES);
+            self.copies.push(crate::host::CopyUp {
+                class: crate::host::CopyClass::Pieces,
+                to: to.clone(),
+                from: from.clone(),
+                offset: 0,
+                at,
+                len,
+            });
+            self.bytes += len;
+            at += len;
+        }
+        HAS_COPIES.store(true, Release);
     }
 
     /// The first run of `n` free slots.
@@ -562,6 +721,7 @@ impl State {
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
+            LARGE_BUFFERS.fetch_add(1, Relaxed);
             add(LARGE_MADE, 1);
         } else {
             self.own_made += 1;
@@ -611,11 +771,12 @@ impl State {
             },
             None => None,
         };
+        UNITS_HELD.fetch_add(u64::from(n) * UNIT, Relaxed);
         Some((slot, offset, span))
     }
 
-    /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
+    /// The piece at `address` is released: its space rests until the lists
+    /// recorded before now have run ([`Resting`]), and the staged views' entries
     /// of the views the title made of it end
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
@@ -632,11 +793,20 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
+        #[cfg(feature = "diagnostics")]
+        if p.bound != 0 && crate::frame::global_plus_one() <= p.bound + REST_FRAMES {
+            add(RELEASED_BOUND, 1);
+        }
+        if crate::host::registered() || crate::queue::holding() {
+            UNSENT[0].fetch_add(1, Relaxed);
+            UNSENT[1].fetch_add(p.len, Relaxed);
+        }
+        let sent = (!crate::perf_flags::piece_rest()).then(|| crate::host::submissions().0);
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
-        NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Release);
+        let frame = crate::frame::global_plus_one();
+        self.resting.push_back(Resting { frame, at: std::time::Instant::now(), sent, rest });
+        self.note_next();
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -724,6 +894,18 @@ fn recheck_after_upload_turn<'a, C, W>(
     }
 }
 
+/// [`make_upload`] for bytes that are owed where there is none: refused by
+/// `XIAOHU_TEST_UPLOAD_REFUSE` too.
+fn make_upload_or_owe(want: Want) -> Option<Made> {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    if let Some(each) = crate::perf_flags::test_upload_refuse()
+        && !ASKED.fetch_add(1, Relaxed).is_multiple_of(each)
+    {
+        return None;
+    }
+    make_upload(want)
+}
+
 /// `len` bytes of upload memory: the buffer, the offset in it, where the
 /// CPU writes them. `STATE` protects the table only: memory to be made (a
 /// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
@@ -733,7 +915,8 @@ fn recheck_after_upload_turn<'a, C, W>(
 /// still lacks room (another cut may have made one meanwhile; the spare is
 /// let go after the lock). When `XIAOHU_UPLOAD_SINGLEFLIGHT` is on, concurrent
 /// arena misses coalesce behind a per-kind ticket and recheck once before
-/// allocating inline.
+/// allocating inline. Where an upload buffer of [`UPLOAD`] bytes is refused, one
+/// of `len` may still be had.
 fn upload(len: u64) -> Option<Cut> {
     let want = {
         let mut g = state();
@@ -757,7 +940,14 @@ fn upload(len: u64) -> Option<Cut> {
     if let Some(cut) = cut {
         return Some(cut);
     }
-    let made = make_upload(want)?;
+    let whole = matches!(want, Want::Own(_));
+    let Some(made) = make_upload_or_owe(want) else {
+        drop(ticket);
+        return match (!whole).then(|| make_upload_or_owe(Want::Own(len)))? {
+            Some(Made::Own(buffer, data)) => Some((buffer, 0, data)),
+            _ => None,
+        };
+    };
     let mut g = state();
     let res = g.get_or_insert_with(State::default).cut(len, Some(made));
     let (cut, spare) = match res {
@@ -888,7 +1078,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 written: false,
                 span,
                 #[cfg(feature = "diagnostics")]
-                bound: false,
+                bound: 0,
             },
         );
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
@@ -943,15 +1133,24 @@ pub fn ended(object: usize, system: usize) {
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
 fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+    go_up_with(address, id, system, len, at, upload);
+}
+
+/// [`go_up`] with the bytes' upload memory from `upload`.
+fn go_up_with(address: u64, id: u64, system: usize, len: usize, at: u64, upload: impl FnOnce(u64) -> Option<Cut>) {
     if len == 0 {
         return;
     }
     wait_for_room(len as u64);
-    let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
+    let Some((buffer, offset, data)) = upload(len as u64) else {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(state(), len as u64);
+        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes go up with a later submission (said once; counted)");
+        let mut g = state();
+        if let Some(s) = g.as_mut() {
+            s.owed.push(Owed { address, id, at, len });
+            HAS_OWED.store(true, Release);
+        }
+        release_room(g, len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -997,6 +1196,131 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: len as u64,
     });
     HAS_COPIES.store(true, Release);
+}
+
+/// Whether bytes are owed now ([`Owed`]), those due included.
+pub(crate) fn owes() -> bool {
+    HAS_OWED.load(Acquire) || HAS_DUE.load(Acquire)
+}
+
+/// Whether [`pay_from_reserve`] has something to send.
+pub(crate) fn is_due() -> bool {
+    HAS_DUE.load(Acquire)
+}
+
+/// What is owed now is due: the submission that takes the copies next sends it
+/// behind them. What a fill fails to send after that stays owed: a copy of the
+/// same bytes queued before it may then be waiting for the next submission.
+fn make_due() {
+    if let Some(s) = state().as_mut() {
+        HAS_OWED.store(false, Release);
+        let mut owed = std::mem::take(&mut s.owed);
+        s.due.append(&mut owed);
+        HAS_DUE.store(!s.due.is_empty(), Release);
+    }
+}
+
+/// Sends what is due through the reserve (`crate::upload_reserve`), under the
+/// submission lock and behind the copies the submission took.
+pub(crate) fn pay_from_reserve(rounds: &mut crate::upload_reserve::Rounds<'_>) {
+    let due = {
+        let mut g = state();
+        HAS_DUE.store(false, Release);
+        g.as_mut().map_or_else(Vec::new, |s| std::mem::take(&mut s.due))
+    };
+    for mut owed in due {
+        while owed.len > 0 {
+            // (Before the table's lock: a full reserve is sent and waited for.)
+            let room = rounds.room(owed.len.min(OWED_PIECE));
+            let n = room.len;
+            let cut: Cut = (room.buffer, room.offset, room.data);
+            let copy = {
+                let g = state();
+                g.as_ref().and_then(|s| owed_copy(s, &owed, n, cut))
+            };
+            let Some(copy) = copy else { break };
+            rounds.push(copy);
+            owed.at += n as u64;
+            owed.len -= n;
+        }
+    }
+}
+
+/// The next `n` bytes of `owed` as the system copy holds them now, in the
+/// upload memory `cut`, and their copy. `None` for a piece that is gone, and for
+/// one a program was declared to write: its newer bytes may be on the card by
+/// now.
+fn owed_copy(s: &State, owed: &Owed, n: usize, cut: Cut) -> Option<crate::host::CopyUp> {
+    let (buffer, offset, data) = cut;
+    let p = s.pieces.get(&owed.address).filter(|p| p.id == owed.id && !p.written)?;
+    let (system, at) = (p.system + owed.at as usize, p.offset + owed.at);
+    let to = s.buffers.get(&p.slot)?.resource.clone();
+    // SAFETY: the upload memory cut for these `n` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, n) };
+    // (The piece lives, so its system copy is there. Read where it is, as
+    // `PieceRead::with_source` asks under this lock.)
+    let read = |from: *const u8, into: &mut [u8]| crate::safecopy::copy_known(from, into.as_mut_ptr(), into.len());
+    if !read_piece_guarded(system as *const u8, into, read) {
+        add(UNREADABLE, 1);
+    }
+    Some(crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to, from: buffer, offset, at, len: n as u64 })
+}
+
+/// Sends what is owed ([`Owed`]); whether some of it still found no upload
+/// memory. For the submission about to start, whose lists may read it.
+pub(crate) fn pay_owed() -> bool {
+    pay_owed_with(upload)
+}
+
+/// [`pay_owed`] with upload memory from `upload`, the shortest first. After a
+/// refusal the rest stays owed without asking: each ask is an allocation the
+/// host refuses.
+fn pay_owed_with(mut upload: impl FnMut(u64) -> Option<Cut>) -> bool {
+    if !HAS_OWED.load(Acquire) {
+        return false;
+    }
+    let mut due = {
+        let mut g = state();
+        HAS_OWED.store(false, Release);
+        g.as_mut().map_or_else(Vec::new, |s| std::mem::take(&mut s.owed))
+    };
+    due.sort_by_key(|o| o.len);
+    let mut left = Vec::new();
+    for owed in due {
+        if left.is_empty() {
+            left.extend(pay(owed, &mut upload));
+        } else {
+            left.push(owed);
+        }
+    }
+    if left.is_empty() {
+        return false;
+    }
+    if let Some(s) = state().as_mut() {
+        s.owed.extend(left);
+        HAS_OWED.store(true, Release);
+    }
+    true
+}
+
+/// Queues the bytes of `owed` as the system copy holds them now; what of it
+/// found no upload memory. Each part is read and queued under the table's lock:
+/// a fill of the same bytes on another thread is then either before the read,
+/// or queued behind. Nothing where [`owed_copy`] finds none to send.
+fn pay(mut owed: Owed, upload: &mut impl FnMut(u64) -> Option<Cut>) -> Option<Owed> {
+    while owed.len > 0 {
+        let n = owed.len.min(OWED_PIECE);
+        let Some(cut) = upload(n as u64) else { return Some(owed) };
+        let mut g = state();
+        let s = g.as_mut()?;
+        let copy = owed_copy(s, &owed, n, cut)?;
+        s.copies.push(copy);
+        s.bytes += n as u64;
+        HAS_COPIES.store(true, Release);
+        owed.at += n as u64;
+        owed.len -= n;
+    }
+    None
 }
 
 /// Cumulative counts for `XIAOHU_PIECES_READ_IN_PLACE` INFO logging.
@@ -1116,16 +1440,26 @@ fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
 }
 
 /// Lock-free fast-path predicate for [`take`]: skips locking [`STATE`] when no
-/// copies wait and no resting entry has settled yet behind `finished`.
+/// copies wait, no resting entry has settled yet behind `finished`, and none has
+/// got past its first step with the count of frames at `frame` ([`Resting`]).
 #[inline]
-fn take_can_skip(has_copies: bool, next_rest: u64, finished: u64) -> bool {
-    !has_copies && next_rest > finished
+fn take_can_skip(has_copies: bool, next_rest: u64, finished: u64, next_sent: u64, frame: u64) -> bool {
+    !has_copies && next_rest > finished && next_sent > frame
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if take_can_skip(HAS_COPIES.load(Acquire), NEXT_REST.load(Acquire), crate::host::submissions().1) {
+    if pay_owed() && crate::upload_reserve::is_ready() {
+        make_due();
+    }
+    if take_can_skip(
+        HAS_COPIES.load(Acquire),
+        NEXT_REST.load(Acquire),
+        crate::host::submissions().1,
+        NEXT_SENT.load(Acquire),
+        crate::frame::global_plus_one(),
+    ) {
         return Vec::new();
     }
     let (copies, dropped) = {
@@ -1145,7 +1479,28 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     if !copies.is_empty() {
         DRAINED.notify_all();
     }
+    say_unsent();
     copies
+}
+
+/// The line of [`UNSENT`]: at the first such release, and each time their count
+/// has doubled.
+fn say_unsent() {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let (n, said) = (UNSENT[0].load(Relaxed), SAID.load(Relaxed));
+    if n == 0 || n < said.saturating_mul(2) || SAID.compare_exchange(said, n, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    tracing::info!(
+        "pieces: {n} released ({:.1} MB) since the start while lists handed over before had no number yet; their card \
+         memory {} (XIAOHU_PIECE_REST)",
+        UNSENT[1].load(Relaxed) as f64 / 1e6,
+        if crate::perf_flags::piece_rest() {
+            "rests until those lists have run"
+        } else {
+            "is given again without waiting for those lists"
+        },
+    );
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1165,9 +1520,9 @@ pub(crate) fn filled(system: usize, len: usize) {
             .filter_map(|address| {
                 let p = s.pieces.get_mut(&address)?;
                 #[cfg(feature = "diagnostics")]
-                if p.bound {
+                if p.bound != 0 {
                     add(FILLED_BOUND, 1);
-                    p.bound = false;
+                    p.bound = 0;
                 }
                 let from = a.max(p.system);
                 let to = b.min(p.system + p.used);
@@ -1215,7 +1570,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             && let Some(address) = s.at(address).map(|(a, _)| *a)
             && let Some(p) = s.pieces.get_mut(&address)
         {
-            p.bound = true;
+            p.bound = crate::frame::global_plus_one();
         }
     }
     shadow
@@ -1507,7 +1862,9 @@ mod at {
     pub(super) const RECTS_GONE: usize = 54;
     pub(super) const IN_PLACE: usize = 55;
     pub(super) const IN_PLACE_FAULTED: usize = 56;
-    pub(super) const COUNTS: usize = 57;
+    #[cfg(feature = "diagnostics")]
+    pub(super) const RELEASED_BOUND: usize = 57;
+    pub(super) const COUNTS: usize = 58;
 }
 use at::*;
 
@@ -1701,8 +2058,8 @@ pub(crate) fn report(frames: f64) {
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \
          released by the allocator {:.2}, at their object's end {:.2} (ends of objects in the arena with no piece \
-         {:.2}), at their object's making again {:.2}; spaces free again once the submissions started at their \
-         release finished {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
+         {:.2}), at their object's making again {:.2}; spaces free again once the lists recorded before their \
+         release have run {:.2}; buffer objects made over bytes a live piece has {:.2} ({:.3} MB of such bytes); large \
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
@@ -1827,11 +2184,13 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  pieces per frame, the title's premises: pieces made by bind bit {}; with a vertex or index bit and the \
          constant-buffer bit {:.2} (expected 0); vertex copies filled again after a lookup answered from them {:.2} (expected 0); \
+         pieces released within {REST_FRAMES} frames of a lookup answered from them {:.2}; \
          ray-tracing vertex headers outside the vertex buffer's piece {:.2}; compute graph sources with no piece \
          {:.2}, asking past their piece's end {:.2}",
         if bits.is_empty() { "none".to_owned() } else { bits.join(", ") },
         per(VERTEX_CONSTANT),
         per(FILLED_BOUND),
+        per(RELEASED_BOUND),
         per(HEADER_OUTSIDE),
         per(ALIAS_NO_PIECE),
         per(ALIAS_PAST_END),
@@ -1918,7 +2277,8 @@ pub(crate) mod test_support {
             // instead of retaining one entry per release for the entire run.
             const SETTLE_BATCH: usize = 1024;
             if s.resting.len() >= SETTLE_BATCH {
-                assert!(s.settle().is_empty() && s.resting.is_empty());
+                s.resting.clear();
+                s.note_next();
             }
             s.next_id += 1;
             let piece = Piece {
@@ -1934,7 +2294,7 @@ pub(crate) mod test_support {
                 written: false,
                 span: None,
                 #[cfg(feature = "diagnostics")]
-                bound: false,
+                bound: 0,
             };
             assert!(s.pieces.insert(address, piece).is_none());
             for part in system / REACH..=(system + bytes.len() - 1) / REACH {
@@ -1959,7 +2319,10 @@ pub(crate) mod test_support {
             }
             // Release pairs with take's Acquire loads of the queue mirrors.
             HAS_COPIES.store(false, Release);
+            HAS_OWED.store(false, Release);
+            HAS_DUE.store(false, Release);
             NEXT_REST.store(u64::MAX, Release);
+            NEXT_SENT.store(u64::MAX, Release);
             drop(backing);
         }
     }
@@ -2018,6 +2381,86 @@ mod tests {
     use super::test_support::{ADDRESS, PieceRange};
     use super::*;
 
+    /// A released unit of large buffer 0.
+    fn resting(frame: u64, sent: Option<u64>) -> Resting {
+        Resting { frame, at: std::time::Instant::now(), sent, rest: Rest::Units(0, 0, 1, None) }
+    }
+
+    /// A list is handed over and stands at a wait, or its submission has no
+    /// number yet, when the title releases a piece it reads.
+    #[test]
+    fn a_released_space_rests_until_a_list_not_counted_yet_has_run() {
+        let _range = PieceRange::new();
+        // Submission 7 was the last counted, and has finished.
+        let at_release = (7, 7);
+        let mut before = State::default();
+        before.resting.push_back(resting(10, Some(7)));
+        drop(before.settle_at(10, std::time::Instant::now(), true, at_release));
+        assert!(before.resting.is_empty(), "the old rule gives the space again before the list is sent");
+
+        let mut s = State::default();
+        s.resting.push_back(resting(10, None));
+        s.resting.push_back(resting(11, None));
+        let now = std::time::Instant::now();
+        drop(s.settle_at(10, now, true, at_release));
+        assert_eq!(s.resting.len(), 2);
+        // Released while the count stood two behind the frame being recorded
+        // (12): at 12 that frame's lists are still being sent.
+        drop(s.settle_at(12, now, false, (8, 8)));
+        assert_eq!(s.resting.len(), 2);
+        // The list goes as submission 8 and still runs when its frame is over;
+        // the space waits for all that were sent by then.
+        drop(s.settle_at(13, now, false, (9, 7)));
+        assert_eq!(s.resting.iter().map(|r| r.sent).collect::<Vec<_>>(), [Some(9), None]);
+        // The later release takes its first step while the earlier still waits.
+        drop(s.settle_at(14, now, false, (10, 8)));
+        assert_eq!(s.resting.iter().map(|r| r.sent).collect::<Vec<_>>(), [Some(9), Some(10)]);
+        drop(s.settle_at(14, now, false, (10, 9)));
+        assert_eq!(s.resting.len(), 1);
+        drop(s.settle_at(14, now, false, (10, 10)));
+        assert!(s.resting.is_empty());
+    }
+
+    #[test]
+    fn a_released_space_does_not_rest_for_ever_where_no_frame_begins() {
+        let _range = PieceRange::new();
+        let mut s = State::default();
+        s.resting.push_back(resting(10, None));
+        let at = s.resting[0].at;
+        drop(s.settle_at(10, at + REST_LONGEST / 2, false, (3, 3)));
+        assert_eq!(s.resting.len(), 1);
+        drop(s.settle_at(10, at + REST_LONGEST, false, (3, 3)));
+        assert!(s.resting.is_empty());
+    }
+
+    /// A frame that takes long is not a load that presents nothing: its lists
+    /// may be recorded and not sent.
+    #[test]
+    fn a_long_frame_does_not_end_the_rest() {
+        let _range = PieceRange::new();
+        let mut s = State::default();
+        s.resting.push_back(resting(10, None));
+        let at = s.resting[0].at;
+        // As long as the longest frames seen, with nothing running.
+        drop(s.settle_at(10, at + std::time::Duration::from_millis(950), false, (3, 3)));
+        assert_eq!(s.resting.len(), 1);
+        // Longer still, a list held or on its way; then one that runs.
+        drop(s.settle_at(10, at + 2 * REST_LONGEST, true, (3, 3)));
+        drop(s.settle_at(10, at + 2 * REST_LONGEST, false, (4, 3)));
+        assert_eq!(s.resting.iter().map(|r| r.sent).collect::<Vec<_>>(), [None]);
+    }
+
+    #[test]
+    fn a_release_does_not_take_the_submissions_counted_now() {
+        let bytes = [0u8; 64];
+        let range = PieceRange::new();
+        range.place(&bytes);
+        released(bytes.as_ptr() as usize, bytes.len());
+        let g = state();
+        let last = g.as_ref().unwrap().resting.back().expect("the space rests");
+        assert_eq!(last.sent.is_none(), crate::perf_flags::piece_rest());
+    }
+
     #[test]
     fn take_keeps_uploads_still_being_prepared() {
         let _range = PieceRange::new();
@@ -2025,7 +2468,7 @@ mod tests {
         wait_for_room(37);
         wait_for_room(19);
         // A settled release makes take visit STATE even with no queued copies.
-        state().as_mut().unwrap().resting.push_back((0, Rest::Units(0, 0, 1, None)));
+        state().as_mut().unwrap().resting.push_back(resting(0, Some(0)));
         // Release pairs with take's Acquire load of the earliest release.
         NEXT_REST.store(0, Release);
         assert!(std::thread::spawn(|| take().is_empty()).join().unwrap());
@@ -2035,6 +2478,118 @@ mod tests {
         assert_eq!(state().as_ref().unwrap().bytes, 37);
         release_room(state(), 37);
         assert_eq!(state().as_ref().unwrap().bytes, 0);
+    }
+
+    #[test]
+    fn bytes_that_find_no_upload_memory_are_owed_until_there_is_some() {
+        let (to, _) = super::test_support::counted_resource();
+        let (from, _) = super::test_support::counted_resource();
+        let range = PieceRange::new();
+        let mut bytes = vec![0x11u8; OWED_PIECE + 40];
+        range.place(&bytes);
+        let id = {
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            s.buffers.insert(0, Buffer { resource: to, slots: 1, free: None, sparse: None });
+            s.pieces[&ADDRESS].id
+        };
+        let system = bytes.as_ptr() as usize;
+        go_up_with(ADDRESS, id, system + 8, OWED_PIECE + 32, 8, |_| None);
+        assert_eq!(state().as_ref().unwrap().bytes, 0, "nothing is waited for");
+        // Refused again: it stays owed, and nothing goes up.
+        assert!(pay_owed_with(|_| None));
+        assert!(!HAS_COPIES.load(Acquire));
+        // The title's bytes by then are what goes up.
+        bytes.fill(0x22);
+        let mut staging = vec![0u8; OWED_PIECE + 32];
+        let base = staging.as_mut_ptr();
+        let mut cut = 0;
+        let paid = pay_owed_with(|len| {
+            let at = cut;
+            cut += len;
+            // SAFETY: the cuts asked for add up to the owed bytes.
+            Some((from.clone(), at, unsafe { base.add(at as usize) }))
+        });
+        assert!(!paid);
+        assert!(!pay_owed_with(|_| panic!("nothing is owed any more")));
+        let queued: Vec<_> = {
+            let g = state();
+            let s = g.as_ref().unwrap();
+            assert_eq!(s.bytes, OWED_PIECE as u64 + 32);
+            s.copies.iter().map(|c| (c.offset, c.at, c.len)).collect()
+        };
+        assert_eq!(queued, [(0, 8, OWED_PIECE as u64), (OWED_PIECE as u64, 8 + OWED_PIECE as u64, 32)]);
+        assert!(staging.iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    fn due_bytes_go_through_the_reserve_and_later_ones_wait() {
+        let (to, _) = super::test_support::counted_resource();
+        let (from, _) = super::test_support::counted_resource();
+        let range = PieceRange::new();
+        let mut bytes = vec![0x11u8; 1000];
+        range.place(&bytes);
+        let id = {
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            s.buffers.insert(0, Buffer { resource: to, slots: 1, free: None, sparse: None });
+            s.pieces[&ADDRESS].id
+        };
+        let system = bytes.as_ptr() as usize;
+        go_up_with(ADDRESS, id, system + 8, 900, 8, |_| None);
+        assert!(owes() && !is_due());
+        make_due();
+        assert!(owes() && is_due());
+        // Refused after the submission took its copies: the next one's.
+        go_up_with(ADDRESS, id, system, 4, 0, |_| None);
+        bytes.fill(0x22);
+        let mut memory = vec![0u8; 256];
+        let data = memory.as_mut_ptr();
+        let mut sent: Vec<(u64, u64)> = Vec::new();
+        let mut send = |copies: Vec<crate::host::CopyUp>| {
+            for c in copies {
+                // SAFETY: the reserve's memory, `c.len` bytes from `c.offset`.
+                let up = unsafe { std::slice::from_raw_parts(data.add(c.offset as usize), c.len as usize) };
+                assert!(up.iter().all(|&b| b == 0x22), "the title's bytes by then");
+                sent.push((c.at, c.len));
+            }
+        };
+        let mut rounds = crate::upload_reserve::Rounds::new(from, data, 256, &mut send);
+        pay_from_reserve(&mut rounds);
+        rounds.flush();
+        drop(rounds);
+        assert_eq!(sent, [(8, 256), (264, 256), (520, 256), (776, 132)]);
+        assert!(!is_due() && owes());
+        let g = state();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.owed.iter().map(|o| (o.at, o.len)).collect::<Vec<_>>(), [(0, 4)]);
+        assert_eq!(s.bytes, 0, "no room is held for what goes through the reserve");
+    }
+
+    #[test]
+    fn owed_bytes_go_with_their_piece_and_not_over_a_programs() {
+        let (to, _) = super::test_support::counted_resource();
+        let (from, _) = super::test_support::counted_resource();
+        let range = PieceRange::new();
+        let bytes = [0x33u8; 2 * UNIT as usize];
+        range.place_at(ADDRESS, &bytes[..64]);
+        range.place_at(ADDRESS + UNIT, &bytes[UNIT as usize..UNIT as usize + 64]);
+        {
+            let mut g = state();
+            let s = g.as_mut().unwrap();
+            s.buffers.insert(0, Buffer { resource: to, slots: 1, free: None, sparse: None });
+            s.pieces.get_mut(&(ADDRESS + UNIT)).unwrap().written = true;
+        }
+        let id = |address: u64| state().as_ref().unwrap().pieces[&address].id;
+        let (gone, written) = (id(ADDRESS), id(ADDRESS + UNIT));
+        let system = bytes.as_ptr() as usize;
+        go_up_with(ADDRESS, gone, system, 64, 0, |_| None);
+        go_up_with(ADDRESS + UNIT, written, system + UNIT as usize, 64, 0, |_| None);
+        released(system, 64);
+        let mut staging = [0u8; 64];
+        let data = staging.as_mut_ptr();
+        assert!(!pay_owed_with(|_| Some((from.clone(), 0, data))));
+        assert!(state().as_ref().unwrap().copies.is_empty());
     }
 
     #[test]
@@ -2310,13 +2865,17 @@ mod tests {
 
     #[test]
     fn take_fast_path_skips_only_when_no_copies_and_no_ready_rest() {
-        assert!(take_can_skip(false, u64::MAX, 0));
-        assert!(take_can_skip(false, u64::MAX, 1_000_000));
-        assert!(take_can_skip(false, 42, 41));
-        assert!(!take_can_skip(false, 42, 42));
-        assert!(!take_can_skip(false, 42, 100));
-        assert!(!take_can_skip(true, u64::MAX, 0));
-        assert!(!take_can_skip(true, 42, 10));
+        let none = u64::MAX;
+        assert!(take_can_skip(false, none, 0, none, 5));
+        assert!(take_can_skip(false, none, 1_000_000, none, 5));
+        assert!(take_can_skip(false, 42, 41, none, 5));
+        assert!(!take_can_skip(false, 42, 42, none, 5));
+        assert!(!take_can_skip(false, 42, 100, none, 5));
+        assert!(!take_can_skip(true, none, 0, none, 5));
+        assert!(!take_can_skip(true, 42, 10, none, 5));
+        // A space whose lists have all been sent is looked at.
+        assert!(take_can_skip(false, 42, 41, 6, 5));
+        assert!(!take_can_skip(false, 42, 41, 5, 5));
     }
 
     #[test]

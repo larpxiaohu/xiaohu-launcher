@@ -3078,6 +3078,7 @@ fn work_spare(scheduler: &'static Scheduler, priority: i32) {
     if priority != 0 {
         set_current_thread_priority(priority);
     }
+    xiaohu_gpu::lands_textures();
     let mut lanes = scheduler.lock();
     loop {
         if spares_wanted_now()
@@ -3117,6 +3118,7 @@ fn work(scheduler: &'static Scheduler, priority: i32, protect_primary: bool) {
     if priority != 0 {
         set_current_thread_priority(priority);
     }
+    xiaohu_gpu::lands_textures();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -5113,6 +5115,33 @@ fn is_transient_resource_error(code: Option<i32>) -> bool {
     matches!(code, Some(8 | 14 | ERROR_NO_SYSTEM_RESOURCES | 1451 | 1452 | 1453 | 1455))
 }
 
+/// Win32 codes of a read the drive (or the way to it) did not serve this
+/// time: not ready (21), a general failure (31), a part of the file locked by
+/// another program (33), a network drive's two (59, 64), a time-out (121),
+/// busy (170), a read cancelled from outside (995), and an I/O error of the
+/// device (1117), which a USB drive gives while its link is reset and a disk
+/// while it spins up. The same read a moment later is served. Not in it: a bad
+/// checksum (23), which the driver has tried again itself, and the codes of a
+/// handle that is dead for good.
+fn is_transient_device_error(code: Option<i32>) -> bool {
+    matches!(code, Some(21 | 31 | 33 | 59 | 64 | 121 | 170 | 995 | 1117))
+}
+
+/// Waits before the next try of a read refused by [`is_transient_device_error`]:
+/// 3.9 s in all, for one request.
+const DEVICE_RETRY_BACKOFFS: [std::time::Duration; 6] = [
+    std::time::Duration::from_millis(20),
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_millis(1000),
+    std::time::Duration::from_millis(2000),
+];
+
+/// No further try once this long has gone by since the request's first such
+/// refusal: a refusal can itself take a driver's whole time-out.
+const DEVICE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Smallest chunk `read_whole` splits down to after
 /// [`ERROR_NO_SYSTEM_RESOURCES`]: small enough to satisfy fragmented kernel I/O
 /// mappings while keeping the syscall count bounded on multi-MiB requests.
@@ -5137,7 +5166,9 @@ const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_m
 /// unread byte: reads larger than [`MIN_READ_CHUNK`] halve their chunk limit
 /// first, and reads already at or below [`MIN_READ_CHUNK`] retry with bounded
 /// backoff ([`RESOURCE_RETRY_BACKOFFS`]) capped by [`RESOURCE_RETRY_DEADLINE`].
-/// Any other OS error, premature EOF (`Ok(0)`), or exhausted retry budget fails
+/// A read the drive did not serve this time ([`is_transient_device_error`]) is
+/// made again from the same byte after a wait ([`DEVICE_RETRY_BACKOFFS`],
+/// [`DEVICE_RETRY_DEADLINE`]). Any other OS error, premature EOF (`Ok(0)`), or exhausted retry budget fails
 /// closed immediately.
 fn read_whole(
     out: &mut [u8],
@@ -5153,6 +5184,9 @@ fn read_whole(
     let mut in_retry = false;
     let mut splits = 0u32;
     let mut retries = 0u32;
+    let mut device_waits = DEVICE_RETRY_BACKOFFS.into_iter();
+    let mut device_since: Option<std::time::Instant> = None;
+    let mut device_retries = 0u32;
 
     while done < out.len() {
         let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
@@ -5168,6 +5202,21 @@ fn read_whole(
                 }
                 done += n;
                 in_retry = false;
+            }
+            Err(error) if is_transient_device_error(error.raw_os_error()) => {
+                let at = now();
+                let since = *device_since.get_or_insert(at);
+                if at.saturating_duration_since(since) >= DEVICE_RETRY_DEADLINE {
+                    return Err(from_win32(&error));
+                }
+                let Some(delay) = device_waits.next() else {
+                    return Err(from_win32(&error));
+                };
+                if device_retries == 0 {
+                    tracing::warn!(offset, size_bytes = out.len(), %error, "dstorage: the drive did not serve a read, trying again");
+                }
+                device_retries += 1;
+                wait(delay);
             }
             Err(error) => {
                 if !is_transient_resource_error(error.raw_os_error()) {
@@ -5209,6 +5258,9 @@ fn read_whole(
             retries,
             "dstorage: recovered file read after ERROR_NO_SYSTEM_RESOURCES"
         );
+    }
+    if device_retries > 0 {
+        tracing::warn!(offset, size_bytes = out.len(), device_retries, "dstorage: the read was served after all");
     }
     Ok(())
 }
@@ -9089,6 +9141,55 @@ mod failure_tests {
 
         release::<File>(file.cast());
         std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn a_read_the_drive_refuses_for_a_moment_is_made_again() {
+        let run = |refusals: usize, takes: std::time::Duration, code: i32| {
+            let clock = std::cell::Cell::new(std::time::Instant::now());
+            let mut out = vec![0u8; 8];
+            let (mut calls, mut waited) = (0usize, Vec::new());
+            let res = read_whole(
+                &mut out,
+                40,
+                |buf, at| {
+                    calls += 1;
+                    // The first half is served, then the drive refuses.
+                    if calls == 1 {
+                        buf[..4].fill(1);
+                        return Ok(4);
+                    }
+                    assert_eq!(at, 44, "goes on at the first unread byte");
+                    if calls <= 1 + refusals {
+                        clock.set(clock.get() + takes);
+                        return Err(std::io::Error::from_raw_os_error(code));
+                    }
+                    buf.fill(2);
+                    Ok(buf.len())
+                },
+                |d| {
+                    waited.push(d);
+                    clock.set(clock.get() + d);
+                },
+                || clock.get(),
+            );
+            (res, out, waited)
+        };
+        let quick = std::time::Duration::from_millis(1);
+        for code in [21, 31, 33, 59, 64, 121, 170, 995, 1117] {
+            let (res, out, waited) = run(3, quick, code);
+            assert_eq!(res, Ok(()), "code {code}");
+            assert_eq!(out, [1, 1, 1, 1, 2, 2, 2, 2]);
+            assert_eq!(waited, DEVICE_RETRY_BACKOFFS[..3]);
+        }
+        // A drive that is gone: the request fails with its code in the end.
+        let (res, _, waited) = run(usize::MAX - 1, quick, 1117);
+        assert_eq!(res, Err(0x8007_045D_u32 as i32));
+        assert_eq!(waited, DEVICE_RETRY_BACKOFFS);
+        // One whose every refusal takes 6 s is not asked for minutes.
+        let (res, _, waited) = run(usize::MAX - 1, std::time::Duration::from_secs(6), 121);
+        assert_eq!(res, Err(0x8007_0079_u32 as i32));
+        assert_eq!(waited.len(), 2);
     }
 
     #[test]

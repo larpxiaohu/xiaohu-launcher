@@ -122,6 +122,7 @@
 //   console code reads.
 
 #include "view_heap_layout.hlsli"
+#include "loop_bounds.hlsli"
 
 #define P precise
 
@@ -2468,7 +2469,9 @@ void run_copy(bool inc, uint lx, uint ly)
         // 0x2d08-0x2db0: the least first light and the greatest last light of the samples in range.
         uint2 mm = group_min_max(inr, lo, hi);
         uint mn = mm.x, mx = mm.y;
-        uint minw = mn >> 5u, maxw = mx >> 5u;                    // 0x2dbc, 0x2dc4
+        uint minw = mn >> 5u;
+        // (a cell is 13 dwords: at most 12 words of lights)
+        uint maxw = XIAOHU_AT_MOST(mx >> 5u, minw + 31u);                    // 0x2dbc, 0x2dc4
         uint w0 = 0u;
         bool lw = false;
         if (inr) {

@@ -427,6 +427,9 @@ static FUNCTIONS: Table<160> = {
 static ACTIVE_ADAPTER: std::sync::OnceLock<dxgi::SelectedAdapterInfo> = std::sync::OnceLock::new();
 static ADAPTER_VENDOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ADAPTER_DEVICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The ids DXGI names, which a DLL before it may have changed (`crate::adapter_ids::told_ids`).
+static ADAPTER_TOLD_VENDOR_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ADAPTER_TOLD_DEVICE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static ADAPTER_IS_SOFTWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WAVE_LANE_COUNT_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
 
@@ -445,10 +448,34 @@ pub(crate) fn is_intel_adapter() -> bool {
     adapter_vendor_id() == 0x8086
 }
 
-/// Whether the active host GPU adapter is a discrete (non-software) NVIDIA GPU (`VendorId == 0x10DE`).
+/// The PCI vendor and device ids DXGI names for the active host GPU adapter (`0` before device
+/// creation): [`adapter_vendor_id`]'s and [`adapter_device_id`]'s, except where a DLL before
+/// DXGI names another vendor's card.
+pub(crate) fn told_adapter_ids() -> crate::adapter_ids::Ids {
+    use std::sync::atomic::Ordering::Relaxed;
+    (ADAPTER_TOLD_VENDOR_ID.load(Relaxed), ADAPTER_TOLD_DEVICE_ID.load(Relaxed))
+}
+
+/// Whether NVIDIA's own libraries (NGX, NVAPI) are to be asked: DXGI names a discrete
+/// (non-software) NVIDIA GPU (`VendorId == 0x10DE`). A player who has a DLL name one on another
+/// vendor's card does it to have those libraries answered for, so this is no test for what the
+/// card's driver needs: [`adapter_vendor_id`] and `Host::is_discrete_nvidia` are.
 pub(crate) fn is_discrete_nvidia() -> bool {
-    adapter_vendor_id() == 0x10DE
-        && !ADAPTER_IS_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed)
+    asks_nvidia_libraries(told_adapter_ids().0, ADAPTER_IS_SOFTWARE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn asks_nvidia_libraries(told_vendor: u32, software: bool) -> bool {
+    told_vendor == 0x10DE && !software
+}
+
+#[cfg(test)]
+#[test]
+fn a_card_dxgi_names_nvidia_keeps_nvidias_libraries() {
+    assert!(asks_nvidia_libraries(0x10DE, false));
+    assert!(!asks_nvidia_libraries(0x10DE, true));
+    for other in [0, 0x1002, 0x8086, 0x1414] {
+        assert!(!asks_nvidia_libraries(other, false), "{other:#x}");
+    }
 }
 
 /// Minimum wave lane count reported by `D3D12_FEATURE_DATA_D3D12_OPTIONS1` (default `32`).
@@ -508,13 +535,15 @@ fn record_adapter_metadata(
 
     let (mut vendor_id, mut device_id, mut is_software) = (0u32, 0u32, false);
     if let Some(adapter) = adapter
-        // SAFETY: plain DXGI descriptor query on a live adapter.
-        && let Ok(desc) = unsafe { adapter.GetDesc1() }
+        && let Ok(desc) = crate::adapter_ids::desc(adapter)
     {
         vendor_id = desc.VendorId;
         device_id = desc.DeviceId;
         is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
     }
+    let told = adapter.and_then(crate::adapter_ids::told_ids).unwrap_or((vendor_id, device_id));
+    ADAPTER_TOLD_VENDOR_ID.store(told.0, Relaxed);
+    ADAPTER_TOLD_DEVICE_ID.store(told.1, Relaxed);
     ADAPTER_VENDOR_ID.store(vendor_id, Relaxed);
     ADAPTER_DEVICE_ID.store(device_id, Relaxed);
     ADAPTER_IS_SOFTWARE.store(is_software, Relaxed);
@@ -538,6 +567,43 @@ fn record_adapter_metadata(
     WAVE_LANE_COUNT_MIN.store(min_lanes, Relaxed);
     xiaohu_shader::emit::set_wave_lane_count_min(min_lanes);
     (vendor_id, device_id, min_lanes)
+}
+
+/// The adapter a screen hangs on when none hangs on the card the game renders
+/// with: `own` is whether that card has one, `others` every adapter's name and
+/// whether it has.
+fn screen_elsewhere(own: bool, others: &[(String, bool)]) -> Option<&str> {
+    if own {
+        return None;
+    }
+    others.iter().find(|(_, screen)| *screen).map(|(name, _)| name.as_str())
+}
+
+/// Says once at startup when Windows has to copy every shown picture over the
+/// bus to another adapter (a laptop whose screen hangs on the processor's
+/// graphics). DXGI can show that screen as the card's own on such laptops, so
+/// silence is no proof.
+fn note_screen_elsewhere(adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1) {
+    // SAFETY: plain DXGI query on a live adapter.
+    if unsafe { adapter.EnumOutputs(0) }.is_ok() {
+        return;
+    }
+    let others: Vec<(String, bool)> = dxgi::ranked_hardware_adapters()
+        .into_iter()
+        .map(|a| {
+            // SAFETY: plain DXGI query on a live adapter.
+            let screen = unsafe { a.adapter.EnumOutputs(0) }.is_ok();
+            (a.name, screen)
+        })
+        .collect();
+    if let Some(name) = screen_elsewhere(false, &others) {
+        tracing::info!(
+            screen_on = name,
+            "the screen does not hang on the card the game renders with: Windows copies every shown picture, \
+             generated ones too, to the other graphics; a laptop's switch to the graphics card alone, or a screen \
+             plugged into the card, saves that"
+        );
+    }
 }
 
 /// Creates the host D3D12 device on the highest-priority hardware adapter from
@@ -568,7 +634,7 @@ pub fn create_host_device() -> windows::core::Result<(
     // SAFETY: D3D12CreateDevice with valid DXGI adapters (or None for fallback).
     unsafe {
         for sel in dxgi::ranked_hardware_adapters() {
-            let desc = sel.adapter.GetDesc1().ok();
+            let desc = crate::adapter_ids::desc(&sel.adapter).ok();
             if let Some(ref d) = desc
                 && (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0
             {
@@ -600,6 +666,7 @@ pub fn create_host_device() -> windows::core::Result<(
                             override_active,
                             "Xiaohu host device: created on high-performance adapter (VICTORY_ADAPTER / XIAOHU_ADAPTER overrides)"
                         );
+                        note_screen_elsewhere(&sel.adapter);
                         let _ = ACTIVE_ADAPTER.set(selected.clone());
                         info = Some(selected);
                         device = Some(dev);
@@ -641,7 +708,7 @@ pub fn create_host_device() -> windows::core::Result<(
             let (vendor, dev_id, min_lanes) =
                 record_adapter_metadata(dev, fallback_adapter.as_ref());
             if let Some(ref adapter) = fallback_adapter
-                && let Ok(desc) = adapter.GetDesc1()
+                && let Ok(desc) = crate::adapter_ids::desc(adapter)
             {
                 let end = desc
                     .Description
@@ -693,4 +760,18 @@ pub fn host_device_removed_reason(
     // SAFETY: plain COM query on a live D3D12 device.
     let hr = unsafe { device.GetDeviceRemovedReason() };
     hr.err().map(|e| e.code())
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::screen_elsewhere;
+
+    #[test]
+    fn the_screen_is_elsewhere_only_when_the_card_has_none_and_another_has() {
+        let laptop = [("Card".to_owned(), false), ("Processor graphics".to_owned(), true)];
+        assert_eq!(screen_elsewhere(false, &laptop), Some("Processor graphics"));
+        assert_eq!(screen_elsewhere(true, &laptop), None);
+        assert_eq!(screen_elsewhere(false, &[("Card".to_owned(), false)]), None);
+        assert_eq!(screen_elsewhere(false, &[]), None);
+    }
 }

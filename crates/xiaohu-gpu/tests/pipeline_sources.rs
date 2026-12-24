@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("adapter_ids", "which vendor's card the adapter is; what depends on it is captured by `translation_settings()` and `Parts` (driver, AMD, static samplers)"),
     ("affinity", "runtime CPU placement of background pipeline workers"),
     ("alloc_bg", "background allocation lane (heap refills, ahead-made texture objects, spare upload buffers): runtime work, no PSO, root signature or blob name"),
     ("devloss", "device-removal diagnostics: a bind ring and a summary line, no PSO, root signature or descriptor layout"),
@@ -45,6 +46,8 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("finals", "present/final-target tracking and shutdown checks"),
     ("frame", "frame counters, pacing, and present hooks"),
     ("gi_fill", "own compute passes (hole fill, speck removal) recorded after the title's GI programs; its pipelines are its own, no title PSO, root signature or blob name changes"),
+    ("gi_fresh", "own compute passes (steadies indirect light without history) recorded after the title's GI programs; its pipelines are its own, no title PSO, root signature or blob name changes"),
+    ("upscale_mask", "remembers the title's particle mask for the upscalers and runs a compute pass of its own; no title PSO, root signature or blob name changes"),
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
     ("hitch", "runtime frame-time hitch diagnostics"),
@@ -56,11 +59,12 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("indirect_batch", "runtime batched GPU copy and check of ExecuteIndirect records in the fed heap, our own compute pipeline"),
     ("indirect_gate", "runtime CPU validation of title-written ExecuteIndirect draw records at submission"),
     ("indirect_prof", "diagnostics-only ExecuteIndirect profiling counters"),
-    ("intelgen", "Intel GPU generation lookup helper"),
+    ("intelgen", "Intel GPU generation lookup and switches; the one that changes root signatures (`XIAOHU_INTEL_SHARED_ROOTS`) is hashed by value in the warm manifest"),
     ("latency", "frame latency marker helpers"),
     ("list", "D3D12 command list recording wrapper and COM state"),
     ("loadwatch", "watches presents for the time no world is on the screen: a log line and a flag, no pipeline description"),
     ("lockzone", "Tracy lock-contention instrumentation helper"),
+    ("picturewatch", "counts the title's light draws for a log line and names overlay modules: no PSO, root signature or blob name"),
     ("loopreport", "diagnostics shader loop-limit telemetry buffer and readback"),
     ("made", "runtime created-resource tracking table"),
     ("memory", "title physical/virtual memory mapping bookkeeping"),
@@ -668,4 +672,119 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         fingerprint.contains("xiaohu_shader::emit::sites::counted()"),
         "`warm_map_fingerprint()` must capture `xiaohu_shader::emit::sites::counted()`"
     );
+}
+
+/// What the translator remembers for the whole process, and how the profile of
+/// a digest list (`shader_cache/digest_manifest.rs`) knows it. A translation is
+/// a function of the program, of these, of the switches (`xiaohu-shader`'s
+/// `tests/switches.rs`) and of the overrides below: with every one of them in
+/// the profile, no shader made under another answer can be taken.
+const TRANSLATOR_STATE: &[(&str, Option<&str>)] = &[
+    // Told by the host: named by the function that answers it.
+    ("HOST_MAX_WAVE", Some("effective_wave")),
+    ("HOST_MIN_WAVE", Some("wave_lane_count_min")),
+    ("HOST_NVIDIA", Some("host_nvidia")),
+    ("HOST_IS_AMD", Some("host_is_amd")),
+    ("HOST_IS_AMD_GFX12", Some("host_is_amd_gfx12")),
+    ("HOST_IS_INTEL", Some("host_is_intel")),
+    ("HOST_ON_WINE", Some("host_on_wine")),
+    ("HOST_NATIVE16", Some("native_f16")),
+    ("HOST_F32TOF16", Some("host_f32tof16")),
+    ("EMULATE_BARYCENTRICS", Some("barycentrics_emulated")),
+    ("PS_KEEP_WATERFALL_DEFAULT", Some("ps_keep_waterfall_enabled")),
+    ("HW_RT_CONFIGURED", Some("hw_rt")),
+    ("VIEW_LIMIT", Some("view_heap_limit")),
+    ("TITLE_LIMIT", Some("view_title_limit")),
+    // Counts for the log, never read by the translation.
+    ("AMD_RQ_LANE_GUARD_ATTRS", None),
+    ("AMD_RQ_LANE_GUARD_LDS_FENCES", None),
+    ("AMD_SCALAR_CLAMP_BUF_SITES", None),
+    ("AMD_SCALAR_CLAMP_MEM_SITES", None),
+    ("DERIV_LANES_SITES", None),
+    ("FP_CLASS_REWRITTEN", None),
+    ("FP_CLASS_SHADERS", None),
+    ("FP_CLEAN_SHADERS", None),
+    ("FP_CLEAN_SIMPLIFIED", None),
+    ("KNOWN_BITS_SHADERS", None),
+    ("KNOWN_BITS_SIMPLIFIED", None),
+    ("NVIDIA_PROMOTED_ZERO_SITES", None),
+    ("PLAIN_BRANCH_REWRITTEN", None),
+    ("PLAIN_BRANCH_SHADERS", None),
+    ("QUAD_MASK_ZERO_BUILT", None),
+    ("ROAD_SAMPLE_GRAD_REWRITES", None),
+];
+
+/// Overrides of one translation this crate may ask for: each has cache ids of
+/// its own (`host_shader*` in `shader_cache.rs`), which no list covers.
+const TRANSLATION_OVERRIDES: &[&str] = &["with_console_layout", "with_direct_bindings", "with_hw_rt_lift"];
+
+/// The names of the statics at the top level of `text`.
+fn top_level_statics(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let line = match line.strip_prefix("pub") {
+                Some(rest) => rest.trim_start_matches(|c: char| c != ' ').trim_start(),
+                None => line,
+            };
+            let name = line.strip_prefix("static ")?.trim_start_matches("mut ");
+            Some(name.split(':').next()?.trim().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn top_level_statics_are_found() {
+    let text = "static A: AtomicU32 = X;\npub(crate) static B: Y = Z;\npub static C: Y = Z;\n    static INNER: O = P;\nfn static_d() {}\n";
+    assert_eq!(top_level_statics(text), ["A", "B", "C"]);
+}
+
+#[test]
+fn a_digest_lists_profile_knows_all_the_translator_remembers() {
+    let gpu = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let shader = Path::new(env!("CARGO_MANIFEST_DIR")).join("../xiaohu-shader/src");
+    let mut files = Vec::new();
+    collect_rs_files(&shader, &mut files);
+    let mut found = BTreeSet::new();
+    for path in &files {
+        let rel = path.strip_prefix(&shader).unwrap().to_string_lossy().replace('\\', "/");
+        // Only tests and the host test runner compile these.
+        if rel.ends_with("_tests.rs") || rel == "emit/host.rs" || rel == "emit/validator.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).unwrap().replace('\r', "");
+        found.extend(top_level_statics(&text));
+    }
+    let named: BTreeSet<String> = TRANSLATOR_STATE.iter().map(|(n, _)| (*n).to_owned()).collect();
+    assert_eq!(
+        found, named,
+        "the translator remembers something else for the whole process (left) than `TRANSLATOR_STATE` says (right): \
+         put a fact it translates by into the digest profile and name it here"
+    );
+
+    let part = |file: &str, from: &str, to: &str| {
+        let code = strip_comments_and_strings(&std::fs::read_to_string(gpu.join(file)).unwrap());
+        let (_, rest) = code.split_once(from).unwrap_or_else(|| panic!("no `{from}` in {file}"));
+        rest.split_once(to).unwrap_or_else(|| panic!("no `{to}` after `{from}` in {file}")).0.to_owned()
+    };
+    let profile = part("shader_cache.rs", "fn with_current_settings<", "\nfn build(")
+        + &part("shader_cache/digest_manifest.rs", "fn current_profile_settings_digest(", "\nfn ");
+    for (state, getter) in TRANSLATOR_STATE {
+        if let Some(getter) = getter {
+            assert!(profile.contains(&format!("{getter}()")), "`{state}`: the profile does not ask `{getter}()`");
+        }
+    }
+
+    let mut files = Vec::new();
+    collect_rs_files(&gpu, &mut files);
+    for path in &files {
+        let code = strip_comments_and_strings(&std::fs::read_to_string(path).unwrap());
+        for call in code.split("xiaohu_shader::emit::").skip(1) {
+            let name: String = call.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            assert!(
+                !name.starts_with("with_") || TRANSLATION_OVERRIDES.contains(&name.as_str()),
+                "{}: `{name}` changes a translation; give it cache ids of its own and name it here",
+                path.display()
+            );
+        }
+    }
 }

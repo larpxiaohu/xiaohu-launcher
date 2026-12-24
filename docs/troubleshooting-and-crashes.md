@@ -1,6 +1,6 @@
 # Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
 
-Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Xiaohu\logs\play.log` and `%LOCALAPPDATA%\victory\data\7952987A\crashes.log`.
+Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using the newest run log in `%LOCALAPPDATA%\victory\logs\` (`xiaohu-v3-*.log` or `victory-nvidia-*.log`; `logs\play.log` is written only on direct `bin\` runs without a launcher redirect) and `%LOCALAPPDATA%\victory\data\7952987A\crashes.log`. For a shorter plain-English guide, see [Help & Quick Fixes](help.md).
 
 ---
 
@@ -8,7 +8,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Double-click `Fix-NVIDIA-ShaderHeap.cmd`.<br>**AMD / Low VRAM:** Choose Series S in the launcher, lower `stream_budget`, delete `%LOCALAPPDATA%\victory\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Double-click `Fix-NVIDIA-ShaderHeap.cmd`.<br>**All cards:** Update to 3.4.5+ and current GPU driver, try Series S in the launcher, or run `Raise-GPU-Timeout.cmd` on slower cards; delete `%LOCALAPPDATA%\victory\cache` if it repeats. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Both known crashes of AMD's shader compiler are already worked around in this program (nothing to download). Delete the shader cache folder `%LOCALAPPDATA%\victory\cache` and start again; if it still happens, run `REPORT.cmd` and send us its output (see 2.B). |
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `%LOCALAPPDATA%\victory\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
@@ -29,7 +29,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **Series S (Mode 3)** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `%LOCALAPPDATA%\victory\cache` after updating drivers or `victory.exe`.
-  - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - In `victory-settings.txt`, set `XIAOHU_STREAM_BUDGET=2500` (automatic on cards under 10 GB) to prevent VRAM eviction hangs during world entry.
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
@@ -49,7 +49,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **If a host device was created successfully**, investigate why the texture/readback copy could not be made:
   - Scroll up above the final `ERROR` in `play.log` for a `WARN` line saying `no host texture`, which includes the creation error, resource description, and layout; include that line in bug reports.
   - **Laptops & desktop CPUs with an iGPU:** set `target\release\victory.exe` to **High Performance** in **Windows Settings > System > Display > Graphics** so Windows does not route it to integrated graphics.
-  - **Tight VRAM on 6–8 GB GPUs:** use **Mode 7 (LOW SPEC)**, keep `stream_budget = default` (with `XIAOHU_AUTO_STREAM_BUDGET=1` on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks the smaller of dedicated VRAM and the process's current card budget, less 4096 MB, never below 2400 MB) or set `stream_budget = 2500` for 8–12 GB cards in `Xiaohu\options.ini` (consistent with section 2A; never pin below the automatic value, which starves streaming and can crash at `+0x2279daa`, section 3; on 6 GB cards lower **Texture Detail** in `F10` instead), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - **Tight VRAM on 6–8 GB GPUs:** use **Mode 7 (LOW SPEC)**, leave `XIAOHU_STREAM_BUDGET` unset (with `XIAOHU_AUTO_STREAM_BUDGET=1` on cards with less than 10 GiB of dedicated VRAM, automatic sizing picks the smaller of dedicated VRAM and the process's current card budget, less 4096 MB, never below 2400 MB) or set `XIAOHU_STREAM_BUDGET=2500` in `victory-settings.txt` (consistent with section 2A; never pin below the automatic value, which starves streaming and can crash at `+0x2279daa`, section 3; on 6 GB cards lower **Texture Detail** in `F1` / `F10` instead), and close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
   - **Windows commit pressure:** press `Win+R`, run `SystemPropertiesPerformance.exe`, then open **Advanced > Virtual memory** and choose **System managed size** on an SSD with free space.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
@@ -107,7 +107,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x4dcbc9d` — Crashes About 15 Seconds After Launch (`Frame: 82`)
 - **Registers:** `rax = 0x17fb0`, `rbx = 0x50`, `rsi = r8 = 0x6c0`
 - **Exact Cause:** The game could not set up your default playback device (it uses Windows spatial audio, `ISpatialAudioClient`, on it) and went on without an audio output. In that mode its audio mix takes the audio stream lock and returns without giving it back (a bug in the game that a console never reaches). The audio thread then waits on that lock forever, nothing empties the effect command buffers the game fills every tick, and the game breaks when one is full.
-- **Fix:** Fixed in xiaohu: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
+- **Fix:** Fixed in xiaohu: the game's early return now goes through its own unlocking exit so the game keeps running, and Xiaohu also retries with stereo and falls back automatically to another working physical output (headphones/headset, then speakers) when the default device rejects `ISpatialAudioClient` (common with virtual audio routers). If no output works, the game runs without sound and logs `audio: the title found no audio output it could use`. To restore sound, set your real headphones or speakers as the Windows default playback device and restart; if it still fails, set **Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones** once (then back to **Off** if you like) and restart.
 
 ### `+0x8f67e7` — Crashes After Minutes of Play (Frame Batch Pool Empty)
 - **Registers:** `eax = 0x1fffe` (the low half of `rax`), `rsi = 0xffffffff00000000`, the batch's kind in `r8`
@@ -117,10 +117,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ### `+0x2279daa` — Crashes Shortly After the World Appears or at a Scripted Streaming Wait (6–8 GB GPUs)
 - **Seen on:** 6 GB and 8 GB cards (e.g. RTX 3050 6 GB Laptop), or with the streaming budget lowered well below the title's (one report also used Series X on an 8 GB card).
 - **Exact Cause:** The title's own streaming deadlock check (`xmem_stream_pressure_frame_update_q`). The game is paused for a scripted prestream or blocking load while its stream pool (`g_mem_stream_pool_used`) is pinned at `g_mem_stream_pool_budget` with zero evictable objects for 3+ stalled frames, and the title breaks. The pool is full because its budget is far below what the title is sized for (~3,977 MB on Series S, ~6,000 MB on Series X; Series S's non-evictable working set is ~2,130–2,180 MB). With `XIAOHU_AUTO_STREAM_BUDGET=1` on cards with less than 10 GiB of dedicated VRAM, xiaohu lowers it automatically to the card's memory less 4096 MB, never below 2400 MB, and a low manual `stream_budget` (or `XIAOHU_STREAM_BUDGET=1500`) can lower it further.
+- **On cards of less than 7000 MB** xiaohu catches this stop: it raises the pool's budget by 128 MB at a time, at most to the title's own, and lets the game go on (`XIAOHU_STREAM_RESCUE`). The log then has `the title waited for streaming with its pool full`. A crash here on such a card means the budget was at the title's own already.
 - **What helps (likely, not certain):**
-  1. Remove any low manual `stream_budget` from `Xiaohu\options.ini` (set it to `default`) or raise `XIAOHU_STREAM_BUDGET=2500` in `victory-settings.txt` / before launching **`PLAY_FRAMEGEN.cmd`** on 6 GB cards so the pool stays above the title's working set.
-  2. On 6–8 GB cards keep **Ray Tracing OFF**, use **Series S** (Mode 7), and lower **Texture Detail** in `F10` to save VRAM, rather than lowering `stream_budget`.
-  3. If it still happens and the card has room (the `card memory` line in `play.log` shows its use below its budget), raise `stream_budget` a few hundred MB above the automatic value at a time.
+  1. Remove any low manual `XIAOHU_STREAM_BUDGET` from `victory-settings.txt` (or raise it to `XIAOHU_STREAM_BUDGET=2500`) before launching **`PLAY_FRAMEGEN.cmd`** on 6 GB cards so the pool stays above the title's working set.
+  2. On 6–8 GB cards keep **Ray Tracing OFF**, use **Series S** (Mode 7), and lower **Texture Detail** (`1 level down` or `2 levels down`) in `F1` / `F10` to save VRAM, rather than lowering `XIAOHU_STREAM_BUDGET`.
+  3. If it still happens and the card has room (the `card memory` line in the log shows its use below its budget), raise `XIAOHU_STREAM_BUDGET` a few hundred MB above the automatic value at a time.
   4. On 16 GB RAM PCs, give Windows a page file of 16 GB or more on an SSD (one report was nearly out of commit at the crash).
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
@@ -134,18 +135,18 @@ Match the **`+0x...`** offset after `dll` to the table below:
 ## 4. Visual, Audio & Input Quirks
 
 - **Controller / Keyboard / Mouse Doesn't Respond at Title Screen:**
-  - Wait for the pipeline compilation counter at the top of the screen to finish! Input is intentionally held until all queued pipelines finish compiling.
+  - Wait a moment for startup shader warmup: input can be held briefly while the startup list is queued (or until compilation finishes on builds without early menu unlock).
   - If a controller still doesn't respond afterward, close **Steam** (Steam Input hijacks controllers) and **DS4Windows** (not needed — DualSense & DS4 work natively in `victory.exe`).
 - **1440p Monitor Shows a White Picture When Pressing `Alt+Enter` in Series X:**
   - Known quirk when stretching a `3840x2160` Series X swapchain via `Alt+Enter` on certain `2560x1440` displays (opening the pause menu temporarily restores it).
   - **Workaround:** Play in the normal window (Windows DWM scales it cleanly without white-out), use a third-party borderless window utility (e.g. Borderless Gaming), or choose a Series S mode in the launcher.
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in this program since v2.5** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `xiaohu-formats`). Extract the latest release ZIP into its own folder.
-  - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F10`.)*
+  - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1` / `F10`.)*
 - **Windows Defender Flagging `victory.exe` / `xiaohu.zip`:**
   - False positive: `victory.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p xiaohu` yourself.
-- **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without DXR or Mesh Shaders:**
-  - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Xiaohu's GPU layer.
+- **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without Mesh Shaders or Enhanced Barriers:**
+  - Hardware ray tracing (`DXR`) is off by default on non-RTX 50 cards and is not required to start. What blocks startup (exit code `78`) is missing D3D12 Enhanced Barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`). GPUs lacking Shader Model 6.6 mesh shaders log a warning and may leave geometry undrawn unless `XIAOHU_REFUSE_UNSUPPORTED_GPU=1` is set; GPUs lacking only `SV_Barycentrics` use automatic emulation (`XIAOHU_EMULATE_BARYCENTRICS`).
 - **Windows Warns About Low Commit Headroom During Play:**
   - If `play.log` (or `xiaohu-v3-*.log`) says `Windows commit headroom fell below 4 GiB` or `Windows commit headroom is low`, Xiaohu has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. Run **`REPORT.cmd`** to see the processes using the most commit memory, or open Task Manager → **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
   - After a crash, check **Event Viewer → Windows Logs → System** around the warning. Convert timestamps ending in `Z` in the log from UTC to Event Viewer's local time. If Windows recorded **Resource-Exhaustion-Detector** event **2004**, its message names the largest consumers at that moment (for example, a background or peripheral utility can commit tens of GB alongside Xiaohu). Check for a growing background process before changing the page file.

@@ -1154,6 +1154,11 @@ pub struct TransientPages {
     pub entry_freed_at: usize,
     pub page_next_at: usize,
     pub page_memory_at: usize,
+    /// In a page record: the references its context holds (u32): its own
+    /// while the page is current, and one for each constants block bound
+    /// from it. The context's thread counts them; at 0 the page goes on the
+    /// freed chain of the context's newest entry.
+    pub page_refs_at: usize,
     /// In an entry: the head of the chain of pages first taken while it was
     /// its context's newest entry; in a page record: the next on that chain
     /// (`transient_page_take` links them; the chain ends at 0).
@@ -1365,6 +1370,11 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
+    /// The jump taken when the camera turned further since the last frame than
+    /// about 330 degrees a second allow. Its way moves the last frame's camera
+    /// towards this one's, and motion vectors are made from the two. Made
+    /// nops, a fast turn takes the way of a slow one.
+    pub turn_limit: Option<Load>,
     pub first_person: Option<FirstPerson>,
     pub audio_lock_fix: Option<AudioLockFix>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -1377,6 +1387,9 @@ pub struct Hooks {
     /// Where the take of a frame batch context breaks on an empty pool
     /// (`apps/xiaohu` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
+    /// Where the title stops over a streaming pool it takes for deadlocked
+    /// (`apps/xiaohu` `hooks.rs` `stream_stop`).
+    pub stream_stop: Option<StreamStop>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2121,6 +2134,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry_freed_at: 0x68,
             page_next_at: 0x38,
             page_memory_at: 0x10,
+            page_refs_at: 0x20,
             entry_taken_at: 0x60,
             page_next_taken_at: 0x30,
             page_at: 0x88,
@@ -2187,6 +2201,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
+    // ja +326h.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2233,6 +2249,20 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         breaks: 0x8F_67E7,
         empty_rsi: 0xFFFF_FFFF_0000_0000,
+    }),
+    stream_stop: Some(StreamStop {
+        // mov bl, [rip+88F9447h] (the blocking load's flag); vzeroupper; call the
+        // pause byte's getter; cmp al, 1; ja to the int3; test bl, 1; je to the
+        // function's end; int3; jmp to the function's end.
+        code: Load {
+            rva: 0x227_9D93,
+            old: &[
+                0x8A, 0x1D, 0x47, 0x94, 0x8F, 0x08, 0xC5, 0xF8, 0x77, 0xE8, 0x1F, 0x4E, 0x21, 0xFE, 0x3C, 0x01, 0x77, 0x05,
+                0xF6, 0xC3, 0x01, 0x74, 0x97, 0xCC, 0xEB, 0x94,
+            ],
+            new: &[],
+        },
+        breaks: 0x227_9DAA,
     }),
 }];
 
@@ -2335,6 +2365,24 @@ pub struct FrameBatchTake {
     pub empty_rsi: u64,
 }
 
+/// The title's stop over its streaming pool, at the end of
+/// `xmem_stream_pressure_frame_update_q` (`+0x2279A30`). It is reached when
+/// the pool was refused in this frame (`g_mem_stream_starved`), the eviction
+/// pass (`+0x2279E50`) found nothing to give back three times or more with
+/// the last of its seven pressure levels reached, the requests it watches
+/// (at most 1024) are no fewer than at its last look and not one of them
+/// could be dropped, and the title holds the game for its streaming: the
+/// pause byte is over 1, or a blocking load runs (`+0x1C82B20`). Otherwise the
+/// same code returns, and it returns behind the `int3` too.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamStop {
+    /// The last tests, the `int3` and the jump behind it (`old`, compared
+    /// before the handler goes in; `new` unused).
+    pub code: Load,
+    /// Offset in the image of the `int3`.
+    pub breaks: usize,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2384,6 +2432,19 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    /// The turn limit's `ja` becomes nops of its length, nothing beside it.
+    #[test]
+    fn the_turn_limit_is_one_jump() {
+        for l in HOOKS.iter().filter_map(|h| h.turn_limit) {
+            assert_eq!((l.old.len(), &l.old[..2]), (6, &[0x0F, 0x87][..]), "a ja rel32");
+            assert_eq!(l.new, [0x90; 6]);
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("the build's entry");
+        assert_eq!(l.rva, 0x87_52D4);
     }
 
     #[test]

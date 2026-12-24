@@ -1182,6 +1182,7 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
             (0, 0)
         }
     };
+    publish_last_local(l.figures.map(|s| s.local));
     l.shared_budget = shared_budget;
     l.shared_used = shared_used;
     let tight = is_shared_or_commit_tight(shared_budget, shared_used, l.avail_page_file);
@@ -1296,6 +1297,7 @@ fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
             (0, 0)
         }
     };
+    publish_last_local(l.figures.map(|s| s.local));
     l.shared_budget = shared_budget;
     l.shared_used = shared_used;
     let tight = is_shared_or_commit_tight(shared_budget, shared_used, l.avail_page_file);
@@ -1405,6 +1407,34 @@ fn figures_with_looks() -> (Option<Snapshot>, u64, u64) {
 pub(crate) fn figures_with_room_look() -> (Option<Figures>, u64) {
     let (figures, _, _, room_look, _) = look_state();
     (figures.map(|s| s.local), room_look)
+}
+
+/// Last published local VRAM usage and budget bytes (`LAST_LOCAL_BUDGET == u64::MAX`
+/// before any sample or when DXGI reported no figures). Lock-free snapshot for
+/// [`crate::hitch_light`].
+static LAST_LOCAL_USED: AtomicU64 = AtomicU64::new(0);
+static LAST_LOCAL_BUDGET: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn publish_last_local(figs: Option<Figures>) {
+    match figs {
+        Some(f) => {
+            LAST_LOCAL_USED.store(f.used, Relaxed);
+            LAST_LOCAL_BUDGET.store(f.budget, Relaxed);
+        }
+        None => {
+            LAST_LOCAL_BUDGET.store(u64::MAX, Relaxed);
+        }
+    }
+}
+
+/// Last sampled local card memory `(used_bytes, budget_bytes)` without locking
+/// `LOOK` or calling DXGI.
+pub(crate) fn last_used_and_budget() -> Option<(u64, u64)> {
+    let budget = LAST_LOCAL_BUDGET.load(Relaxed);
+    if budget == u64::MAX {
+        return None;
+    }
+    Some((LAST_LOCAL_USED.load(Relaxed), budget))
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -1691,7 +1721,48 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// The levels below the title's choice; read at every band the title
 /// chooses.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    let asked = TEXTURE_DROP.load(Relaxed) as u32;
+    // (Off, the usual case, it asks for no time.)
+    texture_swing().map_or(asked, |ms| swung(asked, ms, crate::host::now_ms()))
+}
+
+/// `XIAOHU_TEST_TEXTURE_SWING`'s period in ms, read once; none: off.
+pub(crate) fn texture_swing() -> Option<u64> {
+    static SWING_MS: OnceLock<Option<u64>> = OnceLock::new();
+    *SWING_MS.get_or_init(|| {
+        let period = swing_ms(std::env::var("XIAOHU_TEST_TEXTURE_SWING").ok().as_deref());
+        if let Some(ms) = period {
+            tracing::warn!("test: the texture detail goes down and up again every {} s (XIAOHU_TEST_TEXTURE_SWING)", ms / 1000);
+        }
+        period
+    })
+}
+
+/// `XIAOHU_TEST_TEXTURE_SWING=<seconds>`, 1 to 600, for the bench: the texture
+/// detail goes to the lowest and back to the player's by turns, so that the
+/// title streams its textures out and in again, thousands at a time, with the
+/// player standing still. No bench route lands a tenth of what a drive through
+/// the city does.
+fn swing_ms(value: Option<&str>) -> Option<u64> {
+    let seconds: u64 = value?.trim().parse().ok()?;
+    (1..=600).contains(&seconds).then_some(seconds * 1000)
+}
+
+/// The levels to drop at `now_ms`: the player's `asked` in one period, the
+/// most in the next.
+fn swung(asked: u32, period_ms: u64, now_ms: u64) -> u32 {
+    if now_ms / period_ms % 2 == 1 { MOST_TEXTURE_DROP } else { asked }
+}
+
+#[cfg(test)]
+#[test]
+fn the_test_swing_takes_the_detail_down_and_gives_the_players_back() {
+    assert_eq!([None, Some(""), Some("0"), Some("601"), Some("x")].map(swing_ms), [None; 5]);
+    assert_eq!(swing_ms(Some(" 6 ")), Some(6_000));
+    let at = |ms| swung(1, 6_000, ms);
+    assert_eq!([at(0), at(5_999)], [1, 1], "the player's own");
+    assert_eq!([at(6_000), at(11_999)], [MOST_TEXTURE_DROP; 2]);
+    assert_eq!(at(12_000), 1);
 }
 
 /// The levels below the title's choice for a texture the title put in
@@ -2014,8 +2085,48 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// The pressure and the refusal counts (all, for the budget) at its last step.
+static PRESSURE: Mutex<(Pressure, [u64; 2])> = Mutex::new((Pressure::NEW, [0; 2]));
+
+/// With `XIAOHU_PRESSURE_STEP_TIME`, the least time between two steps of the
+/// pressure. Its counts are frames of play ([`RAISE_FRAMES`],
+/// [`LOWER_FRAMES`]); a loading screen begins 600 to 1,700 frames a second,
+/// where a calm of 450 frames is over in a quarter of a second. The level then
+/// fell and rose several times in the last second of a load, each time doubling
+/// the calm asked for, and the nearest textures stayed two levels coarser for
+/// more than a minute of play with nothing refused. Play up to 125 frames a
+/// second steps at every frame, as without it.
+const PRESSURE_STEP_US: u64 = 8_000;
+/// When the pressure may step next, in `crate::host::now_us`'s time.
+static PRESSURE_NEXT_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a frame that begins at `now` steps the pressure, `next` the time it
+/// may at the earliest. A frame a little early does not cost the next one its
+/// step: the time moves on by the interval, and from `now` only after a gap.
+fn pressure_step_due(next: &AtomicU64, now: u64) -> bool {
+    let due = next.load(Relaxed);
+    if now < due {
+        return false;
+    }
+    let from = if now - due > PRESSURE_STEP_US { now } else { due };
+    next.store(from.saturating_add(PRESSURE_STEP_US), Relaxed);
+    true
+}
+
+/// The refusals of a frame that are a shortage: all of them (`refused`), less
+/// those `for_budget` where the pool's budget rises for them (`grows`,
+/// `crate::pager` **The elastic budget**).
+fn shortage(refused: u64, for_budget: u64, grows: bool) -> u64 {
+    if grows { refused.saturating_sub(for_budget) } else { refused }
+}
+
+/// The room under the target the streamed pool could still fill: the card's,
+/// and the free space of the textures' heaps, which are on the card already and
+/// take the next textures. The allocator's one spare heap is not counted.
+fn pool_growth_room(f: Figures, [heaps, taken]: [u64; 2], spare: u64) -> u64 {
+    let free = heaps.saturating_sub(taken).saturating_sub(spare);
+    f.target().saturating_add(free).saturating_sub(f.used)
+}
 
 fn pool_milli_for(used: u64, budget: u64) -> u64 {
     if budget == 0 {
@@ -2048,15 +2159,22 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    crate::pager::rescue_tick();
+    // A frame left out loses nothing: its refusals are in the next step's.
+    if crate::perf_flags::pressure_step_time() && !pressure_step_due(&PRESSURE_NEXT_US, crate::host::now_us()) {
+        crate::vram_governor::tick();
+        return;
+    }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else {
         crate::vram_governor::tick();
         return;
     };
-    if let Ok(mut g) = PRESSURE.try_lock() {
+    let elastic_step_args = if let Ok(mut g) = PRESSURE.try_lock() {
         let (p, seen) = &mut *g;
-        let refused = refused_total.saturating_sub(*seen);
+        let [refused, for_budget] = [0, 1].map(|i| refused_total[i].saturating_sub(seen[i]));
         *seen = refused_total;
         let snap = snapshot();
+        let elastic_on = crate::pager::elastic_active();
         if crate::perf_flags::cardmem_fast_lower() {
             let card_floor = snap.and_then(Snapshot::pressure_floor);
             let pool_milli = pool_milli_for(used, budget);
@@ -2072,6 +2190,20 @@ pub(crate) fn pressure_tick(frame: u64) {
             }
             let card_over = card_floor.is_some_and(|floor| floor != 0);
             let card_over_budget = card_floor == Some(MOST_PRESSURE);
+            let (short, step_args) = if elastic_on {
+                // With no figures nothing says there is room: the budget stays.
+                let room = snap.map_or(0, |s| {
+                    pool_growth_room(
+                        s.local,
+                        crate::texheap::bytes().unwrap_or_default(),
+                        crate::texheap::block(),
+                    )
+                });
+                let short = shortage(refused, for_budget, !card_over && crate::pager::elastic_grows(room));
+                (short, Some((room, card_over)))
+            } else {
+                (refused, None)
+            };
             if frame % 600 == 0 {
                 tracing::debug!(
                     level = p.level,
@@ -2086,7 +2218,7 @@ pub(crate) fn pressure_tick(frame: u64) {
                 );
             }
             let prev_level = p.level;
-            if let Some(level) = p.step_fast(FastSample { refused, card_floor }) {
+            if let Some(level) = p.step_fast(FastSample { refused: short, card_floor }) {
                 PRESSURE_LEVEL.store(u64::from(level), Relaxed);
                 if level > prev_level {
                     FAST_LOWER_RAISES.fetch_add(1, Relaxed);
@@ -2122,8 +2254,23 @@ pub(crate) fn pressure_tick(frame: u64) {
                     "card memory: fast-lower pressure active (XIAOHU_CARDMEM_FAST_LOWER)"
                 );
             }
+            step_args
         } else {
             let card_over = snap.is_some_and(Snapshot::under_pressure);
+            let (short, step_args) = if elastic_on {
+                // With no figures nothing says there is room: the budget stays.
+                let room = snap.map_or(0, |s| {
+                    pool_growth_room(
+                        s.local,
+                        crate::texheap::bytes().unwrap_or_default(),
+                        crate::texheap::block(),
+                    )
+                });
+                let short = shortage(refused, for_budget, !card_over && crate::pager::elastic_grows(room));
+                (short, Some((room, card_over)))
+            } else {
+                (refused, None)
+            };
             if frame % 600 == 0 {
                 tracing::debug!(
                     level = p.level,
@@ -2135,7 +2282,7 @@ pub(crate) fn pressure_tick(frame: u64) {
                     "streaming pressure"
                 );
             }
-            if let Some(level) = p.step(Sample { refused, card_over }) {
+            if let Some(level) = p.step(Sample { refused: short, card_over }) {
                 PRESSURE_LEVEL.store(u64::from(level), Relaxed);
                 tracing::info!(
                     level,
@@ -2147,7 +2294,13 @@ pub(crate) fn pressure_tick(frame: u64) {
                      chooses); the nearest keep their detail longest"
                 );
             }
+            step_args
         }
+    } else {
+        None
+    };
+    if let Some((room, card_over)) = elastic_step_args {
+        crate::pager::elastic_tick(room, card_over);
     }
     crate::vram_governor::tick();
 }
@@ -2683,15 +2836,23 @@ pub(crate) fn pack_copies() -> bool {
     ASKED.unwrap_or_else(|| match BY_CARD.get() {
         Some(&pack) => pack,
         None => figures().is_some_and(|f| {
-            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
+            *BY_CARD.get_or_init(|| {
+                packs_on(
+                    crate::host::host().is_some_and(|h| h.is_amd()),
+                    crate::host::on_wine(),
+                    f.budget,
+                )
+            })
         }),
     })
 }
 
-/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`PACK_COPIES_UNDER`].
-fn packs_on(amd: bool, budget: u64) -> bool {
-    amd && budget < PACK_COPIES_UNDER
+/// [`pack_copies`]' rule by the card: a native Windows AMD card with a budget
+/// under [`PACK_COPIES_UNDER`]. Under Wine/vkd3d-proton, small committed buffers
+/// are the translation layer's own, so copies stay committed unless explicitly
+/// opted in via `XIAOHU_PACK_COPIES=1`.
+fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+    amd && !wine && budget < PACK_COPIES_UNDER
 }
 /// The budget under which the alias pool's host copies share memory
 /// ([`share_pool`]): covers 6 / 8 / 10 / 12 GB cards (< 12 GiB DXGI budget,
@@ -2863,8 +3024,18 @@ impl KeptDrop {
     }
 }
 
+/// Running total of kept textures evicted (target or ceiling) since the start
+/// (never reset by [`line`], read by [`crate::hitch_light`]).
+static KEPT_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Kept textures evicted since the start.
+pub(crate) fn kept_dropped_so_far() -> u64 {
+    KEPT_DROPPED_TOTAL.load(Relaxed)
+}
+
 /// Counts a kept texture of `bytes` dropped for `why`.
 pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    KEPT_DROPPED_TOTAL.fetch_add(1, Relaxed);
     count_kept_drop(&COUNT, why, bytes);
 }
 
@@ -3444,6 +3615,56 @@ mod tests {
     }
 
     #[test]
+    fn a_loading_screens_frames_do_not_run_the_pressures_clock() {
+        // `seconds` of frames `every` microseconds apart: the steps taken.
+        let steps = |every: u64, seconds: u64| {
+            let next = AtomicU64::new(0);
+            (0..seconds * 1_000_000 / every)
+                .filter(|i| pressure_step_due(&next, 5_000_000 + i * every))
+                .count() as u64
+        };
+        // Play: every frame steps.
+        assert_eq!(steps(33_333, 10), 300);
+        assert_eq!(steps(16_667, 10), 599);
+        assert_eq!(steps(8_000, 10), 1_250);
+        // A little faster than the interval: about 125 a second, not half.
+        assert!((1_240..=1_251).contains(&steps(7_500, 10)));
+        // A load at 1,700 frames a second: two seconds are no calm.
+        assert!(steps(588, 2) <= 251);
+        assert!(steps(588, 2) < u64::from(LOWER_FRAMES));
+
+        // After a 10 s pause, one frame steps and immediate frames do not burst.
+        let pause = AtomicU64::new(0);
+        assert!(pressure_step_due(&pause, 5_000_000));
+        assert!(pressure_step_due(&pause, 15_000_000));
+        assert!(!pressure_step_due(&pause, 15_001_000));
+        assert!(pressure_step_due(&pause, 15_008_000));
+
+        // The end of a load as measured: calm for half a second (two steps down
+        // to level 2), refused for some frames (two bounces back to level 4),
+        // then calm for ~1 s (1,800 frames: one step down at bounces=2) and
+        // refused again (third bounce). Stepped at every frame the longest calm
+        // is asked for from then on.
+        let load = |timed: bool| {
+            let next = AtomicU64::new(0);
+            let mut p = Pressure { level: MOST_PRESSURE, ..Pressure::NEW };
+            let (mut at, mut refused) = (5_000_000, 0);
+            for (frames, short) in [(910, 0), (20, 1), (1_810, 0), (20, 1)] {
+                for _ in 0..frames {
+                    at += 588;
+                    refused += short;
+                    if !timed || pressure_step_due(&next, at) {
+                        p.step_with_decay(Sample { refused: std::mem::take(&mut refused), card_over: false }, false);
+                    }
+                }
+            }
+            (p.level, p.bounces)
+        };
+        assert_eq!(load(false), (MOST_PRESSURE, MOST_BOUNCES));
+        assert_eq!(load(true), (MOST_PRESSURE, 0));
+    }
+
+    #[test]
     fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
         let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
@@ -3481,14 +3702,17 @@ mod tests {
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
         let gb = |n: u64| n << 30;
-        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
-        assert!(packs_on(true, gb(6) + (512 << 20)));
-        assert!(packs_on(true, gb(10) - 1));
+        // A native Windows 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, gb(10) - 1));
+        // Under Wine/vkd3d-proton: copies stay committed by default even on a small AMD card.
+        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, true, gb(10) - 1));
         // A larger AMD card, and any other vendor's: as before.
-        assert!(!packs_on(true, gb(10)));
-        assert!(!packs_on(true, gb(15)));
-        assert!(!packs_on(false, gb(6)));
-        assert!(!packs_on(false, gb(23)));
+        assert!(!packs_on(true, false, gb(10)));
+        assert!(!packs_on(true, false, gb(15)));
+        assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(23)));
     }
     #[test]
     fn subtract_placed_since_preserves_concurrent_placements_and_saturates() {
@@ -3722,6 +3946,24 @@ mod tests {
         assert!(run(&mut p, sample, RAISE_FRAMES * 2).is_empty());
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [1]);
         assert!(local_sample(4 * SPARE_GB, 4 * SPARE_GB).under_pressure());
+    }
+
+    #[test]
+    fn a_refusal_the_budget_rises_for_is_no_shortage() {
+        assert_eq!(shortage(5, 3, false), 5);
+        assert_eq!(shortage(5, 3, true), 2, "those for room or at the commit limit stay");
+        assert_eq!(shortage(5, 5, true), 0);
+    }
+
+    #[test]
+    fn free_space_in_the_texture_heaps_is_room_but_for_the_spare_heap() {
+        let f = local_sample(8 * SPARE_GB, 7936 * SPARE_MB).local;
+        assert_eq!(f.target(), 7936 * SPARE_MB);
+        assert_eq!(pool_growth_room(f, [0, 0], 64 * SPARE_MB), 0);
+        assert_eq!(pool_growth_room(f, [1000 * SPARE_MB, 700 * SPARE_MB], 64 * SPARE_MB), 236 * SPARE_MB);
+        assert_eq!(pool_growth_room(f, [1000 * SPARE_MB, 990 * SPARE_MB], 64 * SPARE_MB), 0);
+        let over = local_sample(8 * SPARE_GB, 8000 * SPARE_MB).local;
+        assert_eq!(pool_growth_room(over, [1000 * SPARE_MB, 700 * SPARE_MB], 64 * SPARE_MB), 172 * SPARE_MB);
     }
 
     #[test]

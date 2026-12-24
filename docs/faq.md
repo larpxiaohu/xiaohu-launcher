@@ -14,7 +14,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 2. Is Ray Tracing on by default? What resolution does `series-s` vs `series-x` run at?
-- **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing.
+- **Ray Tracing:** **On by default on NVIDIA RTX 50 cards; off by default on other cards.** On RTX 20/30/40, AMD Radeon, and Intel Arc GPUs, hardware ray tracing (DXR `Tier 1.1+`) is opt-in via **`F1`** / **`F10`** → **Ray Tracing (HW DXR)**, `ray_tracing = on` in `settings.ini`, or `XIAOHU_HW_RT=1` (restart required). On RTX 50 cards it can be turned off the same way.
 - **Resolution:**
   - Mode 3 uses Series S at 1080p. Mode 1 uses Series X at 1440p. When running Series X at default 4K (`3840x2160`), if the HUD or subtitles flicker with frame generation, choose `3840x2160` explicitly under **`F10` → Picture → `Resolution`** (requires restart): the title then draws them on a plane apart from the scene.
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F10` → Picture → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:XIAOHU_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture Detail`** in `F10` if needed.
@@ -23,7 +23,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 3. How do I go Fullscreen?
-- Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
+- Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen. What you end in is kept for the next start, a window too (**F1 → Window mode**).
 - For borderless startup, add `XIAOHU_DISPLAY_MODE=borderless` to `victory-settings.txt`.
 
 ---
@@ -44,11 +44,11 @@ No. Double-click `Fix-NVIDIA-ShaderHeap.cmd` and accept the administrator prompt
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`victory.exe`** (`.\target\release\victory.exe nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
   2. Select Mode 7 (LOW SPEC) in the launcher to reduce texture memory use.
-  3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
+  3. Press **`F1`** (or **`F10`**) in-game and set **Texture Detail** to **`1 level down`** (or **`2 levels down`**) if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
   - Ensure the game and `%LOCALAPPDATA%\victory\cache` are on an **NVMe SSD** (not an HDD).
-  - After updating GPU drivers, delete `%LOCALAPPDATA%\victory\cache` once so pipelines rebuild cleanly for the new driver.
+  - Windows builds detect GPU driver updates automatically (`driver-stamp.bin`) and re-verify cached pipeline blobs; only delete `%LOCALAPPDATA%\victory\cache` if stutters or shader crashes persist after a driver update.
   - Opt-in worker wait polling: `XIAOHU_WAIT_SPIN_US=50` (alias `VICTORY_WAIT_SPIN_US`; off by default, capped at 200 µs) polls title-imported non-alertable single-object waits briefly before blocking (no caller-RVA filter; finite timeouts can be extended by the spin window plus one in-flight poll). Start at 50 µs and benchmark the same route because longer spins can hurt frame time.
 
 ---
@@ -81,7 +81,7 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 
 ### How do I change screen effects?
 
-On game build 1.0.2.1, the Picture page and settings.ini offer `vignette`, `film_grain`, and `lens_flares`. Each defaults to on. Set an effect to off to remove it. Film grain and lens flares are experimental. The existing `motion_blur` setting uses the title’s own value by default.
+On game build 1.0.2.1, the Picture page and settings.ini offer `vignette`, `screen_gradient`, `film_grain`, and `lens_flares`. Each defaults to on (in older settings.ini files without `screen_gradient`, Screen gradient follows `vignette` until set explicitly). Set an effect to off to remove it. Film grain and lens flares are experimental. The existing `motion_blur` setting uses the title’s own value by default.
 
 ### Why do textures stay low-detail/blurry for a while after loading?
 The title's streamer upgrades only a limited number of texture detail levels per frame; the title's own default is **5**. The setting is **F10 → Picture → Texture upgrades a frame** (`texture_upgrades_a_frame` in `settings.ini`).

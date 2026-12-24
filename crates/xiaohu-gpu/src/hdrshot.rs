@@ -24,7 +24,6 @@ pub(crate) fn pq_to_nits(e: f32) -> f32 {
 }
 
 /// Light in nits to its PQ code value (0..=1); the inverse of [`pq_to_nits`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn nits_to_pq(nits: f32) -> f32 {
     let y = (nits / 10_000.0).clamp(0.0, 1.0).powf(M1);
     ((C1 + C2 * y) / (1.0 + C3 * y)).powf(M2)

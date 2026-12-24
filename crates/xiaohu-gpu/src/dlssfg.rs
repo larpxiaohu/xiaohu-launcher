@@ -421,38 +421,99 @@ fn even_pace_enabled() -> bool {
     })
 }
 
+/// What the switch says, `None` if it says nothing.
 fn even_show_from_values(
     primary: Option<&std::ffi::OsStr>,
     alias: Option<&std::ffi::OsStr>,
-) -> bool {
-    xiaohu_core::switch::explicit_on(primary.or(alias))
+) -> Option<bool> {
+    let set = |v: &&std::ffi::OsStr| v.to_str().is_none_or(|v| !v.trim().is_empty());
+    let said = primary.filter(set).or(alias.filter(set));
+    said.is_some().then(|| xiaohu_core::switch::explicit_on(said))
 }
 
-/// Whether closed-loop even-show pacing is active (`XIAOHU_FG_EVEN_SHOW=1` /
-/// `VICTORY_FG_EVEN_SHOW=1`, default OFF).
+/// The menu's "Even frames": 0 off, 1 on, [`EVEN_SHOW_AUTO`] never chosen there (the switch decides).
+static EVEN_SHOW_ASKED: AtomicU32 = AtomicU32::new(EVEN_SHOW_AUTO);
+const EVEN_SHOW_AUTO: u32 = u32::MAX;
+
+/// Asks for even-show pacing or not, taken at the title's next present
+/// ([`EvenShowPacer::take_up`]).
+pub fn ask_even_show(on: bool) {
+    if EVEN_SHOW_ASKED.swap(u32::from(on), Relaxed) != u32::from(on) {
+        tracing::info!(on, "frame generation: even-show pacer (XIAOHU_FG_EVEN_SHOW), as the settings have it");
+    }
+}
+
+/// Whether closed-loop even-show pacing was chosen: in the settings, else by
+/// `XIAOHU_FG_EVEN_SHOW` / `VICTORY_FG_EVEN_SHOW`; `None` if nobody has
+/// ([`even_show_for`]). What runs is [`EvenShowPacer::on`], which follows this at the
+/// title's presents.
 ///
-/// Under single-queue 2x NGX FG (`XIAOHU_FG_EVEN_PACE=1`), CPU `Present()`
-/// calls are spaced ~50/50, but GPU completions alternate short/long
-/// (`Gen->Kept` ~9.5-10.5 ms vs `Kept->Gen` ~15.0-15.6 ms) because `Gen(N)`
-/// sits right behind `DLSS-G eval(N)` and frame `N+1` GPU work is uneven across
-/// submission time. When enabled, observes actual GPU copy-fence completion
-/// timestamps on the pacer thread and adjusts `Shown::Kept`'s pacer hold delay
-/// around half the running median real-frame interval so shown frames finish
-/// evenly without blocking the title thread, falling back cleanly on menus and
-/// hitches.
-fn even_show_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = even_show_from_values(
+/// With one graphics queue (`XIAOHU_FG_EVEN_PACE=1`), CPU `Present()` calls are
+/// spaced evenly, but the title sends nothing for some 5 ms of its frame, and what
+/// is sent in that pause lands behind what was sent before it: at 2x 8 and 15 ms
+/// from picture to picture (measured), at 3x about 5, 2 and 15 (reckoned). When
+/// enabled, every picture has its own place in the card's work ([`EvenShowPacer`]).
+fn even_show_chosen() -> Option<bool> {
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    match EVEN_SHOW_ASKED.load(Relaxed) {
+        EVEN_SHOW_AUTO => {}
+        asked => return Some(asked != 0),
+    }
+    *SAID.get_or_init(|| {
+        let said = even_show_from_values(
             std::env::var_os("XIAOHU_FG_EVEN_SHOW").as_deref(),
             std::env::var_os("VICTORY_FG_EVEN_SHOW").as_deref(),
         );
         tracing::info!(
-            on,
-            "frame generation: even-show pacer (XIAOHU_FG_EVEN_SHOW / VICTORY_FG_EVEN_SHOW; default off)"
+            on = said.unwrap_or(xiaohu_core::menu_defaults::FG_EVEN_SHOW),
+            chosen = said.is_some(),
+            "frame generation: even-show pacer (XIAOHU_FG_EVEN_SHOW / VICTORY_FG_EVEN_SHOW; not chosen: DLSS alone)"
         );
-        on
+        said
     })
+}
+
+/// Whether the pictures of `generator` are shown at even times: as `chosen`, else as the
+/// default has it, and that for DLSS alone. It was measured with DLSS 2x on one card; with
+/// FSR never, with MVFG once, and with neither on a card of another make.
+fn even_show_for(chosen: Option<bool>, generator: Generator) -> bool {
+    chosen.unwrap_or(xiaohu_core::menu_defaults::FG_EVEN_SHOW && generator == Generator::Dlss)
+}
+
+/// Whether the even-show pacer has times for frames of `each` generated pictures: at
+/// 2x alone, or with `multi` (`XIAOHU_FG_EVEN_SHOW_MULTI`) at every factor. Without it it has to be off, not only idle: while it runs, the pictures
+/// are not moved along with a late first one ([`smart_anchor_shift`]).
+const fn even_show_times(each: u32, multi: bool) -> bool {
+    each == 1 || (multi && each > 1)
+}
+
+/// Whether `XIAOHU_FG_EVEN_SHOW` works at 3x and above too (`XIAOHU_FG_EVEN_SHOW_MULTI`,
+/// off by default): reckoned from frames recorded at 2x, never measured.
+fn even_show_multi() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON, "XIAOHU_FG_EVEN_SHOW_MULTI", "XIAOHU_FG_EVEN_SHOW places the pictures of 3x and above too",
+    )
+}
+
+/// Whether pictures may go behind lists with V-Sync too (`XIAOHU_FG_EVEN_SHOW_VSYNC`,
+/// off by default): a present that takes the next refresh should not wait either (sync
+/// interval 0), and if it does [`SlowPresents`] ends it; not measured yet.
+pub(crate) fn even_show_vsync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON, "XIAOHU_FG_EVEN_SHOW_VSYNC", "XIAOHU_FG_EVEN_SHOW places pictures behind lists with V-Sync too",
+    )
+}
+
+/// Whether the place of the title's picture at 2x follows every frame
+/// (`XIAOHU_FG_EVEN_SHOW_QUICK`, off by default; [`SplitControl::follow`]): replayed from
+/// recorded walks, not measured yet.
+fn even_show_quick() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON, "XIAOHU_FG_EVEN_SHOW_QUICK", "XIAOHU_FG_EVEN_SHOW follows the middle of the card's work every frame at 2x",
+    )
 }
 
 static EVEN_SHOW_FRAMES: AtomicU64 = AtomicU64::new(0);
@@ -461,6 +522,9 @@ static EVEN_SHOW_INJECTED: AtomicU64 = AtomicU64::new(0);
 static EVEN_SHOW_EARLIER: AtomicU64 = AtomicU64::new(0);
 static EVEN_SHOW_FALLBACK: AtomicU64 = AtomicU64::new(0);
 static EVEN_SHOW_WAIT_ADDED_US: AtomicU64 = AtomicU64::new(0);
+/// Pictures sent by their time with little queued, and how late they were done in all.
+static EVEN_SHOW_TIMED: AtomicU64 = AtomicU64::new(0);
+static EVEN_SHOW_TIMED_LATE_US: AtomicU64 = AtomicU64::new(0);
 static EVEN_SHOW_PAIRS: AtomicU64 = AtomicU64::new(0);
 static EVEN_SHOW_G2R_US: AtomicU64 = AtomicU64::new(0);
 static EVEN_SHOW_R2G_US: AtomicU64 = AtomicU64::new(0);
@@ -515,7 +579,9 @@ fn record_even_show_injected(wait_added_us: u64, split_bps: u32, med_lists: u32,
     EVEN_SHOW_LOCKED.store(locked, Relaxed);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_even_show_pair(
+    each: u32,
     dt_g2r_us: u64,
     dt_r2g_us: u64,
     bias_us: i64,
@@ -528,7 +594,7 @@ fn record_even_show_pair(
     EVEN_SHOW_PAIRS.fetch_add(1, Relaxed);
     EVEN_SHOW_G2R_US.fetch_add(dt_g2r_us, Relaxed);
     EVEN_SHOW_R2G_US.fetch_add(dt_r2g_us, Relaxed);
-    EVEN_SHOW_PAIR_ABS_DIFF_US.fetch_add(dt_g2r_us.abs_diff(dt_r2g_us), Relaxed);
+    EVEN_SHOW_PAIR_ABS_DIFF_US.fetch_add((dt_g2r_us / u64::from(each.max(1))).abs_diff(dt_r2g_us), Relaxed);
     EVEN_SHOW_LAST_BIAS_US.store(bias_us, Relaxed);
     EVEN_SHOW_LAST_MED_US.store(med_us, Relaxed);
     EVEN_SHOW_LAST_SPLIT_BPS.store(split_bps, Relaxed);
@@ -538,7 +604,7 @@ fn record_even_show_pair(
 }
 
 fn maybe_log_even_show_stats() {
-    if !even_show_enabled() || generated_each() == 0 {
+    if even_show_chosen() == Some(false) || generated_each() == 0 {
         return;
     }
     const PERIOD_US: u64 = 10_000_000;
@@ -564,6 +630,8 @@ fn maybe_log_even_show_stats() {
     let earlier = EVEN_SHOW_EARLIER.swap(0, Relaxed);
     let fallback = EVEN_SHOW_FALLBACK.swap(0, Relaxed);
     let wait_added_us = EVEN_SHOW_WAIT_ADDED_US.swap(0, Relaxed);
+    let timed = EVEN_SHOW_TIMED.swap(0, Relaxed);
+    let timed_late_ms = EVEN_SHOW_TIMED_LATE_US.swap(0, Relaxed) as f64 / (timed.max(1) as f64 * 1000.0);
     let pairs = EVEN_SHOW_PAIRS.swap(0, Relaxed);
     let g2r_us = EVEN_SHOW_G2R_US.swap(0, Relaxed);
     let r2g_us = EVEN_SHOW_R2G_US.swap(0, Relaxed);
@@ -592,10 +660,12 @@ fn maybe_log_even_show_stats() {
     let split_pct = EVEN_SHOW_LAST_SPLIT_BPS.load(Relaxed) as f64 / 100.0;
     let locked = EVEN_SHOW_LOCKED.load(Relaxed);
     tracing::info!(
-        "frame generation: even-show stats (XIAOHU_FG_EVEN_SHOW): frames={frames} injected={injected} ({inj_pct:.1}%) \
+        "frame generation: even-show stats (XIAOHU_FG_EVEN_SHOW): each={} frames={frames} injected={injected} ({inj_pct:.1}%) \
          held={held} ({held_pct:.1}%) earlier={earlier} fallback={fallback} mean_wait_added_ms={mean_wait_ms:.2} \
          target_list={target_list}/{med_lists} split_pct={split_pct:.1}% locked={locked} bias_ms={bias_ms:+.2} \
-         real_med_ms={real_med_ms:.2} gpu_g2r_ms={g2r_ms:.2} gpu_r2g_ms={r2g_ms:.2} mean_pair_diff_ms={mean_diff_ms:.2} pairs={pairs}"
+         real_med_ms={real_med_ms:.2} gpu_g2r_ms={g2r_ms:.2} gpu_r2g_ms={r2g_ms:.2} mean_pair_diff_ms={mean_diff_ms:.2} pairs={pairs} \
+         by_time={timed} by_time_late_ms={timed_late_ms:.2}",
+        generated_each(),
     );
 }
 
@@ -1098,6 +1168,21 @@ pub(crate) fn is_live() -> bool {
 
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// [`held`], but given up when another thread still has the lock at `until`.
+fn held_by<T>(mutex: &Mutex<T>, until: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if Instant::now() >= until {
+            return None;
+        }
+        std::hint::spin_loop();
+    }
 }
 
 /// The title's camera for the frame it is drawing: its camera matrix (rows
@@ -3398,6 +3483,14 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
     title_frame: AtomicU64,
+    /// The Reflex number the present of one of them is marked with, taken by
+    /// it ([`marks_for`]); 0: none.
+    reflex_frame: AtomicU64,
+    /// The Reflex number each present of them is marked with as out of band
+    /// (`crate::reflex::band`); 0: none.
+    band_frame: AtomicU64,
+    /// When the game tick of the title's picture began, for the present trace.
+    tick_qpc: AtomicI64,
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
@@ -3483,6 +3576,79 @@ enum Shown {
     Kept,
 }
 
+/// Which of a frame's pictures the pacer shows with the frame's Reflex
+/// present markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Marked {
+    /// The first shown (the first generated one).
+    First,
+    /// The title's own.
+    Kept,
+}
+
+fn parse_marked(value: Option<&str>) -> Option<Marked> {
+    let word = value?.trim().to_ascii_lowercase();
+    match word.as_str() {
+        "1" | "on" | "true" | "yes" | "kept" => Some(Marked::Kept),
+        "first" => Some(Marked::First),
+        _ => None,
+    }
+}
+
+/// `XIAOHU_FG_REFLEX_PRESENT` (`1` / `kept`, or `first`; off by default). With
+/// even pacing every present is the pacer's, and none carried the frame's
+/// present markers: the driver then takes each picture for a frame of its own,
+/// finds the card idle half of the time and stops holding the game tick back.
+///
+/// The rule NVIDIA writes down (Vulkan's `VK_NV_low_latency2`, "Frame
+/// Attribution"; none is written for D3D12): the first present behind a
+/// `PresentStart` not yet used is that frame's, any other a new frame without
+/// a number, and what was submitted since the present before goes with it. By
+/// it `first` gives a frame the end of its own work, `1` the first half of the
+/// next frame's; the picture without markers is a frame of its own in both.
+/// (The form written down for a generator's own presents is the out-of-band
+/// one, `crate::reflex::band`; with it this switch does nothing.)
+fn marked_picture() -> Option<Marked> {
+    static WHICH: OnceLock<Option<Marked>> = OnceLock::new();
+    *WHICH.get_or_init(|| {
+        let which = parse_marked(env_var("VICTORY_FG_REFLEX_PRESENT", "XIAOHU_FG_REFLEX_PRESENT").as_deref());
+        tracing::info!(?which, "frame generation: Reflex present markers on the pacer's presents (XIAOHU_FG_REFLEX_PRESENT)");
+        which
+    })
+}
+
+/// Whether the picture `shown` carries the markers.
+fn carries_marks(which: Marked, shown: Shown) -> bool {
+    which == Marked::First || shown == Shown::Kept
+}
+
+/// The markers for the present of `shown` of `pictures`: out-of-band ones
+/// around each, else those of [`marked_picture`] once a frame.
+fn marks_for(pictures: &Pictures, shown: Shown) -> Option<Presentation<'static>> {
+    let band = pictures.band_frame.load(Relaxed);
+    if band != 0 {
+        return crate::reflex::band::pair(band);
+    }
+    let which = marked_picture()?;
+    if !carries_marks(which, shown) {
+        return None;
+    }
+    crate::reflex::handed(pictures.reflex_frame.swap(0, Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn the_titles_own_picture_carries_the_present_markers_unless_the_first_is_asked() {
+    assert_eq!(parse_marked(None), None);
+    assert_eq!(parse_marked(Some("0")), None);
+    assert_eq!(parse_marked(Some(" 1 ")), Some(Marked::Kept));
+    assert_eq!(parse_marked(Some("Kept")), Some(Marked::Kept));
+    assert_eq!(parse_marked(Some("first")), Some(Marked::First));
+    assert!(!carries_marks(Marked::Kept, Shown::Generated(0)));
+    assert!(carries_marks(Marked::Kept, Shown::Kept));
+    assert!(carries_marks(Marked::First, Shown::Generated(0)));
+}
+
 #[derive(Clone, Copy)]
 enum PresentFrom {
     Title,
@@ -3557,6 +3723,16 @@ struct QueuedPicture {
     each: u32,
     /// True only when `XIAOHU_FSR_KEPT_TIMER=1` scheduled this FSR `Shown::Kept` picture.
     fsr_kept: bool,
+}
+
+impl QueuedPicture {
+    /// Its place in its frame: 0 the first generated picture, `each` the title's own.
+    fn place(&self) -> u32 {
+        match self.shown {
+            Shown::Generated(i) => i as u32,
+            Shown::Kept => self.each,
+        }
+    }
 }
 
 const DEFAULT_FSR_KEPT_SPIN_US: u64 = 750;
@@ -3829,6 +4005,31 @@ fn take_due_with<T>(
     (chosen.map(|(item, _)| item), skipped)
 }
 
+/// The pictures of older frames that still wait are due by `now`: the next frame's go
+/// behind them. (Of several generated ones the last is shown, [`take_due_with`].)
+fn flush_older<'a>(waiting: impl Iterator<Item = &'a mut Instant>, now: Instant) {
+    for at in waiting {
+        *at = (*at).min(now);
+    }
+}
+
+/// The card had the first generated picture of frame `batch_id` done at `done`: the
+/// others are due after it, `step` apart. `waiting`: of each picture its frame, its
+/// place and its time. One that is due already keeps its time, so that what
+/// [`flush_older`] let go is not held again.
+fn retime_batch<'a>(
+    waiting: impl Iterator<Item = (u64, u32, &'a mut Instant)>,
+    batch_id: u64,
+    done: Instant,
+    step: Duration,
+) {
+    for (batch, place, at) in waiting {
+        if batch == batch_id && *at > done {
+            *at = done + step * place;
+        }
+    }
+}
+
 fn take_due(waiting: &mut VecDeque<QueuedPicture>, now: Instant) -> (Option<QueuedPicture>, u64) {
     take_due_with(waiting, now, |q| (q.at, q.shown))
 }
@@ -4010,7 +4211,7 @@ struct Presenting {
     vram_sample_tick: u32,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`XIAOHU_FG_MIDPOINT_PACER`).
     mid: Midframe,
-    /// Closed-loop shown-frame pacer for single-queue 2x FG (`XIAOHU_FG_EVEN_SHOW`, default off).
+    /// Closed-loop shown-frame pacer for single-queue 2x FG (`XIAOHU_FG_EVEN_SHOW`).
     even_show: EvenShowPacer,
     /// Previous scheduled FSR kept-frame deadline for phase-locked pacing (`XIAOHU_FSR_KEPT_TIMER`).
     fsr_kept_due: Option<Instant>,
@@ -4567,35 +4768,32 @@ fn even_show_arm_for_epoch_word<A: MidframeWord>(
 }
 
 /// Atomically accounts `n_lists` graphics host command lists for the current
-/// frame and, if `EVEN_SHOW_WORD` is `Armed(target)` with `prev < target <= prev + n_lists`,
-/// atomically disarms (`Armed -> Counting`) and returns `Some((split, epoch))`
-/// where `1 <= split <= n_lists` is the exact prefix length before `Shown::Kept`.
-fn even_show_claim_split_word<A: MidframeWord>(word: &A, n_lists: usize) -> Option<(usize, u32)> {
+/// frame. If `EVEN_SHOW_WORD` is `Armed(target)` with `prev < target <= prev + n_lists`,
+/// only the lists up to the target are accounted, it is atomically disarmed
+/// (`Armed -> Counting`), and `Some((split, epoch, target))` comes back, where
+/// `1 <= split <= n_lists` is the exact prefix length before the picture: the caller
+/// comes again with the lists behind it, among which the next picture's can be.
+fn even_show_claim_split_word<A: MidframeWord>(word: &A, n_lists: usize) -> Option<(usize, u32, u32)> {
     if n_lists == 0 {
         return None;
     }
     let add = u32::try_from(n_lists).unwrap_or(MIDFRAME_MAX_COUNT);
-    let mut claimed: Option<(usize, u32)> = None;
+    let mut claimed: Option<(usize, u32, u32)> = None;
     let res = word.fetch_update_acqrel_acquire(|raw| {
+        claimed = None;
         let cur = MidframePacked::decode(raw);
-        if cur.state == MidframeState::Disabled {
-            claimed = None;
-            return None;
-        }
         let next_lists = cur.lists.saturating_add(add).min(MIDFRAME_MAX_COUNT);
         match cur.state {
+            MidframeState::Disabled => None,
             MidframeState::Armed(target) if next_lists >= target => {
-                let split = target
-                    .saturating_sub(cur.lists)
-                    .clamp(1, n_lists.min(u32::MAX as usize) as u32) as usize;
-                claimed = Some((split, cur.epoch));
-                Some(MidframePacked::new(cur.epoch, MidframeState::Counting, next_lists).encode())
+                let split = target.saturating_sub(cur.lists).clamp(1, add);
+                claimed = Some((split as usize, cur.epoch, target));
+                let sent = cur.lists.saturating_add(split);
+                Some(MidframePacked::new(cur.epoch, MidframeState::Counting, sent).encode())
             }
             MidframeState::Armed(_) | MidframeState::Counting => {
-                claimed = None;
                 Some(MidframePacked::new(cur.epoch, cur.state, next_lists).encode())
             }
-            MidframeState::Disabled => unreachable!(),
         }
     });
     if res.is_ok() { claimed } else { None }
@@ -4604,30 +4802,171 @@ fn even_show_claim_split_word<A: MidframeWord>(word: &A, n_lists: usize) -> Opti
 /// Called from `Host::execute_slice_with_even_show` on `queues[GRAPHICS]` when
 /// `even_show_word_active()` is true.
 #[inline]
-pub(crate) fn even_show_claim_split(n_lists: usize) -> Option<(usize, u32)> {
-    even_show_claim_split_word(&EVEN_SHOW_WORD, n_lists)
+pub(crate) fn even_show_claim_split(n_lists: usize) -> Option<(usize, u32, u32)> {
+    let claimed = even_show_claim_split_word(&EVEN_SHOW_WORD, n_lists);
+    if crate::present_trace::enabled() {
+        EVEN_SHOW_CALLS.sent(claimed.map_or(n_lists, |(split, ..)| split));
+    }
+    claimed
 }
 
-/// Injects the waiting `Shown::Kept` picture onto `queues[GRAPHICS]` directly
-/// between the two halves of the split `ExecuteCommandLists` slice.
+/// The title submits: what [`even_show_claim_split`] counts from here on is of its next
+/// submission (for the present trace).
+pub(crate) fn even_show_submission() {
+    if even_show_word_active() && crate::present_trace::enabled() {
+        EVEN_SHOW_CALLS.submission();
+    }
+}
+
+static EVEN_SHOW_CALLS: ListsByCall = ListsByCall::new();
+
+/// The lists of the frame under way by the title's submissions, for the present trace:
+/// whether a place counted from the start of a submission holds still where one counted
+/// from the start of the frame does not.
+struct ListsByCall {
+    call: AtomicU32,
+    lists: [AtomicU32; crate::present_trace::CALLS],
+}
+
+impl ListsByCall {
+    const fn new() -> Self {
+        Self { call: AtomicU32::new(0), lists: [const { AtomicU32::new(0) }; crate::present_trace::CALLS] }
+    }
+
+    fn submission(&self) {
+        self.call.fetch_add(1, Relaxed);
+    }
+
+    /// (Submissions past the last place are counted with it.)
+    fn sent(&self, lists: usize) {
+        let place = (self.call.load(Relaxed) as usize).saturating_sub(1).min(self.lists.len() - 1);
+        self.lists[place].fetch_add(lists as u32, Relaxed);
+    }
+
+    /// The counts of the frame that ends here.
+    fn take(&self) -> [u16; crate::present_trace::CALLS] {
+        self.call.store(0, Relaxed);
+        std::array::from_fn(|i| self.lists[i].swap(0, Relaxed).min(u32::from(u16::MAX)) as u16)
+    }
+}
+
+/// Whether an injection may be planned now. Besides what the host asks for:
+/// - not while presents wait ([`SlowPresents`]): the injection makes its present on
+///   the title's submitting thread, with the submission lock;
+/// - not while a mod looks at presents: its code would run under that lock, on a
+///   thread it never saw before.
+fn even_show_can_inject(host: &Host) -> bool {
+    use xiaohu_core::mod_api::{ENABLED, PRESENT, PRESENT_V2};
+    host.even_show_host_can_inject()
+        && !EVEN_SHOW_SLOW.rests(crate::host::now_us())
+        && !(*ENABLED && (PRESENT.active() || PRESENT_V2.active()))
+}
+
+static EVEN_SHOW_SLOW: SlowPresents = SlowPresents::new();
+
+/// Presents that take long. With tearing they take 0.2 ms on a window the screen shows
+/// directly (0.5 at p99, 3000 to 6000 a run), but a window the desktop composes can be
+/// given tearing too, and there the median was 8 ms and the longest 25 (8 Dec). The
+/// pacer's thread, which shows each frame's first picture in any case, sees it first:
+/// nothing is injected while its presents wait. Injections that wait all the same, in
+/// three frames in a row, end them for a minute.
+struct SlowPresents {
+    /// The frame the last injection was of, and what its injections took together.
+    frame: AtomicU64,
+    frame_us: AtomicU64,
+    /// Frames in a row whose injections took long.
+    in_a_row: AtomicU32,
+    until_us: AtomicU64,
+    /// The pacer's presents wait, and how many in a row said otherwise.
+    waits: AtomicBool,
+    against: AtomicU32,
+}
+
+impl SlowPresents {
+    const LONG: Duration = Duration::from_millis(4);
+    const ROW: u32 = 3;
+    const REST_US: u64 = 60_000_000;
+    /// Quick presents of the pacer in a row until injections begin again: most of a
+    /// second, so that a window at the edge does not go to and fro.
+    const QUICK_ROW: u32 = 60;
+
+    const fn new() -> Self {
+        Self {
+            frame: AtomicU64::new(0),
+            frame_us: AtomicU64::new(0),
+            in_a_row: AtomicU32::new(0),
+            until_us: AtomicU64::new(0),
+            waits: AtomicBool::new(false),
+            against: AtomicU32::new(0),
+        }
+    }
+
+    /// One injection with its present took `took` (one at a time, under [`SWAP_PRESENT`]),
+    /// of the title's frame `frame`: all of a frame's together may take what the one of
+    /// 2x may, so that a quick one between two that wait hides nothing. True: the rest
+    /// begins.
+    fn took(&self, took: Duration, frame: u64, now_us: u64) -> bool {
+        let long_us = Self::LONG.as_micros() as u64;
+        let mut before_us = self.frame_us.load(Relaxed);
+        if self.frame.swap(frame, Relaxed) != frame {
+            if before_us < long_us {
+                self.in_a_row.store(0, Relaxed);
+            }
+            before_us = 0;
+        }
+        let together_us = before_us.saturating_add(took.as_micros().min(u128::from(u64::MAX)) as u64);
+        self.frame_us.store(together_us, Relaxed);
+        if before_us >= long_us || together_us < long_us {
+            return false;
+        }
+        if self.in_a_row.fetch_add(1, Relaxed) + 1 < Self::ROW {
+            return false;
+        }
+        self.in_a_row.store(0, Relaxed);
+        self.until_us.store(now_us.saturating_add(Self::REST_US), Relaxed);
+        true
+    }
+
+    /// A present of the pacer's thread took `took` (under [`SWAP_PRESENT`] too).
+    fn pacer_took(&self, took: Duration) {
+        let long = took >= Self::LONG;
+        if long == self.waits.load(Relaxed) {
+            self.against.store(0, Relaxed);
+            return;
+        }
+        let row = if long { Self::ROW } else { Self::QUICK_ROW };
+        if self.against.fetch_add(1, Relaxed) + 1 >= row {
+            self.against.store(0, Relaxed);
+            self.waits.store(long, Relaxed);
+        }
+    }
+
+    fn rests(&self, now_us: u64) -> bool {
+        self.waits.load(Relaxed) || now_us < self.until_us.load(Relaxed)
+    }
+}
+
+/// Injects the waiting picture whose list is `claimed_target` onto `queues[GRAPHICS]`
+/// directly between the two halves of the split `ExecuteCommandLists` slice, and arms
+/// the list of the frame's next one (3x and above).
 ///
 /// Lock order & safety:
 /// - Only armed when `host.even_show_host_can_inject()` is true (`present_queue`
 ///   is `None`, `!fg_retire_order()`, and tearing is enabled), so `run_own_shown`
 ///   and `present_swap_chain` never acquire `Host::submitted` and `Present(0,
-///   ALLOW_TEARING)` is non-blocking.
-/// - Uses non-blocking `SWAP_PRESENT.try_lock()` so a concurrent resize or
-///   step-aside can never stall the title's submission thread; on contention
-///   `pacer`'s safety timer still presents `Kept` cleanly.
-pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
-    let Ok(_swap) = SWAP_PRESENT.try_lock() else {
+///   ALLOW_TEARING)` does not wait for the screen; where it does all the same
+///   (a composed window), [`SlowPresents`] ends the injections.
+/// - Tries for the two locks for [`EVEN_SHOW_LOCK_WAIT`] at most, so a concurrent
+///   resize or step-aside never stalls the title's submission thread; the picture is
+///   then shown at the title's next present or by `pacer`'s safety timer.
+pub(crate) fn even_show_inject(host: &Host, claimed_epoch: u32, claimed_target: u32) {
+    let until = Instant::now() + EVEN_SHOW_LOCK_WAIT;
+    let Some(_swap) = held_by(&SWAP_PRESENT, until) else {
         return;
     };
-    let to_present = {
-        let mut presenting = match PRESENTING.try_lock() {
-            Ok(guard) => guard,
-            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+    let (to_present, frame) = {
+        let Some(mut presenting) = held_by(&PRESENTING, until) else {
+            return;
         };
         let Some(p) = presenting.as_mut() else {
             return;
@@ -4636,18 +4975,23 @@ pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
             return;
         }
         let armed_batch = p.even_show.armed_batch_id;
+        let place = p.even_show.armed_place;
+        if (place as usize).checked_sub(1).and_then(|i| p.even_show.armed_targets.get(i)) != Some(&claimed_target) {
+            // The pacer's timer has just shown it, and the next one waits for its own list.
+            return;
+        }
         if !p
             .waiting
             .front()
-            .is_some_and(|w| w.shown == Shown::Kept && w.batch_id == armed_batch)
+            .is_some_and(|w| w.place() == place && w.batch_id == armed_batch)
         {
-            p.even_show.armed_epoch = 0;
-            p.even_show.armed_batch_id = 0;
+            p.even_show.disarm();
             return;
         }
-        let item = p.waiting.pop_front().expect("checked front is Kept");
-        p.even_show.armed_epoch = 0;
-        p.even_show.armed_batch_id = 0;
+        let item = p.waiting.pop_front().expect("checked front is the picture");
+        if let Some(next) = p.even_show.place_sent(place, item.each) {
+            let _ = even_show_arm_for_epoch_word(&EVEN_SHOW_WORD, claimed_epoch, next as usize);
+        }
         p.anchor = None;
         let title_frame = item.pictures.title_frame.load(Relaxed);
         let before = p.sent;
@@ -4662,51 +5006,80 @@ pub(crate) fn even_show_inject_kept(host: &Host, claimed_epoch: u32) {
                 .saturating_duration_since(item.batch_base)
                 .as_micros()
                 .min(u128::from(u64::MAX)) as u64;
-            let baseline_half_us =
-                (item.interval.as_micros().min(u128::from(u64::MAX)) as u64) / 2;
-            let wait_added_us = actual_delay_us.saturating_sub(baseline_half_us);
-            let med_lists = p.even_show.median_lists().unwrap_or(0);
-            let target_list = p.even_show.plan_inject_target().unwrap_or(0) as u32;
-            record_even_show_injected(
-                wait_added_us,
-                p.even_show.split_bps as u32,
-                med_lists,
-                target_list,
-                p.even_show.is_locked(),
-            );
+            if item.shown == Shown::Kept {
+                let baseline_us = item.interval.as_micros().min(u128::from(u64::MAX)) as u64
+                    * u64::from(place)
+                    / u64::from(item.each + 1);
+                record_even_show_injected(
+                    actual_delay_us.saturating_sub(baseline_us),
+                    p.even_show.kept_split_bps(),
+                    p.even_show.median_lists().unwrap_or(0),
+                    claimed_target,
+                    p.even_show.is_locked(),
+                );
+            }
             p.even_show.push_pending(EvenShowPending {
                 fence_value: p.sent,
                 sent_at: sent,
                 batch_id: item.batch_id,
                 batch_base: item.batch_base,
                 interval: item.interval,
-                is_gen: false,
+                place,
+                each: item.each,
                 injected: true,
+                lists: claimed_target,
+                listed: true,
             });
         }
-        sc.map(|sc| (sc, title_frame))
+        let meta = crate::present_trace::PresentMeta::ngx_fg_midframe(
+            matches!(item.shown, Shown::Generated(_)),
+            title_frame,
+        )
+        .or_tick(item.pictures.tick_qpc.load(Relaxed))
+        .behind_list(claimed_target);
+        let marks = marks_for(&item.pictures, item.shown);
+        (sc.map(|sc| (sc, meta, marks)), item.batch_id)
     };
-    if let Some((sc, title_frame)) = to_present {
+    if let Some((sc, meta, mut marks)) = to_present {
         present_swap_chain(
             host,
             &sc,
-            crate::present_trace::PresentMeta::ngx_fg_midframe(title_frame),
-            None,
+            meta,
+            marks.as_mut(),
             PresentFrom::Midframe,
         );
+    }
+    // The whole of it: the locks (half a millisecond at most), the copy and the present.
+    if EVEN_SHOW_SLOW.took(until.elapsed() + EVEN_SHOW_LOCK_WAIT, frame, crate::host::now_us()) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                "frame generation: even-show: presents wait (composed window?); the pacer makes them for a minute (said once)"
+            );
+        }
     }
     drop(_swap);
     notify_pacer();
 }
 
+/// The longest an injection waits for the pacer's locks. The pacer has them 0.03 ms
+/// at a time, 0.4 ms at most (22 Dec); an injection given up at the first try left
+/// the picture for the title's next present, right in front of the generated one.
+const EVEN_SHOW_LOCK_WAIT: Duration = Duration::from_micros(500);
 /// Running window size for `EvenShowPacer`'s median real-frame interval estimate.
 const EVEN_SHOW_WINDOW: usize = 15;
 /// Running window size for `EvenShowPacer`'s median graphics host-list count per frame.
 const EVEN_SHOW_LIST_WINDOW: usize = 15;
 /// Minimum host-list count samples before sub-list boundary injection activates.
 const EVEN_SHOW_MIN_LIST_SAMPLES: usize = 5;
-/// Minimum median graphics host lists per frame to arm sub-list injection.
+/// Minimum median graphics host lists per frame, for each generated picture, to arm
+/// sub-list injection.
 const EVEN_SHOW_MIN_LISTS: u32 = 8;
+/// An injected picture done sooner than this after it was sent found the card idle.
+const EVEN_SHOW_EMPTY_LAG_US: u64 = 3_000;
+/// So many frames in a row whose pictures were all like that and too early on the screen:
+/// the lists come too early. (24 Dec, walking at the card's limit: four in a row, once.)
+const EVEN_SHOW_EARLY_ROW: u32 = 8;
 /// Median-of-N error filter window rejecting single-frame GPU/CPU jitter before stepping.
 const EVEN_SHOW_ERR_WINDOW: usize = 5;
 /// Completed pairs to wait after each control step so the 2-frame GPU pipeline settles
@@ -4728,9 +5101,25 @@ const EVEN_SHOW_SPLIT_GAIN_NUM: i64 = 35;
 const EVEN_SHOW_SPLIT_GAIN_DEN: i64 = 100;
 /// Maximum single-batch `split_bps` update (`±6.0%` per settled batch).
 const EVEN_SHOW_SPLIT_STEP_MAX_BPS: i64 = 600;
+/// [`SplitControl::follow`]: a list more moves the picture by about this many times its share
+/// of the lists (24 Dec: one of 182 lists, 0.55 %, by some 1.5 % of the frame).
+const EVEN_SHOW_FOLLOW_SLOPE: i64 = 3;
+/// Each frame the place goes this part of the way to the middle that frame had.
+const EVEN_SHOW_FOLLOW_PART: i64 = 5;
+/// The most of that way that counts: one long frame says little about the next.
+const EVEN_SHOW_FOLLOW_MOST_BPS: i64 = 500;
 /// Clamp bounds on `split_bps` (`10.0% ..= 90.0%` of frame lists).
 const EVEN_SHOW_SPLIT_MIN_BPS: i64 = 1_000;
 const EVEN_SHOW_SPLIT_MAX_BPS: i64 = 9_000;
+/// The same with little queued: there the right list can be one of the last.
+const EVEN_SHOW_CAPPED_MAX_BPS: i64 = 9_900;
+/// So many frames in a row whose picture went to the card in time and was done late
+/// ([`EvenShowPacer::note_timed`]): it goes behind a list from then on.
+const EVEN_SHOW_LATE_ROW: u32 = 5;
+/// So many frames the lists that came out no better than the time are not tried again.
+const EVEN_SHOW_LISTS_REST: u32 = 600;
+/// In place of a list's number: the picture goes by its time. (No frame has as many.)
+const EVEN_SHOW_NO_LIST: u32 = MIDFRAME_COUNTING - 1;
 /// Settled-batch gain for timer-fallback `bias_us` (`1 / 4 = 0.25` per 5-pair settled batch).
 const EVEN_SHOW_TIMER_GAIN_NUM: i64 = 1;
 const EVEN_SHOW_TIMER_GAIN_DEN: i64 = 4;
@@ -4767,8 +5156,15 @@ struct EvenShowPending {
     batch_id: u64,
     batch_base: Instant,
     interval: Duration,
-    is_gen: bool,
+    /// Which of the frame's pictures ([`QueuedPicture::place`]): 0 the first
+    /// generated one, `each` the title's own.
+    place: u32,
+    each: u32,
     injected: bool,
+    /// The title's lists of the frame sent before it, and whether it had one of its own
+    /// (which had not come yet if it was not injected).
+    lists: u32,
+    listed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4779,22 +5175,267 @@ struct EvenShowDecision {
     pulled_earlier: bool,
 }
 
-/// Closed-loop GPU-completion pacer for 2x NGX FG (`XIAOHU_FG_EVEN_SHOW`).
+/// The most pictures that follow a frame's first generated one: generated ones, then
+/// the title's own.
+const EVEN_SHOW_PLACES: usize = MOST_GENERATED as usize;
+
+/// Where among the title's lists one of the pictures is sent, in basis points of the
+/// lists of a frame, so that `goal_bps` of the card's work for the frame lie between
+/// the first generated picture and it.
+#[derive(Clone, Copy, Debug)]
+struct SplitControl {
+    goal_bps: i64,
+    bps: i64,
+    max_bps: i64,
+    err_win: [i64; EVEN_SHOW_ERR_WINDOW],
+    err_len: usize,
+    settle: u32,
+    last_from_bps: Option<i64>,
+    last_prev_err_bps: i64,
+    locked: bool,
+    locked_err_bps: i64,
+    lock_hold: u32,
+}
+
+impl SplitControl {
+    /// The picture at `place` (1 to `each`) of a frame of `each` generated ones.
+    fn for_place(place: usize, each: usize) -> Self {
+        let goal_bps = (10_000 * place / (each + 1)) as i64;
+        Self {
+            goal_bps,
+            bps: goal_bps,
+            max_bps: EVEN_SHOW_SPLIT_MAX_BPS,
+            err_win: [0; EVEN_SHOW_ERR_WINDOW],
+            err_len: 0,
+            settle: 0,
+            last_from_bps: None,
+            last_prev_err_bps: 0,
+            locked: false,
+            locked_err_bps: 0,
+            lock_hold: 0,
+        }
+    }
+
+    /// After a menu, a stall or another factor: nothing measured before counts, but the
+    /// place found stays. It moves by a few percent from scene to scene, and finding it
+    /// from the start takes a second.
+    fn forget_errors(&mut self) {
+        let (goal_bps, bps, max_bps) = (self.goal_bps, self.bps, self.max_bps);
+        *self = Self { goal_bps, bps, max_bps, ..Self::for_place(1, 1) };
+    }
+
+    /// The picture was done after `ratio_bps` of the frame. True: it is at the first or the
+    /// last of the lists, and still not where it should be.
+    fn update(&mut self, ratio_bps: i64, med_lists: u32) -> bool {
+        if self.settle > 0 {
+            self.settle -= 1;
+            return false;
+        }
+        let err_bps = self.goal_bps - ratio_bps;
+        self.err_win[self.err_len] = err_bps;
+        self.err_len += 1;
+        if self.err_len < EVEN_SHOW_ERR_WINDOW {
+            return false;
+        }
+        let med_err_bps = median_i64(&self.err_win, self.err_len);
+        self.err_len = 0;
+
+        if self.locked {
+            let drift = (med_err_bps - self.locked_err_bps).abs();
+            if drift <= EVEN_SHOW_LOCK_DRIFT_BPS && self.lock_hold > 0 {
+                self.lock_hold -= 1;
+                if self.lock_hold == 0 && drift <= EVEN_SHOW_LOCK_DRIFT_BPS / 2 {
+                    self.lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
+                }
+                return false;
+            }
+            self.locked = false;
+            self.last_from_bps = None;
+        }
+
+        if med_err_bps.abs() <= EVEN_SHOW_DEADBAND_BPS {
+            self.last_from_bps = None;
+            return false;
+        }
+
+        let cur_t = EvenShowPacer::target_list_for_bps(med_lists, self.bps);
+
+        if let Some(from_bps) = self.last_from_bps
+            && self.last_prev_err_bps != 0
+            && (med_err_bps > 0) != (self.last_prev_err_bps > 0)
+        {
+            let from_t = EvenShowPacer::target_list_for_bps(med_lists, from_bps);
+            if cur_t.abs_diff(from_t) <= 1 {
+                // Adjacent host lists straddle the goal (e.g. a heavy indivisible list):
+                // lock onto whichever side is strictly closer to it to prevent 2-point bouncing.
+                let (best_bps, best_err) = if med_err_bps.abs() <= self.last_prev_err_bps.abs() {
+                    (self.bps, med_err_bps)
+                } else {
+                    (from_bps, self.last_prev_err_bps)
+                };
+                self.bps = best_bps;
+                self.locked = true;
+                self.locked_err_bps = best_err;
+                self.lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
+                self.last_from_bps = None;
+                self.settle = EVEN_SHOW_SETTLE_PAIRS;
+                return false;
+            }
+            // Multi-list sign flip: bisect the bracket so steep GPU-work density
+            // converges in O(log N) without limit cycles.
+            let old_bps = self.bps;
+            let mut mid_bps = ((from_bps + old_bps) / 2)
+                .clamp(EVEN_SHOW_SPLIT_MIN_BPS, self.max_bps);
+            if EvenShowPacer::target_list_for_bps(med_lists, mid_bps) == cur_t {
+                let one_list_bps = (10_000i64 / i64::from(med_lists.max(1))).max(1) + 1;
+                mid_bps = if from_bps > old_bps {
+                    (old_bps + one_list_bps).min(from_bps)
+                } else {
+                    (old_bps - one_list_bps).max(from_bps)
+                };
+            }
+            self.last_from_bps = Some(old_bps);
+            self.last_prev_err_bps = med_err_bps;
+            self.bps = mid_bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, self.max_bps);
+            self.settle = EVEN_SHOW_SETTLE_PAIRS;
+            return false;
+        }
+
+        let mut step_bps = ((med_err_bps * EVEN_SHOW_SPLIT_GAIN_NUM) / EVEN_SHOW_SPLIT_GAIN_DEN)
+            .clamp(-EVEN_SHOW_SPLIT_STEP_MAX_BPS, EVEN_SHOW_SPLIT_STEP_MAX_BPS);
+        let cand_bps = (self.bps + step_bps)
+            .clamp(EVEN_SHOW_SPLIT_MIN_BPS, self.max_bps);
+        if EvenShowPacer::target_list_for_bps(med_lists, cand_bps) == cur_t {
+            let one_list_bps = (10_000i64 / i64::from(med_lists.max(1))).max(1) + 1;
+            step_bps = if med_err_bps > 0 { one_list_bps } else { -one_list_bps };
+        }
+        let next_bps = (self.bps + step_bps)
+            .clamp(EVEN_SHOW_SPLIT_MIN_BPS, self.max_bps);
+        let stuck = next_bps == self.bps;
+        if !stuck {
+            self.last_from_bps = Some(self.bps);
+            self.last_prev_err_bps = med_err_bps;
+            self.bps = next_bps;
+            self.settle = EVEN_SHOW_SETTLE_PAIRS;
+        }
+        stuck
+    }
+
+    /// The same every frame (`XIAOHU_FG_EVEN_SHOW_QUICK`): behind `list` of `med_lists` the
+    /// picture was done after `ratio_bps` of the frame, so the list it should have had is about
+    /// a third of the error further on, and the place goes a fifth of the way there. The
+    /// middle wanders within some five frames while walking; [`Self::update`] moves once in
+    /// eight, by a whole list at least, and arrives when it is somewhere else. True as there:
+    /// five frames in a row at the first or the last of the lists, and still not there.
+    fn follow(&mut self, ratio_bps: i64, med_lists: u32, list: u32) -> bool {
+        if list == 0 || med_lists == 0 {
+            return false;
+        }
+        let err_bps = self.goal_bps - ratio_bps;
+        let middle_bps = i64::from(list) * 10_000 / i64::from(med_lists) + err_bps / EVEN_SHOW_FOLLOW_SLOPE;
+        let step_bps = (middle_bps - self.bps).clamp(-EVEN_SHOW_FOLLOW_MOST_BPS, EVEN_SHOW_FOLLOW_MOST_BPS)
+            / EVEN_SHOW_FOLLOW_PART;
+        let next_bps = (self.bps + step_bps).clamp(EVEN_SHOW_SPLIT_MIN_BPS, self.max_bps);
+        let held_back = step_bps != 0
+            && (step_bps > 0) == (err_bps > 0)
+            && next_bps == self.bps
+            && err_bps.abs() > EVEN_SHOW_DEADBAND_BPS;
+        self.bps = next_bps;
+        // (No errors are kept here: their count is that of the frames at the edge.)
+        self.err_len = if held_back { self.err_len + 1 } else { 0 };
+        let stuck = self.err_len >= EVEN_SHOW_ERR_WINDOW;
+        if stuck {
+            self.err_len = 0;
+        }
+        stuck
+    }
+
+    /// The error [`Self::update`] judged last (its five frames stay until the next five):
+    /// over 0 the pictures came too early.
+    fn last_err_bps(&self) -> i64 {
+        median_i64(&self.err_win, EVEN_SHOW_ERR_WINDOW)
+    }
+}
+
+/// One of a frame's pictures while little is queued (a frame rate cap, the processor at
+/// its limit): by its time, or behind a list where its time comes out late.
+#[derive(Clone, Copy, Debug)]
+struct CappedPlace {
+    split: SplitControl,
+    by_list: bool,
+    late_row: u32,
+    /// How far off the lists were when they were given up, and for how many frames more
+    /// that counts.
+    off_us: u64,
+    rest: u32,
+}
+
+impl CappedPlace {
+    fn new(place: usize, each: usize) -> Self {
+        let split = SplitControl { max_bps: EVEN_SHOW_CAPPED_MAX_BPS, ..SplitControl::for_place(place, each) };
+        Self { split, by_list: false, late_row: 0, off_us: 0, rest: 0 }
+    }
+
+    /// Its time comes too late: it goes behind the list at `bps`, a first guess.
+    fn take_lists(&mut self, bps: i64) {
+        self.split.forget_errors();
+        self.split.bps = bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, self.split.max_bps);
+        self.by_list = true;
+        self.late_row = 0;
+    }
+
+    /// Behind the last list, and still `off_us` too early (the card has done all of the
+    /// frame's work before the picture is due): its time again.
+    fn leave_lists(&mut self, off_us: u64) {
+        self.by_list = false;
+        self.late_row = 0;
+        self.off_us = off_us;
+        self.rest = EVEN_SHOW_LISTS_REST;
+    }
+}
+
+/// Closed-loop GPU-completion pacer of our own frame generation (`XIAOHU_FG_EVEN_SHOW`),
+/// 2x to 6x: every shown picture has its own place in the card's work.
 ///
-/// Deep-queue (GPU-bound, tearing enabled) frames use sub-list boundary injection
-/// inside `Host::execute_slice_with_even_show`, placing `Shown::Kept` at individual
-/// host command-list granularity (~0.1 ms GPU steps) immune to CPU submit jitter.
-/// Shallow-queue / VSync / fallback frames use a non-hunting timer controller with
-/// EWMA real-frame GPU time prediction, median-of-5 error filtering, 3-pair
-/// pipeline-settling cooldown, and sign-flip plateau lock.
+/// - The card at its limit, `Host::even_show_host_can_inject`: a picture goes behind the
+///   list in whose place the card has done its share of the frame, whatever the time the
+///   title sends it ([`Self::plan_targets`]). A list that has not come by the time the
+///   picture is due on the screen, counted from when the card really had the frame's
+///   first generated picture done ([`retime_batch`]), is not waited for longer.
+/// - Little queued (a frame rate cap, the processor at its limit): that time, as long as
+///   the card is done with what the title sent before it. At a cap of 30 with the card
+///   70 % busy it is not: the title sends the whole frame in the first 11 ms, a picture
+///   sent after 18 goes behind all of it, and was done 21 ms after the generated one
+///   instead of 16.7 (24 Dec). No time helps there, only a place among the lists: they
+///   take over for the pictures that come late ([`Self::note_timed`]).
+/// - The card at its limit and no injection (V-Sync, a present queue, presents that
+///   wait): the times without the switch.
 struct EvenShowPacer {
+    /// Whether it runs. Changed at the title's presents alone, under [`PRESENTING`],
+    /// so that both threads treat a frame's pictures the same way.
+    on: bool,
+    /// [`even_show_quick`], taken when it is switched on.
+    quick: bool,
+    /// Pictures generated to each frame of the title.
+    each: u32,
     pending: VecDeque<EvenShowPending>,
+    /// The lists in front of the title's own picture that was done last.
+    kept_list: u32,
     armed_fence: u64,
     armed_epoch: u32,
     armed_batch_id: u64,
+    /// The next picture to go behind its list, and the lists of all of the frame's
+    /// (by place, from 1).
+    armed_place: u32,
+    armed_targets: [u32; EVEN_SHOW_PLACES],
     last_gpu_gen: Option<Instant>,
     last_gpu_kept: Option<Instant>,
     pending_g2r: Option<(u64, bool)>,
+    /// The frame's further generated pictures (by place, from 1): how long after the
+    /// first one they were done, and whether they were injected.
+    between: [Option<(u64, bool)>; EVEN_SHOW_PLACES],
+    /// The last frame's times were set from when the card had its first picture done.
+    timed_by_card: bool,
     real_window: [u64; EVEN_SHOW_WINDOW],
     real_len: usize,
     real_pos: usize,
@@ -4806,16 +5447,17 @@ struct EvenShowPacer {
     deep_queue: bool,
     deep_streak: u8,
     shallow_streak: u8,
-    // Sub-list boundary split controller (basis points of `med_lists`, 1000..=9000).
-    split_bps: i64,
-    split_err_win: [i64; EVEN_SHOW_ERR_WINDOW],
-    split_err_len: usize,
-    split_settle: u32,
-    split_last_from_bps: Option<i64>,
-    split_last_prev_err_bps: i64,
-    split_locked: bool,
-    split_locked_err_bps: i64,
-    split_lock_hold: u32,
+    /// How long after it was sent the card had the last generated picture done.
+    gen_depth_us: u64,
+    /// Injected pictures in a row that found the card idle and were done too early.
+    early_row: u32,
+    /// `gen_depth_us` when the lists last turned out to come too early; 0: never.
+    early_depth_us: u64,
+    /// Sub-list boundary split controllers, by `each - 1` and `place - 1`.
+    splits: [[SplitControl; EVEN_SHOW_PLACES]; EVEN_SHOW_PLACES],
+    /// The same with little queued, where the card also stands idle for a part of the
+    /// frame and the places are others.
+    capped: [[CappedPlace; EVEN_SHOW_PLACES]; EVEN_SHOW_PLACES],
     // Timer-fallback bias controller (microseconds around predicted half-frame).
     bias_us: i64,
     timer_err_win: [i64; EVEN_SHOW_ERR_WINDOW],
@@ -4832,13 +5474,21 @@ struct EvenShowPacer {
 impl EvenShowPacer {
     fn new() -> Self {
         Self {
+            on: false,
+            quick: false,
+            each: 1,
             pending: VecDeque::new(),
+            kept_list: 0,
             armed_fence: 0,
             armed_epoch: 0,
             armed_batch_id: 0,
+            armed_place: 0,
+            armed_targets: [0; EVEN_SHOW_PLACES],
             last_gpu_gen: None,
             last_gpu_kept: None,
             pending_g2r: None,
+            between: [None; EVEN_SHOW_PLACES],
+            timed_by_card: false,
             real_window: [0; EVEN_SHOW_WINDOW],
             real_len: 0,
             real_pos: 0,
@@ -4850,15 +5500,16 @@ impl EvenShowPacer {
             deep_queue: false,
             deep_streak: 0,
             shallow_streak: 0,
-            split_bps: 5_000,
-            split_err_win: [0; EVEN_SHOW_ERR_WINDOW],
-            split_err_len: 0,
-            split_settle: 0,
-            split_last_from_bps: None,
-            split_last_prev_err_bps: 0,
-            split_locked: false,
-            split_locked_err_bps: 0,
-            split_lock_hold: 0,
+            gen_depth_us: 0,
+            early_row: 0,
+            early_depth_us: 0,
+            splits: std::array::from_fn(|factor| {
+                // (Places above the factor are not used.)
+                std::array::from_fn(|i| SplitControl::for_place((i + 1).min(factor + 1), factor + 1))
+            }),
+            capped: std::array::from_fn(|factor| {
+                std::array::from_fn(|i| CappedPlace::new((i + 1).min(factor + 1), factor + 1))
+            }),
             bias_us: 0,
             timer_err_win: [0; EVEN_SHOW_ERR_WINDOW],
             timer_err_len: 0,
@@ -4872,16 +5523,72 @@ impl EvenShowPacer {
         }
     }
 
+    /// Takes up `on` at a present of the title's; true if it changed. Either way
+    /// round it starts from nothing, and the older pictures that `waiting` holds,
+    /// timed by the other rule, are due `now`, ahead of this present's.
+    fn take_up<'a>(&mut self, on: bool, waiting: impl Iterator<Item = &'a mut Instant>, now: Instant) -> bool {
+        if self.on == on {
+            return false;
+        }
+        self.on = on;
+        self.quick = on && even_show_quick();
+        self.reset();
+        flush_older(waiting, now);
+        true
+    }
+
     fn reset(&mut self) {
         disable_even_show_word();
         self.pending.clear();
+        self.kept_list = 0;
         self.armed_fence = 0;
-        self.armed_epoch = 0;
-        self.armed_batch_id = 0;
+        self.disarm();
         self.last_gpu_gen = None;
         self.last_gpu_kept = None;
         self.pending_g2r = None;
+        self.between = [None; EVEN_SHOW_PLACES];
         self.reset_controllers();
+    }
+
+    /// No picture of a frame waits for a list any more.
+    fn disarm(&mut self) {
+        self.armed_epoch = 0;
+        self.armed_batch_id = 0;
+        self.armed_place = 0;
+    }
+
+    /// The lists the frame's pictures go behind are set; the first is waited for.
+    fn arm(&mut self, epoch: u32, batch_id: u64, targets: [u32; EVEN_SHOW_PLACES]) {
+        self.armed_epoch = epoch;
+        self.armed_batch_id = batch_id;
+        self.armed_place = 1;
+        self.armed_targets = targets;
+    }
+
+    /// Whether pictures of this frame still wait for their lists.
+    fn waits_for_lists(&self, batch_id: u64) -> bool {
+        self.armed_epoch != 0 && self.armed_batch_id == batch_id
+    }
+
+    /// Whether the picture at `place` of this frame waits for a list of its own.
+    fn waits_for_own_list(&self, batch_id: u64, place: u32) -> bool {
+        self.waits_for_lists(batch_id)
+            && place == self.armed_place
+            && (place as usize)
+                .checked_sub(1)
+                .and_then(|i| self.armed_targets.get(i))
+                .is_some_and(|&list| list != EVEN_SHOW_NO_LIST)
+    }
+
+    /// The picture at `place` of the armed frame of `each` has been sent: the list of
+    /// the next one, if there is one.
+    fn place_sent(&mut self, place: u32, each: u32) -> Option<u32> {
+        if place >= each || self.armed_epoch == 0 {
+            self.disarm();
+            return None;
+        }
+        self.armed_place = place + 1;
+        self.armed_targets.get(place as usize).copied()
     }
 
     fn reset_controllers(&mut self) {
@@ -4894,14 +5601,17 @@ impl EvenShowPacer {
         self.deep_queue = false;
         self.deep_streak = 0;
         self.shallow_streak = 0;
-        self.split_bps = 5_000;
-        self.split_err_len = 0;
-        self.split_settle = 0;
-        self.split_last_from_bps = None;
-        self.split_last_prev_err_bps = 0;
-        self.split_locked = false;
-        self.split_locked_err_bps = 0;
-        self.split_lock_hold = 0;
+        self.gen_depth_us = 0;
+        self.early_row = 0;
+        self.early_depth_us = 0;
+        self.timed_by_card = false;
+        for split in self.splits.iter_mut().flatten() {
+            split.forget_errors();
+        }
+        for capped in self.capped.iter_mut().flatten() {
+            capped.split.forget_errors();
+            capped.late_row = 0;
+        }
         self.bias_us = 0;
         self.timer_err_len = 0;
         self.timer_settle = 0;
@@ -4914,7 +5624,35 @@ impl EvenShowPacer {
     }
 
     fn is_locked(&self) -> bool {
-        self.split_locked || self.timer_locked
+        self.splits_now().iter().any(|split| split.locked)
+            || self.kept_capped().is_some_and(|split| split.locked)
+            || self.timer_locked
+    }
+
+    /// The splits of the factor that runs, by place from 1.
+    fn splits_now(&self) -> &[SplitControl] {
+        let each = (self.each.max(1) as usize).min(EVEN_SHOW_PLACES);
+        &self.splits[each - 1][..each]
+    }
+
+    /// The split of the title's own picture where little is queued and it goes behind a list.
+    fn kept_capped(&self) -> Option<&SplitControl> {
+        let each = (self.each.max(1) as usize).min(EVEN_SHOW_PLACES);
+        let capped = &self.capped[each - 1][each - 1];
+        (!self.deep_queue && capped.by_list).then_some(&capped.split)
+    }
+
+    /// The split of the title's own picture, for the log.
+    fn kept_split_bps(&self) -> u32 {
+        self.kept_capped().or(self.splits_now().last()).map_or(0, |split| split.bps as u32)
+    }
+
+    /// The list the title's own picture goes behind, for the log (0: none).
+    fn kept_target(&self) -> u32 {
+        self.plan_targets(self.each)
+            .map(|targets| targets[(self.each.max(1) as usize).min(EVEN_SHOW_PLACES) - 1])
+            .filter(|&list| list != EVEN_SHOW_NO_LIST)
+            .unwrap_or(0)
     }
 
     fn push_pending(&mut self, entry: EvenShowPending) {
@@ -4975,13 +5713,21 @@ impl EvenShowPacer {
     }
 
     fn note_gen_queue_depth(&mut self, queue_depth_us: u64, fallback_interval_us: u64) {
+        self.gen_depth_us = queue_depth_us;
         let ref_real_us = if self.pred_real_us > 0 {
             self.pred_real_us
         } else {
             fallback_interval_us.clamp(EVEN_SHOW_MIN_REAL_US, EVEN_SHOW_MAX_REAL_US)
         };
         let half_us = ref_real_us / 2;
-        let enter_thresh = (half_us.saturating_mul(3) / 5).max(4_000);
+        // Where the lists turned out to come before the pictures are due, the queue has to
+        // be deeper than it was then (but no deeper than half a frame: a picture sent by its
+        // time would then go ahead of the first one's end, and a walk at the card's limit is
+        // under 0.6 of a frame for a third of its time).
+        let enter_thresh = (half_us.saturating_mul(3) / 5)
+            .max(self.early_depth_us.saturating_mul(5) / 4)
+            .min(half_us)
+            .max(4_000);
         let exit_thresh = half_us.saturating_mul(2) / 5;
         if queue_depth_us >= enter_thresh {
             self.deep_streak = self.deep_streak.saturating_add(1);
@@ -4999,47 +5745,181 @@ impl EvenShowPacer {
     }
 
     fn target_list_for_bps(med_lists: u32, split_bps: i64) -> usize {
-        let clamped_bps = split_bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS) as u64;
+        let clamped_bps = split_bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_CAPPED_MAX_BPS) as u64;
         let max_target = med_lists.saturating_sub(1).max(1) as u64;
         (((u64::from(med_lists)).saturating_mul(clamped_bps) + 5_000) / 10_000)
             .clamp(1, max_target) as usize
     }
 
-    /// Returns the host-list target index for sub-list boundary injection when
-    /// the GPU queue is deep, real-frame timing is stable, and enough host lists
-    /// per frame are observed.
-    fn plan_inject_target(&self) -> Option<usize> {
-        if !self.deep_queue || !self.is_window_stable() {
+    /// The lists the pictures behind the first generated one go behind, rising, by place
+    /// from 1: when the queue is deep and enough lists a frame are seen. The frame time
+    /// need not be steady: the place is a share of the card's work, however long it
+    /// takes. (24 Dec, walking: 65 frames of 3400 were left to a timer for it, and 63 of
+    /// them came uneven.) With little queued only those whose time comes out late
+    /// ([`Self::note_timed`]); the others have [`EVEN_SHOW_NO_LIST`].
+    fn plan_targets(&self, each: u32) -> Option<[u32; EVEN_SHOW_PLACES]> {
+        let places = each as usize;
+        if !(1..=EVEN_SHOW_PLACES).contains(&places) || self.pred_real_us == 0 {
             return None;
         }
         let med_lists = self.median_lists()?;
-        if med_lists < EVEN_SHOW_MIN_LISTS {
+        if med_lists < EVEN_SHOW_MIN_LISTS * each {
             return None;
         }
-        Some(Self::target_list_for_bps(med_lists, self.split_bps))
-    }
-
-    fn will_inject(&self, each: u32, current_step: Duration) -> bool {
-        if each != 1 || self.plan_inject_target().is_none() {
-            return false;
+        let mut targets = [0; EVEN_SHOW_PLACES];
+        let mut last = 0;
+        if !self.deep_queue {
+            for (target, place) in targets.iter_mut().zip(&self.capped[places - 1][..places]) {
+                let list = (Self::target_list_for_bps(med_lists, place.split.bps) as u32).max(last + 1);
+                *target = EVEN_SHOW_NO_LIST;
+                if place.by_list && list < med_lists {
+                    *target = list;
+                    last = list;
+                }
+            }
+            return (last > 0).then_some(targets);
         }
-        let Some(med_us) = self.median_us() else {
-            return false;
-        };
-        let step_us = current_step.as_micros().min(u128::from(u64::MAX)) as u64;
-        let step_lo = med_us.saturating_mul(60) / 100;
-        let step_hi = med_us.saturating_mul(160) / 100;
-        (step_lo..=step_hi).contains(&step_us)
+        for (target, split) in targets.iter_mut().zip(&self.splits[places - 1][..places]) {
+            last = (Self::target_list_for_bps(med_lists, split.bps) as u32).max(last + 1);
+            *target = last;
+        }
+        (last < med_lists).then_some(targets)
     }
 
-    /// Safety timer deadline for `Shown::Kept` while waiting for sub-list boundary
-    /// injection: long enough not to fire ahead of the midpoint list target, short
-    /// enough to rescue `Kept` immediately if the title pauses or submits fewer lists.
-    fn safety_delay(&self, baseline_interval: Duration) -> Duration {
+    /// The lists are all sent before the pictures are due, as with a frame rate cap: the
+    /// times take over until the queue is deeper than now.
+    fn lists_come_early(&mut self) {
+        self.early_row = 0;
+        self.early_depth_us = self.gen_depth_us;
+        self.deep_queue = false;
+        self.deep_streak = 0;
+    }
+
+    /// An injected picture was done `lag_us` after it was sent and `since_first_us` after
+    /// the frame's first one. Done at once and well before its share of the frame: the
+    /// card stood idle, and the list came too early. The places found stay, as after a
+    /// menu: they were not looked for meanwhile.
+    fn note_injected(&mut self, place: u32, lag_us: u64, since_first_us: u64) {
+        if !self.deep_queue && self.capped_place(place).is_some_and(|capped| capped.by_list) {
+            // (There its own control finds the list, or that there is none.)
+            return;
+        }
+        let share_us = self.pred_real_us * u64::from(place) / u64::from(self.each.max(1) + 1);
+        if lag_us >= EVEN_SHOW_EMPTY_LAG_US || since_first_us >= share_us * 3 / 4 {
+            self.early_row = 0;
+            return;
+        }
+        self.early_row += 1;
+        if self.early_row >= EVEN_SHOW_EARLY_ROW * self.each.max(1) {
+            self.lists_come_early();
+            for split in self.splits.iter_mut().flatten() {
+                split.forget_errors();
+            }
+        }
+    }
+
+    fn capped_place(&mut self, place: u32) -> Option<&mut CappedPlace> {
+        let each = (self.each.max(1) as usize).min(EVEN_SHOW_PLACES);
+        self.capped[each - 1][..each].get_mut((place as usize).checked_sub(1)?)
+    }
+
+    /// With little queued a picture was sent at its time, counted from when the card had the
+    /// frame's first one done, and was done `since_first_us` after that one, behind `lists` of
+    /// the title's. Late by more than a sixteenth of the time between two pictures,
+    /// [`EVEN_SHOW_LATE_ROW`] frames in a row: the card still had what the title sent before
+    /// it. A time a little earlier would not change that (the title is done sending long
+    /// before), so from then on the picture goes behind a list: the one at its share of the
+    /// work in front of it now, until the control knows better. Back: how late it was.
+    fn note_timed(&mut self, place: u32, since_first_us: u64, lists: u32) -> Option<u64> {
+        if self.deep_queue || !self.timed_by_card || self.pred_real_us == 0 {
+            return None;
+        }
+        let share_us = self.pred_real_us * u64::from(place) / u64::from(self.each.max(1) + 1);
+        let least_us = (self.pred_real_us / u64::from(self.each.max(1) + 1) / 16).max(800);
+        let med_lists = self.median_lists();
+        let capped = self.capped_place(place)?;
+        let late_us = since_first_us.saturating_sub(share_us);
+        if capped.by_list {
+            return Some(late_us);
+        }
+        capped.rest = capped.rest.saturating_sub(1);
+        if capped.rest == 0 {
+            capped.off_us = 0;
+        }
+        if late_us <= least_us.max(capped.off_us) {
+            capped.late_row = 0;
+            return Some(late_us);
+        }
+        capped.late_row += 1;
+        if let Some(med_lists) = med_lists
+            && capped.late_row >= EVEN_SHOW_LATE_ROW
+            && lists > 0
+        {
+            let sent_bps = u64::from(lists.min(med_lists)) * 10_000 / u64::from(med_lists.max(1));
+            capped.take_lists((sent_bps * share_us / since_first_us.max(1)) as i64);
+        }
+        Some(late_us)
+    }
+
+    /// Safety timer deadline for the picture at `place` of `each` while it waits for its
+    /// list: the time it is due on the screen, its share of a frame after the card has
+    /// the first generated picture done, which is taken from the last frame until the
+    /// card says it of this one ([`retime_batch`]). Behind a deep queue that is after
+    /// the title's next present, which shows a picture still waiting, so the timer only
+    /// acts in a stall. Never under its share of 85 % of a frame: on 22 Dec the title sent
+    /// nothing from 11 to 16 ms after its present, and the lists around the middle of the
+    /// card's work at 16 to 18.5 ms, with 85 % at 18.6: a timer alone at 85 % overtook
+    /// every frame that came a little later, and its picture went back in front of the
+    /// pause.
+    fn safety_delay(&self, baseline_interval: Duration, place: u32, each: u32) -> Duration {
         let base_us = baseline_interval.as_micros().min(u128::from(u64::MAX)) as u64;
         let ref_us = if self.pred_real_us > 0 { self.pred_real_us } else { base_us };
-        let safety_us = (ref_us.saturating_mul(85) / 100).clamp(5_100, 85_000);
-        Duration::from_micros(safety_us)
+        let (place, each) = (u64::from(place), u64::from(each.max(1)));
+        let due_us = self.gen_depth_us.saturating_add(ref_us.saturating_mul(place) / (each + 1));
+        let least_us = Self::unarmed_us(ref_us).saturating_mul(place) / each;
+        Duration::from_micros(least_us.max(due_us).clamp(5_100, 85_000))
+    }
+
+    /// With little queued and no list waited for, 3x and above: when the picture at
+    /// `place` goes until the card says when it had the first one done.
+    fn shallow_delay(&self, step: Duration, place: u32) -> Duration {
+        let first_done = self.gen_depth_us.min(self.pred_real_us.saturating_mul(3) / 10);
+        step * place + Duration::from_micros(first_done)
+    }
+
+    /// The longest the picture at `place` of `each` waits, from the title's present, when no
+    /// list was picked for it. With little queued at 3x and above its share of 85 % of a
+    /// frame can lie before the first picture is done (6x at a cap of 30: 5.7 ms against
+    /// 8.6), and it would go right behind that one: there [`Self::shallow_delay`].
+    fn most_without_list(&self, interval: Duration, place: u32, each: u32) -> Duration {
+        let real_us = interval.as_micros().min(u128::from(u64::MAX)) as u64;
+        let most = Duration::from_micros(Self::unarmed_us(real_us) * u64::from(place) / u64::from(each.max(1)));
+        if each > 1 && !self.deep_queue {
+            most.max(self.shallow_delay(interval / (each + 1), place))
+        } else {
+            most
+        }
+    }
+
+    /// The time from picture to picture of a frame whose first one the card had done `after`
+    /// the title's present. Without lists the last has to go before the title's next present,
+    /// or it stands behind all of the next frame's work, right in front of its first picture
+    /// (4x at a cap of 30 with the first done after 8.6 ms: due at 33.6 of 33.3).
+    fn step_from_first(&self, interval: Duration, after: Duration, each: u32, lists: bool) -> Duration {
+        let real = self.real_time(interval);
+        let even = real / (each + 1);
+        if lists { even } else { even.min((real * 19 / 20).saturating_sub(after) / each.max(1)) }
+    }
+
+    /// The time between two frames of the title at the card, as expected.
+    fn real_time(&self, interval: Duration) -> Duration {
+        if self.pred_real_us > 0 { Duration::from_micros(self.pred_real_us) } else { interval }
+    }
+
+    /// The longest `Shown::Kept` waits, from the title's present, when no list was
+    /// picked for it to go behind. The timer's own delays stay below it.
+    fn unarmed_us(real_us: u64) -> u64 {
+        real_us.saturating_mul(85) / 100
     }
 
     /// Returns `(q25_us, median_us, q75_us)` once at least `EVEN_SHOW_MIN_SAMPLES`
@@ -5075,15 +5955,17 @@ impl EvenShowPacer {
     }
 
     /// Computes the pacer hold delay for `Shown::Kept` on a 2x frame in timer mode
-    /// (shallow queue, VSync, or non-injecting fallback), or `None` to fall back
-    /// to the baseline `even_pace` schedule when warming up or unstable.
+    /// (shallow queue), or `None` to fall back to the baseline `even_pace` schedule
+    /// when warming up, unstable, or behind a deep queue that takes no injection
+    /// (V-Sync, a present that waits): there the title sends its work in bursts, and
+    /// a timer moved the picture across a whole one (19 Dec: spread 11 ms against 6).
     fn schedule_kept(
         &self,
         each: u32,
         baseline_interval: Duration,
         current_step: Duration,
     ) -> Option<EvenShowDecision> {
-        if each != 1 || !self.is_window_stable() {
+        if each != 1 || self.deep_queue || !self.is_window_stable() {
             return None;
         }
         let med_us = self.median_us()?;
@@ -5111,98 +5993,40 @@ impl EvenShowPacer {
         })
     }
 
-    fn update_split_control(&mut self, dt_g2r_us: u64, total_us: u64) {
-        if self.split_settle > 0 {
-            self.split_settle -= 1;
-            return;
-        }
-        let ratio_bps = (dt_g2r_us.saturating_mul(10_000) / total_us.max(1)) as i64;
-        let err_bps = 5_000 - ratio_bps;
-        self.split_err_win[self.split_err_len] = err_bps;
-        self.split_err_len += 1;
-        if self.split_err_len < EVEN_SHOW_ERR_WINDOW {
-            return;
-        }
-        let med_err_bps = median_i64(&self.split_err_win, self.split_err_len);
-        self.split_err_len = 0;
-
-        if self.split_locked {
-            let drift = (med_err_bps - self.split_locked_err_bps).abs();
-            if drift <= EVEN_SHOW_LOCK_DRIFT_BPS && self.split_lock_hold > 0 {
-                self.split_lock_hold -= 1;
-                if self.split_lock_hold == 0 && drift <= EVEN_SHOW_LOCK_DRIFT_BPS / 2 {
-                    self.split_lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
-                }
-                return;
-            }
-            self.split_locked = false;
-            self.split_last_from_bps = None;
-        }
-
-        if med_err_bps.abs() <= EVEN_SHOW_DEADBAND_BPS {
-            self.split_last_from_bps = None;
-            return;
-        }
-
+    fn update_split(&mut self, place: usize, dt_us: u64, total_us: u64) {
         let med_lists = self.median_lists().unwrap_or(100);
-        let cur_t = Self::target_list_for_bps(med_lists, self.split_bps);
-
-        if let Some(from_bps) = self.split_last_from_bps
-            && self.split_last_prev_err_bps != 0
-            && (med_err_bps > 0) != (self.split_last_prev_err_bps > 0)
+        let ratio_bps = (dt_us.saturating_mul(10_000) / total_us.max(1)) as i64;
+        let each = (self.each.max(1) as usize).min(EVEN_SHOW_PLACES);
+        if !self.deep_queue
+            && let Some(capped) = self.capped_place(place as u32).filter(|capped| capped.by_list)
         {
-            let from_t = Self::target_list_for_bps(med_lists, from_bps);
-            if cur_t.abs_diff(from_t) <= 1 {
-                // Adjacent host lists straddle 50% (e.g. a heavy indivisible list):
-                // lock onto whichever side is strictly closer to 50% to prevent 2-point bouncing.
-                let (best_bps, best_err) = if med_err_bps.abs() <= self.split_last_prev_err_bps.abs() {
-                    (self.split_bps, med_err_bps)
-                } else {
-                    (from_bps, self.split_last_prev_err_bps)
-                };
-                self.split_bps = best_bps;
-                self.split_locked = true;
-                self.split_locked_err_bps = best_err;
-                self.split_lock_hold = EVEN_SHOW_LOCK_HOLD_BATCHES;
-                self.split_last_from_bps = None;
-                self.split_settle = EVEN_SHOW_SETTLE_PAIRS;
-                return;
+            if capped.split.update(ratio_bps, med_lists) {
+                // Too late behind the first list: its time would be later still, and lists
+                // and time would take turns.
+                let early_bps = capped.split.last_err_bps();
+                if early_bps > 0 {
+                    capped.leave_lists(early_bps as u64 * total_us / 10_000);
+                }
             }
-            // Multi-list sign flip: bisect the bracket so steep GPU-work density
-            // converges in O(log N) without limit cycles.
-            let old_bps = self.split_bps;
-            let mut mid_bps = ((from_bps + old_bps) / 2)
-                .clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
-            if Self::target_list_for_bps(med_lists, mid_bps) == cur_t {
-                let one_list_bps = (10_000i64 / i64::from(med_lists.max(1))).max(1) + 1;
-                mid_bps = if from_bps > old_bps {
-                    (old_bps + one_list_bps).min(from_bps)
-                } else {
-                    (old_bps - one_list_bps).max(from_bps)
-                };
-            }
-            self.split_last_from_bps = Some(old_bps);
-            self.split_last_prev_err_bps = med_err_bps;
-            self.split_bps = mid_bps.clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
-            self.split_settle = EVEN_SHOW_SETTLE_PAIRS;
             return;
         }
-
-        let mut step_bps = ((med_err_bps * EVEN_SHOW_SPLIT_GAIN_NUM) / EVEN_SHOW_SPLIT_GAIN_DEN)
-            .clamp(-EVEN_SHOW_SPLIT_STEP_MAX_BPS, EVEN_SHOW_SPLIT_STEP_MAX_BPS);
-        let cand_bps = (self.split_bps + step_bps)
-            .clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
-        if Self::target_list_for_bps(med_lists, cand_bps) == cur_t {
-            let one_list_bps = (10_000i64 / i64::from(med_lists.max(1))).max(1) + 1;
-            step_bps = if med_err_bps > 0 { one_list_bps } else { -one_list_bps };
+        // (Of no use without the count the picture's list was picked from.)
+        let quick = self.quick && each == 1;
+        if quick && self.median_lists().is_none() {
+            return;
         }
-        let next_bps = (self.split_bps + step_bps)
-            .clamp(EVEN_SHOW_SPLIT_MIN_BPS, EVEN_SHOW_SPLIT_MAX_BPS);
-        if next_bps != self.split_bps {
-            self.split_last_from_bps = Some(self.split_bps);
-            self.split_last_prev_err_bps = med_err_bps;
-            self.split_bps = next_bps;
-            self.split_settle = EVEN_SHOW_SETTLE_PAIRS;
+        let kept_list = self.kept_list;
+        let Some(split) = self.splits[each - 1][..each].get_mut(place - 1) else { return };
+        let stuck = if quick {
+            split.follow(ratio_bps, med_lists, kept_list)
+        } else {
+            split.update(ratio_bps, med_lists)
+        };
+        if stuck && each == 1 {
+            // The first or the last of the lists, and still not even: they are not sent while
+            // the picture is due. (At 5x and 6x the last list can be the right one.)
+            *split = SplitControl::for_place(1, 1);
+            self.lists_come_early();
         }
     }
 
@@ -5294,6 +6118,7 @@ impl EvenShowPacer {
     ) -> Option<(u64, u64)> {
         if batched {
             self.pending_g2r = None;
+            self.between = [None; EVEN_SHOW_PLACES];
             if is_gen {
                 self.last_gpu_gen = Some(now);
             } else {
@@ -5337,18 +6162,36 @@ impl EvenShowPacer {
                     self.unstable_streak = self.unstable_streak.saturating_add(1);
                     if self.unstable_streak >= 4 {
                         self.bias_us /= 2;
-                        self.split_locked = false;
+                        for split in self.splits.iter_mut().flatten() {
+                            split.locked = false;
+                        }
                         self.timer_locked = false;
                     }
                 } else {
                     self.unstable_streak = 0;
+                    for place in 1..EVEN_SHOW_PLACES {
+                        if let Some((dt_us, true)) = self.between[place - 1] {
+                            self.update_split(place, dt_us, total_us);
+                        }
+                    }
                     if was_injected {
-                        self.update_split_control(dt_g2r_us, total_us);
-                    } else {
+                        self.update_split(self.each.max(1) as usize, dt_g2r_us, total_us);
+                    } else if !self.deep_queue && !self.timed_by_card && self.each <= 1 {
+                        // (Behind a deep queue, or with the time counted from the
+                        // generated picture's own, the bias does not set the time: it
+                        // would only wind up.)
                         self.update_timer_control(dt_g2r_us, dt_r2g_us, total_us);
                     }
                 }
                 completed_pair = Some((dt_g2r_us, dt_r2g_us));
+            } else if dt_r2g_us < EVEN_SHOW_MIN_HALF_US
+                && (EVEN_SHOW_MIN_REAL_US..=EVEN_SHOW_MAX_REAL_US).contains(&total_us)
+            {
+                // The list it was to go behind never came (a cut to a scene with fewer),
+                // and the title's next present showed it, right in front of the next
+                // generated one. The lists are counted anew; the split stays.
+                self.list_len = 0;
+                self.list_pos = 0;
             } else {
                 // Menu (< 6 ms) or long stall (> 100 ms): reset cleanly so stale state
                 // cannot bias the first frames after returning to gameplay.
@@ -5357,7 +6200,24 @@ impl EvenShowPacer {
             }
         }
         self.last_gpu_gen = Some(now);
+        self.between = [None; EVEN_SHOW_PLACES];
         completed_pair
+    }
+
+    /// Records the completion of a generated picture between the first and the title's own
+    /// (3x and above).
+    fn record_between(&mut self, now: Instant, place: u32, injected: bool, batched: bool) {
+        let done = if batched { None } else { self.since_first(now) };
+        if let Some(slot) = (place as usize).checked_sub(1).and_then(|i| self.between.get_mut(i)) {
+            *slot = done.map(|us| (us, injected));
+        }
+    }
+
+    /// The time since the card had the last first generated picture done, if it can be one
+    /// of the same frame.
+    fn since_first(&self, now: Instant) -> Option<u64> {
+        let since = now.saturating_duration_since(self.last_gpu_gen?).as_micros().min(u128::from(u64::MAX)) as u64;
+        (EVEN_SHOW_MIN_HALF_US..=EVEN_SHOW_MAX_REAL_US).contains(&since).then_some(since)
     }
 
     fn drain_completed(
@@ -5404,34 +6264,78 @@ impl EvenShowPacer {
             }
             let batched = popped > 0;
             popped += 1;
-            if !batched && obs.is_gen {
-                let qd_us = now
-                    .saturating_duration_since(obs.sent_at)
-                    .as_micros()
-                    .min(u128::from(u64::MAX)) as u64;
+            let sent_us = now
+                .saturating_duration_since(obs.sent_at)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let first = obs.place == 0;
+            if !batched && first {
                 let iv_us = obs.interval.as_micros().min(u128::from(u64::MAX)) as u64;
-                self.note_gen_queue_depth(qd_us, iv_us);
+                self.note_gen_queue_depth(sent_us, iv_us);
             }
-            if let Some((dt_g2r_us, dt_r2g_us)) =
-                self.record_gpu_completion(now, obs.is_gen, obs.injected, batched)
+            if !batched
+                && obs.injected
+                && let Some(since_first_us) = self.since_first(now)
+            {
+                self.note_injected(obs.place, sent_us, since_first_us);
+            }
+            if !batched
+                && !first
+                && !obs.injected
+                && let Some(since_first_us) = self.since_first(now)
+                && let Some(late_us) = self.note_timed(obs.place, since_first_us, obs.lists)
+            {
+                EVEN_SHOW_TIMED.fetch_add(1, Relaxed);
+                EVEN_SHOW_TIMED_LATE_US.fetch_add(late_us, Relaxed);
+            }
+            // With little queued a list that comes after the picture is due lies too far back:
+            // where the picture came out instead says so, and the control goes on from there.
+            let placed = obs.injected
+                || (obs.listed
+                    && !self.deep_queue
+                    && self.capped_place(obs.place).is_some_and(|capped| capped.by_list));
+            if obs.place == obs.each {
+                self.kept_list = obs.lists;
+            }
+            if !first && obs.place < obs.each {
+                self.record_between(now, obs.place, placed, batched);
+            } else if let Some((dt_g2r_us, dt_r2g_us)) =
+                self.record_gpu_completion(now, first, placed, batched)
             {
                 let med_lists = self.median_lists().unwrap_or(0);
-                let target_list = self.plan_inject_target().unwrap_or(0) as u32;
                 record_even_show_pair(
+                    self.each,
                     dt_g2r_us,
                     dt_r2g_us,
                     self.bias_us,
                     self.median_us().unwrap_or(0),
-                    self.split_bps as u32,
+                    self.kept_split_bps(),
                     med_lists,
-                    target_list,
+                    self.kept_target(),
                     self.is_locked(),
                 );
             }
-            // While warming up or unstable, preserve `PaceAnchor`'s shallow-queue
-            // shift for `Gen(0)` without blinding the FIFO fence observer.
-            if !batched && obs.is_gen && pace_made && !self.is_window_stable() {
-                let shift = smart_anchor_shift(true, obs.batch_base, now, obs.interval, 1, even_pace);
+            if batched || !first {
+                continue;
+            }
+            // The frame's other pictures are due from now on, each its share of a frame
+            // later. Until now the last frame's depth stood for this one's: a frame that
+            // took the card longer was overtaken by its own timer (24 Dec, walking: 137 of
+            // 3400, 81 of them uneven).
+            let lists = self.waits_for_lists(obs.batch_id);
+            self.timed_by_card = lists || (pace_made && !self.deep_queue);
+            if self.timed_by_card {
+                let after = now.saturating_duration_since(obs.batch_base);
+                retime_batch(
+                    waiting.iter_mut().map(|w| (w.batch_id, w.place(), &mut w.at)),
+                    obs.batch_id,
+                    now,
+                    // (With little queued the title's next present comes before the card is
+                    // done with this frame's pictures, also where some go behind lists.)
+                    self.step_from_first(obs.interval, after, obs.each, lists && self.deep_queue),
+                );
+            } else if pace_made && !self.is_window_stable() {
+                let shift = smart_anchor_shift(true, obs.batch_base, now, obs.interval, obs.each, even_pace);
                 shift_waiting_batch(waiting, obs.batch_id, shift);
             }
         }
@@ -5558,14 +6462,17 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
         if p.sent > before {
             p.mid.push_observe(p.sent, Instant::now(), false, true);
         }
-        sc.map(|sc| (sc, title_frame))
+        let meta = crate::present_trace::PresentMeta::ngx_fg_midframe(false, title_frame)
+            .or_tick(item.pictures.tick_qpc.load(Relaxed));
+        let marks = marks_for(&item.pictures, item.shown);
+        sc.map(|sc| (sc, meta, marks))
     };
-    if let Some((sc, title_frame)) = to_present {
+    if let Some((sc, meta, mut marks)) = to_present {
         present_swap_chain(
             host,
             &sc,
-            crate::present_trace::PresentMeta::ngx_fg_midframe(title_frame),
-            None,
+            meta,
+            marks.as_mut(),
             PresentFrom::Midframe,
         );
     }
@@ -5857,6 +6764,35 @@ pub(crate) fn prewarm_first_present(host: &Host) -> windows::core::Result<()> {
     })
 }
 
+/// Lets go of what was kept for lists of ours up to fence value `finished`.
+fn let_go_finished<T>(retiring: &mut Vec<(u64, T)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
+/// The title's textures the generation's list copies from: the presented one
+/// and the planes over it, each with a count of its own. No submission's
+/// number covers that list ([`Host::run_own`]), and the title's fence behind
+/// the present is set once the title's own lists have run, which is before
+/// it. A title that then remakes its targets (another output, HDR on or off)
+/// lets go of them while the card still copies from them.
+fn read_by_list<'a, T: Clone + 'a>(shown: &'a T, over: impl Iterator<Item = &'a T>) -> Vec<T> {
+    std::iter::once(shown).chain(over).cloned().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn presented_textures_live_until_the_list_that_copies_them_has_run() {
+    let (shown, plane) = (Arc::new(1), Arc::new(2));
+    let mut retiring = vec![(7, read_by_list(&shown, [&plane].into_iter()))];
+    // The title lets go of both once its own lists have run.
+    let left = [Arc::downgrade(&shown), Arc::downgrade(&plane)];
+    drop((shown, plane));
+    let_go_finished(&mut retiring, 6);
+    assert!(left.iter().all(|t| t.upgrade().is_some()), "the list still runs");
+    let_go_finished(&mut retiring, 7);
+    assert!(left.iter().all(|t| t.upgrade().is_none()), "and nothing keeps them after it");
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> windows::core::Result<Presenting> {
         let prepared = FIRST_PRESENT.get().and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
@@ -5958,7 +6894,7 @@ impl Presenting {
             // Neither the retired objects nor an allocator can be reused.
             return false;
         }
-        self.retiring.retain(|(value, _)| *value > finished);
+        let_go_finished(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -6011,6 +6947,17 @@ impl Presenting {
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
+    }
+
+    /// A present with no list of ours: what finished ones kept goes all the
+    /// same, as it holds textures the title may have let go of
+    /// ([`read_by_list`]), and with one of a shared pool the whole pool.
+    fn let_go(&mut self) {
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        if !fence_device_removed(finished) {
+            let_go_finished(&mut self.retiring, finished);
+        }
     }
 
     /// Records copying `shown` from `pictures` into the swap chain's current
@@ -6242,7 +7189,10 @@ impl Presenting {
     /// pictures are let go and the latest title picture is recorded for
     /// immediate presentation outside [`PRESENTING`]. Caller MUST hold
     /// [`SWAP_PRESENT`].
-    fn record_catch_up<const MODS: bool>(&mut self, host: &Host) -> Option<(IDXGISwapChain3, u64)> {
+    fn record_catch_up<const MODS: bool>(
+        &mut self,
+        host: &Host,
+    ) -> Option<(IDXGISwapChain3, crate::present_trace::PresentMeta, Option<Presentation<'static>>)> {
         disarm_midframe_injection();
         self.anchor = None;
         self.copy_spacing = None;
@@ -6270,9 +7220,11 @@ impl Presenting {
             );
         }
         latest_kept.and_then(|pics| {
-            let title_frame = pics.title_frame.load(Relaxed);
+            let meta = crate::present_trace::PresentMeta::ngx_fg_catchup(pics.title_frame.load(Relaxed))
+                .or_tick(pics.tick_qpc.load(Relaxed));
+            let marks = marks_for(&pics, Shown::Kept);
             self.record_show_from::<MODS>(host, &pics, Shown::Kept, None)
-                .map(|sc| (sc, title_frame))
+                .map(|sc| (sc, meta, marks))
         })
     }
 
@@ -6393,6 +7345,9 @@ impl Presenting {
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures {
             title_frame: AtomicU64::new(0),
+            reflex_frame: AtomicU64::new(0),
+            band_frame: AtomicU64::new(0),
+            tick_qpc: AtomicI64::new(0),
             kept,
             generated,
             over,
@@ -6720,6 +7675,70 @@ fn a_failed_evaluation_names_its_result() {
 /// and the format it is read in.
 pub(crate) type Over<'a> = (&'a crate::resource::HostTexture, DXGI_FORMAT);
 
+/// How far the camera went from one of the title's frames to the next, in
+/// metres and degrees, where that is a cut and no movement: more than 25 m
+/// (90 km a minute at 60 frames a second), more than a sixth of a turn, or a
+/// field of view changed by half.
+fn cut_between(earlier: &View, now: &View) -> Option<(f64, f64)> {
+    const METRES: f64 = 25.0;
+    const DEGREES: f64 = 60.0;
+    const FOV: f32 = 1.5;
+    let between = |row: usize, f: fn(f64, f64) -> f64| -> f64 {
+        (0..3).map(|i| f(earlier.to_world[row][i], now.to_world[row][i])).sum()
+    };
+    let metres = between(3, |a, b| (a - b) * (a - b)).sqrt();
+    let degrees = between(2, |a, b| a * b).clamp(-1.0, 1.0).acos().to_degrees();
+    let fov = (earlier.fov / now.fov).max(now.fov / earlier.fov);
+    (metres > METRES || degrees > DEGREES || fov > FOV).then_some((metres, degrees))
+}
+
+/// `XIAOHU_FG_CUT_RESET=1` (off by default): a cut of the camera the title's
+/// upscaler dispatch does not flag starts the generation anew, as one it
+/// flags does. Both runtimes want the flag where the frame before has nothing
+/// to do with this one, and MVFG has no detection of its own.
+fn cut_reset_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(&ON, "XIAOHU_FG_CUT_RESET", "frame generation starts anew at unflagged camera cuts")
+}
+
+/// Says the first few cuts the title did not flag, whether they are used or not.
+fn note_unflagged_cut(title_frame: u64, (metres, degrees): (f64, f64)) {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Relaxed) + 1;
+    if seen <= 8 || seen.is_power_of_two() {
+        tracing::info!(
+            title_frame,
+            seen,
+            metres = format_args!("{metres:.1}"),
+            degrees = format_args!("{degrees:.0}"),
+            "frame generation: the camera cut to another place and the title's dispatch has no reset (XIAOHU_FG_CUT_RESET)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_is_a_jump_no_camera_makes_in_one_frame() {
+    let at = |x: f32, yaw: f32, fov_degrees: f32| {
+        let (s, c) = yaw.to_radians().sin_cos();
+        let camera = Camera {
+            matrix: [[c, s, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [s, -c, 0.0, 0.0], [x, 0.0, 0.0, 1.0]],
+            near: 0.1,
+            far: 5000.0,
+            fov_degrees,
+            aspect: 16.0 / 9.0,
+        };
+        View::of_dispatch(&camera, [0.1, 5000.0], fov_degrees.to_radians(), true).expect("a camera")
+    };
+    let here = at(0.0, 0.0, 50.0);
+    assert!(cut_between(&here, &here).is_none());
+    assert!(cut_between(&here, &at(5.0, 20.0, 45.0)).is_none(), "a fast car in a turn");
+    assert!(cut_between(&here, &at(40.0, 0.0, 50.0)).is_some());
+    let (_, degrees) = cut_between(&here, &at(0.0, 90.0, 50.0)).expect("a reverse shot");
+    assert!((degrees - 90.0).abs() < 0.1);
+    assert!(cut_between(&here, &at(0.0, 0.0, 25.0)).is_some(), "a scope");
+}
+
 /// `generator` goes off at the title's next present ([`switch`]) and stays
 /// off: what failed would fail again.
 ///
@@ -6982,12 +8001,12 @@ fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
             });
             (late, taken)
         };
-        if let Some((sc, title_frame)) = late {
+        if let Some((sc, meta, mut marks)) = late {
             present_swap_chain(
                 host,
                 &sc,
-                crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
-                None,
+                meta,
+                marks.as_mut(),
                 PresentFrom::Title,
             );
         }
@@ -7000,6 +8019,9 @@ fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
     }
+    // Empty: the title's frame reset may have put its drained side back
+    // between the look above and the count's going to 0 ([`put_back`]).
+    let taken = taken.or_else(|| held(&PRESENTING).take());
     let Some(mut p) = taken else {
         RETAINED_OFF.store(false, Release);
         notify_pacer();
@@ -7103,6 +8125,7 @@ fn step_aside<const MODS: bool>(
         p.copy_spacing = None;
         p.even_show.reset();
         p.fsr_kept_due = None;
+        p.let_go();
         need_drain = !p.waiting.is_empty();
     }
     drop(presenting);
@@ -7117,12 +8140,12 @@ fn step_aside<const MODS: bool>(
                 p.record_catch_up::<MODS>(host)
             })
         };
-        if let Some((sc, title_frame)) = late_swap {
+        if let Some((sc, meta, mut marks)) = late_swap {
             present_swap_chain(
                 host,
                 &sc,
-                crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
-                None,
+                meta,
+                marks.as_mut(),
                 PresentFrom::Title,
             );
         }
@@ -7220,12 +8243,12 @@ pub(crate) fn present<const MODS: bool>(
                 p.record_catch_up::<MODS>(host)
             })
         };
-        if let Some((sc, title_frame)) = late_swap {
+        if let Some((sc, meta, mut marks)) = late_swap {
             present_swap_chain(
                 host,
                 &sc,
-                crate::present_trace::PresentMeta::ngx_fg_catchup(title_frame),
-                None,
+                meta,
+                marks.as_mut(),
                 PresentFrom::Title,
             );
         }
@@ -7244,6 +8267,19 @@ pub(crate) fn present<const MODS: bool>(
         p.swap_chain = swap_chain.clone();
         p.copy_spacing = None;
         p.even_show.reset();
+    }
+    let use_even_show = even_show_for(even_show_chosen(), generator)
+        && even_show_times(each, even_show_multi())
+        && !fence_spacing_enabled()
+        && !midframe_on(host);
+    if p.even_show.take_up(
+        use_even_show,
+        p.waiting.iter_mut().map(|w| &mut w.at),
+        Instant::now(),
+    ) {
+        p.anchor = None;
+        // The pacer may sleep until a time that no longer holds.
+        notify_pacer();
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
@@ -7388,7 +8424,13 @@ pub(crate) fn present<const MODS: bool>(
     if MODS {
         pictures.title_frame.store(title_frame, Relaxed);
     }
-    let anew = crate::mvfg::starts_anew(p.anew, inputs.reset, p.earlier.is_some());
+    pictures.tick_qpc.store(reflex.tick_qpc(), Relaxed);
+    let cut = p.earlier.filter(|_| !p.anew && !inputs.reset).and_then(|earlier| cut_between(&earlier, &view));
+    if let Some(jump) = cut {
+        note_unflagged_cut(title_frame, jump);
+    }
+    let cut_reset = cut.is_some() && cut_reset_enabled();
+    let anew = crate::mvfg::starts_anew(p.anew, inputs.reset || cut_reset, p.earlier.is_some());
     let mut dlss_history = p.dlss_history;
     let decision = frame_reset(generator, &mut dlss_history, now, anew);
     let reset = decision.0;
@@ -7396,6 +8438,7 @@ pub(crate) fn present<const MODS: bool>(
     {
         let mut warp_slot = held(&pictures.warp);
         *warp_slot = if crate::framewarp::asked() {
+            let stamp = crate::framewarp::current_present_stamp();
             Some(crate::framewarp::FgWarpBatch {
                 serial: crate::framewarp::next_serial(),
                 copies: inputs.copies.clone(),
@@ -7408,7 +8451,8 @@ pub(crate) fn present<const MODS: bool>(
                     to_clip: view.to_clip,
                 },
                 each,
-                stamped_cum: crate::framewarp::current_present_stamp(),
+                stamped_cum: stamp.and_then(|stamp| stamp.mouse),
+                aim: crate::framewarp::frame_aim(&view.to_world, reset, stamp),
             })
         } else {
             None
@@ -7637,6 +8681,7 @@ pub(crate) fn present<const MODS: bool>(
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new(read_by_list(&shown.texture, over.iter().map(|plane| &plane.0.texture))));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
     if let Some(old) = replaced_history {
         p.retire(Box::new(old));
@@ -7730,7 +8775,6 @@ pub(crate) fn present<const MODS: bool>(
         crate::host::frames_generated();
     }
     let interval = p.interval;
-    let use_even_show = even_show_enabled() && !fence_spacing_enabled() && !midframe_on(host);
     let use_fsr_kept_timer =
         crate::perf_flags::fsr_kept_timer() && generator == Generator::Fsr && each == 1 && !use_even_show && !midframe_on(host);
     if !eval_ok || !use_fsr_kept_timer {
@@ -7743,54 +8787,81 @@ pub(crate) fn present<const MODS: bool>(
         // Route all swap-chain presents through `pacer` so a VRR/G-SYNC driver
         // wait inside `swap_chain.Present()` never stalls the title's submit
         // thread into a short/long period-2 limit cycle.
+        // (Before the pacer has the pictures. It leaves no number for the
+        // switch below.)
+        let band = if crate::reflex::band::on() { reflex.leave_present() } else { 0 };
+        pictures.band_frame.store(band, Relaxed);
+        if marked_picture().is_some() {
+            // The end of the submission comes before the marks of a present
+            // the pacer may make as soon as it has the pictures.
+            reflex.submitted();
+            pictures.reflex_frame.store(reflex.number(), Relaxed);
+        }
         let base = Instant::now();
         let batch_id = p.next_batch_id;
         p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
         let step = interval / (each + 1);
+        if use_even_show {
+            // Disarm any stale list target from the prior frame and flush what is left
+            // of it immediately ahead of this frame's pictures, whatever they are: its
+            // deadlines can lie behind this present, and nothing is shown past them (a
+            // factor just changed, a frame that generated nothing).
+            even_show_disarm();
+            p.even_show.disarm();
+            p.even_show.each = each;
+            flush_older(p.waiting.iter_mut().map(|w| &mut w.at), base);
+        }
         if eval_ok {
-            if use_even_show && each == 1 {
-                // Disarm any stale list target from the prior frame and flush any
-                // un-injected older `Kept` immediately ahead of `Gen(0)`.
-                even_show_disarm();
-                p.even_show.armed_epoch = 0;
-                p.even_show.armed_batch_id = 0;
-                for w in &mut p.waiting {
-                    if w.shown == Shown::Kept && w.at > base {
-                        w.at = base;
-                    }
+            // The pictures go behind lists of the title's next frame, each with a
+            // deadline on `pacer` so that a pause never holds one.
+            let injects = use_even_show && even_show_can_inject(host) && p.even_show.plan_targets(each).is_some();
+            let shallow = use_even_show && each > 1 && !injects && !p.even_show.deep_queue;
+            let delays: [Duration; EVEN_SHOW_PLACES] = std::array::from_fn(|i| {
+                let place = i as u32 + 1;
+                if injects {
+                    p.even_show.safety_delay(interval, place, each)
+                } else if shallow {
+                    p.even_show.shallow_delay(step, place)
+                } else {
+                    step * place
                 }
-            }
-            let kept_delay = if use_even_show && each == 1 {
+            });
+            let planned = delays[(each as usize).clamp(1, EVEN_SHOW_PLACES) - 1];
+            let kept_delay = if use_even_show {
                 let med_lists = p.even_show.median_lists().unwrap_or(0);
-                let target_list = p.even_show.plan_inject_target().unwrap_or(0) as u32;
+                let target_list = p.even_show.kept_target();
                 let locked = p.even_show.is_locked();
-                if host.even_show_host_can_inject() && p.even_show.will_inject(each, p.step) {
-                    // Sub-list boundary injection will submit `Kept` at `target_list`;
-                    // keep a safety deadline on `pacer` so pauses never stall `Kept`.
-                    let safety = p.even_show.safety_delay(interval);
+                if injects || shallow {
                     record_even_show_schedule(
                         Some(EvenShowDecision {
-                            delay: safety,
+                            delay: planned,
                             wait_added_us: 0,
                             held: false,
                             pulled_earlier: false,
                         }),
                         p.even_show.bias_us,
                         p.even_show.median_us().unwrap_or(0),
-                        p.even_show.split_bps as u32,
+                        p.even_show.kept_split_bps(),
                         med_lists,
                         target_list,
                         locked,
                     );
-                    safety
+                    planned
                 } else {
                     match p.even_show.schedule_kept(each, interval, p.step) {
                         Some(dec) => {
+                            // (Where the card says when the picture is due, this is not its
+                            // time: neither held nor earlier.)
+                            let said = if pace_made_enabled() {
+                                EvenShowDecision { wait_added_us: 0, held: false, pulled_earlier: false, ..dec }
+                            } else {
+                                dec
+                            };
                             record_even_show_schedule(
-                                Some(dec),
+                                Some(said),
                                 p.even_show.bias_us,
                                 p.even_show.median_us().unwrap_or(0),
-                                p.even_show.split_bps as u32,
+                                p.even_show.kept_split_bps(),
                                 med_lists,
                                 target_list,
                                 locked,
@@ -7802,17 +8873,17 @@ pub(crate) fn present<const MODS: bool>(
                                 None,
                                 p.even_show.bias_us,
                                 p.even_show.median_us().unwrap_or(0),
-                                p.even_show.split_bps as u32,
+                                p.even_show.kept_split_bps(),
                                 med_lists,
                                 target_list,
                                 locked,
                             );
-                            step * each
+                            planned
                         }
                     }
                 }
             } else {
-                step * each
+                planned
             };
             let kept_at = if use_fsr_kept_timer {
                 let (due, lagged) = fsr_cadence_due(p.fsr_kept_due, base, step);
@@ -7837,7 +8908,7 @@ pub(crate) fn present<const MODS: bool>(
             });
             for k in 1..each {
                 p.waiting.push_back(QueuedPicture {
-                    at: base + step * k,
+                    at: base + delays[k as usize - 1],
                     shown: Shown::Generated(k as usize),
                     pictures: pictures.clone(),
                     batch_id,
@@ -7887,7 +8958,11 @@ pub(crate) fn present<const MODS: bool>(
         presenting.as_mut().and_then(|p| {
             let first = if eval_ok { Shown::Generated(0) } else { Shown::Kept };
             let before = p.sent;
-            let sc = p.record_show_from::<MODS>(host, &pictures, first, Some(reflex));
+            let sc = p.record_show_from::<MODS>(host, &pictures, first, Some(&mut *reflex));
+            // The first picture's present is the title's own and marked so;
+            // the pacer's later ones are out of band.
+            let band = if crate::reflex::band::on() { reflex.number() } else { 0 };
+            pictures.band_frame.store(band, Relaxed);
             if eval_ok {
                 let sent = Instant::now();
                 if midframe_on(host) {
@@ -7903,7 +8978,7 @@ pub(crate) fn present<const MODS: bool>(
                 let step = interval / (each + 1);
                 let kept_delay = if use_even_show && each == 1 {
                     let med_lists = p.even_show.median_lists().unwrap_or(0);
-                    let target_list = p.even_show.plan_inject_target().unwrap_or(0) as u32;
+                    let target_list = p.even_show.kept_target();
                     let locked = p.even_show.is_locked();
                     match p.even_show.schedule_kept(each, interval, p.step) {
                         Some(dec) => {
@@ -7911,7 +8986,7 @@ pub(crate) fn present<const MODS: bool>(
                                 Some(dec),
                                 p.even_show.bias_us,
                                 p.even_show.median_us().unwrap_or(0),
-                                p.even_show.split_bps as u32,
+                                p.even_show.kept_split_bps(),
                                 med_lists,
                                 target_list,
                                 locked,
@@ -7923,7 +8998,7 @@ pub(crate) fn present<const MODS: bool>(
                                 None,
                                 p.even_show.bias_us,
                                 p.even_show.median_us().unwrap_or(0),
-                                p.even_show.split_bps as u32,
+                                p.even_show.kept_split_bps(),
                                 med_lists,
                                 target_list,
                                 locked,
@@ -7934,15 +9009,19 @@ pub(crate) fn present<const MODS: bool>(
                 } else {
                     step * each
                 };
-                if use_even_show && p.sent > before && each == 1 {
+                if use_even_show && p.sent > before {
+                    p.even_show.each = each;
                     p.even_show.push_pending(EvenShowPending {
                         fence_value: p.sent,
                         sent_at: sent,
                         batch_id,
                         batch_base: base,
                         interval,
-                        is_gen: true,
+                        place: 0,
+                        each,
                         injected: false,
+                        lists: 0,
+                        listed: false,
                     });
                 }
                 let kept_at = if use_fsr_kept_timer {
@@ -8057,8 +9136,52 @@ pub(crate) fn before_resize() -> Option<()> {
     if let Some(p) = drained.as_mut() {
         p.fsr_kept_due = None;
     }
-    *held(&PRESENTING) = drained;
+    put_back(drained);
     Some(())
+}
+
+/// Puts back the presenting side [`take_for_resize`] drained. The title's
+/// frame reset calls it on its render thread while one present may still be
+/// under way on the submitting thread ([`crate::host::renderer_resetting`]),
+/// and that present sees the slot empty: it may have turned frame generation
+/// off meanwhile (the drained side then has no use: it would hold its
+/// pictures and the generator's memory for as long as it stays off) or on
+/// (the slot then holds the new one).
+fn put_back(drained: Option<Presenting>) {
+    let unused = restore(&PRESENTING, drained, || generated_each() != 0);
+    // Outside the lock: a generator takes its time to go. All its lists ran.
+    drop(unused);
+}
+
+/// `owner` back into `slot` if that is empty and it is still `wanted` (asked
+/// under the slot's lock); else it is returned. No owner: the slot keeps what
+/// it holds.
+fn restore<T>(slot: &Mutex<Option<T>>, owner: Option<T>, wanted: impl FnOnce() -> bool) -> Option<T> {
+    let owner = owner?;
+    let mut slot = held(slot);
+    if slot.is_some() || !wanted() {
+        return Some(owner);
+    }
+    *slot = Some(owner);
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn a_drained_presenter_never_replaces_a_new_one_nor_outlives_being_turned_off() {
+    let slot = Mutex::new(None);
+    assert_eq!(restore(&slot, Some(1), || true), None);
+    assert_eq!(*held(&slot), Some(1), "an ordinary resize puts it back");
+    // Nothing was taken, and a present made a new one meanwhile.
+    assert_eq!(restore(&slot, None, || true), None);
+    assert_eq!(*held(&slot), Some(1));
+    // One was taken, and the slot is taken again.
+    assert_eq!(restore(&slot, Some(2), || true), Some(2));
+    assert_eq!(*held(&slot), Some(1));
+    // Turned off while it was drained: it goes.
+    *held(&slot) = None;
+    assert_eq!(restore(&slot, Some(3), || false), Some(3));
+    assert_eq!(*held(&slot), None);
 }
 
 /// Live FSR quality / render-size change teardown (`XIAOHU_FSR_SAFE_SWITCH`):
@@ -8092,7 +9215,7 @@ pub(crate) fn before_fsr_switch() -> Option<()> {
             "FSR frame generation: drained GPU, destroyed old context, and cleared stale input copies on quality switch (XIAOHU_FSR_SAFE_SWITCH)"
         );
     }
-    *held(&PRESENTING) = drained;
+    put_back(drained);
     Some(())
 }
 
@@ -8154,11 +9277,27 @@ fn take_for_resize() -> Result<Option<Presenting>, ()> {
     }
     notify_pacer();
     if drained != Drained::Reached {
-        *held(&PRESENTING) = Some(p);
+        let mut slot = held(&PRESENTING);
+        if generated_each() == 0 {
+            // Turned off meanwhile: the next presents wait for its lists.
+            RETAINED_OFF.store(true, Release);
+        }
+        let newer = slot.replace(p);
+        drop(slot);
+        if let Some(newer) = newer {
+            // Made by a present meanwhile. Its lists may still run, so it is
+            // not dropped; the card has not answered for two seconds, and
+            // the one put back is the one whose fence tells when it does.
+            std::mem::forget(newer);
+        }
         return Err(());
     }
     RETAINED_OFF.store(false, Release);
     p.land();
+    // Every list of ours has run, and the title makes its targets again now:
+    // what was kept of the old ones ([`read_by_list`]) goes here and not at a
+    // later present, or the card's memory holds both.
+    p.let_go();
     Ok(Some(p))
 }
 
@@ -8459,8 +9598,9 @@ fn pacer<const MODS: bool>() {
     let ev = wake_event();
     let spacing = fence_spacing_enabled();
     let even_pace = spacing || even_pace_enabled();
-    let use_even_show = even_show_enabled() && !spacing && !midframe_on(host);
-    let obs_fence_ev = if use_even_show { Some(FenceEvent::new()) } else { None };
+    // As the last look at the pictures found it ([`EvenShowPacer::on`]).
+    let mut use_even_show = false;
+    let mut obs_fence_ev: Option<FenceEvent> = None;
     let mut fsr_timer = if crate::perf_flags::fsr_kept_timer() {
         FSR_KEPT_TIMER.get_or_init(FsrKeptTimer::new).as_ref()
     } else {
@@ -8477,6 +9617,11 @@ fn pacer<const MODS: bool>() {
             let mut pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             loop {
                 if let Some(p) = presenting.as_mut() {
+                    use_even_show = p.even_show.on;
+                    if use_even_show && obs_fence_ev.is_none() {
+                        // Kept from then on: a fence may still signal it.
+                        obs_fence_ev = Some(FenceEvent::new());
+                    }
                     p.land();
                     if let Some(gate) = p.copy_spacing {
                         if matches!(gate, CopySpacing::Pending { armed: true, .. }) {
@@ -8922,10 +10067,15 @@ fn pacer<const MODS: bool>() {
         let _swap = held(&SWAP_PRESENT);
         let mut skipped_gen = 0u64;
         let mut arm_after_present: Option<(u32, usize, u64)> = None;
+        // Lists of the title's between the last frame's first picture and this one's.
+        let mut lists_before = 0u32;
+        // Those sent before a picture that goes by its time.
+        let mut lists_ahead = 0u32;
         let to_present = {
             let mut presenting = held(&PRESENTING);
             let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             if let Some(p) = presenting.as_mut() {
+                use_even_show = p.even_show.on;
                 let (chosen, skipped) = take_due(&mut p.waiting, Instant::now());
                 if skipped > 0 {
                     DROPPED.fetch_add(skipped, Relaxed);
@@ -8950,46 +10100,64 @@ fn pacer<const MODS: bool>() {
                             }
                         }
                     }
-                    if use_even_show
-                        && p.sent > before
-                        && item.each == 1
-                        && matches!(item.shown, Shown::Generated(0) | Shown::Kept)
-                    {
+                    if use_even_show && p.sent > before && p.even_show.each == item.each {
+                        let place = item.place();
+                        if place > 0 {
+                            lists_ahead = MidframePacked::decode(EVEN_SHOW_WORD.load(Relaxed)).lists;
+                        }
+                        let listed = p.even_show.waits_for_own_list(item.batch_id, place);
                         p.even_show.push_pending(EvenShowPending {
                             fence_value: p.sent,
                             sent_at: sent,
                             batch_id: item.batch_id,
                             batch_base: item.batch_base,
                             interval: item.interval,
-                            is_gen: item.shown == Shown::Generated(0),
+                            place,
+                            each: item.each,
                             injected: false,
+                            lists: lists_ahead,
+                            listed,
                         });
-                        if item.shown == Shown::Generated(0) {
+                        if place == 0 {
                             let (prev_lists, new_epoch) =
                                 even_show_harvest_and_count_word(&EVEN_SHOW_WORD);
+                            lists_before = prev_lists as u32;
                             p.even_show.push_list_count(prev_lists);
-                            if host.even_show_host_can_inject()
+                            let targets = if even_show_can_inject(host)
                                 && p.waiting.front().is_some_and(|w| {
-                                    w.batch_id == item.batch_id && w.shown == Shown::Kept
-                                })
-                                && let Some(target_list) = p.even_show.plan_inject_target()
-                            {
-                                p.even_show.armed_epoch = new_epoch;
-                                p.even_show.armed_batch_id = item.batch_id;
-                                let safety_at =
-                                    item.batch_base + p.even_show.safety_delay(item.interval);
-                                if let Some(front) = p.waiting.front_mut() {
-                                    front.at = safety_at;
-                                }
-                                arm_after_present = Some((new_epoch, target_list, item.batch_id));
+                                    w.batch_id == item.batch_id && w.place() == 1
+                                }) {
+                                p.even_show.plan_targets(item.each)
                             } else {
-                                p.even_show.armed_epoch = 0;
-                                p.even_show.armed_batch_id = 0;
+                                None
+                            };
+                            for w in p.waiting.iter_mut().filter(|w| w.batch_id == item.batch_id) {
+                                if targets.is_some() {
+                                    w.at = item.batch_base
+                                        + p.even_show.safety_delay(item.interval, w.place(), w.each);
+                                } else {
+                                    // Queued with the long deadline of an injection
+                                    // that is not coming.
+                                    let most = p.even_show.most_without_list(item.interval, w.place(), w.each);
+                                    w.at = w.at.min(item.batch_base + most);
+                                }
+                            }
+                            if let Some(targets) = targets {
+                                p.even_show.arm(new_epoch, item.batch_id, targets);
+                                arm_after_present = Some((new_epoch, targets[0] as usize, item.batch_id));
+                            } else {
+                                p.even_show.disarm();
                             }
                         } else {
+                            // Shown by its time before its list came: the next one goes
+                            // on waiting for its own.
                             even_show_disarm();
-                            p.even_show.armed_epoch = 0;
-                            p.even_show.armed_batch_id = 0;
+                            let epoch = p.even_show.armed_epoch;
+                            if !p.even_show.waits_for_lists(item.batch_id) {
+                                p.even_show.disarm();
+                            } else if let Some(next) = p.even_show.place_sent(place, item.each) {
+                                let _ = even_show_arm_for_epoch_word(&EVEN_SHOW_WORD, epoch, next as usize);
+                            }
                         }
                     }
                     if spacing && sc.is_some() {
@@ -9018,13 +10186,18 @@ fn pacer<const MODS: bool>() {
                         });
                     }
                     let title_frame = item.pictures.title_frame.load(Relaxed);
+                    let marks = marks_for(&item.pictures, item.shown);
                     sc.map(|sc| {
                         (
                             sc,
                             crate::present_trace::PresentMeta::ngx_fg(
                                 matches!(item.shown, Shown::Generated(_)),
                                 title_frame,
-                            ),
+                            )
+                            .or_tick(item.pictures.tick_qpc.load(Relaxed))
+                            .behind_list(lists_ahead)
+                            .behind_frame(lists_before, || EVEN_SHOW_CALLS.take()),
+                            marks,
                         )
                     })
                 } else {
@@ -9041,8 +10214,12 @@ fn pacer<const MODS: bool>() {
                 "take_due",
             );
         }
-        if let Some((sc, meta)) = to_present {
-            present_swap_chain(host, &sc, meta, None, PresentFrom::Pacer);
+        if let Some((sc, meta, mut marks)) = to_present {
+            let called = Instant::now();
+            present_swap_chain(host, &sc, meta, marks.as_mut(), PresentFrom::Pacer);
+            if use_even_show {
+                EVEN_SHOW_SLOW.pacer_took(called.elapsed());
+            }
         }
         drop(_swap);
         if let Some((epoch, target_list, batch_id)) = arm_after_present
@@ -9053,13 +10230,12 @@ fn pacer<const MODS: bool>() {
             let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             if let Some(p) = presenting.as_mut()
                 && p.even_show.armed_epoch == epoch
-                && p.even_show.armed_batch_id == batch_id
+                && p.even_show.waits_for_lists(batch_id)
             {
-                p.even_show.armed_epoch = 0;
-                p.even_show.armed_batch_id = 0;
+                // (The next one's list is waited for once this one is shown.)
                 if let Some(front) = p.waiting.front_mut()
                     && front.batch_id == batch_id
-                    && front.shown == Shown::Kept
+                    && front.place() == 1
                 {
                     front.at = Instant::now();
                 }
@@ -11490,6 +12666,13 @@ mod even_show_tests {
     use super::*;
     use std::ffi::OsStr;
 
+    impl EvenShowPacer {
+        /// The list of the one picture behind the generated one at 2x.
+        fn plan_inject_target(&self) -> Option<usize> {
+            self.plan_targets(1).map(|targets| targets[0] as usize)
+        }
+    }
+
     fn percentile_us(values: &[u64], pct: f64) -> f64 {
         assert!(!values.is_empty());
         let mut sorted = values.to_vec();
@@ -11730,7 +12913,7 @@ mod even_show_tests {
                 .expect("valid pair");
             v2_pairs.push(pair);
             if f >= 120 {
-                v2_splits.push(pacer.split_bps);
+                v2_splits.push(pacer.splits[0][0].bps);
             }
         }
 
@@ -11803,7 +12986,7 @@ mod even_show_tests {
             }
         }
 
-        assert!(pacer.split_locked, "pacer should engage plateau lock on indivisible cliff");
+        assert!(pacer.splits[0][0].locked, "pacer should engage plateau lock on indivisible cliff");
         let (spread, uneven, _, _) = pacing_metrics(&pairs[100..]);
         assert!(spread < 2.5, "locked 47%/53% plateau spread must be <2.5 ms, got {spread:.2} ms");
         assert!(uneven < 1.0, "locked 47%/53% plateau must have <1% uneven pairs, got {uneven:.1}%");
@@ -11832,8 +13015,11 @@ mod even_show_tests {
         // Slice 1: lists 13..=55 (43 lists) -> still below 100.
         assert_eq!(even_show_claim_split_word(&word, 43), None);
         // Slice 2: lists 56..=115 (60 lists) -> crosses 100 at prefix 45!
-        assert_eq!(even_show_claim_split_word(&word, 60), Some((45, ep1)));
-        // Atomically disarmed to Counting: subsequent slices keep counting without re-firing.
+        assert_eq!(even_show_claim_split_word(&word, 60), Some((45, ep1, 100)));
+        // Atomically disarmed to Counting: the 15 behind it and the subsequent slices
+        // keep counting without re-firing.
+        assert_eq!(even_show_claim_split_word(&word, 15), None);
+        assert_eq!(even_show_claim_split_word(&word, 0), None);
         assert_eq!(even_show_claim_split_word(&word, 92), None);
 
         // Next frame harvests exact total (12 + 43 + 60 + 92 = 207) and opens epoch 2.
@@ -12055,12 +13241,1225 @@ mod even_show_tests {
         assert!(uneven < 2.0, "timer fallback locked at 47% must keep uneven <2%, got {uneven:.1}%");
     }
 
+    /// Card times of 120 title frames in a row, still camera, DLSS 2x, card at its
+    /// limit (22 Dec 2026): from the generated picture done to the title's own, and
+    /// from that to the next generated one, in units of 10 us. The presents between
+    /// them were called every 10.9 ms.
+    const STILL_22DEC: [(u64, u64); 120] = [
+        (714, 1470), (703, 1474), (734, 1481), (725, 1469), (700, 1453), (741, 1452), (736, 1466), (753, 1478),
+        (708, 1457), (735, 1456), (719, 1453), (740, 1451), (715, 1469), (727, 1476), (683, 1475), (729, 1472),
+        (714, 1466), (716, 1457), (707, 1438), (739, 1455), (677, 1460), (724, 1461), (703, 1466), (721, 1468),
+        (699, 1448), (731, 1448), (694, 1450), (737, 1454), (693, 1453), (723, 1457), (693, 1484), (735, 1478),
+        (695, 1452), (721, 1461), (717, 1455), (720, 1461), (700, 1473), (735, 1480), (695, 1489), (691, 1479),
+        (718, 1484), (735, 1456), (848, 1455), (709, 1530), (721, 1449), (709, 1462), (728, 1523), (736, 1477),
+        (693, 1474), (708, 1461), (704, 1454), (717, 1436), (694, 1446), (722, 1451), (713, 1458), (701, 1470),
+        (707, 1450), (726, 1453), (710, 1445), (730, 1447), (699, 1462), (705, 1456), (719, 1467), (726, 1471),
+        (689, 1471), (742, 1450), (701, 1450), (709, 1448), (718, 1444), (749, 1454), (684, 1464), (722, 1482),
+        (705, 1460), (725, 1447), (706, 1440), (731, 1450), (707, 1445), (724, 1447), (697, 1466), (706, 1467),
+        (681, 1447), (741, 1443), (709, 1447), (692, 1449), (713, 1461), (732, 1478), (681, 1473), (711, 1472),
+        (707, 1482), (727, 1450), (714, 1524), (715, 1516), (679, 1464), (759, 1481), (708, 1468), (705, 1479),
+        (723, 1514), (701, 1461), (719, 1457), (733, 1459), (715, 1469), (735, 1471), (713, 1468), (730, 1476),
+        (706, 1462), (736, 1462), (725, 1459), (740, 1454), (719, 1480), (731, 1478), (732, 1480), (698, 1457),
+        (689, 1457), (754, 1464), (703, 1462), (728, 1460), (713, 1470), (735, 1470), (693, 1487), (721, 1492),
+    ];
+
+    /// The same from a drive (19 Dec 2026), its least steady 120 frames: 20.8 to
+    /// 39.6 ms a frame.
+    const DRIVE_19DEC: [(u64, u64); 120] = [
+        (932, 1880), (897, 1467), (1096, 1376), (1085, 1697), (1059, 1258), (927, 1562), (1079, 1442), (1177, 1420),
+        (887, 1640), (1035, 1853), (1101, 1276), (1078, 1273), (1094, 1397), (979, 1401), (1071, 1225), (1074, 1340),
+        (1038, 1372), (944, 1397), (1009, 1286), (1116, 1293), (1052, 1742), (1118, 1302), (1071, 1338), (1095, 1646),
+        (1038, 1612), (912, 1896), (1102, 1266), (1097, 1325), (1063, 1312), (1109, 1325), (1087, 1328), (1115, 1315),
+        (1075, 1329), (1098, 1324), (1149, 1238), (900, 1876), (1026, 2933), (869, 1586), (1170, 1427), (1235, 1541),
+        (1070, 2102), (1102, 1365), (1021, 2172), (824, 1253), (1049, 1723), (964, 1534), (1082, 1710), (1067, 1374),
+        (964, 1460), (1075, 1379), (1030, 1561), (1028, 1310), (1042, 1302), (1085, 1591), (1021, 1398), (1009, 1479),
+        (901, 1603), (942, 1351), (988, 1402), (957, 1316), (1046, 1353), (996, 1414), (939, 1388), (1020, 1696),
+        (967, 1711), (838, 1489), (1037, 1981), (1032, 1308), (1043, 1994), (1039, 1292), (1046, 1346), (850, 2015),
+        (710, 1477), (866, 1496), (861, 1672), (849, 1671), (826, 1593), (871, 1741), (846, 1739), (766, 1503),
+        (809, 1660), (857, 1545), (870, 1828), (771, 1489), (815, 1535), (859, 1561), (840, 1547), (874, 1527),
+        (831, 1481), (848, 1485), (894, 1490), (882, 1505), (857, 1499), (878, 1499), (867, 1635), (731, 1652),
+        (709, 1639), (733, 1507), (886, 1571), (771, 1499), (834, 1488), (887, 1472), (870, 1489), (961, 1410),
+        (851, 1484), (989, 1368), (1012, 1354), (965, 1400), (921, 1420), (891, 1472), (884, 1475), (881, 1471),
+        (911, 1483), (998, 1423), (918, 1494), (929, 1464), (991, 1393), (919, 1458), (1038, 1367), (1138, 1270),
+    ];
+
+    /// Runs recorded frames through the pacer's sums: two frames are under way, the
+    /// title sends its lists up to `pause` percent of them, stops, and goes on `goes_on`
+    /// (from, spread) us after its present until just before the next one. A picture
+    /// whose list is not sent by `deadline` goes behind what was sent by then. Back: the
+    /// pairs as recorded, those of the last pass, and how often the deadline came first.
+    fn replay_recorded(
+        recorded: &[(u64, u64)],
+        pause: usize,
+        goes_on: (u64, u64),
+        deadline: impl Fn(&EvenShowPacer, u64) -> u64,
+    ) -> (Vec<(u64, u64)>, Vec<(u64, u64)>, usize) {
+        let recorded: Vec<_> = recorded.iter().map(|&(a, b)| (a * 10, b * 10)).collect();
+        let mut pacer = EvenShowPacer::new();
+        let mut card = Instant::now();
+        let _ = pacer.record_gpu_completion(card, true, false, false);
+        let first = (recorded[0].0, recorded[0].1, false);
+        let mut under_way = VecDeque::from([first, first]);
+        let mut shown = Vec::new();
+        let mut by_deadline = 0;
+        for f in 0..recorded.len() * 4 {
+            let (before, after) = recorded[f % recorded.len()];
+            let real = before + after;
+            let lists = 200 + f % 3;
+            pacer.push_list_count(lists);
+            pacer.note_gen_queue_depth(real, real);
+            let (lists, gap) = (lists as u64, (lists * pause / 100) as u64);
+            // The card's work in front of a list: what was recorded in front of the
+            // pause, and an even spread on both sides of it.
+            let work = |list: u64| {
+                if list <= gap { before * list / gap } else { before + after * (list - gap) / (lists - gap) }
+            };
+            let next = match pacer.plan_inject_target() {
+                None => (before, after, false),
+                Some(target) => {
+                    let target = target as u64;
+                    let hash = (f as u64).wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 16;
+                    let from = goes_on.0 + hash % goes_on.1;
+                    let to = (real - 500).max(from + 1_000);
+                    let sent_at = if target <= gap { 0 } else { from + (to - from) * (target - gap) / (lists - gap) };
+                    let deadline = deadline(&pacer, real);
+                    // At the next present a picture that waits is shown in any case.
+                    let injected = sent_at <= deadline || deadline >= real;
+                    let list = if injected {
+                        target
+                    } else {
+                        by_deadline += 1;
+                        if deadline < from { gap } else { gap + (lists - gap) * (deadline - from) / (to - from) }
+                    };
+                    (work(list), real - work(list), injected)
+                }
+            };
+            under_way.push_back(next);
+            let (g2r, r2g, injected) = under_way.pop_front().unwrap();
+            card += Duration::from_micros(g2r);
+            let _ = pacer.record_gpu_completion(card, false, injected, false);
+            card += Duration::from_micros(r2g);
+            let _ = pacer.record_gpu_completion(card, true, false, false);
+            shown.push((g2r, r2g));
+        }
+        let last = shown.split_off(shown.len() - recorded.len());
+        (recorded, last, by_deadline)
+    }
+
+    fn deadline_now(pacer: &EvenShowPacer, real_us: u64) -> u64 {
+        pacer.safety_delay(Duration::from_micros(real_us), 1, 1).as_micros() as u64
+    }
+
     #[test]
-    fn even_show_switch_default_off_and_alias() {
-        assert!(!even_show_from_values(None, None));
-        assert!(even_show_from_values(Some(OsStr::new("1")), None));
-        assert!(even_show_from_values(None, Some(OsStr::new("1"))));
-        assert!(!even_show_from_values(Some(OsStr::new("0")), Some(OsStr::new("1"))));
+    fn recorded_frames_come_out_even_wherever_the_title_pauses() {
+        for pause in [30, 45, 60] {
+            for goes_on in [(16_000, 1_000), (16_000, 2_600), (17_000, 2_600)] {
+                let (before, after, by_deadline) = replay_recorded(&STILL_22DEC, pause, goes_on, deadline_now);
+                let (spread, uneven, g2r, r2g) = pacing_metrics(&before);
+                assert!(spread > 7.0 && uneven > 95.0, "recorded: 7.2 / 14.7 ms; {spread:.2} {uneven:.1}");
+                assert!(r2g - g2r > 7.0, "{g2r:.2} {r2g:.2}");
+                let (spread, uneven, g2r, r2g) = pacing_metrics(&after);
+                assert!(spread < 1.5 && uneven < 2.0, "{pause} {goes_on:?}: {spread:.2} {uneven:.1}");
+                assert!((r2g - g2r).abs() < 0.8, "{pause} {goes_on:?}: {g2r:.2} {r2g:.2}");
+                assert_eq!(by_deadline, 0, "{pause} {goes_on:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_time_that_wanders_moves_both_halves() {
+        for pause in [30, 45, 60] {
+            let (before, after, by_deadline) = replay_recorded(&DRIVE_19DEC, pause, (17_000, 2_600), deadline_now);
+            let (spread_before, uneven_before, ..) = pacing_metrics(&before);
+            let (spread, uneven, g2r, r2g) = pacing_metrics(&after);
+            assert!(spread_before > 8.5 && uneven_before > 70.0, "{spread_before:.2} {uneven_before:.1}");
+            // What is left is the frame time's own change, not an alternation.
+            assert!(spread < 5.0 && uneven < 10.0, "{pause}: {spread:.2} {uneven:.1}");
+            assert!((r2g - g2r).abs() < 0.8, "{pause}: {g2r:.2} {r2g:.2}");
+            assert_eq!(by_deadline, 0, "{pause}");
+        }
+    }
+
+    /// With 85 % of a frame as the deadline, as before, the timer overtakes the list
+    /// in the frames whose lists come a little later than on average.
+    #[test]
+    fn a_deadline_at_85_percent_overtakes_the_list() {
+        let old = |pacer: &EvenShowPacer, real_us: u64| {
+            EvenShowPacer::unarmed_us(if pacer.pred_real_us > 0 { pacer.pred_real_us } else { real_us })
+        };
+        for pause in [30, 45, 60] {
+            let (_, after, by_deadline) = replay_recorded(&STILL_22DEC, pause, (16_000, 2_600), old);
+            let (spread, uneven, ..) = pacing_metrics(&after);
+            assert!(by_deadline > 100, "{pause}: {by_deadline}");
+            assert!(spread > 5.0 && uneven > 10.0, "{pause}: {spread:.2} {uneven:.1}");
+        }
+    }
+
+    #[test]
+    fn an_injection_waits_out_a_short_hold_and_gives_up_on_a_long_one() {
+        let lock = std::sync::Arc::new(Mutex::new(1));
+        assert_eq!(held_by(&lock, Instant::now()).as_deref(), Some(&1), "free: taken at the first try");
+        let guard = held(&lock);
+        assert!(held_by(&lock, Instant::now() + Duration::from_micros(200)).is_none());
+        let other = lock.clone();
+        let waits = std::thread::spawn(move || held_by(&other, Instant::now() + Duration::from_secs(20)).is_some());
+        std::thread::sleep(Duration::from_millis(5));
+        drop(guard);
+        assert!(waits.join().unwrap());
+    }
+
+    #[test]
+    fn the_deadline_is_when_the_picture_is_due_on_the_screen() {
+        let frame = Duration::from_micros(22_000);
+        let mut pacer = EvenShowPacer::new();
+        assert_eq!(pacer.safety_delay(frame, 1, 1), Duration::from_micros(18_700));
+        // Behind a queue one frame deep: after the title's next present.
+        pacer.note_gen_queue_depth(22_000, 22_000);
+        assert_eq!(pacer.safety_delay(frame, 1, 1), Duration::from_micros(33_000));
+        // Nearly nothing queued: as before.
+        pacer.note_gen_queue_depth(3_000, 22_000);
+        assert_eq!(pacer.safety_delay(frame, 1, 1), Duration::from_micros(18_700));
+        pacer.note_gen_queue_depth(400_000, 22_000);
+        assert_eq!(pacer.safety_delay(frame, 1, 1), Duration::from_micros(85_000));
+        pacer.reset_controllers();
+        assert_eq!(pacer.safety_delay(frame, 1, 1), Duration::from_micros(18_700));
+    }
+
+    #[test]
+    fn switched_while_running_it_starts_from_nothing_and_lets_the_old_pictures_go() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(60);
+        let mut pacer = EvenShowPacer::new();
+        assert!(!pacer.on);
+        let take = |pacer: &mut EvenShowPacer, on: bool| {
+            // The title's picture of the frame before, timed by the rule that ends.
+            let mut waiting = [later];
+            let changed = pacer.take_up(on, waiting.iter_mut(), now);
+            (changed, waiting[0])
+        };
+        assert_eq!(take(&mut pacer, false), (false, later), "nothing changed, nothing touched");
+        assert_eq!(take(&mut pacer, true), (true, now));
+        assert!(pacer.on);
+        assert_eq!(take(&mut pacer, true), (false, later));
+        // What it measured and what it had armed goes with it; the place found stays.
+        pacer.push_list_count(120);
+        pacer.splits[0][0].bps = 7_000;
+        pacer.arm(9, 1, [60; EVEN_SHOW_PLACES]);
+        pacer.push_pending(EvenShowPending {
+            fence_value: 4,
+            sent_at: now,
+            batch_id: 1,
+            batch_base: now,
+            interval: Duration::from_millis(22),
+            place: 0,
+            each: 1,
+            injected: false,
+            lists: 0,
+            listed: false,
+        });
+        assert_eq!(take(&mut pacer, false), (true, now));
+        assert!(!pacer.on);
+        assert_eq!((pacer.pending.len(), pacer.armed_epoch, pacer.list_len, pacer.splits[0][0].bps), (0, 0, 0, 7_000));
+        // A reset (a resize, a frame that steps aside) leaves the choice alone.
+        assert_eq!(take(&mut pacer, true), (true, now));
+        pacer.reset();
+        assert!(pacer.on);
+        // From 2x to 3x and back, asked for all the time: off at 3x, so that the
+        // pictures there keep the times they have without it.
+        assert_eq!(take(&mut pacer, even_show_times(2, false)), (true, now));
+        assert!(!pacer.on);
+        assert_eq!(take(&mut pacer, even_show_times(3, false)), (false, later));
+        assert_eq!(take(&mut pacer, even_show_times(1, false)), (true, now));
+        assert!(pacer.on);
+        assert!((1..=5).all(|each| even_show_times(each, true)) && !even_show_times(0, true));
+    }
+
+    #[test]
+    fn what_is_left_of_an_older_frame_goes_ahead_of_the_next_ones() {
+        let now = Instant::now();
+        let later = now + Duration::from_millis(11);
+        let earlier = now - Duration::from_millis(1);
+        let mut waiting = [later, earlier, later];
+        flush_older(waiting.iter_mut(), now);
+        assert_eq!(waiting, [now, earlier, now], "one that was due already keeps its place");
+    }
+
+    #[test]
+    fn the_card_says_when_the_other_pictures_are_due() {
+        let sent = Instant::now();
+        let ms = Duration::from_millis;
+        let done = sent + ms(9);
+        // A 4x frame of 24 ms, one picture left of the frame before it, one of the frame
+        // already due.
+        let mut waiting = [
+            (4, 3, sent + ms(30)),
+            (5, 1, sent + ms(8)),
+            (5, 2, sent + ms(30)),
+            (5, 3, sent + ms(10)),
+        ];
+        retime_batch(waiting.iter_mut().map(|(batch, place, at)| (*batch, *place, at)), 5, done, ms(6));
+        assert_eq!(waiting.map(|w| w.2), [sent + ms(30), sent + ms(8), done + ms(12), done + ms(18)]);
+    }
+
+    /// A cap of 30, the first picture done after 8.6 ms: little queued at every factor.
+    #[test]
+    fn under_a_cap_the_pictures_lie_between_the_first_and_the_next_present() {
+        let us = Duration::from_micros;
+        let (frame, first) = (us(33_300), us(8_600));
+        let mut pacer = EvenShowPacer::new();
+        pacer.push_real_interval(33_300);
+        for _ in 0..EVEN_SHOW_DEEP_HYST {
+            pacer.note_gen_queue_depth(8_600, 33_300);
+        }
+        assert!(!pacer.deep_queue);
+        assert_eq!(pacer.step_from_first(frame, first, 1, false), us(16_650), "2x: half a frame");
+        assert_eq!(pacer.most_without_list(frame, 1, 1), us(28_305), "2x: 85 % of it");
+        for each in 2..=EVEN_SHOW_PLACES as u32 {
+            for place in 1..=each {
+                assert!(pacer.most_without_list(frame, place, each) > first, "{each} {place}");
+            }
+            let step = pacer.step_from_first(frame, first, each, false);
+            assert!(step * 10 > frame / (each + 1) * 8, "{each}: {step:?}");
+            assert!(first + step * each < frame, "{each}: {step:?}");
+            // Behind lists the last is due after the title's next present.
+            assert_eq!(pacer.step_from_first(frame, first, each, true), frame / (each + 1));
+        }
+    }
+
+    #[test]
+    fn presents_that_wait_end_the_injections_for_a_while() {
+        let slow = SlowPresents::new();
+        let (quick, long) = (Duration::from_micros(200), Duration::from_millis(8));
+        assert!(!slow.rests(0));
+        // Two long ones between quick ones, one a frame: nothing.
+        for frame in (1..=30).step_by(3) {
+            assert!(!slow.took(long, frame, 0) && !slow.took(long, frame + 1, 0) && !slow.took(quick, frame + 2, 0));
+        }
+        assert!(!slow.rests(10));
+        assert!(!slow.took(long, 31, 100) && !slow.took(long, 32, 100) && slow.took(long, 33, 100));
+        assert!(slow.rests(100) && slow.rests(100 + SlowPresents::REST_US - 1));
+        assert!(!slow.rests(100 + SlowPresents::REST_US));
+        // Afterwards it takes three again.
+        assert!(!slow.took(long, 34, 100 + SlowPresents::REST_US));
+    }
+
+    /// The pictures of a 4x frame together may take what the one of 2x may.
+    #[test]
+    fn a_quick_picture_does_not_hide_the_ones_of_its_frame_that_wait() {
+        let slow = SlowPresents::new();
+        let took = |frame, times: [u64; 3]| times.map(|us| slow.took(Duration::from_micros(us), frame, 0));
+        for frame in 1..=10 {
+            assert_eq!(took(frame, [1_000, 1_000, 1_000]), [false; 3]);
+        }
+        assert_eq!(took(11, [3_000, 200, 3_000]), [false; 3]);
+        assert_eq!(took(12, [3_000, 200, 3_000]), [false; 3]);
+        assert_eq!(took(13, [3_000, 200, 3_000]), [false, false, true]);
+        assert!(slow.rests(0));
+    }
+
+    /// A composed window: the pacer's own presents say so, and nothing is injected.
+    #[test]
+    fn nothing_is_injected_while_the_pacers_presents_wait() {
+        let slow = SlowPresents::new();
+        let (quick, long) = (Duration::from_micros(300), Duration::from_millis(8));
+        for _ in 0..10 {
+            slow.pacer_took(long);
+            slow.pacer_took(long);
+            slow.pacer_took(quick);
+        }
+        assert!(!slow.rests(0), "single ones between quick ones say nothing");
+        for _ in 0..3 {
+            slow.pacer_took(long);
+        }
+        assert!(slow.rests(0) && slow.rests(u64::MAX), "however long it lasts");
+        for _ in 0..SlowPresents::QUICK_ROW - 1 {
+            slow.pacer_took(quick);
+        }
+        assert!(slow.rests(0));
+        slow.pacer_took(quick);
+        assert!(!slow.rests(0), "back as soon as the screen shows the window directly");
+    }
+
+    /// Recorded frames shown as `each + 1` pictures: the title sends `pause` percent of its
+    /// lists in the first 11 ms after its present, stops to 16 ms and sends the rest until
+    /// just before the next one; the card's work is spread as in [`replay_recorded`].
+    /// `lists`: each picture goes behind its list, else at its share of the title's frame
+    /// time, as without the switch. Back: the times between the pictures of the last pass.
+    fn replay_shown(recorded: &[(u64, u64)], each: u32, pause: u64, lists: bool) -> Vec<Vec<u64>> {
+        let mut pacer = EvenShowPacer::new();
+        pacer.each = each;
+        let mut card = Instant::now();
+        let _ = pacer.record_gpu_completion(card, true, false, false);
+        let mut under_way: VecDeque<(Vec<u64>, u64, bool)> = VecDeque::new();
+        let mut shown = Vec::new();
+        for f in 0..recorded.len() * 5 {
+            let (before, after) = recorded[f % recorded.len()];
+            let (before, after) = (before * 10, after * 10);
+            let real = before + after;
+            let count = 200 + f as u64 % 3;
+            pacer.push_list_count(count as usize);
+            pacer.note_gen_queue_depth(real, real);
+            let gap = count * pause / 100;
+            let work = |list: u64| {
+                if list <= gap { before * list / gap } else { before + after * (list - gap) / (count - gap) }
+            };
+            let goes_on = 16_000;
+            let until = (real - 500).max(goes_on + 1_000);
+            let sent_by = |at: u64| {
+                if at < 11_000 {
+                    gap * at / 11_000
+                } else {
+                    gap + (count - gap) * (at.clamp(goes_on, until) - goes_on) / (until - goes_on)
+                }
+            };
+            let targets = if lists { pacer.plan_targets(each) } else { None };
+            let places = (1..=each).map(|place| match targets {
+                Some(targets) => work(u64::from(targets[place as usize - 1])),
+                None => work(sent_by(real * u64::from(place) / u64::from(each + 1))),
+            });
+            under_way.push_back((places.collect(), real, targets.is_some()));
+            if under_way.len() < 3 {
+                continue;
+            }
+            let (places, real, injected) = under_way.pop_front().unwrap();
+            for (i, &at) in places.iter().enumerate() {
+                let (now, place) = (card + Duration::from_micros(at), i as u32 + 1);
+                if place < each {
+                    pacer.record_between(now, place, injected, false);
+                } else {
+                    let _ = pacer.record_gpu_completion(now, false, injected, false);
+                }
+            }
+            card += Duration::from_micros(real);
+            let _ = pacer.record_gpu_completion(card, true, false, false);
+            let ends = places.iter().copied().chain([real]);
+            let starts = [0].into_iter().chain(places.iter().copied());
+            shown.push(ends.zip(starts).map(|(end, start)| end.saturating_sub(start)).collect());
+        }
+        shown.split_off(shown.len() - recorded.len())
+    }
+
+    /// The median of each of the times between a frame's pictures, in ms, and the percent of
+    /// the frames whose shortest is under 0.75 of the longest.
+    fn shown_metrics(frames: &[Vec<u64>]) -> (Vec<f64>, f64) {
+        let medians = (0..frames[0].len())
+            .map(|i| percentile_us(&frames.iter().map(|f| f[i]).collect::<Vec<_>>(), 50.0) / 1000.0)
+            .collect();
+        let uneven = frames.iter().filter(|f| f.iter().min().unwrap() * 4 < f.iter().max().unwrap() * 3).count();
+        (medians, 100.0 * uneven as f64 / frames.len() as f64)
+    }
+
+    /// What a player at 3x and 4x sees without the switch, and with it.
+    #[test]
+    fn recorded_frames_come_out_even_at_every_factor() {
+        for each in [1, 2, 3, 5] {
+            for pause in [30, 45, 60] {
+                let (today, uneven) = shown_metrics(&replay_shown(&STILL_22DEC, each, pause, false));
+                assert!(uneven > 95.0, "{each} {pause}: {today:?}");
+                let (gaps, uneven) = shown_metrics(&replay_shown(&STILL_22DEC, each, pause, true));
+                assert!(uneven < 5.0, "{each} {pause}: {gaps:?} {uneven:.1}");
+                let share = 21.9 / f64::from(each + 1);
+                assert!(gaps.iter().all(|gap| (gap / share - 1.0).abs() < 0.15), "{each} {pause}: {gaps:?}");
+            }
+        }
+        // 3x today: two pictures within 7 ms, then nothing for 14; 4x: the third and the
+        // fourth 1 ms apart.
+        let (today, _) = shown_metrics(&replay_shown(&STILL_22DEC, 2, 45, false));
+        assert!(today[1] < 3.5 && today[2] > 13.0, "{today:?}");
+        let (today, _) = shown_metrics(&replay_shown(&STILL_22DEC, 3, 45, false));
+        assert!(today[2] < 2.0 && today[3] > 12.0, "{today:?}");
+        // A frame time that wanders is what is left.
+        for each in [2, 3] {
+            let (_, before) = shown_metrics(&replay_shown(&DRIVE_19DEC, each, 45, false));
+            let (gaps, after) = shown_metrics(&replay_shown(&DRIVE_19DEC, each, 45, true));
+            assert!(before > 95.0 && after < 30.0, "{each}: {gaps:?} {before:.1} {after:.1}");
+        }
+    }
+
+    #[test]
+    fn the_lists_of_a_frames_pictures_are_claimed_one_after_the_other() {
+        let mut pacer = deep_pacer(22_000);
+        let targets = pacer.plan_targets(3).expect("200 lists are enough for 4x");
+        assert_eq!(targets, [50, 100, 150, 0, 0]);
+        assert_eq!(pacer.plan_targets(0), None);
+        assert_eq!(pacer.plan_targets(EVEN_SHOW_PLACES as u32 + 1), None);
+        // Places found on top of each other still go behind lists of their own.
+        for split in &mut pacer.splits[2][..3] {
+            split.bps = 5_000;
+        }
+        assert_eq!(pacer.plan_targets(3), Some([100, 101, 102, 0, 0]));
+
+        // One submission of all 200 lists, as the host goes through it.
+        let word = AtomicU64::new(0);
+        let (_, epoch) = even_show_harvest_and_count_word(&word);
+        pacer.each = 3;
+        pacer.arm(epoch, 7, targets);
+        assert_eq!(even_show_arm_for_epoch_word(&word, epoch, targets[0] as usize), EvenShowArm::Armed);
+        let (mut rest, mut sent) = (200, Vec::new());
+        while let Some((split, at, target)) = even_show_claim_split_word(&word, rest) {
+            assert_eq!(at, epoch);
+            assert_eq!(target, pacer.armed_targets[pacer.armed_place as usize - 1]);
+            rest -= split;
+            sent.push(200 - rest);
+            if let Some(next) = pacer.place_sent(pacer.armed_place, 3) {
+                assert_eq!(even_show_arm_for_epoch_word(&word, epoch, next as usize), EvenShowArm::Armed);
+            }
+        }
+        assert_eq!((sent, rest), (vec![50, 100, 150], 50));
+        assert!(!pacer.waits_for_lists(7));
+        assert_eq!(even_show_harvest_and_count_word(&word).0, 200, "every list is counted once");
+    }
+
+    #[test]
+    fn the_lists_are_told_apart_by_submission() {
+        let calls = ListsByCall::new();
+        for lists in [25, 31] {
+            calls.submission();
+            calls.sent(lists);
+        }
+        calls.sent(4);
+        for _ in 0..20 {
+            calls.submission();
+            calls.sent(1);
+        }
+        let taken = calls.take();
+        assert_eq!(taken[..3], [25, 35, 1]);
+        assert_eq!(taken[crate::present_trace::CALLS - 1], 11, "the last place has the rest");
+        assert_eq!(calls.take(), [0; crate::present_trace::CALLS]);
+    }
+
+    /// 48 title frames in a row while walking, with the switch (24 Dec 2026), in units of
+    /// 10 us: from the generated picture done to the title's own, from that to the next
+    /// generated one, and how long after it was sent the generated one was done. From the
+    /// tenth to the thirtieth the frame time was not steady, the pictures were left to a
+    /// timer, and the card showed 2 to 8 ms and then 14 to 29.
+    const WALK_24DEC: [(u64, u64, u64); 48] = [
+        (1154, 1056, 966), (1090, 1239, 1082), (1480, 1254, 899), (966, 1212, 636), (1023, 1180, 1365),
+        (1227, 1233, 1262), (1270, 1295, 1013), (979, 1154, 674), (950, 1276, 1403), (1188, 1543, 1290),
+        (1594, 1674, 1151), (1602, 2461, 1087), (437, 2420, 1093), (1013, 1463, 1065), (723, 1386, 1218),
+        (1024, 2094, 1138), (198, 2298, 1240), (917, 1293, 1018), (231, 2683, 1179), (372, 2871, 966),
+        (347, 2098, 1325), (810, 1440, 1314), (754, 1568, 1115), (828, 1377, 1146), (784, 1494, 1121),
+        (825, 1524, 1116), (784, 1605, 1105), (798, 1612, 1127), (784, 1421, 1152), (1169, 1199, 1181),
+        (1418, 1226, 1089), (1019, 1348, 1143), (862, 1208, 1394), (1076, 1142, 1100), (1003, 1212, 1388),
+        (1120, 1120, 1818), (1311, 973, 1795), (1278, 969, 1373), (1238, 991, 1461), (1409, 928, 1033),
+        (853, 1442, 1368), (1444, 929, 1190), (1292, 1134, 893), (769, 1651, 1230), (1082, 1219, 1158),
+        (1943, 259, 675), (999, 2018, 1040), (1569, 1111, 587),
+    ];
+
+    #[test]
+    fn a_frame_time_that_is_not_steady_does_not_end_the_injections() {
+        let mut pacer = EvenShowPacer::new();
+        let mut card = Instant::now();
+        let _ = pacer.record_gpu_completion(card, true, false, false);
+        let (mut planned, mut steady, mut frames) = (0, 0, 0);
+        for (i, &(g2r, r2g, depth)) in WALK_24DEC.iter().enumerate() {
+            pacer.push_list_count(199);
+            pacer.note_gen_queue_depth(depth * 10, 23_000);
+            card += Duration::from_micros(g2r * 10);
+            let _ = pacer.record_gpu_completion(card, false, false, false);
+            card += Duration::from_micros(r2g * 10);
+            let _ = pacer.record_gpu_completion(card, true, false, false);
+            if i >= EVEN_SHOW_MIN_SAMPLES {
+                frames += 1;
+                planned += usize::from(pacer.plan_inject_target().is_some());
+                steady += usize::from(pacer.is_window_stable());
+            }
+        }
+        assert_eq!(planned, frames, "each picture has its list");
+        assert!(steady < 30, "the rule before let {} of {frames} go", frames - steady);
+    }
+
+    /// The first 40 frames of that walk whose picture the timer showed before its list came,
+    /// unevenly: the frame time expected, how long after it was sent the generated picture
+    /// of the frame before was done, and this one's, and the title's next present, in units
+    /// of 10 us. The lists in question came at 84 % of the time to the next present.
+    const OVERTAKEN_24DEC: [(u64, u64, u64, u64); 40] = [
+        (2063, 1041, 1376, 2828), (2068, 736, 1325, 2264), (2026, 1657, 2173, 3536), (2050, 1144, 773, 2592),
+        (2055, 1027, 1486, 2439), (1978, 634, 1165, 2187), (1714, 650, 961, 1914), (1695, 727, 832, 1837),
+        (1599, 781, 977, 1965), (1934, 1447, 2086, 3018), (2014, 917, 1335, 2292), (2139, 627, 1016, 2334),
+        (2195, 707, 1143, 2515), (2139, 1077, 1125, 2497), (2137, 709, 1117, 2126), (2266, 1660, 2257, 2403),
+        (2241, 674, 1403, 2339), (2329, 1151, 1087, 4057), (2284, 1033, 1368, 2474), (2284, 893, 1230, 2492),
+        (2284, 675, 1040, 3470), (2301, 742, 1018, 2413), (2402, 874, 1049, 2747), (2336, 828, 1040, 2533),
+        (2311, 930, 1316, 2575), (2413, 1128, 889, 2484), (2106, 717, 1226, 2169), (2163, 792, 1036, 2817),
+        (2156, 935, 1283, 2330), (2162, 801, 1207, 2104), (2107, 1290, 1403, 3190), (2111, 1104, 1608, 3892),
+        (2319, 1079, 1037, 3202), (2319, 1186, 1153, 3183), (2367, 1031, 1066, 3068), (2083, 802, 1167, 2081),
+        (2094, 833, 1371, 2178), (2086, 693, 1066, 2118), (2111, 1046, 1463, 2332), (2119, 710, 1235, 2147),
+    ];
+
+    #[test]
+    fn a_time_counted_from_the_cards_own_waits_for_the_list() {
+        let (mut before, mut now) = (0, 0);
+        for (real, last_depth, depth, next) in OVERTAKEN_24DEC.map(|(a, b, c, d)| (a * 10, b * 10, c * 10, d * 10)) {
+            let list_at = Duration::from_micros(next * 84 / 100);
+            let frame = Duration::from_micros(real);
+            let mut pacer = EvenShowPacer::new();
+            pacer.note_gen_queue_depth(last_depth, real);
+            before += u32::from(pacer.safety_delay(frame, 1, 1) < list_at);
+            let sent = Instant::now();
+            let mut waiting = [(1, 1, sent + Duration::from_millis(80))];
+            retime_batch(
+                waiting.iter_mut().map(|(batch, place, at)| (*batch, *place, at)),
+                1,
+                sent + Duration::from_micros(depth),
+                pacer.step_from_first(frame, Duration::from_micros(depth), 1, true),
+            );
+            now += u32::from(waiting[0].2 < sent + list_at);
+        }
+        assert!(before >= 25, "{before}");
+        assert!(now <= 12, "{now}");
+    }
+
+    /// A cap of 40 fps, the generated picture done after 8.6 ms: deep by its share of the
+    /// frame, but the lists are sent, and done, long before the picture is due.
+    #[test]
+    fn under_a_cap_the_lists_are_let_go_after_some_frames_and_stay_so() {
+        let mut pacer = deep_pacer(25_000);
+        for _ in 0..3 {
+            pacer.note_gen_queue_depth(8_600, 25_000);
+        }
+        assert!(pacer.plan_inject_target().is_some());
+        for _ in 0..EVEN_SHOW_EARLY_ROW {
+            assert!(pacer.plan_inject_target().is_some());
+            pacer.note_injected(1, 1_400, 4_000);
+        }
+        for _ in 0..200 {
+            assert_eq!(pacer.plan_inject_target(), None);
+            pacer.note_gen_queue_depth(8_600, 25_000);
+        }
+        // At its limit again.
+        for _ in 0..EVEN_SHOW_DEEP_HYST {
+            pacer.note_gen_queue_depth(24_000, 25_000);
+        }
+        assert!(pacer.plan_inject_target().is_some());
+        // Neither a queue that is deep nor a picture in its place says so.
+        for _ in 0..50 {
+            pacer.note_injected(1, 12_000, 4_000);
+            pacer.note_injected(1, 1_400, 12_000);
+        }
+        assert!(pacer.plan_inject_target().is_some());
+    }
+
+    /// Walking at the card's limit now and then finds the card idle for some frames.
+    #[test]
+    fn a_few_early_pictures_at_the_limit_cost_neither_the_lists_nor_the_place() {
+        let mut pacer = deep_pacer(20_600);
+        pacer.splits[0][0].bps = 6_110;
+        for _ in 0..4 {
+            pacer.note_injected(1, 1_400, 4_000);
+        }
+        assert_eq!(pacer.plan_inject_target(), Some(122));
+        // Let go all the same: back at the depth of a walk, and where it was.
+        pacer.note_gen_queue_depth(11_000, 20_600);
+        for _ in 0..EVEN_SHOW_EARLY_ROW {
+            pacer.note_injected(1, 1_400, 4_000);
+        }
+        assert_eq!(pacer.plan_inject_target(), None);
+        for _ in 0..EVEN_SHOW_DEEP_HYST {
+            pacer.note_gen_queue_depth(11_000, 20_600);
+        }
+        assert_eq!(pacer.plan_inject_target(), Some(122));
+        // One frame of 6x has five pictures: not five frames.
+        let mut pacer = deep_pacer(22_000);
+        pacer.each = 5;
+        for place in 1..=5 {
+            pacer.note_injected(place, 1_000, 600);
+        }
+        assert!(pacer.plan_targets(5).is_some());
+    }
+
+    #[test]
+    fn a_menu_costs_the_measurements_and_not_the_place() {
+        let mut pacer = deep_pacer(22_000);
+        pacer.splits[0][0].bps = 6_180;
+        pacer.splits[1][1].bps = 7_100;
+        pacer.splits[0][0].locked = true;
+        pacer.reset();
+        assert_eq!(pacer.plan_inject_target(), None, "nothing is known of the scene");
+        assert!(!pacer.is_locked());
+        for _ in 0..EVEN_SHOW_MIN_LIST_SAMPLES {
+            pacer.push_list_count(200);
+            pacer.push_real_interval(22_000);
+            pacer.note_gen_queue_depth(22_000, 22_000);
+        }
+        assert_eq!(pacer.plan_inject_target(), Some(124), "five frames later, where it was");
+        assert_eq!(pacer.plan_targets(2).map(|t| t[1]), Some(142));
+    }
+
+    /// Little queued at 4x (a processor at its limit): the pictures count from when the card
+    /// has the first one, not from the title's present.
+    #[test]
+    fn with_little_queued_the_last_depth_stands_in_until_the_card_says() {
+        let mut pacer = EvenShowPacer::new();
+        let step = Duration::from_micros(4_000);
+        assert_eq!(pacer.shallow_delay(step, 3), step * 3, "nothing known: as without the switch");
+        pacer.push_real_interval(16_000);
+        pacer.note_gen_queue_depth(3_000, 16_000);
+        assert_eq!(pacer.shallow_delay(step, 1), Duration::from_micros(7_000));
+        pacer.note_gen_queue_depth(16_000, 16_000);
+        assert_eq!(pacer.shallow_delay(step, 1), Duration::from_micros(8_800));
+    }
+
+    /// A stable window of `real_us` frames behind a deep queue, 200 lists each.
+    fn deep_pacer(real_us: u64) -> EvenShowPacer {
+        let mut pacer = EvenShowPacer::new();
+        for _ in 0..EVEN_SHOW_WINDOW {
+            pacer.push_real_interval(real_us);
+            pacer.push_list_count(200);
+            pacer.note_gen_queue_depth(real_us, real_us);
+        }
+        assert!(pacer.plan_inject_target().is_some());
+        pacer
+    }
+
+    #[test]
+    fn behind_a_deep_queue_without_injection_the_timer_keeps_out() {
+        let frame = Duration::from_micros(22_000);
+        let mut pacer = deep_pacer(22_000);
+        assert!(pacer.schedule_kept(1, frame, frame).is_none(), "the time it has without the switch");
+        let mut t = Instant::now();
+        let _ = pacer.record_gpu_completion(t, true, false, false);
+        for _ in 0..60 {
+            t += Duration::from_micros(7_200);
+            let _ = pacer.record_gpu_completion(t, false, false, false);
+            t += Duration::from_micros(14_800);
+            let _ = pacer.record_gpu_completion(t, true, false, false);
+        }
+        assert_eq!(pacer.bias_us, 0, "nothing wound up for when the queue is shallow");
+        for _ in 0..3 {
+            pacer.note_gen_queue_depth(2_000, 22_000);
+        }
+        assert!(pacer.schedule_kept(1, frame, frame).is_some());
+    }
+
+    #[test]
+    fn a_picture_whose_list_never_came_costs_the_list_counts_and_not_the_split() {
+        let mut pacer = deep_pacer(22_000);
+        pacer.splits[0][0].bps = 7_400;
+        let mut t = Instant::now();
+        let _ = pacer.record_gpu_completion(t, true, false, false);
+        t += Duration::from_micros(21_800);
+        let _ = pacer.record_gpu_completion(t, false, false, false);
+        t += Duration::from_micros(200);
+        assert!(pacer.record_gpu_completion(t, true, false, false).is_none());
+        assert_eq!(pacer.plan_inject_target(), None, "no list is picked from the old counts");
+        for _ in 0..EVEN_SHOW_MIN_LIST_SAMPLES {
+            pacer.push_list_count(100);
+        }
+        assert_eq!(pacer.plan_inject_target(), Some(74));
+    }
+
+    /// A 30 fps cap taken on after a stretch at the card's limit: the generated
+    /// picture is done after 8.6 ms, which is neither deep nor shallow, and every
+    /// list of the title is sent before the picture is due.
+    #[test]
+    fn under_a_cap_the_timer_takes_over_from_lists_that_all_come_early() {
+        let mut pacer = deep_pacer(33_300);
+        let mut t = Instant::now();
+        let _ = pacer.record_gpu_completion(t, true, false, false);
+        let mut frames = 0;
+        while pacer.plan_inject_target().is_some() {
+            frames += 1;
+            assert!(frames < 200, "stuck at list {:?}", pacer.plan_inject_target());
+            pacer.note_gen_queue_depth(8_600, 33_300);
+            t += Duration::from_micros(10_400);
+            let _ = pacer.record_gpu_completion(t, false, true, false);
+            t += Duration::from_micros(22_900);
+            let _ = pacer.record_gpu_completion(t, true, false, false);
+        }
+        pacer.note_gen_queue_depth(8_600, 33_300);
+        assert!(pacer.plan_inject_target().is_none());
+        let frame = Duration::from_micros(33_300);
+        assert!(pacer.schedule_kept(1, frame, frame).is_some());
+    }
+
+    /// 120 title frames in a row at a cap of 30, card 70 % busy, 2x with the switch
+    /// (24 Dec 2026), in units of 10 us: from one generated picture sent to the next, from
+    /// sent to done, from that to the title's own picture done, and the title's lists. The
+    /// title's picture was sent 16.7 ms after the generated one was done, as it should be;
+    /// the title had sent all of its lists within 11 ms of its present, and the picture was
+    /// done behind the last of them.
+    const CAP30_24DEC: [(u64, u64, u64, u64); 120] = [
+        (3284, 201, 2035, 202), (3364, 161, 2203, 208), (3322, 159, 2074, 205), (3316, 209, 2169, 206),
+        (3356, 163, 2060, 204), (3346, 161, 2170, 205), (3320, 162, 2065, 205), (3335, 221, 2163, 207),
+        (3339, 161, 2069, 208), (3314, 161, 2199, 208), (3363, 221, 2007, 205), (3355, 161, 2168, 203),
+        (3309, 176, 2029, 204), (3361, 160, 2188, 206), (3290, 164, 2067, 205), (3377, 159, 2029, 210),
+        (3310, 158, 2263, 206), (3339, 164, 2038, 205), (3294, 162, 2242, 205), (3371, 159, 2017, 207),
+        (3329, 162, 2233, 207), (3326, 171, 2026, 207), (3320, 156, 2218, 206), (3355, 162, 2076, 207),
+        (3318, 171, 2073, 206), (3328, 161, 2192, 207), (3356, 163, 2051, 204), (3313, 162, 2406, 208),
+        (3356, 163, 2046, 206), (3335, 167, 2084, 206), (3337, 164, 2066, 205), (3327, 164, 2203, 209),
+        (3316, 161, 2130, 208), (3335, 163, 2044, 207), (3326, 180, 2213, 207), (3349, 155, 2002, 205),
+        (3323, 182, 2512, 206), (3331, 163, 2041, 206), (3319, 175, 2208, 207), (3369, 164, 2026, 202),
+        (3318, 163, 2224, 208), (3357, 161, 2076, 207), (3305, 167, 2123, 206), (3370, 164, 2068, 205),
+        (3300, 197, 2284, 206), (3322, 163, 2054, 206), (3352, 162, 2266, 208), (3333, 163, 2074, 205),
+        (3301, 171, 2625, 207), (3350, 160, 2048, 205), (3338, 160, 2248, 206), (3321, 162, 2027, 203),
+        (3330, 160, 2221, 206), (3353, 186, 2046, 205), (3346, 182, 2264, 207), (3323, 163, 2040, 204),
+        (3345, 160, 2667, 207), (3299, 162, 2034, 208), (3373, 161, 2162, 207), (3334, 162, 2070, 207),
+        (3318, 161, 2247, 208), (3356, 163, 2059, 205), (3317, 159, 2534, 209), (3326, 170, 2059, 205),
+        (3351, 162, 2239, 208), (3317, 189, 2008, 206), (3343, 218, 2151, 207), (3317, 162, 2043, 204),
+        (3321, 158, 2065, 207), (3337, 188, 2186, 208), (3323, 167, 2057, 205), (3366, 162, 2200, 207),
+        (3327, 165, 2050, 201), (3355, 162, 2051, 208), (3314, 167, 2093, 206), (3344, 165, 2061, 206),
+        (3307, 171, 2097, 203), (3317, 164, 2060, 206), (3366, 161, 2241, 210), (3311, 159, 2027, 207),
+        (3360, 175, 2167, 205), (3333, 164, 2059, 202), (3326, 164, 2220, 208), (3328, 163, 2016, 205),
+        (3325, 161, 2212, 206), (3337, 260, 1972, 205), (3357, 161, 2230, 207), (3331, 166, 2021, 208),
+        (3323, 160, 2222, 207), (3326, 207, 2005, 206), (3359, 183, 2222, 206), (3308, 185, 2013, 204),
+        (3329, 159, 2255, 206), (3350, 165, 2071, 205), (3340, 162, 2253, 208), (3326, 188, 1989, 205),
+        (3322, 191, 2192, 207), (3328, 189, 2035, 204), (3342, 162, 2184, 208), (3343, 189, 2029, 205),
+        (3324, 167, 2405, 208), (3324, 164, 2056, 207), (3354, 175, 2191, 208), (3317, 185, 2003, 204),
+        (3342, 165, 2209, 207), (3354, 203, 1989, 206), (3320, 224, 2146, 206), (3327, 169, 2041, 206),
+        (3320, 200, 2207, 205), (3355, 161, 2072, 205), (3332, 161, 2224, 206), (3291, 162, 2049, 203),
+        (3354, 213, 2100, 209), (3352, 193, 1989, 206), (3323, 189, 2236, 206), (3321, 165, 2060, 208),
+        (3358, 263, 2144, 206), (3315, 162, 2034, 204), (3344, 163, 2054, 202), (3325, 161, 2150, 208),
+    ];
+
+    /// The part of the card's work for a frame in front of a list, by the part of the lists:
+    /// the three pictures of that run that went behind list 88 of 175 were done after 39 % of
+    /// it, and at the card's limit the place in the middle of the work was at 61 %.
+    fn work_before(list: u64, lists: u64) -> f64 {
+        let x = list as f64 / lists as f64;
+        if x < 0.5 {
+            x / 0.5 * 0.39
+        } else if x < 0.61 {
+            0.39 + (x - 0.5) / 0.11 * 0.12
+        } else {
+            0.51 + (x - 0.61) / 0.39 * 0.49
+        }
+    }
+
+    /// Those frames shown as `each + 1` pictures by the pacer, `faster` times as fast (2: a cap
+    /// of 60) and with `load` percent of the card's work. Back: the times between the pictures.
+    fn replay_capped(pacer: &mut EvenShowPacer, each: u32, faster: u64, load: u64) -> Vec<Vec<u64>> {
+        pacer.each = each;
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        let mut waiting = VecDeque::new();
+        let (mut present, mut fence) = (0, 0);
+        let mut shown: Vec<Vec<u64>> = Vec::new();
+        let mut last = 0;
+        for (batch_id, &(interval, depth, work, lists)) in (0u64..).zip(CAP30_24DEC.iter().cycle().take(480)) {
+            let (interval, depth) = (interval * 10 / faster, depth * 10 / faster);
+            let work = (work * 10 * load / 100 / faster) as f64;
+            let targets = pacer.plan_targets(each);
+            let mut done = |pacer: &mut EvenShowPacer, sent: u64, done: u64, place, injected, lists: u64, listed| {
+                fence += 1;
+                pacer.push_pending(EvenShowPending {
+                    fence_value: fence,
+                    sent_at: at(sent),
+                    batch_id,
+                    batch_base: at(present),
+                    interval: Duration::from_micros(interval),
+                    place,
+                    each,
+                    injected,
+                    lists: lists as u32,
+                    listed,
+                });
+                pacer.drain_completed_at(fence, at(done), &mut waiting, true, true);
+            };
+            let first = present + depth;
+            if let Some(frame) = shown.last_mut() {
+                frame.push(first - last);
+            }
+            done(pacer, present, first, 0, false, 0, false);
+            last = first;
+            let step = pacer
+                .step_from_first(Duration::from_micros(interval), Duration::from_micros(depth), each, false)
+                .as_micros() as u64;
+            let all_sent = 11_000 / faster;
+            let mut frame = Vec::new();
+            for place in 1..=each {
+                let due = first + step * u64::from(place);
+                let list = targets.map(|t| t[place as usize - 1]).filter(|&list| list != EVEN_SHOW_NO_LIST);
+                let list = list.map(u64::from);
+                let sent_at = |list: u64| present + all_sent * list / lists;
+                let own = list.filter(|&list| list <= lists && sent_at(list) <= due);
+                let (sent, behind) = match own {
+                    Some(list) => (sent_at(list), list),
+                    None => (due, lists * (due - present).min(all_sent) / all_sent),
+                };
+                let ready = first + (work * work_before(behind, lists)) as u64;
+                let now = ready.max(sent + 400).max(last + 300);
+                done(pacer, sent, now, place, own.is_some(), behind, list.is_some());
+                frame.push(now - last);
+                last = now;
+            }
+            shown.push(frame);
+            pacer.push_list_count(lists as usize);
+            present += interval;
+        }
+        shown.pop();
+        shown
+    }
+
+    #[test]
+    fn under_a_cap_a_picture_the_card_has_too_late_goes_behind_a_list() {
+        // As recorded: 20.9 and 12.4 ms.
+        let recorded: Vec<Vec<u64>> = CAP30_24DEC
+            .windows(2)
+            .map(|w| vec![w[0].2 * 10, (w[0].0 - w[0].1 + w[1].1 - w[0].2) * 10])
+            .collect();
+        let (gaps, uneven) = shown_metrics(&recorded);
+        assert!(gaps[0] > 20.0 && gaps[1] < 13.0 && uneven > 95.0, "{gaps:?} {uneven:.1}");
+        // The time alone gives the same.
+        let (gaps, uneven) = shown_metrics(&replay_capped(&mut EvenShowPacer::new(), 1, 1, 100)[..5]);
+        assert!(gaps[0] > 20.0 && uneven > 95.0, "{gaps:?} {uneven:.1}");
+        // Caps of 30 and 60, and the card 65 to 85 % busy.
+        for (faster, load) in [(1, 100), (1, 92), (1, 120), (2, 100), (2, 92), (2, 120)] {
+            let mut pacer = EvenShowPacer::new();
+            let shown = replay_capped(&mut pacer, 1, faster, load);
+            let (gaps, uneven) = shown_metrics(&shown[30..]);
+            let half = 16.67 / faster as f64;
+            assert!(uneven < 8.0, "{faster} {load}: {gaps:?} {uneven:.1}");
+            assert!(gaps.iter().all(|gap| (gap / half - 1.0).abs() < 0.05), "{faster} {load}: {gaps:?}");
+            assert!(pacer.capped[0][0].by_list && !pacer.deep_queue);
+            assert_eq!(pacer.splits[0][0].bps, 5_000, "the place at the card's limit is another");
+        }
+    }
+
+    /// A card that is done before the picture is due: its time is right, and nothing goes
+    /// behind lists.
+    #[test]
+    fn under_a_cap_an_idle_card_keeps_the_time() {
+        for (faster, load) in [(1, 60), (1, 30), (2, 60)] {
+            let mut pacer = EvenShowPacer::new();
+            let (gaps, uneven) = shown_metrics(&replay_capped(&mut pacer, 1, faster, load));
+            assert!(uneven < 5.0, "{faster} {load}: {gaps:?} {uneven:.1}");
+            assert!(!pacer.capped[0][0].by_list);
+            assert_eq!(pacer.plan_targets(1), None);
+        }
+        // From a heavy scene to a light one: the lists run out, and the time takes over.
+        let mut pacer = EvenShowPacer::new();
+        let _ = replay_capped(&mut pacer, 1, 1, 100);
+        assert!(pacer.capped[0][0].by_list);
+        let shown = replay_capped(&mut pacer, 1, 1, 60);
+        assert!(!pacer.capped[0][0].by_list);
+        let (gaps, uneven) = shown_metrics(&shown[120..]);
+        assert!(uneven < 5.0, "{gaps:?} {uneven:.1}");
+    }
+
+    /// 3x at a cap of 30: the card is still at work when the second generated picture is due,
+    /// and idle when the title's own is.
+    #[test]
+    fn under_a_cap_each_picture_of_3x_goes_its_own_way() {
+        let mut pacer = EvenShowPacer::new();
+        let shown = replay_capped(&mut pacer, 2, 1, 100);
+        let (gaps, uneven) = shown_metrics(&shown[60..]);
+        assert!(uneven < 10.0, "{gaps:?} {uneven:.1}");
+        assert!(gaps.iter().all(|gap| (gap / 11.1 - 1.0).abs() < 0.1), "{gaps:?}");
+        assert_eq!([pacer.capped[1][0].by_list, pacer.capped[1][1].by_list], [true, false]);
+        let targets = pacer.plan_targets(2).expect("the first has a list");
+        assert!((100..160).contains(&targets[0]), "{targets:?}");
+        assert_eq!(targets[1], EVEN_SHOW_NO_LIST);
+        assert_eq!(pacer.kept_target(), 0, "the log names no list for the title's own");
+        // Armed, the second waits for no list of its own: its time shows it.
+        pacer.arm(3, 9, targets);
+        assert!(pacer.waits_for_own_list(9, 1) && !pacer.waits_for_own_list(8, 1));
+        assert_eq!(pacer.place_sent(1, 2), Some(EVEN_SHOW_NO_LIST));
+        assert!(pacer.waits_for_lists(9) && !pacer.waits_for_own_list(9, 2));
+        let word = AtomicU64::new(0);
+        let (_, epoch) = even_show_harvest_and_count_word(&word);
+        assert_eq!(even_show_arm_for_epoch_word(&word, epoch, EVEN_SHOW_NO_LIST as usize), EvenShowArm::Armed);
+        assert_eq!(even_show_claim_split_word(&word, 5_000), None);
+    }
+
+    /// The list picked is sent after the picture was due, so its time showed it, late: the
+    /// list moves forward although nothing went behind it.
+    #[test]
+    fn a_list_that_its_picture_overtakes_moves_forward() {
+        let mut pacer = EvenShowPacer::new();
+        let _ = replay_capped(&mut pacer, 1, 1, 100);
+        pacer.capped[0][0].take_lists(9_500);
+        let ms = Duration::from_millis;
+        let mut waiting = VecDeque::new();
+        let (mut fence, start) = (10_000, Instant::now() + Duration::from_secs(60));
+        for frame in 0..20u32 {
+            let base = start + ms(33) * frame;
+            for (place, done) in [(0, 2), (1, 24)] {
+                fence += 1;
+                pacer.push_pending(EvenShowPending {
+                    fence_value: fence,
+                    sent_at: base + ms(done - 2),
+                    batch_id: u64::from(frame),
+                    batch_base: base,
+                    interval: ms(33),
+                    place,
+                    each: 1,
+                    injected: false,
+                    lists: 180,
+                    listed: place == 1,
+                });
+                pacer.drain_completed_at(fence, base + ms(done), &mut waiting, true, true);
+            }
+        }
+        assert!(pacer.capped[0][0].by_list);
+        assert!(pacer.capped[0][0].split.bps < 9_000, "{}", pacer.capped[0][0].split.bps);
+    }
+
+    #[test]
+    fn lists_are_given_up_only_where_the_pictures_come_too_early() {
+        let mut pacer = EvenShowPacer::new();
+        // Too late behind the first list: the time would be later still.
+        pacer.capped[0][0].take_lists(EVEN_SHOW_SPLIT_MIN_BPS);
+        for _ in 0..50 {
+            pacer.update_split(1, 20_000, 33_000);
+        }
+        assert!(pacer.capped[0][0].by_list);
+        assert_eq!(pacer.capped[0][0].split.bps, EVEN_SHOW_SPLIT_MIN_BPS);
+        // Too early behind the last: by 2.5 ms, whatever the last of the five frames was.
+        pacer.capped[0][0].take_lists(EVEN_SHOW_CAPPED_MAX_BPS);
+        for dt_us in [14_000, 14_100, 13_900, 14_000, 25_000] {
+            pacer.update_split(1, dt_us, 33_000);
+        }
+        assert!(!pacer.capped[0][0].by_list);
+        assert!((2_400..2_600).contains(&pacer.capped[0][0].off_us), "{}", pacer.capped[0][0].off_us);
+    }
+
+    #[test]
+    fn lists_given_up_come_back_for_something_worse_or_after_a_while() {
+        let mut pacer = EvenShowPacer::new();
+        let _ = replay_capped(&mut pacer, 1, 1, 100);
+        // A menu keeps the way and the place, as at the card's limit.
+        let place = pacer.capped[0][0].split.bps;
+        pacer.reset();
+        assert!(pacer.capped[0][0].by_list && pacer.capped[0][0].split.bps == place);
+        assert_eq!(pacer.plan_targets(1), None, "nothing is known of the scene");
+        let _ = replay_capped(&mut pacer, 1, 1, 100);
+        let late = |pacer: &mut EvenShowPacer, late_us: u64, frames: u32| {
+            for _ in 0..frames {
+                let half_us = pacer.pred_real_us / 2;
+                let _ = pacer.note_timed(1, half_us + late_us, 200);
+            }
+            pacer.capped[0][0].by_list
+        };
+        pacer.capped[0][0].leave_lists(2_500);
+        assert!(!late(&mut pacer, 2_000, EVEN_SHOW_LISTS_REST - 1), "the lists were no better");
+        assert!(late(&mut pacer, 3_000, EVEN_SHOW_LATE_ROW), "now they may be");
+        pacer.capped[0][0].leave_lists(2_500);
+        assert!(late(&mut pacer, 2_000, EVEN_SHOW_LISTS_REST + EVEN_SHOW_LATE_ROW), "another scene by now");
+        // One late picture now and then is not the rule.
+        pacer.capped[0][0].leave_lists(0);
+        for _ in 0..50 {
+            assert!(!late(&mut pacer, 3_000, EVEN_SHOW_LATE_ROW - 1));
+            assert!(!late(&mut pacer, 0, 1));
+        }
+        // At the card's limit this is not its business.
+        pacer.deep_queue = true;
+        assert!(!late(&mut pacer, 3_000, 50));
+    }
+
+    /// Frames of 24 Dec 2026 in a row, 2x at the card's limit with the switch on: two walks
+    /// of 70 s through the city and one standing in a car park. Three numbers a frame, 16
+    /// bits each: the part of the frame after which the title's picture was done, in basis
+    /// points; the list it went behind, with (from bit 8) the results that had come in since
+    /// the frame before; the title's lists.
+    const WALK_A: &[u8] = include_bytes!("dlssfg_fixtures/walk_a.bin");
+    const WALK_B: &[u8] = include_bytes!("dlssfg_fixtures/walk_b.bin");
+    const STANDING: &[u8] = include_bytes!("dlssfg_fixtures/still.bin");
+
+    fn recorded(bytes: &[u8]) -> impl Iterator<Item = (i64, u32, usize, u32)> + '_ {
+        let word = |b: &[u8]| u32::from(u16::from_le_bytes([b[0], b[1]]));
+        bytes.chunks_exact(6).map(move |frame| {
+            let (list, known) = (word(&frame[2..]) & 0xff, word(&frame[2..]) >> 8);
+            (i64::from(word(frame)), list, known as usize, word(&frame[4..]))
+        })
+    }
+
+    /// The share of frames whose two gaps are further apart than three to four, in percent.
+    fn uneven_pct(ratios: &[i64]) -> f64 {
+        let uneven = ratios.iter().filter(|&&bps| !(4_286..=5_714).contains(&bps)).count();
+        100.0 * uneven as f64 / ratios.len() as f64
+    }
+
+    /// The recorded frames with the pacer's own places: a picture behind another list than
+    /// it had then is done 1.55 % of the frame later for each list more, and the pacer hears
+    /// of it when it heard of that frame's.
+    fn replay_walk(bytes: &[u8], quick: bool) -> f64 {
+        let mut pacer = EvenShowPacer::new();
+        pacer.quick = quick;
+        pacer.push_real_interval(18_000);
+        pacer.deep_queue = true;
+        pacer.splits[0][0].bps = 6_100;
+        let mut results: Vec<Option<(i64, u32)>> = Vec::new();
+        let mut heard = 0;
+        let mut shown = Vec::new();
+        for (ratio_bps, list, known, lists) in recorded(bytes) {
+            for _ in 0..known {
+                if let Some((ratio_bps, list)) = results[heard] {
+                    pacer.kept_list = list;
+                    pacer.update_split(1, ratio_bps as u64, 10_000);
+                }
+                heard += 1;
+            }
+            results.push(pacer.plan_inject_target().map(|target| {
+                let target = (target as u32).min(lists);
+                let ratio_bps = (ratio_bps + 155 * (i64::from(target) - i64::from(list))).clamp(0, 9_999);
+                shown.push(ratio_bps);
+                (ratio_bps, target)
+            }));
+            pacer.push_list_count(lists as usize);
+        }
+        assert!(pacer.deep_queue, "never given up for the times");
+        uneven_pct(&shown[30..])
+    }
+
+    #[test]
+    fn following_every_frame_makes_the_recorded_walks_more_even() {
+        // (Recorded; replayed as it was, which says how far the replay can be believed; with
+        // the place that follows.)
+        for (name, bytes, was, before, after) in [
+            ("walk a", WALK_A, 17.65, 17.36, 13.69),
+            ("walk b", WALK_B, 11.96, 12.59, 7.83),
+            ("standing", STANDING, 0.79, 1.01, 0.66),
+        ] {
+            let then: Vec<i64> = recorded(bytes).map(|(ratio_bps, ..)| ratio_bps).collect();
+            for (what, now, wanted) in [
+                ("recorded", uneven_pct(&then), was),
+                ("as it was", replay_walk(bytes, false), before),
+                ("following", replay_walk(bytes, true), after),
+            ] {
+                assert!((now - wanted).abs() < 0.3, "{name}, {what}: {now:.2} %, not {wanted}");
+            }
+        }
+        assert!(replay_walk(STANDING, true) < 2.0);
+    }
+
+    #[test]
+    fn the_place_goes_a_fifth_of_the_way_to_the_middle_the_last_frame_had() {
+        let mut split = SplitControl::for_place(1, 1);
+        split.bps = 6_000;
+        // Done after 44 % behind list 120 of 200: the middle was at 62 %.
+        assert!(!split.follow(4_400, 200, 120));
+        assert_eq!(split.bps, 6_040);
+        // One frame far off counts for no more than 5 %.
+        assert!(!split.follow(9_000, 200, 120));
+        assert_eq!(split.bps, 5_940);
+        // Nothing known of the lists, nothing learned.
+        assert!(!split.follow(1_000, 200, 0) && !split.follow(1_000, 0, 120));
+        assert_eq!(split.bps, 5_940);
+    }
+
+    #[test]
+    fn following_is_for_2x_at_the_cards_limit_alone() {
+        let places = |quick: bool, each: u32, deep: bool| {
+            let mut pacer = deep_pacer(22_000);
+            pacer.quick = quick;
+            pacer.each = each;
+            pacer.kept_list = 100;
+            pacer.deep_queue = deep;
+            pacer.capped[0][0].take_lists(5_000);
+            for _ in 0..40 {
+                pacer.update_split(each as usize, 9_000, 22_000);
+            }
+            (pacer.splits.map(|of| of.map(|split| split.bps)), pacer.capped[0][0].split.bps)
+        };
+        assert_ne!(places(true, 1, true), places(false, 1, true));
+        assert_eq!(places(true, 2, true), places(false, 2, true), "3x");
+        assert_eq!(places(true, 1, false), places(false, 1, false), "little queued");
+        // The counts begin anew after a cut to another scene: no middle until there are some.
+        let mut pacer = deep_pacer(22_000);
+        (pacer.quick, pacer.kept_list, pacer.list_len) = (true, 100, 0);
+        pacer.update_split(1, 9_000, 22_000);
+        assert_eq!(pacer.splits[0][0].bps, 5_000);
+    }
+
+    /// As [`under_a_cap_the_timer_takes_over_from_lists_that_all_come_early`].
+    #[test]
+    fn following_too_gives_up_lists_that_all_come_early() {
+        let mut pacer = deep_pacer(33_300);
+        pacer.quick = true;
+        let mut frames = 0;
+        while let Some(target) = pacer.plan_inject_target() {
+            frames += 1;
+            assert!(frames < 100, "stuck at list {target}");
+            pacer.kept_list = target as u32;
+            pacer.update_split(1, 10_400, 33_300);
+        }
+        assert!(!pacer.deep_queue && frames > EVEN_SHOW_ERR_WINDOW);
+        assert_eq!(pacer.splits[0][0].bps, 5_000);
+    }
+
+    /// At few lists or after a jump in the count, `list / med_lists` can lie past the clamp
+    /// while the picture is off the other way: that is not held back by the edge.
+    #[test]
+    fn following_is_not_stuck_when_rounding_pushes_against_the_error() {
+        // 14 of 15 lists is 93.3 %: a picture too late (59 %) still leaves `middle_bps` above 90 %.
+        let mut high = SplitControl::for_place(1, 1);
+        high.bps = EVEN_SHOW_SPLIT_MAX_BPS;
+        for _ in 0..EVEN_SHOW_ERR_WINDOW * 2 {
+            assert!(!high.follow(5_900, 15, 14));
+            assert_eq!(high.bps, EVEN_SHOW_SPLIT_MAX_BPS);
+        }
+        // 1 of 14 lists is 7.1 %: a picture too early (42 %) still leaves `middle_bps` below 10 %.
+        let mut low = SplitControl::for_place(1, 1);
+        low.bps = EVEN_SHOW_SPLIT_MIN_BPS;
+        for _ in 0..EVEN_SHOW_ERR_WINDOW * 2 {
+            assert!(!low.follow(4_200, 14, 1));
+            assert_eq!(low.bps, EVEN_SHOW_SPLIT_MIN_BPS);
+        }
+        // A list count that jumped down while at the upper bound, with a late picture.
+        for _ in 0..EVEN_SHOW_ERR_WINDOW * 2 {
+            assert!(!high.follow(6_000, 185, 180));
+        }
+    }
+
+    /// `drain_completed_at` hands the list of the title's completed picture to [`SplitControl::follow`],
+    /// and a reset clears it.
+    #[test]
+    fn drained_completion_hands_the_pictures_list_to_follow() {
+        let mut pacer = deep_pacer(20_000);
+        pacer.quick = true;
+        pacer.splits[0][0].bps = 6_000;
+        let us = Duration::from_micros;
+        let start = Instant::now();
+        let mut waiting = VecDeque::new();
+        for (fence, sent_us, done_us, batch_id, place, injected, lists) in [
+            (1, 0, 18_000, 1, 0, false, 0),
+            (2, 10_000, 26_800, 1, 1, true, 120),
+            (3, 20_000, 38_000, 2, 0, false, 0),
+        ] {
+            pacer.push_pending(EvenShowPending {
+                fence_value: fence,
+                sent_at: start + us(sent_us),
+                batch_id,
+                batch_base: start + us((batch_id - 1) * 20_000),
+                interval: us(20_000),
+                place,
+                each: 1,
+                injected,
+                lists,
+                listed: injected,
+            });
+            pacer.drain_completed_at(fence, start + us(done_us), &mut waiting, true, true);
+        }
+        assert_eq!(pacer.kept_list, 120);
+        assert_eq!(pacer.splits[0][0].bps, 6_040);
+        pacer.reset();
+        assert_eq!(pacer.kept_list, 0);
+    }
+
+    #[test]
+    fn even_show_switch_and_alias() {
+        assert_eq!(even_show_from_values(None, None), None);
+        assert_eq!(even_show_from_values(Some(OsStr::new(" ")), None), None);
+        assert_eq!(even_show_from_values(Some(OsStr::new("")), Some(OsStr::new("1"))), Some(true));
+        assert_eq!(even_show_from_values(Some(OsStr::new("1")), None), Some(true));
+        assert_eq!(even_show_from_values(None, Some(OsStr::new("1"))), Some(true));
+        assert_eq!(even_show_from_values(Some(OsStr::new("0")), Some(OsStr::new("1"))), Some(false));
+    }
+
+    #[test]
+    fn even_show_by_itself_is_for_dlss_at_2x() {
+        let default = xiaohu_core::menu_defaults::FG_EVEN_SHOW;
+        assert_eq!(even_show_for(None, Generator::Dlss), default);
+        assert!(!even_show_for(None, Generator::Fsr));
+        assert!(!even_show_for(None, Generator::Mvfg));
+        for generator in Generator::ALL {
+            assert!(even_show_for(Some(true), generator), "{generator:?}");
+            assert!(!even_show_for(Some(false), generator), "{generator:?}");
+        }
+        assert!(even_show_times(1, false));
+        for each in [0, 2, 3, 5] {
+            assert!(!even_show_times(each, false), "{each} generated");
+        }
     }
 
     #[test]

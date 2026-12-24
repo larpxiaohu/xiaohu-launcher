@@ -57,6 +57,7 @@ pub mod mousehook;
 #[cfg(windows)]
 pub mod mod_audio;
 pub mod screenfx;
+pub mod sunreach;
 pub mod modules;
 pub mod inputnames;
 pub mod inputrules;

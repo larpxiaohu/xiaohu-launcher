@@ -1178,6 +1178,48 @@ impl TriggerEngine {
     }
 }
 
+/// How long a reader leaves its pad's output alone after a report that did
+/// not go out. Such a write can take 100 ms (`host::WRITE_MS`), and no input is
+/// read meanwhile: tried again after every report, the pad's buttons and
+/// sticks came through ten times a second and up to 32 reports late.
+const WRITE_REST_MS: u64 = 250;
+
+/// A write that took this long held the reading up as well, whether or not
+/// the report went out in the end.
+const WRITE_SLOW_MS: u64 = 50;
+
+/// How many reports in a row that stop the motors may fail to go out before
+/// the pad is taken to be still: one that takes no output is not asked for ever.
+const STOP_TRIES: u8 = 8;
+
+/// From when the output rests, after a write from `began_ms` to `ended_ms`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn rest_from(ok: bool, began_ms: u64, ended_ms: u64) -> Option<u64> {
+    (!ok || ended_ms.saturating_sub(began_ms) >= WRITE_SLOW_MS).then_some(ended_ms)
+}
+
+/// Whether the output rests at `now_ms`, the last write that held the reading
+/// up having ended at `rest_ms` ([`rest_from`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn output_rests(rest_ms: Option<u64>, now_ms: u64) -> bool {
+    rest_ms.is_some_and(|at| now_ms.saturating_sub(at) < WRITE_REST_MS)
+}
+
+/// The speeds the pad's motors are known to have after a report with `asked`;
+/// `None` when it was given up, for it may have reached the pad all the same.
+/// Speeds that did, for an effect the title ended while the output rested,
+/// would otherwise look as if they were never sent, and never be stopped.
+/// `failed_stops` counts the stops given up in a row ([`STOP_TRIES`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn motors_after(ok: bool, asked: (u16, u16), failed_stops: &mut u8) -> Option<(u16, u16)> {
+    if ok || asked != (0, 0) {
+        *failed_stops = 0;
+        return ok.then_some(asked);
+    }
+    *failed_stops = failed_stops.saturating_add(1);
+    (*failed_stops >= STOP_TRIES).then_some(asked)
+}
+
 /// Per-controller HID output scheduler for DualSense adaptive triggers.
 ///
 /// Guarantees:
@@ -1979,13 +2021,38 @@ pub(super) fn rumble_report_with_lightbar(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, rumble, stop_rumble_and_wait};
+pub(super) use host::{hid_paths, pads, pads_into, rumble, stop_rumble_and_wait};
+#[cfg(all(windows, test))]
+pub(super) use host::test_states;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Off,
     Auto,
     Both,
+}
+
+/// `XIAOHU_DUALSENSE_HID_WITH_SDL` (alias `VICTORY_DUALSENSE_HID_WITH_SDL`, default OFF):
+/// when enabled, tells SDL3 to ignore Sony PlayStation controllers and wraps SDL with
+/// PlayStation HID routing so native HID owns DualSense/DS4 alongside `SDL3.dll`.
+#[cfg(windows)]
+pub(super) fn hid_with_sdl_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = first_env(&[
+            "XIAOHU_DUALSENSE_HID_WITH_SDL",
+            "VICTORY_DUALSENSE_HID_WITH_SDL",
+        ]);
+        let on = raw
+            .as_deref()
+            .is_some_and(|v| xiaohu_core::switch::explicit_on(Some(std::ffi::OsStr::new(v))));
+        tracing::info!(
+            enabled = on,
+            "XIAOHU_DUALSENSE_HID_WITH_SDL: {}",
+            if on { "on" } else { "off (default)" }
+        );
+        on
+    })
 }
 
 /// `VICTORY_DUALSENSE` (`XIAOHU_DUALSENSE`), named before the DualShock 4 was read
@@ -2025,6 +2092,41 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
     let product = hex("pid_").or_else(|| hex("pid&"))?;
     Sony::of(vendor, product)
+}
+
+/// Read every inner slot first: a takeover must release its HID owner before
+/// even the lowest vacant slot tries to claim that device in this poll. The
+/// release callback receives the new state so it can react only on a real
+/// takeover.
+#[cfg(any(windows, test))]
+pub(super) fn read_xinput_slots<T>(
+    mut read: impl FnMut(usize) -> Option<T>,
+    mut release_hid: impl FnMut(usize, &T),
+) -> [Option<T>; super::PADS] {
+    std::array::from_fn(|slot| {
+        let state = read(slot);
+        if let Some(inner_pad) = state.as_ref() {
+            release_hid(slot, inner_pad);
+        }
+        state
+    })
+}
+
+/// Keep the device already routed to this slot, or take an unclaimed HID pad.
+#[cfg(any(windows, test))]
+pub(super) fn hid_for_slot(
+    slot: usize,
+    pads: &[(u64, PadState)],
+    owner: impl Fn(usize) -> u64,
+) -> Option<(u64, PadState)> {
+    if pads.is_empty() {
+        return None;
+    }
+    let current = owner(slot);
+    pads.iter()
+        .find(|(id, _)| *id == current)
+        .or_else(|| pads.iter().find(|(id, _)| !(0..super::PADS).any(|i| owner(i) == *id)))
+        .copied()
 }
 
 /// XInput does not identify the corresponding physical HID device. Prefer
@@ -2095,8 +2197,8 @@ mod host {
     use super::{
         BT_RELEASE_RETRIES, DONGLE, PadState, PadTriggerDriver, SONY, STOPPING, Sony, Triggers,
         clear_triggers_for_exit, configured_lightbar, dongle_empty, effect_off, enabled,
-        full_press_short_of_end, mac, parse, rumble_report_with_lightbar, serial_mac, trace,
-        trigger_clock_ms, triggers,
+        full_press_short_of_end, mac, motors_after, output_rests, parse, rest_from,
+        rumble_report_with_lightbar, serial_mac, trace, trigger_clock_ms, triggers,
     };
 
     unsafe extern "C" {
@@ -2134,6 +2236,7 @@ mod host {
     const WRITE_MS: u32 = 100;
 
     struct Pad {
+        family: Sony,
         /// This connection's: a pad that reconnects gets a new one.
         id: u64,
         /// Open HID handle (as usize) so shutdown can cancel a blocked `ReadFile`.
@@ -2189,10 +2292,7 @@ mod host {
     /// and a log line each time) while that pad stays open.
     static TWINS: Mutex<Vec<(Vec<u16>, [u8; 6])>> = Mutex::new(Vec::new());
 
-    /// The open pads' latest states with their connection ids, oldest
-    /// connection first, without the pads that are silent or yet to report;
-    /// the first call starts looking for them.
-    pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
+    fn ensure_started() {
         static STARTED: LazyLock<()> = LazyLock::new(|| {
             register_exit_cleanup();
             std::thread::spawn(|| {
@@ -2203,6 +2303,30 @@ mod host {
             });
         });
         LazyLock::force(&STARTED);
+    }
+
+    fn fill_states_at(pads: &[Pad], out: &mut Vec<(u64, PadState)>, steam: &[Option<Sony>]) {
+        out.clear();
+        out.extend(pads.iter().filter_map(|pad| {
+            let state = pad.state?;
+            // Steam does not expose the HID connection id. Drop HID pads of a
+            // family only when Steam reports at least as many virtual pads of
+            // that family; leave ambiguous groups alone rather than dropping
+            // another player.
+            let hid_count = pads.iter().filter(|p| p.family == pad.family).count();
+            let steam_count = steam.iter().filter(|s| **s == Some(pad.family)).count();
+            if steam_count > 0 && hid_count <= steam_count {
+                return None;
+            }
+            Some((pad.id, state))
+        }));
+    }
+
+    /// The open pads' latest states with their connection ids, oldest
+    /// connection first, without the pads that are silent or yet to report;
+    /// the first call starts looking for them.
+    pub(in super::super) fn pads() -> Vec<(u64, PadState)> {
+        ensure_started();
         if PAD_COUNT.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
@@ -2210,6 +2334,102 @@ mod host {
             .iter()
             .filter_map(|pad| Some((pad.id, pad.state?)))
             .collect()
+    }
+
+    /// Fills `out` with the open pads' latest states and connection ids,
+    /// suppressing a Sony family when Steam reports at least as many virtual
+    /// pads of that family; the first call starts looking for them.
+    pub(in super::super) fn pads_into(
+        out: &mut Vec<(u64, PadState)>,
+        steam: [Option<Sony>; super::super::PADS],
+    ) {
+        ensure_started();
+        if PAD_COUNT.load(Ordering::Acquire) == 0 {
+            out.clear();
+            return;
+        }
+        let pads = lock();
+        fill_states_at(&pads, out, &steam);
+    }
+
+    /// What [`pads_into`] gives the source for reporting pads of these connection ids,
+    /// families and states under `steam` ([`fill_states_at`]), for routing tests.
+    #[cfg(test)]
+    pub(in super::super) fn test_states(
+        pads: &[(u64, Sony, PadState)],
+        steam: &[Option<Sony>],
+    ) -> Vec<(u64, PadState)> {
+        let pads: Vec<Pad> = pads
+            .iter()
+            .map(|&(id, family, state)| Pad {
+                family,
+                id,
+                handle: 0,
+                path: Vec::new(),
+                mac: None,
+                state: Some(state),
+                rumble: (0, 0),
+                rumble_active: false,
+                triggers_active: false,
+            })
+            .collect();
+        let mut out = Vec::new();
+        fill_states_at(&pads, &mut out, steam);
+        out
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn steam_mirror_keeps_the_other_family_and_restores_hid_on_detach() {
+        let pad = |id, family| Pad {
+            family,
+            id,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state: Some(PadState::default()),
+            rumble: (0, 0),
+            rumble_active: false,
+            triggers_active: false,
+        };
+        let mut pads = [pad(1, Sony::DualSense), pad(2, Sony::DualShock4)];
+        let mut out = Vec::new();
+        let steam = [Some(Sony::DualSense)];
+        fill_states_at(&pads, &mut out, &steam);
+        assert_eq!(out, [(2, PadState::default())]);
+        fill_states_at(&pads, &mut out, &[]);
+        assert_eq!(out.len(), 2);
+        fill_states_at(&pads, &mut out, &[Some(Sony::DualShock4)]);
+        assert_eq!(out, [(1, PadState::default())]);
+        // 1 DualSense HID + 2 Steam PS5 routes: hid_count (1) <= steam_count (2) -> HID suppressed.
+        fill_states_at(&pads, &mut out, &[steam[0], steam[0]]);
+        assert_eq!(out, [(2, PadState::default())]);
+        // 2 DualSense HID + 2 Steam PS5 routes: hid_count (2) <= steam_count (2) -> both suppressed.
+        pads[1].family = Sony::DualSense;
+        fill_states_at(&pads, &mut out, &[steam[0], steam[0]]);
+        assert!(out.is_empty());
+        // 2 DualSense HID + 1 Steam PS5 route: ambiguous (2 > 1) -> both kept.
+        fill_states_at(&pads, &mut out, &steam);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn usb_precedes_the_bluetooth_twin_without_reordering_wired_pads() {
+        let path = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let bt = path("HID#{00001124-0000}_VID&0002054C_PID&0CE6");
+        let usb = path("HID#VID_054C&PID_0CE6");
+        let ds4 = path("HID#VID_054C&PID_09CC");
+        let ordered = discovery_order(vec![
+            bt.clone(),
+            ds4.clone(),
+            path("HID#VID_045E"),
+            usb.clone(),
+        ]);
+        assert_eq!(
+            ordered.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            [ds4, usb, bt]
+        );
     }
 
     /// Asks pad `id` (a connection id from [`pads`]) to run its motors at
@@ -2373,12 +2593,27 @@ mod host {
             return true;
         }
         // SAFETY: cancel the write and wait for it to end, so nothing reads
-        // the report once we return.
+        // the report once we return. It may have gone out just before.
         unsafe {
             CancelIoEx(handle, &overlapped);
-            GetOverlappedResult(handle, &overlapped, &mut put, 1);
+            GetOverlappedResult(handle, &overlapped, &mut put, 1) != 0
         }
-        false
+    }
+
+    // The first path opened owns the connection until it goes away. Windows
+    // may list Bluetooth first even with a USB cable attached. Prefer the
+    // wired path at discovery when `XIAOHU_DUALSENSE_HID_WITH_SDL=1`, without
+    // reopening an already active pad.
+    fn discovery_order(paths: Vec<Vec<u16>>) -> Vec<(Vec<u16>, String)> {
+        let mut sony: Vec<_> = paths
+            .into_iter()
+            .filter_map(|path| {
+                let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+                lower.contains("054c").then_some((path, lower))
+            })
+            .collect();
+        sony.sort_by_key(|(_, lower)| lower.contains("{00001124-"));
+        sony
     }
 
     /// Opens the pads not open yet, each with a reader thread.
@@ -2395,13 +2630,18 @@ mod host {
                     paths.contains(path) && pads.iter().any(|pad| pad.mac == Some(*mac))
                 });
         }
-        for path in paths {
-            // Cheap filter before opening anything: Sony's vendor id is in
-            // the path, as `vid_054c` (USB) or `vid&0002054c` (Bluetooth).
-            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
-            if !lower.contains("054c") {
-                continue;
-            }
+        let ordered: Vec<(Vec<u16>, String)> = if super::hid_with_sdl_enabled() {
+            discovery_order(paths)
+        } else {
+            paths
+                .into_iter()
+                .filter_map(|path| {
+                    let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+                    lower.contains("054c").then_some((path, lower))
+                })
+                .collect()
+        };
+        for (path, lower) in ordered {
             if lock().iter().any(|pad| pad.path == path)
                 || TWINS
                     .lock()
@@ -2440,6 +2680,7 @@ mod host {
                 (!twin).then(|| {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     pads.push(Pad {
+                        family: pad,
                         id,
                         handle: handle as usize,
                         path: path.clone(),
@@ -2514,9 +2755,11 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        // The speeds the pad was sent last (a new connection's motors are
+        // still; `None`: not known, see `motors_after`) and the ones the
+        // title wants.
+        let (mut sent, mut wanted) = (Some((0, 0)), (0, 0));
+        let mut failed_stops = 0;
         let ds_triggers_on = kind == Sony::DualSense && enabled();
         let mut driver = PadTriggerDriver::new(ds_triggers_on, bluetooth);
         let lightbar = if kind == Sony::DualSense {
@@ -2526,6 +2769,8 @@ mod host {
         };
         let mut sent_lightbar = false;
         let mut write_failed = false;
+        // When the last write that held the reading up ended.
+        let mut rest_ms = None;
         let fast = ps_read_fast();
         let mut last_published: Option<Option<PadState>> = None;
         let mut last_rumble_gen = 0u64;
@@ -2537,7 +2782,7 @@ mod host {
                 break 'pad "no event";
             }
             let need_lightbar = lightbar.is_some() && !sent_lightbar;
-            let rumble_changed = wanted != sent;
+            let rumble_changed = sent != Some(wanted);
             let need_output_check = !fast || ds_triggers_on || rumble_changed || need_lightbar;
             if need_output_check {
                 let now_ms = trigger_clock_ms();
@@ -2546,8 +2791,9 @@ mod host {
                 } else {
                     Triggers::default()
                 };
-                if let Some(outgoing_triggers) =
-                    driver.plan(now_ms, wanted_triggers, rumble_changed, need_lightbar)
+                if !output_rests(rest_ms, now_ms)
+                    && let Some(outgoing_triggers) =
+                        driver.plan(now_ms, wanted_triggers, rumble_changed, need_lightbar)
                     && reports.output > 0
                     && !wrote.is_null()
                 {
@@ -2561,8 +2807,9 @@ mod host {
                         lightbar,
                     );
                     let ok = write(handle, wrote, &report);
+                    rest_ms = rest_from(ok, now_ms, trigger_clock_ms());
+                    sent = motors_after(ok, wanted, &mut failed_stops);
                     if ok {
-                        sent = wanted;
                         sent_lightbar = true;
                     } else if !write_failed && !STOPPING.load(Ordering::Acquire) {
                         write_failed = true;
@@ -2577,7 +2824,7 @@ mod host {
                         trace::hid("update", bluetooth, outgoing_triggers);
                     }
                     if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
-                        pad.rumble_active = sent != (0, 0);
+                        pad.rumble_active = sent != Some((0, 0));
                         if kind == Sony::DualSense {
                             pad.triggers_active = driver.any_active();
                         }
@@ -2726,7 +2973,7 @@ mod host {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 }
-            } else if STOPPING.load(Ordering::Acquire) && sent != (0, 0) {
+            } else if STOPPING.load(Ordering::Acquire) && sent != Some((0, 0)) {
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -2874,6 +3121,47 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// A pad whose output does not go out is still read between the tries.
+    #[test]
+    fn output_rests_after_a_report_that_did_not_go_out() {
+        use super::{WRITE_REST_MS, output_rests};
+        assert!(!output_rests(None, 0));
+        assert!(output_rests(Some(1_000), 1_000));
+        assert!(output_rests(Some(1_000), 1_000 + WRITE_REST_MS - 1));
+        assert!(!output_rests(Some(1_000), 1_000 + WRITE_REST_MS));
+    }
+
+    /// One that went out, but took as long, holds the reading up as much.
+    #[test]
+    fn output_rests_after_a_slow_report_too() {
+        use super::{WRITE_SLOW_MS, rest_from};
+        assert_eq!(rest_from(true, 1_000, 1_000 + WRITE_SLOW_MS - 1), None);
+        assert_eq!(rest_from(true, 1_000, 1_000 + WRITE_SLOW_MS), Some(1_000 + WRITE_SLOW_MS));
+        assert_eq!(rest_from(false, 1_000, 1_000), Some(1_000));
+    }
+
+    /// A report given up may have reached the pad: when the title ends the
+    /// effect before the next try, the motors are stopped all the same.
+    #[test]
+    fn a_report_given_up_is_followed_by_a_stop() {
+        use super::{STOP_TRIES, motors_after};
+        let still = Some((0, 0));
+        let mut failed_stops = 0;
+        assert_eq!(motors_after(true, (900, 800), &mut failed_stops), Some((900, 800)));
+        // Not known: whatever the title wants next is sent, a stop as well.
+        assert_eq!(motors_after(false, (900, 800), &mut failed_stops), None);
+        for _ in 1..STOP_TRIES {
+            assert_eq!(motors_after(false, (0, 0), &mut failed_stops), None);
+        }
+        // A pad that takes no output is left alone in the end.
+        assert_eq!(motors_after(false, (0, 0), &mut failed_stops), still);
+        // The next effect starts the count again.
+        assert_eq!(motors_after(false, (1, 0), &mut failed_stops), None);
+        assert_eq!(motors_after(false, (0, 0), &mut failed_stops), None);
+        assert_eq!(motors_after(true, (0, 0), &mut failed_stops), still);
+        assert_eq!(failed_stops, 0);
+    }
+
     /// A DualSense trigger that stops a few percent short of its end reads as
     /// fully pressed whether or not resistance is active, and the pull stays
     /// proportional below that.
@@ -3855,5 +4143,54 @@ mod tests {
         ] {
             assert_eq!(parse_lightbar_color(other), None, "{other:?}");
         }
+    }
+
+    #[test]
+    fn an_unidentified_xinput_pad_does_not_hide_an_independent_hid_pad() {
+        let physical = PadState {
+            buttons: A,
+            ..Default::default()
+        };
+        let other = PadState {
+            buttons: Y,
+            ..Default::default()
+        };
+        let mut owners = [u64::MAX; super::super::PADS];
+        let xinput = read_xinput_slots(|i| (i == 2).then_some(other), |i, _| owners[i] = u64::MAX);
+        assert_eq!(xinput[2], Some(other));
+        assert_eq!(
+            hid_for_slot(0, &[(1, physical)], |i| owners[i]),
+            Some((1, physical))
+        );
+    }
+
+    #[test]
+    fn hid_for_slot_preserves_assigned_slots_and_reclaims_vacant() {
+        let a = PadState {
+            buttons: A,
+            ..PadState::default()
+        };
+        let b = PadState {
+            buttons: B,
+            ..PadState::default()
+        };
+        let x = PadState {
+            buttons: X,
+            ..PadState::default()
+        };
+        let xinput = [None, Some(x), None, None];
+        let mut owners = [u64::MAX; super::super::PADS];
+        let mut poll = |pads: &[(u64, PadState)]| {
+            std::array::from_fn(|slot| {
+                xinput[slot].or_else(|| {
+                    let reading = hid_for_slot(slot, pads, |i| owners[i]);
+                    owners[slot] = reading.map_or(u64::MAX, |(id, _)| id);
+                    reading.map(|(_, state)| state)
+                })
+            })
+        };
+        assert_eq!(poll(&[(7, a), (8, b)]), [Some(a), Some(x), Some(b), None]);
+        assert_eq!(poll(&[(8, b)]), [None, Some(x), Some(b), None]);
+        assert_eq!(poll(&[(8, b), (9, a)]), [Some(a), Some(x), Some(b), None]);
     }
 }

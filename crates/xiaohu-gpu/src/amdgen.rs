@@ -95,30 +95,54 @@ fn cached_amd_bool(
     }
 }
 
-/// Whether pipeline worker threads are capped to at most 8 by default on AMD
-/// (`amdxc64.dll` crashes more frequently under heavy parallel compilation).
+/// Default for Windows-only `amdxc64.dll` workarounds: explicit override wins;
+/// otherwise ON on native Windows AMD and OFF on non-AMD or under Wine/Proton
+/// (where `amdxc64.dll` is not used).
+pub(crate) fn amd_windows_default(
+    override_val: Option<bool>,
+    is_amd: bool,
+    on_wine: bool,
+) -> bool {
+    override_val.unwrap_or(is_amd && !on_wine)
+}
+
+#[inline]
+fn cached_amd_windows_bool(
+    cache: &OnceLock<Option<bool>>,
+    xiaohu: &str,
+    victory: &str,
+) -> bool {
+    let ovr = if crate::perf_flags::env_cache_fast() {
+        *cache.get_or_init(|| parse_amd_bool_override(xiaohu, victory))
+    } else {
+        parse_amd_bool_override(xiaohu, victory)
+    };
+    amd_windows_default(
+        ovr,
+        xiaohu_shader::emit::host_is_amd(),
+        crate::host::on_wine(),
+    )
+}
+
+/// Whether pipeline worker threads are capped to at most 8 by default on
+/// native Windows AMD (`amdxc64.dll` crashes more frequently under heavy
+/// parallel compilation). Off by default under Wine/Proton (no `amdxc64.dll`).
 /// Explicit `XIAOHU_PRELOAD_THREADS` / `VICTORY_PIPELINE_WORKERS_FORCE` still win.
-/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_WORKER_CAP=0|1`.
+/// Default: ON on Windows AMD, OFF on NVIDIA/Intel/Wine. Override: `XIAOHU_AMD_WORKER_CAP=0|1`.
 pub(crate) fn amd_worker_cap() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    cached_amd_bool(
-        &OVERRIDE,
-        "XIAOHU_AMD_WORKER_CAP",
-        "VICTORY_AMD_WORKER_CAP",
-        xiaohu_shader::emit::host_is_amd(),
-    )
+    cached_amd_windows_bool(&OVERRIDE, "XIAOHU_AMD_WORKER_CAP", "VICTORY_AMD_WORKER_CAP")
 }
 
 /// Whether the vectored exception guard catches `amdxc64.dll` null-page access
 /// violations on pipeline worker threads and quarantines crashing pipelines.
-/// Default: ON on AMD, OFF on NVIDIA/Intel. Override: `XIAOHU_AMD_COMPILER_GUARD=0|1`.
+/// Default: ON on Windows AMD, OFF on NVIDIA/Intel/Wine. Override: `XIAOHU_AMD_COMPILER_GUARD=0|1`.
 pub(crate) fn amd_compiler_guard() -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    cached_amd_bool(
+    cached_amd_windows_bool(
         &OVERRIDE,
         "XIAOHU_AMD_COMPILER_GUARD",
         "VICTORY_AMD_COMPILER_GUARD",
-        xiaohu_shader::emit::host_is_amd(),
     )
 }
 
@@ -244,6 +268,16 @@ mod tests {
         assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
         assert_eq!(generation(0x15bf), None); // integrated
         assert_eq!(generation(0x2786), None); // NVIDIA
+    }
+
+    #[test]
+    fn amd_windows_workarounds_stay_off_under_wine_unless_forced() {
+        assert!(amd_windows_default(None, true, false));
+        assert!(!amd_windows_default(None, true, true));
+        assert!(!amd_windows_default(None, false, false));
+        assert!(amd_windows_default(Some(true), true, true));
+        assert!(amd_windows_default(Some(true), false, false));
+        assert!(!amd_windows_default(Some(false), true, false));
     }
 
     #[test]

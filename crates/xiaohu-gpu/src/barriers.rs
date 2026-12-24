@@ -2352,6 +2352,8 @@ impl Read {
         if tex_narrowed && !self.verify_shadow {
             NARROW_BUF_TEX_TERMINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        // Title resources each own their host copy; layer-owned textures returned
+        // above. Distinct resources cannot alias a copy on this path.
         let at = self.copy_index(&copy);
         let copy_dir = classify_twin_barrier(r.layout);
         let twin = if crate::perf_flags::lazy_depth_twins() {
@@ -2417,6 +2419,11 @@ impl Read {
         let desc = unsafe { copy.texture.GetDesc() };
         let Some(taken) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) else {
             return false;
+        };
+        let taken = if crate::perf_flags::alias_zero_targets() {
+            zeroed_target(taken, r.layout[1], desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count)
+        } else {
+            taken
         };
         if self.direct {
             if matches!(taken, Taken::Cleared | Taken::Copied) && !crate::discard_zero::mode().is_off() {
@@ -5214,7 +5221,11 @@ fn taken(
     if layout[0] != LAYOUT_UNDEFINED || layout[1] == LAYOUT_UNDEFINED {
         return None;
     }
-    let unordered = matches!(layout[1], LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS);
+    // (The compute queue's is what a list of the title's compute queues names.)
+    let unordered = matches!(
+        layout[1],
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+    );
     let target = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     let depth = made.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
     let can_clear = target && !depth && (!typeless(format) || clear_format(format).is_some());
@@ -5231,6 +5242,28 @@ fn taken(
     } else {
         Taken::Other
     })
+}
+
+/// [`taken`]'s answer with `XIAOHU_ALIAS_ZERO_TARGETS` on: a texture
+/// discarded to be drawn into (`to` is the render target layout) is given
+/// zeros too, where a clear can give them. The console's discard reads as
+/// zero wherever the draws that follow leave a texel out; on the host such a
+/// texel shows what the last texture in the same memory held there.
+fn zeroed_target(
+    taken: Taken,
+    to: u32,
+    made: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    format: u32,
+    samples: u32,
+) -> Taken {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    let clears = made.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !made.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && samples == 1
+        && (!typeless(format) || clear_format(format).is_some());
+    if taken == Taken::Written && to == LAYOUT_RENDER_TARGET && clears { Taken::Cleared } else { taken }
 }
 
 /// Applies host-side barrier safety fixes for a pooled alias-heap texture
@@ -6018,17 +6051,84 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
-    let record = TextureRecord {
-        sync: [SYNC_ALL, SYNC_ALL],
-        access: [ACCESS_COMMON, ACCESS_COMMON],
-        layout: [state_layout(before), state_layout(after)],
-        resource,
-        sub: [subresource, 0, 0, 0, 0, 0],
-        flags: 0,
-        _pad: 0,
-    };
-    let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&record).cast() };
-    title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    title_transitions(
+        list,
+        &[Transition {
+            resource,
+            subresource,
+            before,
+            after,
+        }],
+    );
+}
+
+/// Records a legacy texture transition from `before` to `after`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transition {
+    pub(crate) resource: usize,
+    pub(crate) subresource: u32,
+    pub(crate) before: u32,
+    pub(crate) after: u32,
+}
+
+/// Records title texture transitions in input order, batching only
+/// transitions that can safely share an enhanced-barrier call. Each run
+/// contains at most one transition per resource and respects the API record
+/// limit.
+pub(crate) fn title_transitions(list: &HostList, transitions: &[Transition]) {
+    if transitions.is_empty() {
+        return;
+    }
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<TextureRecord>, crate::host::FastSet<usize>)> =
+            Default::default();
+    }
+    SCRATCH.with_borrow_mut(|(records, seen)| {
+        for run in transition_runs(transitions, seen) {
+            records.clear();
+            records.extend(run.iter().map(|t| TextureRecord {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [state_layout(t.before), state_layout(t.after)],
+                resource: t.resource,
+                sub: [t.subresource, 0, 0, 0, 0, 0],
+                flags: 0,
+                _pad: 0,
+            }));
+            let group = Group {
+                kind: GROUP_TEXTURE,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            };
+            title_groups(list, 1, std::ptr::from_ref(&group).cast());
+        }
+    });
+}
+
+/// Splits before a repeated resource or the enhanced-barrier record limit.
+/// Entries in one enhanced-barrier call are unordered, so a resource can
+/// occur only once in each run.
+/// Host-copy lookup promotes to an Arc-identity map after 64 distinct copies,
+/// so the full API record limit does not cause a quadratic lookup.
+fn transition_runs<'a>(
+    transitions: &'a [Transition],
+    seen: &'a mut crate::host::FastSet<usize>,
+) -> impl Iterator<Item = &'a [Transition]> + 'a {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        if start == transitions.len() {
+            return None;
+        }
+        seen.clear();
+        let limit = (start + MOST_RECORDS as usize).min(transitions.len());
+        let mut end = start;
+        while end < limit && seen.insert(transitions[end].resource) {
+            end += 1;
+        }
+        let run = &transitions[start..end];
+        start = end;
+        Some(run)
+    })
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -7670,6 +7770,7 @@ mod tests {
         for to in [
             LAYOUT_UNORDERED_ACCESS,
             LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_UNORDERED_ACCESS,
             LAYOUT_SHADER_RESOURCE,
             LAYOUT_COPY_SOURCE,
             LAYOUT_DIRECT_GENERIC_READ,
@@ -7696,6 +7797,25 @@ mod tests {
         assert_eq!(taken([LAYOUT_SHADER_RESOURCE, u], 1, TARGET, R11G11B10, 1), None);
         // The host's own constants for the clear's barriers (D3D12's).
         assert_eq!((SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET), (0x40, 0x8));
+    }
+
+    /// `XIAOHU_ALIAS_ZERO_TARGETS`: only a texture discarded into the render
+    /// target layout that a clear can zero changes its answer.
+    #[test]
+    fn a_target_discarded_to_be_drawn_is_zeroed_only_where_a_clear_can() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL as DEPTH, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET as TARGET,
+        };
+        const RGBA8_TYPELESS: u32 = 27;
+        const BC7_TYPELESS: u32 = 97;
+        let rt = LAYOUT_RENDER_TARGET;
+        assert_eq!(zeroed_target(Taken::Written, rt, TARGET, 26, 1), Taken::Cleared);
+        assert_eq!(zeroed_target(Taken::Written, rt, TARGET, RGBA8_TYPELESS, 1), Taken::Cleared);
+        assert_eq!(zeroed_target(Taken::Written, rt, TARGET, BC7_TYPELESS, 1), Taken::Written);
+        assert_eq!(zeroed_target(Taken::Written, rt, TARGET, 26, 4), Taken::Written);
+        assert_eq!(zeroed_target(Taken::Written, LAYOUT_COPY_DEST, TARGET, 26, 1), Taken::Written);
+        assert_eq!(zeroed_target(Taken::Written, LAYOUT_DEPTH_STENCIL_WRITE, DEPTH, 40, 1), Taken::Written);
+        assert_eq!(zeroed_target(Taken::Kept, rt, TARGET, 26, 1), Taken::Kept);
     }
 
     /// Which pooled textures are made with the render target flag added:
@@ -9629,6 +9749,45 @@ mod scoped_barrier_tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    fn transition_for_batch_test(resource: usize) -> Transition {
+        Transition {
+            resource,
+            subresource: u32::MAX,
+            before: 0,
+            after: 0x80,
+        }
+    }
+
+    #[test]
+    fn transition_runs_split_before_repeated_resources() {
+        let all = [
+            transition_for_batch_test(1),
+            transition_for_batch_test(2),
+            transition_for_batch_test(1),
+            transition_for_batch_test(3),
+            transition_for_batch_test(2),
+        ];
+        let mut seen = crate::host::FastSet::default();
+        let runs: Vec<&[Transition]> = transition_runs(&all, &mut seen).collect();
+        assert_eq!(runs, vec![&all[..2], &all[2..]]);
+    }
+
+    #[test]
+    fn transition_runs_split_only_at_record_limit() {
+        let all: Vec<Transition> = (0..MOST_RECORDS as usize + 5)
+            .map(transition_for_batch_test)
+            .collect();
+        let mut seen = crate::host::FastSet::default();
+        let runs: Vec<usize> = transition_runs(&all, &mut seen).map(<[Transition]>::len).collect();
+        assert_eq!(runs, vec![MOST_RECORDS as usize, 5]);
+    }
+
+    #[test]
+    fn transition_runs_are_empty_without_transitions() {
+        let mut seen = crate::host::FastSet::default();
+        assert_eq!(transition_runs(&[], &mut seen).count(), 0);
     }
 
     #[test]

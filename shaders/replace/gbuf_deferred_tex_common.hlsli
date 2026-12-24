@@ -20,6 +20,7 @@
 // No [noinline]: AMD drivers reject leftover DXIL function calls.
 
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0)
 {
@@ -44,19 +45,19 @@ uint list_word(uint table_base, uint byte_off)
 
 uint table_slot(uint table_base, uint byte_off)
 {
-    return min(list_word(table_base, byte_off), NULL_SLOT);
+    return XIAOHU_ONE_SLOT(min(list_word(table_base, byte_off), NULL_SLOT));
 }
 
 uint bindless_slot(uint raw_idx)
 {
-    return min(raw_idx & 0x07ffffffu, TITLE_LIMIT);
+    return XIAOHU_ONE_SLOT(min(raw_idx & 0x07ffffffu, TITLE_LIMIT));
 }
 
 void open_cbv(uint raw_word, out ByteAddressBuffer buf, out uint base)
 {
     bool is_placed = (raw_word >> 31u) != 0u;
     base = select(is_placed, raw_word << 4u, 0u);
-    uint slot = select(is_placed, HEAP_VIEW_SLOT, min(raw_word, NULL_SLOT));
+    uint slot = XIAOHU_ONE_SLOT(select(is_placed, HEAP_VIEW_SLOT, min(raw_word, NULL_SLOT)));
     buf = ResourceDescriptorHeap[slot];
 }
 
@@ -65,7 +66,7 @@ void open_cbv(uint raw_word, out ByteAddressBuffer buf, out uint base)
 void open_raw_view(uint raw_word, out ByteAddressBuffer buf, out uint base)
 {
     bool is_placed = (raw_word >> 31u) != 0u;
-    uint slot = select(is_placed, HEAP_VIEW_SLOT, min(raw_word, NULL_SLOT));
+    uint slot = XIAOHU_ONE_SLOT(select(is_placed, HEAP_VIEW_SLOT, min(raw_word, NULL_SLOT)));
     buf = ResourceDescriptorHeap[slot];
     uint shift_idx = select(is_placed, 0u, min(raw_word, 2097151u));
     uint view_shift = view_shifts.Load(shift_idx << 2u);
@@ -238,7 +239,7 @@ struct PsOutput
 PsOutput main(PsInput inp)
 {
     // --- User data & batched uniform descriptor-table loads ---
-    uint udShift = ud[4].y;
+    uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
     uint4 ud2 = ud[2u + udShift];
     uint4 ud3 = ud[3u + udShift];
     uint t0 = ud2.x;
@@ -256,7 +257,7 @@ PsOutput main(PsInput inp)
     uint w_t1_020 = list_word(t1, 0x0020u);
     uint w_cb_mat = list_word(t2, 0x0000u);
     uint w_cb_org = list_word(t1, T1_ORIGIN_OFF);
-    uint slot_wet = min(list_word(t0, 0x0c40u), NULL_SLOT);
+    uint slot_wet = XIAOHU_ONE_SLOT(min(list_word(t0, 0x0c40u), NULL_SLOT));
 
     ByteAddressBuffer buf_cam;     uint cam_base;
     ByteAddressBuffer buf_t0_6e0;  uint t0_6e0_base;

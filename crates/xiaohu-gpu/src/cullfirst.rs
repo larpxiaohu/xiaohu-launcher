@@ -53,6 +53,45 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || name == "CS_Visibility"
 }
 
+/// Whose picture a program that picks buffer views from the view heap by an
+/// index spoils when the views are still null (`crate::draw`'s
+/// `before_submission`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum IndexUser {
+    Other = 0,
+    /// Poses a body or draws one. The posing programs (`CS_PedStandardSkinning_*`,
+    /// `CS_PosOnlyLodSkinning*`) pick two views for a piece: the mesh (positions,
+    /// bone numbers and weights together) and the table that turns the mesh's bone
+    /// numbers into the body's. With the table alone null every number reads 0:
+    /// the whole piece hangs on one bone, unbent. With the mesh null the
+    /// positions and weights are 0 too, and the piece is not seen at all.
+    Body = 1,
+    /// Decides which objects are drawn: what it reads as 0 is not drawn in
+    /// that frame.
+    Cull = 2,
+}
+
+/// The [`IndexUser`] a program is, by its name.
+pub(crate) fn index_user(name: &str) -> IndexUser {
+    let name = bare(name);
+    let has = |part: &str| name.contains(part);
+    if in_chain(name) {
+        IndexUser::Cull
+    } else if has("PedStandardSkinning")
+        || has("ComputeSkinning")
+        || has("LodSkinning")
+        || has("clothSkinning")
+        || has("Morphable")
+        || has("PedTransform")
+        || has("PreSkin")
+    {
+        IndexUser::Body
+    } else {
+        IndexUser::Other
+    }
+}
+
 /// Only compute and pixel shaders in the original console container participate.
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
@@ -117,6 +156,29 @@ mod tests {
             "CS_Tonemap_0123abcd",
         ] {
             assert!(!in_chain(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn tells_programs_that_pose_bodies_from_those_that_cull() {
+        for name in [
+            "CS_PedStandardSkinning_0_15f19d85",
+            "CS_PedStandardSkinning_12",
+            "CSComputeSkinningPed_1c34db0a",
+            "CS_PosOnlyLodSkinningSecmo",
+            "clothSkinning_a250f417",
+            "CS_MorphableShapeSolve",
+            "MSNC_VS_PedTransformSkin_Decals",
+            "MS_VS_LinearDepthPreSkin",
+        ] {
+            assert_eq!(index_user(name), IndexUser::Body, "{name}");
+        }
+        for name in ["CS_BatchCullPreSkinnedMeshlets", "CS_BatchCullInitArgs", "CS_Visibility"] {
+            assert_eq!(index_user(name), IndexUser::Cull, "{name}");
+        }
+        // Vehicles and foliage are skinned too, in nearly every list.
+        for name in ["MSR_VS_TransformSkinD_NoDeform", "MSNC_VS_LinearDepthSkin", "CS_RayMiss"] {
+            assert_eq!(index_user(name), IndexUser::Other, "{name}");
         }
     }
 

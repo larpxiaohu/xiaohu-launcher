@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$dir = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'target\release\D3D12' }
+$dir = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'target\release\D3D12' }
 # Pinned SHA-256 table for legacy 1.614.1 (all versions also enforce Microsoft Authenticode signature + version check).
 $pinned = @{
     '1.614.1' = @{
@@ -45,11 +45,20 @@ Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nug
 New-Item -ItemType Directory -Force $dir | Out-Null
 $part = Join-Path $dir "microsoft.direct3d.d3d12.$Version.nupkg.part"
 try {
+    # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
+    $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $url
-        if ($LASTEXITCODE -ne 0) { throw "could not get $url" }
-    } else {
-        Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
+        $got = $LASTEXITCODE -eq 0
+    }
+    if (-not $got) {
+        try {
+            $web = New-Object Net.WebClient
+            $web.Headers['User-Agent'] = 'Xiaohu-Launcher'
+            if ($web.Proxy) { $web.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
+            $web.DownloadFile($url, $part)
+        }
+        catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $url ($($_.Exception.Message))" }
     }
     if ($pinned.ContainsKey($Version)) {
         $hash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash
@@ -73,25 +82,25 @@ try {
     } finally { $zip.Dispose() }
     if ($pinned.ContainsKey($Version)) {
         $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
-        if ($hash -ne $pinned[$Version].Core) { Remove-Item $dll -Force; throw "D3D12Core.dll is not the file this build was tested with (SHA-256 $hash); not kept" }
+        if ($hash -ne $pinned[$Version].Core) { Remove-Item -LiteralPath $dll -Force; throw "D3D12Core.dll is not the file this build was tested with (SHA-256 $hash); not kept" }
     }
     $sig = Get-AuthenticodeSignature -LiteralPath $dll
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike 'CN=Microsoft Corporation,*') {
-        Remove-Item $dll -Force
-        if ($layersPart) { Remove-Item $layersPart -Force -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $dll -Force
+        if ($layersPart) { Remove-Item -LiteralPath $layersPart -Force -ErrorAction SilentlyContinue }
         throw "D3D12Core.dll is not validly signed by Microsoft ($($sig.Status)); not kept"
     }
-    Move-Item $dll $target -Force
+    Move-Item -LiteralPath $dll -Destination $target -Force
     if ($layersPart -and (Test-Path -LiteralPath $layersPart -PathType Leaf)) {
         $lsig = Get-AuthenticodeSignature -LiteralPath $layersPart
         if ($lsig.Status -eq 'Valid' -and $lsig.SignerCertificate.Subject -like 'CN=Microsoft Corporation,*') {
-            Move-Item $layersPart (Join-Path $dir 'd3d12SDKLayers.dll') -Force
+            Move-Item -LiteralPath $layersPart -Destination (Join-Path $dir 'd3d12SDKLayers.dll') -Force
         } else {
-            Remove-Item $layersPart -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $layersPart -Force -ErrorAction SilentlyContinue
         }
     }
 } finally {
-    Remove-Item $part -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
 }
 Write-Host ('  D3D12Core.dll  {0:N1} MB, signed by Microsoft' -f ((Get-Item -LiteralPath $target).Length / 1MB))
 Write-Host "  in $dir (licence: microsoft-d3d12-license.txt beside it)"

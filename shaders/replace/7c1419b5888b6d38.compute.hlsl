@@ -107,6 +107,7 @@
 // Names are the decompile's; what the title calls the values is not known.
 
 #include "view_heap_layout.hlsli"
+#include "loop_bounds.hlsli"
 
 static uint _235;
 
@@ -3681,7 +3682,7 @@ void comp_main()
                 bool _7852 = (march_k[246] != 0u);
                 precise float _7856 = _7825 * _7850;
                 uint _7860 = uint(int((_7852 || (_7849 == 0.0f)) ? 0.0f : _7851));
-                uint _7861 = uint(int((_7852 || (_7850 == 0.0f)) ? 0.0f : _7856));
+                uint _7861 = uint(XIAOHU_AT_MOST(int((_7852 || (_7850 == 0.0f)) ? 0.0f : _7856), int(_7860 + 128u)));   // (the volume has 68 slices, 0x3220)
                 if (int(_7860) < int(_7861))
                 {
                     uint _7865 = _7860;
@@ -3884,7 +3885,7 @@ void comp_main()
                 float _7996 = log2(mad(saturate(((_1191 == 0.0f) || _7974) ? 0.0f : _7990), _757, 1.0f));
                 precise float _7997 = _7981 * _7996;
                 uint _8001 = uint(int((_7984 || (_7996 == 0.0f)) ? 0.0f : _7997));
-                uint _8004 = _7988;
+                uint _8004 = uint(XIAOHU_AT_LEAST(int(_7988), int(0u)));
                 uint _8005;
                 bool _8043;
                 for (;;)

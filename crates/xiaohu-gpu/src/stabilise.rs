@@ -1317,6 +1317,8 @@ mod tests {
 
     #[test]
     fn the_shader_notches_as_the_model_does() {
+        // Declared first, so dropped last: after the device and all made on it.
+        let _warp_lock = crate::warp_test_lock();
         let Some(device) = device() else {
             eprintln!("skipped: no D3D12 device, not even the software one");
             return;

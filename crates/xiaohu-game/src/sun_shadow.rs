@@ -598,6 +598,9 @@ mod tests {
                     push_fn(&mut other_patches, "speech.prepare_sound", sp.prepare_sound);
                     push_fn(&mut other_patches, "speech.prepare_with_dsp", sp.prepare_with_dsp);
                 }
+                if let Some(tl) = h.turn_limit {
+                    other_patches.push(("turn_limit".to_owned(), tl.rva, tl.old.len()));
+                }
                 if let Some(fp) = h.first_person {
                     push_fn(&mut other_patches, "first_person.select", fp.select);
                 }

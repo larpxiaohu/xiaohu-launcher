@@ -77,6 +77,7 @@
 //   that the bits reach the R16_UINT texel unchanged rests on the format of the host's view.
 
 #include "view_heap_layout.hlsli"
+#include "loop_bounds.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -137,7 +138,7 @@ void main(uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID)
         uint ve = table_entry(0x0u);            // 0x100
         ByteAddressBuffer vols = ResourceDescriptorHeap[min(ve, NULL_SLOT)];
         uint vs = view_shifts.Load(min(ve, 2097151u) << 2u);
-        uint n = vols.Load(vs);                 // 0x10c
+        uint n = XIAOHU_AT_MOST(vols.Load(vs), 4096u);                 // 0x10c
 
         uint t;
         if (n == 0u)                            // 0x118

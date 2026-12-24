@@ -675,6 +675,17 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         hasher.update(b"shader_fp_class=1\n");
     }
 
+    let mesh_fold = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::mesh_fold_asked(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::parse_opt_in_flag(
+            get("XIAOHU_MESH_FOLD").as_deref(),
+            get("VICTORY_MESH_FOLD").as_deref(),
+        ),
+    };
+    if mesh_fold {
+        hasher.update(b"mesh_fold=1\n");
+    }
+
     let shader_wave_uniform = match inputs {
         KeyInputs::Runtime => xiaohu_shader::emit::shader_wave_uniform(),
         KeyInputs::Requested(_) => xiaohu_shader::emit::parse_opt_in_flag(
@@ -722,6 +733,29 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
             )
         }
     };
+
+    // Hashed only where a form is on, so the keys of other makers' cards stay as they were.
+    let intel_group_forms = match inputs {
+        KeyInputs::Runtime => {
+            xiaohu_shader::emit::intel_forms()
+                & (xiaohu_shader::emit::INTEL_EVERY_THREAD_WAITS | xiaohu_shader::emit::INTEL_MESH_FOLD)
+        }
+        KeyInputs::Requested(_) => {
+            let either = |name: &str, alias: &str| {
+                get(name).filter(|v| !v.trim().is_empty()).or_else(|| get(alias))
+            };
+            xiaohu_shader::emit::parse_intel_group_forms(
+                either("XIAOHU_INTEL_EVERY_THREAD_WAITS", "VICTORY_INTEL_EVERY_THREAD_WAITS").as_deref(),
+                either("XIAOHU_INTEL_MESH_FOLD", "VICTORY_INTEL_MESH_FOLD").as_deref(),
+                xiaohu_gpu::dxgi::selected_adapter().is_some_and(|a| a.vendor_id == 0x8086),
+            )
+        }
+    };
+    if intel_group_forms != 0 {
+        hasher.update(b"intel_group_forms=");
+        hasher.update(&[intel_group_forms]);
+        hasher.update(b"\n");
+    }
 
     let extra_switches: &[&str] = &[
         "XIAOHU_LEAVE_OUT",

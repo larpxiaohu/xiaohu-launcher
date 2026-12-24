@@ -22,6 +22,12 @@ const NOT_LISTED: &[(&str, &str)] = &[
     ("VICTORY_COMMITTED_GUARD", "alias; keyed by its answer (`emit::intel_forms`)"),
     ("XIAOHU_LDS_WAVE_FENCE", "keyed by its answer (`emit::intel_forms`)"),
     ("VICTORY_LDS_WAVE_FENCE", "alias; keyed by its answer (`emit::intel_forms`)"),
+    // Not in `SWITCHES`: the launcher's key hashes every name there, set or not, so a new name
+    // would change it on every maker's card.
+    ("XIAOHU_INTEL_EVERY_THREAD_WAITS", "keyed by its answer (`emit::intel_forms`)"),
+    ("VICTORY_INTEL_EVERY_THREAD_WAITS", "alias; keyed by its answer (`emit::intel_forms`)"),
+    ("XIAOHU_INTEL_MESH_FOLD", "keyed by its answer (`emit::intel_forms`)"),
+    ("VICTORY_INTEL_MESH_FOLD", "alias; keyed by its answer (`emit::intel_forms`)"),
     ("XIAOHU_NO_LIVE_QUADS", "keyed by its answer (`emit::amd_no_live_quads_key`)"),
     ("VICTORY_NO_LIVE_QUADS", "alias; keyed by its answer (`emit::amd_no_live_quads_key`)"),
     ("XIAOHU_NO_LIVE_QUADS_EXCEPT", "keyed per program by `emit::rules_for`"),

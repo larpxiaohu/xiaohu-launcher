@@ -3,7 +3,7 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{Fallback, GraphicsState, oom_pause, oom_waits, retry_on_oom, with_rect_fallback};
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -59,6 +59,7 @@ enum Outcome {
     Refused,
     OutOfMemory,
     DeviceRemoved,
+    TwinLost,
     PassedOver,
 }
 
@@ -81,6 +82,7 @@ fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
                 Outcome::Refused => Err(E_INVALIDARG.into()),
                 Outcome::OutOfMemory => Err(E_OUTOFMEMORY.into()),
                 Outcome::DeviceRemoved => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
+                Outcome::TwinLost => Err(super::super::blobs::TWIN_LOST.into()),
                 Outcome::PassedOver => Err(E_ABORT.into()),
             }
         },
@@ -122,6 +124,54 @@ fn device_loss_never_drops_the_geometry_stage_to_retry() {
     assert!(matches!(made, Fallback::Refused(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED));
     assert_eq!(asked, [true]);
     assert_eq!(retries, 0);
+}
+
+#[test]
+fn the_twin_of_a_crashed_compile_never_drops_the_geometry_stage() {
+    let (made, asked, retries) = run(true, &[Outcome::TwinLost, Outcome::Made]);
+    assert!(matches!(made, Fallback::Refused(_)), "{made:?}");
+    assert_eq!(asked, [true]);
+    assert_eq!(retries, 0);
+}
+
+#[test]
+fn a_creation_out_of_memory_is_tried_until_the_other_compilers_are_done() {
+    let run = |waits: &[u64], fails: usize, error: windows::core::HRESULT| {
+        let (mut tries, mut paused) = (0, Vec::new());
+        let made = retry_on_oom(
+            waits,
+            || {
+                tries += 1;
+                if tries > fails { Ok(7) } else { Err(error.into()) }
+            },
+            |ms| paused.push(ms),
+        );
+        (made.map_err(|e| e.code()), paused)
+    };
+    let worker = oom_waits(30_000);
+    // Memory that comes back within the second: made, not missing for the run.
+    assert_eq!(run(worker, 3, E_OUTOFMEMORY), (Ok(7), vec![20, 250, 1000]));
+    assert_eq!(run(worker, 9, E_OUTOFMEMORY), (Err(E_OUTOFMEMORY), worker.to_vec()));
+    // Any other refusal is final at once.
+    assert_eq!(run(worker, 1, E_INVALIDARG), (Err(E_INVALIDARG), vec![]));
+    assert_eq!(run(worker, 0, E_OUTOFMEMORY), (Ok(7), vec![]));
+    // Nobody waits long once a run's patience is spent.
+    assert_eq!(oom_waits(3_000), &[20]);
+    assert_eq!(oom_waits(0), &[20]);
+}
+
+#[test]
+fn a_creation_the_title_waits_for_never_pauses_for_seconds() {
+    let slept = Cell::new(0u64);
+    let sleep = |ms: u64| slept.set(slept.get() + ms);
+    // Nobody waits: the whole pause.
+    assert_eq!(oom_pause(250, || false, sleep), 250);
+    assert_eq!(slept.replace(0), 250);
+    // The title stands for it from the start: 80 ms for all the tries.
+    let all: u64 = oom_waits(30_000).iter().map(|&ms| oom_pause(ms, || true, sleep)).sum();
+    assert_eq!((all, slept.replace(0)), (80, 80));
+    // It begins to wait in the middle of a pause: tried again at once.
+    assert_eq!(oom_pause(2000, || slept.get() >= 100, sleep), 100);
 }
 
 #[test]
@@ -494,6 +544,47 @@ fn the_largest_root_signatures_stay_within_their_budget() {
     assert_eq!((largest, compute), (56, 49));
 }
 
+/// `XIAOHU_INTEL_SHARED_ROOTS`: a stage takes the shared layout only where all it binds is in
+/// it, and a pipeline only where each of its stages does.
+#[test]
+fn a_shared_root_layout_holds_all_a_stage_binds_or_is_not_taken() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use xiaohu_shader::emit::{SLOT_FAULTS, SLOT_STRIDES, SLOT_TABLES, user_words_cap};
+
+    for (stage, visibility) in STAGES {
+        let cap = user_words_cap(stage);
+        let mut host = dense(stage, cap);
+        host.root_srvs = vec![SLOT_STRIDES, SLOT_TABLES];
+        let shared = super::shared_root(visibility, &host).expect("fits");
+        assert!(shared.words >= cap, "{stage:?}: every place of its user data");
+        // One thing more than the layout has, and the program keeps a root signature of its own.
+        host.root_srvs.push(17);
+        assert!(super::shared_root(visibility, &host).is_none(), "{stage:?}: another view");
+        host.root_srvs.pop();
+        host.root_cbvs.push(0);
+        assert!(super::shared_root(visibility, &host).is_none(), "{stage:?}: a constant view");
+        host.root_cbvs.clear();
+        let words = dense(stage, shared.words + 4);
+        assert!(super::shared_root(visibility, &words).is_none(), "{stage:?}: more user data");
+        // Shader-written views: compute alone has places for them.
+        host.root_uavs.push(SLOT_FAULTS);
+        assert_eq!(
+            super::shared_root(visibility, &host).is_some(),
+            visibility == D3D12_SHADER_VISIBILITY_ALL,
+            "{stage:?}"
+        );
+    }
+
+    let [(vs, vertex), _, (ps, pixel), (cs, all)] = STAGES;
+    let (vs, ps, cs) = (dense(vs, 4), dense(ps, 4), dense(cs, 4));
+    assert!(super::shared_roots(false, &[(vertex, &vs), (pixel, &ps)]).is_some());
+    assert!(super::shared_roots(true, &[(all, &cs)]).is_some());
+    assert!(super::shared_roots(false, &[(vertex, &vs)]).is_none(), "depth alone: its own");
+    let mut other = dense(xiaohu_shader::HwStage::Ps, 4);
+    other.root_cbvs.push(0);
+    assert!(super::shared_roots(false, &[(vertex, &vs), (pixel, &other)]).is_none());
+}
+
 #[test]
 fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
     use xiaohu_shader::emit::SLOT_TABLES;
@@ -596,4 +687,52 @@ fn first_bind_serializes_once_then_runs_lockless() {
 fn first_bind_lock_switch_does_not_affect_warm_manifest() {
     assert!(!super::super::blobs::affects_warm_manifest("XIAOHU_PSO_FIRST_BIND_LOCK"));
     assert!(!super::super::blobs::affects_warm_manifest("VICTORY_PSO_FIRST_BIND_LOCK"));
+}
+
+#[test]
+fn entry_binds_serializes_first_bind_only_while_active() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use super::{
+        BindLockMode, ENTRY_BINDS_ACTIVE, EntryBindsGuard, FirstBind, bind_lock_mode_of,
+        serialize_pso_bind_if,
+    };
+
+    assert_eq!(bind_lock_mode_of(false, false), BindLockMode::Off);
+    assert_eq!(bind_lock_mode_of(false, true), BindLockMode::DuringEntryBinds);
+    assert_eq!(bind_lock_mode_of(true, false), BindLockMode::Always);
+    assert_eq!(bind_lock_mode_of(true, true), BindLockMode::Always);
+
+    assert!(!ENTRY_BINDS_ACTIVE.load(SeqCst));
+    {
+        let _guard = EntryBindsGuard::enter();
+        assert!(ENTRY_BINDS_ACTIVE.load(SeqCst));
+    }
+    assert!(!ENTRY_BINDS_ACTIVE.load(SeqCst));
+
+    let gate = FirstBind::default();
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let key = 0x7ff0_9876_5430;
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            serialize_pso_bind_if(true, key, || {
+                let cur = active.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(cur, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                active.fetch_sub(1, SeqCst);
+            });
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            gate.run_when_enabled(key, || {
+                let cur = active.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(cur, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                active.fetch_sub(1, SeqCst);
+            });
+        });
+    });
+    assert_eq!(peak.load(SeqCst), 1, "entry bind and first real bind must not overlap");
 }

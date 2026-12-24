@@ -15,19 +15,28 @@ $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$dest = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'nvidia-sdk\vfg' }
+$dest = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'nvidia-sdk\vfg' }
 $dlls = 'cudart64_12.dll', 'NVCVImage.dll', 'nvngxruntime.dll', 'NVVideoEffects.dll', 'nvVFXVideoFrameGeneration.dll'
 
 function Get-File([string]$Url, [string]$OutPath) {
     New-Item -ItemType Directory -Force (Split-Path $OutPath) | Out-Null
     $part = "$OutPath.part"
+    # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
+    $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $Url
-        if ($LASTEXITCODE -ne 0) { Remove-Item $part -ErrorAction SilentlyContinue; throw "could not download $Url" }
-    } else {
-        Invoke-WebRequest -Uri $Url -OutFile $part -UseBasicParsing -ErrorAction Stop
+        $got = $LASTEXITCODE -eq 0
     }
-    Move-Item $part $OutPath -Force
+    if (-not $got) {
+        try {
+            $web = New-Object Net.WebClient
+            $web.Headers['User-Agent'] = 'Xiaohu-Launcher'
+            if ($web.Proxy) { $web.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
+            $web.DownloadFile($Url, $part)
+        }
+        catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $Url ($($_.Exception.Message))" }
+    }
+    Move-Item -LiteralPath $part -Destination $OutPath -Force
 }
 
 function Get-PyPiWheel([string]$MetaUrl, [string]$PackageLabel) {
@@ -61,7 +70,9 @@ function Expand-WheelFiles([string]$WheelPath, [string[]]$WantDlls, [string]$Out
             $isDll = $WantDlls | Where-Object { $_ -ieq $name } | Select-Object -First 1
             if ($isDll) {
                 $out = Join-Path $OutDir $isDll
-                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $out, $true)
+                # Under its own name only when whole: a file cut short (closed window, full drive) counted as there for good.
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, "$out.part", $true)
+                Move-Item -LiteralPath "$out.part" -Destination $out -Force
                 Write-Host ("  {0}  {1:N1} MB" -f $isDll, ($entry.Length / 1MB))
                 continue
             }
@@ -89,11 +100,9 @@ try {
     $vfxFile = Join-Path $tmp $vfxWheel.filename
     Write-Host "  Downloading $($vfxWheel.filename) ..."
     Get-File $vfxWheel.url $vfxFile
-    if ($vfxWheel.digests.sha256) {
-        $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $vfxFile).Hash.ToLowerInvariant()
-        if ($gotHash -ne $vfxWheel.digests.sha256.ToLowerInvariant()) {
-            throw "SHA-256 mismatch for $($vfxWheel.filename): got $gotHash, expected $($vfxWheel.digests.sha256)"
-        }
+    $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $vfxFile).Hash
+    if ($gotHash -ne "$($vfxWheel.digests.sha256)") {   # none given counts as wrong
+        throw "SHA-256 mismatch for $($vfxWheel.filename): got $gotHash, expected $($vfxWheel.digests.sha256)"
     }
     Expand-WheelFiles $vfxFile $dlls $dest
 
@@ -102,16 +111,14 @@ try {
         $cuFile = Join-Path $tmp $cuWheel.filename
         Write-Host "  Downloading $($cuWheel.filename) for cudart64_12.dll ..."
         Get-File $cuWheel.url $cuFile
-        if ($cuWheel.digests.sha256) {
-            $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cuFile).Hash.ToLowerInvariant()
-            if ($gotHash -ne $cuWheel.digests.sha256.ToLowerInvariant()) {
-                throw "SHA-256 mismatch for $($cuWheel.filename): got $gotHash, expected $($cuWheel.digests.sha256)"
-            }
+        $gotHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cuFile).Hash
+        if ($gotHash -ne "$($cuWheel.digests.sha256)") {   # none given counts as wrong
+            throw "SHA-256 mismatch for $($cuWheel.filename): got $gotHash, expected $($cuWheel.digests.sha256)"
         }
         Expand-WheelFiles $cuFile @('cudart64_12.dll') $dest
     }
 } finally {
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 $stillMissing = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $dest $_)) })

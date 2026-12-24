@@ -2174,6 +2174,35 @@ pub(super) mod gpu {
         }
     }
 
+    /// A console wave that goes around an exchange on its own count of lanes: in a group of two
+    /// console waves it gets the exchange's barriers on its side ([`crate::emit::even_barriers`]);
+    /// a group of one wave, whose two host waves count alike, is left as it is.
+    #[test]
+    fn a_wave_of_several_goes_around_an_exchange_with_its_barriers() {
+        // SOP1 `s_bcnt1_i32_b64 s<sdst>, vcc`, SOPP `s_cbranch_scc0`.
+        const fn s_bcnt1_vcc64(sdst: u32) -> u32 {
+            0xBE80_0000 | sdst << 16 | 0x10 << 8 | VCC_LO
+        }
+        const fn s_cbranch_scc0(skip: u32) -> u32 {
+            0xBF80_0000 | 4 << 16 | skip
+        }
+        let body = [
+            v_cmp_eq_v0(5), s_bcnt1_vcc64(16), s_cbranch_scc0(3),
+            v_cmp_eq_v0(6), s_bcnt1_vcc64(17), vop1(1, 0, 17), S_BARRIER,
+        ];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let made = |threads: u32, on: bool| {
+            crate::emit::with_even_barriers(on, || {
+                build_cs_with(&body, false, [threads, 1, 1], true, true).dxil
+            })
+        };
+        let (two, two_off) = (made(128, true), made(128, false));
+        let (one, one_off) = (made(64, true), made(64, false));
+        lower::TEST_HOST_WAVE32.set(was);
+        assert_ne!(two, two_off, "two console waves");
+        assert_eq!(one, one_off, "one console wave");
+    }
+
     #[test]
     fn single_guard_scalar_and_barrier_preserve_both_wave_decisions() {
         let body = [

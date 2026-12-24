@@ -11,7 +11,8 @@
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch): no stick, no dead zone, no
 //! smoothing, no acceleration. While the weapon / radio wheel is open, while
-//! holding `right_stick_mouse` (default Alt), or while the title has not asked
+//! holding `right_stick_mouse` (default Alt), in an activity that wants the
+//! right stick for itself ([`stick_context`]), or while the title has not asked
 //! for the camera lately (menus, the map), the mouse goes to the right stick
 //! as before. Nothing is hooked unless M&K is enabled and the hook's prologue
 //! matches that build's bytes.
@@ -50,6 +51,19 @@ const CONTROL_ENTRY_FLAGS_OFF: usize = 0x158;
 const CONTROL_ENTRY_ACTIVE_BIT: u8 = 0x02;
 const CONTROL_ACTION_COUNT: usize = 0x35a;
 const CONTROL_MAX_SLOT: usize = 4096;
+/// `CControl`'s stacks of input contexts, as `0x1441cb7a0` reads the top of
+/// one: how many stacks there are, then per stack how many contexts it holds
+/// (u32) and where (a pointer, 4 bytes on). An entry is 16 bytes and starts
+/// with the context's index (u16) in the table of records.
+const CONTEXT_STACKS_OFF: usize = 0x0f44;
+const CONTEXT_STACK_OFF: usize = 0x0f6c;
+const CONTEXT_STACK_STRIDE: usize = 0x60;
+const CONTEXT_ENTRY_SIZE: usize = 16;
+const CONTEXT_TABLE_OFF: usize = 0x27d8;
+const CONTEXT_RECORD_SIZE: usize = 0x98;
+const CONTEXT_RECORD_HASH_OFF: usize = 0x84;
+/// As many stacks as fit before the table's pointer.
+const CONTEXT_MAX_STACKS: usize = 64;
 
 /// Verified action indices in build 1.0.2.1's `0x146191240` action table.
 const ACT_MOVE_LR: usize = 65; // INPUT_MOVE_LR (0x4d8fb4c1)
@@ -95,6 +109,8 @@ static LAST_ZOOM: [AtomicU32; 2] = [AtomicU32::new(0x3F80_0000), AtomicU32::new(
 struct WarpLookTracker {
     cum_mouse: [f64; 2],
     pulled_cum: Option<[f64; 2]>,
+    /// The title's own look turns, summed (the right stick's).
+    cum_pad: [f64; 2],
     pad_block: usize,
     pad_last_us: u64,
     pad_dt_s: f32,
@@ -105,6 +121,7 @@ struct WarpLookTracker {
 static WARP_LOOK: Mutex<WarpLookTracker> = Mutex::new(WarpLookTracker {
     cum_mouse: [0.0, 0.0],
     pulled_cum: None,
+    cum_pad: [0.0, 0.0],
     pad_block: 0,
     pad_last_us: 0,
     pad_dt_s: 0.0,
@@ -120,6 +137,13 @@ static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// and lets mouse horizontal movement drive `right_x`.
 static POOL_AIM_CACHED: AtomicBool = AtomicBool::new(false);
 static POOL_AIM_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// Whether an activity wants the right stick for itself ([`stick_context`]),
+/// refreshed on the input poll.
+static ACTIVITY_STICK_CACHED: AtomicBool = AtomicBool::new(false);
+static ACTIVITY_STICK_CACHED_US: AtomicU64 = AtomicU64::new(0);
+/// The contexts are looked at this often; the input poll is faster.
+const CONTEXT_SCAN_US: u64 = 20_000;
+static CONTEXT_SCAN_AT_US: AtomicU64 = AtomicU64::new(0);
 /// Mouse counts not yet given to the camera, with when non-zero motion was
 /// last received (µs since [`START`]; 0: none since the last clear).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -290,6 +314,202 @@ fn cached_pool_aim_active() -> bool {
     }
 }
 
+/// What `XIAOHU_ACTIVITY_STICK` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivityStick {
+    /// `0`: the mouse stays on the direct camera in every activity.
+    Off,
+    /// Unset or `1`: only the activities of [`StickContext::Stick`].
+    On,
+    /// `tools`: also those of [`StickContext::Maybe`] while no weapon is in hand.
+    Tools,
+    /// `all`: also [`StickContext::Maybe`] with a weapon in hand.
+    All,
+}
+
+fn parse_activity_stick(value: Option<&str>) -> ActivityStick {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => ActivityStick::Off,
+        Some("tools" | "tool") => ActivityStick::Tools,
+        Some("all") => ActivityStick::All,
+        _ => ActivityStick::On,
+    }
+}
+
+static ACTIVITY_STICK: LazyLock<ActivityStick> =
+    LazyLock::new(|| parse_activity_stick(std::env::var("XIAOHU_ACTIVITY_STICK").ok().as_deref()));
+
+/// How sure it is that an input context of the title needs the mouse on the
+/// right stick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StickContext {
+    /// It has right-stick actions of its own (turn, pick a lock, script axes)
+    /// and switches the look actions off: a pad cannot turn the camera there,
+    /// so there is no aiming to lose.
+    Stick,
+    /// The look actions stay on, so the camera may be the player's: on the
+    /// stick the mouse would feel softer. Whether such an activity needs the
+    /// stick is not known; only on request.
+    Maybe,
+}
+
+/// The contexts of build 1.0.2.1 (its input-context data) in which the right
+/// stick is the activity's. Pool has its own rule ([`is_pool_aim_active`]).
+fn stick_context(hash: u32) -> Option<StickContext> {
+    match hash {
+        // MINIGAME_ROTATE_RIGHT_STICK_*, the look actions off.
+        0x1a77_3cee
+        // SCRIPT_RIGHT_AXIS_*, the look actions off.
+        | 0x243f_5354
+        // LOCKPICK_RIGHT_*, LOCKPICK_SINGLE_STICK_*, both sticks: the look actions off.
+        | 0x479a_57fa | 0xf4fd_c93b | 0xd8f9_e406 => Some(StickContext::Stick),
+        // MOVE_* and MINIGAME_ROTATE_RIGHT_STICK_*; it leaves the look actions on.
+        0x2374_45ed
+        // AIM, ATTACK, LOOK_* / the same with MOVE_*, CONTEXT_RT and REVEAL_HUD.
+        | 0xab2b_3010 | 0xdc45_d1f4 => Some(StickContext::Maybe),
+        _ => None,
+    }
+}
+
+/// Whether the mouse belongs on the right stick with these contexts on.
+/// `unarmed` is asked only when it matters.
+fn wants_stick(
+    contexts: &[u32],
+    setting: ActivityStick,
+    unarmed: impl FnOnce() -> Option<bool>,
+) -> bool {
+    let has = |kind| contexts.iter().any(|&h| stick_context(h) == Some(kind));
+    let maybe = || has(StickContext::Maybe);
+    match setting {
+        ActivityStick::Off => false,
+        ActivityStick::On => has(StickContext::Stick),
+        ActivityStick::Tools => has(StickContext::Stick) || (maybe() && unarmed() == Some(true)),
+        ActivityStick::All => has(StickContext::Stick) || maybe(),
+    }
+}
+
+/// The top context of each of `CControl`'s stacks at `ctrl`: how many went
+/// into `out`. The stacks live on the heap and change on the title's thread,
+/// so they are read with `read`, which fails instead of faulting.
+///
+/// # Safety
+/// `ctrl` points to a readable `CControl` block.
+unsafe fn active_contexts_at(
+    ctrl: usize,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    out: &mut [u32; CONTEXT_MAX_STACKS],
+) -> usize {
+    // SAFETY: inside the block, as the caller promises.
+    let (stacks, table) = unsafe {
+        (
+            ((ctrl + CONTEXT_STACKS_OFF) as *const u32).read_unaligned() as usize,
+            ((ctrl + CONTEXT_TABLE_OFF) as *const u64).read_unaligned(),
+        )
+    };
+    if !ptr_ok(table) {
+        return 0;
+    }
+    let mut found = 0;
+    for i in 0..stacks.min(CONTEXT_MAX_STACKS) {
+        let stack = ctrl + CONTEXT_STACK_OFF + i * CONTEXT_STACK_STRIDE;
+        // SAFETY: as above.
+        let (count, entries) = unsafe {
+            (
+                (stack as *const u32).read_unaligned() as usize,
+                ((stack + 4) as *const u64).read_unaligned(),
+            )
+        };
+        if !(1..=1024).contains(&count) || !ptr_ok(entries) {
+            continue;
+        }
+        let mut index = [0u8; 2];
+        if !read(entries as usize + (count - 1) * CONTEXT_ENTRY_SIZE, &mut index) {
+            continue;
+        }
+        let index = u16::from_le_bytes(index);
+        if index == u16::MAX {
+            continue;
+        }
+        let mut hash = [0u8; 4];
+        let record = table as usize + usize::from(index) * CONTEXT_RECORD_SIZE;
+        if read(record + CONTEXT_RECORD_HASH_OFF, &mut hash) && hash != [0; 4] {
+            out[found] = u32::from_le_bytes(hash);
+            found += 1;
+        }
+    }
+    found
+}
+
+/// The game groups of the title's activities (`crate::inputrules::Context::group`).
+const ACTIVITY_GROUPS: [u32; 3] = [0x1ce0_4f7f, 0x5920_67fd, 0xf37c_6bae];
+
+/// Logs the activity contexts that are on when they change, so that a release
+/// log names the activity a player could not use the mouse in.
+fn note_activity_contexts(contexts: &[u32], mouse_on_stick: bool) {
+    const MAX_LINES: u32 = 200;
+    /// The contexts logged last, when, and how many lines so far.
+    static LAST: Mutex<(Vec<u32>, u64, u32)> = Mutex::new((Vec::new(), 0, 0));
+    let mut on: Vec<u32> = contexts
+        .iter()
+        .copied()
+        .filter(|&h| {
+            stick_context(h).is_some()
+                || crate::inputrules::context(h).is_some_and(|c| ACTIVITY_GROUPS.contains(&c.group))
+        })
+        .collect();
+    on.sort_unstable();
+    on.dedup();
+    let now = now_us();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == on
+        || last.2 >= MAX_LINES
+        || (last.1 != 0 && now.saturating_sub(last.1) < 1_000_000)
+    {
+        return;
+    }
+    tracing::info!(
+        contexts = %on.iter().map(|h| format!("{h:08X}")).collect::<Vec<_>>().join(" "),
+        mouse_on_stick,
+        title_asks_for_look = look_live_at(now),
+        "activity controls: input contexts changed"
+    );
+    *last = (on, now, last.2 + 1);
+}
+
+/// Refreshes, from the input poll thread, whether an activity wants the mouse
+/// on the right stick. `playing` is false in menus, on the map, on the weapon
+/// wheel and while the keyboard drives or flies: the contexts are not looked
+/// at then.
+pub fn refresh_activity_stick(playing: bool) -> bool {
+    let base = hud_query_base();
+    if base == 0 || !playing || *ACTIVITY_STICK == ActivityStick::Off {
+        ACTIVITY_STICK_CACHED.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let now = now_us();
+    let mut wants = ACTIVITY_STICK_CACHED.load(Ordering::Relaxed);
+    if now.saturating_sub(CONTEXT_SCAN_AT_US.load(Ordering::Relaxed)) >= CONTEXT_SCAN_US {
+        CONTEXT_SCAN_AT_US.store(now, Ordering::Relaxed);
+        let mut contexts = [0u32; CONTEXT_MAX_STACKS];
+        // SAFETY: `IMAGE_BASE` is set only for the known build; `CONTROL_MGR` lies in its `.data`.
+        let n = unsafe {
+            active_contexts_at(base + CONTROL_MGR, crate::process_memory::copy, &mut contexts)
+        };
+        wants = wants_stick(&contexts[..n], *ACTIVITY_STICK, crate::vehicle::is_unarmed);
+        note_activity_contexts(&contexts[..n], wants);
+    }
+    ACTIVITY_STICK_CACHED.store(wants, Ordering::Relaxed);
+    ACTIVITY_STICK_CACHED_US.store(now, Ordering::Release);
+    wants
+}
+
+fn cached_activity_stick() -> bool {
+    let last = ACTIVITY_STICK_CACHED_US.load(Ordering::Acquire);
+    last != 0
+        && now_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US
+        && ACTIVITY_STICK_CACHED.load(Ordering::Relaxed)
+}
+
 /// Converts raw mouse counts `(dx, dy)` into `[heading, pitch]` radians using
 /// sensitivity `sens`, per-axis title zoom scales `zoom`, and Y-axis inversion.
 /// World is Z-up, right-handed: `+dx` (right) turns clockwise (`-heading`),
@@ -346,6 +566,8 @@ fn note_title_pad_turn(block: usize, delta: [f32; 2]) {
                 tracker.pad_dt_s = dt_s;
                 tracker.pad_rate = [delta[0] / dt_s, delta[1] / dt_s];
                 tracker.pad_stick_then = stick;
+                tracker.cum_pad[0] += f64::from(delta[0]);
+                tracker.cum_pad[1] += f64::from(delta[1]);
             }
             tracker.pad_last_us = now;
             tracker.pad_block = block;
@@ -437,16 +659,22 @@ fn frame_warp_look_sample() -> Option<xiaohu_gpu::framewarp::LookSample> {
     })
 }
 
-/// Returns the cumulative mouse look angle consumed by the title's latest
-/// `look_pull` (for stamping frame builds in `xiaohu_gpu::framewarp`).
-fn frame_warp_pulled_cum() -> Option<[f64; 2]> {
-    if BASE.load(Ordering::Acquire) == 0 {
-        return None;
+/// What the tick that just ended used: the look turns its `look_pull` took
+/// and where the player stands (for stamping frame builds in
+/// `xiaohu_gpu::framewarp`, on the title's update thread).
+fn frame_warp_stamp() -> xiaohu_gpu::framewarp::FrameStamp {
+    let (mouse, pad) = {
+        let tracker = WARP_LOOK.lock().unwrap_or_else(|e| e.into_inner());
+        (tracker.pulled_cum, tracker.cum_pad)
+    };
+    let base = IMAGE_BASE.load(Ordering::Acquire);
+    xiaohu_gpu::framewarp::FrameStamp {
+        mouse: mouse.filter(|_| BASE.load(Ordering::Acquire) != 0),
+        pad,
+        // SAFETY: `IMAGE_BASE` is set only for the matched build's image.
+        player: if base == 0 { None } else { unsafe { crate::vehicle::player_on_foot_at(base) } },
+        first_person: crate::firstperson::on(),
     }
-    WARP_LOOK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pulled_cum
 }
 
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
@@ -490,8 +718,9 @@ pub fn clear_motion() {
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera recently (or recent motion crossed a short frame
-/// hitch), no weapon / radio wheel is open, pool cue aiming is not active,
-/// and `right_stick_mouse` (default Alt) is not held. Otherwise the mouse goes
+/// hitch), no weapon / radio wheel is open, pool cue aiming is not active, no
+/// activity wants the right stick ([`stick_context`]), and `right_stick_mouse`
+/// (default Alt) is not held. Otherwise the mouse goes
 /// to the right stick.
 ///
 /// The 250 ms hitch grace deliberately does not query pause/shop menu or map
@@ -502,7 +731,10 @@ pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
-    look_live_at(now_us()) && !cached_radial_wheel_active() && !cached_pool_aim_active()
+    look_live_at(now_us())
+        && !cached_radial_wheel_active()
+        && !cached_pool_aim_active()
+        && !cached_activity_stick()
 }
 
 /// [`camera_live`]'s timing at `now`: the title asked for the camera within
@@ -613,6 +845,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     if cached_radial_wheel_active()
         || cached_pool_aim_active()
+        || cached_activity_stick()
         || mouse::right_stick_mouse_active()
     {
         clear_motion();
@@ -920,7 +1153,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         }
     };
     AFTER.store(stub, Ordering::Relaxed);
-    xiaohu_gpu::framewarp::set_look_source(frame_warp_look_sample, frame_warp_pulled_cum);
+    xiaohu_gpu::framewarp::set_look_source(frame_warp_look_sample, frame_warp_stamp);
     // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
     match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
         Ok(()) => {
@@ -1164,6 +1397,127 @@ mod tests {
                 super::ACT_MINIGAME_POOL_ADJUST_AIM_LR
             ));
         }
+    }
+
+    #[test]
+    fn activity_stick_setting_is_on_unless_told_otherwise() {
+        use super::{ActivityStick, parse_activity_stick};
+        for on in [None, Some(""), Some("1"), Some("on")] {
+            assert_eq!(parse_activity_stick(on), ActivityStick::On, "{on:?}");
+        }
+        for off in ["0", " OFF ", "false", "no"] {
+            assert_eq!(parse_activity_stick(Some(off)), ActivityStick::Off, "{off}");
+        }
+        assert_eq!(parse_activity_stick(Some("All")), ActivityStick::All);
+        assert_eq!(parse_activity_stick(Some("tools")), ActivityStick::Tools);
+    }
+
+    #[test]
+    fn only_activities_without_a_camera_take_the_mouse_unless_asked() {
+        use super::{ActivityStick::*, wants_stick};
+        let on_foot = crate::namehash::joaat("OnFoot");
+        let armed = || Some(false);
+        let unarmed = || Some(true);
+        // Plain play, and pool, which has a rule of its own.
+        assert!(!wants_stick(&[], On, unarmed));
+        assert!(!wants_stick(&[on_foot, 0xb452_c1da], All, unarmed));
+        // Turn, lock and script-stick activities with the look actions off:
+        // whatever is in hand.
+        for h in [0x1a77_3cee, 0x243f_5354, 0x479a_57fa, 0xf4fd_c93b, 0xd8f9_e406] {
+            assert!(wants_stick(&[on_foot, h], On, armed), "{h:08x}");
+            assert!(!wants_stick(&[on_foot, h], Off, unarmed), "{h:08x}");
+        }
+        // The look actions are on: the exact camera stays, unless asked for.
+        for h in [0x2374_45ed, 0xab2b_3010, 0xdc45_d1f4] {
+            assert!(!wants_stick(&[on_foot, h], On, unarmed), "{h:08x}");
+            assert!(wants_stick(&[on_foot, h], Tools, unarmed), "{h:08x}");
+            assert!(!wants_stick(&[on_foot, h], Tools, armed), "{h:08x}");
+            assert!(!wants_stick(&[on_foot, h], Tools, || None), "{h:08x}");
+            assert!(wants_stick(&[on_foot, h], All, armed), "{h:08x}");
+        }
+    }
+
+    /// The table names contexts the title's own data has, each in a group that
+    /// the log line covers.
+    #[test]
+    fn stick_contexts_are_the_titles() {
+        for h in [
+            0x1a77_3cee_u32, 0x2374_45ed, 0x243f_5354, 0x479a_57fa, 0xf4fd_c93b, 0xd8f9_e406,
+            0xab2b_3010, 0xdc45_d1f4,
+        ] {
+            assert!(super::stick_context(h).is_some(), "{h:08x}");
+            let c = crate::inputrules::context(h).unwrap_or_else(|| panic!("{h:08x} unknown"));
+            assert!(super::ACTIVITY_GROUPS.contains(&c.group), "{h:08x} group {:08x}", c.group);
+        }
+    }
+
+    #[test]
+    fn active_contexts_are_the_tops_of_the_stacks() {
+        use super::*;
+        let mut ctrl = vec![0u8; CONTEXT_TABLE_OFF + 8];
+        let mut table = vec![0u64; 4 * CONTEXT_RECORD_SIZE / 8];
+        let base = table.as_mut_ptr() as usize;
+        for (i, hash) in [0x11u32, 0xab2b_3010, 0x33].into_iter().enumerate() {
+            let at = i * CONTEXT_RECORD_SIZE + CONTEXT_RECORD_HASH_OFF;
+            // SAFETY: inside `table`, which holds four records.
+            unsafe { ((base + at) as *mut u32).write_unaligned(hash) };
+        }
+        // Stack 0: two contexts, the second on top. Stack 1: empty. Stack 2:
+        // its top has no record. Stack 3: one context.
+        let two = [[0u64, 0], [1, 0]];
+        let none = [[u64::from(u16::MAX), 0]];
+        let one = [[2u64, 0]];
+        let put = |ctrl: &mut [u8], i: usize, n: u32, at: usize| {
+            let o = CONTEXT_STACK_OFF + i * CONTEXT_STACK_STRIDE;
+            ctrl[o..o + 4].copy_from_slice(&n.to_le_bytes());
+            ctrl[o + 4..o + 12].copy_from_slice(&(at as u64).to_le_bytes());
+        };
+        put(&mut ctrl, 0, 2, two.as_ptr() as usize);
+        put(&mut ctrl, 2, 1, none.as_ptr() as usize);
+        put(&mut ctrl, 3, 1, one.as_ptr() as usize);
+        // Beyond the number of stacks: never read.
+        put(&mut ctrl, 4, 1, one.as_ptr() as usize);
+        ctrl[CONTEXT_STACKS_OFF..CONTEXT_STACKS_OFF + 4].copy_from_slice(&4u32.to_le_bytes());
+        ctrl[CONTEXT_TABLE_OFF..CONTEXT_TABLE_OFF + 8].copy_from_slice(&(base as u64).to_le_bytes());
+
+        let read = |at: usize, out: &mut [u8]| {
+            // SAFETY: the test's own buffers.
+            out.copy_from_slice(unsafe { std::slice::from_raw_parts(at as *const u8, out.len()) });
+            true
+        };
+        let mut out = [0u32; CONTEXT_MAX_STACKS];
+        // SAFETY: `ctrl` covers every offset read.
+        let n = unsafe { active_contexts_at(ctrl.as_ptr() as usize, read, &mut out) };
+        assert_eq!(out[..n], [0xab2b_3010, 0x33]);
+        // A stack that went away meanwhile gives nothing, not a fault.
+        // SAFETY: as above.
+        let n = unsafe { active_contexts_at(ctrl.as_ptr() as usize, |_, _| false, &mut out) };
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn camera_live_pauses_while_an_activity_has_the_stick() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let now = super::now_us();
+        let base = super::BASE.swap(0x1000, Ordering::SeqCst);
+        let look = super::LAST_LOOK_US.swap(now, Ordering::SeqCst);
+        let wheel = super::RADIAL_WHEEL_CACHED.swap(false, Ordering::SeqCst);
+        let wheel_us = super::RADIAL_WHEEL_CACHED_US.swap(now, Ordering::SeqCst);
+        let on = super::ACTIVITY_STICK_CACHED.swap(true, Ordering::SeqCst);
+        let on_us = super::ACTIVITY_STICK_CACHED_US.swap(now, Ordering::SeqCst);
+
+        let during = super::camera_live();
+        super::ACTIVITY_STICK_CACHED.store(false, Ordering::SeqCst);
+        let after = super::camera_live();
+
+        super::BASE.store(base, Ordering::SeqCst);
+        super::LAST_LOOK_US.store(look, Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED.store(wheel, Ordering::SeqCst);
+        super::RADIAL_WHEEL_CACHED_US.store(wheel_us, Ordering::SeqCst);
+        super::ACTIVITY_STICK_CACHED.store(on, Ordering::SeqCst);
+        super::ACTIVITY_STICK_CACHED_US.store(on_us, Ordering::SeqCst);
+        assert!(!during, "the activity's stick gets the mouse");
+        assert!(after, "the direct camera is back once the activity ends");
     }
 
     #[test]

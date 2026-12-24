@@ -11,6 +11,7 @@
 // - Precision mode: all. No [noinline] functions.
 
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0) { uint4 ud[4]; };
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -539,7 +540,7 @@ PSOut main(PSIn pin)
     v1 = pin.pos.x;
     v2 = pin.pos.y;
     v5 = ud[3u];
-    v6 = v5.w;
+    v6 = XIAOHU_HOST_ZERO(v5.w);
     v7 = (2u + v6);
     v8 = ud[v7];
     v9 = v8.y;
@@ -559,7 +560,7 @@ PSOut main(PSIn pin)
     v23 = (v22 << (2u & 31u));
     v27 = asfloat(table_lists.Load(v23));
     v28 = v27;
-    v29 = asuint(v28);
+    v29 = XIAOHU_FIRST_LANE(asuint(v28));
     v32 = heap_tex2d(v29).Load(int3(asint(v11), asint(v10), 0));
     v33 = v32.x;
     v34 = v32.y;
@@ -573,7 +574,7 @@ PSOut main(PSIn pin)
     v43 = asuint(v42);
     v44 = (v43 >> (31u & 31u));
     v45 = (v44 != 0u);
-    v46 = select(v45, HEAP_VIEW_SLOT, v43);
+    v46 = XIAOHU_FIRST_LANE(select(v45, HEAP_VIEW_SLOT, v43));
     v47 = (v43 << (4u & 31u));
     v50 = select(v45, 0u, v43);
     v51 = min(v50, 2097151u);
@@ -599,7 +600,7 @@ PSOut main(PSIn pin)
     v93 = asuint(v92);
     v94 = (v93 >> (31u & 31u));
     v95 = (v94 != 0u);
-    v96 = select(v95, HEAP_VIEW_SLOT, v93);
+    v96 = XIAOHU_FIRST_LANE(select(v95, HEAP_VIEW_SLOT, v93));
     v97 = (v93 << (4u & 31u));
     v100 = select(v95, 0u, v93);
     v101 = min(v100, 2097151u);
@@ -627,7 +628,7 @@ PSOut main(PSIn pin)
     v135 = (v134 << (2u & 31u));
     v137 = asfloat(table_lists.Load(v135));
     v138 = v137;
-    v139 = asuint(v138);
+    v139 = XIAOHU_FIRST_LANE(asuint(v138));
     v142 = heap_tex2d(v139).Load(int3(asint(v11), asint(v10), 0));
     v143 = v142.z;
     v144 = v142.w;
@@ -636,7 +637,7 @@ PSOut main(PSIn pin)
     v147 = (v146 << (2u & 31u));
     v149 = asfloat(table_lists.Load(v147));
     v150 = v149;
-    v151 = asuint(v150);
+    v151 = XIAOHU_FIRST_LANE(asuint(v150));
     v154 = heap_tex2d_u(v151).Load(int3(asint(v11), asint(v10), 0));
     v155 = v154.y;
     v156 = (v124 + 4294967295u);
@@ -649,7 +650,7 @@ PSOut main(PSIn pin)
     v163 = (v162 << (2u & 31u));
     v165 = asfloat(table_lists.Load(v163));
     v166 = v165;
-    v167 = asuint(v166);
+    v167 = XIAOHU_FIRST_LANE(asuint(v166));
     v170 = heap_tex2d(v167).Load(int3(asint(v11), asint(v10), 0));
     v171 = v170.x;
     v172 = v170.y;
@@ -659,7 +660,7 @@ PSOut main(PSIn pin)
     v176 = (v175 << (2u & 31u));
     v178 = asfloat(table_lists.Load(v176));
     v179 = v178;
-    v180 = asuint(v179);
+    v180 = XIAOHU_FIRST_LANE(asuint(v179));
     v183 = heap_tex2d_u(v180).Load(int3(asint(v158), asint(v160), 0));
     v184 = v183.x;
     v185 = (v20 + 3968u);
@@ -667,7 +668,7 @@ PSOut main(PSIn pin)
     v187 = (v186 << (2u & 31u));
     v189 = asfloat(table_lists.Load(v187));
     v190 = v189;
-    v191 = asuint(v190);
+    v191 = XIAOHU_FIRST_LANE(asuint(v190));
     v194 = heap_tex2d(v191).Load(int3(asint(v11), asint(v10), 0));
     v195 = v194.x;
     v196 = asuint(v195);
@@ -676,7 +677,7 @@ PSOut main(PSIn pin)
     v199 = (v198 << (2u & 31u));
     v201 = asfloat(table_lists.Load(v199));
     v202 = v201;
-    v203 = asuint(v202);
+    v203 = XIAOHU_FIRST_LANE(asuint(v202));
     v206 = heap_tex2d(v203).Load(int3(asint(v11), asint(v10), 0));
     v207 = v206.x;
     v208 = v206.y;
@@ -813,10 +814,10 @@ PSOut main(PSIn pin)
     v452 = (v451 & 12u);
     v475 = (v474 != 0u);
     v486 = (v485 & 12u);
-    v442 = select(v441, HEAP_VIEW_SLOT, v439);
+    v442 = XIAOHU_FIRST_LANE(select(v441, HEAP_VIEW_SLOT, v439));
     v444 = select(v441, 0u, v439);
     v453 = (v443 | v452);
-    v476 = select(v475, HEAP_VIEW_SLOT, v473);
+    v476 = XIAOHU_FIRST_LANE(select(v475, HEAP_VIEW_SLOT, v473));
     v478 = select(v475, 0u, v473);
     v487 = (v477 | v486);
     v445 = min(v444, 2097151u);
@@ -908,9 +909,9 @@ PSOut main(PSIn pin)
     v578 = (v574 << (4u & 31u));
     v558 = (v557 != 0u);
     v576 = (v575 != 0u);
-    v559 = select(v558, HEAP_VIEW_SLOT, v556);
+    v559 = XIAOHU_FIRST_LANE(select(v558, HEAP_VIEW_SLOT, v556));
     v561 = select(v558, v560, 0u);
-    v577 = select(v576, HEAP_VIEW_SLOT, v574);
+    v577 = XIAOHU_FIRST_LANE(select(v576, HEAP_VIEW_SLOT, v574));
     v579 = select(v576, v578, 0u);
     v564 = (v561 + 192u);
     v591 = (v579 + 1856u);
@@ -937,7 +938,7 @@ PSOut main(PSIn pin)
         v601 = (v600 << (2u & 31u));
         v603 = asfloat(table_lists.Load(v601));
         v604 = v603;
-        v605 = asuint(v604);
+        v605 = XIAOHU_FIRST_LANE(asuint(v604));
         v608 = heap_tex2d(v605).Load(int3(asint(v11), asint(v10), 0));
         v609 = v608.x;
         v610 = (v20 + 2656u);
@@ -945,7 +946,7 @@ PSOut main(PSIn pin)
         v612 = (v611 << (2u & 31u));
         v614 = asfloat(table_lists.Load(v612));
         v615 = v614;
-        v616 = asuint(v615);
+        v616 = XIAOHU_FIRST_LANE(asuint(v615));
         v619 = heap_tex2d(v616).Load(int3(asint(v11), asint(v10), 0));
         v620 = v619.x;
         v621 = (0.0f < v609);
@@ -1044,7 +1045,7 @@ PSOut main(PSIn pin)
         v746 = asuint(v745);
         v747 = (v746 >> (31u & 31u));
         v748 = (v747 != 0u);
-        v749 = select(v748, HEAP_VIEW_SLOT, v746);
+        v749 = XIAOHU_FIRST_LANE(select(v748, HEAP_VIEW_SLOT, v746));
         v750 = (v746 << (4u & 31u));
         v751 = select(v748, v750, 0u);
         v755 = asfloat(heap_bab(v749).Load4(v751));
@@ -1081,7 +1082,7 @@ PSOut main(PSIn pin)
         v804 = (v803 << (2u & 31u));
         v806 = asfloat(table_lists.Load(v804));
         v807 = v806;
-        v808 = asuint(v807);
+        v808 = XIAOHU_FIRST_LANE(asuint(v807));
         v813 = heap_tex2d(v808).SampleLevel(samp0, float2(v786, v789), 0.0f);
         v814 = v813.x;
         v815 = v813.y;
@@ -1095,7 +1096,7 @@ PSOut main(PSIn pin)
         v824 = (v823 << (2u & 31u));
         v826 = asfloat(table_lists.Load(v824));
         v827 = v826;
-        v828 = asuint(v827);
+        v828 = XIAOHU_FIRST_LANE(asuint(v827));
         v831 = heap_tex2d(v828).SampleLevel(samp0, float2(v796, v801), 0.0f);
         v832 = v831.x;
         v833 = v831.y;
@@ -1106,7 +1107,7 @@ PSOut main(PSIn pin)
         v838 = (v837 << (2u & 31u));
         v840 = asfloat(table_lists.Load(v838));
         v841 = v840;
-        v842 = asuint(v841);
+        v842 = XIAOHU_FIRST_LANE(asuint(v841));
         v845 = heap_tex2d(v842).SampleLevel(samp0, float2(v786, v789), 0.0f);
         v846 = v845.x;
         v847 = v845.y;
@@ -1117,7 +1118,7 @@ PSOut main(PSIn pin)
         v852 = (v851 << (2u & 31u));
         v854 = asfloat(table_lists.Load(v852));
         v855 = v854;
-        v856 = asuint(v855);
+        v856 = XIAOHU_FIRST_LANE(asuint(v855));
         v859 = heap_tex2d(v856).SampleLevel(samp0, float2(v796, v801), 0.0f);
         v860 = v859.x;
         v861 = v859.y;
@@ -1319,7 +1320,7 @@ PSOut main(PSIn pin)
     v1147 = (v1146 << (2u & 31u));
     v1149 = asfloat(table_lists.Load(v1147));
     v1150 = v1149;
-    v1151 = asuint(v1150);
+    v1151 = XIAOHU_FIRST_LANE(asuint(v1150));
     v1156 = heap_tex2d(v1151).SampleLevel(samp1, float2(v1106, v1102), 0.0f);
     v1157 = v1156.x;
     v1158 = v1156.y;
@@ -1452,7 +1453,7 @@ PSOut main(PSIn pin)
     v1411 = (v1410 >> (31u & 31u));
     v1414 = (v1410 << (4u & 31u));
     v1412 = (v1411 != 0u);
-    v1413 = select(v1412, HEAP_VIEW_SLOT, v1410);
+    v1413 = XIAOHU_FIRST_LANE(select(v1412, HEAP_VIEW_SLOT, v1410));
     v1415 = select(v1412, v1414, 0u);
     v1418 = (v1415 + 480u);
     v1420 = asfloat(heap_bab(v1413).Load4(v1418));
@@ -1487,7 +1488,7 @@ PSOut main(PSIn pin)
     v1508 = (v1507 << (2u & 31u));
     v1510 = asfloat(table_lists.Load(v1508));
     v1511 = v1510;
-    v1512 = asuint(v1511);
+    v1512 = XIAOHU_FIRST_LANE(asuint(v1511));
     if (v1444) {
         v1708 = 0u;
     } else {
@@ -1508,7 +1509,7 @@ PSOut main(PSIn pin)
         v1465 = (v1464 << (2u & 31u));
         v1467 = asfloat(table_lists.Load(v1465));
         v1468 = v1467;
-        v1469 = asuint(v1468);
+        v1469 = XIAOHU_FIRST_LANE(asuint(v1468));
         v1472 = min(v1462, 134217727u);
         v1473 = heap_buf_f(v1469).Load(v1472);
         v1474 = v1473.x;
@@ -1518,7 +1519,7 @@ PSOut main(PSIn pin)
         v1478 = (v1477 << (2u & 31u));
         v1480 = asfloat(table_lists.Load(v1478));
         v1481 = v1480;
-        v1482 = asuint(v1481);
+        v1482 = XIAOHU_FIRST_LANE(asuint(v1481));
         v1485 = heap_tex2d(v1482).Load(int3(asint(v11), asint(v10), 0));
         v1486 = v1485.x;
         v1487 = (v1475 >> (14u & 31u));
@@ -1735,7 +1736,7 @@ PSOut main(PSIn pin)
     v1715 = asuint(v1714);
     v1716 = (v1715 >> (31u & 31u));
     v1717 = (v1716 != 0u);
-    v1718 = select(v1717, HEAP_VIEW_SLOT, v1715);
+    v1718 = XIAOHU_FIRST_LANE(select(v1717, HEAP_VIEW_SLOT, v1715));
     v1719 = (v1715 << (4u & 31u));
     v1720 = select(v1717, v1719, 0u);
     v1723 = (v1720 + 528u);
@@ -1767,7 +1768,7 @@ PSOut main(PSIn pin)
     v1770 = asuint(v1769);
     v1771 = (v1770 >> (31u & 31u));
     v1772 = (v1771 != 0u);
-    v1773 = select(v1772, HEAP_VIEW_SLOT, v1770);
+    v1773 = XIAOHU_FIRST_LANE(select(v1772, HEAP_VIEW_SLOT, v1770));
     v1774 = (v1770 << (4u & 31u));
     v1777 = select(v1772, 0u, v1770);
     v1778 = min(v1777, 2097151u);
@@ -1814,7 +1815,7 @@ PSOut main(PSIn pin)
         v1823 = (v1822 << (2u & 31u));
         v1825 = asfloat(table_lists.Load(v1823));
         v1826 = v1825;
-        v1827 = asuint(v1826);
+        v1827 = XIAOHU_FIRST_LANE(asuint(v1826));
         v1832 = heap_tex2d(v1827).SampleLevel(samp0, float2(v1806, v1807), 1.0f);
         v1833 = v1832.x;
         v1834 = asuint(v1833);
@@ -1863,7 +1864,7 @@ PSOut main(PSIn pin)
     v1878 = (v1877 << (2u & 31u));
     v1880 = asfloat(table_lists.Load(v1878));
     v1881 = v1880;
-    v1882 = asuint(v1881);
+    v1882 = XIAOHU_FIRST_LANE(asuint(v1881));
     v1885 = heap_tex2d(v1882).Load(int3(asint(v11), asint(v10), 0));
     v1886 = v1885.x;
     v1887 = asuint(v1886);
@@ -1905,7 +1906,7 @@ PSOut main(PSIn pin)
         v1927 = (v1926 << (2u & 31u));
         v1929 = asfloat(table_lists.Load(v1927));
         v1930 = v1929;
-        v1931 = asuint(v1930);
+        v1931 = XIAOHU_FIRST_LANE(asuint(v1930));
         v1936 = heap_tex2d(v1931).GatherRed(samp0, float2(v1920, v1924));
         v1937 = v1936.x;
         v1938 = asuint(v1937);
@@ -2011,8 +2012,8 @@ PSOut main(PSIn pin)
         v2343 = v2342;
         v2375 = v2374;
         v2269 = (v2268 & 255u);
-        v2344 = asuint(v2343);
-        v2376 = asuint(v2375);
+        v2344 = XIAOHU_FIRST_LANE(asuint(v2343));
+        v2376 = XIAOHU_FIRST_LANE(asuint(v2375));
         if (v2005) {
             v2422 = v1999;
             v2423 = v16;
@@ -2594,8 +2595,8 @@ PSOut main(PSIn pin)
     v3061 = (v3047 >> (26u & 31u));
     v3110 = asuint(v3109);
     v3141 = asuint(v3140);
-    v3197 = asuint(v3196);
-    v3251 = asuint(v3250);
+    v3197 = XIAOHU_FIRST_LANE(asuint(v3196));
+    v3251 = XIAOHU_FIRST_LANE(asuint(v3250));
     v3049 = (v3048 != 0u);
     v3062 = (v3061 & 12u);
     v3111 = (v3110 >> (31u & 31u));
@@ -2604,7 +2605,7 @@ PSOut main(PSIn pin)
     v3142 = (v3141 >> (31u & 31u));
     v3145 = (v3141 << (4u & 31u));
     v3155 = (v3141 >> (26u & 31u));
-    v3050 = select(v3049, HEAP_VIEW_SLOT, v3047);
+    v3050 = XIAOHU_FIRST_LANE(select(v3049, HEAP_VIEW_SLOT, v3047));
     v3054 = select(v3049, 0u, v3047);
     v3063 = (v3051 | v3062);
     v3112 = (v3111 != 0u);
@@ -2612,10 +2613,10 @@ PSOut main(PSIn pin)
     v3143 = (v3142 != 0u);
     v3156 = (v3155 & 12u);
     v3055 = min(v3054, 2097151u);
-    v3113 = select(v3112, HEAP_VIEW_SLOT, v3110);
+    v3113 = XIAOHU_FIRST_LANE(select(v3112, HEAP_VIEW_SLOT, v3110));
     v3117 = select(v3112, 0u, v3110);
     v3126 = (v3114 | v3125);
-    v3144 = select(v3143, HEAP_VIEW_SLOT, v3141);
+    v3144 = XIAOHU_FIRST_LANE(select(v3143, HEAP_VIEW_SLOT, v3141));
     v3148 = select(v3143, 0u, v3141);
     v3157 = (v3145 | v3156);
     v3056 = (v3055 << (2u & 31u));
@@ -2686,7 +2687,7 @@ PSOut main(PSIn pin)
         v2998 = (v2997 << (2u & 31u));
         v3000 = asfloat(table_lists.Load(v2998));
         v3001 = v3000;
-        v3002 = asuint(v3001);
+        v3002 = XIAOHU_FIRST_LANE(asuint(v3001));
         v3007 = heap_tex2darr(v3002).SampleLevel(samp0, float3(v2989, v2990, 0.0f), 0.0f);
         v3008 = v3007.x;
         v3009 = v3007.y;
@@ -2762,7 +2763,7 @@ PSOut main(PSIn pin)
         v3231 = (v3230 << (2u & 31u));
         v3233 = asfloat(table_lists.Load(v3231));
         v3234 = v3233;
-        v3235 = asuint(v3234);
+        v3235 = XIAOHU_FIRST_LANE(asuint(v3234));
         v3238 = heap_tex2d(v3235).SampleLevel(samp1, float2(v2908, v2904), 0.0f);
         v3239 = v3238.x;
         v3241 = v3238.y;
@@ -3164,7 +3165,7 @@ PSOut main(PSIn pin)
     v4241 = (v4240 << (2u & 31u));
     v4243 = asfloat(table_lists.Load(v4241));
     v4244 = v4243;
-    v4245 = asuint(v4244);
+    v4245 = XIAOHU_FIRST_LANE(asuint(v4244));
     v4248 = heap_tex3d_u(v4245).Load(int4(asint(v4237), asint(v4238), 0, 0));
     v4249 = v4248.x;
     v4250 = (4294967295u != v4249);
@@ -3239,7 +3240,7 @@ PSOut main(PSIn pin)
             v4406 = asuint(v4405);
             v4407 = (v4406 >> (31u & 31u));
             v4408 = (v4407 != 0u);
-            v4409 = select(v4408, HEAP_VIEW_SLOT, v4406);
+            v4409 = XIAOHU_FIRST_LANE(select(v4408, HEAP_VIEW_SLOT, v4406));
             v4410 = (v4406 << (4u & 31u));
             v4413 = select(v4408, 0u, v4406);
             v4414 = min(v4413, 2097151u);
@@ -3256,7 +3257,7 @@ PSOut main(PSIn pin)
             v4972 = asuint(v4971);
             v4973 = (v4972 >> (31u & 31u));
             v4974 = (v4973 != 0u);
-            v4975 = select(v4974, HEAP_VIEW_SLOT, v4972);
+            v4975 = XIAOHU_FIRST_LANE(select(v4974, HEAP_VIEW_SLOT, v4972));
             v4976 = (v4972 << (4u & 31u));
             v4979 = select(v4974, 0u, v4972);
             v4980 = min(v4979, 2097151u);
@@ -3275,7 +3276,7 @@ PSOut main(PSIn pin)
             v5019 = (v5018 == 1u);
             v5020 = asfloat(table_lists.Load(v4289));
             v5021 = v5020;
-            v5022 = asuint(v5021);
+            v5022 = XIAOHU_FIRST_LANE(asuint(v5021));
             v5027 = select(v5019, 1097859072u, 1132396544u);
             v5028 = asfloat(v5027);
             v5029 = (1.0f / v5028);
@@ -3340,7 +3341,7 @@ PSOut main(PSIn pin)
             v5157 = (v5018 == 0u);
             v5187 = asfloat(table_lists.Load(v4297));
             v5188 = v5187;
-            v5189 = asuint(v5188);
+            v5189 = XIAOHU_FIRST_LANE(asuint(v5188));
             v5365 = asfloat(heap_bab(v96).Load(v4301));
             v5366 = v5365;
             v5367 = asuint(v5366);
@@ -3354,7 +3355,7 @@ PSOut main(PSIn pin)
             v7681 = asuint(v7680);
             v7682 = (v7681 >> (31u & 31u));
             v7683 = (v7682 != 0u);
-            v7684 = select(v7683, HEAP_VIEW_SLOT, v7681);
+            v7684 = XIAOHU_FIRST_LANE(select(v7683, HEAP_VIEW_SLOT, v7681));
             v7685 = (v7681 << (4u & 31u));
             v7688 = select(v7683, 0u, v7681);
             v7689 = min(v7688, 2097151u);
@@ -3371,7 +3372,7 @@ PSOut main(PSIn pin)
             v8198 = asuint(v8197);
             v8199 = (v8198 >> (31u & 31u));
             v8200 = (v8199 != 0u);
-            v8201 = select(v8200, HEAP_VIEW_SLOT, v8198);
+            v8201 = XIAOHU_FIRST_LANE(select(v8200, HEAP_VIEW_SLOT, v8198));
             v8202 = (v8198 << (4u & 31u));
             v8205 = select(v8200, 0u, v8198);
             v8206 = min(v8205, 2097151u);
@@ -4218,7 +4219,7 @@ PSOut main(PSIn pin)
                                             v8040 = mad(v8026, v8033, 0.5f);
                                             v8041 = (asfloat(0x80000000u) - v8039);
                                             v8042 = mad(v8041, v8038, 0.5f);
-                                            v8048 = heap_tex2d_title(v5633).SampleLevel(samp3, float2(v8040, v8042), 0.0f);
+                                            v8048 = heap_tex2d_title(XIAOHU_FIRST_LANE(v5633)).SampleLevel(samp3, float2(v8040, v8042), 0.0f);
                                             v8049 = v8048.x;
                                             v8050 = asuint(v8049);
                                             v8051 = v8048.y;
@@ -4254,7 +4255,7 @@ PSOut main(PSIn pin)
                                             v8116 = mad(v8106, v8088, v7536);
                                             v8117 = (asfloat(0x80000000u) - v8114);
                                             v8119 = mad(v8117, v8088, v7548);
-                                            v8123 = heap_tex2d_title(v5731).SampleLevel(samp1, float2(v8116, v8119), v8098);
+                                            v8123 = heap_tex2d_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp1, float2(v8116, v8119), v8098);
                                             v8124 = v8123.x;
                                             v8125 = asuint(v8124);
                                             v8126 = v8123.y;
@@ -4270,7 +4271,7 @@ PSOut main(PSIn pin)
                                             v8142 = mad(v8140, v7519, v7536);
                                             v8143 = (asfloat(0x80000000u) - v8141);
                                             v8144 = mad(v8143, v7528, v7548);
-                                            v8145 = heap_tex2d_title(v5731).SampleLevel(samp1, float2(v8142, v8144), v5403);
+                                            v8145 = heap_tex2d_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp1, float2(v8142, v8144), v5403);
                                             v8146 = v8145.x;
                                             v8147 = asuint(v8146);
                                             v8148 = v8145.y;
@@ -4748,7 +4749,7 @@ PSOut main(PSIn pin)
                                                         v7490 = mad(v7482, v7472, 0.5f);
                                                         v7491 = (asfloat(0x80000000u) - v7489);
                                                         v7492 = mad(v7491, v7472, 0.5f);
-                                                        v7498 = heap_tex2d_title(v5633).SampleLevel(samp0, float2(v7490, v7492), 0.0f);
+                                                        v7498 = heap_tex2d_title(XIAOHU_FIRST_LANE(v5633)).SampleLevel(samp0, float2(v7490, v7492), 0.0f);
                                                         v7499 = v7498.x;
                                                         v7500 = asuint(v7499);
                                                         v7501 = v7498.y;
@@ -4779,14 +4780,14 @@ PSOut main(PSIn pin)
                                                         v7554 = mad(v7526, v7527, v7536);
                                                         v7555 = (asfloat(0x80000000u) - v7535);
                                                         v7556 = mad(v7555, v7527, v7548);
-                                                        v7560 = heap_tex2d_title(v5731).SampleLevel(samp1, float2(v7554, v7556), v7553);
+                                                        v7560 = heap_tex2d_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp1, float2(v7554, v7556), v7553);
                                                         v7561 = v7560.x;
                                                         v7562 = asuint(v7561);
                                                         v7563 = v7560.y;
                                                         v7564 = asuint(v7563);
                                                         v7565 = v7560.z;
                                                         v7566 = asuint(v7565);
-                                                        v7567 = heap_tex2d_title(v5731).SampleLevel(samp1, float2(v7537, v7549), v5403);
+                                                        v7567 = heap_tex2d_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp1, float2(v7537, v7549), v5403);
                                                         v7568 = v7567.x;
                                                         v7569 = asuint(v7568);
                                                         v7570 = v7567.y;
@@ -5124,7 +5125,7 @@ PSOut main(PSIn pin)
                                                     v6328 = select(v6316, v6307, v6327);
                                                     v6329 = select(v6318, 1.0f, v6328);
                                                     v6330 = select(v6320, -1.0f, v6329);
-                                                    v6331 = heap_texcubearr_title(v5633).SampleLevel(samp0, float4(v6321, v6325, v6330, v6311), 0.0f);
+                                                    v6331 = heap_texcubearr_title(XIAOHU_FIRST_LANE(v5633)).SampleLevel(samp0, float4(v6321, v6325, v6330, v6311), 0.0f);
                                                     v6332 = v6331.x;
                                                     v6333 = asuint(v6332);
                                                     v6334 = v6331.y;
@@ -5212,7 +5213,7 @@ PSOut main(PSIn pin)
                                                     v6447 = select(v6435, v6426, v6446);
                                                     v6448 = select(v6437, 1.0f, v6447);
                                                     v6449 = select(v6439, -1.0f, v6448);
-                                                    v6450 = heap_texcubearr_title(v5731).SampleLevel(samp2, float4(v6440, v6444, v6449, v6430), v6394);
+                                                    v6450 = heap_texcubearr_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp2, float4(v6440, v6444, v6449, v6430), v6394);
                                                     v6451 = v6450.x;
                                                     v6452 = asuint(v6451);
                                                     v6453 = v6450.y;
@@ -5328,7 +5329,7 @@ PSOut main(PSIn pin)
                                                     v6580 = select(v6568, v6559, v6579);
                                                     v6581 = select(v6570, 1.0f, v6580);
                                                     v6582 = select(v6572, -1.0f, v6581);
-                                                    v6583 = heap_texcubearr_title(v5731).SampleLevel(samp2, float4(v6573, v6577, v6582, v6563), v5403);
+                                                    v6583 = heap_texcubearr_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp2, float4(v6573, v6577, v6582, v6563), v5403);
                                                     v6584 = v6583.x;
                                                     v6585 = asuint(v6584);
                                                     v6586 = v6583.y;
@@ -5532,7 +5533,7 @@ PSOut main(PSIn pin)
                                                 v5662 = select(v5650, v5641, v5661);
                                                 v5663 = select(v5652, 1.0f, v5662);
                                                 v5664 = select(v5654, -1.0f, v5663);
-                                                v5665 = heap_texcubearr_title(v5633).SampleLevel(samp0, float4(v5655, v5659, v5664, v5645), 0.0f);
+                                                v5665 = heap_texcubearr_title(XIAOHU_FIRST_LANE(v5633)).SampleLevel(samp0, float4(v5655, v5659, v5664, v5645), 0.0f);
                                                 v5666 = v5665.x;
                                                 v5667 = asuint(v5666);
                                                 v5668 = v5665.y;
@@ -5614,7 +5615,7 @@ PSOut main(PSIn pin)
                                                 v5762 = select(v5750, v5741, v5761);
                                                 v5763 = select(v5752, 1.0f, v5762);
                                                 v5764 = select(v5754, -1.0f, v5763);
-                                                v5765 = heap_texcubearr_title(v5731).SampleLevel(samp2, float4(v5755, v5759, v5764, v5745), v5724);
+                                                v5765 = heap_texcubearr_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp2, float4(v5755, v5759, v5764, v5745), v5724);
                                                 v5766 = v5765.x;
                                                 v5767 = asuint(v5766);
                                                 v5768 = v5765.y;
@@ -5727,7 +5728,7 @@ PSOut main(PSIn pin)
                                                 v5890 = select(v5878, v5869, v5889);
                                                 v5891 = select(v5880, 1.0f, v5890);
                                                 v5892 = select(v5882, -1.0f, v5891);
-                                                v5893 = heap_texcubearr_title(v5731).SampleLevel(samp2, float4(v5883, v5887, v5892, v5873), v5403);
+                                                v5893 = heap_texcubearr_title(XIAOHU_FIRST_LANE(v5731)).SampleLevel(samp2, float4(v5883, v5887, v5892, v5873), v5403);
                                                 v5894 = v5893.x;
                                                 v5895 = asuint(v5894);
                                                 v5896 = v5893.y;
@@ -6371,7 +6372,7 @@ PSOut main(PSIn pin)
     v9105 = (v9104 << (2u & 31u));
     v9107 = asfloat(table_lists.Load(v9105));
     v9108 = v9107;
-    v9109 = asuint(v9108);
+    v9109 = XIAOHU_FIRST_LANE(asuint(v9108));
     v9112 = heap_tex2d(v9109).SampleLevel(samp1, float2(v1220, v1202), 0.0f);
     v9113 = v9112.x;
     v9114 = v9112.y;
@@ -6381,7 +6382,7 @@ PSOut main(PSIn pin)
     v9120 = (v9119 << (2u & 31u));
     v9122 = asfloat(table_lists.Load(v9120));
     v9123 = v9122;
-    v9124 = asuint(v9123);
+    v9124 = XIAOHU_FIRST_LANE(asuint(v9123));
     v9129 = heap_tex2d(v9124).SampleLevel(samp4, float2(v9098, v9102), 0.0f);
     v9130 = v9129.x;
     v9132 = v9129.y;
@@ -6391,7 +6392,7 @@ PSOut main(PSIn pin)
     v9138 = (v9137 << (2u & 31u));
     v9140 = asfloat(table_lists.Load(v9138));
     v9141 = v9140;
-    v9142 = asuint(v9141);
+    v9142 = XIAOHU_FIRST_LANE(asuint(v9141));
     v9147 = heap_tex2d(v9142).SampleLevel(samp0, float2(v9098, v9102), 0.0f);
     v9148 = v9147.x;
     v9150 = v9147.y;
@@ -6471,7 +6472,7 @@ PSOut main(PSIn pin)
         v9427 = asuint(v9426);
         v9428 = (v9427 >> (31u & 31u));
         v9429 = (v9428 != 0u);
-        v9430 = select(v9429, HEAP_VIEW_SLOT, v9427);
+        v9430 = XIAOHU_FIRST_LANE(select(v9429, HEAP_VIEW_SLOT, v9427));
         v9431 = (v9427 << (4u & 31u));
         v9434 = select(v9429, 0u, v9427);
         v9435 = min(v9434, 2097151u);
@@ -6599,7 +6600,7 @@ PSOut main(PSIn pin)
         v9653 = (v9652 << (2u & 31u));
         v9655 = asfloat(table_lists.Load(v9653));
         v9656 = v9655;
-        v9657 = asuint(v9656);
+        v9657 = XIAOHU_FIRST_LANE(asuint(v9656));
         v9660 = heap_tex2d(v9657).Load(int3(asint(v9649), asint(v9650), 0));
         v9661 = v9660.x;
         v9662 = v9660.y;

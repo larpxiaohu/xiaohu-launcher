@@ -965,6 +965,20 @@ impl Want {
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
     }
+
+    /// [`Want::make`] for a caller that owes the bytes to a later submission
+    /// where there is none (`crate::heapfeed`, `crate::shadow`, `pay_owed`).
+    /// `XIAOHU_TEST_UPLOAD_REFUSE` refuses here (and `crate::pieces`' own asks):
+    /// what is asked for by [`Want::make`] itself has no second way.
+    pub(crate) fn make_or_owe(self) -> Option<Made> {
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        if let Some(each) = crate::perf_flags::test_upload_refuse()
+            && !ASKED.fetch_add(1, Relaxed).is_multiple_of(each)
+        {
+            return None;
+        }
+        self.make()
+    }
 }
 
 /// Upload memory made for a [`Want`], for [`Staging::cut_with`].

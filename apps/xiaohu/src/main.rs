@@ -25,6 +25,7 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+mod amd_try;
 mod census;
 mod copyback;
 mod fgtools;
@@ -60,6 +61,7 @@ mod save_import;
 mod shader;
 mod subrender;
 mod subrender_async;
+mod sunshadow;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
@@ -749,6 +751,15 @@ fn compute_hardware_safe_env(
         {
             out.push(("XIAOHU_UPSCALER_SCALE".to_owned(), "0.5".to_owned()));
         }
+        // A 6 GB card is past its target all the time in the world. Depth twins
+        // no pass uses are then paid for in the PC's memory, and without the
+        // bound every unused texture goes at once, though its heap stays.
+        if is_unset("XIAOHU_LAZY_DEPTH_TWINS", &out) && is_unset("VICTORY_LAZY_DEPTH_TWINS", &out) {
+            out.push(("XIAOHU_LAZY_DEPTH_TWINS".to_owned(), "1".to_owned()));
+        }
+        if is_unset("XIAOHU_KEPT_TRIM_BOUND", &out) {
+            out.push(("XIAOHU_KEPT_TRIM_BOUND".to_owned(), "1".to_owned()));
+        }
         if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
             out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
         }
@@ -1226,6 +1237,7 @@ fn run_cli() -> Result<()> {
     //    and default `%LOCALAPPDATA%\victory\logs\xiaohu-v3-*.log` file).
     let mut hardware_summary: Option<HardwareSummary> = None;
     let mut active_log_path: Option<PathBuf> = None;
+    let mut amd_try: Option<amd_try::Applied> = None;
 
     match &cli.command {
         Command::Run {
@@ -1246,6 +1258,8 @@ fn run_cli() -> Result<()> {
                 // SAFETY: single-threaded startup before logging or worker threads start.
                 unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "1") };
             }
+            // SAFETY: single-threaded startup before logging or worker threads start.
+            amd_try = unsafe { amd_try::apply() };
             // SAFETY: single-threaded startup before logging or worker threads start.
             hardware_summary = Some(unsafe {
                 prepare_hardware_profile(
@@ -1291,6 +1305,8 @@ fn run_cli() -> Result<()> {
                 // SAFETY: single-threaded startup before logging or worker threads start.
                 unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "1") };
             }
+            // SAFETY: single-threaded startup before logging or worker threads start.
+            amd_try = unsafe { amd_try::apply() };
             hardware_summary = Some(unsafe {
                 prepare_hardware_profile(
                     *ram_16gb,
@@ -1316,6 +1332,9 @@ fn run_cli() -> Result<()> {
 
     agility::choose();
     xiaohu_core::logging::init();
+    if let Some(applied) = &amd_try {
+        applied.report();
+    }
     if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
         if disabled_zone_trace {
             tracing::warn!(
@@ -1429,6 +1448,8 @@ fn run_cli() -> Result<()> {
     xiaohu_gpu::init_upload_heap_keep();
     xiaohu_gpu::init_test_free_ram();
     xiaohu_gpu::init_alias_hdr_isolate();
+    xiaohu_gpu::init_alias_zero_targets();
+    xiaohu_gpu::init_alias_lists_let_go();
     xiaohu_gpu::init_reflex_feed();
     xiaohu_hle::modules::dstorage::init_staging_warm();
     if let Some(direct) = cli.command.launch_gate_request() {
@@ -1589,6 +1610,7 @@ fn run_cli() -> Result<()> {
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
             xiaohu_gpu::present_trace::init();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::pipeline::note_orderly_end));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -1648,6 +1670,7 @@ fn run_cli() -> Result<()> {
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_tracy::flush));
             xiaohu_gpu::present_trace::init();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::pipeline::note_orderly_end));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -2277,11 +2300,13 @@ mod tests {
             STREAM_BUDGET_6GB_MB.to_owned()
         )));
         assert!(!card6.iter().any(|(k, _)| k == "XIAOHU_HW_RT" || k == "XIAOHU_TEXTURE_DETAIL"));
+        assert!(!card6.iter().any(|(k, _)| k == "XIAOHU_LAZY_DEPTH_TWINS" || k == "XIAOHU_KEPT_TRIM_BOUND"));
 
         // Opt-in XIAOHU_CARD6_PROFILE=1 applies the 6 GB bundle without overriding explicit user keys.
         let mut opt6_env = BTreeMap::new();
         opt6_env.insert("XIAOHU_CARD6_PROFILE".to_owned(), "1".to_owned());
         opt6_env.insert("XIAOHU_STREAM_BUDGET".to_owned(), "2800".to_owned());
+        opt6_env.insert("XIAOHU_KEPT_TRIM_BOUND".to_owned(), "0".to_owned());
         let opt6 = compute_hardware_safe_env(
             false,
             VramTier::Standard,
@@ -2296,6 +2321,8 @@ mod tests {
         assert!(opt6.contains(&("XIAOHU_TEXTURE_DETAIL".to_owned(), "1".to_owned())));
         assert!(opt6.contains(&("XIAOHU_UPSCALER_SCALE".to_owned(), "0.5".to_owned())));
         assert!(!opt6.iter().any(|(k, _)| k == "XIAOHU_STREAM_BUDGET"));
+        assert!(opt6.contains(&("XIAOHU_LAZY_DEPTH_TWINS".to_owned(), "1".to_owned())));
+        assert!(!opt6.iter().any(|(k, _)| k == "XIAOHU_KEPT_TRIM_BOUND"));
 
         // 8 GB VRAM (> 6500 MB and < 8704 MB): sets safe 2500 MB stream budget default.
         let card8_default = compute_hardware_safe_env(

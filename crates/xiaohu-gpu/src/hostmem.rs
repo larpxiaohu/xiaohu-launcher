@@ -375,8 +375,17 @@ pub(crate) fn title_wc_heap_use() -> Option<[u64; 3]> {
 
 /// How often the detailed debug line is written.
 const EVERY: Duration = Duration::from_secs(30);
-/// Minimum interval between VRAM budget breach warnings while remaining over budget.
-const WARN_EVERY: Duration = Duration::from_secs(5);
+/// Minimum interval between VRAM budget breach warnings while the overage stays
+/// roughly the same, after the run's first [`WARN_FIRST`].
+const WARN_EVERY: Duration = Duration::from_secs(60);
+/// The run's first warnings come every [`WARN_FIRST_EVERY`]: the run report
+/// (`scripts/report.ps1`, `$run.Budget`) counts the seconds that have one, and
+/// gives its advice about the card's memory from 5 on.
+const WARN_FIRST: u64 = 5;
+const WARN_FIRST_EVERY: Duration = Duration::from_secs(5);
+/// Overage growth (bytes) above the last warned excess that fires an immediate
+/// repeat warning before [`WARN_EVERY`] elapses.
+const WARN_GROW_BYTES: u64 = 128 << 20;
 /// Minimum interval between automatic high-memory INFO breakdown lines.
 const HIGH_INFO_EVERY: Duration = Duration::from_secs(60);
 
@@ -385,10 +394,40 @@ const HIGH_INFO_EVERY: Duration = Duration::from_secs(60);
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static WARNED: AtomicU64 = AtomicU64::new(0);
+static WARNED_OVER_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Over-budget warnings written since the start.
+static WARNINGS: AtomicU64 = AtomicU64::new(0);
 static HIGH_INFO_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static BUDGET_OVER: AtomicBool = AtomicBool::new(false);
 static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
 static OVER: AtomicBool = AtomicBool::new(false);
+
+/// Pure trigger for the over-budget `WARN` line in [`second`]:
+/// - Fires at once the first time `over_bytes > 0` (`last_warn_ms == 0`).
+/// - Then fires at most once per [`WARN_EVERY`] (60 s; [`WARN_FIRST_EVERY`]
+///   until the run has written [`WARN_FIRST`]) while overage stays near the
+///   same level (ignoring brief boundary dips).
+/// - Fires at once again whenever `over_bytes` grows by at least
+///   [`WARN_GROW_BYTES`] above `last_warn_over_bytes`.
+fn should_warn_over_budget(
+    over_bytes: u64,
+    now_ms: u64,
+    last_warn_ms: u64,
+    last_warn_over_bytes: u64,
+    warnings: u64,
+) -> bool {
+    if over_bytes == 0 {
+        return false;
+    }
+    if last_warn_ms == 0 {
+        return true;
+    }
+    let every = if warnings < WARN_FIRST { WARN_FIRST_EVERY } else { WARN_EVERY };
+    if now_ms.saturating_sub(last_warn_ms) >= every.as_millis() as u64 {
+        return true;
+    }
+    over_bytes >= last_warn_over_bytes.saturating_add(WARN_GROW_BYTES)
+}
 
 /// Why the automatic high-memory INFO breakdown fired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,26 +529,33 @@ pub(crate) fn second() {
     let groups = || host.and_then(|h| h.video_memory_groups());
     let figures = crate::cardmem::figures();
     let real_bytes = host.map_or(0, cached_adapter_memory);
-    let over = figures.is_some_and(|f| f.system > 0 && f.used > f.system);
+    let over_bytes = figures
+        .filter(|f| f.system > 0)
+        .map_or(0, |f| f.used.saturating_sub(f.system));
+    let over = over_bytes > 0;
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if over {
-        let last_warn = WARNED.load(Ordering::Relaxed);
-        if passed || last_warn == 0 || now.saturating_sub(last_warn) >= WARN_EVERY.as_millis() as u64 {
-            WARNED.store(now.max(1), Ordering::Relaxed);
-            if let Some([own, shared]) = groups() {
-                let mb = |b: u64| b >> 20;
-                tracing::warn!(
-                    "video memory: the card's own memory in use {} of a budget of {} MB ({} MB past its budget; \
-                     shared in use {} of {} MB)",
-                    mb(own[1]),
-                    mb(own[0]),
-                    mb(own[1].saturating_sub(own[0])),
-                    mb(shared[1]),
-                    mb(shared[0]),
-                );
-            }
-        }
+    if should_warn_over_budget(
+        over_bytes,
+        now,
+        WARNED.load(Ordering::Relaxed),
+        WARNED_OVER_BYTES.load(Ordering::Relaxed),
+        WARNINGS.load(Ordering::Relaxed),
+    ) && let Some([own, shared]) = groups()
+    {
+        WARNED.store(now.max(1), Ordering::Relaxed);
+        WARNED_OVER_BYTES.store(over_bytes, Ordering::Relaxed);
+        WARNINGS.fetch_add(1, Ordering::Relaxed);
+        let mb = |b: u64| b >> 20;
+        tracing::warn!(
+            "video memory: the card's own memory in use {} of a budget of {} MB ({} MB past its budget; \
+             shared in use {} of {} MB)",
+            mb(own[1]),
+            mb(own[0]),
+            mb(own[1].saturating_sub(own[0])),
+            mb(shared[1]),
+            mb(shared[0]),
+        );
     }
     let budget_over = figures.is_some_and(|f| f.budget > 0 && f.used > f.budget);
     if !BUDGET_OVER.swap(budget_over, Ordering::Relaxed) && budget_over {
@@ -699,6 +745,63 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn over_budget_warn_fires_once_at_first_then_every_minute_or_on_large_growth() {
+        // Under budget -> never warns.
+        assert!(!should_warn_over_budget(0, 10_000, 0, 0, 0));
+
+        // First time over budget -> warns at once.
+        assert!(should_warn_over_budget(10 * MIB, 10_000, 0, 0, 0));
+
+        // The run's first five come every 5 s, so that the run report still
+        // tells of a run that was past its budget for half a minute.
+        for warnings in 1..WARN_FIRST {
+            assert!(!should_warn_over_budget(10 * MIB, 14_999, 10_000, 10 * MIB, warnings));
+            assert!(should_warn_over_budget(10 * MIB, 15_000, 10_000, 10 * MIB, warnings));
+        }
+        let said = WARN_FIRST;
+
+        // Hovering near the same overage (10..32 MB, or < +128 MB growth) stays
+        // silent for a full minute (unlike the old 5 s interval).
+        assert!(!should_warn_over_budget(10 * MIB, 15_000, 10_000, 10 * MIB, said));
+        assert!(!should_warn_over_budget(32 * MIB, 40_000, 10_000, 10 * MIB, said));
+        assert!(!should_warn_over_budget(
+            10 * MIB + WARN_GROW_BYTES - 1,
+            69_999,
+            10_000,
+            10 * MIB,
+            said
+        ));
+
+        // After 60 s at the same overage -> warns again.
+        assert!(should_warn_over_budget(10 * MIB, 70_000, 10_000, 10 * MIB, said));
+
+        // Growing by at least WARN_GROW_BYTES (128 MB) -> warns at once before 60 s.
+        assert!(should_warn_over_budget(
+            10 * MIB + WARN_GROW_BYTES,
+            15_000,
+            10_000,
+            10 * MIB,
+            said
+        ));
+        // Staying near the new plateau waits for 60 s or another +128 MB jump.
+        let new_base = 10 * MIB + WARN_GROW_BYTES;
+        assert!(!should_warn_over_budget(
+            new_base + 32 * MIB,
+            25_000,
+            15_000,
+            new_base,
+            said
+        ));
+        assert!(should_warn_over_budget(
+            new_base + WARN_GROW_BYTES,
+            25_000,
+            15_000,
+            new_base,
+            said
+        ));
+    }
 
     #[test]
     fn high_mem_trigger_fires_on_budget_or_90pct_real_and_rate_limits_to_one_minute() {

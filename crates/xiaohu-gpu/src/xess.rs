@@ -808,7 +808,20 @@ struct Generation {
     output: [u32; 2],
     init_flags: u32,
     quality: XessQualitySetting,
-    min_input: [u32; 2],
+    /// The setting asked for; `quality` is a lower one where the render size
+    /// was below what it takes.
+    asked: XessQualitySetting,
+}
+
+/// Whether a dispatch needs another context than `made` (its creation flags,
+/// output size and the setting asked for it). The setting is compared as it
+/// was asked: a context made with a lower one is what asking again gives, and
+/// was made again at every dispatch.
+fn needs_reinit(
+    made: (u32, [u32; 2], XessQualitySetting),
+    wanted: (u32, [u32; 2], XessQualitySetting),
+) -> bool {
+    made != wanted
 }
 
 // SAFETY: handle is exclusively accessed/destroyed on the single SDK worker thread.
@@ -1046,7 +1059,7 @@ fn make_generation(
         output,
         init_flags,
         quality,
-        min_input: [min.x, min.y],
+        asked: requested_quality,
     }))
 }
 
@@ -1067,7 +1080,9 @@ pub(crate) fn create(desc: *const u8) -> Option<Context> {
     };
     let ratio = title.max_render[0] as f32 / title.max_upscale[0].max(1) as f32;
     let quality = quality_for_ratio(ratio);
-    let init_flags = map_init_flags(title.flags, false, false);
+    // (The title's exposure and mask are not known before its first dispatch;
+    // a mask of ours is.)
+    let init_flags = map_init_flags(title.flags, false, crate::upscale_mask::for_xess());
     match make_generation(loaded, title.max_render, title.max_upscale, init_flags, quality) {
         Ok(generation) => Some(Context {
             inner: Mutex::new(Inner {
@@ -1196,8 +1211,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             );
             let reactive = host[4].filter(|_| !omit_mask);
             let out = host[OUTPUT].unwrap();
+            // The title names no mask: one of ours, whose textures are there
+            // before the context is made for it.
+            let own = if reactive.is_none() && !omit_mask {
+                crate::upscale_mask::xess_mask(title.render)
+            } else {
+                None
+            };
 
-            let desired_flags = map_init_flags(ctx_flags, exposure.is_some(), reactive.is_some());
+            let desired_flags = map_init_flags(ctx_flags, exposure.is_some(), reactive.is_some() || own.is_some());
             let ratio = title.render[0] as f32 / title.upscale[0].max(1) as f32;
             let desired_quality = quality_for_ratio(ratio);
 
@@ -1206,12 +1228,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let exp_mult = exposure_multiplier_for_pre_exposure(title.pre_exposure);
 
             let mut inner = ctx.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let needs_reinit = inner.generation.init_flags != desired_flags
-                || inner.generation.output != title.upscale
-                || (inner.generation.quality != desired_quality
-                    && (title.render[0] < inner.generation.min_input[0]
-                        || title.render[1] < inner.generation.min_input[1]
-                        || quality_for_ratio(ratio) != inner.generation.quality));
+            let made_for = (inner.generation.init_flags, inner.generation.output, inner.generation.asked);
+            let needs_reinit = needs_reinit(made_for, (desired_flags, title.upscale, desired_quality));
             let asked_key = (title.upscale, desired_flags, desired_quality);
             let now_frame = crate::frame::current();
             let mut reinitialized = false;
@@ -1260,6 +1278,21 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sanitized_color =
                 crate::upscale_sanitize::record(list, state, color, title.render, safe_pre_exp, "XeSS");
             let color_raw = sanitized_color.as_ref().map_or(color.as_raw(), Interface::as_raw);
+            let own_mask = own.map(|own| {
+                own.record(
+                    list,
+                    state,
+                    &crate::upscale_mask::Inputs {
+                        depth,
+                        vectors,
+                        scale: mv_scale,
+                        plain: ctx_flags & (FFX_DEPTH_INVERTED | FFX_DISPLAY_RESOLUTION_MV | FFX_MV_JITTERED)
+                            == FFX_DEPTH_INVERTED,
+                        follows: !reset,
+                    },
+                )
+            });
+            let mask = reactive.or(own_mask.as_ref().map(crate::upscale_mask::Mask::texture));
             let exec = SdkExecute(XessD3d12ExecuteParams {
                 color_texture: color_raw,
                 velocity_texture: vectors.as_raw(),
@@ -1270,7 +1303,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     std::ptr::null_mut()
                 },
                 responsive_pixel_mask_texture: if generation.init_flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK != 0 {
-                    reactive.map_or(std::ptr::null_mut(), Interface::as_raw)
+                    mask.map_or(std::ptr::null_mut(), Interface::as_raw)
                 } else {
                     std::ptr::null_mut()
                 },
@@ -1330,6 +1363,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     has_exposure = exposure.is_some(),
                     omit_mask,
                     has_reactive = reactive.is_some(),
+                    own_mask = mask.is_some() && reactive.is_none(),
                     result = %result_text(res),
                     "XeSS: first upscaler dispatch recorded"
                 );
@@ -1418,6 +1452,18 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_made_with_a_lower_setting_is_kept() {
+        let output = [1920, 1080];
+        // Native was asked for a render size just below the output, and the
+        // context was made for the next setting down (`Generation::quality`).
+        let made = (0x102, output, XessQualitySetting::Aa);
+        assert!(!needs_reinit(made, (0x102, output, quality_for_ratio(1888.0 / 1920.0))));
+        assert!(needs_reinit(made, (0x102, output, XessQualitySetting::Quality)));
+        assert!(needs_reinit(made, (0x10A, output, XessQualitySetting::Aa)));
+        assert!(needs_reinit(made, (0x102, [2560, 1440], XessQualitySetting::Aa)));
+    }
 
     #[test]
     fn quality_mapping_matches_xiaohu_scale_presets() {

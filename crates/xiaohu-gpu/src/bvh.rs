@@ -221,6 +221,7 @@ pub fn now_hooked(console_prebuild: usize) {
     crate::rt::configure_update_fast();
     crate::rt::configure_rt_compact();
     crate::rt::configure_rt_fast_barriers();
+    crate::rt::configure_kept_tops();
     crate::rt_flags::init_rt_fast_trace();
     crate::rt_flags::init_rt_tlas_fast_build();
     CONSOLE_PREBUILD.store(console_prebuild, Ordering::Release);

@@ -850,6 +850,9 @@ impl Hosted {
         if let Some(made) = self.made.get() {
             return (made.as_ref().map(|(texture, _)| texture), false);
         }
+        // Until it is made: others may wait for this very texture, and all
+        // that make one for the allocator's and the driver's locks.
+        let _raised = crate::ceiling::raise();
         let _making = match self.making.turn(|| self.made.get()) {
             HostedTurn::Settled(made) => return (made.as_ref().map(|(texture, _)| texture), false),
             HostedTurn::Make(guard) => guard,
@@ -909,6 +912,7 @@ impl Hosted {
             return;
         }
         let Some(host) = crate::host::host() else { return };
+        let _raised = crate::ceiling::raise();
         let (made, ran) = try_ahead(&self.ahead, || {
             let _zone = xiaohu_tracy::zone!("texture events: a host texture made ahead");
             self.make_texture(host)
@@ -1795,6 +1799,12 @@ struct Late {
     deferred: OnceLock<std::sync::Weak<DeferShard>>,
     /// Ensures a deferred head enqueues at most one `Resume(address)` wakeup.
     deferred_woken: AtomicBool,
+    /// A drain found no upload memory for it and went without its copy
+    /// ([`settle_refused`]): its bytes are owed.
+    refused: AtomicBool,
+    /// It stands for the owed bytes of one that a drain went without, whose
+    /// texture is in its resting state by now: refused again, it just waits.
+    owed: bool,
 }
 /// [`Late::left_by`] of an upload no drain left.
 const NEVER_LEFT: u64 = u64::MAX;
@@ -1822,6 +1832,10 @@ enum Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
+        Self::queued(hosted, shape, address, false)
+    }
+
+    fn queued(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, owed: bool) -> Arc<Late> {
         let seq = hosted.next_upload_seq();
         Arc::new(Late {
             hosted,
@@ -1833,7 +1847,20 @@ impl Late {
             left_by: AtomicU64::new(NEVER_LEFT),
             deferred: OnceLock::new(),
             deferred_woken: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            owed,
         })
+    }
+
+    /// The upload that brings its bytes later, if a drain goes without them
+    /// for want of upload memory ([`Queue::take_read`]). It reads title memory
+    /// as it is then, which a later event of the texture's wrote at most.
+    fn owing(&self) -> Option<Arc<Late>> {
+        if !self.refused.load(Relaxed) || !matches!(*self.state(), Bytes::Read(None, _)) {
+            return None;
+        }
+        self.hosted.queued.fetch_add(1, Relaxed);
+        Some(Self::queued(self.hosted.clone(), self.shape.clone(), self.address, true))
     }
 
     #[inline]
@@ -2005,13 +2032,31 @@ fn settle_miss(reading: Reading<'_, impl Fn(u64, u64)>) -> bool {
     false
 }
 
+/// Ends a read that got no upload memory. The texture thread's waits for the
+/// drain. A drain's goes without the copy, so that its texture comes to the
+/// state its slots read it in, and its bytes are owed ([`Late::owing`]). One
+/// owed already waits for a later drain: whether it does.
+fn settle_refused(reading: &mut Reading<'_, impl Fn(u64, u64)>) -> bool {
+    let late = reading.late;
+    if !reading.by_drain || late.owed {
+        return reading.settle_in_place(Bytes::Waiting) && reading.by_drain;
+    }
+    late.refused.store(true, Relaxed);
+    reading.settle_in_place(Bytes::Read(None, 0));
+    false
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
 /// texture thread leaves an upload over the upload bound to the drain.
 /// Whether it waits again because its host texture could not be made yet
-/// ([`settle_miss`]): asking again at once would find no more.
+/// ([`settle_miss`]), or its owed bytes still have no upload memory
+/// ([`settle_refused`]): asking again at once would find no more.
 fn read_late(late: &Late, by_drain: bool) -> bool {
+    if by_drain && late.owed && !ASKING.due(crate::host::now_ms()) && matches!(*late.state(), Bytes::Waiting) {
+        return true;
+    }
     let Some(mut reading) = late.begin_read(by_drain, |epoch, n| with_queue(|q| q.unreserve(epoch, n))) else {
         return false;
     };
@@ -2048,6 +2093,8 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
         };
         enum DedupRead {
             Done,
+            /// No upload memory: it waits for a later drain ([`settle_refused`]).
+            Left,
             Skipped,
             Uploaded(u64),
         }
@@ -2120,6 +2167,7 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
                     } => {
                         let memory = upload_then(
                             dirty_upload_bytes,
+                            Refused::Later,
                             |q| by_drain || q.bytes == 0 || q.bytes + dirty_upload_bytes <= bound,
                             |q, cut| {
                                 reading.reserve(q, dirty_upload_bytes);
@@ -2127,11 +2175,11 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
                             },
                         );
                         let Some((buffer, offset, at)) = memory else {
-                            reading.settle_in_place(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+                            let left = settle_refused(&mut reading);
                             if by_drain {
                                 versions::remove(late.hosted.id);
                             }
-                            return DedupRead::Done;
+                            return if left { DedupRead::Left } else { DedupRead::Done };
                         };
                         let detiled = crate::texture::detile_into(
                             &late.shape.layout,
@@ -2166,6 +2214,7 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
                     versions::RefillDecision::FullUpload { record_snapshot, .. } => {
                         let memory = upload_then(
                             f.total,
+                            Refused::Later,
                             |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
                             |q, cut| {
                                 reading.reserve(q, f.total);
@@ -2173,11 +2222,11 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
                             },
                         );
                         let Some((buffer, offset, at)) = memory else {
-                            reading.settle_in_place(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
+                            let left = settle_refused(&mut reading);
                             if by_drain {
                                 versions::remove(late.hosted.id);
                             }
-                            return DedupRead::Done;
+                            return if left { DedupRead::Left } else { DedupRead::Done };
                         };
                         let detiled =
                             crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts);
@@ -2204,6 +2253,7 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
         );
         let upload_bytes = match outcome {
             DedupRead::Done => return false,
+            DedupRead::Left => return true,
             DedupRead::Skipped => {
                 if hash.is_some() {
                     with_registry(|r| {
@@ -2253,20 +2303,21 @@ fn read_late(late: &Late, by_drain: bool) -> bool {
         }
         return false;
     }
-    let memory = footprints.and_then(|f| {
-        upload_then(
-            f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
-            |q, cut| {
-                reading.reserve(q, f.total);
-                cut
-            },
-        )
-    });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
-        // No upload memory: the drain's turn, which goes without the copy.
+    let Some(f) = footprints else {
         reading.settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return false;
+    };
+    let memory = upload_then(
+        f.total,
+        Refused::Later,
+        |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
+        |q, cut| {
+            reading.reserve(q, f.total);
+            cut
+        },
+    );
+    let Some((buffer, offset, at)) = memory else {
+        return settle_refused(&mut reading);
     };
     let mut hash = None;
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
@@ -2365,6 +2416,7 @@ fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<std::sync::We
                 xiaohu_tracy::thread_name(name);
                 crate::host::frame_thread();
                 crate::work_queue::set_below_normal_priority();
+                crate::ceiling::joins(crate::ceiling::Work::Lands);
             },
             |late: std::sync::Weak<Late>| {
                 if let Some(late) = late.upgrade() {
@@ -2598,6 +2650,7 @@ fn defer_shards() -> &'static [Arc<DeferShard>] {
                 xiaohu_tracy::thread_name(&thread_name);
                 crate::host::frame_thread();
                 crate::work_queue::set_below_normal_priority();
+                crate::ceiling::joins(crate::ceiling::Work::Lands);
                 worker_shard.run_with(|late| {
                     let _ = read_late(late, false);
                 });
@@ -2701,6 +2754,8 @@ struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
     used: u64,
+    /// Its bytes: [`ARENA`], or [`CARD_ARENA`] on the card.
+    len: u64,
 }
 
 #[derive(Default)]
@@ -2750,6 +2805,7 @@ unsafe impl Send for Queue {}
 
 /// Upload memory a cut lacks ([`Queue::cut`]): a buffer of its own of
 /// that many bytes, or a new arena.
+#[derive(Clone, Copy)]
 enum Want {
     Own(u64),
     Arena,
@@ -2775,11 +2831,231 @@ fn make_upload(want: Want) -> Option<Made> {
             Made::Own(buffer, data)
         }
         Want::Arena => {
+            if arena_on_card()
+                && let Some(arena) = card_arena(host)
+            {
+                return Some(Made::Arena(arena));
+            }
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
             crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            Made::Arena(Arena { buffer, data, used: 0, len: ARENA })
         }
     })
+}
+
+/// What a caller of [`upload_then`] does where the system refuses upload
+/// memory. Nobody who holds the submission lock, or whom a submission waits
+/// for, stands still for it: the memory that comes back is that of flights,
+/// and the title's frame would stand with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// Goes on without: the bytes are title memory's, and are read and sent
+    /// with a later submission ([`Late::owed`], [`OwedObject`]). While the
+    /// last refusal is fresh ([`Asking`]) the system is not even asked.
+    Later,
+    /// Goes on without, and the bytes are lost: sent later, they could go
+    /// over what the card wrote meanwhile.
+    Lost,
+    /// Asks again for 315 ms at most ([`ask_again`]): its bytes are gone after
+    /// the call. `title`: on a thread of the title's, else a storage reader's.
+    Waits { title: bool },
+}
+
+/// When the system is asked again for upload memory after a refusal, by those
+/// who can wait ([`Refused::Later`]): a refused heap costs a driver call each
+/// time, and there may be hundreds of textures at a submission. (Another of these
+/// spaces the waits for the bytes other modules owe, `crate::host::waits_for_owed`.)
+pub(crate) struct Asking {
+    /// By [`crate::host::now_ms`].
+    until: AtomicU64,
+    pause: AtomicU64,
+}
+
+/// The first pause and the longest, in ms; it doubles from refusal to refusal.
+const PAUSE_MS: (u64, u64) = (20, 640);
+static ASKING: Asking = Asking::new();
+
+impl Asking {
+    pub(crate) const fn new() -> Self {
+        Self { until: AtomicU64::new(0), pause: AtomicU64::new(0) }
+    }
+
+    pub(crate) fn due(&self, now: u64) -> bool {
+        now >= self.until.load(Relaxed)
+    }
+
+    pub(crate) fn refused(&self, now: u64) {
+        let pause = (self.pause.load(Relaxed) * 2).clamp(PAUSE_MS.0, PAUSE_MS.1);
+        self.pause.store(pause, Relaxed);
+        self.until.store(now + pause, Relaxed);
+    }
+
+    /// There is memory again, whoever asked.
+    pub(crate) fn given(&self) {
+        if self.pause.load(Relaxed) != 0 {
+            self.pause.store(0, Relaxed);
+            self.until.store(0, Relaxed);
+        }
+    }
+}
+
+/// The upload memory `want` asks for, or none where the system refuses it, as
+/// `refused` says. With no lock of the queue held.
+fn make_for(want: Want, refused: Refused) -> Option<Made> {
+    // (No host: nothing to ask.)
+    crate::host::host()?;
+    let made = match refused {
+        Refused::Later if !ASKING.due(crate::host::now_ms()) => return None,
+        Refused::Later if test_refuses() => None,
+        Refused::Later | Refused::Lost => make_upload(want),
+        Refused::Waits { title } => make_upload_or_wait(want, title),
+    };
+    if made.is_some() {
+        ASKING.given();
+        return made;
+    }
+    ASKING.refused(crate::host::now_ms());
+    if refused == Refused::Later {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "texture events: the system gave no upload memory for a texture's bytes; they go up with a later \
+                 submission (said once)"
+            );
+        });
+    }
+    None
+}
+
+/// `XIAOHU_TEST_UPLOAD_REFUSE` (test only): whether this ask is refused.
+fn test_refuses() -> bool {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    crate::perf_flags::test_upload_refuse().is_some_and(|each| !ASKED.fetch_add(1, Relaxed).is_multiple_of(each))
+}
+
+/// The waits, in ms, before upload memory the system refused is asked for
+/// again: arenas in flight come back as their submissions finish.
+const ASK_AGAIN_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
+
+/// After a round of those waits that gave nothing, nobody of its kind waits
+/// for this many ms.
+const GIVEN_UP_MS: u64 = 1000;
+
+/// `make`, and where it gives nothing again after each of [`ASK_AGAIN_MS`]
+/// (`wait`), unless an earlier round's rest is not over yet (`rest`: until
+/// when, by `now`). On the title's threads (`title`) a round that did get
+/// memory rests too, three times as long as it stood: texture after texture
+/// refused for a moment each would else add up to seconds.
+fn ask_again<T>(
+    rest: &AtomicU64,
+    title: bool,
+    now: impl Fn() -> u64,
+    mut make: impl FnMut() -> Option<T>,
+    mut wait: impl FnMut(u64),
+) -> Option<T> {
+    let made = make();
+    if made.is_some() {
+        return made;
+    }
+    let mut stood = 0;
+    for ms in ASK_AGAIN_MS {
+        if now() < rest.load(Relaxed) {
+            return None;
+        }
+        wait(ms);
+        stood += ms;
+        let made = make();
+        if made.is_some() {
+            if title {
+                rest.store(now() + 3 * stood, Relaxed);
+            }
+            return made;
+        }
+    }
+    rest.store(now() + GIVEN_UP_MS, Relaxed);
+    None
+}
+
+/// [`make_upload`], asked for again where the system refuses it
+/// ([`ask_again`]): for loaded levels ([`upload_memory`]).
+fn make_upload_or_wait(want: Want, title: bool) -> Option<Made> {
+    /// The storage readers', the title's threads'.
+    static REST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let made = ask_again(
+        &REST[usize::from(title)],
+        title,
+        crate::host::now_ms,
+        || make_upload(want),
+        |ms| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!("texture events: no upload memory for loaded levels; asked for again (said once)");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        },
+    );
+    if made.is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "texture events: the system gave no upload memory for loaded levels; the texture stays without them \
+                 until the title loads them again (said once)"
+            );
+        });
+    }
+    made
+}
+
+#[cfg(test)]
+#[test]
+fn refused_upload_memory_for_loaded_levels_is_asked_for_again_and_not_for_ever() {
+    let clock = std::cell::Cell::new(100u64);
+    let rest = AtomicU64::new(0);
+    let run = |title: bool, refusals: usize| {
+        let (tries, stood) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0u64));
+        let made = ask_again(
+            &rest,
+            title,
+            || clock.get(),
+            || {
+                tries.set(tries.get() + 1);
+                (tries.get() > refusals).then_some(7)
+            },
+            |ms| {
+                clock.set(clock.get() + ms);
+                stood.set(stood.get() + ms);
+            },
+        );
+        (made, tries.get(), stood.get())
+    };
+    assert_eq!(run(false, 0), (Some(7), 1, 0), "nothing refused: no wait");
+    assert_eq!(run(false, 2), (Some(7), 3, 15), "there after two waits");
+    assert_eq!(run(false, usize::MAX), (None, 7, 315), "given up in the end");
+    assert_eq!(run(false, usize::MAX), (None, 1, 0), "the next one does not stand still");
+    assert_eq!(run(false, 0), (Some(7), 1, 0), "but takes what there is");
+    clock.set(clock.get() + GIVEN_UP_MS);
+    assert_eq!(run(false, 1), (Some(7), 2, 5), "and later it is waited for again");
+
+    // A hundred textures in one frame of the title's, each refused at first.
+    let stood: u64 = (0..100).map(|_| run(true, 1).2).sum();
+    assert_eq!(stood, 5, "the frame stands once, not for each");
+}
+
+#[cfg(test)]
+#[test]
+fn the_system_is_asked_less_and_less_often_until_it_gives() {
+    let asking = Asking::new();
+    assert!(asking.due(0));
+    let mut now = 1000;
+    for pause in [20, 40, 80, 160, 320, 640, 640] {
+        asking.refused(now);
+        assert!(!asking.due(now + pause - 1) && asking.due(now + pause), "{pause}");
+        now += pause;
+    }
+    asking.given();
+    assert!(asking.due(now));
+    asking.refused(now);
+    assert!(asking.due(now + PAUSE_MS.0), "from the start again");
 }
 
 impl Queue {
@@ -2826,12 +3102,21 @@ impl Queue {
             return Taken::Nothing;
         }
         self.taken();
+        // (The slots of one owed do not wait: its texture can be shown.)
+        let later = self.uploads.iter().filter(|p| !p.late.owed).map(|p| p.late.address).collect();
+        // In the queue before the lock goes, where a release of their memory
+        // finds them.
+        for p in &pending {
+            if let Some(late) = p.late.owing() {
+                self.uploads.push(Pending { late, frame: p.frame });
+            }
+        }
         Taken::Drain(Ready {
             pending,
             mirrors: std::mem::take(&mut self.mirrors),
             remakes: std::mem::take(&mut self.remakes),
             unbind: std::mem::take(&mut self.unbind),
-            later: self.uploads.iter().map(|p| p.late.address).collect(),
+            later,
         })
     }
 
@@ -2849,7 +3134,7 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > a.len) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
@@ -2860,7 +3145,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (its `len` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
 }
@@ -2875,10 +3160,15 @@ impl Queue {
 /// then the lock is taken again, `may` decided again, and the cut made
 /// with the new memory, which replaces the arena only if it still lacks
 /// room (another cut may have made one meanwhile; the spare is let go after
-/// the lock).
+/// the lock). `refused`: what is done where the system gives none.
 const ARENA_GATE: &str = "texevents upload arenas";
 
-fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+fn upload_then<R>(
+    len: u64,
+    refused: Refused,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
@@ -2890,7 +3180,11 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
-    let (want, ticket) = if matches!(want, Want::Arena) && crate::perf_flags::upload_singleflight() {
+    // (One that stands still for memory has nobody else wait for it.)
+    let (want, ticket) = if matches!(want, Want::Arena)
+        && !matches!(refused, Refused::Waits { .. })
+        && crate::perf_flags::upload_singleflight()
+    {
         // Consult the gate at most once: Turn::Again still rechecks once, then
         // falls back inline without re-entering the gate if the maker failed.
         let ticket = match crate::staging::turn_upload_singleflight(ARENA_GATE) {
@@ -2916,7 +3210,7 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     } else {
         (want, None)
     };
-    let made = make_upload(want)?;
+    let made = make_for(want, refused)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -3069,6 +3363,222 @@ fn video_direct_copy() -> bool {
         let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
         is_one("XIAOHU_VIDEO_DIRECT_COPY") || is_one("VICTORY_VIDEO_DIRECT_COPY")
     })
+}
+
+/// `XIAOHU_TEX_SKIP_SAME=1` (or `VICTORY_TEX_SKIP_SAME=1`, default OFF): texture memory the title states written (an
+/// unlock after a write lock, a video player's write-back of its planes) that holds the very bytes that went up last from
+/// its address is not sent again. Each such statement went whole into upload memory and from there, on the graphics
+/// queue, over the bus: about 16 textures a frame at the parking scene, and in the opening film the whole picture at
+/// every frame of the title. The bytes last sent from an address are kept in the PC's memory from its second
+/// statement on, at most [`KEPT_MOST`] of them: a texture written once, as streaming does, costs nothing here.
+fn skip_same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_TEX_SKIP_SAME", "VICTORY_TEX_SKIP_SAME");
+        if on {
+            tracing::info!("texture events: bytes stated written again unchanged are not sent again (XIAOHU_TEX_SKIP_SAME)");
+        }
+        on
+    })
+}
+
+/// The most bytes kept for [`skip_same`]: two sets of a 4K film picture's planes and more.
+const KEPT_MOST: usize = 64 << 20;
+/// What no event named for this many frames is let go; looked for as often as a tenth of it.
+const KEPT_FRAMES: u64 = 600;
+
+/// What went up last from an address.
+struct KeptFill {
+    bytes: Vec<u8>,
+    /// The host copies it went into, in the order found.
+    hosts: Vec<std::sync::Weak<crate::resource::HostTexture>>,
+    /// The address's count of events with that upload ([`Filled`] `events`): another writer's event moves it.
+    events: u64,
+    frame: u64,
+}
+
+impl KeptFill {
+    /// Whether the host copies `hosts` hold `now` already: the same copies, no other event since, the same bytes.
+    fn holds(&self, now: &[u8], hosts: &[&Arc<crate::resource::HostTexture>], events: u64) -> bool {
+        self.events == events
+            && self.hosts.len() == hosts.len()
+            && self.hosts.iter().zip(hosts).all(|(kept, host)| std::ptr::eq(kept.as_ptr(), Arc::as_ptr(host)))
+            && self.bytes == now
+    }
+}
+
+#[derive(Default)]
+struct KeptFills {
+    fills: std::collections::BTreeMap<u64, KeptFill>,
+    /// The bytes of `fills`.
+    total: usize,
+    /// The frame of the last look for old ones.
+    swept: u64,
+    /// The buffer the next one is read into.
+    spare: Vec<u8>,
+}
+
+static KEPT_FILLS: Mutex<KeptFills> =
+    Mutex::new(KeptFills { fills: std::collections::BTreeMap::new(), total: 0, swept: 0, spare: Vec::new() });
+/// Statements looked at with [`skip_same`] on, and their bytes; of them those not sent again, and their bytes.
+static SAME_FILLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+impl KeptFills {
+    fn forget(&mut self, address: u64) {
+        if let Some(old) = self.fills.remove(&address) {
+            self.total -= old.bytes.len();
+        }
+    }
+
+    /// Keeps `fill` in place of what was kept of `address`; lets go what no event named lately, and all the rest where
+    /// they would pass [`KEPT_MOST`].
+    fn keep(&mut self, address: u64, fill: KeptFill) {
+        let now = fill.frame;
+        if let Some(old) = self.fills.remove(&address) {
+            self.total -= old.bytes.len();
+            self.spare = old.bytes;
+        }
+        if now.saturating_sub(self.swept) > KEPT_FRAMES / 10 {
+            self.swept = now;
+            self.fills.retain(|_, f| now.saturating_sub(f.frame) <= KEPT_FRAMES);
+            self.total = self.fills.values().map(|f| f.bytes.len()).sum();
+        }
+        if self.total + fill.bytes.len() > KEPT_MOST {
+            (self.fills, self.total, self.spare) = Default::default();
+        }
+        if fill.bytes.len() <= KEPT_MOST {
+            self.total += fill.bytes.len();
+            self.fills.insert(address, fill);
+        }
+    }
+}
+
+/// What [`look_again`] found.
+enum Again {
+    /// The host copies hold these bytes.
+    Same,
+    /// The bytes, to be sent and then kept, and the address's count of events before that.
+    New(Vec<u8>, u64),
+    /// The address's first statement, or its memory was not read in place: sent as without the switch.
+    Not,
+}
+
+/// Whether an event of `fill` from mip `from` (and `host_wrote` from its [`Counts`]) may skip re-uploading unchanged
+/// bytes. Textures the card writes (`LOCK_COUNTS`, where `host_wrote` is true) are excluded: a GPU draw, dispatch or
+/// copy between two identical CPU lock writes changes the host copy without advancing `Filled::events`.
+fn skip_same_eligible(fill: Fill, from: u32, host_wrote: bool) -> bool {
+    matches!(fill, Fill::Video { .. } | Fill::Unmap) && from == 0 && !host_wrote
+}
+
+/// Reads the `size` bytes at `address` and compares them with what went up last from there.
+fn look_again(address: u64, size: usize, hosts: &[&Arc<crate::resource::HostTexture>]) -> Again {
+    let (events, stated) = with_objects(|o| {
+        o.filled
+            .get(&address)
+            .map_or((0, false), |p| (p.events, p.told && matches!(p.fill, Fill::Video { .. } | Fill::Unmap)))
+    });
+    if events == 0 || size > KEPT_MOST {
+        return Again::Not;
+    }
+    let mut now = std::mem::take(&mut KEPT_FILLS.lock().unwrap_or_else(|e| e.into_inner()).spare);
+    now.resize(size, 0);
+    let read = crate::watch::title_memory_reading_now(address as usize, size)
+        .is_some_and(|_held| crate::safecopy::copy_known(address as *const u8, now.as_mut_ptr(), size));
+    if !read {
+        KEPT_FILLS.lock().unwrap_or_else(|e| e.into_inner()).forget(address);
+        return Again::Not;
+    }
+    // A texture that takes turns with others in the alias pool's memory, or carries render/depth/UAV write flags
+    // (0x7), may have lost its uploaded contents since.
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    let fed = hosts.iter().all(|h| h.fed() && !h.pooled() && h.flags() & TARGET_DEPTH_UNORDERED == 0);
+    SAME_FILLS[0].fetch_add(1, Relaxed);
+    SAME_FILLS[1].fetch_add(size as u64, Relaxed);
+    let mut kept = KEPT_FILLS.lock().unwrap_or_else(|e| e.into_inner());
+    if stated
+        && fed
+        && let Some(fill) = kept.fills.get_mut(&address)
+        && fill.holds(&now, hosts, events)
+    {
+        fill.frame = crate::frame::current();
+        kept.spare = now;
+        SAME_FILLS[2].fetch_add(1, Relaxed);
+        SAME_FILLS[3].fetch_add(size as u64, Relaxed);
+        return Again::Same;
+    }
+    Again::New(now, events)
+}
+
+/// With the frame line, while [`skip_same`] is on.
+pub(crate) fn skip_same_line(frames: f64) {
+    if !skip_same() {
+        return;
+    }
+    let [looked, bytes, same, saved] = SAME_FILLS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames.max(1.0));
+    if looked > 0.0 {
+        tracing::info!(
+            "texture memory stated written again per frame (XIAOHU_TEX_SKIP_SAME): {looked:.2} of {:.3} MB, not sent again as \
+             unchanged {same:.2} of {:.3} MB",
+            bytes / 1e6,
+            saved / 1e6
+        );
+    }
+}
+
+/// `XIAOHU_TEX_ARENA_ON_CARD=1` (or `VICTORY_TEX_ARENA_ON_CARD=1`, default OFF): the texture events' upload arenas lie in
+/// card memory the CPU maps, in a ring of at most [`CARD_ARENAS_MOST`], where the graphics queue copies out of them
+/// without the bus. Only on a card whose budget is 10 GB or more, and only within the budget for what may be placed
+/// there; with every arena of the ring in use (a burst of streaming) an arena is made in the PC's memory as before.
+fn arena_on_card() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_TEX_ARENA_ON_CARD", "VICTORY_TEX_ARENA_ON_CARD");
+        if on {
+            tracing::info!("texture events: upload arenas in card-mapped memory (XIAOHU_TEX_ARENA_ON_CARD)");
+        }
+        on
+    })
+}
+
+/// The size of an arena on the card: the largest cut ([`OWN_UPLOAD`]) twice.
+const CARD_ARENA: u64 = 16 << 20;
+const CARD_ARENAS_MOST: usize = 4;
+const CARD_ARENA_BUDGET: u64 = 10 << 30;
+
+/// The ring's arenas: each buffer and its mapping.
+static CARD_ARENAS: Mutex<Vec<(ID3D12Resource, usize)>> = Mutex::new(Vec::new());
+
+/// Whether this is the only count held on `buffer`: every upload cut from it holds one until its submission has
+/// finished ([`Upload::buffer`]), by which a used-up arena's memory was let go before.
+fn held_by_none_else(buffer: &ID3D12Resource) -> bool {
+    crate::host::references(buffer) == 1
+}
+
+/// An arena of the ring that nothing uses, or a new one while the ring has room.
+fn card_arena(host: &crate::host::Host) -> Option<Arena> {
+    let whole = |buffer: &ID3D12Resource, data: usize| Arena { buffer: buffer.clone(), data: data as *mut u8, used: 0, len: CARD_ARENA };
+    {
+        let ring = CARD_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((buffer, data)) = ring.iter().find(|(buffer, _)| held_by_none_else(buffer)) {
+            return Some(whole(buffer, *data));
+        }
+        if ring.len() >= CARD_ARENAS_MOST {
+            return None;
+        }
+    }
+    if crate::cardmem::figures().is_none_or(|f| f.budget < CARD_ARENA_BUDGET) {
+        return None;
+    }
+    // Made with no lock held: a driver call.
+    let reservation = crate::cardmem::reserve_committed_card(CARD_ARENA)?;
+    let (buffer, data) = host.card_mapped_unpooled_with_reservation(crate::hostmem::Pool::Upload, CARD_ARENA, reservation)?;
+    crate::host::name(&buffer, || "texture events' upload memory, on the card".into());
+    let arena = whole(&buffer, data as usize);
+    let mut ring = CARD_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    if ring.len() < CARD_ARENAS_MOST {
+        ring.push((buffer, data as usize));
+    }
+    Some(arena)
 }
 
 /// Attempts a single-pass in-place copy of a `Swizzle::LINEAR` 2D single-slice
@@ -5540,12 +6050,16 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+/// Refused by the system it is waited for: the bytes are nowhere else once the
+/// caller returns. `title`: on a thread of the title's.
+pub(crate) fn upload_memory(len: u64, title: bool) -> Option<(ID3D12Resource, u64, *mut u8)> {
     #[cfg(test)]
     if FAIL_NEXT_UPLOAD.with(std::cell::Cell::take) {
         return None;
     }
-    upload_then(len, |_| true, |_, cut| cut)
+    // The drains take the same lock.
+    let _raised = crate::ceiling::raise();
+    upload_then(len, Refused::Waits { title }, |_| true, |_, cut| cut)
 }
 
 #[cfg(test)]
@@ -6325,7 +6839,7 @@ const LOCK_COUNTS: Counts = Counts { textures: LOCK_TEXTURES, bytes: LOCK_BYTES,
 /// recorded and with no lock of the objects' held: its making fills it from
 /// the statement ([`object_made`]) and notes it made, so the next submission
 /// makes those slots and then sends the fill, both ahead of its lists.
-fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &Counts, from: u32) -> usize {
+fn feed(address: u64, found: Vec<crate::resource::AtAddress>, fill: Fill, counts: &'static Counts, from: u32) -> usize {
     let mut unmade = Vec::new();
     let uploaded = feed_made(address, found, fill, counts, from, &mut unmade);
     for resource in unmade {
@@ -6343,11 +6857,12 @@ fn feed_made(
     address: u64,
     found: Vec<crate::resource::AtAddress>,
     fill: Fill,
-    counts: &Counts,
+    counts: &'static Counts,
     from: u32,
     unmade: &mut Vec<crate::object::This>,
 ) -> usize {
     let fast = texevents_fast();
+    let refused = if counts.host_wrote { Refused::Lost } else { Refused::Later };
     let mut jobs = Vec::with_capacity(found.len());
     for t in found {
         let kind = usize::from(!t.placed);
@@ -6460,6 +6975,19 @@ fn feed_made(
         ))
     };
     let runs_slice: &[(u64, u64)] = multi_runs.as_deref().unwrap_or(&single_full_run);
+    let mut again = None;
+    let wanted: Vec<std::sync::Weak<crate::resource::HostTexture>> =
+        if skip_same_eligible(fill, from, counts.host_wrote) && skip_same() && !check_on() {
+            let hosts: Vec<_> = jobs.iter().map(|(_, _, host, ..)| host).collect();
+            match look_again(address, size, &hosts) {
+                Again::Same => return jobs.len(),
+                Again::New(bytes, events) => again = Some((bytes, events)),
+                Again::Not => {}
+            }
+            hosts.into_iter().map(Arc::downgrade).collect()
+        } else {
+            Vec::new()
+        };
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let try_in_place = matches!(fill, Fill::Video { .. }) && video_read_in_place();
@@ -6469,12 +6997,13 @@ fn feed_made(
         && jobs[0].3.desc.swizzle == xiaohu_formats::texture::Swizzle::LINEAR
         && jobs[0].3.slices == 1
         && jobs[0].3.desc.dimension != xiaohu_formats::texture::Dimension::Tex3d;
-    if linear_2d_single
+    if again.is_none()
+        && linear_2d_single
         && ((matches!(fill, Fill::Video { .. }) && video_direct_copy())
             || (matches!(fill, Fill::Unmap) && unmap_direct_copy()))
     {
         let (resource, kind, ref host, ref layout, ref f, _) = jobs[0];
-        if let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) {
+        if let Some((buffer, offset, data)) = upload_then(f.total, refused, |_| true, |_, cut| cut) {
             let ok = if matches!(fill, Fill::Video { .. }) {
                 direct_copy_linear_video(address, layout, data, &f.parts)
             } else {
@@ -6511,15 +7040,26 @@ fn feed_made(
     let _missing = if direct_done {
         0
     } else {
-        let ((), missing) = with_runs_opt(address, size, runs_slice, Reader::Object, try_in_place, |tiled| {
+        let upload = |tiled: &[u8]| {
             if check_on() {
                 hash = Some(hash_runs(tiled, runs_slice));
             }
             for (resource, kind, host, layout, f, _) in jobs {
                 // A host copy fed already that misses an event keeps the last
                 // one's contents: counted apart.
-                let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+                let Some((buffer, offset, data)) = upload_then(f.total, refused, |_| true, |_, cut| cut) else {
                     add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
+                    if refused == Refused::Later {
+                        owe_object(OwedObject {
+                            resource: resource as usize,
+                            host: Arc::downgrade(&host),
+                            address,
+                            placed: kind == 0,
+                            fill,
+                            counts,
+                            from,
+                        });
+                    }
                     continue;
                 };
                 if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
@@ -6555,11 +7095,21 @@ fn feed_made(
                 });
                 fed.push((resource, host));
             }
-        });
-        missing
+        };
+        // What goes up is what is kept to compare the next statement with.
+        if let Some((bytes, _)) = &again {
+            upload(bytes);
+            0
+        } else {
+            let ((), missing) = with_runs_opt(address, size, runs_slice, Reader::Object, try_in_place, upload);
+            missing
+        }
     };
     let uploaded = fed.len();
     if uploaded == 0 {
+        if again.is_some() {
+            KEPT_FILLS.lock().unwrap_or_else(|e| e.into_inner()).forget(address);
+        }
         stated(address, fill, from);
         return 0;
     }
@@ -6580,7 +7130,7 @@ fn feed_made(
         }
     }
     let frame = crate::frame::current();
-    with_objects(|o| {
+    let events = with_objects(|o| {
         let p = o.filled.entry(address).or_default();
         p.fill = fill;
         p.told |= !matches!(fill, Fill::Made);
@@ -6598,8 +7148,107 @@ fn feed_made(
         p.hash = hash;
         p.frame = frame;
         p.checked = 0;
+        p.events
     });
+    if let Some((bytes, before)) = again {
+        let mut kept = KEPT_FILLS.lock().unwrap_or_else(|e| e.into_inner());
+        // A copy that missed its upload does not hold the bytes, and another writer's event beside this one may have
+        // gone up after it: nothing is kept then, and the next statement goes up.
+        if uploaded == wanted.len() && events == before + 1 {
+            kept.keep(address, KeptFill { bytes, hosts: wanted, events, frame });
+        } else {
+            kept.forget(address);
+        }
+    }
     uploaded
+}
+
+/// The bytes of an event ([`feed`]) that found no upload memory for the host
+/// copy `host` of `resource`: fed again ahead of a later submission's lists
+/// ([`feed_owed`]). Not a lock's ([`Counts`] `host_wrote`): the card writes
+/// those textures too, and late bytes could go over newer ones.
+struct OwedObject {
+    resource: usize,
+    host: std::sync::Weak<crate::resource::HostTexture>,
+    address: u64,
+    placed: bool,
+    fill: Fill,
+    counts: &'static Counts,
+    from: u32,
+}
+
+/// A leaf lock.
+static OWED_OBJECTS: Mutex<Vec<OwedObject>> = Mutex::new(Vec::new());
+/// Whether there are any.
+static ANY_OWED: AtomicBool = AtomicBool::new(false);
+
+/// Notes `o` in `owed`, once a host copy: the last event's, from the lowest
+/// level any of them brought.
+fn owe_in(owed: &mut Vec<OwedObject>, mut o: OwedObject) {
+    if let Some(same) = owed.iter_mut().find(|x| x.address == o.address && x.host.ptr_eq(&o.host)) {
+        o.from = o.from.min(same.from);
+        *same = o;
+    } else {
+        owed.push(o);
+    }
+}
+
+fn owe_object(o: OwedObject) {
+    owe_in(&mut OWED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner()), o);
+    // Release: pairs with the Acquire load in `feed_owed`.
+    ANY_OWED.store(true, Release);
+}
+
+/// Feeds what is owed ([`OwedObject`]) from title memory as it is now, unless
+/// the system refused memory a moment ago. Called by a submission, whose lists
+/// its uploads go ahead of, with none of this module's locks held.
+fn feed_owed() {
+    if !ANY_OWED.load(Acquire) || !ASKING.due(crate::host::now_ms()) {
+        return;
+    }
+    let owed = {
+        let mut owed = OWED_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+        ANY_OWED.store(false, Release);
+        std::mem::take(&mut *owed)
+    };
+    for o in owed {
+        if !ASKING.due(crate::host::now_ms()) {
+            owe_object(o);
+            continue;
+        }
+        // The title may have released it since, and made another there.
+        let Some(pin) = crate::resource::held_texture(o.resource) else { continue };
+        let this = pin.get();
+        let Some(host) = crate::resource::host_copy_made(this).filter(|h| std::ptr::eq(Arc::as_ptr(h), o.host.as_ptr()))
+        else {
+            continue;
+        };
+        let Some((memory, desc)) = crate::resource::texture_memory(this) else { continue };
+        if memory as u64 != o.address {
+            continue;
+        }
+        let t = crate::resource::AtAddress::unpinned(this, o.placed, desc, Some(host));
+        feed_made(o.address, vec![t], o.fill, o.counts, o.from, &mut Vec::new());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_objects_bytes_are_owed_once_from_the_lowest_level() {
+    let owed_for = |address, from| OwedObject {
+        resource: 8,
+        host: std::sync::Weak::new(),
+        address,
+        placed: false,
+        fill: Fill::Unmap,
+        counts: &UNMAP_COUNTS,
+        from,
+    };
+    let mut owed = Vec::new();
+    for (address, from) in [(0x1000, 2), (0x2000, 0), (0x1000, 3), (0x1000, 1)] {
+        owe_in(&mut owed, owed_for(address, from));
+    }
+    assert_eq!(owed.iter().map(|o| (o.address, o.from)).collect::<Vec<_>>(), [(0x1000, 1), (0x2000, 0)]);
 }
 
 /// Whether an event of the title's has said the memory of texture object
@@ -6826,6 +7475,7 @@ fn discard_superseded<'a, T: 'a>(
 /// texture from the layouts the lists submitted so far left it in and
 /// back). With none waiting, as for most submissions, the queue's lock is not taken.
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    feed_owed();
     if !HAS_OBJECTS.waiting() {
         return Vec::new();
     }
@@ -9650,6 +10300,7 @@ mod make_ahead_tests {
                 buffer: counted_resource().0,
                 data: memory.as_mut_ptr(),
                 used: 0,
+                len: super::ARENA,
             });
         });
         super::send_late_to_pool(late.clone(), 0, Some(&pool));
@@ -9996,6 +10647,52 @@ mod make_ahead_tests {
         assert!(later.is_empty() && q.uploads.is_empty());
     }
 
+    /// An upload a drain goes without for want of upload memory is owed: that
+    /// drain sends its texture's move to the state its slots read it in, and
+    /// its bytes wait in the queue for a later one, however often they are
+    /// refused. A release of their memory ends it.
+    #[test]
+    fn bytes_refused_upload_memory_go_up_with_a_later_drain() {
+        let refuse = |late: &Late| {
+            let mut reading = late.begin_read(true, |_, _| unreachable!()).expect("not read yet");
+            super::settle_refused(&mut reading)
+        };
+        let late = upload(0x3000, false, Bytes::Waiting);
+        late.hosted.queued.store(1, Relaxed);
+        let mut q = Queue::default();
+        q.uploads.push(Pending { late: late.clone(), frame: 3 });
+
+        // The texture thread's turn: the drain's, as before.
+        let mut reading = late.begin_read(false, |_, _| unreachable!()).unwrap();
+        assert!(!super::settle_refused(&mut reading));
+        drop(reading);
+        assert!(matches!(*late.state(), Bytes::Waiting));
+
+        assert!(!refuse(&late), "the first drain goes without the copy");
+        let Taken::Drain(Ready { pending, later, .. }) = q.take_read(5) else {
+            panic!("the drain sends the texture's move");
+        };
+        assert!(Arc::ptr_eq(&pending[0].late, &late) && pending.len() == 1);
+        assert!(later.is_empty(), "its slots are made now");
+        let owed = q.uploads[0].late.clone();
+        assert!(owed.owed && !Arc::ptr_eq(&owed, &late) && q.uploads.len() == 1);
+        assert_eq!((owed.address, q.uploads[0].frame), (0x3000, 3));
+        assert_eq!(late.hosted.queued.load(Relaxed), 2, "the drain takes its own one off");
+
+        // Refused again: it waits, and the queue has nothing for that drain.
+        assert!(matches!(q.take_read(6), Taken::Unread));
+        assert!(refuse(&owed), "left for a later drain");
+        owed.left_by.store(6, Relaxed);
+        assert!(matches!(q.take_read(6), Taken::Nothing));
+        assert!(Arc::ptr_eq(&q.uploads[0].late, &owed), "still the same one");
+
+        drop_for_release(&owed.state, &owed.settled);
+        let Taken::Drain(Ready { pending, .. }) = q.take_read(7) else {
+            panic!("a dropped upload leaves the queue");
+        };
+        assert!(pending.len() == 1 && q.uploads.is_empty(), "and is not owed again");
+    }
+
     /// The slots that wait with an upload are those whose own record views the
     /// texture at its address.
     #[test]
@@ -10014,6 +10711,64 @@ mod make_ahead_tests {
 
     /// With no object upload waiting, a submission's look does not take the
     /// queue's lock: it ends while another thread holds it.
+    #[test]
+    fn a_kept_fill_holds_only_the_same_bytes_with_no_event_since() {
+        let fill = super::KeptFill { bytes: vec![7; 64], hosts: Vec::new(), events: 3, frame: 0 };
+        assert!(fill.holds(&[7; 64], &[], 3));
+        assert!(!fill.holds(&[7; 64], &[], 4), "another event filled the address since");
+        assert!(!fill.holds(&[7; 63], &[], 3));
+        let mut other = [7; 64];
+        other[63] = 8;
+        assert!(!fill.holds(&other, &[], 3));
+        let gone = super::KeptFill { hosts: vec![std::sync::Weak::new()], ..fill };
+        assert!(!gone.holds(&[7; 64], &[], 3), "it went into a copy that is not there now");
+    }
+
+    #[test]
+    fn host_written_locks_are_never_skipped_as_unchanged() {
+        assert!(super::skip_same_eligible(super::Fill::Unmap, 0, super::UNMAP_COUNTS.host_wrote));
+        assert!(super::skip_same_eligible(super::Fill::Video { plane: 0, set: 0 }, 0, super::VIDEO_COUNTS.host_wrote));
+        assert!(
+            !super::skip_same_eligible(super::Fill::Unmap, 0, super::LOCK_COUNTS.host_wrote),
+            "card-written textures (lock_written) may have been modified by the GPU since the last CPU lock"
+        );
+        assert!(!super::skip_same_eligible(super::Fill::Unmap, 1, false));
+        assert!(!super::skip_same_eligible(super::Fill::Made, 0, false));
+    }
+
+    #[test]
+    fn kept_fills_replace_by_address_and_stay_under_their_bound() {
+        let fill = |len, frame| super::KeptFill { bytes: vec![1; len], hosts: Vec::new(), events: 1, frame };
+        let mut kept = super::KeptFills::default();
+        kept.keep(1, fill(100, 10));
+        kept.keep(2, fill(100, 10));
+        kept.keep(1, fill(200, 11));
+        assert_eq!((kept.fills.len(), kept.total), (2, 300));
+        assert_eq!(kept.spare.len(), 100, "the replaced fill's buffer is read into next");
+        kept.forget(2);
+        kept.forget(2);
+        assert_eq!((kept.fills.len(), kept.total), (1, 200));
+        // What no event named for long is let go.
+        let late = 12 + super::KEPT_FRAMES;
+        kept.keep(3, fill(100, late));
+        assert_eq!((kept.fills.keys().copied().collect::<Vec<_>>(), kept.total), (vec![3], 100));
+        // Past the bound the others go; one larger than it is not kept.
+        kept.keep(4, fill(super::KEPT_MOST - 50, late));
+        assert_eq!((kept.fills.keys().copied().collect::<Vec<_>>(), kept.total), (vec![4], super::KEPT_MOST - 50));
+        kept.keep(5, fill(super::KEPT_MOST + 1, late));
+        assert_eq!((kept.fills.len(), kept.total), (0, 0));
+    }
+
+    #[test]
+    fn an_arena_is_free_only_while_no_upload_holds_it() {
+        let (buffer, _count) = crate::pieces::test_support::counted_resource();
+        assert!(super::held_by_none_else(&buffer));
+        let cut = buffer.clone();
+        assert!(!super::held_by_none_else(&buffer), "an upload cut from it is not finished");
+        drop(cut);
+        assert!(super::held_by_none_else(&buffer));
+    }
+
     #[test]
     fn a_look_for_object_uploads_takes_no_lock_when_none_waits() {
         assert!(!HAS_OBJECTS.waiting());

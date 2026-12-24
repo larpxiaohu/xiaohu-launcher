@@ -98,7 +98,41 @@ fn stack_slots() -> bool {
     })
 }
 
+/// `ffxQueryDescUpscaleGetResourceRequirements`: the inputs a context cannot
+/// do without, and the ones it reads where they are named
+/// (`FfxApiQueryResourceIdentifiers`).
+#[repr(C)]
+struct ResourceRequirements {
+    header: Header,
+    required: u64,
+    optional: u64,
+}
+
+/// `FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK`.
+const READS_REACTIVE: u64 = 1 << 4;
+
+const _: () = assert!(std::mem::size_of::<ResourceRequirements>() == 32);
+
+/// Whether `context` reads a reactive mask it is given: FSR 4 may not, and
+/// older versions do not answer.
+fn reads_reactive(api: &ffx::Api, context: &mut ffx::Context) -> Option<bool> {
+    let mut asked = ResourceRequirements {
+        header: Header::new(ffx::QUERY_UPSCALE_RESOURCE_REQUIREMENTS),
+        required: 0,
+        optional: 0,
+    };
+    // SAFETY: the runtime's context, not shared yet, and a description of the
+    // type its header names.
+    let result = unsafe { (api.query)(context, (&raw mut asked).cast()) };
+    (result == ffx::OK).then(|| takes_reactive(asked.required, asked.optional))
+}
+
+fn takes_reactive(required: u64, optional: u64) -> bool {
+    (required | optional) & READS_REACTIVE != 0
+}
+
 const RESOURCE_COUNT: usize = 7;
+const REACTIVE: usize = 4;
 const OUTPUT: usize = 6;
 /// Colour, depth, motion vectors and output must all have host resources.
 const REQUIRED: [usize; 4] = [0, 1, 2, OUTPUT];
@@ -651,6 +685,17 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "Xiaohu FSR: the title's upscaler context made"
     );
+    if crate::upscale_mask::for_fsr() {
+        tracing::info!(
+            reads = match reads_reactive(api, &mut context) {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "it does not say",
+            },
+            runs = running.as_deref().unwrap_or("?"),
+            "upscaler mask: whether this FSR version reads a reactive mask (XIAOHU_UPSCALER_MASK)"
+        );
+    }
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
     (
         Context {
@@ -898,6 +943,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            // (Held to the end of this block, past the dispatch.)
+            let particles =
+                if host[REACTIVE].is_none() { crate::upscale_mask::title_mask(list, title.render) } else { None };
+            if let Some(mask) = &particles {
+                d.resources[REACTIVE] = ffx::resource(mask.texture(), ffx::STATE_PIXEL_COMPUTE_READ);
+            }
             d.vectors_scale = d.vectors_scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 });
             if !d.frame_ms.is_finite() || d.frame_ms <= 0.0 {
                 d.frame_ms = 16.667;
@@ -923,6 +974,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // host resources (`sanitized_color` stays alive through dispatch).
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
             drop(sanitized_color);
+            drop(particles);
         } else {
             if resolve_first {
                 note_resolve_order_once(false, 0);
@@ -1105,6 +1157,21 @@ mod tests {
             let expected: Vec<_> = [0, 1, 2, 6].into_iter().filter(|&i| host[i].is_none()).collect();
             assert_eq!(missing_slots(&host, &mut slots), expected, "presence mask {mask:#09b}");
         }
+    }
+
+    #[test]
+    fn a_reactive_mask_is_read_where_it_is_required_or_optional() {
+        // Colour, depth and vectors required; exposure optional.
+        assert!(!takes_reactive(0b0111, 0b1000));
+        assert!(takes_reactive(0b0111, 0b1_1000));
+        assert!(takes_reactive(0b1_0111, 0));
+        // The transparency and composition mask is another one.
+        assert!(!takes_reactive(0b0111, 0b10_0000));
+        // Its place in the dispatch: colour, depth, vectors, exposure, it.
+        assert_eq!(
+            std::mem::offset_of!(DispatchUpscale, resources) + REACTIVE * std::mem::size_of::<ffx::Resource>(),
+            0xD8
+        );
     }
 
     #[test]

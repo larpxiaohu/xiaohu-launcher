@@ -271,8 +271,12 @@ fn compile(
     ]);
     // A replacement whose equivalence to the title's program was proven with
     // strict IEEE float order (no reassociation) carries this line and is
-    // built with `-Gis` in every variant.
-    if std::fs::read_to_string(from).is_ok_and(|s| s.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis")) {
+    // built with `-Gis` in every variant. A `portable/` build always is: without it the DXIL lets
+    // the driver take every float for a finite number, and what an NVIDIA driver makes of the
+    // sources' own NaN and infinity tests says nothing about another maker's.
+    let strict = define == Some(PORTABLE_DEFINE)
+        || std::fs::read_to_string(from).is_ok_and(|s| s.lines().any(|l| l.trim() == "// xiaohu-dxc: -Gis"));
+    if strict {
         command.arg("-Gis");
     }
     if let Some(size) = heap_size {
@@ -332,6 +336,15 @@ const INTEL_DEFINE: &str = "XIAOHU_COMMITTED_GUARD";
 /// replacement DXIL stays byte-identical when their switches are off.
 const LOCAL_SHADOW_AVG_DEFINE: &str = "XIAOHU_LOCAL_SHADOW_AVG";
 const ROAD_SAMPLE_GRAD_DEFINE: &str = "XIAOHU_ROAD_SAMPLE_GRAD";
+/// The define of a replacement's build with an end for every loop (`loop-bounds/`), made of every
+/// source that includes [`LOOP_BOUNDS_INCLUDE`]. Loaded only with `XIAOHU_REPLACE_LOOP_BOUNDS=1`.
+const LOOP_BOUNDS_DEFINE: &str = "XIAOHU_LOOP_BOUNDS";
+const LOOP_BOUNDS_INCLUDE: &str = "loop_bounds.hlsli";
+/// The define of a replacement's build for a card of another maker (`portable/`), made of every
+/// source that includes [`PORTABLE_INCLUDE`]. Loaded only with `XIAOHU_REPLACE_AMD_SET` (or
+/// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1`).
+const PORTABLE_DEFINE: &str = "XIAOHU_PORTABLE_FORMS";
+const PORTABLE_INCLUDE: &str = "host_forms.hlsli";
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -349,6 +362,8 @@ fn replacements() {
     let rt_counters_out = out.join("rt-counters");
     let local_shadow_avg_out = out.join("local-shadow-avg");
     let road_sample_grad_out = out.join("road-sample-grad");
+    let loop_bounds_out = out.join("loop-bounds");
+    let portable_out = out.join("portable");
     let intel_out = out.join("intel");
     let wide_intel_out = intel_out.join("heap-2097152");
     let wide_out = out.join("heap-2097152");
@@ -358,6 +373,8 @@ fn replacements() {
     let wide_rt_counters_out = wide_out.join("rt-counters");
     let wide_local_shadow_avg_out = wide_out.join("local-shadow-avg");
     let wide_road_sample_grad_out = wide_out.join("road-sample-grad");
+    let wide_loop_bounds_out = wide_out.join("loop-bounds");
+    let wide_portable_out = wide_out.join("portable");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", candidate_sources.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
@@ -371,6 +388,10 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", rt_counters_out.display());
     println!("cargo:rerun-if-changed={}", local_shadow_avg_out.display());
     println!("cargo:rerun-if-changed={}", road_sample_grad_out.display());
+    println!("cargo:rerun-if-changed={}", loop_bounds_out.display());
+    println!("cargo:rerun-if-changed={}", wide_loop_bounds_out.display());
+    println!("cargo:rerun-if-changed={}", portable_out.display());
+    println!("cargo:rerun-if-changed={}", wide_portable_out.display());
     println!("cargo:rerun-if-changed={}", intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
@@ -488,6 +509,12 @@ fn replacements() {
             || source.lines().any(|line| {
                 line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
             });
+        let needs_portable = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(PORTABLE_INCLUDE));
+        let needs_loop_bounds = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(LOOP_BOUNDS_INCLUDE));
         let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool, Option<&'static str>)> =
             vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000), false, None)];
         if name == "191ecaed66eea3b1.compute" {
@@ -517,6 +544,14 @@ fn replacements() {
         if needs_intel {
             variants.push((intel_out.clone(), "-O3", uses_layout.then_some(1_000_000), false, Some(INTEL_DEFINE)));
         }
+        if needs_portable {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((portable_out.clone(), "-O3", heap_size, false, Some(PORTABLE_DEFINE)));
+        }
+        if needs_loop_bounds {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((loop_bounds_out.clone(), "-O3", heap_size, false, Some(LOOP_BOUNDS_DEFINE)));
+        }
         if uses_layout {
             variants.push((wide_out.clone(), "-O3", Some(2_097_152), false, None));
             if name == "191ecaed66eea3b1.compute" {
@@ -545,6 +580,12 @@ fn replacements() {
             }
             if needs_intel {
                 variants.push((wide_intel_out.clone(), "-O3", Some(2_097_152), false, Some(INTEL_DEFINE)));
+            }
+            if needs_portable {
+                variants.push((wide_portable_out.clone(), "-O3", Some(2_097_152), false, Some(PORTABLE_DEFINE)));
+            }
+            if needs_loop_bounds {
+                variants.push((wide_loop_bounds_out.clone(), "-O3", Some(2_097_152), false, Some(LOOP_BOUNDS_DEFINE)));
             }
         }
         for (dir, opt_flag, heap_size, rt_counters, define) in variants {

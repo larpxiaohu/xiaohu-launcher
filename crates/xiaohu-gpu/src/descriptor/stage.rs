@@ -452,6 +452,10 @@ pub(crate) struct Framed {
 struct LiveSet {
     deque: VecDeque<u64>,
     btree: BTreeSet<u64>,
+    /// The frame lists were made live in: the first serial of each run of
+    /// lists made live in one frame, with that frame's [`now`]. Those before
+    /// the run of the oldest live list go at the next note.
+    began: VecDeque<(u64, u64)>,
 }
 
 impl LiveSet {
@@ -459,7 +463,31 @@ impl LiveSet {
         Self {
             deque: VecDeque::new(),
             btree: BTreeSet::new(),
+            began: VecDeque::new(),
         }
+    }
+
+    /// The list of `serial`, just inserted, was made live in frame `now`.
+    fn note_began(&mut self, serial: u64, now: u64) {
+        if self.began.back().is_some_and(|&(_, frame)| frame == now) {
+            return;
+        }
+        let oldest = self.first().copied().unwrap_or(serial);
+        while self.began.get(1).is_some_and(|&(first, _)| first <= oldest) {
+            self.began.pop_front();
+        }
+        self.began.push_back((serial, now));
+    }
+
+    /// The least [`now`] a live list was made live in (`u64::MAX`: no list
+    /// is live; 0: not known). A list notes the use of a view kept by address
+    /// when it takes it, so a view whose last use is before this is named by
+    /// no live list. (The least of them all: a thread that records for the
+    /// next frame has its own count, so a later list can have an earlier one.)
+    fn oldest_began(&self) -> u64 {
+        let Some(&oldest) = self.first() else { return u64::MAX };
+        let from = self.began.partition_point(|&(first, _)| first <= oldest).saturating_sub(1);
+        self.began.iter().skip(from).map(|&(_, frame)| frame).min().unwrap_or(0)
     }
 
     #[inline]
@@ -510,6 +538,7 @@ impl LiveSet {
     fn clear(&mut self) {
         self.deque.clear();
         self.btree.clear();
+        self.began.clear();
     }
 
     #[cfg(any(feature = "diagnostics", test))]
@@ -681,6 +710,20 @@ fn let_go(ready: Vec<Ended>) {
     }
 }
 
+/// How many ended views and sets wait, and how many lists ago the oldest
+/// live list was made live: what holds them back (`crate::poolheap`).
+pub(crate) fn waiting() -> (usize, u64) {
+    let order = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER");
+    (order.ended.len(), order.live.first().map_or(0, |&oldest| order.serial - oldest))
+}
+
+/// [`LiveSet::oldest_began`] of the live lists now. Read before a map of
+/// [`SHARED`] is locked for its sweep: a list made live after the read notes
+/// the views it takes as used now.
+fn oldest_began() -> u64 {
+    crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER").live.oldest_began()
+}
+
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;
 
@@ -719,6 +762,7 @@ impl Live {
         self.0 = order.serial;
         let serial = self.0;
         order.live.insert(serial);
+        order.live.note_began(serial, now());
         serial
     }
 
@@ -730,6 +774,7 @@ impl Live {
             self.0 = order.serial;
             let serial = self.0;
             order.live.insert(serial);
+            order.live.note_began(serial, now());
         }
         self.0
     }
@@ -942,9 +987,10 @@ fn record_change(start: u64, end: u64, taken: bool, kind: ChangeKind) {
 /// is the one it gives, and a view kept by address `take` found answers
 /// still (`crate::draw`'s `Built`: a table's list walked again when it
 /// moved). A set that ends clears its slots' owners uncounted, and a view
-/// kept by address let go as idle ([`sweep`]) ends uncounted: a slot a live
-/// list named shows the same view until the list ends ([`Live`]), and
-/// nothing met it, so the list's word for it stands.
+/// kept by address let go as idle ([`sweep`]) ends uncounted: no live list
+/// names it ([`LiveSet::oldest_began`]). (One that a live list names has to
+/// stay in [`RANGED_PLACED`]: out of it, a later change would find nothing to
+/// count, and the list's word and its kept handle would stand on.)
 static MOVED: AtomicU64 = AtomicU64::new(0);
 
 fn moved_now() {
@@ -1096,7 +1142,8 @@ pub(crate) struct Kept {
     is_texture: bool,
     /// Precomputed flag in cache line 0 (`XIAOHU_RECORDER_FAST`): a staged
     /// texture view with no host-tracked copy, alias, twin, or placed target,
-    /// for which `draw::readable` performs zero host-side work.
+    /// for which `draw::readable` performs zero host-side work, and which ends
+    /// when it could get one ([`noop_texture`]).
     is_noop_texture: bool,
     /// A buffer UAV view is resolved for a store, or already names a host copy that is not uploaded.
     store_ready: bool,
@@ -1762,13 +1809,22 @@ impl SharedBucket {
         }
     }
 
-    fn drain_idle(&mut self, now: u64, gone: &mut Vec<Arc<Kept>>) {
+    /// Moves into `gone` the views no list used for [`IDLE_FRAMES`] frames
+    /// and no live list can name (`began`: [`oldest_began`]). One a change
+    /// met goes though a list names it: that list was told, and nothing more
+    /// will be. (So what it shows is let go as the last such list ends, not
+    /// at the sweep after: the resources of a replaced pool are its.)
+    fn drain_idle(&mut self, now: u64, began: u64, gone: &mut Vec<Arc<Kept>>) {
+        let idle = |view: &Kept| {
+            let used = view.used.load(Relaxed);
+            used + IDLE_FRAMES < now && (used < began || view.met.load(Acquire))
+        };
         match self {
             Self::Empty => {}
             Self::Flat(v) => {
                 let mut i = 0;
                 while i < v.len() {
-                    if v[i].1.used.load(Relaxed) + IDLE_FRAMES < now {
+                    if idle(&v[i].1) {
                         gone.push(v.swap_remove(i).1);
                     } else {
                         i += 1;
@@ -1778,7 +1834,7 @@ impl SharedBucket {
             Self::Map(m) => {
                 let idle: Vec<u64> = m
                     .iter()
-                    .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                    .filter(|(_, view)| idle(view))
                     .map(|(key, _)| *key)
                     .collect();
                 gone.extend(idle.iter().filter_map(|key| m.remove(key)));
@@ -2099,6 +2155,41 @@ pub(crate) fn of_ended_set(index: u32) -> bool {
     heap.owner[slot].load(Acquire) == 0 && !heap.framed[slot].load(Acquire).is_null()
 }
 
+/// Whether heap slot `index` holds a view of per-frame memory: one its set
+/// has, or one that waits for the lists that may name it ([`Ended`] takes the
+/// view away only when the slot goes back).
+pub(crate) fn framed_slot(index: u32) -> bool {
+    heap().is_some_and(|heap| {
+        index
+            .checked_sub(heap.base)
+            .and_then(|slot| heap.framed.get(slot as usize))
+            .is_some_and(|framed| !framed.load(Acquire).is_null())
+    })
+}
+
+/// The view of per-frame memory in heap slot `index`, for the list `live`,
+/// which names the slot: if one is there, and of the memory record `r` names
+/// (`XIAOHU_RECORDER_FAST_CHECK`: a slot given back and used again under the
+/// list shows another's).
+pub(crate) fn framed_at(index: u32, r: &Record, live: &Live) -> Option<Taken> {
+    debug_assert!(live.serial() != 0, "a staged view looked at for a list not live");
+    let heap = heap()?;
+    let framed = heap.framed.get(index.checked_sub(heap.base)? as usize)?.load(Acquire).cast_const();
+    if framed.is_null() {
+        return None;
+    }
+    let of_record = view_at(r.i, r.generation).as_ref().and_then(range);
+    (of_record == Some(live_ref(framed).range)).then(|| Taken::framed(framed, Found::Carried, false))
+}
+
+/// Whether one of the last changes told, of any memory, met `range`
+/// (`XIAOHU_RECORDER_FAST_CHECK`: an answer looked at while its memory
+/// changes).
+pub(crate) fn met_lately(range: (u64, u64)) -> bool {
+    const LATELY: u64 = 64;
+    met_since(seq().saturating_sub(LATELY), range)
+}
+
 /// Where a staged slot was found.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Found {
@@ -2329,6 +2420,14 @@ impl Taken {
         }
     }
 
+    /// The addresses whose changes end the view, if it is kept by any.
+    pub(crate) fn range(&self) -> Option<(u64, u64)> {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).range,
+            Shows::Framed(f) => Some(live_ref(*f).range),
+        }
+    }
+
     /// Of a texture view, what a use of it finds it to be, if its making
     /// kept that ([`Kept::texture`]).
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
@@ -2474,11 +2573,13 @@ fn now() -> u64 {
     crate::frame::current() + 1
 }
 
-/// A use at frame `now` noted in `used`: written only if it is another
-/// frame's, so a view's word is written once a frame, not at every use.
+/// A use at frame `now` noted in `used`: written only if it is a later
+/// frame's, so a view's word is written once a frame, not at every use, and
+/// never goes back (a thread that records for another frame has another
+/// count, and the sweep takes the word for the last use: [`oldest_began`]).
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
-        used.store(now, Relaxed);
+    if used.load(Relaxed) < now {
+        used.fetch_max(now, Relaxed);
     }
 }
 
@@ -2860,10 +2961,20 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             touch(&found.used, now);
             return Got::Staged(Taken::kept(found, Found::Fallback, false));
         }
-        // Out of its map and its index, it ends.
+        // One no change met (this stage stores to its buffer) stays until
+        // another takes its place: a list that names it is told of a change
+        // by the one in the index.
+        if !make && !found.met.load(Acquire) {
+            return Got::Gone;
+        }
+        // Out of its map and its index, it ends. No change finds it from
+        // here on, so it answers no kept handle either ([`PlacedHandle`]):
+        // said once it is out of the index, as a change that finds it there
+        // said to be met counts nothing.
         let stale = shared.remove(&key);
         let ranged = unranged(key);
         if let Some(stale) = stale {
+            stale.met.store(true, Release);
             retire(Ended::Kept(stale));
         }
         drop(ranged);
@@ -3029,14 +3140,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         && resolved.is_some()
         && texture.is_none()
         && (matches!(&view, View::Placed(_, r, _) if r[0] == BUFFER) || !is_texture);
-    let is_noop_texture = !is_nothing
-        && is_texture
-        && texture.as_ref().is_some_and(|t| {
-            t.placed.is_none()
-                && t.side.copy.is_none()
-                && t.side.alias.is_none()
-                && t.side.twin.is_none()
-        });
+    let is_noop_texture = !is_nothing && is_texture && noop_texture(texture.as_ref(), range);
     Ok(Arc::new(Kept {
         key,
         staged,
@@ -3053,6 +3157,20 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         used: AtomicU64::new(0),
         view,
     }))
+}
+
+/// Whether a use of a texture view has nothing to do for as long as the view
+/// answers ([`Kept::is_noop_texture`]): it found no host side, and what could
+/// give it one is told at the address the view is kept by (`range`: a texture
+/// object or a texture the host writes comes to lie there, `crate::resource`
+/// `object_changed`; the registry's entry there changes, `crate::texevents`
+/// `told`), which ends the view. A view by its texture object (no `range`) has
+/// a host side; one found without is asked at every use as before.
+fn noop_texture(texture: Option<&super::host::TextureUse>, range: Option<(u64, u64)>) -> bool {
+    range.is_some()
+        && texture.is_some_and(|t| {
+            t.placed.is_none() && t.side.copy.is_none() && t.side.alias.is_none() && t.side.twin.is_none()
+        })
 }
 
 /// At the title's making of `view`, a placed view whose record words are
@@ -3557,13 +3675,14 @@ fn sweep_at(frame: u64) {
         ] {
             sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
         }
+        let began = oldest_began();
         for shared in &SHARED {
             // (Retired and let go after the locks, batched with table sweeps.)
             let mut gone: Vec<Arc<Kept>> = Vec::new();
             let mut unindexed: Vec<Arc<Kept>> = Vec::new();
             {
                 let mut bucket = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                bucket.drain_idle(now, &mut gone);
+                bucket.drain_idle(now, began, &mut gone);
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
@@ -3619,13 +3738,14 @@ fn sweep_at(frame: u64) {
                 }
             }
         }
+        let began = oldest_began();
         for shared in &SHARED {
             // (Retired and let go after the locks.)
             let mut gone: Vec<Arc<Kept>> = Vec::new();
             let mut unindexed: Vec<Arc<Kept>> = Vec::new();
             {
                 let mut bucket = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                bucket.drain_idle(now, &mut gone);
+                bucket.drain_idle(now, began, &mut gone);
                 if gone.iter().any(|view| view.range.is_some())
                     && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
@@ -3922,11 +4042,12 @@ fn sweep_one_table_page(
 /// preserving drop order relative to `RANGED_PLACED` removals.
 fn sweep_one_shared_shard(shard_idx: usize, now: u64, retired: &mut Vec<Ended>) {
     let Some(shared) = SHARED.get(shard_idx) else { return };
+    let began = oldest_began();
     let mut gone: Vec<Arc<Kept>> = Vec::new();
     let mut unindexed: Vec<Arc<Kept>> = Vec::new();
     {
         let mut bucket = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        bucket.drain_idle(now, &mut gone);
+        bucket.drain_idle(now, began, &mut gone);
         if gone.iter().any(|view| view.range.is_some())
             && let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
@@ -4887,6 +5008,100 @@ mod tests {
     }
 
     #[test]
+    fn oldest_began_is_the_least_frame_of_the_live_lists() {
+        let mut live = LiveSet::new();
+        assert_eq!(live.oldest_began(), u64::MAX);
+        let begin = |live: &mut LiveSet, serial, frame| {
+            live.insert(serial);
+            live.note_began(serial, frame);
+        };
+        begin(&mut live, 1, 10);
+        begin(&mut live, 2, 10);
+        begin(&mut live, 3, 11);
+        assert_eq!(live.oldest_began(), 10);
+        live.remove(&1);
+        assert_eq!(live.oldest_began(), 10, "list 2 was made live in frame 10 too");
+        live.remove(&2);
+        assert_eq!(live.oldest_began(), 11);
+        // A thread that still records for the frame before.
+        begin(&mut live, 4, 12);
+        begin(&mut live, 5, 11);
+        assert_eq!(live.oldest_began(), 11);
+        live.remove(&3);
+        assert_eq!(live.oldest_began(), 11, "list 5 counts frame 11, behind list 4");
+        // The runs before the oldest live list's go.
+        begin(&mut live, 6, 13);
+        assert_eq!(live.began.front(), Some(&(4, 12)));
+        for serial in [4, 5, 6] {
+            live.remove(&serial);
+        }
+        assert_eq!(live.oldest_began(), u64::MAX);
+    }
+
+    /// A list that stays open longer than [`IDLE_FRAMES`] frames keeps the
+    /// views it names in reach of a change: swept out of the index, a change
+    /// of their memory would be told to nobody. Told, they go.
+    #[test]
+    fn sweep_leaves_a_view_a_live_list_names_in_reach_of_a_change() {
+        let name = "sweep_leaves_a_view_a_live_list_names_in_reach_of_a_change";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            const KEY: u64 = (PLACED as u64) << (32 + KIND_SHIFT) | 77;
+            let range = (0x9000, 0x9001);
+            let mut live = Live::default();
+            live.begin();
+            let kept = fake_kept(KEY, Some(range));
+            kept.used.store(now(), Relaxed);
+            shard(KEY).lock().unwrap().insert(KEY, kept.clone());
+            RANGED_PLACED.lock().unwrap().get_or_insert_with(Ranged::default).insert(KEY, kept.clone(), range.0, range.1);
+            let handle = Taken::from_test_kept(&kept, Found::Fallback).placed_handle().unwrap();
+            let words = moved();
+            let there = || shard(KEY).lock().unwrap().get(&KEY).is_some();
+
+            // The one sweep the process is due, and the budgeted one's shards.
+            sweep_at(now() + 3 * IDLE_FRAMES);
+            let mut retired = Vec::new();
+            for s in 0..SHARDS {
+                sweep_one_shared_shard(s, now() + 3 * IDLE_FRAMES, &mut retired);
+            }
+            assert!(there() && retired.is_empty(), "the live list names it");
+            changed(range.0, range.1);
+            assert_ne!(moved(), words, "the list's words must be taken again");
+            // SAFETY: `kept` outlives `live`, which is live with the same serial.
+            assert!(unsafe { resolve_placed_handle(handle, &live, false) }.is_none());
+
+            // The list was told: the view goes, and waits for the list alone.
+            let sweep_all = |retired: &mut Vec<Ended>| {
+                for s in 0..SHARDS {
+                    sweep_one_shared_shard(s, now() + 3 * IDLE_FRAMES, retired);
+                }
+            };
+            sweep_all(&mut retired);
+            assert!(!there());
+            assert_eq!(retired.len(), 1);
+
+            // One nothing met goes once no list is live.
+            let other = fake_kept(KEY, Some(range));
+            other.used.store(now(), Relaxed);
+            shard(KEY).lock().unwrap().insert(KEY, other);
+            sweep_all(&mut retired);
+            assert!(there());
+            live.end();
+            sweep_all(&mut retired);
+            assert!(!there());
+            assert_eq!(retired.len(), 2);
+        });
+    }
+
+    #[test]
+    fn a_views_last_use_never_goes_back() {
+        let used = AtomicU64::new(0);
+        for (now, then) in [(12, 12), (11, 12), (13, 13)] {
+            touch(&used, now);
+            assert_eq!(used.load(Relaxed), then);
+        }
+    }
+
+    #[test]
     fn sweep_prunes_exited_threads_and_keeps_the_live_mine() {
         let name = "sweep_prunes_exited_threads_and_keeps_the_live_mine";
         crate::host::alone_in_process::alone(module_path!(), name, &[], || {
@@ -5347,6 +5562,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_view_kept_by_an_address_is_a_noop_texture() {
+        use super::super::host::{TextureSide, TextureUse};
+        let bare = |placed| TextureUse { placed, side: TextureSide::default() };
+        let at = Some((0x1_0000, 0x1_0001));
+        assert!(noop_texture(Some(&bare(None)), at));
+        assert!(!noop_texture(Some(&bare(None)), None), "nothing tells such a view of a host side it gets");
+        assert!(!noop_texture(Some(&bare(Some(View::Shader(8, None)))), at));
+        assert!(!noop_texture(None, at));
+        let aliased = TextureUse { placed: None, side: TextureSide { alias: Some(8), ..TextureSide::default() } };
+        assert!(!noop_texture(Some(&aliased), at));
+    }
+
+    #[test]
     fn recorder_fast_placed_handle_validates_fallback_and_met() {
         let mut live = Live::default();
         live.begin();
@@ -5476,7 +5704,7 @@ mod tests {
         assert!(matches!(bucket, SharedBucket::Map(_)));
         assert_eq!(bucket.remove(&(5 * 17)).map(|a| a.key), ref_map.remove(&(5 * 17)).map(|a| a.key));
         let mut gone = Vec::new();
-        bucket.drain_idle(15, &mut gone);
+        bucket.drain_idle(15, u64::MAX, &mut gone);
         assert!(gone.iter().all(|k| k.used.load(Relaxed) + IDLE_FRAMES < 15));
 
         // 4. Microbench: `Live::begin` inline (`self.0 != 0`) vs `#[inline(never)]` `begin_legacy`.

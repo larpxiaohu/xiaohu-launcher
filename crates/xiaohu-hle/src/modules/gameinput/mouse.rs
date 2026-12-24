@@ -1882,6 +1882,15 @@ fn is_move_vk(cfg: &Bindings, vk: u8) -> bool {
     [&cfg.move_up, &cfg.move_down, &cfg.move_left, &cfg.move_right].iter().any(|vks| vks.contains(&vk))
 }
 
+/// Whether the player walks with the key `vk`, by the bindings in use.
+pub(crate) fn walks_with(vk: u8) -> bool {
+    match mnk_backend() {
+        MnkBackend::Standard => is_move_vk(&load_config(), vk),
+        MnkBackend::FoxHound | MnkBackend::Mapper => super::fox_input::walks_with(vk),
+        MnkBackend::Off => false,
+    }
+}
+
 /// The walk keys: `walk` in INI, else `XIAOHU_WALK_KEY` / `VICTORY_WALK_KEY`, else none.
 fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     let raw = custom
@@ -4389,6 +4398,24 @@ pub(super) fn foreground_is_ours() -> bool {
     }
 }
 
+/// Whether Windows swaps the two main mouse buttons ("primary button: right").
+#[cfg(windows)]
+pub(crate) fn mouse_buttons_swapped() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    // SAFETY: plain query.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// The two main buttons as the player means them, (primary, secondary), from
+/// the ones held down on the mouse itself, (left, right). `GetAsyncKeyState`
+/// tells the latter whatever Windows makes of them, the window's messages the
+/// former: with the buttons swapped, one press used to count as both, aim and
+/// fire at once.
+#[cfg(any(windows, test))]
+pub(crate) fn as_meant((left, right): (bool, bool), swapped: bool) -> (bool, bool) {
+    if swapped { (right, left) } else { (left, right) }
+}
+
 /// Live mouse button bitmask: hardware `GetAsyncKeyState` ORed with WndProc
 /// latches, cleared whenever focus is lost, the F1 menu is open, or the world
 /// map is active.
@@ -4405,10 +4432,15 @@ pub(super) fn live_mouse_buttons() -> u32 {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         // SAFETY: plain synchronous hardware key-state queries.
         unsafe {
-            if GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0 {
+            let held = (
+                GetAsyncKeyState(i32::from(VK_LBUTTON)) < 0,
+                GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0,
+            );
+            let (primary, secondary) = as_meant(held, mouse_buttons_swapped());
+            if primary {
                 mb |= MB_LEFT;
             }
-            if GetAsyncKeyState(i32::from(VK_RBUTTON)) < 0 {
+            if secondary {
                 mb |= MB_RIGHT;
             }
             if GetAsyncKeyState(i32::from(VK_MBUTTON)) < 0 {
@@ -4595,6 +4627,18 @@ pub(super) fn clear_key_latch() {
     }
 }
 
+/// Clears latched key-downs only for `vks` (post-close menu swallowing),
+/// leaving unrelated gameplay key-down latches intact.
+pub(super) fn clear_latched_vks(vks: &[u8]) {
+    for &vk in vks {
+        if (0x08..=0xFE).contains(&vk) {
+            let idx = usize::from(vk >> 6);
+            let bit = 1u64 << (vk & 63);
+            KEY_LATCH[idx].fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+}
+
 fn note_polled_keys(keys: &[KeyState]) {
     let mut curr = [0u64; 4];
     for k in keys {
@@ -4670,6 +4714,7 @@ fn maybe_latch_keydown(wparam: usize, lparam: isize, target: usize) {
         return;
     }
     if let Some(vk) = resolve_keydown_vk(wparam, lparam)
+        && !crate::settings::is_swallowed_vk(vk)
         && !already_seen_by_poll(vk)
     {
         latch_key_down(vk);
@@ -5288,6 +5333,17 @@ fn is_map_open_fast() -> bool {
 }
 
 #[cfg(windows)]
+fn note_raw_mouse_motion(dx: i32, dy: i32) {
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+        note_kbm_activity();
+    }
+    if dx != 0 || dy != 0 {
+        super::note_camera_motion();
+        crate::vehicle::note_mouse_motion();
+    }
+}
+
+#[cfg(windows)]
 fn handle_raw_input_lparam(lparam: isize, check_foreground: bool) {
     if !mnk_enabled() || crate::settings::is_open() || is_map_open_fast() {
         return;
@@ -5301,12 +5357,7 @@ fn handle_raw_input_lparam(lparam: isize, check_foreground: bool) {
     let Some((dx, dy)) = os_raw_mouse_delta(lparam) else {
         return;
     };
-    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
-        note_kbm_activity();
-    }
-    if dx != 0 || dy != 0 {
-        crate::vehicle::note_mouse_motion();
-    }
+    note_raw_mouse_motion(dx, dy);
     if foxhound_active() {
         super::fox_input::mouse_moved(dx, dy);
     } else {
@@ -7604,10 +7655,11 @@ enum MouseLookYield {
     FlightMouse = 6,
     RightStickMouse = 7,
     CameraStale = 8,
+    Activity = 9,
 }
 
 impl MouseLookYield {
-    const COUNT: usize = 9;
+    const COUNT: usize = 10;
 
     const fn as_str(self) -> &'static str {
         match self {
@@ -7620,6 +7672,7 @@ impl MouseLookYield {
             Self::FlightMouse => "flight_mouse",
             Self::RightStickMouse => "right_stick_mouse",
             Self::CameraStale => "camera_stale",
+            Self::Activity => "activity",
         }
     }
 }
@@ -7733,6 +7786,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !driving
         && !flying
         && crate::mousehook::refresh_pool_aim_cache(POOL_CONTROLS.load(Ordering::Relaxed));
+    // An activity that uses the right stick for itself and has no use for the
+    // camera (a lock, a wheel to turn): the mouse goes there, as with a pad.
+    let activity_stick = crate::mousehook::refresh_activity_stick(
+        captured
+            && !wheel_open
+            && !map_open
+            && !driving
+            && !flying
+            && !hud_menu.blocks_vehicle_overrides(),
+    );
 
     // Right-Stick mouse hold (default Alt) under direct camera: temporarily pauses
     // direct camera look and steers the 360-degree analog right stick with mouse.
@@ -7749,8 +7812,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let left_drag_held = drag_ok && any_input_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_input_held(keys, mb, &cfg.right_drag_vks);
     // The mouse is on a stick now, not the direct camera.
-    let mouse_on_pad =
-        rs_mouse_held || left_drag_held || right_drag_held || flight_mouse || (pool_aim && captured);
+    let mouse_on_pad = rs_mouse_held
+        || left_drag_held
+        || right_drag_held
+        || flight_mouse
+        || activity_stick
+        || (pool_aim && captured);
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
     if mouse_on_pad && !was_on_pad {
         crate::mousehook::clear_motion();
@@ -8000,7 +8067,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if let Some(w) = wheel_stick {
         w
-    } else if !(rs_mouse_held || pool_aim) && (camera_live || map_open) {
+    } else if !(rs_mouse_held || pool_aim || activity_stick) && (camera_live || map_open) {
         (0.0, 0.0)
     } else if map_wheel_only_active {
         // On the map with `XIAOHU_MAP_MOUSE=wheel` the mouse moves nothing.
@@ -8024,6 +8091,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             flight_mouse,
             rs_mouse_held,
         )
+        .map(|reason| match reason {
+            MouseLookYield::CameraStale if activity_stick => MouseLookYield::Activity,
+            reason => reason,
+        })
         && yield_log_due(&LAST_YIELD_LOG_US, reason, super::now())
     {
         tracing::info!(
@@ -8136,6 +8207,23 @@ mod tests {
         assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
         assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
         assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn one_press_is_one_button_with_the_main_buttons_swapped() {
+        // The window's message names the button the player means; the state
+        // of the mouse itself has to come to the same one.
+        for (held, swapped, meant) in [
+            ((true, false), false, (true, false)),
+            ((false, true), false, (false, true)),
+            // The right button is the primary one: it fires, and does not aim.
+            ((false, true), true, (true, false)),
+            ((true, false), true, (false, true)),
+            ((true, true), true, (true, true)),
+            ((false, false), true, (false, false)),
+        ] {
+            assert_eq!(as_meant(held, swapped), meant, "{held:?} swapped {swapped}");
+        }
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -10210,6 +10298,80 @@ mod tests {
         assert!(mouse_captured());
         assert!(!pad_last_active());
         assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+    }
+
+    /// A pad, then a mouse movement too small to change the prompts, then the pad again: the
+    /// vehicle camera's hold follows the device that moves it. In a process of its own for each
+    /// controls mode, which is read once and shares its state with every other input test.
+    #[cfg(windows)]
+    #[test]
+    fn the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad() {
+        use super::super::{A, LastInput, PadState, Packets, camera_input, last_input};
+
+        const CHILD: &str = "XIAOHU_TEST_CAMERA_INPUT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let ini = std::env::temp_dir()
+                .join(format!("xiaohu-camera-input-{}.ini", std::process::id()));
+            std::fs::write(&ini, "vehicle_auto_center = auto\n").unwrap();
+            for (controls, follow) in [("auto", "1"), ("mnk", "0"), ("pad", "0")] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("modules::gameinput::mouse::tests::the_vehicle_camera_hold_follows_a_slow_mouse_after_a_pad")
+                    .arg("--exact")
+                    .arg("--nocapture")
+                    .env_remove("VICTORY_MNK")
+                    .env_remove("VICTORY_CONTROLS")
+                    .env_remove("VICTORY_MNK_BINDINGS")
+                    .env_remove("XIAOHU_MNK_PRESET")
+                    .env_remove("VICTORY_MNK_PRESET")
+                    .env_remove("VICTORY_CONTROLS_FOLLOW_DEVICE")
+                    .env(CHILD, "1")
+                    .env("XIAOHU_CONTROLS", controls)
+                    .env("XIAOHU_CONTROLS_FOLLOW_DEVICE", follow)
+                    .env("XIAOHU_CONTROLS_INI", &ini)
+                    .output()
+                    .unwrap();
+                let out = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && out.contains("1 passed"),
+                    "{controls}: {out}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            let _ = std::fs::remove_file(ini);
+            return;
+        }
+
+        let holds = crate::vehicle::should_bypass_auto_center;
+        let mouse_mode = controls_mode() != ControlsMode::Pad;
+        crate::vehicle::set_hooked_for_test();
+        let _ = store();
+        let pressed = PadState {
+            buttons: A,
+            ..PadState::default()
+        };
+        let mut packets = Packets::default();
+        let mut packet = 0;
+        for mode in [AutoCenterMode::Auto, AutoCenterMode::Off] {
+            crate::vehicle::set_auto_center_mode(mode);
+            let mut pad = || {
+                packet += 1;
+                packets.read(0, packet, A, &pressed);
+            };
+            pad();
+            assert_eq!(camera_input(), Some(LastInput::Pad));
+            assert!(!holds(), "{mode:?}: the pad has the camera");
+
+            note_raw_mouse_motion(0, 0);
+            assert!(!holds(), "{mode:?}: a packet without motion takes nothing");
+            note_raw_mouse_motion(1, 0);
+            assert_eq!(last_input(), Some(LastInput::Pad), "too small for the prompts");
+            assert_eq!(camera_input(), Some(LastInput::KeyboardMouse));
+            assert_eq!(holds(), mouse_mode, "{mode:?}: the mouse has the camera");
+
+            pad();
+            assert_eq!(camera_input(), Some(LastInput::Pad));
+            assert!(!holds(), "{mode:?}: the pad has it again");
+        }
     }
 
     #[cfg(windows)]

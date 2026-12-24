@@ -2451,7 +2451,20 @@ fn write_record(handle: u64, view: View) -> bool {
 /// Writes the record words of view entry `i` of `generation` at `handle`
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
+///
+/// With `XIAOHU_RECORDER_FAST` a view made right in one of the title's
+/// persistent tables counts as a write of the table, as a copy into it does
+/// ([`copy_simple`]). The title is not known to make one so; more binds rest on
+/// that count alone with the switch.
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    store_words(handle, i, generation, carried);
+    if carried.is_some() && crate::perf_flags::recorder_fast() {
+        crate::tablefill::written(handle, 32);
+    }
+}
+
+/// [`write_words`]' write itself.
+fn store_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -4112,6 +4125,30 @@ mod tests {
             dt_new.as_nanos() as f64 / iters as f64,
             dt_old.as_secs_f64() / dt_new.as_secs_f64().max(1e-9),
         );
+    }
+
+    #[test]
+    fn a_view_made_in_a_persistent_table_counts_as_a_write_of_it() {
+        let name = "a_view_made_in_a_persistent_table_counts_as_a_write_of_it";
+        crate::host::alone_in_process::alone(module_path!(), name, &[("XIAOHU_RECORDER_FAST", "1")], || {
+            #[repr(align(32))]
+            struct Slots([[u32; 8]; 4]);
+            let mut slots = Box::new(Slots([[0; 8]; 4]));
+            let base = std::ptr::from_mut(&mut *slots) as u64;
+            let at = |k: u64| base + 32 * k;
+            // Slots 1 and 2 are the table.
+            let table = at(1);
+            let outside = [at(0), at(3)];
+            crate::tablefill::set_persistent_for_test(table, 2);
+            let before = crate::tablefill::writes(0);
+            super::write_words(table + 32, 1, 1, Some([0; 5]));
+            assert_eq!(crate::tablefill::writes(0), before + 1);
+            for handle in outside {
+                super::write_words(handle, 1, 1, Some([0; 5]));
+            }
+            assert_eq!(crate::tablefill::writes(0), before + 1);
+            assert_eq!(slots.0.map(|slot| slot[0]), [VIEW_TAG, 0, VIEW_TAG, VIEW_TAG]);
+        });
     }
 
     #[test]

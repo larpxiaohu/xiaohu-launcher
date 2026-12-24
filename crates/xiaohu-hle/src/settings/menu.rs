@@ -7,7 +7,7 @@
 //! Rendered by `xiaohu_gpu::overlay` as a translucent obsidian + warm amber
 //! glass panel with glowing toggle switches and crisp GDI typography.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use xiaohu_game::settings::{Page, Target, When};
@@ -64,63 +64,128 @@ const RESTART_NOTICE_DURATION: Duration = Duration::from_secs(6);
 /// stuck key or button cannot permanently lock out input devices.
 pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
-/// Tracks every digital input held when closing the F1/F10 menu so held
-/// keys/buttons are swallowed until released or [`SWALLOW_MAX`] elapses.
-/// Analog stick/trigger drift or unrelated inputs pressed after close cannot
-/// hold input blocked.
+/// Gamepad buttons that the settings menu itself uses:
+/// Menu (0x1), View (0x2), A (0x4), B (0x8), Y (0x20),
+/// D-pad Up/Down/Left/Right (0x40..=0x200), LB (0x400), RB (0x800).
+/// Non-menu buttons (X, L3, R3, ...) and analog sticks/triggers are never swallowed.
+pub(crate) const MENU_PAD_BUTTONS: u32 =
+    0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800;
+
+/// Subset of still-held menu keys/buttons to strip from a single post-close
+/// poll without blocking unrelated game input (movement, camera, mouse, or
+/// other buttons/keys).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SwallowMask {
+    pub(crate) pad_buttons: u32,
+    pub(crate) vks: Vec<u8>,
+}
+
+impl SwallowMask {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pad_buttons == 0 && self.vks.is_empty()
+    }
+
+    pub(crate) fn swallows_vk(&self, vk: u8) -> bool {
+        self.vks.contains(&vk)
+    }
+}
+
+/// How a poll's host input should be filtered for the title after the settings
+/// menu inspects it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum InputTake {
+    /// Menu is open (or closed on this poll): title receives no input.
+    All,
+    /// Menu is closed, and only these specific menu keys/buttons held at close
+    /// are still held and must be stripped; all other input passes straight through.
+    Swallow(SwallowMask),
+    /// Menu is closed and nothing is swallowed: all input passes through unchanged.
+    None,
+}
+
+/// Tracks only the menu's own digital keys and gamepad buttons held when closing
+/// the F1/F10 menu so each captured key/button is swallowed individually until
+/// it is released or [`SWALLOW_MAX`] elapses. Unrelated keys, non-menu buttons,
+/// mouse input, and analog sticks/triggers are never blocked.
 #[derive(Clone, Debug)]
 pub(crate) struct Swallow {
-    actions: u32,
     pad_buttons: u32,
     vks: Vec<u8>,
     deadline: Instant,
 }
 
 impl Swallow {
-    pub(crate) fn start(actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+    pub(crate) fn start(_actions: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> Self {
+        let mut vks = Vec::new();
+        for &vk in raw_vks {
+            if is_menu_vk(vk) && !vks.contains(&vk) {
+                vks.push(vk);
+            }
+        }
         Self {
-            actions,
-            pad_buttons,
-            vks: raw_vks.to_vec(),
+            pad_buttons: pad_buttons & MENU_PAD_BUTTONS,
+            vks,
             deadline: now + SWALLOW_MAX,
         }
     }
 
-    fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        // Directions also come from the analog stick. Physical D-pad buttons
-        // and arrow keys are already tracked by their own bits and key codes.
-        (held & self.actions & !DIRECTIONS) != 0
-            || (pad_buttons & self.pad_buttons) != 0
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pad_buttons == 0 && self.vks.is_empty()
+    }
+
+    #[cfg(test)]
+    fn any_held(&self, _held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+        (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
 
+    #[cfg(test)]
     pub(crate) fn active(&self, held: u32, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> bool {
         if now >= self.deadline {
             return false;
         }
         self.any_held(held, pad_buttons, raw_vks)
     }
+
+    /// Drops any keys/buttons that have been released since the last poll so
+    /// re-pressing a released key works immediately, and returns the remaining
+    /// held mask and whether [`SWALLOW_MAX`] has elapsed.
+    fn step(&mut self, pad_buttons: u32, raw_vks: &[u8], now: Instant) -> (SwallowMask, bool) {
+        self.pad_buttons &= pad_buttons;
+        self.vks.retain(|vk| raw_vks.contains(vk));
+        let remaining = SwallowMask {
+            pad_buttons: self.pad_buttons,
+            vks: self.vks.clone(),
+        };
+        if remaining.is_empty() {
+            return (remaining, false);
+        }
+        (remaining, now >= self.deadline)
+    }
 }
 
 /// Advances the post-close swallow state when the menu is closed.
-/// Returns `(block_title, expired_while_held)` and clears `swallow` once
-/// released or past [`SWALLOW_MAX`].
+/// Drops released keys/buttons individually, returning `(mask_to_strip, expired_mask)`.
+/// Clears `swallow` once every captured key/button releases or [`SWALLOW_MAX`] elapses.
 fn post_close_step(
     swallow: &mut Option<Swallow>,
-    held: u32,
     pad_buttons: u32,
     raw_vks: &[u8],
     now: Instant,
-) -> (bool, bool) {
-    let Some(sw) = swallow.as_ref() else {
-        return (false, false);
+) -> (SwallowMask, Option<SwallowMask>) {
+    let Some(sw) = swallow.as_mut() else {
+        return (SwallowMask::default(), None);
     };
-    if sw.active(held, pad_buttons, raw_vks, now) {
-        return (true, false);
+    let (remaining, expired) = sw.step(pad_buttons, raw_vks, now);
+    if remaining.is_empty() {
+        *swallow = None;
+        return (SwallowMask::default(), None);
     }
-    let expired_while_held = sw.any_held(held, pad_buttons, raw_vks);
-    *swallow = None;
-    (false, expired_while_held)
+    if expired {
+        *swallow = None;
+        return (SwallowMask::default(), Some(remaining));
+    }
+    (remaining, None)
 }
 
 /// Rows shown at once in the scrollable settings pane.
@@ -164,6 +229,9 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("resolution"),
     Page0Item::Extra("ray_tracing"),
     Page0Item::Extra("dlss_rr_shadows"),
+    Page0Item::Extra("steady_shadows"),
+    Page0Item::Extra("reflection_rays"),
+    Page0Item::Extra("room_light"),
     Page0Item::Opt("exposure"),
     Page0Item::Opt("texture_detail"),
     Page0Item::Opt("aniso_16"),
@@ -173,6 +241,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("frame_generation"),
     Page0Item::Opt("mfg_unlocker"),
     Page0Item::Opt("frame_generator"),
+    Page0Item::Extra("even_frames"),
     Page0Item::Opt("reflex"),
     Page0Item::Opt("antilag2"),
     Page0Item::Opt("frame_warp"),
@@ -278,11 +347,30 @@ enum MenuPromptStyle {
     Keyboard,
 }
 
+fn menu_vk_bit(vk: u8) -> u16 {
+    match vk {
+        0x09 => 1 << 0,
+        0x0D => 1 << 1,
+        0x1B => 1 << 2,
+        0x21 => 1 << 3,
+        0x22 => 1 << 4,
+        0x25 => 1 << 5,
+        0x26 => 1 << 6,
+        0x27 => 1 << 7,
+        0x28 => 1 << 8,
+        0x70 => 1 << 9,
+        0x76 => 1 << 10,
+        0x79 => 1 << 11,
+        _ => 0,
+    }
+}
+
 fn is_menu_vk(vk: u8) -> bool {
-    matches!(
-        vk,
-        0x09 | 0x0D | 0x1B | 0x21 | 0x22 | 0x25 | 0x26 | 0x27 | 0x28 | 0x70 | 0x76 | 0x79
-    )
+    menu_vk_bit(vk) != 0
+}
+
+fn swallow_vk_bits(vks: &[u8]) -> u16 {
+    vks.iter().fold(0u16, |mask, &vk| mask | menu_vk_bit(vk))
 }
 
 fn detect_input_device(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> Option<InputDevice> {
@@ -391,10 +479,31 @@ fn recorder_offered() -> bool {
     cfg!(feature = "diagnostics") || std::env::var_os("XIAOHU_REFL_RECORD_DIR").is_some_and(|v| !v.is_empty())
 }
 
+/// Settings of the title's that nothing in it reads: no code that is given the
+/// settings block touches them, but for the copies of the whole block, and no
+/// listener compares them (build 1.0.2.1, read 24 Dec 2026). They have no row.
+/// Their keys are still read, kept in the files, and cleared by a reset; the
+/// draw distance scale and the performance preset still set `grass_lod`.
+pub(super) const UNREAD: [&str; 5] =
+    ["grass_lod", "texture_quality", "desired_fps", "graphics_quality_preset", "sharpen_intensity"];
+
 /// Whether the menu and the launcher show the setting `key`. Frame Warp is
-/// out until it is repaired (`framewarp::offered`).
+/// out until it is repaired (`framewarp::offered`), and [`UNREAD`] for good.
 pub(super) fn opt_offered(key: &str) -> bool {
-    key != "frame_warp" || cfg!(test) || xiaohu_gpu::framewarp::offered()
+    !UNREAD.contains(&key) && (key != "frame_warp" || cfg!(test) || xiaohu_gpu::framewarp::offered())
+}
+
+/// Why the row `key` does nothing as things stand (a message's key), if so:
+/// ray tracing is the run's; frame generation the menu's, and `generated` what
+/// runs: 3x chosen runs at 2x with FSR and on 8 GB cards.
+fn idle_note(key: &str, ray_tracing: bool, frame_generation: Option<f64>, generated: u32) -> Option<&'static str> {
+    match key {
+        "steady_shadows" | "reflection_rays" if !ray_tracing => Some("status.refl_calm_no_rt"),
+        "room_light" if ray_tracing => Some("status.only_without_rt"),
+        // One generated to each frame: 2x.
+        "even_frames" if frame_generation != Some(1.0) && generated != 1 => Some("status.only_at_2x"),
+        _ => None,
+    }
 }
 
 /// Builds the flat display list (including section headers) for `page`.
@@ -428,7 +537,7 @@ pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
             .map(Entry::Opt)
             .collect(),
         _ => (0..s.opts.len())
-            .filter(|&i| s.opts[i].def.page == Page::Untested)
+            .filter(|&i| s.opts[i].def.page == Page::Untested && opt_offered(s.opts[i].def.key))
             .map(Entry::Opt)
             .collect(),
     }
@@ -478,10 +587,47 @@ fn pick(index: usize) -> Pick {
 /// Lock-free mirror of `State.menu.open` so high-rate raw-input, window-proc,
 /// `GetCurrentReading`, and camera-hook threads never contend on `STATE`.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Lock-free bitmask (indexed by [`menu_vk_bit`]) of menu keyboard keys
+/// currently swallowed after closing, so `GetCurrentReading` and `WndProc`
+/// latches never leak a held closing key without locking `STATE`.
+static SWALLOW_VKS: AtomicU16 = AtomicU16::new(0);
+/// Whether a pad button is swallowed after closing ([`swallows_pad`]).
+static SWALLOW_PAD: AtomicBool = AtomicBool::new(false);
+
+/// Sets what [`is_swallowed_vk`] and [`swallows_pad`] say.
+fn publish_swallow(pad_buttons: u32, vks: &[u8]) {
+    SWALLOW_VKS.store(swallow_vk_bits(vks), Ordering::Release);
+    SWALLOW_PAD.store(pad_buttons != 0, Ordering::Release);
+}
+
+/// Whether a pad button that was down when the menu closed is still held
+/// back from the title. The menu knows it as the pad's own button, so until
+/// it is let go the controller bindings leave the buttons as they are, as
+/// they do while the menu is open: a B bound to A would else reach the title
+/// as a press of A on the next poll.
+pub(crate) fn swallows_pad() -> bool {
+    SWALLOW_PAD.load(Ordering::Acquire)
+}
+
+/// The keys down at the close that may be held back: all but an arrow the
+/// player walks with (`walks`), which has to walk at once, as W does.
+fn keys_at_close(raw_vks: &[u8], walks: impl Fn(u8) -> bool) -> Vec<u8> {
+    raw_vks
+        .iter()
+        .copied()
+        .filter(|&vk| !((0x25..=0x28).contains(&vk) && walks(vk)))
+        .collect()
+}
 
 /// Whether the menu is currently shown.
 pub fn is_open() -> bool {
     OPEN.load(Ordering::Relaxed)
+}
+
+/// Whether `vk` is currently swallowed as a still-held menu key after close.
+pub(crate) fn is_swallowed_vk(vk: u8) -> bool {
+    let bit = menu_vk_bit(vk);
+    bit != 0 && (SWALLOW_VKS.load(Ordering::Acquire) & bit) != 0
 }
 
 #[cfg(test)]
@@ -507,11 +653,19 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
 /// (OR of digital button bitmasks across connected pads, excluding analog
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
-/// Returns true if the title is to get no input from this poll.
+/// Returns true if the menu is open (or just closed on this poll) and takes all
+/// input; post-close per-key swallowing is reported via [`input_take`].
 pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
+    matches!(input_take(held, pad_buttons, raw_vks), InputTake::All)
+}
+
+/// Like [`input_with_state`], returning whether the menu took all input
+/// (`InputTake::All`), only a specific mask of still-held closing keys/buttons
+/// (`InputTake::Swallow`), or nothing (`InputTake::None`).
+pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTake {
     let mut guard = state();
     let Some(s) = guard.as_mut() else {
-        return false;
+        return InputTake::None;
     };
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
@@ -550,31 +704,33 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             OPEN.store(true, Ordering::Release);
             s.menu.swallow = None;
+            publish_swallow(0, &[]);
             overlay::hide_notice();
             show(s);
         } else if !open_requested {
             close(s);
         }
-        return true;
+        return InputTake::All;
     }
     if !s.menu.open {
         if !s.menu.prev_vks.is_empty() {
             s.menu.prev_vks.clear();
         }
-        let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
-        let (block, expired_while_held) =
-            post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
-        if expired_while_held
-            && let Some((actions, sw_pad)) = snapshot
-        {
+        let (mask, expired) = post_close_step(&mut s.menu.swallow, pad_buttons, raw_vks, now);
+        publish_swallow(mask.pad_buttons, &mask.vks);
+        if let Some(still_held) = expired {
             tracing::warn!(
-                actions = held & actions,
-                pad_buttons = pad_buttons & sw_pad,
+                pad_buttons = still_held.pad_buttons,
+                vks = ?still_held.vks,
                 "settings menu: post-close input swallow expired after {} ms with closing input still held",
                 SWALLOW_MAX.as_millis()
             );
         }
-        return block;
+        return if mask.is_empty() {
+            InputTake::None
+        } else {
+            InputTake::Swallow(mask)
+        };
     }
 
     let newly_pressed_vks: Vec<u8> =
@@ -603,7 +759,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if poll_controls_capture(s, raw_vks, &newly_pressed_vks) {
             show(s);
         }
-        return true;
+        return InputTake::All;
     }
 
     // Handle live controller-button Find mode before normal navigation.
@@ -619,7 +775,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         ) {
             show(s);
         }
-        return true;
+        return InputTake::All;
     }
 
     // Backspace/Delete on a binding row inside ControlsEditor clears that binding.
@@ -628,7 +784,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         && try_clear_selected_control(s)
     {
         show(s);
-        return true;
+        return InputTake::All;
     }
 
     // Backspace/Delete on a binding row inside PadBindingsEditor resets that button to Default.
@@ -637,7 +793,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         && try_clear_selected_pad_binding(s)
     {
         show(s);
-        return true;
+        return InputTake::All;
     }
 
     let now = Instant::now();
@@ -684,7 +840,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     } else if input_changed || (minute_passed && s.menu.open) {
         show(s);
     }
-    true
+    InputTake::All
 }
 
 /// The mouse wheel over the open menu: `steps` whole notches, up positive.
@@ -772,6 +928,16 @@ fn close(s: &mut State) {
     crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.reset_hold_until = None;
+    let sw = Swallow::start(
+        s.menu.held,
+        s.menu.last_pad_buttons,
+        &keys_at_close(&s.menu.last_vks, crate::modules::gameinput::mouse::walks_with),
+        Instant::now(),
+    );
+    // Publish swallowed VKs before clearing `OPEN` so concurrent `GetCurrentReading`
+    // and `WndProc` callers never see an unswallowed closing key between polls.
+    publish_swallow(sw.pad_buttons, &sw.vks);
+    s.menu.swallow = (!sw.is_empty()).then_some(sw);
     OPEN.store(false, Ordering::Release);
     s.menu.on_pending_restart = [false; PAGE_COUNT];
     s.menu.confirm_action = None;
@@ -781,12 +947,6 @@ fn close(s: &mut State) {
     s.menu.prev_vks.clear();
     s.menu.repeat = None;
     s.menu.note = None;
-    s.menu.swallow = Some(Swallow::start(
-        s.menu.held,
-        s.menu.last_pad_buttons,
-        &s.menu.last_vks,
-        Instant::now(),
-    ));
     overlay::hide();
     let pending = pending_restarts(s);
     if let Some(log_line) = format_pending_log_line(&pending) {
@@ -1555,6 +1715,7 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "XIAOHU_SHARPENING",
     "XIAOHU_CONTROLS",
     "XIAOHU_CONTROLS_INI",
+    "XIAOHU_MNK_DEFAULTED",
     "XIAOHU_PROMPTS",
     "XIAOHU_CORES",
     "XIAOHU_DLSS_PRESET",
@@ -1576,6 +1737,37 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "XIAOHU_LOAD_TIP",
     "VICTORY_LOAD_TIP",
 ];
+
+/// The variables cleared before the F1 "Save & Restart" shell starts:
+/// [`RESTART_CLEAR_ENV`], and the `XIAOHU_*` ones of each menu row that
+/// `victory-settings.txt` named at the start (`startup`) or that was changed
+/// in it since (`now`). The launcher puts the file's lines into this
+/// process's environment, so without this a row set back to its default
+/// (`KEY=`) came back with the old value.
+///
+/// A row the file does not name got its variable from outside: a line set by
+/// hand before the start, or one of the launcher's own (the 6 GB profile's
+/// `XIAOHU_TEXTURE_DETAIL`). Those stay, as does everything that is no row.
+fn restart_env_keys_to_clear(startup: &[(String, String)], now: &[(String, String)]) -> Vec<String> {
+    fn last<'a>(file: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        file.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.trim())
+    }
+    let mut keys: std::collections::BTreeSet<String> =
+        RESTART_CLEAR_ENV.iter().map(|&s| s.to_owned()).collect();
+    for row in super::schema::row_keys() {
+        let named = row.iter().any(|k| last(startup, k).is_some_and(|v| !v.is_empty()));
+        let changed = row
+            .iter()
+            .any(|k| last(now, k).is_some_and(|v| last(startup, k) != Some(v)));
+        if named || changed {
+            keys.extend(row.into_iter().filter(|k| k.starts_with("XIAOHU_")));
+        }
+    }
+    keys.into_iter().collect()
+}
 
 const RESTART_WAIT_OLD_PRIMARY: &str = "XIAOHU_RESTART_WAIT_OLD";
 const RESTART_WAIT_OLD_ALIAS: &str = "VICTORY_RESTART_WAIT_OLD";
@@ -1652,10 +1844,12 @@ fn spawn_launcher_restart(play: String, args: String, preload: bool) {
     let flags = restart_creation_flags(xiaohu_core::threads::process_priority_raised());
     let wait_pid = restart_wait_old().then(std::process::id);
     let ps_cmd = restart_powershell_command_with_wait(&play, &args, preload, wait_pid);
+    let clear_keys =
+        restart_env_keys_to_clear(super::startup_victory(), &file::victory_txt::read_all());
     let mut launched = false;
     for shell in ["pwsh.exe", "powershell.exe"] {
         let mut cmd = std::process::Command::new(shell);
-        for var in RESTART_CLEAR_ENV {
+        for var in &clear_keys {
             cmd.env_remove(var);
         }
         let res = cmd
@@ -1707,11 +1901,15 @@ fn reset_all_settings(s: &mut State) {
     for i in 0..s.extras.len() {
         s.extras[i].env_fixed = None;
         let def_idx = s.extras[i].def.default_idx;
-        if s.extras[i].wanted != def_idx {
+        // A window an older version left in the files is no choice of the row's (`super::window_of_old`), but
+        // it is not the default either.
+        let old_window = s.extras[i].def.key == "display_mode"
+            && (s.extras[i].current_live_idx() != def_idx || super::window_of_old(s.file.get("display_mode"), &[]));
+        if s.extras[i].wanted != def_idx || old_window {
             change_extra(s, i, def_idx);
         }
     }
-    let managed = super::schema::managed_keys();
+    let managed = super::schema::all_reset_keys();
     let managed_refs: Vec<&str> = managed.iter().map(String::as_str).collect();
     let _ = file::victory_txt::remove_keys(&managed_refs);
     s.menu.note = Some("Reset to defaults (live changes applied; restart for resolution/console).".to_owned());
@@ -2146,10 +2344,32 @@ fn series_s_native_clamped_for_opt(opt: &super::Opt, series_s: bool) -> bool {
     requested_scale.is_some_and(|v| super::is_series_s_native_clamped(v, series_s))
 }
 
+fn follow_legacy_screen_gradient(s: &mut State) {
+    let Some(to) = super::legacy_screen_gradient_pick(&s.file, &s.opts) else {
+        return;
+    };
+    let Some(i) = s.opts.iter().position(|o| o.def.key == "screen_gradient") else {
+        return;
+    };
+    if s.opts[i].wanted == to {
+        return;
+    }
+    // Apply the inherited value without writing a new screen_gradient key.
+    // Its absence (or `default`) is what keeps the setting linked to vignette.
+    s.opts[i].wanted = to;
+    s.opts[i].running = to;
+    super::ours(
+        s.opts[i].def.target,
+        to.map(|idx| s.opts[i].def.choices[idx].value),
+    );
+}
+
 fn change_opt(s: &mut State, o: usize, to: Pick) {
+    let same_inherited_gradient = s.opts[o].def.key == "screen_gradient"
+        && super::legacy_screen_gradient_pick(&s.file, &s.opts).is_some();
     let opt = &mut s.opts[o];
     opt.env = None;
-    if opt.wanted == to {
+    if opt.wanted == to && !same_inherited_gradient {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
@@ -2249,6 +2469,9 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         was,
         now_text
     );
+    if def.key == "vignette" || (def.key == "screen_gradient" && to.is_none()) {
+        follow_legacy_screen_gradient(s);
+    }
 }
 
 fn change_extra(s: &mut State, idx: usize, to: usize) {
@@ -2538,7 +2761,9 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
 fn extra_icon(key: &str) -> MenuIcon {
     match key {
         "dlss_preset" => MenuIcon::Cube,
-        "ray_tracing" | "dlss_rr_shadows" => MenuIcon::Sun,
+        "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
+        "reflection_rays" => MenuIcon::Spark,
+        "even_frames" => MenuIcon::Wave,
         "skip_intro" | "load_tip" => MenuIcon::Bolt,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
         "display_mode" => MenuIcon::Fullscreen,
@@ -3587,7 +3812,14 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                         false,
                     )
                 } else {
-                    (extra_about(ex.def).to_owned(), false)
+                    let frame_generation = find_opt(s, "frame_generation").and_then(|i| s.opts[i].written());
+                    let ray_tracing = xiaohu_gpu::hwrt_policy::decision().enabled;
+                    let about = extra_about(ex.def);
+                    let generated = xiaohu_gpu::dlssfg::generated_each();
+                    match idle_note(ex.def.key, ray_tracing, frame_generation, generated) {
+                        Some(note) => (format!("{about} {}", xiaohu_core::i18n::text(note)), false),
+                        None => (about.to_owned(), false),
+                    }
                 }
             }
             Some(Entry::Action(a)) => (
@@ -5229,31 +5461,123 @@ mod swallow_tests {
     fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
         let t0 = Instant::now();
         let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x79], t0));
-        // Held immediately after close: blocks title and keeps swallow armed.
+        // Held immediately after close: returns only the held menu mask and keeps swallow armed.
         assert_eq!(
-            post_close_step(&mut sw, TOGGLE, 0x3, &[0x79], t0 + Duration::from_millis(50)),
-            (true, false)
+            post_close_step(&mut sw, 0x3, &[0x79], t0 + Duration::from_millis(50)),
+            (SwallowMask { pad_buttons: 0x3, vks: vec![0x79] }, None)
         );
         assert!(sw.is_some());
-        // Released cleanly: unblocks title, clears swallow, no expiry warning.
+        // Released cleanly: empty mask, clears swallow, no expiry warning.
         assert_eq!(
-            post_close_step(&mut sw, 0, 0, &[], t0 + Duration::from_millis(80)),
-            (false, false)
+            post_close_step(&mut sw, 0, &[], t0 + Duration::from_millis(80)),
+            (SwallowMask::default(), None)
         );
         assert!(sw.is_none());
         // Subsequent polls with no swallow stay unblocked.
         assert_eq!(
-            post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)),
-            (false, false)
+            post_close_step(&mut sw, 0, &[b'W'], t0 + Duration::from_millis(100)),
+            (SwallowMask::default(), None)
         );
 
-        // Stuck key hitting SWALLOW_MAX: unblocks title, clears swallow, signals expiry.
+        // Stuck menu key hitting SWALLOW_MAX: clears swallow and reports the stuck mask.
         let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x79], t0));
         assert_eq!(
-            post_close_step(&mut stuck, TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX),
-            (false, true)
+            post_close_step(&mut stuck, 0, &[0x79], t0 + SWALLOW_MAX),
+            (
+                SwallowMask::default(),
+                Some(SwallowMask { pad_buttons: 0, vks: vec![0x79] }),
+            )
         );
         assert!(stuck.is_none());
+    }
+
+    #[test]
+    fn swallow_ignores_non_menu_keys_mouse_and_non_menu_pad_buttons_held_at_close() {
+        const X_BTN: u32 = 0x10;
+        const L3_BTN: u32 = 0x1000;
+        const R3_BTN: u32 = 0x2000;
+        const B_BTN: u32 = 0x8;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+
+        // Walking (W), mouse button (0x01), Shift (0xA0), phantom OEM VK (0xFF),
+        // and non-menu pad buttons (X, L3, R3) held alongside Esc + B at close:
+        // only Esc and B are captured.
+        let mut sw = Some(Swallow::start(
+            BACK,
+            B_BTN | X_BTN | L3_BTN | R3_BTN,
+            &[b'W', 0x01, 0xA0, 0xFF, 0x1B],
+            t0,
+        ));
+        let (mask, expired) = post_close_step(
+            &mut sw,
+            B_BTN | X_BTN | L3_BTN | R3_BTN,
+            &[b'W', 0x01, 0xA0, 0xFF, 0x1B],
+            t1,
+        );
+        assert_eq!(expired, None);
+        assert_eq!(mask, SwallowMask { pad_buttons: B_BTN, vks: vec![0x1B] });
+
+        // Once Esc and B release, held W / mouse / phantom VK / non-menu pad buttons
+        // do NOT keep swallow armed.
+        let (mask_after, expired_after) = post_close_step(
+            &mut sw,
+            X_BTN | L3_BTN | R3_BTN,
+            &[b'W', 0x01, 0xA0, 0xFF],
+            t1 + Duration::from_millis(20),
+        );
+        assert_eq!(expired_after, None);
+        assert!(mask_after.is_empty());
+        assert!(sw.is_none());
+
+        // Closing while only non-menu inputs are held creates an empty swallow.
+        let non_menu_only = Swallow::start(0, X_BTN | L3_BTN, &[b'W', 0x01, 0xFF], t0);
+        assert!(non_menu_only.is_empty());
+        assert!(!non_menu_only.active(0, X_BTN | L3_BTN, &[b'W', 0x01, 0xFF], t1));
+    }
+
+    #[test]
+    fn an_arrow_the_player_walks_with_is_not_held_back_at_the_close() {
+        // Up walks, Left is the D-pad's: only Up goes to the title at once.
+        let down = [0x1B, 0x26, 0x25, b'W'];
+        let at_close = keys_at_close(&down, |vk| vk == 0x26);
+        let sw = Swallow::start(BACK | UP, 0, &at_close, Instant::now());
+        assert_eq!(sw.vks, [0x1B, 0x25]);
+        // The key that closes the menu is held back whatever it is bound to.
+        assert_eq!(keys_at_close(&[0x0D, 0x1B, 0x70], |_| true), [0x0D, 0x1B, 0x70]);
+    }
+
+    #[test]
+    fn swallow_releases_each_menu_key_and_button_individually() {
+        const MENU_BTN: u32 = 0x1;
+        const VIEW_BTN: u32 = 0x2;
+        let t0 = Instant::now();
+
+        // Controller chord: View + Menu held at close.
+        let mut pad_sw = Some(Swallow::start(TOGGLE, VIEW_BTN | MENU_BTN, &[], t0));
+        // Release View while Menu stays held: only Menu remains swallowed.
+        let (m1, _) = post_close_step(&mut pad_sw, MENU_BTN, &[], t0 + Duration::from_millis(20));
+        assert_eq!(m1, SwallowMask { pad_buttons: MENU_BTN, vks: vec![] });
+        // Re-pressing View while Menu is still held must NOT swallow View again.
+        let (m2, _) = post_close_step(&mut pad_sw, VIEW_BTN | MENU_BTN, &[], t0 + Duration::from_millis(40));
+        assert_eq!(m2, SwallowMask { pad_buttons: MENU_BTN, vks: vec![] });
+        // Releasing Menu clears swallow completely.
+        let (m3, _) = post_close_step(&mut pad_sw, VIEW_BTN, &[], t0 + Duration::from_millis(60));
+        assert!(m3.is_empty());
+        assert!(pad_sw.is_none());
+
+        // Keyboard: Enter (0x0D) + Down (0x28) held at close.
+        let mut kb_sw = Some(Swallow::start(CONFIRM | DOWN, 0, &[0x0D, 0x28], t0));
+        // Release Enter while Down stays held: only Down stays swallowed.
+        let (k1, _) = post_close_step(&mut kb_sw, 0, &[0x28, b'W'], t0 + Duration::from_millis(20));
+        assert_eq!(k1, SwallowMask { pad_buttons: 0, vks: vec![0x28] });
+        // Re-pressing Enter while Down is still held passes Enter through immediately.
+        let (k2, _) = post_close_step(&mut kb_sw, 0, &[0x0D, 0x28, b'W'], t0 + Duration::from_millis(40));
+        assert_eq!(k2, SwallowMask { pad_buttons: 0, vks: vec![0x28] });
+        // Releasing Down clears swallow completely.
+        let (k3, _) = post_close_step(&mut kb_sw, 0, &[0x0D, b'W'], t0 + Duration::from_millis(60));
+        assert!(k3.is_empty());
+        assert!(kb_sw.is_none());
     }
 
     #[test]
@@ -5794,5 +6118,141 @@ mod swallow_tests {
         let vic_auto = std::fs::read_to_string(home.victory_settings()).unwrap();
         assert!(ini_auto.contains("skip_intro = auto"), "{ini_auto}");
         assert!(vic_auto.contains("XIAOHU_SKIP_INTRO=\r\n"), "{vic_auto:?}");
+    }
+
+    #[test]
+    fn a_row_says_when_it_does_nothing() {
+        for key in ["steady_shadows", "reflection_rays"] {
+            assert_eq!(idle_note(key, false, None, 0), Some("status.refl_calm_no_rt"));
+            assert_eq!(idle_note(key, true, None, 0), None);
+        }
+        assert_eq!(idle_note("room_light", true, None, 0), Some("status.only_without_rt"));
+        assert_eq!(idle_note("room_light", false, None, 0), None);
+        for (frame_generation, idle) in [(None, true), (Some(0.0), true), (Some(1.0), false), (Some(2.0), true)] {
+            assert_eq!(idle_note("even_frames", true, frame_generation, 0).is_some(), idle, "{frame_generation:?}");
+        }
+        // 3x chosen: FSR makes 2x of it, DLSS does not.
+        assert_eq!(idle_note("even_frames", true, Some(2.0), 1), None);
+        assert!(idle_note("even_frames", true, Some(2.0), 2).is_some());
+        assert_eq!(idle_note("skip_intro", false, None, 0), None);
+    }
+
+    #[test]
+    fn a_setting_nothing_reads_has_no_row_but_is_still_reset_and_cleared() {
+        for key in UNREAD {
+            assert!(!opt_offered(key), "{key}");
+            assert!(xiaohu_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is still read from the files");
+            let var = super::super::victory_key_for_opt(key);
+            assert!(super::super::schema::all_reset_keys().contains(&var), "{var}");
+            // The file named it at the start, so its line's copy in the environment goes too.
+            let startup = [(var.clone(), "1".to_owned())];
+            assert!(restart_env_keys_to_clear(&startup, &startup).contains(&var), "{var}");
+        }
+    }
+
+    #[test]
+    fn restart_clears_the_rows_the_file_names_and_keeps_hand_set_variables() {
+        let file = |lines: &[(&str, &str)]| -> Vec<(String, String)> {
+            lines
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        let cleared = |startup: &[(&str, &str)], now: &[(&str, &str)], key: &str| {
+            restart_env_keys_to_clear(&file(startup), &file(now))
+                .iter()
+                .any(|k| k == key)
+        };
+
+        // Named by the file at the start, back to its default or removed since: the old value must not come along.
+        for (was, now) in [
+            (("XIAOHU_DISPLAY_MODE", "borderless"), ("XIAOHU_DISPLAY_MODE", "")),
+            (("XIAOHU_MNK_PRESET", "modern"), ("XIAOHU_MNK_PRESET", "")),
+            (("XIAOHU_SETTING_WATER_QUALITY", "high"), ("XIAOHU_SETTING_WATER_QUALITY", "")),
+        ] {
+            assert!(cleared(&[was], &[now], was.0), "{} back to default", was.0);
+            assert!(cleared(&[was], &[], was.0), "{} removed by a reset", was.0);
+        }
+        // An alias in the file filled the XIAOHU_ name of its row.
+        assert!(cleared(&[("VICTORY_HDR", "1")], &[], "XIAOHU_HDR"));
+        assert!(cleared(&[("XIAOHU_TEARING", "0")], &[("XIAOHU_TEARING", "")], "XIAOHU_TEARING"));
+        // Changed in the menu: the player's choice goes over a variable set before the start.
+        assert!(cleared(&[], &[("XIAOHU_EXPOSURE", "")], "XIAOHU_EXPOSURE"));
+
+        // Rows the file does not name, or names blank and unchanged, and variables that are no row.
+        for key in [
+            "XIAOHU_TEXTURE_DETAIL",
+            "XIAOHU_DISPLAY_MODE",
+            "XIAOHU_HDR",
+            "XIAOHU_SETTING_WATER_QUALITY",
+        ] {
+            assert!(!cleared(&[], &[], key), "{key} was set by hand");
+            assert!(!cleared(&[(key, "")], &[(key, "")], key), "{key} blank and untouched");
+        }
+        for key in ["XIAOHU_CARD_TIMES", "XIAOHU_GAME_DIR", "XIAOHU_LAUNCHED_BY"] {
+            assert!(!cleared(&[(key, "full")], &[(key, "")], key), "{key} is no menu row");
+        }
+    }
+
+    #[test]
+    fn reset_all_settings_removes_shadowing_alias_keys_from_victory_settings() {
+        let _guard = crate::settings::test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("reset-all-alias-clear");
+        let ini_path = home.path().join("settings.ini");
+        std::fs::write(&ini_path, "[xiaohu]\n").unwrap();
+        std::fs::write(
+            home.victory_settings(),
+            concat!(
+                "XIAOHU_SHARPENING=0.5\r\n",
+                "VICTORY_HDR=1\r\n",
+                "VICTORY_HDR_MAX_NITS=1000\r\n",
+                "XIAOHU_UPSCALER=fsr\r\n",
+                "VICTORY_CUSTOM_KEEP=42\r\n",
+                "XIAOHU_DISPLAY_MODE=\r\n",
+            ),
+        )
+        .unwrap();
+        let mut s = State {
+            path: ini_path,
+            // "Window" as an older version left it, with the empty line above.
+            file: crate::settings::file::File::parse("[xiaohu]\ndisplay_mode = windowed\n"),
+            opts: xiaohu_game::settings::SETTINGS
+                .iter()
+                .map(|def| crate::settings::Opt {
+                    def,
+                    wanted: None,
+                    running: None,
+                    running_env: None,
+                    queued: None,
+                    title: None,
+                    env: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            extras: crate::settings::EXTRAS
+                .iter()
+                .map(|def| crate::settings::ExtraOpt {
+                    def,
+                    wanted: def.default_idx,
+                    running: def.default_idx,
+                    env_fixed: None,
+                    source: crate::settings::Source::Default,
+                })
+                .collect(),
+            unknown_keys: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        reset_all_settings(&mut s);
+        let out = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(!out.contains("XIAOHU_SHARPENING"), "{out:?}");
+        assert!(!out.contains("VICTORY_HDR"), "{out:?}");
+        assert!(!out.contains("VICTORY_HDR_MAX_NITS"), "{out:?}");
+        assert!(!out.contains("XIAOHU_UPSCALER"), "{out:?}");
+        assert!(out.contains("VICTORY_CUSTOM_KEEP=42"), "{out:?}");
+        assert!(!out.contains("DISPLAY_MODE"), "{out:?}");
+        assert_eq!(s.file.get("display_mode"), Some("automatic"), "the old window does not come back");
     }
 }

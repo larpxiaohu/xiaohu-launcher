@@ -8,7 +8,7 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 
 ### Capturing & Releasing the Mouse
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `XIAOHU_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Release mouse:** Press **`F1`** or **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -32,7 +32,7 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 | **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
-| **Xiaohu Settings Menu** | **`F10`** | — |
+| **Xiaohu Settings Menu** | **`F1`** / **`F10`** | — |
 | **Xiaohu Performance Overlay** | **`F9`** | — |
 | **Analog Trigger Keys (minigames)** | **`F11`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
@@ -84,7 +84,7 @@ Suggested is the default for anyone who never chose a preset. To switch to it fr
 
 ### Optional Vehicle Controls (off by default)
 - **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `XIAOHU_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`. In the Cinematic Camera, non-gameplay vehicle cameras, and while the weapon / item / radio wheel is open, `Shift`, `Ctrl`, and `Space` keep their profile bindings (e.g. Modern PC / Suggested: `Shift` equips an item, `Space` uses / stows one), and `W` / `S` leave the left stick centered while the wheel is open.
-- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `XIAOHU_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `XIAOHU_VEHICLE_AUTO_CENTER=0`): with mouse and keyboard control, the camera stays where you left it. A gamepad keeps the title's **Camera → Follow Speed** / follow-delay behavior: at speed 0 the camera never centers, whatever is set here.
 - **Horn / radio / headlights** (`horn = G`, `radio_wheel = Q`, `headlights = H` in `controls.ini`; unbound by default): while driving with `keyboard_driving` on, hold to sound the horn (`LS`), send D-pad Left (radio on foot, indicator / vehicle menu at the wheel), or toggle headlights (`B`). The key's on-foot action is replaced at the wheel.
 - **Pilot-seat flight keys** (Classic PC, configurable with the `flight_*` bindings in `controls.ini`; unbound in Modern PC and Suggested). Hold `W` to accelerate or climb in a helicopter (`RT`) and `S` to brake or descend (`LT`). `A` / `D` work the rudder (`X` / `B`). To take off in a plane, build speed with `W` and keep it held while pulling the nose up with `Num5` or `K`. `Num8` / `I` lower the nose; `Num4` / `J` and `Num6` / `L` roll left and right. `Num+` / `Num-` are alternate throttle keys and `Num7` / `Num9` are alternate rudder keys. `Space` / `Num0` fire (`RB`) and `G` toggles the landing gear (`L3`). Turn NumLock on to use the numpad. Mouse buttons keep their trigger inputs unless a flight binding claims them. Set `flight_mouse = 1` (or `XIAOHU_FLIGHT_MOUSE=1`) to control pitch and roll with the mouse in the pilot seat.
 
@@ -93,6 +93,8 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 ### Vertical Shop / Bar Menus & Pool Minigame (on by default, build 1.0.2.1)
 - **Menu list scrolling (`menu_scroll = 1` / `XIAOHU_MENU_SCROLL`):** while a vertical shop, bar, or purchase list menu is open, scrolling the mouse wheel up / down steps previous / next row (D-pad Up / Down, one pulse per notch). Explicitly excluded on the weapon/radio wheel, cellphone, binoculars, map zoom, and during active gameplay. Set `menu_scroll = 0` in `controls.ini` (or `XIAOHU_MENU_SCROLL=0`) to disable.
 - **Pool cue aiming (`pool_controls = 1` / `XIAOHU_POOL_CONTROLS`):** while the pool minigame's cue-aiming context (`ADJUST CUE`) is active, direct camera look yields automatically so horizontal mouse movement, `A` / `D` (when `RMB` / `LT` is not held), and `Left` / `Right` arrow keys all steer Right Stick X to adjust the cue direction, while `W` / `S` remain on Left Stick Y for the cue stroke (and `RMB` + `WASD` preserves Left Stick spin / English). Set `pool_controls = 0` in `controls.ini` (or `XIAOHU_POOL_CONTROLS=0`) to disable.
+
+- **Activities that use the right stick (`XIAOHU_ACTIVITY_STICK`):** when the title turns on input for such an activity and switches the camera's own input off (a lock, something to turn), the mouse moves the right stick until it ends, and the direct camera pauses. `XIAOHU_ACTIVITY_STICK=0` turns this off. For an activity in which the mouse does nothing (a tool in the hands), try `tools`: it adds three activities that keep the camera's input on, while no weapon is in hand; `all` adds them with a weapon too. Aiming may feel softer there.
 
 ### Puzzle drag (swipe / drag / turn minigames)
 `left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. The camera pauses while a drag key is held. With both held, the mouse moves only the stick whose key was pressed last and the other stays where it was left, so two-stick puzzles such as hotwiring are set one stick at a time. `stick_drag_range` (mouse counts from center to a full stick, default 400; `XIAOHU_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
@@ -107,7 +109,7 @@ A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off 
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
-1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Xiaohu\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
+1. Edit live in **`F1` / `F10` → Controls** (which creates and saves your controls file automatically), or copy [`docs/controls.example.ini`](controls.example.ini) to `%LOCALAPPDATA%\victory\controls.ini` (or point `XIAOHU_CONTROLS_INI` to your file).
 2. Edit any key or sensitivity value and restart the game. The four `right_stick_*` bindings can also be changed live in **F10 → Controls**. They act only while the mouse is idle, and only in mouse & keyboard mode (with `XIAOHU_CONTROLS=pad` the keyboard stand-in pad keeps `I` `J` `K` `L`).
 
 The menu saves `controls.ini` as UTF-8. It reads UTF-16 files with a byte order mark and converts them to UTF-8 on the first save. Editing a setting or binding keeps an existing UTF-8 byte order mark. When no `controls.ini` was read at start, the first save makes a new file and never writes over one that appeared since (or one that could not be read); the save then fails with a note instead.

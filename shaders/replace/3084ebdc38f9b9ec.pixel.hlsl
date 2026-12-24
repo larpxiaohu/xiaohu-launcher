@@ -12,6 +12,7 @@
 //   - Uses SHIFT_MAX unsigned wrap guard and eliminates redundant UMin clamps
 
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 cbuffer UserData : register(b0, space0)
 {
@@ -38,7 +39,7 @@ RawView make_raw(uint e)
 {
     RawView r;
     bool placed = (e >> 31u) != 0u;
-    r.slot = min(select(placed, HEAP_VIEW_SLOT, e), NULL_SLOT);
+    r.slot = XIAOHU_ONE_SLOT(min(select(placed, HEAP_VIEW_SLOT, e), NULL_SLOT));
     uint loadedShift = view_shifts.Load(min(select(placed, 0u, e), 2097151u) << 2u);
     r.shift = select(placed, (e << 4u) | ((e >> 26u) & 12u), loadedShift);
     return r;
@@ -65,7 +66,7 @@ struct PSInput
 
 void main(PSInput pin)
 {
-    uint udShift = ud[4].y;
+    uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
     uint4 ud2 = ud[2u + udShift];
     uint4 ud3 = ud[3u + udShift];
     uint t0Base = ud2.x;
@@ -80,7 +81,7 @@ void main(PSInput pin)
     float alphaScale = asfloat(raw_u1(alphaScaleBuf, 0u));
     float alphaRef   = asfloat(raw_u1(alphaRefBuf, 0x10u));
 
-    Texture2D<float4> alphaTex = ResourceDescriptorHeap[min(texSlot, TITLE_LIMIT)];
+    Texture2D<float4> alphaTex = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(min(texSlot, TITLE_LIMIT))];
     SamplerState      smp67    = SamplerDescriptorHeap[67];
     float texAlpha = alphaTex.Sample(smp67, pin.tc0).a;
 

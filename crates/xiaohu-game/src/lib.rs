@@ -57,51 +57,79 @@ const RR_SHADOW_PATCHES: &[CodePatch] = &[
     },
 ];
 
-/// The title's reflection-grid table (Xbox Series master): three rows, one
-/// per reflection tier, of three little-endian `u32` grid shifts each
-/// (`1` = the half-resolution grid the stock title traces and resolves its
-/// reflections on, `0` = the full render-resolution grid). Read from the
-/// `post/dlss-rr2` work (rr-into-line.md: "opaque/glass/water reflection
-/// grid"); which entry is which layer is not established, so the switch
-/// below names entries by index.
+/// The title's reflection-grid table (Xbox Series master): one row per
+/// global illumination quality (low, medium, high) of three little-endian
+/// `u32` grid shifts: the opaque surfaces', the glass's and the water's
+/// (`1` = the half-resolution grid the title traces its reflections on,
+/// `0` = the full render-resolution grid). The fourth row (ultra) is `0`
+/// throughout as the title ships it.
 pub const REFLECTION_GRID_ROWS: [usize; 3] = [0x6b4_d780, 0x6b4_d880, 0x6b4_d980];
+
+/// The water's bit of [`parse_reflection_full_grid`]'s mask.
+pub const FULL_GRID_WATER: u8 = 0b100;
+/// The opaque surfaces and the glass: not possible. The programs the title
+/// resolves them with (`71883e40620a567a`, `34992f2b65a789a5`) keep the 8 x 8
+/// rays around a tile of 8 x 8 pixels, which is all of them on the half grid;
+/// on the full one it takes 12 x 12, and they read past what they kept: blue
+/// bars every 8 pixels. The filter behind the opaque surfaces' rays
+/// (`63381c3250b287fa`, `ff6fdf23ce0b9048`) is besides dispatched by the half
+/// grid's tiles whatever the table says (0x3597c05): on the full grid it fills
+/// a quarter of them, at half their place, and paint and mirrors go black
+/// (December 2026). The water runs neither.
+pub const FULL_GRID_REFUSED: u8 = 0b011;
 
 const HALF_GRID_ENTRY: &[u8] = &[1, 0, 0, 0];
 const FULL_GRID_ENTRY: &[u8] = &[0, 0, 0, 0];
 
-const fn grid_entry(name: &'static str, row: usize, entry: usize) -> CodePatch {
+const fn water_grid_entry(name: &'static str, row: usize) -> CodePatch {
     CodePatch {
         name,
-        rva: REFLECTION_GRID_ROWS[row] + 4 * entry,
+        rva: REFLECTION_GRID_ROWS[row] + 8,
         expect: HALF_GRID_ENTRY,
         write: FULL_GRID_ENTRY,
     }
 }
 
-/// Every single-entry full-grid patch, entry-major: `[entry * 3 + row]`.
-const REFLECTION_FULL_GRID: [CodePatch; 9] = [
-    grid_entry("reflections: full grid, entry 0, tier row 0", 0, 0),
-    grid_entry("reflections: full grid, entry 0, tier row 1", 1, 0),
-    grid_entry("reflections: full grid, entry 0, tier row 2", 2, 0),
-    grid_entry("reflections: full grid, entry 1, tier row 0", 0, 1),
-    grid_entry("reflections: full grid, entry 1, tier row 1", 1, 1),
-    grid_entry("reflections: full grid, entry 1, tier row 2", 2, 1),
-    grid_entry("reflections: full grid, entry 2, tier row 0", 0, 2),
-    grid_entry("reflections: full grid, entry 2, tier row 1", 1, 2),
-    grid_entry("reflections: full grid, entry 2, tier row 2", 2, 2),
+/// The water's reflections on the full grid. The table alone is not enough:
+/// the title resolves them with `CS_TemporalResolve2_Water`
+/// (`9a33a94e28209a2f`), which is made for the half grid only (each thread
+/// writes the 2 x 2 pixels of its ray), and dispatches it by the count of
+/// tiles on the half grid, which is zero when there is none: the water would
+/// keep what its image held. Its older program, `CS_TemporalResolveWater`,
+/// takes either grid. So where the title sets the program for the water, its
+/// place in the technique goes from 0x11 to 0x16 (24 bytes each), and the
+/// dispatch right behind it takes the count of the full grid's tiles, at byte
+/// 0 of the arguments and not 0x40. Both lie on the one path the water takes.
+const REFLECTION_FULL_GRID_WATER: [CodePatch; 5] = [
+    water_grid_entry("reflections: water on the full grid, quality low", 0),
+    water_grid_entry("reflections: water on the full grid, quality medium", 1),
+    water_grid_entry("reflections: water on the full grid, quality high", 2),
+    CodePatch {
+        name: "reflections: the water's resolve for either grid",
+        rva: 0x4d_7671,
+        expect: &[0x49, 0x8d, 0x8c, 0xc9, 0x98, 0x01, 0x00, 0x00],
+        write: &[0x49, 0x8d, 0x8c, 0xc9, 0x10, 0x02, 0x00, 0x00],
+    },
+    CodePatch {
+        name: "reflections: the water's resolve by the full grid's tiles",
+        rva: 0x4d_79fa,
+        expect: &[0x41, 0xb8, 0x40, 0x00, 0x00, 0x00],
+        write: &[0x41, 0xb8, 0x00, 0x00, 0x00, 0x00],
+    },
 ];
 
-/// Parses `XIAOHU_REFL_FULL_GRID` (alias `VICTORY_REFL_FULL_GRID`): a bit
-/// mask of grid entries to trace on the full render-resolution grid (bit
-/// `i` = entry `i` of every tier row), `all` for the three. Unset, empty,
-/// `0` or `off` is the stock half grid (`Ok(0)`). Anything else is
+/// Parses `XIAOHU_REFL_FULL_GRID` (alias `VICTORY_REFL_FULL_GRID`): `water`,
+/// or a bit mask (1 the opaque surfaces, 2 the glass, 4 the water), `all` for
+/// the three; only the water's is carried out ([`FULL_GRID_REFUSED`]). Unset,
+/// empty, `0` or `off` is the title's half grid (`Ok(0)`). Anything else is
 /// `Err(value)` and leaves the title untouched.
 pub fn parse_reflection_full_grid(value: Option<&str>) -> Result<u8, String> {
     let Some(raw) = value else { return Ok(0) };
     let v = raw.trim().trim_matches('"').trim().to_ascii_lowercase();
     match v.as_str() {
         "" | "0" | "off" | "false" | "no" => Ok(0),
-        "all" | "on" => Ok(0b111),
+        "water" => Ok(FULL_GRID_WATER),
+        "all" | "on" => Ok(FULL_GRID_WATER | FULL_GRID_REFUSED),
         _ => match v.parse::<u8>() {
             Ok(mask @ 1..=7) => Ok(mask),
             _ => Err(raw.to_owned()),
@@ -109,13 +137,9 @@ pub fn parse_reflection_full_grid(value: Option<&str>) -> Result<u8, String> {
     }
 }
 
-/// The checked full-grid patches for the entries in `mask` (bits 0-2), each
-/// entry in all three tier rows.
-pub fn reflection_full_grid_patches(mask: u8) -> Vec<CodePatch> {
-    (0..3)
-        .filter(|e| mask & (1 << e) != 0)
-        .flat_map(|e| REFLECTION_FULL_GRID[e * 3..e * 3 + 3].iter().copied())
-        .collect()
+/// The checked patches for `mask`: the water's, or none.
+pub fn reflection_full_grid_patches(mask: u8) -> &'static [CodePatch] {
+    if mask & FULL_GRID_WATER != 0 { &REFLECTION_FULL_GRID_WATER } else { &[] }
 }
 
 /// Builds we support.
@@ -240,44 +264,77 @@ mod tests {
     }
 
     #[test]
-    fn reflection_full_grid_switch_parses_and_selects_entries() {
+    fn reflection_full_grid_switch_parses() {
         assert_eq!(parse_reflection_full_grid(None), Ok(0));
         for off in ["", " 0 ", "off", "OFF", "\"0\""] {
             assert_eq!(parse_reflection_full_grid(Some(off)), Ok(0), "{off:?}");
         }
         assert_eq!(parse_reflection_full_grid(Some("all")), Ok(7));
         assert_eq!(parse_reflection_full_grid(Some("4")), Ok(4));
+        assert_eq!(parse_reflection_full_grid(Some(" Water ")), Ok(4));
         assert_eq!(parse_reflection_full_grid(Some("7")), Ok(7));
-        for bad in ["8", "-1", "water", "2,3"] {
+        for bad in ["8", "-1", "glass", "2,3"] {
             assert!(parse_reflection_full_grid(Some(bad)).is_err(), "{bad:?}");
         }
-        assert!(reflection_full_grid_patches(0).is_empty());
-        let p = reflection_full_grid_patches(4);
+    }
+
+    #[test]
+    fn the_full_grid_is_the_waters_alone() {
+        // The opaque surfaces and the glass have no program for it.
+        for mask in 0..=FULL_GRID_REFUSED {
+            assert!(reflection_full_grid_patches(mask).is_empty(), "{mask}");
+        }
+        for mask in FULL_GRID_WATER..=7 {
+            assert_eq!(reflection_full_grid_patches(mask).len(), 5, "{mask}");
+        }
+        let sites = &REFLECTION_FULL_GRID_WATER;
         assert_eq!(
-            p.iter().map(|s| s.rva).collect::<Vec<_>>(),
-            vec![0x6b4_d788, 0x6b4_d888, 0x6b4_d988]
+            sites.iter().map(|s| s.rva).collect::<Vec<_>>(),
+            vec![0x6b4_d788, 0x6b4_d888, 0x6b4_d988, 0x4d_7671, 0x4d_79fa]
         );
-        let all = reflection_full_grid_patches(7);
-        assert_eq!(all.len(), 9);
-        for s in &all {
-            assert_eq!(s.expect, &[1, 0, 0, 0]);
-            assert_eq!(s.write, &[0, 0, 0, 0]);
-            assert!(s.name.starts_with("reflections: full grid"));
+        for (i, s) in sites.iter().enumerate() {
+            let end = s.rva + s.expect.len();
+            assert_eq!(s.expect.len(), s.write.len(), "{}", s.name);
+            assert_ne!(s.expect, s.write, "{}", s.name);
+            for o in &sites[i + 1..] {
+                assert!(end <= o.rva || o.rva + o.expect.len() <= s.rva, "{}", s.name);
+            }
             for w in &weather::SITES {
-                assert!(s.rva + 4 <= w.rva || w.rva + w.old.len() <= s.rva, "{}", s.name);
+                assert!(end <= w.rva || w.rva + w.old.len() <= s.rva, "{}", s.name);
             }
             for r in KNOWN_BUILDS[0].rr_shadow_patches {
-                assert!(s.rva + 4 <= r.rva || r.rva + r.expect.len() <= s.rva, "{}", s.name);
+                assert!(end <= r.rva || r.rva + r.expect.len() <= s.rva, "{}", s.name);
             }
         }
-        // Entry-wise patches tile each 12-byte row exactly (the dlss-rr2 row patch).
-        let mut rvas: Vec<_> = all.iter().map(|s| s.rva).collect();
-        rvas.sort_unstable();
-        let want: Vec<_> = REFLECTION_GRID_ROWS
-            .iter()
-            .flat_map(|r| [*r, r + 4, r + 8])
-            .collect();
-        assert_eq!(rvas, want);
+        // The table and the title's code go together: the full grid without
+        // its program leaves the water unresolved. A program's place counts
+        // 24 bytes.
+        let place = |code: &[u8]| u32::from_le_bytes([code[4], code[5], code[6], code[7]]) / 24;
+        assert_eq!((place(sites[3].expect), place(sites[3].write)), (0x11, 0x16));
+        let tiles = |code: &[u8]| u32::from_le_bytes([code[2], code[3], code[4], code[5]]);
+        assert_eq!((tiles(sites[4].expect), tiles(sites[4].write)), (0x40, 0));
+    }
+
+    #[test]
+    fn a_differing_site_leaves_the_water_on_the_half_grid() {
+        // The first and the last site lie 100 MB apart: an image that holds
+        // the title's code alone is enough to differ.
+        let code = &REFLECTION_FULL_GRID_WATER[3..];
+        let end = code.iter().map(|s| s.rva + s.expect.len()).max().unwrap();
+        let mut image = vec![0u8; end];
+        for s in code {
+            image[s.rva..s.rva + s.expect.len()].copy_from_slice(s.expect);
+        }
+        let mut written = Vec::new();
+        let outcome = apply_rr_patches_with(&image, code, |rva, _, _| {
+            written.push(rva);
+            Ok(())
+        });
+        assert!(matches!(outcome, RrPatchOutcome::Applied(2)));
+        assert_eq!(written, vec![0x4d_7671, 0x4d_79fa]);
+        image[0x4d_79fc] = 0x41;
+        let outcome = apply_rr_patches_with(&image, code, |_, _, _| panic!("nothing is written"));
+        assert!(matches!(outcome, RrPatchOutcome::Differs { rva: 0x4d_79fa, .. }));
     }
 
     #[test]

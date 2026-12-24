@@ -164,6 +164,7 @@ fn is_internal_wiring_key(key: &str) -> bool {
             | "VICTORY_MENU_RESTART"
             | "VICTORY_LAUNCHER_MODE"
             | "XIAOHU_LAUNCHER_MODE"
+            | "XIAOHU_AMD_TRY_FILLED"
     )
 }
 
@@ -540,6 +541,33 @@ fn upscaler_quality_summary(console: Console, up_mode_val: &str, scale: f64) -> 
     } else {
         scale_label(scale).to_owned()
     }
+}
+
+/// The count [`count_blobs_ahead`] began.
+static BLOB_COUNT: std::sync::Mutex<Option<std::thread::JoinHandle<usize>>> = std::sync::Mutex::new(None);
+
+/// `XIAOHU_BLOB_COUNT_AHEAD=1` (default off): counts the pipelines on disk for the start's report
+/// beside the rest of the start. It only reads. Listing the folders of a long used cache takes
+/// longer than all else of the report.
+pub fn count_blobs_ahead(pipelines_dir: &Path) {
+    if !xiaohu_core::switch::on_either("XIAOHU_BLOB_COUNT_AHEAD", "VICTORY_BLOB_COUNT_AHEAD") {
+        return;
+    }
+    let dir = pipelines_dir.to_owned();
+    // Without the thread the report counts, as before.
+    let count = std::thread::Builder::new()
+        .name("xiaohu-blob-count".into())
+        .spawn(move || xiaohu_hle::modules::d3d12x::count_blobs_in_cache(&dir))
+        .ok();
+    *BLOB_COUNT.lock().unwrap_or_else(|e| e.into_inner()) = count;
+}
+
+/// The pipelines on disk, from the count begun ahead where there is one.
+fn blobs_on_disk(pipelines_dir: &Path) -> usize {
+    let ahead = BLOB_COUNT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    ahead
+        .and_then(|count| count.join().ok())
+        .unwrap_or_else(|| xiaohu_hle::modules::d3d12x::count_blobs_in_cache(pipelines_dir))
 }
 
 fn check_preloaded_key(pipelines_dir: &Path, full_key: &str) -> bool {
@@ -948,7 +976,7 @@ pub fn log_startup(
     // Shaders
     let full_key = crate::preload::compute_shader_key(None);
     let shader_key = full_key[..full_key.len().min(16)].to_owned();
-    let blobs_at_start = Some(xiaohu_hle::modules::d3d12x::count_blobs_in_cache(pipelines_dir));
+    let blobs_at_start = Some(blobs_on_disk(pipelines_dir));
     let key_recorded = check_preloaded_key(pipelines_dir, &full_key);
     let cold_start = match blobs_at_start {
         Some(0) => "yes (empty cache)".to_owned(),

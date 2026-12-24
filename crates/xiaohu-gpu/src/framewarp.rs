@@ -27,6 +27,15 @@
 //!   resets, stationary frames (`< 1e-5` rad), and any runtime/capability
 //!   refusal leave the original frame untouched (never a black or stuck frame)
 //!   and log at most one `INFO` line per refusal reason.
+//! - The title's third-person camera orbits the player. A turn is therefore
+//!   made about the player's place, not on the spot ([`OrbitTracker`]): turned
+//!   on the spot, the character slid across the warped picture (48 pixels for
+//!   one 40 fps frame at 90 degrees a second, 1920x1080). The place is used
+//!   only once the title's own cameras are seen to orbit it.
+//! - The character still goes through NVIDIA's filter, with its outline cut
+//!   from depth at render size. So third person also needs
+//!   `XIAOHU_FRAME_WARP_THIRD_PERSON=1`; without it only the first-person
+//!   view is warped.
 
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, c_void};
@@ -71,6 +80,13 @@ pub const MIN_TURN_RAD: f32 = 1.0e-5;
 pub const MAX_CUMULATIVE_DELTA_RAD: f64 = 0.5;
 /// Maximum queued frame look stamps (matches `crate::reflex::POSTED`).
 const MAX_QUEUED_STAMPS: usize = 4;
+/// Largest turn (radians, 1.9 degrees) while the camera orbits the player: the
+/// background uncovered beside the character is made up by the runtime, and it
+/// grows with the turn (39 pixels at 1920x1080 here).
+const ORBIT_TURN_RAD: f64 = 0.033;
+/// The camera's distance from the player's place, seen from above (metres),
+/// that counts as an orbit. Nearer, the camera is pushed into the player.
+const ORBIT_REACH_M: std::ops::RangeInclusive<f64> = 0.45..=8.0;
 
 /// Live look input sampled by the HLE input hook (`xiaohu_hle::mousehook`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -91,10 +107,39 @@ pub struct LookSample {
     pub pad_turn: [f32; 2],
 }
 
+/// What the title's update of one frame used, read as it hands the frame to
+/// the render thread (`xiaohu_hle::mousehook`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameStamp {
+    /// Cumulative mouse turn `[heading, pitch]` the frame's camera has taken in
+    /// (radians); `None` where the mouse does not turn the camera directly.
+    pub mouse: Option<[f64; 2]>,
+    /// Cumulative turn the title itself took from the right stick (radians).
+    pub pad: [f64; 2],
+    /// The player's place in the world; `None` where nothing may be warped (in
+    /// a vehicle, in a cinematic camera, no player).
+    pub player: Option<[f64; 3]>,
+    /// The first-person view is on.
+    pub first_person: bool,
+}
+
+impl FrameStamp {
+    /// Mouse and stick turn from `earlier`'s frame to this one's.
+    fn turn_since(&self, earlier: &Self) -> Option<[f64; 2]> {
+        let mouse = match (self.mouse, earlier.mouse) {
+            (Some(now), Some(then)) => [now[0] - then[0], now[1] - then[1]],
+            (None, None) => [0.0; 2],
+            _ => return None,
+        };
+        let turn = [0, 1].map(|i| mouse[i] + self.pad[i] - earlier.pad[i]);
+        turn.iter().all(|v| v.is_finite()).then_some(turn)
+    }
+}
+
 /// Callback pair registered by `xiaohu_hle::mousehook`.
 struct LookCallbacks {
     read_now: fn() -> Option<LookSample>,
-    read_pulled_cum: fn() -> Option<[f64; 2]>,
+    read_stamp: fn() -> FrameStamp,
 }
 
 /// Result of checking a `nvngx_latewarp.dll` binary version.
@@ -155,6 +200,8 @@ pub(crate) struct FgWarpBatch {
     pub current: DrawnCamera,
     pub each: u32,
     pub stamped_cum: Option<[f64; 2]>,
+    /// How the frame's pictures may be turned; `None`: not at all.
+    pub aim: Option<Aim>,
 }
 
 /// Which picture of a frame-generation batch is being shown.
@@ -284,11 +331,11 @@ pub(crate) fn next_serial() -> u64 {
 /// Registers the HLE look callbacks from `xiaohu_hle::mousehook`.
 pub fn set_look_source(
     read_now: fn() -> Option<LookSample>,
-    read_pulled_cum: fn() -> Option<[f64; 2]>,
+    read_stamp: fn() -> FrameStamp,
 ) {
     let _ = LOOK.set(LookCallbacks {
         read_now,
-        read_pulled_cum,
+        read_stamp,
     });
 }
 
@@ -298,10 +345,10 @@ pub fn set_look_source(
 
 #[derive(Default)]
 struct StampPipeline {
-    built: Option<[f64; 2]>,
-    posted: VecDeque<Option<[f64; 2]>>,
-    submitting: Option<[f64; 2]>,
-    presenting: Option<[f64; 2]>,
+    built: Option<FrameStamp>,
+    posted: VecDeque<Option<FrameStamp>>,
+    submitting: Option<FrameStamp>,
+    presenting: Option<FrameStamp>,
 }
 
 static STAMPS: Mutex<StampPipeline> = Mutex::new(StampPipeline {
@@ -317,19 +364,21 @@ fn clear_stamps() {
     q.posted.clear();
     q.submitting = None;
     q.presenting = None;
+    drop(q);
+    *ORBIT.lock().unwrap_or_else(|e| e.into_inner()) = OrbitTracker::NEW;
 }
 
 /// Called from `crate::reflex::frame_built` when the update thread finishes a
-/// tick and flips frame heaps. Snapshots the cumulative mouse turn consumed by
-/// that tick's `look_pull`.
+/// tick and flips frame heaps. Snapshots the cumulative look turn that tick's
+/// `look_pull` consumed, and the player's place.
 pub(crate) fn on_frame_built() {
     if !asked() {
         return;
     }
     let Some(cb) = LOOK.get() else { return };
-    let pulled = (cb.read_pulled_cum)();
+    let stamp = (cb.read_stamp)();
     let mut q = STAMPS.lock().unwrap_or_else(|e| e.into_inner());
-    q.built = pulled;
+    q.built = Some(stamp);
 }
 
 /// Called from `crate::reflex::frame_posted` when the render thread posts a
@@ -368,8 +417,8 @@ pub(crate) fn on_present_begin() {
     q.presenting = q.submitting.take();
 }
 
-/// Current frame's stamped cumulative look angle (if captured for this present).
-pub(crate) fn current_present_stamp() -> Option<[f64; 2]> {
+/// The stamp of the frame being presented (if captured for this present).
+pub(crate) fn current_present_stamp() -> Option<FrameStamp> {
     if !asked() {
         return None;
     }
@@ -664,11 +713,14 @@ pub(crate) fn rotate_vec_about_axis(v: [f64; 3], k: [f64; 3], angle: f64) -> [f6
 
 /// Applies `heading` (about world `+Z`) followed by `pitch` (about rotated
 /// camera `right`) to a Z-up right-handed `to_world` matrix, preserving
-/// position and right-handed orthonormality.
+/// right-handed orthonormality. The camera goes round the point it stands
+/// `arm` from (along its own right, up and back axes); with an arm of zero its
+/// position stays.
 pub(crate) fn rotate_camera_to_world(
     to_world: &[[f64; 4]; 4],
     heading: f32,
     pitch: f32,
+    arm: [f64; 3],
 ) -> [[f64; 4]; 4] {
     const WORLD_UP: [f64; 3] = [0.0, 0.0, 1.0];
     let axis = |i: usize| [to_world[i][0], to_world[i][1], to_world[i][2]];
@@ -676,12 +728,241 @@ pub(crate) fn rotate_camera_to_world(
     let right = rotate_vec_about_axis(axis(0), WORLD_UP, h);
     let up = rotate_vec_about_axis(rotate_vec_about_axis(axis(1), WORLD_UP, h), right, p);
     let back = rotate_vec_about_axis(rotate_vec_about_axis(axis(2), WORLD_UP, h), right, p);
+    let at = |i: usize| {
+        to_world[3][i]
+            + (right[i] - to_world[0][i]) * arm[0]
+            + (up[i] - to_world[1][i]) * arm[1]
+            + (back[i] - to_world[2][i]) * arm[2]
+    };
     [
         [right[0], right[1], right[2], 0.0],
         [up[0], up[1], up[2], 0.0],
         [back[0], back[1], back[2], 0.0],
-        to_world[3],
+        [at(0), at(1), at(2), to_world[3][3]],
     ]
+}
+
+/// `[heading, pitch]` of a camera, in the senses [`rotate_camera_to_world`]
+/// turns it.
+fn looking(to_world: &[[f64; 4]; 4]) -> [f64; 2] {
+    let back = to_world[2];
+    [back[0].atan2(-back[1]), (-back[2]).clamp(-1.0, 1.0).asin()]
+}
+
+/// The turn from one camera to another, the short way round.
+fn turned_between(from: &[[f64; 4]; 4], to: &[[f64; 4]; 4]) -> [f64; 2] {
+    use std::f64::consts::{PI, TAU};
+    let (a, b) = (looking(from), looking(to));
+    [(b[0] - a[0] + PI).rem_euclid(TAU) - PI, b[1] - a[1]]
+}
+
+/// Where a camera stands from the player's place, along its own right, up and
+/// back axes. The orbit is about the upright line through that place, at the
+/// height where the camera looks past it (so nothing along up). `None` looking
+/// steeply up or down, where that height says nothing.
+fn arm_from(to_world: &[[f64; 4]; 4], player: [f64; 3]) -> Option<[f64; 3]> {
+    let (right, back, at) = (to_world[0], to_world[2], to_world[3]);
+    let level = back[0].hypot(back[1]);
+    let off = [at[0] - player[0], at[1] - player[1]];
+    let arm = [
+        right[0] * off[0] + right[1] * off[1],
+        0.0,
+        (back[0] * off[0] + back[1] * off[1]) / (level * level),
+    ];
+    (level > 0.35 && arm.iter().all(|v| v.is_finite())).then_some(arm)
+}
+
+/// How the pictures of one frame may be turned.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Aim {
+    /// From the point the camera goes round to the camera ([`arm_from`]).
+    pub arm: [f64; 3],
+    /// Largest turn, radians.
+    pub limit: f64,
+    /// Mouse and stick turn from the frame before to this one.
+    pub frame_turn: [f64; 2],
+    /// The title's camera follows the pitch asked of it (not at its stop).
+    pub pitch: bool,
+}
+
+impl Aim {
+    /// The turn of one picture: `live`, the input since the frame's camera, and
+    /// for a generated picture the part of the frame's own turn its camera is
+    /// `behind` the frame's (0 for the title's picture). Without that part
+    /// generated and real pictures aimed at places half a frame apart in turn.
+    fn picture_turn(&self, live: [f32; 2], behind: f64) -> Option<[f32; 2]> {
+        let mut turn = [0, 1].map(|i| f64::from(live[i]) + behind * self.frame_turn[i]);
+        if !self.pitch {
+            turn[1] = 0.0;
+        }
+        let size = turn[0].hypot(turn[1]);
+        if !size.is_finite() {
+            return None;
+        }
+        let part = if size > self.limit { self.limit / size } else { 1.0 };
+        Some(turn.map(|v| (v * part) as f32))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Seen {
+    to_world: [[f64; 4]; 4],
+    stamp: FrameStamp,
+    player: [f64; 3],
+}
+
+/// Watches the title's cameras, one call per frame, and says how the frame may
+/// be turned:
+/// - first person: on the spot;
+/// - third person: about the player's place, once the last cameras went round
+///   it as they turned. A camera that moves in or out (aiming, a wall) breaks
+///   that for some frames, and nothing is warped until it holds again;
+/// - not at all in a vehicle or a cinematic camera (no place in the stamp), at
+///   a cut, or while the heading does not do what the input asks.
+struct OrbitTracker {
+    prev: Option<Seen>,
+    /// The cameras go round the player's place.
+    proven: bool,
+    /// Metres the last cameras missed the orbit by, and went along it.
+    miss: f64,
+    path: f64,
+    /// Turn asked for by the input and turn the cameras made, lately.
+    asked: [f64; 2],
+    made: [f64; 2],
+    first_person: bool,
+    /// Eases the warp in and out.
+    strength: f64,
+}
+
+static ORBIT: Mutex<OrbitTracker> = Mutex::new(OrbitTracker::NEW);
+
+impl OrbitTracker {
+    const NEW: Self = Self {
+        prev: None,
+        proven: false,
+        miss: 0.0,
+        path: 0.0,
+        asked: [0.0; 2],
+        made: [0.0; 2],
+        first_person: false,
+        strength: 0.0,
+    };
+
+    fn frame(
+        &mut self,
+        to_world: &[[f64; 4]; 4],
+        reset: bool,
+        stamp: Option<FrameStamp>,
+        third_person: bool,
+    ) -> Option<Aim> {
+        /// How much of the last frames' sums stays.
+        const KEPT: f64 = 0.85;
+        let now = stamp.filter(|_| !reset).and_then(|stamp| {
+            stamp.player.map(|player| Seen { to_world: *to_world, stamp, player })
+        });
+        let prev = std::mem::replace(&mut self.prev, now);
+        let arm = now.and_then(|now| arm_from(to_world, now.player));
+        let step = now.zip(prev).and_then(|(now, prev)| {
+            let turn = turned_between(&prev.to_world, to_world);
+            let off = |s: &Seen| [0, 1].map(|i| s.to_world[3][i] - s.player[i]);
+            let (was, is) = (off(&prev), off(&now));
+            let cut = turn[0].abs() > 0.5 || (is[0] - was[0]).hypot(is[1] - was[1]) > 2.0;
+            let asked = now.stamp.turn_since(&prev.stamp)?;
+            (!cut && now.stamp.first_person == prev.stamp.first_person)
+                .then_some((now.stamp, prev, turn, was, is, asked))
+        });
+        let (Some(arm), Some((stamp, prev, turn, was, is, asked))) = (arm, step) else {
+            *self = Self { prev: now, ..Self::NEW };
+            return None;
+        };
+
+        // Where an orbit would have put the camera, against where it is.
+        let nearer = looking(to_world)[1].cos() / looking(&prev.to_world)[1].cos().max(0.01);
+        let (sin, cos) = turn[0].sin_cos();
+        let round = [(was[0] * cos - was[1] * sin) * nearer, (was[0] * sin + was[1] * cos) * nearer];
+        self.miss = self.miss * KEPT + (is[0] - round[0]).hypot(is[1] - round[1]);
+        self.path = self.path * KEPT + turn[0].abs() * was[0].hypot(was[1]);
+        // A point wrong by a tenth of the arm puts the character about 4 pixels off
+        // at ORBIT_TURN_RAD; hence the tight bounds.
+        if self.path > 0.06 {
+            if self.miss < 0.05 * self.path + 0.004 {
+                self.proven = true;
+            } else if self.miss > 0.06 * self.path + 0.02 {
+                self.proven = false;
+            }
+        }
+        // Whether the title's camera does what the input asks.
+        let follows = [0, 1].map(|i| {
+            self.asked[i] = self.asked[i] * KEPT + asked[i];
+            self.made[i] = self.made[i] * KEPT + turn[i];
+            let a = self.asked[i].abs();
+            a < 0.003 || (self.made[i] - self.asked[i]).abs() <= 0.35 * a + 0.002
+        });
+        if self.first_person != stamp.first_person {
+            self.first_person = stamp.first_person;
+            self.strength = 0.0;
+        }
+        let reach = is[0].hypot(is[1]);
+        let may = follows[0]
+            && if stamp.first_person {
+                reach < *ORBIT_REACH_M.end()
+            } else {
+                third_person && self.proven && ORBIT_REACH_M.contains(&reach)
+            };
+        self.strength = if may { (self.strength + 0.1).min(1.0) } else { (self.strength - 0.5).max(0.0) };
+        (self.strength > 0.0).then(|| Aim {
+            arm: if stamp.first_person { [0.0; 3] } else { arm },
+            limit: self.strength
+                * if stamp.first_person { f64::from(MAX_TURN_RAD) } else { ORBIT_TURN_RAD },
+            frame_turn: asked,
+            pitch: follows[1],
+        })
+    }
+}
+
+/// `XIAOHU_FRAME_WARP_THIRD_PERSON=1`: the third-person view is warped too.
+fn third_person() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::opt_in("XIAOHU_FRAME_WARP_THIRD_PERSON"))
+}
+
+/// `XIAOHU_FRAME_WARP_TRACE=1`: every frame's camera and every picture's turn
+/// go to the log.
+fn trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::opt_in("XIAOHU_FRAME_WARP_TRACE"))
+}
+
+/// How the pictures of the frame being presented may be turned. Once a frame.
+pub(crate) fn frame_aim(
+    to_world: &[[f64; 4]; 4],
+    reset: bool,
+    stamp: Option<FrameStamp>,
+) -> Option<Aim> {
+    let mut orbit = ORBIT.lock().unwrap_or_else(|e| e.into_inner());
+    let aim = orbit.frame(to_world, reset, stamp, third_person());
+    if trace() {
+        tracing::info!(
+            looking = ?looking(to_world),
+            at = ?to_world[3],
+            ?stamp,
+            proven = orbit.proven,
+            path = orbit.path,
+            miss = orbit.miss,
+            asked = ?orbit.asked,
+            made = ?orbit.made,
+            ?aim,
+            "frame warp trace: frame"
+        );
+    }
+    drop(orbit);
+    if aim.is_none() && !third_person() && stamp.is_some_and(|s| s.player.is_some() && !s.first_person) {
+        set_status(
+            "only the first-person view is warped (XIAOHU_FRAME_WARP_THIRD_PERSON=1: third person too)"
+                .to_owned(),
+        );
+    }
+    aim
 }
 
 fn vec3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -751,15 +1032,16 @@ pub(crate) fn to_abi_matrix(m: &[[f64; 4]; 4]) -> Float4x4 {
 }
 
 /// Builds a Streamline / NGX [`ReflexCameraData`] structure from the rendered
-/// frame's `to_world` + `view_to_clip` matrices and the target `[heading, pitch]`
-/// rotation in radians.
+/// frame's `to_world` + `view_to_clip` matrices, the target `[heading, pitch]`
+/// rotation in radians and the arm it goes round on.
 pub(crate) fn build_reflex_camera_data(
     rendered_to_world: &[[f64; 4]; 4],
     view_to_clip: &[[f64; 4]; 4],
     heading: f32,
     pitch: f32,
+    arm: [f64; 3],
 ) -> ReflexCameraData {
-    let target_to_world = rotate_camera_to_world(rendered_to_world, heading, pitch);
+    let target_to_world = rotate_camera_to_world(rendered_to_world, heading, pitch, arm);
     let target_view = to_abi_matrix(&world_to_view(&target_to_world));
     let rendered_view = to_abi_matrix(&world_to_view(rendered_to_world));
     let clip = to_abi_matrix(view_to_clip);
@@ -914,10 +1196,11 @@ fn evaluate_ngx(
     size: [u32; 2],
     camera: &DrawnCamera,
     turn: [f32; 2],
+    arm: [f64; 3],
     is_rendered_frame: bool,
     frame_id: u32,
 ) -> u32 {
-    let cam = build_reflex_camera_data(&camera.to_world, &camera.to_clip, turn[0], turn[1]);
+    let cam = build_reflex_camera_data(&camera.to_world, &camera.to_clip, turn[0], turn[1], arm);
     let map = Map {
         params: pass.feature.params as *mut Params,
         layout: ngx.layout,
@@ -1115,12 +1398,22 @@ pub(crate) fn record_present(
     } else {
         None
     };
-    let turn = if focused && inputs.is_some() && !is_reset {
-        LOOK.get()
+    let aim = match &inputs {
+        Some(i) if focused => frame_aim(&i.camera.to_world, is_reset, stamp),
+        _ => None,
+    };
+    let turn = match aim {
+        Some(aim) => LOOK
+            .get()
             .and_then(|cb| (cb.read_now)())
-            .and_then(|live| resolve_effective_turn(live, stamp))
-    } else {
-        None
+            .and_then(|live| resolve_effective_turn(live, stamp.and_then(|s| s.mouse)))
+            .and_then(|live| aim.picture_turn(live, 0.0)),
+        // No turn is right for this camera ([`OrbitTracker`]).
+        None if focused && inputs.is_some() && !is_reset => {
+            RUNNING.store(false, Release);
+            return None;
+        }
+        None => None,
     };
     match decide_frame(
         EnableDecision::Run,
@@ -1158,7 +1451,7 @@ pub(crate) fn record_present(
         _ => return None,
     }
     let inputs = inputs?;
-    let turn = turn?;
+    let (turn, aim) = (turn?, aim?);
     // SAFETY: live title texture.
     let desc = unsafe { shown.texture.GetDesc() };
     if desc.Width != u64::from(size[0]) || desc.Height != size[1] || desc.SampleDesc.Count != 1 {
@@ -1210,6 +1503,7 @@ pub(crate) fn record_present(
         size,
         &inputs.camera,
         turn,
+        aim.arm,
         true,
         frame_id,
     );
@@ -1264,6 +1558,12 @@ pub(crate) fn finish_present(list: &ID3D12GraphicsCommandList, warped: &WarpedPr
     }
 }
 
+/// Where generated picture `idx` of `each` stands between the frame before (0)
+/// and the frame itself (1).
+fn generated_at(idx: usize, each: u32) -> f64 {
+    f64::from((idx as u32).saturating_add(1)) / f64::from(each.saturating_add(1).max(2))
+}
+
 /// Frame-generation show entry point (`crate::dlssfg::Presenting::record_show_from`).
 ///
 /// Warps `source` (resting in `picture_rest`) into a dedicated FG warp pass's
@@ -1294,15 +1594,28 @@ pub(crate) fn record_fg_show(
         RUNNING.store(false, Release);
         return None;
     }
+    // No turn is right for this camera ([`OrbitTracker`]).
+    let Some(aim) = batch.aim else {
+        RUNNING.store(false, Release);
+        return None;
+    };
+    let behind = match shown {
+        FgShown::Kept => 0.0,
+        FgShown::Generated(idx) => 1.0 - generated_at(idx, batch.each),
+    };
     let Some(turn) = LOOK
         .get()
         .and_then(|cb| (cb.read_now)())
         .and_then(|live| resolve_effective_turn(live, batch.stamped_cum))
+        .and_then(|live| aim.picture_turn(live, behind))
     else {
         RUNNING.store(false, Release);
         set_status(xiaohu_core::i18n::text("status.frame_warp_no_look").to_owned());
         return None;
     };
+    if trace() {
+        tracing::info!(serial = batch.serial, ?shown, ?turn, "frame warp trace: picture");
+    }
     if is_stationary_turn(turn) {
         RUNNING.store(true, Release);
         set_status(xiaohu_core::i18n::text("status.frame_warp_running").to_owned());
@@ -1311,11 +1624,12 @@ pub(crate) fn record_fg_show(
     let (camera, is_rendered) = match shown {
         FgShown::Kept => (batch.current, true),
         FgShown::Generated(idx) => {
-            let denom = f64::from(batch.each.saturating_add(1).max(2));
-            let t = f64::from((idx as u32).saturating_add(1)) / denom;
             let mut blended = batch.current;
-            blended.to_world =
-                blend_camera_to_world(&batch.earlier_to_world, &batch.current.to_world, t);
+            blended.to_world = blend_camera_to_world(
+                &batch.earlier_to_world,
+                &batch.current.to_world,
+                generated_at(idx, batch.each),
+            );
             (blended, false)
         }
     };
@@ -1369,6 +1683,7 @@ pub(crate) fn record_fg_show(
         source_size,
         &camera,
         turn,
+        aim.arm,
         is_rendered,
         frame_id,
     );
@@ -1511,7 +1826,7 @@ mod tests {
 
     #[test]
     fn world_to_view_inverts_camera_to_world_with_row3_translation() {
-        let cam = rotate_camera_to_world(&z_up_camera([12.5, -4.0, 3.25]), 0.35, -0.18);
+        let cam = rotate_camera_to_world(&z_up_camera([12.5, -4.0, 3.25]), 0.35, -0.18, [0.4, 0.1, 2.0]);
         let view = world_to_view(&cam);
         let prod = mul4(&cam, &view);
         for i in 0..4 {
@@ -1538,7 +1853,7 @@ mod tests {
         let proj = reversed_z_projection(60.0_f64.to_radians(), 16.0 / 9.0, 0.2, 900.0);
 
         // Turn right (clockwise about +Z -> negative heading) and pitch up (+pitch).
-        let turned = rotate_camera_to_world(&cam, -0.05, 0.04);
+        let turned = rotate_camera_to_world(&cam, -0.05, 0.04, [0.0; 3]);
         assert_eq!(turned[3], cam[3], "camera position stays fixed");
         assert!(
             (det3(&turned) - 1.0).abs() < 1e-12,
@@ -1556,7 +1871,7 @@ mod tests {
         // A static world point 10m straight ahead along +Y projects to center (0, 0)
         // in the rendered camera; after turning right and pitching up, it must shift
         // left (x < 0) and down (y < 0) in clip space.
-        let abi = build_reflex_camera_data(&cam, &proj, -0.05, 0.04);
+        let abi = build_reflex_camera_data(&cam, &proj, -0.05, 0.04, [0.0; 3]);
         assert_eq!(abi.base.kind, REFLEX_CAMERA_DATA);
         assert_eq!(abi.base.version, 1);
         assert_eq!(abi.view_to_clip, abi.prev_rendered_view_to_clip);
@@ -1588,16 +1903,224 @@ mod tests {
     #[test]
     fn blend_camera_interpolates_fg_step_and_handles_degenerate_cut() {
         let a = z_up_camera([0.0, 0.0, 2.0]);
-        let b = rotate_camera_to_world(&z_up_camera([4.0, 2.0, 2.0]), 0.2, 0.0);
+        let b = rotate_camera_to_world(&z_up_camera([4.0, 2.0, 2.0]), 0.2, 0.0, [0.0; 3]);
         let mid = blend_camera_to_world(&a, &b, 0.5);
         assert!((mid[3][0] - 2.0).abs() < 1e-12);
         assert!((mid[3][1] - 1.0).abs() < 1e-12);
         assert!((det3(&mid) - 1.0).abs() < 1e-12);
 
         // Exact 180-degree opposite camera (degenerate midpoint): falls back safely to `current`.
-        let flipped = rotate_camera_to_world(&a, std::f32::consts::PI, 0.0);
+        let flipped = rotate_camera_to_world(&a, std::f32::consts::PI, 0.0, [0.0; 3]);
         let cut = blend_camera_to_world(&a, &flipped, 0.5);
         assert_eq!(cut, flipped);
+    }
+
+    /// The player's place as the title's `GET_ENTITY_COORDS` gave it, in a run
+    /// from the same save as [`RECORDED`].
+    const PLAYER: [f64; 3] = [-2394.76, -5665.10, 3.79];
+
+    /// The title's own third-person cameras while the stick turned the view:
+    /// right, up, back and position of frames 4200, 4205 .. 4225 of a run, five
+    /// frames apart. 4200 to 4210 is 2.249 degrees: one 40 fps frame at 90
+    /// degrees a second.
+    #[rustfmt::skip]
+    const RECORDED: [[[f64; 3]; 4]; 6] = [
+        [[0.196493238, 0.980505228, -4.55160887e-09], [0.0241092294, -0.00483148452, 0.999697626],
+         [0.980208755, -0.196433827, -0.0245885812], [-2392.551513671875, -5665.13525390625, 4.229219913482666]],
+        [[0.215668216, 0.976466656, -6.47833287e-10], [0.0240099393, -0.00530297682, 0.999697626],
+         [0.976171374, -0.215603009, -0.0245885886], [-2392.552734375, -5665.1787109375, 4.229041576385498]],
+        [[0.234814584, 0.972040117, -7.08985848e-09], [0.023901036, -0.00577373756, 0.999697626],
+         [0.971746206, -0.23474358, -0.0245885234], [-2392.5546875, -5665.2216796875, 4.228907585144043]],
+        [[0.254019946, 0.967198968, -1.05794724e-08], [0.0237820596, -0.00624598283, 0.999697626],
+         [0.966906488, -0.253943145, -0.0245885886], [-2392.5576171875, -5665.265625, 4.228832244873047]],
+        [[0.272960782, 0.962025106, -9.09627762e-10], [0.0236547869, -0.00671170419, 0.999697626],
+         [0.961734235, -0.272878259, -0.0245885309], [-2392.561279296875, -5665.30859375, 4.228832721710205]],
+        [[0.291776478, 0.956486523, 1.0589301e-08], [0.0235185642, -0.00717435544, 0.999697626],
+         [0.956197321, -0.291688263, -0.0245884974], [-2392.565673828125, -5665.3515625, 4.228832721710205]],
+    ];
+
+    fn recorded(i: usize) -> [[f64; 4]; 4] {
+        let r = RECORDED[i];
+        [0, 1, 2, 3].map(|row| [r[row][0], r[row][1], r[row][2], f64::from(u8::from(row == 3))])
+    }
+
+    /// Pixels at 1920x1080 with the recorded projection.
+    fn on_screen(cam: &[[f64; 4]; 4], point: [f64; 3]) -> [f64; 2] {
+        let off = [0, 1, 2].map(|i| point[i] - cam[3][i]);
+        let v = [0, 1, 2].map(|r| vec3_dot(off, [cam[r][0], cam[r][1], cam[r][2]]));
+        [960.0 + 960.0 * 1.21875 * v[0] / -v[2], 540.0 - 540.0 * 2.166667 * v[1] / -v[2]]
+    }
+
+    fn apart(a: [f64; 2], b: [f64; 2]) -> f64 {
+        (a[0] - b[0]).hypot(a[1] - b[1])
+    }
+
+    fn stamped(heading: f64) -> Option<FrameStamp> {
+        Some(FrameStamp { mouse: Some([heading, 0.0]), player: Some(PLAYER), ..Default::default() })
+    }
+
+    #[test]
+    fn the_recorded_cameras_orbit_the_player() {
+        for i in 0..RECORDED.len() {
+            let arm = arm_from(&recorded(i), PLAYER).expect("level camera");
+            assert!((arm[0] - 0.400).abs() < 0.005 && (arm[2] - 2.173).abs() < 0.005, "{i}: {arm:?}");
+        }
+    }
+
+    /// One 40 fps frame at 90 degrees a second, warped, against the camera the
+    /// title itself had after that turn.
+    #[test]
+    fn a_warped_third_person_picture_puts_the_character_where_the_title_does() {
+        let (from, to) = (recorded(0), recorded(2));
+        let turn = turned_between(&from, &to);
+        assert!((turn[0].to_degrees() + 2.2487).abs() < 1e-3, "{turn:?}");
+        let arm = arm_from(&from, PLAYER).expect("level camera");
+        let spot = rotate_camera_to_world(&from, turn[0] as f32, turn[1] as f32, [0.0; 3]);
+        let orbit = rotate_camera_to_world(&from, turn[0] as f32, turn[1] as f32, arm);
+        for body in [[0.0, 0.0, 0.35], [0.0, 0.0, 0.75], [0.1, 0.25, 0.3], [-0.1, -0.25, 0.3]] {
+            let point = [0, 1, 2].map(|i| PLAYER[i] + body[i]);
+            let real = on_screen(&to, point);
+            let (before, after) = (apart(on_screen(&spot, point), real), apart(on_screen(&orbit, point), real));
+            assert!((47.0..49.0).contains(&before), "{body:?}: {before} px turned on the spot");
+            assert!(after < 0.3, "{body:?}: {after} px");
+        }
+        for (distance, least_before) in [(8.0, 11.0), (20.0, 4.0), (60.0, 1.4)] {
+            for side in [-0.4, 0.0, 0.4] {
+                let point = [0, 1, 2].map(|i| to[3][i] + distance * (side * to[0][i] - to[2][i]));
+                let real = on_screen(&to, point);
+                assert!(apart(on_screen(&spot, point), real) > least_before);
+                assert!(apart(on_screen(&orbit, point), real) < 0.1);
+            }
+        }
+    }
+
+    /// 40 fps, two pictures a frame, 90 degrees a second: the real and the
+    /// generated pictures aim evenly, and the character stands still.
+    #[test]
+    fn generated_and_real_pictures_aim_at_one_steady_turn() {
+        let rate = -90.0_f64.to_radians();
+        let frame = rate * 0.025;
+        let base = recorded(0);
+        let arm = arm_from(&base, PLAYER).expect("level camera");
+        let chest = [PLAYER[0], PLAYER[1], PLAYER[2] + 0.35];
+        let limit = f64::from(MAX_TURN_RAD);
+        let aim = Aim { arm, limit, frame_turn: [frame, 0.0], pitch: true };
+        let camera = |turn: f64| rotate_camera_to_world(&base, turn as f32, 0.0, arm);
+        // The generated picture is shown 10 ms after its frame's look, the
+        // frame's own half a frame later.
+        let shown = [(0.5, rate * 0.010), (0.0, rate * 0.0225)];
+        let (mut after, mut before) = (Vec::new(), Vec::new());
+        for k in 1..5 {
+            let at = frame * f64::from(k);
+            let (earlier, current) = (camera(at - frame), camera(at));
+            for (behind, live) in shown {
+                let source = blend_camera_to_world(&earlier, &current, 1.0 - behind);
+                let [h, p] = aim.picture_turn([live as f32, 0.0], behind).expect("finite");
+                let new = rotate_camera_to_world(&source, h, p, arm);
+                after.push((looking(&new)[0], on_screen(&new, chest)[0]));
+                // As it was: on the spot, counted from the frame's own camera.
+                let old = rotate_camera_to_world(&source, live as f32, 0.0, [0.0; 3]);
+                before.push((looking(&old)[0], on_screen(&old, chest)[0]));
+            }
+        }
+        let still = on_screen(&base, chest)[0];
+        for pair in after.windows(2) {
+            assert!((pair[1].0 - pair[0].0 - frame / 2.0).abs() < 1e-6, "uneven aim: {after:?}");
+            assert!((pair[1].1 - still).abs() < 0.3, "the character moved: {after:?}");
+        }
+        // The fault this replaces: steps of a whole frame and of nothing, and a
+        // character that jumps by more than 20 pixels at every picture.
+        for pair in before.chunks(2) {
+            assert!((pair[1].0 - pair[0].0 - frame).abs() < 1e-4);
+            assert!((pair[1].1 - pair[0].1).abs() > 20.0);
+        }
+    }
+
+    #[test]
+    fn a_pictures_turn_stays_in_its_limit_and_drops_a_pitch_at_its_stop() {
+        let mut aim = Aim { arm: [0.0; 3], limit: 0.03, frame_turn: [0.02, 0.0], pitch: true };
+        assert_eq!(aim.picture_turn([0.0, 0.0], 0.0), Some([0.0, 0.0]));
+        assert_eq!(aim.picture_turn([0.0, 0.0], 0.5), Some([0.01, 0.0]));
+        let far = aim.picture_turn([0.03, 0.04], 0.0).expect("finite");
+        assert!((far[0] - 0.018).abs() < 1e-6 && (far[1] - 0.024).abs() < 1e-6, "{far:?}");
+        assert_eq!(aim.picture_turn([f32::NAN, 0.0], 0.0), None);
+        aim.pitch = false;
+        assert_eq!(aim.picture_turn([0.01, 0.02], 0.0), Some([0.01, 0.0]));
+    }
+
+    /// Runs the recorded cameras through a tracker; the aim of each frame.
+    fn follow(player: [f64; 3], third_person: bool) -> (OrbitTracker, Vec<Option<Aim>>) {
+        let mut orbit = OrbitTracker::NEW;
+        let aims = (0..RECORDED.len())
+            .map(|i| {
+                let cam = recorded(i);
+                let stamp = FrameStamp { player: Some(player), ..stamped(looking(&cam)[0]).unwrap() };
+                orbit.frame(&cam, false, Some(stamp), third_person)
+            })
+            .collect();
+        (orbit, aims)
+    }
+
+    #[test]
+    fn third_person_is_warped_only_once_the_cameras_orbit_the_player() {
+        let (_, aims) = follow(PLAYER, true);
+        assert_eq!(aims[0], None, "one camera says nothing");
+        let last = aims[5].expect("a proven orbit");
+        assert!((last.arm[2] - 2.173).abs() < 0.005 && last.limit <= ORBIT_TURN_RAD && last.pitch);
+        assert!((last.frame_turn[0] - turned_between(&recorded(4), &recorded(5))[0]).abs() < 1e-9);
+        // Off unless asked for, and never about a place the cameras do not orbit.
+        assert!(follow(PLAYER, false).1.iter().all(Option::is_none));
+        for wrong in [[1.5, 0.0], [0.5, 0.0], [0.0, 50.0]] {
+            let place = [PLAYER[0] + wrong[0], PLAYER[1] + wrong[1], PLAYER[2]];
+            assert!(follow(place, true).1.iter().all(Option::is_none), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_a_vehicle_or_a_camera_that_moves_in_stops_the_warp() {
+        let next = looking(&recorded(5))[0];
+        let cam = recorded(5);
+        // A cut, no player (vehicle, cinematic), no stamp: at once.
+        assert_eq!(follow(PLAYER, true).0.frame(&cam, true, stamped(next), true), None);
+        assert_eq!(follow(PLAYER, true).0.frame(&cam, false, None, true), None);
+        let gone = stamped(next).map(|s| FrameStamp { player: None, ..s });
+        assert_eq!(follow(PLAYER, true).0.frame(&cam, false, gone, true), None);
+        // Pushed in by 1.2 metres over four frames: the orbit is unproven again.
+        let (mut orbit, _) = follow(PLAYER, true);
+        for step in 1..=4 {
+            let mut pushed = cam;
+            for i in 0..3 {
+                pushed[3][i] -= cam[2][i] * 0.3 * f64::from(step);
+            }
+            let _ = orbit.frame(&pushed, false, stamped(next), true);
+        }
+        assert!(!orbit.proven);
+    }
+
+    #[test]
+    fn a_heading_the_title_does_not_follow_stops_the_warp() {
+        let (mut orbit, _) = follow(PLAYER, true);
+        let cam = recorded(5);
+        let heading = looking(&cam)[0];
+        // The mouse goes on, the title's camera stands.
+        let aims: Vec<_> = (1..=4)
+            .map(|i| orbit.frame(&cam, false, stamped(heading + 0.05 * f64::from(i)), true))
+            .collect();
+        assert_eq!(aims[3], None, "{aims:?}");
+    }
+
+    #[test]
+    fn first_person_turns_on_the_spot_without_an_orbit() {
+        let mut orbit = OrbitTracker::NEW;
+        let mut aim = None;
+        for i in 0..3 {
+            let heading = 0.02 * f64::from(i);
+            let eye = [PLAYER[0] + 0.05, PLAYER[1], PLAYER[2] + 0.7];
+            let cam = rotate_camera_to_world(&z_up_camera(eye), heading as f32, 0.0, [0.0; 3]);
+            let stamp = stamped(heading).map(|s| FrameStamp { first_person: true, ..s });
+            aim = orbit.frame(&cam, false, stamp, false);
+        }
+        assert_eq!(aim.expect("first person needs no switch").arm, [0.0; 3]);
     }
 
     #[test]

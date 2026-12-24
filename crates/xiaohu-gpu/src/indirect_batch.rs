@@ -1,6 +1,8 @@
 //! Indirect records in the fed graphics heap, copied and checked on the card
-//! in batches (`XIAOHU_INDIRECT_BATCH_CLAMP`, default on; `0`/`off`/`false`/
-//! `no` to disable, alias `VICTORY_INDIRECT_BATCH_CLAMP`).
+//! in batches (`XIAOHU_INDIRECT_BATCH_CLAMP`, alias
+//! `VICTORY_INDIRECT_BATCH_CLAMP`). Unset, it is on only on a PC that has
+//! recorded a GPU hang, on every card, and then the light form runs (last
+//! paragraph); `1` turns on the standard form, `0`/`off`/`false`/`no` none.
 //!
 //! The four 4-processor hangs of 12-13 Dec stopped in an execution of draw or
 //! mesh records that lie in the fed graphics heap (`crate::heapfeed`): one
@@ -53,7 +55,9 @@
 //! wild one) is in the list's budget words 10..12 (`crate::host`), read at
 //! the list's next submission: a WARN names the program (first 8 times).
 //!
-//! The light variant (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`) takes the
+//! The light variant (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`: `1` turns it on by
+//! itself, `0` brings the standard form back where a recorded hang turned the
+//! check on) does the same check for less card time and takes the
 //! dispatch records (kind 2) of the fed heap too. In every hang report so far
 //! those are the title's batch cull and nothing else (4fb41636, 9146291b,
 //! 764ca63d, 87bf9e3f, 9f017d90, 3b471c12); one hang stopped in 4fb41636 with
@@ -367,20 +371,16 @@ enum Mode {
     AutoOff,
 }
 
-impl Mode {
-    fn on(self) -> bool {
-        matches!(self, Self::ExplicitOn | Self::AutoOn)
-    }
-}
-
 /// Active batch clamp variant resolved at device creation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EffectiveMode {
     /// Disabled: raw fed-heap execution (exact legacy off path).
     Off,
-    /// Standard batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP`, light switch off).
+    /// Standard batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP=1`, or a recorded
+    /// hang with the light switch off).
     Standard,
-    /// Light batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT=1`): shared notes
+    /// Light batch clamp (`XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT=1`, or a recorded
+    /// hang with neither switch set): shared notes
     /// UAV, targeted buffer barrier on `dst`, prelude hoisting + coalescing,
     /// 2048-record `uint4` grid-stride stretches, and write-only barrier closing.
     Light,
@@ -408,78 +408,101 @@ fn decide(primary: Option<&OsStr>, alias: Option<&OsStr>, hang_seen: Option<bool
     }
 }
 
-/// Pure parser for default-off `XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`
-/// (alias `VICTORY_INDIRECT_BATCH_CLAMP_LIGHT`).
-fn decide_light_flag(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+/// What `XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT` (alias
+/// `VICTORY_INDIRECT_BATCH_CLAMP_LIGHT`) says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LightAsk {
+    /// Unset or blank: light where a recorded hang turned the check on.
+    Unset,
+    /// `auto`: light wherever the check is on, by hand too.
+    Auto,
+    On,
+    /// `0`/`off`/`false`/`no`.
+    Off,
+}
+
+fn light_ask(primary: Option<&OsStr>, alias: Option<&OsStr>) -> LightAsk {
     match set_value(primary).or_else(|| set_value(alias)) {
-        None => false,
-        Some(v) => !is_off_word(v),
+        None => LightAsk::Unset,
+        Some(v) if v.to_str().is_some_and(|w| w.trim().eq_ignore_ascii_case("auto")) => LightAsk::Auto,
+        Some(v) if is_off_word(v) => LightAsk::Off,
+        Some(_) => LightAsk::On,
     }
 }
 
-/// Combined decision for `XIAOHU_INDIRECT_BATCH_CLAMP` and
-/// `XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT`:
-/// - Light off (default): exact legacy behaviour (`decide`).
-/// - Light on + base explicit off (`=0`): Off (explicit master off wins).
-/// - Light on + base unset/auto/on: Light (a single `=1` env line activates it).
+/// Which form runs, from `XIAOHU_INDIRECT_BATCH_CLAMP` ([`decide`]) and
+/// `XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT` ([`light_ask`]):
+/// - the check set off: none, whatever the light switch says;
+/// - the light switch on: light, also without a recorded hang;
+/// - a recorded hang, nothing set: light;
+/// - the check set on by hand, light switch unset: standard;
+/// - the light switch off: standard where the check is on;
+/// - the light switch `auto`: light where the check is on.
 fn decide_effective(
     base_primary: Option<&OsStr>,
     base_alias: Option<&OsStr>,
     light_primary: Option<&OsStr>,
     light_alias: Option<&OsStr>,
     hang_seen: Option<bool>,
-) -> (EffectiveMode, Mode, bool) {
+) -> (EffectiveMode, Mode, LightAsk) {
     let base = decide(base_primary, base_alias, hang_seen);
-    let light_asked = decide_light_flag(light_primary, light_alias);
-    let eff = if light_asked {
-        if base == Mode::ExplicitOff { EffectiveMode::Off } else { EffectiveMode::Light }
-    } else if base.on() {
-        EffectiveMode::Standard
-    } else {
-        EffectiveMode::Off
+    let ask = light_ask(light_primary, light_alias);
+    let eff = match (base, ask) {
+        (Mode::ExplicitOff, _) => EffectiveMode::Off,
+        (_, LightAsk::On) => EffectiveMode::Light,
+        (Mode::AutoOff, _) => EffectiveMode::Off,
+        (Mode::AutoOn, LightAsk::Unset) | (_, LightAsk::Auto) => EffectiveMode::Light,
+        (Mode::ExplicitOn, LightAsk::Unset) | (_, LightAsk::Off) => EffectiveMode::Standard,
     };
-    (eff, base, light_asked)
+    (eff, base, ask)
+}
+
+/// For the start of the log: which form runs, and why.
+fn start_text(eff: EffectiveMode, base: Mode, ask: LightAsk) -> String {
+    const HANG: &str = "auto: a GPU hang was recorded on this PC; delete gpu-hang-seen.marker in the data folder or set \
+                        XIAOHU_INDIRECT_BATCH_CLAMP=0 to turn it off";
+    match (eff, base) {
+        (EffectiveMode::Off, Mode::ExplicitOff) if ask == LightAsk::On => {
+            "off (XIAOHU_INDIRECT_BATCH_CLAMP set off, which also overrides XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT)".to_owned()
+        }
+        (EffectiveMode::Off, Mode::ExplicitOff) => "off (XIAOHU_INDIRECT_BATCH_CLAMP set off)".to_owned(),
+        (EffectiveMode::Off, _) => "off (auto: no GPU hang recorded on this PC)".to_owned(),
+        (EffectiveMode::Light, _) if ask == LightAsk::On => {
+            "on (light form: XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT set on)".to_owned()
+        }
+        (EffectiveMode::Light, Mode::AutoOn) => {
+            format!("on (light form, {HANG}; XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT=0 for the standard form)")
+        }
+        (EffectiveMode::Light, _) => {
+            "on (light form: XIAOHU_INDIRECT_BATCH_CLAMP set on, XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT=auto)".to_owned()
+        }
+        (EffectiveMode::Standard, Mode::AutoOn) => {
+            format!("on (standard form, XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT set off, {HANG})")
+        }
+        (EffectiveMode::Standard, _) => {
+            "on (standard form: XIAOHU_INDIRECT_BATCH_CLAMP set on; XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT=1 for the light form)"
+                .to_owned()
+        }
+    }
 }
 
 static MODE: OnceLock<EffectiveMode> = OnceLock::new();
 
 fn effective() -> EffectiveMode {
     *MODE.get_or_init(|| {
-        let (eff, base, light_asked) = decide_effective(
+        let (eff, base, ask) = decide_effective(
             std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP").as_deref(),
             std::env::var_os("VICTORY_INDIRECT_BATCH_CLAMP").as_deref(),
             std::env::var_os("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT").as_deref(),
             std::env::var_os("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT").as_deref(),
             crate::dred_after_hang::hang_seen_before(),
         );
-        let why = match (eff, base) {
-            (EffectiveMode::Light, _) => "on (light: XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT set on)",
-            (EffectiveMode::Standard, Mode::ExplicitOn) => "on (XIAOHU_INDIRECT_BATCH_CLAMP set on)",
-            (EffectiveMode::Standard, Mode::AutoOn) => {
-                "on (auto: a GPU hang was recorded on this PC; delete gpu-hang-seen.marker in the data folder or set \
-                 XIAOHU_INDIRECT_BATCH_CLAMP=0 to turn it off)"
-            }
-            (EffectiveMode::Off, Mode::ExplicitOff) => "off (XIAOHU_INDIRECT_BATCH_CLAMP set off)",
-            (EffectiveMode::Off, Mode::AutoOff) => "off (auto: no GPU hang recorded on this PC)",
-            _ => "off",
-        };
-        let on = eff != EffectiveMode::Off;
-        let light = eff == EffectiveMode::Light;
         tracing::info!(
-            on,
-            "perf: indirect batch clamp: {why}; fed graphics heap indirect records copied and checked on the card, \
-             one dispatch per stretch of a list (XIAOHU_INDIRECT_BATCH_CLAMP)"
-        );
-        let light_why = if light {
-            "on (shared notes UAV, targeted buffer barrier, prelude hoisting/coalescing, 2048-entry uint4 stretches)"
-        } else if light_asked {
-            "off (overridden by XIAOHU_INDIRECT_BATCH_CLAMP=0)"
-        } else {
-            "off (default)"
-        };
-        tracing::info!(
-            on = light,
-            "perf: indirect batch clamp light: {light_why} (XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT)"
+            on = eff != EffectiveMode::Off,
+            light = eff == EffectiveMode::Light,
+            "perf: indirect batch clamp: {}; fed graphics heap indirect records copied and checked on the card, \
+             one dispatch per stretch of a list (XIAOHU_INDIRECT_BATCH_CLAMP, XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT)",
+            start_text(eff, base, ask)
         );
         eff
     })
@@ -1594,8 +1617,6 @@ mod tests {
             assert_eq!(decide(o("0"), o("1"), hang), Mode::ExplicitOff);
             assert_eq!(decide(o(" "), o("0"), hang), Mode::ExplicitOff);
         }
-        assert!(Mode::ExplicitOn.on() && Mode::AutoOn.on());
-        assert!(!Mode::ExplicitOff.on() && !Mode::AutoOff.on());
     }
 
     #[test]
@@ -1606,8 +1627,11 @@ mod tests {
             if let Ok(dir) = std::env::var(DIR_VAR) {
                 crate::dred_after_hang::init(std::path::Path::new(&dir));
             }
+            // A recorded hang turns the light form on, the switch the standard one.
+            assert_eq!(light_on(), case == "auto_on", "light, case {case}");
             let want = match case.as_str() {
-                "auto_on" | "one" | "word" | "primary_on_wins" | "explicit_on_no_hang" => true,
+                "auto_on" | "auto_on_light_off" | "one" | "word" | "primary_on_wins" | "explicit_on_no_hang"
+                | "explicit_on_with_hang" => true,
                 "default" | "blank" | "auto_no_hang" | "zero" | "off" | "false_word" | "no_word" | "alias_off"
                 | "primary_off_wins" | "explicit_off_with_hang" => false,
                 other => panic!("unexpected {CASE_VAR}={other:?}"),
@@ -1654,6 +1678,8 @@ mod tests {
         run("auto_on", &[(DIR_VAR, hang)]);
         run("auto_on", &[(DIR_VAR, hang), ("XIAOHU_INDIRECT_BATCH_CLAMP", "")]);
         run("auto_on", &[(DIR_VAR, hang), ("XIAOHU_DRED_AFTER_HANG", "0")]);
+        run("auto_on_light_off", &[(DIR_VAR, hang), ("XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT", "0")]);
+        run("explicit_on_with_hang", &[(DIR_VAR, hang), ("XIAOHU_INDIRECT_BATCH_CLAMP", "1")]);
         run("explicit_off_with_hang", &[(DIR_VAR, hang), ("XIAOHU_INDIRECT_BATCH_CLAMP", "0")]);
         run("explicit_off_with_hang", &[(DIR_VAR, hang), ("VICTORY_INDIRECT_BATCH_CLAMP", "off")]);
         run("explicit_on_no_hang", &[(DIR_VAR, clean), ("XIAOHU_INDIRECT_BATCH_CLAMP", "1")]);
@@ -1895,13 +1921,19 @@ mod tests {
     }
 
     #[test]
-    fn light_decision_table_defaults_off_and_respects_master_off_and_alias() {
+    fn light_decision_table_is_light_after_a_hang_and_respects_master_off_and_alias() {
         let o = |s: &'static str| Some(OsStr::new(s));
         for hang in [None, Some(false), Some(true)] {
+            // Nothing set, or `auto`: light after a hang, else none.
+            let auto = if hang == Some(true) { EffectiveMode::Light } else { EffectiveMode::Off };
+            assert_eq!(decide_effective(None, None, None, None, hang).0, auto);
+            assert_eq!(decide_effective(None, None, o(""), o(" "), hang).0, auto);
+            // The check set on by hand: the standard form, whatever was recorded.
+            assert_eq!(decide_effective(o("1"), None, None, None, hang).0, EffectiveMode::Standard);
+            assert_eq!(decide_effective(None, o("on"), o(" "), None, hang).0, EffectiveMode::Standard);
+            assert_eq!(decide_effective(o("1"), None, o("0"), None, hang).0, EffectiveMode::Standard);
+            // Off words bring the standard form back after a hang.
             let legacy = if hang == Some(true) { EffectiveMode::Standard } else { EffectiveMode::Off };
-            // Light unset / blank / off words -> exact legacy mode.
-            assert_eq!(decide_effective(None, None, None, None, hang).0, legacy);
-            assert_eq!(decide_effective(None, None, o(""), o(" "), hang).0, legacy);
             for off in ["0", "off", "False", "no", " 0 "] {
                 assert_eq!(decide_effective(None, None, o(off), None, hang).0, legacy, "{off:?}");
                 assert_eq!(decide_effective(None, None, None, o(off), hang).0, legacy, "alias {off:?}");
@@ -1916,11 +1948,43 @@ mod tests {
                 assert_eq!(decide_effective(o("0"), None, o(on_w), None, hang).0, EffectiveMode::Off);
                 assert_eq!(decide_effective(None, o("off"), o(on_w), None, hang).0, EffectiveMode::Off);
             }
+            // Light `auto` replaces the standard check and never adds one.
+            assert_eq!(decide_effective(None, None, o("auto"), None, hang).0, auto);
+            assert_eq!(decide_effective(None, None, None, o(" Auto "), hang).0, auto);
+            assert_eq!(decide_effective(o("1"), None, o("auto"), None, hang).0, EffectiveMode::Light);
+            assert_eq!(decide_effective(o("0"), None, o("auto"), None, hang).0, EffectiveMode::Off);
             // Primary light beats alias light.
             assert_eq!(decide_effective(None, None, o("0"), o("1"), hang).0, legacy);
             assert_eq!(decide_effective(None, None, o("1"), o("0"), hang).0, EffectiveMode::Light);
             assert_eq!(decide_effective(None, None, o(" "), o("1"), hang).0, EffectiveMode::Light);
         }
+    }
+
+    #[test]
+    fn the_start_line_says_which_form_runs_and_why() {
+        let o = |s: &'static str| Some(OsStr::new(s));
+        let line = |base, light, hang| {
+            let (eff, base, ask) = decide_effective(base, None, light, None, hang);
+            start_text(eff, base, ask)
+        };
+        let hang = Some(true);
+        for light in [None, o("auto")] {
+            let auto = line(None, light, hang);
+            assert!(auto.starts_with("on (light form, auto: a GPU hang was recorded on this PC;"), "{auto}");
+            assert!(auto.contains("gpu-hang-seen.marker") && auto.contains("_LIGHT=0 for the standard form"), "{auto}");
+        }
+        let standard = line(None, o("0"), hang);
+        assert!(standard.starts_with("on (standard form, XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT set off, auto: a GPU hang"), "{standard}");
+        assert!(standard.contains("gpu-hang-seen.marker"), "{standard}");
+        for hang in [Some(false), Some(true)] {
+            assert!(line(o("1"), None, hang).starts_with("on (standard form: XIAOHU_INDIRECT_BATCH_CLAMP set on;"));
+            assert!(line(o("1"), o("auto"), hang).starts_with("on (light form: XIAOHU_INDIRECT_BATCH_CLAMP set on,"));
+            assert_eq!(line(None, o("1"), hang), "on (light form: XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT set on)");
+            assert_eq!(line(o("0"), None, hang), "off (XIAOHU_INDIRECT_BATCH_CLAMP set off)");
+            assert!(line(o("0"), o("1"), hang).contains("also overrides XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT"));
+        }
+        assert_eq!(line(None, None, Some(false)), "off (auto: no GPU hang recorded on this PC)");
+        assert_eq!(line(None, o("0"), None), "off (auto: no GPU hang recorded on this PC)");
     }
 
     #[test]

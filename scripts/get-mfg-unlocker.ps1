@@ -18,7 +18,7 @@ $module = 'A9B1C01727FA72763BEF8F604E44EC165CE1C98272DE00719572B766A11CF28F'
 $url = "https://github.com/dashdogy/MFG-Unlocker/releases/download/v$version/MFGUnlocker-v$version.zip"
 
 $target = Join-Path $dir 'MFGUnlocker.dll'
-if ((Test-Path $target) -and (Get-FileHash $target -Algorithm SHA256).Hash -eq $module) {
+if ((Test-Path -LiteralPath $target) -and (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -eq $module) {
     Write-Host "MFG Unlocker $version is already in $dir"
     exit 0
 }
@@ -26,13 +26,22 @@ Write-Host "MFG Unlocker $version (someone else's mod), from github.com/dashdogy
 New-Item -ItemType Directory -Force $dir | Out-Null
 $part = Join-Path $dir "MFGUnlocker-v$version.zip.part"
 try {
+    # curl does not know the proxy set in Windows, and some networks stop it: Windows' own way is tried after it.
+    $got = $false
     if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
         & curl.exe --location --fail --silent --show-error --progress-bar --output $part $url
-        if ($LASTEXITCODE -ne 0) { throw "could not get $url" }
-    } else {
-        Invoke-WebRequest -Uri $url -OutFile $part -UseBasicParsing
+        $got = $LASTEXITCODE -eq 0
     }
-    $hash = (Get-FileHash $part -Algorithm SHA256).Hash
+    if (-not $got) {
+        try {
+            $web = New-Object Net.WebClient
+            $web.Headers['User-Agent'] = 'Xiaohu-Launcher'
+            if ($web.Proxy) { $web.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
+            $web.DownloadFile($url, $part)
+        }
+        catch { Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue; throw "could not get $url ($($_.Exception.Message))" }
+    }
+    $hash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash
     if ($hash -ne $package) { throw "the zip is not the v$version release (SHA-256 $hash); not kept" }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::OpenRead($part)
@@ -47,11 +56,11 @@ try {
             if ($doc) { [IO.Compression.ZipFileExtensions]::ExtractToFile($doc, (Join-Path $dir $name), $true) }
         }
     } finally { $zip.Dispose() }
-    $hash = (Get-FileHash $dll -Algorithm SHA256).Hash
-    if ($hash -ne $module) { Remove-Item $dll -Force; throw "MFGUnlocker.dll is not the v$version file (SHA-256 $hash); not kept" }
-    Move-Item $dll $target -Force
+    $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+    if ($hash -ne $module) { Remove-Item -LiteralPath $dll -Force; throw "MFGUnlocker.dll is not the v$version file (SHA-256 $hash); not kept" }
+    Move-Item -LiteralPath $dll -Destination $target -Force
 } finally {
-    Remove-Item $part -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
 }
-Write-Host ('  MFGUnlocker.dll  {0:N1} MB, v{1}, checked against the published SHA-256' -f ((Get-Item $target).Length / 1MB), $version)
+Write-Host ('  MFGUnlocker.dll  {0:N1} MB, v{1}, checked against the published SHA-256' -f ((Get-Item -LiteralPath $target).Length / 1MB), $version)
 Write-Host "  in $dir (its licence and notices beside it)"

@@ -61,6 +61,7 @@ mod relocate;
 mod replay;
 pub mod resolve;
 mod stacks;
+pub mod stream_stop;
 mod threads;
 mod thunks;
 mod tls;

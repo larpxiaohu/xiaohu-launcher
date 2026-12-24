@@ -872,29 +872,42 @@ pub fn run_orderly_shutdown_hooks() {
     }
 }
 
+/// Builds the ordered exit cleanup steps run under [`CLEANUP_DEADLINE`].
+/// The player's own data comes first: achievements, playtime and the pads'
+/// release are short (the waits in them end after 250 ms for the achievements'
+/// lock and 200 ms for the pads), and a pipeline cache save that stands on a
+/// lock or a slow drive must not cost them. The pipeline cache, which can be
+/// made again, comes next, ahead of the shutdown hooks (such as
+/// `capture::flush_async`, up to 5 s), so that a slow hook cannot starve it.
+fn exit_cleanup_steps(
+    save_achievements: Box<dyn FnOnce() + Send>,
+    save_playtime: Box<dyn FnOnce() + Send>,
+    stop_rumble: Box<dyn FnOnce() + Send>,
+    save_pipeline_cache: Box<dyn FnOnce() + Send>,
+    shutdown_hooks: Box<dyn FnOnce() + Send>,
+    flush_logs: Box<dyn FnOnce() + Send>,
+) -> Vec<(&'static str, Box<dyn FnOnce() + Send>)> {
+    vec![
+        ("saving achievements", save_achievements),
+        ("saving playtime", save_playtime),
+        ("releasing pad triggers and rumble", stop_rumble),
+        ("saving the pipeline cache", save_pipeline_cache),
+        ("running orderly shutdown hooks", shutdown_hooks),
+        ("flushing logs", flush_logs),
+    ]
+}
+
 fn end() {
     // Always wait for any in-flight XGameSave commit before starting exit cleanup.
     wait_for_saves_before_exit("before cleanup");
-    let steps: Vec<(&'static str, Box<dyn FnOnce() + Send>)> = vec![
-        (
-            "running orderly shutdown hooks",
-            Box::new(run_orderly_shutdown_hooks),
-        ),
-        ("saving achievements", Box::new(crate::achievements::finish)),
-        ("saving playtime", Box::new(crate::playtime::checkpoint)),
-        (
-            "releasing pad triggers and rumble",
-            Box::new(super::gameinput::stop_rumble),
-        ),
-        (
-            "saving the pipeline cache",
-            Box::new(xiaohu_gpu::pipeline::save_pipeline_cache),
-        ),
-        (
-            "flushing logs",
-            Box::new(xiaohu_core::logging::flush_on_termination),
-        ),
-    ];
+    let steps = exit_cleanup_steps(
+        Box::new(crate::achievements::finish),
+        Box::new(crate::playtime::checkpoint),
+        Box::new(super::gameinput::stop_rumble),
+        Box::new(xiaohu_gpu::pipeline::save_pipeline_cache),
+        Box::new(run_orderly_shutdown_hooks),
+        Box::new(xiaohu_core::logging::flush_on_termination),
+    );
     if let Err(step) = run_bounded_cleanup(CLEANUP_DEADLINE, steps) {
         tracing::warn!(
             step,
@@ -936,8 +949,8 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{
-        WatchdogDecision, evaluate_watchdog, ime_detach_wanted, run_bounded_cleanup,
-        run_exit_watchdog_with,
+        WatchdogDecision, evaluate_watchdog, exit_cleanup_steps, ime_detach_wanted,
+        run_bounded_cleanup, run_exit_watchdog_with,
     };
     use std::cell::Cell;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -985,6 +998,67 @@ mod tests {
         let _ = entered_rx.recv_timeout(Duration::from_secs(1));
         let _ = release_tx.send(());
         assert_eq!(res, Err("saving the pipeline cache"));
+    }
+
+    #[test]
+    fn pipeline_cache_saves_before_shutdown_hooks_so_slow_hooks_cannot_starve_it() {
+        let cache_saved = Arc::new(AtomicBool::new(false));
+        let ach_saved = Arc::new(AtomicBool::new(false));
+        let play_saved = Arc::new(AtomicBool::new(false));
+        let rumble_stopped = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (hook_entered_tx, hook_entered_rx) = std::sync::mpsc::channel::<()>();
+
+        let c = cache_saved.clone();
+        let a = ach_saved.clone();
+        let p = play_saved.clone();
+        let r = rumble_stopped.clone();
+        let steps = exit_cleanup_steps(
+            Box::new(move || a.store(true, Ordering::SeqCst)),
+            Box::new(move || p.store(true, Ordering::SeqCst)),
+            Box::new(move || r.store(true, Ordering::SeqCst)),
+            Box::new(move || c.store(true, Ordering::SeqCst)),
+            Box::new(move || {
+                let _ = hook_entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            }),
+            Box::new(|| {}),
+        );
+
+        let res = run_bounded_cleanup(Duration::from_millis(500), steps);
+        let _ = hook_entered_rx.recv_timeout(Duration::from_secs(1));
+        let _ = release_tx.send(());
+
+        assert_eq!(res, Err("running orderly shutdown hooks"));
+        assert!(cache_saved.load(Ordering::SeqCst));
+        assert!(ach_saved.load(Ordering::SeqCst));
+        assert!(play_saved.load(Ordering::SeqCst));
+        assert!(rumble_stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_pipeline_cache_save_that_stands_still_does_not_cost_the_players_data() {
+        let saved = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let note = |what: &'static str| -> Box<dyn FnOnce() + Send> {
+            let saved = saved.clone();
+            Box::new(move || saved.lock().unwrap().push(what))
+        };
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let steps = exit_cleanup_steps(
+            note("achievements"),
+            note("playtime"),
+            note("pads"),
+            Box::new(move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            }),
+            Box::new(|| {}),
+            Box::new(|| {}),
+        );
+        let res = run_bounded_cleanup(Duration::from_millis(500), steps);
+        let seen = saved.lock().unwrap().clone();
+        let _ = release_tx.send(());
+        assert_eq!(res, Err("saving the pipeline cache"));
+        assert_eq!(seen, ["achievements", "playtime", "pads"]);
     }
 
     #[test]

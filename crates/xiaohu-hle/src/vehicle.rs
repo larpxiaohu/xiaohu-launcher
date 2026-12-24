@@ -14,19 +14,22 @@
 //!   [`seat`]'s `AircraftPilot` turns them on.
 //! - Vehicle camera auto-center (`vehicle_auto_center = on|auto|off`, or
 //!   `XIAOHU_VEHICLE_AUTO_CENTER` / `VICTORY_VEHICLE_AUTO_CENTER`, live-cycled
-//!   with `F8`): hooks the follow camera's auto-center update; `auto` holds the
-//!   camera free for 1.5 s after mouse motion, `off` holds it while in a vehicle,
-//!   and `on` keeps the title's default behaviour.
+//!   with `F8`): for mouse and keyboard control, hooks the follow camera's
+//!   auto-center update; `auto` holds the camera free for 1.5 s after mouse
+//!   motion, `off` holds it while in a vehicle, and `on` keeps the title's
+//!   default behaviour. Gamepad control keeps the title's own follow/auto-center
+//!   setting.
 //! - Equipped weapon hash read: used by opt-in `lmb_melee` and `ads_sensitivity`.
 
 use std::cell::RefCell;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use xiaohu_loader::callhook::{self, Regs};
 
-use crate::modules::gameinput::mouse::{self, AutoCenterMode};
+use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsMode};
+use crate::modules::gameinput::{self, LastInput};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -41,6 +44,11 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 /// (`0x1407c5ee1: call 0x140b69900`).
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
 const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
+/// The title's own camera settings for a car (its Camera page): follow speed
+/// sideways, follow speed up and down, follow delay, each an `i32` of 0 to 10.
+/// The auto-center update multiplies its springs by the speeds, so at 0 it
+/// moves nothing: whoever is not held by us has the title's setting obeyed.
+const FOLLOW_SETTINGS: [usize; 3] = [0x0a94_5174, 0x0a94_5178, 0x0a94_5184];
 /// Camera director globals (`camInterface`).
 const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
 const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
@@ -55,6 +63,8 @@ const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
+/// An entity's place in the world, packed ([`unpack_place`]).
+const ENTITY_PLACE_OFF: u64 = 0x70;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
 /// vehicle's; `u32 [+0x1dc]` its type (`0=car, 1=plane, 2=quad, 5=heli,
@@ -108,12 +118,34 @@ pub fn note_mouse_motion() {
     }
 }
 
+/// As if the hook were installed, for a test in a process of its own.
+#[cfg(all(windows, test))]
+pub(crate) fn set_hooked_for_test() {
+    AC_HOOKED.store(true, Ordering::Relaxed);
+}
+
 /// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
 pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
 }
 
-fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
+/// Whether the title's camera is driven by keyboard or mouse input rather
+/// than a gamepad. Vehicle auto-center override belongs to mouse and
+/// keyboard controls; a gamepad keeps the title's Follow Speed setting.
+fn keyboard_or_mouse_controls(controls: ControlsMode, last: Option<LastInput>) -> bool {
+    controls != ControlsMode::Pad && matches!(last, None | Some(LastInput::KeyboardMouse))
+}
+
+fn should_bypass_auto_center_at(
+    mode: AutoCenterMode,
+    last_move_us: u64,
+    now: u64,
+    controls: ControlsMode,
+    last: Option<LastInput>,
+) -> bool {
+    if !keyboard_or_mouse_controls(controls, last) {
+        return false;
+    }
     match mode {
         AutoCenterMode::Off => true,
         AutoCenterMode::On => false,
@@ -123,9 +155,15 @@ fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u6
     }
 }
 
-fn should_bypass_auto_center() -> bool {
+pub(crate) fn should_bypass_auto_center() -> bool {
     let mode = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed));
-    should_bypass_auto_center_at(mode, LAST_MOUSE_MOVE_US.load(Ordering::Relaxed), now_us())
+    should_bypass_auto_center_at(
+        mode,
+        LAST_MOUSE_MOVE_US.load(Ordering::Relaxed),
+        now_us(),
+        mouse::controls_mode(),
+        gameinput::camera_input(),
+    )
 }
 
 /// Updates the live vehicle camera auto-center mode (used by the F1 Controls page).
@@ -325,9 +363,37 @@ unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
+/// Notes the title's follow settings and says whether they are new. A log then
+/// tells a camera that stays where it is by the title's setting (speed 0) from
+/// one that we hold.
+fn follow_settings_changed(last: &Mutex<Option<[i32; 3]>>, now: [i32; 3]) -> bool {
+    last.lock().unwrap_or_else(|e| e.into_inner()).replace(now) != Some(now)
+}
+
+fn note_follow_settings() {
+    static LAST: Mutex<Option<[i32; 3]>> = Mutex::new(None);
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; the three lie in its `.data`.
+    let now = FOLLOW_SETTINGS.map(|at| unsafe { ((base + at) as *const i32).read_unaligned() });
+    if follow_settings_changed(&LAST, now) {
+        let [speed, speed_up_down, delay] = now;
+        tracing::info!(
+            speed,
+            speed_up_down,
+            delay,
+            ours = AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Relaxed)).as_str(),
+            "vehicle controls: the game's own camera follow settings for cars (speed 0: it never centers)"
+        );
+    }
+}
+
 /// The heading / pitch the auto-center at `ac` follows, when its update is
 /// to be bypassed (flag 0, the player in a vehicle).
 fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
+    note_follow_settings();
     if !should_bypass_auto_center() || (flag & 0xff) != 0 || !ptr_ok(ac) || seat() == Seat::None {
         return None;
     }
@@ -446,6 +512,43 @@ pub fn gameplay_state() -> GameplayState {
             seat,
             cinematic,
         }
+    }
+}
+
+/// A place as the title's entities keep it: x, y and z, and in the fourth word
+/// two signed 16-bit cells of 32 metres to add to x and y.
+fn unpack_place(v: [f32; 4]) -> Option<[f64; 3]> {
+    let cells = v[3].to_bits();
+    let cell = |bits: u32| f64::from(bits as u16 as i16) * 32.0;
+    let at = [
+        f64::from(v[0]) + cell(cells),
+        f64::from(v[1]) + cell(cells >> 16),
+        f64::from(v[2]),
+    ];
+    at.iter().all(|v| v.is_finite()).then_some(at)
+}
+
+/// Where the local player stands, on foot and with the title's gameplay camera
+/// drawing; `None` in a vehicle, in a cinematic camera or without a player.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn player_on_foot_at(base: usize) -> Option<[f64; 3]> {
+    // SAFETY: the 1.0.2.1 image's local player, checked before it is read
+    // through; its place is what the title's own `GET_ENTITY_COORDS` reads.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player)
+            || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED
+            || cinematic_camera_active_in(base).0
+        {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if vehicle_ped_is_in(base, player, handle).is_some() {
+            return None;
+        }
+        unpack_place(((player + ENTITY_PLACE_OFF) as *const [f32; 4]).read_unaligned())
     }
 }
 
@@ -915,26 +1018,103 @@ mod tests {
 
     #[test]
     fn auto_center_mode_delays_for_1_5s_and_cycles() {
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::On, 100, 200));
-        assert!(should_bypass_auto_center_at(AutoCenterMode::Off, 0, 10_000_000));
+        let kbm = (ControlsMode::Auto, Some(LastInput::KeyboardMouse));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::On,
+            100,
+            200,
+            kbm.0,
+            kbm.1
+        ));
+        assert!(should_bypass_auto_center_at(
+            AutoCenterMode::Off,
+            0,
+            10_000_000,
+            kbm.0,
+            kbm.1
+        ));
         // Auto mode: no mouse motion yet -> allow centering.
-        assert!(!should_bypass_auto_center_at(AutoCenterMode::Auto, 0, 500_000));
+        assert!(!should_bypass_auto_center_at(
+            AutoCenterMode::Auto,
+            0,
+            500_000,
+            kbm.0,
+            kbm.1
+        ));
         // Within 1.5 s of mouse motion -> hold camera free.
         assert!(should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_499_999
+            2_499_999,
+            kbm.0,
+            kbm.1
         ));
         // At/after 1.5 s idle -> smoothly auto-center.
         assert!(!should_bypass_auto_center_at(
             AutoCenterMode::Auto,
             1_000_000,
-            2_500_000
+            2_500_000,
+            kbm.0,
+            kbm.1
         ));
         AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    #[test]
+    fn the_titles_follow_settings_are_noted_when_they_change() {
+        let last = Mutex::new(None);
+        assert!(follow_settings_changed(&last, [0, 0, 0]), "the first look");
+        assert!(!follow_settings_changed(&last, [0, 0, 0]));
+        assert!(follow_settings_changed(&last, [10, 0, 0]), "switched on in the game's menu");
+        assert!(!follow_settings_changed(&last, [10, 0, 0]));
+    }
+
+    #[test]
+    fn auto_center_bypass_applies_to_mouse_and_keyboard_only() {
+        for controls in [ControlsMode::Auto, ControlsMode::Mnk] {
+            assert!(keyboard_or_mouse_controls(controls, None));
+            assert!(keyboard_or_mouse_controls(
+                controls,
+                Some(LastInput::KeyboardMouse)
+            ));
+        }
+        assert!(!keyboard_or_mouse_controls(ControlsMode::Pad, None));
+        assert!(!keyboard_or_mouse_controls(
+            ControlsMode::Pad,
+            Some(LastInput::KeyboardMouse)
+        ));
+        for last in [
+            Some(LastInput::Pad),
+            Some(LastInput::PlayStationPad),
+            Some(LastInput::NintendoPad),
+        ] {
+            for controls in [ControlsMode::Auto, ControlsMode::Mnk, ControlsMode::Pad] {
+                assert!(
+                    !keyboard_or_mouse_controls(controls, last),
+                    "{controls:?} {last:?}"
+                );
+            }
+        }
+        // The controller keeps the title's follow settings even when the
+        // keyboard/mouse option holds the camera.
+        for mode in [
+            AutoCenterMode::On,
+            AutoCenterMode::Auto,
+            AutoCenterMode::Off,
+        ] {
+            for controls in [ControlsMode::Auto, ControlsMode::Mnk] {
+                for last in [
+                    Some(LastInput::Pad),
+                    Some(LastInput::PlayStationPad),
+                    Some(LastInput::NintendoPad),
+                ] {
+                    assert!(!should_bypass_auto_center_at(mode, 1, 2, controls, last));
+                }
+            }
+        }
     }
 
     #[test]
@@ -981,6 +1161,17 @@ mod tests {
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
         }
+    }
+
+    #[test]
+    fn an_entitys_place_is_its_offset_in_a_cell_of_32_metres() {
+        // Cells -74 and -178, as the title's camera records hold them at this place.
+        let cells = f32::from_bits(0xff4e_ffb6);
+        let at = unpack_place([-26.76, 30.90, 3.79, cells]).expect("finite");
+        for (got, want) in at.into_iter().zip([-2394.76, -5665.10, 3.79]) {
+            assert!((got - want).abs() < 1e-4, "{got} {want}");
+        }
+        assert_eq!(unpack_place([f32::NAN, 0.0, 0.0, cells]), None);
     }
 
     #[test]

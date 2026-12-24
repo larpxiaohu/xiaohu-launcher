@@ -317,7 +317,14 @@ impl Module {
     ///    or `unsynced` (if bit 0 is clear) is deleted. Two barriers in the
     ///    same basic block with only pure register ops between them merge into
     ///    one barrier with mode `m1 | m2`.
+    ///
+    /// Not in a module whose waves were given the same number of barriers on both sides of a
+    /// branch ([`Module::even_barriers`]): those have no access between them, and the number
+    /// is all they are for.
     pub(super) fn dedup_and_narrow_barriers(&mut self, info: &FuncInfo) -> bool {
+        if self.evened {
+            return false;
+        }
         let Some(barrier_fn) = self.barrier_fn_id() else {
             return false;
         };

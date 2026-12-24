@@ -331,7 +331,7 @@ if (-not $RecommendedMenuMode -and -not (Test-GameDir $GameDir)) {
         Write-Host "No game_scarlett_master.exe with its data in: $typed"
     }
     if (-not (Test-GameDir $GameDir)) {
-        Write-Host 'Put its full path on the first line of game_dir.txt in this folder (game_dir.example.txt shows how).'
+        Write-Host 'Put its full path on the first line of game_dir.txt in this folder, for example D:\Games\GTA VI'
         exit 1
     }
 }
@@ -478,8 +478,8 @@ $hagsText = switch ($hags) {
 }
 
 if ($Check) {
-    $hasDlss = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path (Join-Path $sl 'sl.interposer.dll')) }
-    $builtLabel = if ($victory -and (Test-Path -LiteralPath $victory)) { "yes ($([IO.Path]::GetFileName($victory)))" } else { 'no (built at first start)' }
+    $hasDlss = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
+    $builtLabel = if ($victory -and (Test-Path -LiteralPath $victory)) { "yes ($([IO.Path]::GetFileName($victory)))" } else { $(if (Test-Path -LiteralPath (Join-Path $repo 'RELEASE\MANIFEST.txt')) { 'NO: victory.exe is missing (look in the quarantine of your virus scanner, or unpack the zip again)' } else { 'no (built at first start)' }) }
     $d3d12Ready = ($victory -and (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $victory) 'D3D12\D3D12Core.dll'))) -or
         (Test-Path -LiteralPath (Join-Path $repo 'target\release\D3D12\D3D12Core.dll')) -or
         (Test-Path -LiteralPath (Join-Path $repo 'D3D12\D3D12Core.dll')) -or
@@ -501,7 +501,7 @@ if ($Check) {
     } elseif ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim()) {
         "on (XIAOHU_FLIP_COVER=$($env:XIAOHU_FLIP_COVER.Trim()))"
     } else {
-        'auto (fill screen for frame generation when smaller than monitor; recommended)'
+        'auto (the game may fill the screen by itself; recommended)'
     }
     Write-Host "cover:   $coverStatus"
     Write-Host "DLSS:    $(if ($noDlss) { 'unavailable on this card' } elseif ($hasDlss) { 'present' } else { 'not yet (downloaded at first start)' })"
@@ -629,7 +629,7 @@ if (-not $NoBackup) {
 }
 
 # 3. NVIDIA's DLSS and frame generation files, once (skip auto-download when a custom VICTORY_STREAMLINE_DIR / XIAOHU_DLSS_PATH is configured).
-$hasDlssFiles = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path (Join-Path $sl 'sl.interposer.dll')) }
+$hasDlssFiles = if ($checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl } else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
 if (-not $noDlss -and -not $slCustom -and -not $hasDlssFiles) {
     Write-Host 'Getting NVIDIA DLSS files (about 70 MB, once) ...'
     try { & (Join-Path $PSScriptRoot 'get-nvidia-sdks.ps1') }
@@ -639,9 +639,9 @@ if (-not $noDlss -and -not $slCustom -and -not $hasDlssFiles) {
 
 # 4. Start (play-foxhound.ps1 locates target\release\victory.exe or target\release\victory.exe, building the first time).
 $xiaohuBrand = if ($checks -and (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue)) { Get-XiaohuBrand $repo } else { 'Xiaohu' }
-if (-not $victory -or -not (Test-Path -LiteralPath $victory)) { Write-Host "First start: building $xiaohuBrand, a few minutes ..." }
+if ((-not $victory -or -not (Test-Path -LiteralPath $victory)) -and -not (Test-Path -LiteralPath (Join-Path $repo 'RELEASE\MANIFEST.txt'))) { Write-Host "First start: building $xiaohuBrand, a few minutes ..." }
 Write-Host "Starting GTA VI on ${xiaohuBrand}: $what; Render scale: $($scaleInfo.Label)"
-Write-Host 'In the game: F1 / F10 settings menu, F3 stats panel. Keep this window open while playing.'
+Write-Host 'In the game: F1 / F10 settings menu, F9 stats panel. Keep this window open while playing.'
 $env:VICTORY_GAME_DIR = $GameDir
 $env:XIAOHU_GAME_DIR = $GameDir
 $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
@@ -707,7 +707,7 @@ if (-not $Ram16 -and $Mode -in @('5', '6')) {
         param($r)
         $end = (Get-Date).AddMinutes(15)
         while ((Get-Date) -lt $end) {
-            $p = Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$r*" }
+            $p = Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($r, [StringComparison]::OrdinalIgnoreCase) }
             if ($p) { $p | ForEach-Object { $_.PriorityClass = 'High' }; break }
             Start-Sleep -Seconds 2
         }

@@ -56,9 +56,11 @@ pub(crate) enum Doing {
     PipelineMake,
 }
 
+pub(crate) const DOING_COUNT: usize = 12;
+
 impl Doing {
-    fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+    pub(crate) fn from(n: u32) -> Doing {
+        const ALL: [Doing; DOING_COUNT] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -74,6 +76,38 @@ impl Doing {
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
+
+    pub(crate) const fn short_name(self) -> &'static str {
+        match self {
+            Doing::Nothing => "Nothing",
+            Doing::Idle => "Idle",
+            Doing::GuardsLock => "GuardsLock",
+            Doing::JournalLock => "JournalLock",
+            Doing::ReadingWait => "ReadingWait",
+            Doing::ChangeWait => "ChangeWait",
+            Doing::Handler => "Handler",
+            Doing::CardWait => "CardWait",
+            Doing::LineWait => "LineWait",
+            Doing::WideWait => "WideWait",
+            Doing::PipelineWait => "PipelineWait",
+            Doing::PipelineMake => "PipelineMake",
+        }
+    }
+}
+
+/// Lock-free count of threads currently held in each [`Doing`] wait state
+/// (excluding `Nothing` and `Idle`). Used on the cold hitch-log path without
+/// opening thread handles or taking any lock.
+pub(crate) fn held_counts() -> [u32; DOING_COUNT] {
+    let mut counts = [0u32; DOING_COUNT];
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    for s in &SLOT[..taken] {
+        let what = Doing::from(s.what.load(Relaxed));
+        if !matches!(what, Doing::Nothing | Doing::Idle) {
+            counts[what as usize] = counts[what as usize].saturating_add(1);
+        }
+    }
+    counts
 }
 
 /// Threads with a slot at most; later ones note nothing.

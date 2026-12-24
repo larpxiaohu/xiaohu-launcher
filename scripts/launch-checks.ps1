@@ -121,6 +121,23 @@ function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
     return ''
 }
 
+# Microsoft's Visual C++ runtime files victory.exe needs and does not find ('' when all are there). Without them Windows
+# ends it at once with code -1073741515 and no word about why in this window. $System32: tests only.
+function Get-MissingRuntimeLine([string]$ExeDir, [string]$System32 = '') {
+    try {
+        if (-not $System32 -and -not [Environment]::Is64BitProcess) { return '' }
+        $dirs = @($ExeDir)
+        if ($System32) { $dirs += $System32 } else { $dirs += @([Environment]::SystemDirectory) + @("$env:PATH" -split ';') }
+        $missing = @(foreach ($n in 'VCRUNTIME140.dll', 'MSVCP140.dll') {
+                $hit = $false
+                foreach ($d in $dirs) { if ("$d".Trim()) { try { if ([IO.File]::Exists([IO.Path]::Combine("$d".Trim().Trim('"'), $n))) { $hit = $true; break } } catch { } } }
+                if (-not $hit) { $n }
+            })
+        if ($missing.Count) { return "Microsoft's Visual C++ files are missing on this PC ($($missing -join ', ')): the game cannot start without them. Install them from https://aka.ms/vs/17/release/vc_redist.x64.exe, then start again." }
+    } catch { }
+    return ''
+}
+
 # True when XIAOHU_STABLE_PATH (or VICTORY_STABLE_PATH when XIAOHU_STABLE_PATH is unset/blank) asks for the fixed launch path.
 # `auto` decides per folder (Test-StablePathAuto) and needs -Repo; without -Repo it is off. Unset is off.
 function Test-StablePathEnabled([string]$Primary = $env:XIAOHU_STABLE_PATH, [string]$Alias = $env:VICTORY_STABLE_PATH, [string]$Repo = '') {
@@ -255,7 +272,7 @@ function Get-DlssDir([string]$Repo, [string]$Named = '') {
     return $local
 }
 
-# Resolves the "Fill the screen for frame generation (recommended)" choice (default: on/$true).
+# Resolves the "Let the game fill the screen (recommended)" choice (default: on/$true).
 # Returns $false only for explicit off values ('0', 'off', 'false', 'no'); empty/unknown defaults to $true.
 function Resolve-FlipCoverChoice([string]$Raw) {
     $t = "$Raw".Trim().ToLowerInvariant()
@@ -267,7 +284,7 @@ function Resolve-FlipCoverChoice([string]$Raw) {
 function Format-FlipCoverStatus([string]$EnvVal) {
     $raw = "$EnvVal".Trim()
     if (-not $raw) {
-        return 'auto (fill screen for frame generation when smaller than monitor; recommended)'
+        return 'auto (the game may fill the screen by itself; recommended)'
     }
     if (-not (Resolve-FlipCoverChoice $raw)) {
         return "off (XIAOHU_FLIP_COVER=$raw; regular window)"
@@ -277,6 +294,10 @@ function Format-FlipCoverStatus([string]$EnvVal) {
 
 # Below this much of the card's own memory (MB) the card is in the 6 GB tier (<= ~6.8 GiB, e.g. RTX 4050/3060/2060 6 GB, GTX 1660).
 $card6BelowMB = 7000
+# Below this much the card is in the 4 GB tier: under what the game needs with everything off.
+$card4BelowMB = 5000
+# Below this much it is a processor's graphics, which take the rest from the PC's memory (cards the game starts on begin at 4 GB).
+$cardOwnBelowMB = 3000
 # Below this much of the card's own memory (MB) the 8 GB profile is on (play-foxhound.ps1's $card8). The same limit
 # is CARD8_BELOW_MB in apps\victory\src\play.rs (a test there reads this file).
 $card8BelowMB = 10000
@@ -429,6 +450,11 @@ function Select-BestCard($Candidates, [string]$Named = '', [int64]$SmiMB = 0) {
         DedicatedMB = if ($win.DedicatedMB -gt 0) { [int64]$win.DedicatedMB } else { [int64]0 }
         DriverVersion = [string]$win.DriverVersion
         HasMonitor = [bool]$win.HasMonitor
+        # Where the screen hangs when it does not hang on this card (a laptop's processor graphics): Windows then
+        # copies every shown picture over the bus.
+        ScreenOn = if ($win.HasMonitor) { '' } else {
+            [string](@($norm | Where-Object { $_.HasMonitor -and $_.Index -ne $win.Index -and -not (Test-VirtualCard $_.Name) } | Select-Object -First 1).Name)
+        }
         IsIntegrated = [bool](Test-IntegratedCard $win.Name)
     }
 }
@@ -513,6 +539,44 @@ function Get-SelectedCard([string]$Named = '') {
     }
     catch { }
     return $null
+}
+
+# The card's PCI Express link as Windows tells it: lanes in use, lanes and speed (1 to 6, the PCIe generation) the card
+# can do; 0 where not told. The speed in use is not read: an idle card lowers it.
+function Get-CardLink([string]$Name) {
+    $r = @{ Lanes = 0; MaxLanes = 0; MaxGen = 0 }
+    try {
+        if (-not $Name -or -not (Get-Command Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return $r }
+        $ids = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 3 -ErrorAction SilentlyContinue |
+            Where-Object { "$($_.Name)".Trim() -eq $Name -and "$($_.PNPDeviceID)" -like 'PCI\*' } | ForEach-Object { $_.PNPDeviceID })
+        if ($ids.Count -ne 1) { return $r }
+        $keys = 'DEVPKEY_PciDevice_CurrentLinkWidth', 'DEVPKEY_PciDevice_MaxLinkWidth', 'DEVPKEY_PciDevice_MaxLinkSpeed'
+        foreach ($p in @(Get-PnpDeviceProperty -InstanceId $ids[0] -KeyName $keys -ErrorAction SilentlyContinue)) {
+            if ("$($p.Data)" -notmatch '^\d{1,2}$') { continue }
+            switch ("$($p.KeyName)") {
+                'DEVPKEY_PciDevice_CurrentLinkWidth' { $r.Lanes = [int]$p.Data }
+                'DEVPKEY_PciDevice_MaxLinkWidth' { $r.MaxLanes = [int]$p.Data }
+                'DEVPKEY_PciDevice_MaxLinkSpeed' { $r.MaxGen = [int]$p.Data }
+            }
+        }
+    }
+    catch { }
+    return $r
+}
+
+# That link in words: Short for the card's line, Advice only where the game's traffic (5.4 GB a second into the card at
+# 45 frames, measured on an RTX 4070) comes near what the lanes in use can carry at the card's best speed.
+function Format-CardLink($Link) {
+    $out = @{ Short = ''; Advice = '' }
+    if (-not $Link -or [int]$Link.Lanes -le 0) { return $out }
+    $lanes = [int]$Link.Lanes
+    $out.Short = "PCIe x$lanes$(if ([int]$Link.MaxLanes -gt $lanes) { " (the card can x$([int]$Link.MaxLanes))" })"
+    $perLane = @{ 1 = 0.25; 2 = 0.5; 3 = 0.985; 4 = 1.97; 5 = 3.94; 6 = 7.56 }[[int]$Link.MaxGen]
+    if ($perLane -and ($lanes * $perLane) -lt 8.0) {
+        $most = ($lanes * $perLane).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture)
+        $out.Advice = "the graphics card has $lanes lanes to the processor, $most GB a second at best; the game sends it about 5 GB a second, so this can cost frames. On a desktop PC use the slot nearest the processor and check that the card sits firmly; on a laptop or an external card nothing can be changed."
+    }
+    return $out
 }
 
 # The card's own memory in MB (or its name with -NameOnly), or 0 / '' where it cannot be read.
@@ -950,7 +1014,17 @@ function Get-VramCardAdvice([int64]$CardMB, [bool]$Card8On, [string]$Card8How, [
     $c8State = if ($Card8On) { 'on' } else { 'off' }
     if ($CardMB -lt $card6BelowMB) {
         $c6State = if ($Card6On) { 'on' } else { 'off (opt-in: 6 GB VRAM profile button in launcher, or XIAOHU_CARD6_PROFILE=1)' }
-        return "The card has $CardMB MB of its own memory (6 GB class, under 10 GB; game budget about $budget MB, less what other programs hold). For 6 GB stability: turn ray tracing off first, turn frame generation off, use Series S 1080p with Performance scale (0.5), step Texture Detail down 1 level (XIAOHU_TEXTURE_DETAIL=1) if VRAM still fills, keep stream budget at 2500 MB (XIAOHU_STREAM_BUDGET=2500; never below 2500), and set NVIDIA shader heap to 1024 MiB (not 2048 MiB). 6 GB card profile: $c6State. The 8 GB profile is $c8State $Card8How."
+        # What Windows leaves a game (84 percent, as XIAOHU_SIMULATE_VRAM_MB takes it) and what this one needs as
+        # a Series S at 1080p with DLSS at 0.5, ray tracing and frame generation off, standing in the city.
+        $leaves = [int64][math]::Floor($CardMB * 84 / 100)
+        $needs = 5400
+        if ($CardMB -lt $cardOwnBelowMB) {
+            return "The graphics have $CardMB MB of memory of their own: integrated graphics take the rest from the PC's memory. What helps most: 1280x720 output (XIAOHU_RESOLUTION=1280x720), Series S, ray tracing off, frame generation off. The 8 GB profile is $c8State $Card8How."
+        }
+        if ($CardMB -lt $card4BelowMB) {
+            return "The card has $CardMB MB of its own memory (4 GB class): too little for this game. It needs about $needs MB at 1080p with everything off, and Windows leaves it about $leaves MB: expect low and uneven frame rates. What helps most: 1280x720 output (XIAOHU_RESOLUTION=1280x720), Series S, ray tracing off, frame generation off, no other program on the card; keep stream budget at 2500 MB (never below 2500) and NVIDIA shader heap at 1024 MiB. The 8 GB profile is $c8State $Card8How."
+        }
+        return "The card has $CardMB MB of its own memory (6 GB class). Windows leaves the game about $leaves MB of it, and at 1080p the game needs about $needs MB with ray tracing and frame generation off: a part of it then lies in the PC's memory, and busy streets can stutter more than on 8 GB. For 6 GB stability: turn ray tracing off first, turn frame generation off (DLSS frame generation takes about 500 MB), use Series S 1080p with Performance scale (0.5), never Series X, close browsers and other programs that use the card, keep stream budget at 2500 MB (XIAOHU_STREAM_BUDGET=2500; never below 2500), and set NVIDIA shader heap to 1024 MiB (not 2048 MiB). Texture Detail 1 level down (XIAOHU_TEXTURE_DETAIL=1) frees only about 40 MB: try it last. 6 GB card profile: $c6State. The 8 GB profile is $c8State $Card8How."
     }
     return "The card has $CardMB MB of its own memory (8 GB class, under 10 GB; game budget about $budget MB, less what other programs hold). Close other GPU apps, prefer Series S 1080p with Performance scale (0.5), turn ray tracing off first if VRAM fills or stutters, keep frame generation at 2x max (or off if VRAM stays tight), step Texture Detail down 1 level (F1 > Picture / XIAOHU_TEXTURE_DETAIL=1) if textures sharpen late, and keep stream budget at 2500 MB or default. The 8 GB profile is $c8State $Card8How."
 }

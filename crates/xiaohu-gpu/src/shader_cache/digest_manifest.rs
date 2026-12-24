@@ -30,6 +30,11 @@ const PROFILE_SETTINGS_DOMAIN: &[u8] = b"xiaohu-shader-digest-profile-v3\n";
 /// translator's own sources, and a workspace crate has no checksum in
 /// `Cargo.lock`, so its text is bound here.
 const SWITCH_READER: &str = include_str!("../../../xiaohu-core/src/switch.rs");
+/// How a translation is written to disk and read back (`encode`, `decode`). A
+/// list holds digests of written bytes, so one made by another writer must not
+/// be taken, whether or not `SHADER_CACHE_FORMAT_TAG` was raised with the
+/// change. Only the list is bound to this text; no file's name holds it.
+const ENTRY_CODE: &str = include_str!("../shader_cache.rs");
 /// Kept beside the shaders once a canary has refused a manifest: the build and
 /// the profile it was refused for. That pair stays off on later starts too.
 const REFUSED_FILE: &str = "digest-refused.bin";
@@ -41,6 +46,10 @@ const CHECKSUM_BYTES: usize = 16;
 /// translation per process so even a 100%-hit run verifies translator parity.
 const CANARY_SPOT_CHECK_BUDGET: u64 = 4;
 const CANARY_SPOT_CHECK_MAX_CONTAINER_BYTES: usize = 64 * 1024;
+/// One small program in this many is up for a spot check, other ones at every
+/// start ([`spot_check_pick`]): the first ones a start asks for are always the
+/// same, so without it the same four would be checked for ever.
+const CANARY_SPOT_CHECK_ONE_IN: u64 = 64;
 
 const RUSTC_VERSION: &str = env!("XIAOHU_RUSTC_VERSION");
 const SCOPED_BUILD_CONFIG: &str = env!("XIAOHU_SCOPED_BUILD_CONFIG");
@@ -170,6 +179,7 @@ pub fn current_translator_sources_digest() -> [u8; 32] {
         let lock = crate::pipeline::lock_closure::xiaohu_shader_lock_closure();
         let mut sources = xiaohu_shader::manifest_sources().to_vec();
         sources.push(SWITCH_READER);
+        sources.push(ENTRY_CODE);
         compute_translator_sources_digest(
             &sources,
             &lock.digest,
@@ -819,12 +829,60 @@ pub(crate) fn active_profile() -> Option<&'static ActiveDigestProfile> {
     state.active.as_ref()
 }
 
+/// Whether the program with this container hash is one of those a start with
+/// `salt` may check.
+fn spot_check_pick(container_hash: &[u8; 32], salt: u64) -> bool {
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&container_hash[..8]);
+    // An odd multiple, and bits that every lower one reaches: each salt picks another set.
+    let mixed = u64::from_le_bytes(head).wrapping_mul(salt | 1);
+    (mixed >> 32) % CANARY_SPOT_CHECK_ONE_IN == 0
+}
+
+/// Another number at every start.
+fn spot_check_salt() -> u64 {
+    static SALT: OnceLock<u64> = OnceLock::new();
+    *SALT.get_or_init(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        now.rotate_left(17) ^ (u64::from(std::process::id()) << 40) ^ now
+    })
+}
+
+/// The profile was read once, at the first shader. If what the translator is
+/// told about the card or its switches has changed since, the list in use is
+/// another PC's: it goes off, for this build and profile also on later starts.
+fn check_profile_holds() {
+    let Some(active) = ACTIVE_STATE.get().and_then(|s| s.active.as_ref()) else {
+        return;
+    };
+    let then = active.profile.settings_digest;
+    if current_profile_settings_digest() == then || MANIFEST_TRIPPED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    DIGEST_CANARY_TRIPS.fetch_add(1, Ordering::Relaxed);
+    tracing::warn!(
+        profile = %short_hex(&then),
+        facts = %profile_facts(),
+        "shader cache (XIAOHU_SHADER_DIGEST_KEEP): the translator's settings changed after the list was chosen; list off for this run and the next ones"
+    );
+    if let Some(cache) = super::CACHE.get()
+        && !super::PRELOAD_READ_ONLY.load(Ordering::Relaxed)
+    {
+        note_refused(cache.root(), &current_translator_sources_digest(), &then);
+    }
+}
+
 /// Claims one of the per-process forced canary spot-check slots for a small
 /// container so even a 100%-hit run verifies live translator parity against the
 /// loaded manifest.
 #[inline]
-pub(crate) fn claim_canary_spot_check(container_len: usize) -> bool {
-    if container_len > CANARY_SPOT_CHECK_MAX_CONTAINER_BYTES {
+pub(crate) fn claim_canary_spot_check(container_hash: &[u8; 32], container_len: usize) -> bool {
+    if container_len > CANARY_SPOT_CHECK_MAX_CONTAINER_BYTES
+        || DIGEST_CANARY_CLAIMED.load(Ordering::Relaxed) >= CANARY_SPOT_CHECK_BUDGET
+        || !spot_check_pick(container_hash, spot_check_salt())
+    {
         return false;
     }
     let mut cur = DIGEST_CANARY_CLAIMED.load(Ordering::Relaxed);
@@ -835,7 +893,10 @@ pub(crate) fn claim_canary_spot_check(container_len: usize) -> bool {
             Ordering::AcqRel,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return true,
+            Ok(_) => {
+                check_profile_holds();
+                return true;
+            }
             Err(next) => cur = next,
         }
     }
@@ -888,11 +949,13 @@ pub(crate) fn trip_canary(container_hash: &[u8; 32], expected: &[u8; 16], actual
         if let Some(cache) = super::CACHE.get()
             && !super::PRELOAD_READ_ONLY.load(Ordering::Relaxed)
         {
-            note_refused(
-                cache.root(),
-                &current_translator_sources_digest(),
-                &current_profile_settings_digest(),
-            );
+            // The profile the list was chosen for: the next start asks for that one. If a fact
+            // changed since, the settings read now are another profile's.
+            let chosen = ACTIVE_STATE
+                .get()
+                .and_then(|s| s.active.as_ref())
+                .map_or_else(current_profile_settings_digest, |a| a.profile.settings_digest);
+            note_refused(cache.root(), &current_translator_sources_digest(), &chosen);
         }
     }
 }
@@ -906,6 +969,7 @@ pub(crate) fn log_summary_once() {
     if SUMMARY_LOGGED.swap(true, Ordering::AcqRel) {
         return;
     }
+    check_profile_holds();
     let (status, source, entries) = match ACTIVE_STATE.get() {
         Some(st) => (
             if MANIFEST_TRIPPED.load(Ordering::Acquire) {
@@ -1387,6 +1451,35 @@ mod tests {
         assert!(!refused_before(&dir, &[3; 32], &profile), "the next release is tried again");
         assert!(!refused_before(&dir, &build, &[3; 32]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_list_belongs_to_the_code_that_writes_and_reads_the_entries() {
+        assert!(ENTRY_CODE.contains("fn encode(") && ENTRY_CODE.contains("fn decode("));
+        let lock = crate::pipeline::lock_closure::xiaohu_shader_lock_closure();
+        let mut without = xiaohu_shader::manifest_sources().to_vec();
+        without.push(SWITCH_READER);
+        let without = compute_translator_sources_digest(
+            &without,
+            &lock.digest,
+            cfg!(feature = "diagnostics"),
+            RUSTC_VERSION,
+            SCOPED_BUILD_CONFIG,
+        );
+        assert_ne!(without, current_translator_sources_digest());
+    }
+
+    #[test]
+    fn every_start_checks_other_programs() {
+        let hash = |i: u32| *blake3::hash(&i.to_le_bytes()).as_bytes();
+        let picks = |salt: u64| (0..8_000).filter(|&i| spot_check_pick(&hash(i), salt)).collect::<Vec<_>>();
+        let (a, b) = (picks(0x1234_5678_9ABC_DEF1), picks(0x0FED_CBA9_8765_4321));
+        // Enough for the budget among the programs of one start, and few of them.
+        for p in [&a, &b] {
+            assert!((60..=200).contains(&p.len()), "{}", p.len());
+        }
+        assert_ne!(a[..4], b[..4]);
+        assert_eq!(a, picks(0x1234_5678_9ABC_DEF1), "one start keeps its choice");
     }
 
     #[test]

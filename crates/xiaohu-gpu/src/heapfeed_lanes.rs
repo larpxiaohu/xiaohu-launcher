@@ -23,8 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use crate::staging::{Made, Want};
 
 use super::{
-    EVENTS, Event, Feed, QUEUED, Queued, RANGE, can_coalesce_span, feed, heapfeed_fast, no_upload_memory,
-    take,
+    EVENTS, Event, Feed, QUEUED, Queued, RANGE, can_coalesce_span, feed, heapfeed_fast, take,
 };
 
 /// Size of each per-thread upload chunk leased from `Feed::staging` (32 KiB
@@ -188,7 +187,17 @@ struct LaneState {
     chunk: Option<TlsChunk>,
     entries: Vec<Queued>,
     event_counts: [u64; 2 * EVENTS],
+    /// With `XIAOHU_FEED_LANE_NEAR`: ordinary memory of a chunk's size, which
+    /// the announcements' bytes go to first, each to its place in the chunk.
+    /// [`LaneState::land`] writes them to the chunk, before `FEED` has them.
+    near: Option<Box<[u8]>>,
+    /// Bytes of announcements not yet in `QUEUED_BYTES` (only with `near`).
+    uncounted: u64,
 }
+
+/// With `XIAOHU_FEED_LANE_NEAR` a lane tells `QUEUED_BYTES`, which every thread
+/// that announces writes and reads, of its bytes this many at a time.
+const COUNT_TOGETHER: u64 = 4 * 1024;
 
 impl LaneState {
     fn new() -> Self {
@@ -196,8 +205,44 @@ impl LaneState {
             chunk: None,
             entries: Vec::with_capacity(64),
             event_counts: [0; 2 * EVENTS],
+            near: crate::perf_flags::feed_lane_near().then(near_chunk),
+            uncounted: 0,
         }
     }
+
+    /// Writes what `near` gathered to the chunk's upload memory. A chunk is
+    /// handed over once, with all its bytes, so this is one write from its
+    /// start. Written there one by one, each announcement's bytes are followed
+    /// by a locked instruction (the lane's lock, the counts), which waits until
+    /// the write-combining buffers they lie in have been emptied, half full.
+    fn land(&mut self) {
+        if let (Some(near), Some(chunk)) = (&self.near, &self.chunk) {
+            assert!(chunk.used <= near.len());
+            // SAFETY: `data` maps `cap >= used` bytes of upload memory only
+            // this lane writes, under its lock; `near` holds as many.
+            unsafe { std::ptr::copy_nonoverlapping(near.as_ptr(), chunk.data, chunk.used) };
+        }
+    }
+
+    /// Counts `len` bytes announced; those to add to `QUEUED_BYTES` now.
+    fn due(&mut self, len: u64) -> u64 {
+        if self.near.is_none() {
+            return len;
+        }
+        self.uncounted += len;
+        if self.uncounted < COUNT_TOGETHER { 0 } else { std::mem::take(&mut self.uncounted) }
+    }
+
+    fn count_queued(&mut self, len: u64) {
+        let due = self.due(len);
+        if due != 0 {
+            super::QUEUED_BYTES.fetch_add(due, Ordering::Relaxed);
+        }
+    }
+}
+
+fn near_chunk() -> Box<[u8]> {
+    vec![0; TLS_CHUNK_BYTES].into_boxed_slice()
 }
 
 /// Cache-line isolated per-thread lane so concurrent draw-packet workers never
@@ -367,6 +412,11 @@ fn say_missed(missed: u64) {
 fn unhook(g: &mut LaneState, release_empty_chunk: bool) -> Detached {
     let mut out = Detached { counts: std::mem::take(&mut g.event_counts), ..Detached::default() };
     if !g.entries.is_empty() {
+        g.land();
+        let rest = std::mem::take(&mut g.uncounted);
+        if rest != 0 {
+            super::QUEUED_BYTES.fetch_add(rest, Ordering::Relaxed);
+        }
         out.entries = std::mem::replace(&mut g.entries, Vec::with_capacity(64));
         // Assign the chunk's single Staging waiting count to the last entry.
         if let Some(last) = out.entries.last_mut() {
@@ -472,10 +522,9 @@ fn refill<'a>(lane: &'a ThreadLane, g: MutexGuard<'a, LaneState>) -> Option<Mute
             Cut::NoHeap => return None,
             Cut::Wants(want) => {
                 drop(g);
-                let Some(m) = want.make() else {
-                    no_upload_memory();
-                    return None;
-                };
+                // (The caller then goes by `FEED`, which asks again and keeps
+                // the announcement if it is refused: `super::owe`.)
+                let m = want.make_or_owe()?;
                 let mut made = Some(m);
                 cut = commit_and_cut(Detached::default(), &mut made);
                 drop(made);
@@ -498,6 +547,58 @@ fn stamped(first: bool, read: impl FnOnce()) -> u64 {
     } else {
         read();
         next_seq()
+    }
+}
+
+/// [`stamped`] for a copy into `lane`, whose lock the caller holds: the lane
+/// is marked first. A submission that takes its own place in the order
+/// ([`cut`]) after this copy's then finds the mark and waits for the lock.
+#[inline]
+fn place(lane: &ThreadLane, read: impl FnOnce()) -> u64 {
+    lane.mark_dirty();
+    stamped(crate::perf_flags::feed_lane_handover(), read)
+}
+
+/// The place a taker of the queued copies has among them, asked before it
+/// drains the lanes: it takes the copies before it and leaves those after it
+/// to the next taker ([`hold_back`]). `None` (`XIAOHU_FEED_TAKE_ORDER=0`, or
+/// without the hand-over it builds on): the old order, it takes what it finds.
+///
+/// A drain looks at the lanes one after the other. Of two threads'
+/// announcements of the same bytes made meanwhile, the first can go into a
+/// lane it has passed and the second into one it has yet to look at (or into
+/// the feed): the later bytes go up now, and with the next submission the
+/// older ones over them, for good if nobody announces them again (a
+/// material's constants). A copy before the cut cannot be missed: its lane was
+/// marked ([`place`]) or its `FEED` lock taken before the cut was given.
+#[inline]
+pub(super) fn cut() -> Option<u64> {
+    (enabled() && crate::perf_flags::feed_lane_handover() && crate::perf_flags::feed_take_order()).then(next_seq)
+}
+
+/// Takes the copies from place `cut` on out of `queued`, for the next taker.
+/// Each was announced by a call that had not returned when the cut was given,
+/// so nothing the taker sends relies on it. No copy lies on both sides: only
+/// neighbours in the order are joined, and the cut's own place is between.
+pub(super) fn hold_back(queued: &mut Vec<Queued>, cut: u64) -> Vec<Queued> {
+    if queued.iter().all(|q| q.seq < cut) {
+        return Vec::new();
+    }
+    queued.extract_if(.., |q| q.seq >= cut).collect()
+}
+
+/// A taker left `copies` to the next one ([`hold_back`]): how often that
+/// happens, told at powers of two.
+pub(super) fn note_held_back(copies: usize) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::info!(
+            times,
+            copies,
+            "the fed graphics heap: copies announced while a submission took its own were left to the next one \
+             (XIAOHU_FEED_TAKE_ORDER)"
+        );
     }
 }
 
@@ -614,10 +715,13 @@ fn write_into_lane(
     let dst = unsafe { chunk.data.add(off) };
     let arena = chunk.arena;
     let upload_offset = chunk.base_offset + off as u64;
+    // Or into its `near` memory, for [`LaneState::land`].
+    // SAFETY: `near` is as large as a chunk, and `off + copy_len` lies in it.
+    let dst = g.near.as_mut().map_or(dst, |near| unsafe { near.as_mut_ptr().add(off) });
 
     // Copy title bytes directly into this thread's WC upload slice while
     // holding only this thread's private uncontended `lane.state`.
-    let seq = stamped(crate::perf_flags::feed_lane_handover(), || take(from, dst, copy_len));
+    let seq = place(lane, || take(from, dst, copy_len));
     let at = (from - heap_start) as u64;
     let len_u64 = copy_len as u64;
     if let Some(prev) = g.entries.last_mut()
@@ -640,8 +744,7 @@ fn write_into_lane(
     }
     g.event_counts[2 * event as usize] += 1;
     g.event_counts[2 * event as usize + 1] += len_u64;
-    super::QUEUED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
-    lane.mark_dirty();
+    g.count_queued(len_u64);
     true
 }
 
@@ -674,6 +777,8 @@ fn write_batch_into_lane(
     }
     // All ranges in `ranges` are coalesced and mutually disjoint, so they share
     // one global `seq` stamp (1 atomic fetch_add for the whole drawpacket batch!).
+    // The lane is marked before it, as in `place`.
+    lane.mark_dirty();
     let seq = next_seq();
     let (arena, base_offset, data_ptr, mut used) = {
         let c = g.chunk.as_ref().expect("chunk installed");
@@ -686,7 +791,13 @@ fn write_batch_into_lane(
             continue;
         }
         let copy_len = to - from;
-        let dst = unsafe { data_ptr.add(used) };
+        // Re-derive the `near` pointer each iteration so no raw pointer into
+        // `Box<[u8]>` stays live across `&mut LaneState` calls below.
+        // SAFETY: `used + copy_len <= cap == near.len()`.
+        let dst = g
+            .near
+            .as_mut()
+            .map_or(unsafe { data_ptr.add(used) }, |near| unsafe { near.as_mut_ptr().add(used) });
         let upload_offset = base_offset + used as u64;
         used += copy_len;
         take(from, dst, copy_len);
@@ -703,13 +814,10 @@ fn write_batch_into_lane(
         });
         g.event_counts[2 * event as usize] += 1;
         g.event_counts[2 * event as usize + 1] += len_u64;
-        super::QUEUED_BYTES.fetch_add(len_u64, Ordering::Relaxed);
+        g.count_queued(len_u64);
     }
     if let Some(c) = g.chunk.as_mut() {
         c.used = used;
-    }
-    if !g.entries.is_empty() {
-        lane.mark_dirty();
     }
     true
 }
@@ -868,6 +976,117 @@ mod tests {
         assert!(g.chunk.is_none() && !lane.dirty.load(Ordering::Acquire));
     }
 
+    /// The bytes gathered in ordinary memory are in the chunk when the feed
+    /// gets the announcements, and a lane's next chunk starts afresh.
+    #[test]
+    fn lane_near_bytes_are_in_the_chunk_before_the_feed_has_them() {
+        let lane = lane_with(2);
+        let mut upload = vec![0u8; TLS_CHUNK_BYTES];
+        let mut g = lane.lock();
+        for (used, byte) in [(184usize, 7u8), (92, 9)] {
+            upload.fill(0);
+            let mut near = near_chunk();
+            near[..used].fill(byte);
+            near[used..].fill(0xEE);
+            g.near = Some(near);
+            g.chunk = Some(TlsChunk {
+                arena: 0,
+                base_offset: 0,
+                data: upload.as_mut_ptr(),
+                used,
+                cap: TLS_CHUNK_BYTES,
+            });
+            if g.entries.is_empty() {
+                let more = lane_with(1);
+                more.clear_dirty();
+                g.entries.append(&mut more.lock().entries);
+            }
+            let landed;
+            (landed, g) = hand_over(&lane, g, true, |_| {
+                // SAFETY: `upload` lives and nothing writes it now.
+                unsafe { std::slice::from_raw_parts(upload.as_ptr(), TLS_CHUNK_BYTES) }.to_vec()
+            });
+            assert!(landed[..used].iter().all(|&b| b == byte), "the feed has them before their bytes");
+            assert!(landed[used..].iter().all(|&b| b == 0), "bytes of no announcement");
+            assert!(g.chunk.is_none());
+        }
+    }
+
+    #[test]
+    fn lane_near_counts_bytes_together_and_loses_none() {
+        let mut lane = LaneState::new();
+        lane.near = None;
+        assert_eq!(lane.due(92), 92, "without it each at once");
+        lane.near = Some(near_chunk());
+        let told: u64 = (0..100).map(|_| lane.due(92)).sum();
+        assert_eq!(told % 92, 0);
+        assert!(told >= 9_200 - COUNT_TOGETHER);
+        assert_eq!(told + lane.uncounted, 9_200);
+    }
+
+    /// `cargo test --release -p xiaohu-gpu --lib -- --ignored --nocapture bench_lane_near`
+    #[test]
+    #[ignore = "a measurement"]
+    fn bench_lane_near() {
+        use std::time::Instant;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualAlloc, VirtualFree,
+        };
+        const LANES: usize = 8;
+        const EACH: usize = 92;
+        const N: usize = 200_000;
+        static SHARED: AlignedSeq = AlignedSeq(AtomicU64::new(0));
+        // SAFETY: memory of this test's own, freed below.
+        let wc = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                LANES * TLS_CHUNK_BYTES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE | PAGE_WRITECOMBINE,
+            )
+        } as usize;
+        assert_ne!(wc, 0);
+        let run = |gather: bool| {
+            let t0 = Instant::now();
+            std::thread::scope(|s| {
+                for lane in 0..LANES {
+                    s.spawn(move || {
+                        let title = vec![lane as u8; 1 << 20];
+                        let chunk = (wc + lane * TLS_CHUNK_BYTES) as *mut u8;
+                        let mut near = near_chunk();
+                        let (mut used, mut told) = (0, 0u64);
+                        for i in 0..N {
+                            if used + EACH > TLS_CHUNK_BYTES {
+                                if gather {
+                                    // SAFETY: both are of a chunk's size.
+                                    unsafe { std::ptr::copy_nonoverlapping(near.as_ptr(), chunk, used) };
+                                }
+                                used = 0;
+                            }
+                            SHARED.0.fetch_add(1, Ordering::AcqRel);
+                            let from = title[i * 256 % (title.len() - EACH)..].as_ptr();
+                            let to = if gather { near.as_mut_ptr() } else { chunk };
+                            // SAFETY: `used + EACH` lies in both.
+                            take(from as usize, unsafe { to.add(used) }, EACH);
+                            used += EACH;
+                            told += EACH as u64;
+                            if !gather || told >= COUNT_TOGETHER {
+                                SHARED.0.fetch_add(std::mem::take(&mut told), Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            t0.elapsed().as_nanos() as f64 / N as f64
+        };
+        for _ in 0..3 {
+            let (each, together) = (run(false), run(true));
+            eprintln!("bench_lane_near: {LANES} threads, {EACH} bytes: {each:.1} ns an announcement, gathered {together:.1} ns");
+        }
+        // SAFETY: allocated above.
+        unsafe { VirtualFree(wc as *mut _, 0, MEM_RELEASE) };
+    }
+
     #[test]
     fn lane_handover_later_bytes_have_the_later_place() {
         // While this thread reads its bytes, another announces the same ones.
@@ -876,6 +1095,115 @@ mod tests {
         assert!(mine < other, "bytes read before the other's go over them");
         let mine = stamped(false, || other = next_seq());
         assert!(mine > other, "the old order");
+    }
+
+    #[test]
+    fn lane_order_a_lane_is_marked_before_its_bytes_are_read() {
+        let lane = ThreadLane::new();
+        let g = lane.lock();
+        let seq = place(&lane, || {
+            assert!(lane.dirty.load(Ordering::Acquire), "a drain passes over the lane while its bytes are read");
+        });
+        assert!(seq < next_seq());
+        lane.clear_dirty();
+        drop(g);
+    }
+
+    /// Two threads announce the same bytes while a submission drains: the
+    /// first into a lane the drain has passed, the second into one it has yet
+    /// to look at. The places of the two, and the order in which the
+    /// submission and the next one send them.
+    fn sent_in_two_submissions(with_cut: bool) -> ((u64, u64), Vec<u64>) {
+        const SAME: u64 = 0x5000;
+        let announce = |lane: &ThreadLane| {
+            let mut g = lane.lock();
+            let seq = place(lane, || ());
+            g.entries.push(Queued { buffer: None, offset: 0, arena: Some(0), at: SAME, len: 92, pieces: 0, seq });
+            seq
+        };
+        let lanes = [Arc::new(ThreadLane::new()), lane_with(1), Arc::new(ThreadLane::new())];
+        let mut order = Vec::new();
+        let mut feed: Vec<Queued> = Vec::new();
+        let mut places = None;
+        for _ in 0..2 {
+            let cut = next_seq();
+            drain_lanes(&lanes, false, true, |d| {
+                // The drain is at the lane in the middle.
+                if places.is_none() {
+                    places = Some((announce(&lanes[0]), announce(&lanes[2])));
+                }
+                feed.extend(d.entries);
+            });
+            let later = if with_cut { hold_back(&mut feed, cut) } else { Vec::new() };
+            feed.sort_unstable_by_key(|q| q.seq);
+            order.extend(feed.iter().filter(|q| q.at == SAME).map(|q| q.seq));
+            feed = later;
+        }
+        assert!(feed.is_empty(), "the second submission takes what the first left");
+        (places.unwrap(), order)
+    }
+
+    #[test]
+    fn lane_order_older_bytes_do_not_go_up_after_newer_ones() {
+        let ((first, second), sent) = sent_in_two_submissions(true);
+        assert_eq!(sent, [first, second]);
+        // Without the cut the older bytes go last, and stay.
+        let ((first, second), sent) = sent_in_two_submissions(false);
+        assert_eq!(sent, [second, first]);
+    }
+
+    /// The claim the cut stands on: an announcement that has returned before a
+    /// submission begins to take is in what that submission takes. (A record
+    /// held back past the lists that read it hangs the card.) Four threads
+    /// announce into their lanes without a pause while one takes.
+    #[test]
+    fn lane_order_nothing_promised_is_held_back() {
+        const THREADS: usize = 4;
+        const EACH: u64 = 20_000;
+        let lanes: Vec<Arc<ThreadLane>> = (0..THREADS).map(|_| Arc::new(ThreadLane::new())).collect();
+        // How many announcements of each thread have returned.
+        let returned = [const { AtomicU64::new(0) }; THREADS];
+        std::thread::scope(|s| {
+            for (t, (lane, returned)) in lanes.iter().zip(&returned).enumerate() {
+                s.spawn(move || {
+                    for n in 1..=EACH {
+                        let mut g = lane.lock();
+                        let seq = place(lane, || ());
+                        // `at` names the thread, `len` its announcement.
+                        let at = t as u64;
+                        g.entries.push(Queued { buffer: None, offset: 0, arena: Some(0), at, len: n, pieces: 0, seq });
+                        drop(g);
+                        returned.store(n, Ordering::Release);
+                    }
+                });
+            }
+            let mut feed: Vec<Queued> = Vec::new();
+            let mut sent = [0u64; THREADS];
+            while sent.iter().any(|&n| n < EACH) {
+                let promised = returned.each_ref().map(|n| n.load(Ordering::Acquire));
+                let cut = next_seq();
+                drain_lanes(&lanes, false, true, |d| feed.extend(d.entries));
+                let later = hold_back(&mut feed, cut);
+                feed.sort_unstable_by_key(|q| q.seq);
+                for q in &feed {
+                    let thread = q.at as usize;
+                    assert_eq!(q.len, sent[thread] + 1, "each once, in the order announced");
+                    sent[thread] = q.len;
+                }
+                assert!(sent.iter().zip(promised).all(|(&sent, promised)| sent >= promised), "a promised copy was held back");
+                feed = later;
+            }
+        });
+    }
+
+    #[test]
+    fn lane_order_copies_before_the_cut_all_go() {
+        let entry = |seq: u64| Queued { buffer: None, offset: 0, arena: Some(0), at: seq * 92, len: 92, pieces: 1, seq };
+        let mut queued: Vec<Queued> = [3, 1, 7, 4, 9].into_iter().map(entry).collect();
+        let later = hold_back(&mut queued, 5);
+        assert_eq!(queued.iter().map(|q| q.seq).collect::<Vec<_>>(), [3, 1, 4]);
+        assert_eq!(later.iter().map(|q| q.seq).collect::<Vec<_>>(), [7, 9]);
+        assert!(hold_back(&mut queued, 5).is_empty() && queued.len() == 3);
     }
 
     #[test]

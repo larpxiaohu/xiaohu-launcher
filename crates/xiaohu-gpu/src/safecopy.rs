@@ -762,8 +762,16 @@ unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    let small = crate::perf_flags::safecopy_small();
     // SAFETY: as this function's.
-    unsafe { read_in_place_with(crate::perf_flags::safecopy_small(), dst, src, len) }
+    if unsafe { read_in_place_with(small, dst, src, len) } {
+        return true;
+    }
+    // The handler above ends the copy at any fault, also at one in title
+    // memory that only waits for its first touch (`crate::ontouch`): made
+    // again once that is committed.
+    // SAFETY: as this function's.
+    crate::ontouch::make_again(src as usize, len) && unsafe { read_in_place_with(small, dst, src, len) }
 }
 
 /// [`read_in_place`] with the SSE2 leaf routine for `<= SMALL_COPY_MAX`
@@ -1069,12 +1077,32 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+/// [`copy_rows_once`], made again after a fault in title memory that waited
+/// for its first touch (as [`read_in_place`]).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn copy_rows_raw(
+    src: *const u8,
+    dst: *mut u8,
+    row_bytes: usize,
+    src_pitch: usize,
+    dst_pitch: usize,
+    rows: usize,
+) -> bool {
+    // SAFETY: as this function's.
+    let once = || unsafe { copy_rows_once(src, dst, row_bytes, src_pitch, dst_pitch, rows) };
+    once() || {
+        let span = src_pitch.saturating_mul(rows.saturating_sub(1)).saturating_add(row_bytes);
+        crate::ontouch::make_again(src as usize, span) && once()
+    }
+}
+
 /// Copies `rows` strided rows of `row_bytes` from `src` (stride `src_pitch`)
 /// into `dst` (stride `dst_pitch`) with a single VEH install + SIMD dispatch
 /// across the whole plane. Returns `false` if any row faults.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn copy_rows_raw(
+unsafe fn copy_rows_once(
     src: *const u8,
     dst: *mut u8,
     row_bytes: usize,

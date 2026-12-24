@@ -1681,6 +1681,13 @@ pub(crate) fn wide_behind() {
 /// run by a caller.
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// How long submissions stood for the kept threads behind their own jobs, in
+/// microseconds: since the start, or in a diagnostics build since the last
+/// frame-rate line (for `crate::long_frames`).
+pub(crate) fn helpers_waited_us() -> u64 {
+    WIDE_POOL[2].load(Ordering::Relaxed)
+}
+
 /// [`WIDE_POOL`], taken.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wide_stats() -> [u64; 7] {
@@ -2874,9 +2881,10 @@ fn windows_held(windows: impl Iterator<Item = (usize, u64, usize, u32)>) -> [u64
 /// Every build's memory line, once a minute and at the first report: the
 /// process's memory beside what of the layer's grows with the time played
 /// and what keeps it (a run whose memory grows for hours says here which of
-/// these grew with it). Dispatched onto the background `xiaohu-memory-report`
-/// thread so neither the working-set walk nor the disk/owner queries run on
-/// the presenting thread.
+/// these grew with it). On the presenting thread, so nothing in it may wait
+/// for a lock that is held for long; with `XIAOHU_MEM_DIAG=1` on the background
+/// `xiaohu-memory-report` thread, which then also walks the working set and
+/// asks for the disk's and the owners' figures.
 pub(crate) fn memory_line() {
     crate::indirect_prof::report();
     const EVERY_MS: u64 = 60_000;
@@ -2907,7 +2915,7 @@ fn emit_memory_line(with_memdiag: bool) {
     let proc_mem = crate::host::process_memory();
     tracing::info!(
         "memory: process {}; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}; free memory {} MB",
         crate::host::resident_field(proc_mem.private_resident),
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -2916,6 +2924,7 @@ fn emit_memory_line(with_memdiag: bool) {
         started.saturating_sub(finished),
         waiting,
         crate::host::commit_fields(proc_mem.private_commit, crate::host::system_commit()),
+        crate::alloc_bg::free_ram().map_or_else(|| "?".into(), |b| (b >> 20).to_string()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -7064,10 +7073,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                 return;
             }
             Err(want) => {
-                match unlock_for_upload_alloc(shadow, sends, made.take(), || want.make()) {
+                match unlock_for_upload_alloc(shadow, sends, made.take(), || want.make_or_owe()) {
                     Some(m) => made = Some(m),
                     None => {
-                        no_upload(shadow);
+                        owe_upload(shadow);
                         return;
                     }
                 }
@@ -7110,6 +7119,134 @@ fn no_upload(shadow: &Shadow) {
             "taken buffer: its bytes could not go up to its copy, no upload buffer"
         );
     }
+}
+
+/// Copies whose bytes found no upload memory. A close's upload is made once:
+/// given up, the copy keeps what it held until the title happens to write the
+/// object again. So the next submission makes it anew ([`owned_sends`]), with
+/// the bytes as they are then, and so on until there is memory.
+struct Owed<T> {
+    any: AtomicBool,
+    copies: Mutex<Vec<std::sync::Weak<T>>>,
+}
+
+static OWED: Owed<Shadow> = Owed::new();
+/// What was still owed when a submission took the uploads ([`owned_sends`]): it
+/// goes through the reserve behind them ([`pay_from_reserve`]).
+static DUE: Owed<Shadow> = Owed::new();
+
+impl<T> Owed<T> {
+    const fn new() -> Self {
+        Self { any: AtomicBool::new(false), copies: Mutex::new(Vec::new()) }
+    }
+
+    fn is_any(&self) -> bool {
+        self.any.load(Ordering::Acquire)
+    }
+
+    /// Keeps `copy` (once), without keeping it alive.
+    fn add(&self, copy: &Arc<T>) {
+        let copy = Arc::downgrade(copy);
+        let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+        if !copies.iter().any(|c| c.ptr_eq(&copy)) {
+            copies.push(copy);
+        }
+        self.any.store(true, Ordering::Release);
+    }
+
+    /// What is kept and still there, no longer kept here.
+    fn take_all(&self) -> Vec<Arc<T>> {
+        let copies = {
+            let mut copies = self.copies.lock().unwrap_or_else(|e| e.into_inner());
+            self.any.store(false, Ordering::Release);
+            std::mem::take(&mut *copies)
+        };
+        copies.iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
+
+    /// Hands what is kept and still there to `upload`, with no lock held, the
+    /// smallest first (`len`). What is refused again comes back by
+    /// [`Owed::add`], and with it all that are left, unasked: each ask is an
+    /// allocation the host refuses, made under the submission lock.
+    fn pay(&self, len: impl Fn(&T) -> u64, mut upload: impl FnMut(&Arc<T>)) {
+        if !self.is_any() {
+            return;
+        }
+        let mut due = self.take_all();
+        due.sort_by_key(|copy| len(copy));
+        for copy in &due {
+            if self.is_any() {
+                self.add(copy);
+            } else {
+                upload(copy);
+            }
+        }
+    }
+}
+
+/// No upload memory for the copy `shadow` now ([`no_upload`]): it is owed. Not
+/// a readback object's, which the card writes as well: a submission later, the
+/// title's bytes could go over newer ones of the card.
+fn owe_upload(shadow: &Arc<Shadow>) {
+    no_upload(shadow);
+    if shadow.readback.is_none() {
+        OWED.add(shadow);
+    }
+}
+
+/// Whether uploads are owed now, those due included.
+pub(crate) fn owes() -> bool {
+    OWED.is_any() || DUE.is_any()
+}
+
+/// Whether [`pay_from_reserve`] has something to send.
+pub(crate) fn is_due() -> bool {
+    DUE.is_any()
+}
+
+/// Sends what is due through the reserve (`crate::upload_reserve`), under the
+/// submission lock and behind the uploads the submission took. The copies
+/// written, for the caller to retire. `upload_ready` stays false: the next close
+/// sends the whole object, as after any upload that was refused.
+pub(crate) fn pay_from_reserve(rounds: &mut crate::upload_reserve::Rounds<'_>) -> Vec<Arc<Shadow>> {
+    let due = DUE.take_all();
+    for shadow in &due {
+        let class = if shadow.uploaded() { crate::host::CopyClass::Object } else { crate::host::CopyClass::Taken };
+        let mut at = 0;
+        while at < shadow.len {
+            let room = rounds.room((shadow.len - at) as usize);
+            // SAFETY: the reserve's memory, `room.len` bytes.
+            let into = unsafe { std::slice::from_raw_parts_mut(room.data, room.len) };
+            if !crate::host::read_title((shadow.start + at) as *const u8, into) {
+                into.fill(0);
+            }
+            rounds.push(crate::host::CopyUp {
+                class,
+                to: shadow.buffer.clone(),
+                from: room.buffer,
+                offset: room.offset,
+                at,
+                len: room.len as u64,
+            });
+            at += room.len as u64;
+        }
+        // (The check hashes what went up.)
+        #[cfg(feature = "diagnostics")]
+        if let Some(object) = &shadow.uploaded {
+            let mut beside = vec![0u8; shadow.len as usize];
+            if crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                crate::bufobj::sent(object, crate::bufobj::Sent::Close, &beside);
+            }
+        }
+    }
+    due
+}
+
+/// Makes the uploads owed anew; whether some of them still found no upload
+/// memory.
+pub(crate) fn pay_owed() -> bool {
+    OWED.pay(|shadow| shadow.len, |shadow| owned_upload(shadow, Upload::Written, None));
+    OWED.is_any()
 }
 
 /// Byte range `(zero_at, zero_len)` of a copy that must be zero-filled on the
@@ -7235,13 +7372,13 @@ fn owned_zero_held(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Ar
         OWNED_WAITING.store(true, Ordering::Release);
     }
     drop(sends);
-    no_upload(shadow);
+    owe_upload(shadow);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
 /// submission ([`owned_sends`]).
 pub(crate) fn owned_sends_waiting() -> bool {
-    OWNED_WAITING.load(Ordering::Acquire)
+    OWNED_WAITING.load(Ordering::Acquire) || OWED.is_any()
 }
 
 /// Within an uninterrupted run of full-buffer uploads to one destination, only
@@ -7266,6 +7403,14 @@ fn keep_latest_upload<T, K: Eq>(sends: &mut Vec<T>, key: impl Fn(&T) -> Option<K
 /// arenas they were cut from are used again once that submission has
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> TakenOwnedSends {
+    // Refused again: through the reserve, behind the uploads taken below. What
+    // is refused after this is the next submission's: an older upload of the
+    // same copy may then be waiting for that one.
+    if pay_owed() && crate::upload_reserve::is_ready() {
+        for copy in OWED.take_all() {
+            DUE.add(&copy);
+        }
+    }
     let mut slot_wait = [(0usize, 0u64); crate::staging::IN_FLIGHT_SLOTS];
     let fast = owned_upload_fast();
     let fresh = if fast {
@@ -8423,7 +8568,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
             match sends {
                 FirstSend::Upload(sends, piece) => owned_upload_held(sends, piece, &copy, Upload::First),
                 FirstSend::ZeroOnly(sends) => owned_zero_held(sends, &copy),
-                FirstSend::None if first => no_upload(&copy),
+                FirstSend::None if first => owe_upload(&copy),
                 FirstSend::None => {}
             }
             if let Some(old) = old {
@@ -8898,6 +9043,58 @@ mod tests {
             assert_eq!(staged, title);
             assert_eq!(close(), Some((4, 8)));
         }
+    }
+
+    #[test]
+    fn owed_uploads_are_made_again_until_there_is_memory() {
+        let owed: Owed<u64> = Owed::new();
+        let len = |copy: &u64| *copy;
+        let (large, small, gone) = (Arc::new(9u64), Arc::new(1u64), Arc::new(2u64));
+        owed.pay(len, |_| panic!("nothing is owed"));
+        for copy in [&large, &small, &gone, &large] {
+            owed.add(copy);
+        }
+        drop(gone);
+        // Refused once more: owed once more, and the larger one is not asked for.
+        // A copy let go meanwhile is not owed any longer.
+        let mut asked = Vec::new();
+        owed.pay(len, |copy| {
+            asked.push(**copy);
+            owed.add(copy);
+        });
+        assert_eq!(asked, [1]);
+        assert!(owed.is_any());
+        owed.pay(len, |copy| asked.push(**copy));
+        assert_eq!(asked, [1, 1, 9]);
+        assert!(!owed.is_any());
+        assert_eq!(Arc::weak_count(&large) + Arc::weak_count(&small), 0, "nothing keeps them");
+    }
+
+    #[test]
+    fn a_due_copy_goes_through_the_reserve_whole() {
+        use crate::host::pix_test_support::mock_resource;
+
+        let title: Vec<u8> = (0..=255u8).cycle().take(700).collect();
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, title.as_ptr() as u64, 700));
+        DUE.add(&copy);
+        assert!(owes() && is_due());
+        let mut memory = vec![0u8; 256];
+        let data = memory.as_mut_ptr();
+        let mut card = vec![0u8; 700];
+        let mut send = |copies: Vec<crate::host::CopyUp>| {
+            for c in copies {
+                // SAFETY: the reserve's memory, `c.len` bytes from `c.offset`.
+                let up = unsafe { std::slice::from_raw_parts(data.add(c.offset as usize), c.len as usize) };
+                card[c.at as usize..(c.at + c.len) as usize].copy_from_slice(up);
+            }
+        };
+        let mut rounds = crate::upload_reserve::Rounds::new(mock_resource(), data, 256, &mut send);
+        let written = pay_from_reserve(&mut rounds);
+        rounds.flush();
+        drop(rounds);
+        assert!(written.len() == 1 && Arc::ptr_eq(&written[0], &copy));
+        assert_eq!(card, title);
+        assert!(!is_due());
     }
 
     #[test]

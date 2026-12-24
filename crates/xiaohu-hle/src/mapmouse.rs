@@ -16,7 +16,11 @@
 //! - the wheel zooms around the cursor (`XIAOHU_MAP_WHEEL_INVERT=1` turns
 //!   it around); in an interior, wheel down leaves the interior view;
 //! - a middle click presses X, a right click B (back), the side buttons LB
-//!   and RB.
+//!   and RB;
+//! - when the title pans to a marker of its own choice (a mission picked in
+//!   the list), its cursor goes back to the title until the mouse moves: the
+//!   marker ends up in the middle, and its description stays only while the
+//!   title's cursor is on it.
 //!
 //! `XIAOHU_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
 //! cursor shows, moving the mouse does nothing on the map, the map is moved
@@ -96,6 +100,9 @@ const MAX_MAP_DRAG_SENS: f32 = 50.0;
 const MAP_DRAG_THRESHOLD_SQ: i64 = 16;
 /// Client-pixel motion squared needed for mouse to claim the map pointer.
 const MAP_CURSOR_ACTIVATE_SQ: i64 = 4;
+/// The same while the title shows a marker of its own: a hand resting on the
+/// mouse does not take the cursor off it.
+const MAP_CURSOR_RETAKE_SQ: i64 = 64;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -183,6 +190,13 @@ static CLICK_EDGES: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MAP_CLICK
 static WHEEL_NOTCHES: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MAP_WHEEL_NOTCHES"], "1"));
 static PRESERVE_SELECTION: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MAP_PRESERVE_SELECTION"], "1"));
 static PAD_RESET_PENDING: AtomicBool = AtomicBool::new(false);
+static FOCUS_HANDOVER: LazyLock<bool> =
+    LazyLock::new(|| !var_is(&["XIAOHU_MAP_FOCUS_HANDOVER"], "0"));
+/// The marker of the title's own pan under way, once seen (0: no such pan).
+static FOCUS_PAN_SEEN: AtomicU32 = AtomicU32::new(0);
+/// The title got its cursor back for such a pan, and the mouse has not moved since.
+static TITLE_SHOWS_MARKER: AtomicBool = AtomicBool::new(false);
+static LOGGED_HANDOVER: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -413,6 +427,8 @@ fn discard_map_inputs() {
     *drag = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
     CURSOR_ACTIVE.store(false, Ordering::Release);
+    FOCUS_PAN_SEEN.store(0, Ordering::Relaxed);
+    TITLE_SHOWS_MARKER.store(false, Ordering::Relaxed);
     EDGE_POSITION.store(NO_EDGE, Ordering::Release);
     // Release pairs with active_input_generation and map_cam_returned: a new generation cannot see
     // the old activity, cursor ownership, or stale getter calls.
@@ -634,6 +650,32 @@ unsafe fn cancel_map_pan_lerp(map_cam: u64) {
     }
 }
 
+/// The marker the title is easing the map toward, 0 for none. While it eases,
+/// the title counts that marker as under its cursor wherever the cursor is;
+/// afterwards only if the cursor is on it, which is the middle of the screen.
+///
+/// # Safety
+/// `map_cam` is a live `MapCam*` on the map's thread.
+unsafe fn focus_pan_target(map_cam: u64) -> u32 {
+    // SAFETY: the caller's.
+    unsafe {
+        if ((map_cam + 0x350) as *const u32).read_unaligned() == 0 {
+            0
+        } else {
+            ((map_cam + 0x478) as *const u32).read_unaligned()
+        }
+    }
+}
+
+/// Whether a pan to `target` has just begun. While `busy` (a button is held or
+/// a click on its way to the title) it is left for the next look.
+fn focus_pan_began(seen: &AtomicU32, target: u32, busy: bool) -> bool {
+    if target != 0 && busy {
+        return false;
+    }
+    seen.swap(target, Ordering::Relaxed) != target && target != 0
+}
+
 /// Tells the map it was panned or zoomed (its idle timer, the "panned" flag).
 unsafe fn notify_map_pan_or_zoom(base: usize, handler: u64) {
     if !HELPERS_OK.load(Ordering::Relaxed) {
@@ -717,6 +759,23 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
+    // A drag or a turn of the wheel ends the title's pan below.
+    if drag_step.is_none() && wheel_delta == 0 && *FOCUS_HANDOVER {
+        // SAFETY: as above.
+        let target = unsafe { focus_pan_target(rax) };
+        // Under UI, so that a click cannot land between the look and the handover.
+        let ui = lock(&UI);
+        if focus_pan_began(&FOCUS_PAN_SEEN, target, ui.busy())
+            && CURSOR_ACTIVE.swap(false, Ordering::AcqRel)
+        {
+            TITLE_SHOWS_MARKER.store(true, Ordering::Relaxed);
+            if !LOGGED_HANDOVER.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "mouse and keyboard: the title shows a marker on the map; its cursor stays there until the mouse moves"
+                );
+            }
+        }
+    }
     let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Acquire);
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
@@ -922,7 +981,18 @@ impl Ui {
         }
     }
 
-    fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
+    /// A button is held, or a click has not reached the title yet.
+    fn busy(&self) -> bool {
+        self.lmb.is_some()
+            || self.mmb.is_some()
+            || !self.pulses.is_empty()
+            || !self.selections.is_empty()
+            || self.pending_clicks != [0; 5]
+    }
+
+    /// Whether the pointer went at least `far_sq` (squared pixels) from where
+    /// it was last noted.
+    fn note_move_xy(&mut self, x: i32, y: i32, far_sq: i64) -> bool {
         match self.last_xy {
             None => {
                 self.last_xy = Some((x, y));
@@ -931,7 +1001,7 @@ impl Ui {
             Some((lx, ly)) => {
                 let dx = i64::from(x) - i64::from(lx);
                 let dy = i64::from(y) - i64::from(ly);
-                if dx * dx + dy * dy >= MAP_CURSOR_ACTIVATE_SQ {
+                if dx * dx + dy * dy >= far_sq {
                     self.last_xy = Some((x, y));
                     true
                 } else {
@@ -967,6 +1037,7 @@ impl Ui {
             self.on_map = on_map;
             if on_map {
                 CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+                TITLE_SHOWS_MARKER.store(false, Ordering::Relaxed);
             }
         }
         on_map
@@ -1088,8 +1159,11 @@ fn active_ui(mut ui: MutexGuard<'static, Ui>, generation: u64) -> Option<MutexGu
     let down = |vk: i32| unsafe {
         windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0
     };
-    let left = down(0x01);
-    let right = down(0x02);
+    // As the window's messages name them, which these are to swallow.
+    let (left, right) = crate::modules::gameinput::mouse::as_meant(
+        (down(0x01), down(0x02)),
+        crate::modules::gameinput::mouse::mouse_buttons_swapped(),
+    );
     let middle = down(0x04);
     ui = lock(&UI);
     if generation != INPUT_GENERATION.load(Ordering::Relaxed) || !is_map_active() {
@@ -1216,10 +1290,16 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
                 return false;
             };
             let already_active = CURSOR_ACTIVE.load(Ordering::Relaxed);
-            let moved_enough = ui.note_move_xy(x, y);
+            let far_sq = if TITLE_SHOWS_MARKER.load(Ordering::Relaxed) {
+                MAP_CURSOR_RETAKE_SQ
+            } else {
+                MAP_CURSOR_ACTIVATE_SQ
+            };
+            let moved_enough = ui.note_move_xy(x, y, far_sq);
             if !already_active && !moved_enough && ui.lmb.is_none() && ui.mmb.is_none() {
                 return false;
             }
+            TITLE_SHOWS_MARKER.store(false, Ordering::Relaxed);
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             ui.move_cursor(norm, &CURSOR_ACTIVE);
@@ -1235,6 +1315,7 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             ui.selected_at = None;
+            TITLE_SHOWS_MARKER.store(false, Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Release);
             let held = Some(Held {
                 origin: (x, y),
@@ -1294,6 +1375,7 @@ pub(crate) fn on_message(generation: u64, hwnd: HWND, message: u32, wparam: usiz
             let wheel_only = *MODE == MapMouse::Wheel;
             if !wheel_only {
                 ui.selected_at = None;
+                TITLE_SHOWS_MARKER.store(false, Ordering::Relaxed);
                 CURSOR_ACTIVE.store(true, Ordering::Release);
             }
             if ZOOM_OK.load(Ordering::Relaxed) && !wheel_only {
@@ -1426,6 +1508,7 @@ pub unsafe fn install(base: usize) {
     LazyLock::force(&CLICK_EDGES);
     LazyLock::force(&WHEEL_NOTCHES);
     LazyLock::force(&PRESERVE_SELECTION);
+    LazyLock::force(&FOCUS_HANDOVER);
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
         || !bytes_match(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE)
         || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
@@ -2062,6 +2145,53 @@ mod tests {
         ready
     }
 
+    #[test]
+    fn a_pan_is_taken_up_once_and_not_during_a_click() {
+        let seen = AtomicU32::new(0);
+        assert!(!focus_pan_began(&seen, 0, false));
+        assert!(!focus_pan_began(&seen, 7, true), "a click is on its way");
+        assert!(focus_pan_began(&seen, 7, false), "taken up right after it");
+        assert!(!focus_pan_began(&seen, 7, false), "the same pan");
+        assert!(focus_pan_began(&seen, 8, false), "on to another marker");
+        assert!(!focus_pan_began(&seen, 0, true), "over");
+        assert!(focus_pan_began(&seen, 8, false), "the same marker again");
+    }
+
+    /// The title eases the map to a marker: it must find its own cursor in the
+    /// middle, not one held at a resting mouse. Without the handover the
+    /// marker's description closes as the pan ends.
+    #[test]
+    fn the_titles_pan_to_a_marker_gets_its_cursor_back() {
+        with_bound_map(|_, regs, _| {
+            let mut ready = ready_interior_camera();
+            ready.0[0x350] = 0;
+            ready.0[0x478] = 0;
+            let camera = ready.0.as_mut_ptr() as u64;
+            let frame = |pan: u8, regs: &mut Regs| {
+                // SAFETY: `ready` outlives the closure; both fields are inside it.
+                unsafe {
+                    ((camera + 0x350) as *mut u8).write(u8::from(pan != 0));
+                    ((camera + 0x478) as *mut u8).write(pan);
+                    map_update_entered(regs);
+                    getter_returns(regs, camera);
+                }
+            };
+            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            frame(0, regs);
+            assert!(CURSOR_ACTIVE.load(Ordering::Relaxed), "no pan: the mouse keeps it");
+            frame(7, regs);
+            assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed), "the title's marker, its cursor");
+            assert!(TITLE_SHOWS_MARKER.load(Ordering::Relaxed));
+            // The mouse moves during the same pan: it has the cursor and keeps it.
+            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            frame(7, regs);
+            assert!(CURSOR_ACTIVE.load(Ordering::Relaxed));
+            frame(0, regs);
+            frame(7, regs);
+            assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed), "a new pan");
+        });
+    }
+
     fn queue_left_click(generation: u64) {
         // Clear any opening `swallow_lmb` from a physically held host LMB before the click.
         assert!(on_message(generation, std::ptr::null_mut(), wm::WM_LBUTTONUP, 0, 0));
@@ -2570,16 +2700,20 @@ mod tests {
     #[test]
     fn map_cursor_ignores_stationary_motion_and_handles_coordinate_extremes() {
         let mut ui = Ui::new();
-        assert!(!ui.note_move_xy(500, 300));
-        assert!(!ui.note_move_xy(500, 300));
-        assert!(!ui.note_move_xy(501, 300));
-        assert!(ui.note_move_xy(502, 300));
+        assert!(!ui.note_move_xy(500, 300, MAP_CURSOR_ACTIVATE_SQ));
+        assert!(!ui.note_move_xy(500, 300, MAP_CURSOR_ACTIVATE_SQ));
+        assert!(!ui.note_move_xy(501, 300, MAP_CURSOR_ACTIVATE_SQ));
+        assert!(ui.note_move_xy(502, 300, MAP_CURSOR_ACTIVATE_SQ));
+        // Farther while the title shows a marker, and slow travel adds up.
+        assert!(!ui.note_move_xy(506, 300, MAP_CURSOR_RETAKE_SQ));
+        assert!(!ui.note_move_xy(509, 300, MAP_CURSOR_RETAKE_SQ));
+        assert!(ui.note_move_xy(510, 300, MAP_CURSOR_RETAKE_SQ));
 
         // LPARAM coordinates are signed 16-bit values. Their maximum delta
         // exceeds i16 and would overflow an i32 square at the old code path.
         let mut extremes = Ui::new();
-        assert!(!extremes.note_move_xy(i16::MIN.into(), i16::MIN.into()));
-        assert!(extremes.note_move_xy(i16::MAX.into(), i16::MAX.into()));
+        assert!(!extremes.note_move_xy(i16::MIN.into(), i16::MIN.into(), MAP_CURSOR_ACTIVATE_SQ));
+        assert!(extremes.note_move_xy(i16::MAX.into(), i16::MAX.into(), MAP_CURSOR_ACTIVATE_SQ));
     }
 
     #[test]

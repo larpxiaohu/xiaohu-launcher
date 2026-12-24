@@ -602,7 +602,7 @@ fn make_folder(under: &Path) -> std::io::Result<PathBuf> {
 
 /// Starts a recording. Err: why not, for the menu.
 pub fn start() -> Result<(), String> {
-    if !xiaohu_shader::emit::hw_rt() {
+    if !crate::refl_calm::may_run() {
         return Err("Nothing to record: ray tracing is off.".to_owned());
     }
     let Some(under) = folder() else { return Err("No folder to record into.".to_owned()) };

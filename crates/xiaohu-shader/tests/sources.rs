@@ -211,6 +211,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
+        // (A cap on loops only: a program with one has `counted.rs` in its key.)
+        ("emit/lower.rs", "self.loop_caps.extend(walks.map(|h| (h, super::counted::MASK_WORDS)));"),
         ("emit/lower.rs", "self.emit_ray_query(b)?;"),
         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
         ("emit/lower.rs", "return self.emit_rq_attr_load(b, i).map_err(|w| unsupported(offset, w));"),
@@ -341,7 +343,13 @@ fn core_reaches_scoped_only_at_known_sites() {
     );
     assert_eq!(
         extract_exports("emit/counted.rs"),
-        vec!["struct Counted<'a>", "fn new", "fn passes"]
+        vec![
+            "const MASK_WORDS: u32 = 32;",
+            "struct Counted<'a>",
+            "fn new",
+            "fn walks_masked_words",
+            "fn passes",
+        ]
     );
 }
 

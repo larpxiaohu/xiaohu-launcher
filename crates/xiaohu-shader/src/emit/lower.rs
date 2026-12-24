@@ -146,6 +146,57 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
 }
 
+/// The element of `outputs` that a pixel program's export to `mrt<n>` writes; `exported`: every
+/// color target the program exports to.
+///
+/// The console numbers the exports by the targets the program writes, not by the targets'
+/// own numbers: the n-th export goes to the n-th target of `CB_SHADER_MASK` (stage data
+/// E+0x13c) that has a channel. The two differ only where the signature leaves targets out.
+/// `PS_DecorationBlend_1010` (280967ad158cee0b, one of the programs that lay make-up, tattoos
+/// and dirt over a character's textures) declares targets 0, 2 and 4, its mask is 0xf0f0f, and
+/// its code exports mrt0, mrt1 and mrt2. Of the title's 7,278 pixel programs with a color
+/// target, 221 leave targets out, all of them such programs, and in all of them the mask
+/// names the signature's targets and the exports count up from 0. Taken by the target's own
+/// number, target 2 got what belongs to target 4, and target 4 was never written.
+///
+/// So where the exports are exactly `0..` the number of targets, they go to the targets in
+/// order. For a signature without gaps that is the target's own number.
+fn color_output(outputs: &[SigElement], exported: impl Iterator<Item = u8>, n: u8) -> Option<usize> {
+    let of_row = |row: u32| outputs.iter().position(|o| o.kind == 16 && o.row == Some(row));
+    if super::sparse_targets() {
+        let slots = exported.fold(0u32, |slots, n| slots | 1 << n);
+        let rows: Vec<u32> = (0..8).filter(|&row| of_row(row).is_some()).collect();
+        if slots == (1 << rows.len()) - 1 {
+            return rows.get(usize::from(n)).and_then(|&row| of_row(row));
+        }
+    }
+    of_row(u32::from(n))
+}
+
+/// What channel `ch` of a color target takes from an export of `values`; `cols`: how many
+/// channels the target's output has in the signature.
+///
+/// A program may declare a channel and never give it a value. The export code for a 32-bit
+/// format, which is the one taken here ([`crate::native::NativeProgram::patched_code`]), then
+/// leaves the channel out. The title's own code for every 16-bit format, which is what an
+/// 8-bit target gets on the console, packs the channels in pairs and gives the missing one of
+/// a pair the value of the other: `v_cvt_pkrtz_f16_f32 v5, v9, v9` where the 32-bit form is
+/// `exp mrt1 v15, v14, v9` (19e772d858b4a688, PS_PropFoliageDeferredTo_GBuffer). So it is in
+/// all 1,297 export patches of the title that lack one, in all five 16-bit forms. An output
+/// that is declared and not written is undefined on the host. It changes 70 programs, all
+/// of them foliage and standard materials whose second target (R8G8B8A8_UNORM, write mask
+/// 0xf) has no alpha of its own. The title does not use that alpha: its fixup pass for these
+/// materials (565cc0b38920b229, CS_2GBufFixupAndClearTemp, and its three variants) loads only
+/// the first three channels and writes the target anew, so this is for a defined value, not
+/// for the picture.
+fn color_channel(values: &[Option<Value>; 4], cols: u8, ch: u8) -> Option<Value> {
+    let given = values[usize::from(ch)];
+    if given.is_some() || ch & 1 == 0 || ch >= cols || !super::paired_channels() {
+        return given;
+    }
+    values[usize::from(ch - 1)]
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
@@ -4693,6 +4744,8 @@ pub(super) fn prefer_local_waves(p: &Program, st: &Structured, res: &Resources) 
 ///   NVIDIA, WARP/software, and Wine).
 /// - [`INTEL_TABLE_ATOMICS`] and [`INTEL_LDS_WAVE_FENCE`]: default ON on native Windows
 ///   Intel cards only.
+/// - [`INTEL_EVERY_THREAD_WAITS`]: default ON on Intel cards, Wine included.
+/// - [`INTEL_MESH_FOLD`]: only where asked for.
 /// On NVIDIA (and any host where all bits are 0), `intel_forms()` is 0 and shader cache
 /// keys and translations are byte-identical to without them.
 /// See [`committed_guard`].
@@ -4701,6 +4754,10 @@ pub const INTEL_COMMITTED_GUARD: u8 = 1;
 pub const INTEL_TABLE_ATOMICS: u8 = 2;
 /// See [`lds_wave_fence_on`].
 pub const INTEL_LDS_WAVE_FENCE: u8 = 4;
+/// See [`every_thread_waits`].
+pub const INTEL_EVERY_THREAD_WAITS: u8 = 8;
+/// See [`intel_mesh_fold`].
+pub const INTEL_MESH_FOLD: u8 = 16;
 
 /// What is asked of a guarded form by its variable: `1`/`true`/`on`/`yes` on whatever
 /// the host, `0`/`false`/`off`/`no` off, unset by the host default.
@@ -4749,6 +4806,47 @@ pub fn parse_committed_guard_for(
 /// `XIAOHU_LDS_WAVE_FENCE=0|1` (alias `VICTORY_LDS_WAVE_FENCE`).
 pub fn lds_wave_fence_on() -> bool {
     intel_forms() & INTEL_LDS_WAVE_FENCE != 0
+}
+
+/// `XIAOHU_INTEL_EVERY_THREAD_WAITS` ([`INTEL_EVERY_THREAD_WAITS`]): in a compute program with
+/// group barriers of its own, the threads that leave early pass the barriers they go around
+/// (`bitcode::Module::every_thread_waits`). D3D12 asks every thread of a group to reach a
+/// barrier that waits; an Arc A770 stood in such a program (`7de0f9db96ddd295`) while the world
+/// loaded, until Windows reset it. The rule is D3D12's and the count the card's, not one
+/// driver's, so it is on for every Intel card, under Wine too; `0|1` decides on any host.
+pub fn every_thread_waits() -> bool {
+    intel_forms() & INTEL_EVERY_THREAD_WAITS != 0
+}
+
+/// `XIAOHU_INTEL_MESH_FOLD=1` ([`INTEL_MESH_FOLD`]): a mesh program of 64 to 128 threads that
+/// never meet, with constant output counts, runs as one group of 32 threads that takes the
+/// others in turn (`shader::Shader::try_fold_mesh_wave32`). Off unless asked for: nearly every
+/// mesh program of the title changes, so a card's mesh pipelines are nearly all compiled again,
+/// and nobody has measured it on an Intel card. `1` counts on any host of 32-lane waves.
+pub fn intel_mesh_fold() -> bool {
+    intel_forms() & INTEL_MESH_FOLD != 0
+}
+
+/// [`INTEL_EVERY_THREAD_WAITS`] and [`INTEL_MESH_FOLD`] as they come out of what is asked of
+/// each, on a card of Intel's or another. 0 on another maker's card where neither is asked for.
+fn intel_group_forms_for(every_thread: Option<bool>, mesh_fold: Option<bool>, intel: bool) -> u8 {
+    let mut forms = 0;
+    if every_thread.unwrap_or(intel) {
+        forms |= INTEL_EVERY_THREAD_WAITS;
+    }
+    if mesh_fold.unwrap_or(false) {
+        forms |= INTEL_MESH_FOLD;
+    }
+    forms
+}
+
+/// The same bits from the switches' text, for the launcher's key before a device is made.
+pub fn parse_intel_group_forms(every_thread: Option<&str>, mesh_fold: Option<&str>, intel: bool) -> u8 {
+    intel_group_forms_for(
+        super::parse_bool_override(every_thread),
+        super::parse_bool_override(mesh_fold),
+        intel,
+    )
 }
 
 /// Sorted 64-bit hashes of the auto-exposure and histogram compute shaders that
@@ -4884,17 +4982,20 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Cached env overrides for `XIAOHU_COMMITTED_GUARD` and `XIAOHU_LDS_WAVE_FENCE`.
+/// Cached env overrides for `XIAOHU_COMMITTED_GUARD`, `XIAOHU_LDS_WAVE_FENCE`,
+/// `XIAOHU_INTEL_EVERY_THREAD_WAITS` and `XIAOHU_INTEL_MESH_FOLD`.
 /// Only the raw env overrides are cached; the active host vendor flags
 /// (`host_is_intel`, `host_is_amd`, `host_on_wine`) are read live on every call so
 /// device-creation vendor resolution always takes effect before shader translation
 /// and cache keying.
-fn intel_forms_asked() -> &'static [Option<bool>; 2] {
-    static ASKED: std::sync::OnceLock<[Option<bool>; 2]> = std::sync::OnceLock::new();
+fn intel_forms_asked() -> &'static [Option<bool>; 4] {
+    static ASKED: std::sync::OnceLock<[Option<bool>; 4]> = std::sync::OnceLock::new();
     ASKED.get_or_init(|| {
         [
             intel_form_asked("XIAOHU_COMMITTED_GUARD", "VICTORY_COMMITTED_GUARD"),
             intel_form_asked("XIAOHU_LDS_WAVE_FENCE", "VICTORY_LDS_WAVE_FENCE"),
+            intel_form_asked("XIAOHU_INTEL_EVERY_THREAD_WAITS", "VICTORY_INTEL_EVERY_THREAD_WAITS"),
+            intel_form_asked("XIAOHU_INTEL_MESH_FOLD", "VICTORY_INTEL_MESH_FOLD"),
         ]
     })
 }
@@ -4902,6 +5003,7 @@ fn intel_forms_asked() -> &'static [Option<bool>; 2] {
 /// The vendor-guarded forms that are on (`INTEL_*` bits):
 /// - `INTEL_COMMITTED_GUARD`: default ON on native Windows Intel and AMD hardware cards.
 /// - `INTEL_LDS_WAVE_FENCE` / `INTEL_TABLE_ATOMICS`: default ON on native Windows Intel only.
+/// - `INTEL_EVERY_THREAD_WAITS`: default ON on Intel; `INTEL_MESH_FOLD`: only where asked for.
 /// Always 0 on NVIDIA unless a form's variable asks for it. Part of the translation cache's
 /// key where it is not 0 (`xiaohu-gpu` `shader_cache`), so NVIDIA keys stay byte-identical.
 /// The variables are read once; the host is asked at each call (it is told when the device
@@ -4932,7 +5034,7 @@ pub fn intel_forms() -> u8 {
     if table_atomics_scope().is_active(intel, wine) {
         forms |= INTEL_TABLE_ATOMICS;
     }
-    forms
+    forms | intel_group_forms_for(asked[2], asked[3], intel)
 }
 
 /// `XIAOHU_COMMITTED_GUARD` ([`INTEL_COMMITTED_GUARD`]): an inline ray query's `Committed*`
@@ -8336,6 +8438,12 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if super::light_walk_cap()
+            && let Some(counted) = &counted
+        {
+            let walks = self.counters.keys().copied().filter(|&h| counted.walks_masked_words(h));
+            self.loop_caps.extend(walks.map(|h| (h, super::counted::MASK_WORDS)));
+        }
         if super::by_hash::current_lowering().tile_balance_clamp {
             self.compute_tile_balance_loop_caps();
         }
@@ -8487,6 +8595,15 @@ impl<'a> Lower<'a> {
                 .m
                 .guard_wave_counter(ptr, old, reserve)
                 .map_err(|w| unsupported(0, w))?;
+        }
+        // Several console waves in a group, each two host waves that meet: a wave that goes around
+        // an exchange on its own decision takes part in the others' meetings all the same.
+        if self.halves.is_some()
+            && !self.meets.is_empty()
+            && self.s.threads.is_some_and(|t| t.iter().product::<u32>() > 64)
+            && super::even_barriers()
+        {
+            self.s.m.even_barriers(MEETING_MODE);
         }
         // (a console wave as two host waves that meet in a loop each lane leaves on its own:
         // [`take_loop_barriers`])
@@ -21173,18 +21290,29 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let color = match e.target {
+            Target::Color(n) => {
+                let exported = self.exports.values().filter_map(|e| match e.target {
+                    Target::Color(n) => Some(n),
+                    _ => None,
+                });
+                color_output(outputs, exported, n)
+            }
+            _ => None,
+        };
         for ch in 0..4u8 {
-            let Some(value) = e.values[usize::from(ch)] else {
+            let value = match color {
+                Some(id) => color_channel(&e.values, outputs[id].cols, ch),
+                None => e.values[usize::from(ch)],
+            };
+            let Some(value) = value else {
                 continue;
             };
             if halves.is_some() {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(_) => color.map(|id| (id, ch)),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -25774,6 +25902,136 @@ mod int_image_load_tests {
         lowered.dxil
     }
 
+    #[test]
+    fn color_exports_count_the_targets_the_signature_has() {
+        let targets = |rows: &[u32]| -> Vec<super::SigElement> {
+            rows.iter()
+                .map(|&row| super::SigElement {
+                    name: "SV_Target".into(),
+                    index: row,
+                    kind: 16,
+                    comp: 9,
+                    interp: 0,
+                    row: Some(row),
+                    col: 0,
+                    cols: 4,
+                    usage: 0,
+                    half: false,
+                })
+                .collect()
+        };
+        let route = |rows: &[u32], exported: &[u8]| -> Vec<Option<u32>> {
+            let outputs = targets(rows);
+            exported
+                .iter()
+                .map(|&n| super::color_output(&outputs, exported.iter().copied(), n).and_then(|id| outputs[id].row))
+                .collect()
+        };
+        crate::emit::with_sparse_targets(true, || {
+            // PS_DecorationBlend_1010 and _0010.
+            assert_eq!(route(&[0, 2, 4], &[0, 1, 2]), [Some(0), Some(2), Some(4)]);
+            assert_eq!(route(&[0, 2], &[0, 1]), [Some(0), Some(2)]);
+            // The order of the signature's elements and of the exports does not matter.
+            assert_eq!(route(&[4, 0, 2], &[2, 0, 1]), [Some(4), Some(0), Some(2)]);
+            // No gap: the target's own number, also where a target is not exported.
+            assert_eq!(route(&[0, 1, 2], &[0, 1, 2]), [Some(0), Some(1), Some(2)]);
+            assert_eq!(route(&[0, 1, 2], &[0, 2]), [Some(0), Some(2)]);
+            // Exports that name the targets themselves keep them.
+            assert_eq!(route(&[0, 2, 4], &[0, 2, 4]), [Some(0), Some(2), Some(4)]);
+            assert_eq!(route(&[0], &[1]), [None]);
+        });
+        crate::emit::with_sparse_targets(false, || {
+            assert_eq!(route(&[0, 2, 4], &[0, 1, 2]), [Some(0), None, Some(2)]);
+        });
+    }
+
+    #[test]
+    fn a_missing_color_channel_repeats_the_other_of_its_pair() {
+        use crate::ir::Value;
+        let v = |n: u32| Some(Value(n));
+        let row = |values: [Option<Value>; 4], cols: u8| -> [Option<Value>; 4] {
+            std::array::from_fn(|ch| super::color_channel(&values, cols, ch as u8))
+        };
+        crate::emit::with_paired_channels(true, || {
+            // PS_PropFoliageDeferredTo_GBuffer's second target: alpha takes blue.
+            assert_eq!(row([v(15), v(14), v(9), None], 4), [v(15), v(14), v(9), v(9)]);
+            // Not a channel the output does not have.
+            assert_eq!(row([v(15), v(14), v(9), None], 3), [v(15), v(14), v(9), None]);
+            assert_eq!(row([v(7), None, None, None], 1), [v(7), None, None, None]);
+            // Nor one whose pair is missing whole, nor one the export gives.
+            assert_eq!(row([v(1), v(2), None, None], 4), [v(1), v(2), None, None]);
+            assert_eq!(row([v(1), v(2), v(3), v(4)], 4), [v(1), v(2), v(3), v(4)]);
+        });
+        crate::emit::with_paired_channels(false, || {
+            assert_eq!(row([v(15), v(14), v(9), None], 4), [v(15), v(14), v(9), None]);
+        });
+    }
+
+    /// A pixel program that exports `v3` (1.0) in the channels `enabled` of a target whose
+    /// output is declared with four.
+    fn emit_color_export_ps(enabled: u32) -> Vec<u8> {
+        // v_mov_b32 v3, 1.0
+        // exp mrt0 v3, v3, v3, v3 done vm
+        let words = [vop1(0x001, 3, 242), 0xF800_1800 | enabled, 0x0303_0303, S_ENDPGM];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 1 << 1,
+                rsrc2: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn every_declared_color_channel_of_a_pair_is_stored() {
+        let dxil = |on: bool, enabled: u32| {
+            crate::emit::with_paired_channels(on, || emit_color_export_ps(enabled))
+        };
+        // One `storeOutput` more: the alpha the export leaves out.
+        assert_eq!(dxil_calls(&dxil(true, 0x7)), dxil_calls(&dxil(false, 0x7)) + 1);
+        assert_eq!(dxil_calls(&dxil(true, 0x7)), dxil_calls(&dxil(true, 0xF)));
+        // An export that gives every channel is as it was.
+        assert_eq!(dxil(true, 0xF), dxil(false, 0xF));
+    }
+
     /// The integer constants of the emitted module (CONSTANTS_BLOCK `CST_CODE_INTEGER`
     /// records, signed VBR), as their low 32 bits.
     fn dxil_int_constants(dxil: &[u8]) -> Vec<u32> {
@@ -26085,6 +26343,34 @@ mod intel_form_tests {
         committed_guard_for, intel_form_for, lds_wave_fence_on, parse_committed_guard_for,
         parse_table_atomics_scope, table_atomics,
     };
+
+    /// The barriers of threads that leave early are Intel's by default and the mesh fold
+    /// nobody's; another maker's card has neither bit, so its cache key stays as it was.
+    #[test]
+    fn the_group_forms_leave_other_makers_cards_alone() {
+        use super::{
+            INTEL_EVERY_THREAD_WAITS, INTEL_MESH_FOLD, intel_group_forms_for, parse_intel_group_forms,
+        };
+        assert_eq!(intel_group_forms_for(None, None, false), 0);
+        assert_eq!(intel_group_forms_for(None, None, true), INTEL_EVERY_THREAD_WAITS);
+        assert_eq!(intel_group_forms_for(Some(false), None, true), 0);
+        assert_eq!(intel_group_forms_for(Some(true), None, false), INTEL_EVERY_THREAD_WAITS);
+        for intel in [false, true] {
+            assert_eq!(intel_group_forms_for(Some(false), Some(true), intel), INTEL_MESH_FOLD);
+            assert_eq!(intel_group_forms_for(Some(false), Some(false), intel), 0);
+            assert_eq!(parse_intel_group_forms(Some("off"), Some("1"), intel), INTEL_MESH_FOLD);
+        }
+        assert_eq!(parse_intel_group_forms(None, None, false), 0);
+        assert_eq!(parse_intel_group_forms(None, Some(""), true), INTEL_EVERY_THREAD_WAITS);
+        let all = [
+            INTEL_COMMITTED_GUARD,
+            INTEL_TABLE_ATOMICS,
+            INTEL_LDS_WAVE_FENCE,
+            INTEL_EVERY_THREAD_WAITS,
+            INTEL_MESH_FOLD,
+        ];
+        assert_eq!(all.iter().fold(0u8, |a, b| a | b).count_ones(), 5, "one bit each");
+    }
 
     /// An Intel-only form is on by default on an Intel card under Windows only, and its variable
     /// decides on any host.

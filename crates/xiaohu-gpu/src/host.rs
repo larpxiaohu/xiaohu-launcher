@@ -40,6 +40,35 @@ pub(crate) fn is_intel_xe_hpg() -> bool {
     INTEL_XE_HPG.load(Ordering::Relaxed)
 }
 
+/// Whether the host card is an RDNA 3 one ([`is_rdna3_device`]) on AMD's Windows driver:
+/// stored once when the device is made, read without making a host.
+static WINDOWS_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`WINDOWS_RDNA3`]: false before the device is made and on any other card.
+pub(crate) fn is_windows_rdna3() -> bool {
+    WINDOWS_RDNA3.load(Ordering::Relaxed)
+}
+
+/// Whether an adapter of `vendor` and `device_id` is a desktop or mobile RDNA 3 card: Navi 31
+/// (`0x7440` to `0x745f`), Navi 32 (`0x7460` to `0x747f`) and Navi 33 (`0x7480` to `0x749f`).
+/// Its integrated relatives are left out: no report is of one.
+fn is_rdna3_device(vendor: u32, device_id: u32) -> bool {
+    vendor == 0x1002 && matches!(device_id, 0x7440..=0x749f)
+}
+
+#[cfg(test)]
+#[test]
+fn rdna3_is_amd_device_0x7440_to_0x749f() {
+    for id in [0x744c, 0x747e, 0x7480, 0x7440, 0x749f] {
+        assert!(is_rdna3_device(0x1002, id), "{id:#x}");
+        assert!(!is_rdna3_device(0x10de, id), "{id:#x}");
+    }
+    // RDNA 2, RDNA 4 and an integrated RDNA 3.
+    for id in [0x73bf, 0x7422, 0x7550, 0x7590, 0x15bf] {
+        assert!(!is_rdna3_device(0x1002, id), "{id:#x}");
+    }
+}
+
 /// Whether the host card is an Intel Battlemage (B-series `0xe2xx`: B580, B570; Lunar Lake
 /// `0x64xx`) under Windows: stored once when the device is made, read without making a host.
 static INTEL_BATTLEMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -404,9 +433,9 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
-    /// Cached `(VendorId, DedicatedVideoMemory)` from `IDXGIAdapter3::GetDesc1`
+    /// Cached `(VendorId, DedicatedVideoMemory, is_amd)` from `IDXGIAdapter3::GetDesc1`
     /// so repeated adapter capacity/vendor queries avoid DXGI COM calls.
-    adapter_info: OnceLock<Option<(u32, u64)>>,
+    adapter_info: OnceLock<Option<(u32, u64, bool)>>,
     /// Whether `copy_send_refs` batches overlapping runs into one list with a
     /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
     /// (`false` on native AMD Windows by default; Wine and other vendors retain batching).
@@ -817,9 +846,18 @@ fn stamp_ready_retirements(
     }
 }
 
+/// Whether a submission is on its way to its number: its lists are fixed, and
+/// [`submissions`] does not count it yet (it may wait for the submission lock
+/// or for flights to land).
+pub(crate) fn registered() -> bool {
+    reg_count(REGISTERING.load(Ordering::SeqCst)) != 0
+}
+
 /// Host submissions started so far, and the number up to which they have
-/// finished: what is noted at the first is read by no list the card may
-/// still run once the second has reached it.
+/// finished: what is noted at the first is read by no list of a submission
+/// counted by then once the second has reached it. A list not counted yet may
+/// still read it: one of a submission on its way ([`registered`]), one a queue
+/// holds at a wait (`crate::queue::holding`), one not handed over.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
@@ -2777,6 +2815,7 @@ impl DropGrave {
 
             let mut boosted = false;
             set_drop_priority(false);
+            crate::ceiling::joins(crate::ceiling::Work::Keeps);
             let mut update_boost = |backlog: usize| -> bool {
                 if !boosted && backlog > BOOST_HIGH {
                     boosted = true;
@@ -2796,7 +2835,10 @@ impl DropGrave {
                     match work {
                         DropWork::One(item) => {
                             let _zone = xiaohu_tracy::zone!("drop: paced bury", "1");
-                            drop(item);
+                            {
+                                let _raised = crate::ceiling::raise();
+                                drop(item);
+                            }
                             let left = worker_pending
                                 .fetch_sub(1, Ordering::AcqRel)
                                 .saturating_sub(1);
@@ -2814,7 +2856,10 @@ impl DropGrave {
                             let _zone = xiaohu_tracy::zone!("drop: paced bury", "{}", batch.len());
                             let mut iter = batch.into_iter();
                             while let Some(item) = iter.next() {
-                                drop(item);
+                                {
+                                    let _raised = crate::ceiling::raise();
+                                    drop(item);
+                                }
                                 let left = worker_pending
                                     .fetch_sub(1, Ordering::AcqRel)
                                     .saturating_sub(1);
@@ -3495,10 +3540,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<ReaperBatch>> {
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
+                crate::ceiling::joins(crate::ceiling::Work::Keeps);
                 while let Ok(batch) = rx.recv() {
                     let ReaperBatch { seq, entries, bytes, enqueued_at, items } = batch;
                     {
                         let _zone = xiaohu_tracy::zone_fine!("reaper: a batch released", "{entries} objects");
+                        let _raised = crate::ceiling::raise();
                         drop(items);
                     }
                     let age_ms = enqueued_at.elapsed().as_millis() as u64;
@@ -4145,6 +4192,11 @@ pub(crate) fn now_us() -> u64 {
     clock_epoch().elapsed().as_micros() as u64
 }
 
+/// The [`now_us`] of `at`; 0 for a moment before its first call.
+pub(crate) fn us_of(at: std::time::Instant) -> u64 {
+    at.saturating_duration_since(clock_epoch()).as_micros() as u64
+}
+
 /// Monotonic [`std::time::Instant`] corresponding to a [`now_us`] timestamp.
 pub(crate) fn instant_for_us(us: u64) -> std::time::Instant {
     clock_epoch() + std::time::Duration::from_micros(us)
@@ -4294,6 +4346,20 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Running totals of frame-path waits for the card since the start: `[count, us]`,
+/// updated alongside `SUBMISSION_US[1]` (never reset by `Meter`, read by
+/// [`crate::hitch_light`]).
+static CARD_WAIT_TOTAL: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Waits for the card and their total microseconds since the start.
+pub(crate) fn card_waits_so_far() -> (u64, u64) {
+    (
+        CARD_WAIT_TOTAL[0].load(Ordering::Relaxed),
+        CARD_WAIT_TOTAL[1].load(Ordering::Relaxed),
+    )
+}
+
 thread_local! {
     // Relay waits are charged to the GPU. Each preparation snapshots this
     // thread's total so waits between groups never count against either.
@@ -4386,24 +4452,91 @@ static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
-static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+struct Work {
+    us: std::sync::atomic::AtomicU64,
+    since: std::sync::atomic::AtomicU64,
+}
+
+static WORKING: Work = Work::new();
+
+thread_local! {
+    /// This thread is the one that works ([`WORKING`]).
+    static WORKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Work {
+    const fn new() -> Work {
+        Work { us: std::sync::atomic::AtomicU64::new(0), since: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    /// The thread whose word `mine` is starts or stops; whether it worked.
+    ///
+    /// By its own word, not by the shared one: a thread that let go of the lock
+    /// and waits for the card behind it ([`finish_late_send`]) met the next
+    /// holder's `since` there, stopped that one's clock and started it again
+    /// when it was done. From then on every moment counted as work: long
+    /// frames of 24 Dec 2026 had as much of it as they had time.
+    fn turn(&self, mine: &std::cell::Cell<bool>, on: bool, now: impl FnOnce() -> u64) -> bool {
+        let was = mine.replace(on);
+        if was != on {
+            let now = now();
+            let since = self.since.swap(if on { now } else { 0 }, Ordering::Relaxed);
+            if !on && since != 0 {
+                self.us.fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+            }
+        }
+        was
+    }
+
+    fn so_far(&self, now: impl FnOnce() -> u64) -> u64 {
+        let since = self.since.load(Ordering::Relaxed);
+        let now = if since != 0 { now().saturating_sub(since) } else { 0 };
+        self.us.load(Ordering::Relaxed) + now
+    }
+}
 
 /// The thread that holds the submission lock starts (`on`) or stops
-/// working; whether it worked until now.
+/// working; whether it worked until now. No clock is read if nothing changes.
 fn working(on: bool) -> bool {
-    let now = now_us() + 1;
-    let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
-    if since != 0 {
-        WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
+    let mut turned = None;
+    let was = WORKS.with(|mine| WORKING.turn(mine, on, || *turned.insert(now_us() + 1)));
+    match turned {
+        Some(now) if on => crate::frame_links::begins(now),
+        Some(now) => crate::frame_links::ends(now),
+        None => {}
     }
-    since != 0
+    was
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_behind_the_lock_does_not_start_another_threads_work() {
+    let work = Work::new();
+    let (holder, waiter) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
+    // One thread works; another, done with the lock, waits for the card meanwhile.
+    assert!(!work.turn(&holder, true, || 10));
+    let waiters = work.turn(&waiter, false, || unreachable!("nothing changes for it"));
+    assert!(!waiters);
+    assert_eq!(work.so_far(|| 15), 5);
+    // The holder waits for the card itself, inside its work.
+    let was = work.turn(&holder, false, || 20);
+    assert!(was);
+    assert!(!work.turn(&holder, was, || 50));
+    // Done; then the waiter is.
+    assert!(work.turn(&holder, false, || 60));
+    work.turn(&waiter, waiters, || unreachable!("nothing changes for it"));
+    assert_eq!(work.so_far(|| 1_000), 20, "10 to 20 and 50 to 60, and nothing behind it");
+}
+
+/// Work done under the submission lock since the start, in microseconds (not
+/// the waits for the card): for `crate::long_frames`.
+pub(crate) fn submissions_worked_us() -> u64 {
+    worked()
 }
 
 /// [`WORKING`] as of now: microseconds worked so far.
 fn worked() -> u64 {
-    let since = WORKING[1].load(Ordering::Relaxed);
-    let now = if since != 0 { (now_us() + 1).saturating_sub(since) } else { 0 };
-    WORKING[0].load(Ordering::Relaxed) + now
+    WORKING.so_far(|| now_us() + 1)
 }
 
 /// The thread that holds the submission lock stood waiting for the card
@@ -5403,6 +5536,18 @@ pub(crate) fn release_warm_pipeline(pipeline: Option<crate::pipeline::host::Host
     }
 }
 
+/// The same for a reference kept to a pipeline that was bound to warm it: it
+/// can have become the last one.
+pub(crate) fn release_warmed_pso(pso: ID3D12PipelineState) {
+    if is_intel() {
+        retire(pso);
+        return;
+    }
+    if let Some(host) = host_if_initialized() {
+        host.warm_pipeline_release.release(pso);
+    }
+}
+
 pub(crate) fn host_cell() -> &'static OnceLock<Option<Host>> {
     &HOST
 }
@@ -5783,6 +5928,7 @@ pub(crate) fn host() -> Option<&'static Host> {
                 warn_ray_queries(&host.device);
                 crate::drivercache::start();
                 crate::gi_fill::prewarm(&host.device);
+                crate::gi_fresh::prewarm(&host.device);
                 crate::refl_calm::prewarm(&host.device);
                 match note_native_16bit(&host).and_then(|()| note_host_f32tof16(&host)) {
                     Ok(()) => Some(host),
@@ -6588,8 +6734,7 @@ fn tiers_are_written_as_their_version() {
 
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
-    // SAFETY: the live adapter fills a descriptor with value fields.
-    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let desc = crate::adapter_ids::desc(adapter).ok()?;
     // The LUID addresses this adapter in the current boot. Windows returns a
     // device interface path, which identifies the instance across boots.
     let mut name = DISPLAYCONFIG_ADAPTER_NAME {
@@ -6958,17 +7103,25 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        let (vendor_id, device_id, is_software) = adapter
+        let adapter_desc = adapter
             .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .map_or((crate::device::adapter_vendor_id(), 0, false), |d| {
-                (
-                    d.VendorId,
-                    d.DeviceId,
-                    (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
-                )
-            });
-        let is_amd = vendor_id == crate::antilag2::PCI_VENDOR_AMD && !is_software;
+            .and_then(|a| crate::adapter_ids::desc(a).ok());
+        let (vendor_id, device_id, is_software, is_amd) = adapter_desc.as_ref().map_or_else(
+            || {
+                let vendor = crate::device::adapter_vendor_id();
+                (vendor, 0, false, vendor == crate::antilag2::PCI_VENDOR_AMD)
+            },
+            |d| {
+                let software = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+                (d.VendorId, d.DeviceId, software, !software && desc_amd(d))
+            },
+        );
+        if vendor_id == crate::antilag2::PCI_VENDOR_AMD && !is_software && !is_amd {
+            tracing::info!(
+                "host device: adapter reports AMD vendor ID 0x1002 but names an NVIDIA or Intel card; \
+                 keeping AMD workarounds off"
+            );
+        }
         // 19 Dec 2026 hotfix: an AMD RX 9060 XT hung mid-play on 3.3.8. On cards other than
         // NVIDIA, the two loading speed-ups new in 3.3.8 start off (both were proven on NVIDIA
         // only; the heap pass pre-resolve worker is the first suspect). The pre-resolve switch is
@@ -7090,6 +7243,7 @@ fn create() -> windows::core::Result<Host> {
         // stored stays.
         record_host_vendor(vendor_id);
         INTEL_XE_HPG.store(is_xe_hpg_device(vendor_id, device_id), Ordering::Relaxed);
+        WINDOWS_RDNA3.store(!on_wine() && is_rdna3_device(vendor_id, device_id), Ordering::Relaxed);
         INTEL_BATTLEMAGE.store(!on_wine() && is_battlemage_device(vendor_id, device_id), Ordering::Relaxed);
         TEST_INTEL_VENDOR.store(crate::intelgen::test_vendor_intel(), Ordering::Relaxed);
         let vendor = host_vendor();
@@ -7146,7 +7300,7 @@ fn create() -> windows::core::Result<Host> {
         }
         let adapter_vendor = adapter
             .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
+            .and_then(|a| crate::adapter_ids::desc(a).ok())
             .map(|d| d.VendorId);
         let wine = on_wine();
         let vkd3d_proton = vkd3d_proton_for_host(wine, wine && crate::vkqueue::is_vkd3d_proton(&device));
@@ -7385,7 +7539,7 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+        let desc = crate::adapter_ids::desc(adapter).ok()?;
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
@@ -7731,6 +7885,9 @@ pub(crate) struct HostList {
     /// The title's view heap the list picks buffer views from by index (its
     /// `crate::descriptor::Heap`), 0 for none since its reset.
     view_heap: std::sync::atomic::AtomicUsize,
+    /// Which kinds of program (`crate::cullfirst::IndexUser`, one bit each)
+    /// pick them, since its reset.
+    index_users: std::sync::atomic::AtomicU8,
     /// Number of times the rest pipeline replaced a mesh pipeline on this list
     /// since its last reset ([`crate::mesh_rest`]): a draw state that saw a
     /// different count re-binds its pipeline, graphics root signature, and root
@@ -7952,6 +8109,13 @@ struct Named {
     /// temporary layout transition (e.g. DLSS moving a reactive mask to SRV
     /// and back around evaluation).
     bracket: bool,
+    /// Whether the list named it first by a barrier out of the undefined
+    /// layout: nothing in the list used what it held before
+    /// (`crate::poolheap::note_submitted_pool_textures`).
+    anew: bool,
+    /// The place in `entries` of its last barrier out of the undefined
+    /// layout: which of two textures over the same memory came later.
+    taken_at: usize,
 }
 
 impl Named {
@@ -7969,6 +8133,8 @@ impl Named {
             depth_whole: None,
             depth_used: false,
             bracket: false,
+            anew: false,
+            taken_at: 0,
         }
     }
 }
@@ -9781,6 +9947,8 @@ struct Chunk {
     /// True until the first `take_chunk` consumes a chunk pre-warmed ahead on
     /// `alloc_bg` (`XIAOHU_SCRATCH_PREWARM`).
     prewarmed: bool,
+    /// When it was last given back ([`now_ms`]), for [`trim_idle_scratch`].
+    given_ms: u64,
 }
 
 /// Without a GPU upload heap (no large BAR) list scratch is upload memory
@@ -10056,6 +10224,37 @@ impl<T> Spare<T> {
         self.kept.iter().filter(|(_, s)| *s == size).count()
     }
 
+    /// Takes out up to `most` things `old` says yes to, and their bytes. The
+    /// rest stays in the order it came in.
+    fn take_old(&mut self, most: usize, mut old: impl FnMut(&T) -> bool) -> (Vec<T>, u64) {
+        let (mut out, mut bytes) = (Vec::new(), 0u64);
+        let mut i = 0;
+        while out.len() < most && i < self.kept.len() {
+            if old(&self.kept[i].0) {
+                let (thing, size) = self.kept.remove(i);
+                out.push(thing);
+                bytes += size;
+            } else {
+                i += 1;
+            }
+        }
+        if let Some([first, chunk]) = self.buckets.as_mut() {
+            for (bucket, size) in [(first, SCRATCH_FIRST), (chunk, SCRATCH_CHUNK)] {
+                let mut i = 0;
+                while out.len() < most && i < bucket.len() {
+                    if old(&bucket[i]) {
+                        out.push(bucket.remove(i));
+                        bytes += size;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        self.bytes -= bytes;
+        (out, bytes)
+    }
+
     /// Removes every entry matching `pred` from both buckets and the general list,
     /// returning `(removed_items, removed_bytes)`.
     fn drain_where<F>(&mut self, mut pred: F) -> (Vec<T>, u64)
@@ -10163,6 +10362,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         card,
         upload,
         prewarmed: false,
+        given_ms: 0,
     })
 }
 
@@ -10174,9 +10374,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         return;
     }
     let mut freed = Vec::new();
+    let given_ms = if scratch_idle_trim() { now_ms() } else { 0 };
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
+        for (mut chunk, size) in chunks {
+            chunk.given_ms = given_ms;
             match spare.give(chunk, size, SPARE_MOST) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
@@ -10227,6 +10429,7 @@ fn prewarm_direct_bindings_scratch(host: &Host) {
                     card,
                     upload,
                     prewarmed: false,
+                    given_ms: 0,
                 },
                 size,
             ));
@@ -10322,27 +10525,10 @@ pub(crate) fn prewarm_list_scratch_from_bg() {
                 stopped_for_headroom = true;
                 break 'tiers;
             }
-            let Some((buffer, data)) = host.card_mapped_scratch(Pool::Bind, size) else {
+            if !spare_chunk_ahead(host, size, true) {
                 stopped_for_headroom = true;
                 break 'tiers;
-            };
-            crate::made::at("card-mapped buffer", size);
-            SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
-            SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
-            name(&buffer, || "list scratch (loading prewarm)".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            ALIVE[1].fetch_add(1, Ordering::Relaxed);
-            ALIVE[2].fetch_add(size, Ordering::Relaxed);
-            let chunk = Chunk {
-                buffer,
-                data: data as usize,
-                gpu,
-                card: true,
-                upload: None,
-                prewarmed: true,
-            };
-            give_chunks(vec![(chunk, size)]);
+            }
             created_per_tier[tier_idx] += 1;
             created_bytes += size;
             SCRATCH_PREWARM_CREATED.fetch_add(1, Ordering::Relaxed);
@@ -10361,6 +10547,85 @@ pub(crate) fn prewarm_list_scratch_from_bg() {
         stopped_for_headroom,
         "scratch_prewarm (XIAOHU_SCRATCH_PREWARM): pre-created card-mapped list scratch chunks on alloc_bg"
     );
+}
+
+/// Makes one card-mapped scratch chunk and leaves it in [`SPARE`]. False: the
+/// host gave none. `counted`: its first use counts for `XIAOHU_SCRATCH_PREWARM`.
+fn spare_chunk_ahead(host: &Host, size: u64, counted: bool) -> bool {
+    let Some((buffer, data)) = host.card_mapped_scratch(Pool::Bind, size) else {
+        return false;
+    };
+    crate::made::at("card-mapped buffer", size);
+    SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
+    SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+    name(&buffer, || "list scratch (loading prewarm)".into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    ALIVE[1].fetch_add(1, Ordering::Relaxed);
+    ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    let chunk = Chunk {
+        buffer,
+        data: data as usize,
+        gpu,
+        card: true,
+        upload: None,
+        prewarmed: counted,
+        given_ms: 0,
+    };
+    give_chunks(vec![(chunk, size)]);
+    true
+}
+
+/// Chunks a world's first two frames take past those the loading scene left
+/// in [`SPARE`]: 15 to 17 of 256 KiB and 3 or 4 of 1 MiB in the runs that name
+/// them, 16 to 23 ms of the recording threads. With a little over: 12 MiB.
+const ENTRY_SCRATCH: &[(u64, usize)] = &[(SCRATCH_FIRST, 24), (SCRATCH_MIDDLE, 6)];
+
+/// A world is about to appear (`XIAOHU_ENTRY_AHEAD`): on an `alloc_bg`
+/// thread, makes the heaps ([`crate::heaps::stock_for_entry`]) and the scratch
+/// chunks its first frames would make on the recording threads.
+///
+/// The chunks once a run: the lists give them back to [`SPARE`], which keeps
+/// them for the next world.
+pub(crate) fn stock_for_entry_from_bg() {
+    static STOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(host) = host() else { return };
+    let started = std::time::Instant::now();
+    let [card_heaps, upload_heaps] = crate::heaps::stock_for_entry(&host.device);
+    let mut chunks = 0;
+    if crate::perf_flags::entry_ahead() && host.gpu_upload_supported() && !STOCKED.swap(true, Ordering::Relaxed) {
+        'plan: for &(size, count) in ENTRY_SCRATCH {
+            for _ in 0..count {
+                let spare_bytes = SPARE.lock().unwrap_or_else(|e| e.into_inner()).bytes;
+                if spare_bytes + size > SPARE_MOST
+                    || crate::cardmem::trim_pressure()
+                    || crate::cardmem::low_reserve()
+                    || !crate::cardmem::may_place(size)
+                    || !crate::alloc_bg::vram_headroom_allows(size)
+                    || !spare_chunk_ahead(host, size, false)
+                {
+                    break 'plan;
+                }
+                chunks += 1;
+            }
+        }
+    }
+    tracing::info!(
+        card_heaps,
+        upload_heaps,
+        chunks,
+        ms = format_args!("{:.1}", started.elapsed().as_secs_f64() * 1000.0),
+        "entry ahead: made for the world that is about to appear (XIAOHU_UPLOAD_HEAP_STOCK, XIAOHU_ENTRY_AHEAD)"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn entry_scratch_covers_what_the_first_frames_took_and_is_small() {
+    let of = |size: u64| ENTRY_SCRATCH.iter().filter(|(s, _)| *s == size).map(|(_, n)| n).sum::<usize>();
+    assert!(of(SCRATCH_FIRST) >= 17 && of(SCRATCH_MIDDLE) >= 4);
+    let bytes: u64 = ENTRY_SCRATCH.iter().map(|&(size, n)| size * n as u64).sum();
+    assert_eq!(bytes, 12 << 20);
 }
 
 /// Emits a 5-second status line when `XIAOHU_SCRATCH_PREWARM` is active and
@@ -10493,6 +10758,73 @@ fn helper_prewarm_card_ready_policy_gates_on_card_copies_and_ram() {
     assert!(!may_prewarm_card_ready(false, true, true));
     assert!(!may_prewarm_card_ready(true, false, true));
     assert!(!may_prewarm_card_ready(true, true, false));
+}
+
+/// `XIAOHU_SCRATCH_IDLE_TRIM` (alias `VICTORY_SCRATCH_IDLE_TRIM`, off by
+/// default): [`trim_idle_scratch`]. Off because a chunk let go past the target
+/// and needed again is made in the PC's memory (`crate::cardmem::may_place`),
+/// where every draw that reads it goes over the bus, and it stays there.
+fn scratch_idle_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        scratch_idle_trim_for(xiaohu_core::switch::asked_either(
+            "XIAOHU_SCRATCH_IDLE_TRIM",
+            "VICTORY_SCRATCH_IDLE_TRIM",
+        ))
+    })
+}
+
+/// [`scratch_idle_trim`] for what the switch says (`None`: unset).
+fn scratch_idle_trim_for(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
+/// A spare scratch chunk no list took for this long is idle.
+const SCRATCH_IDLE_MS: u64 = 60_000;
+/// The most idle chunks let go in one second.
+const SCRATCH_IDLE_MOST: usize = 4;
+/// Bytes of scratch [`trim_idle_scratch`] let go since the start.
+static SCRATCH_IDLE_FREED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a spare chunk given back at `given_ms` is idle at `now_ms`.
+fn scratch_idle(given_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(given_ms) >= SCRATCH_IDLE_MS
+}
+
+/// Once a second: while the card's use is past its target, spare scratch
+/// chunks in its memory that no list took for a minute are let go, a few at a
+/// time, on the thread that drops things. [`SPARE`] hands out the chunk given
+/// last, so what the busiest frame of the session took stays at its bottom,
+/// never used again and, before this, never given back (up to
+/// [`SPARE_MOST`]). With room on the card nothing is let go.
+fn trim_idle_scratch() {
+    if !scratch_idle_trim() || !crate::cardmem::is_over_target_cached() {
+        return;
+    }
+    let now = now_ms();
+    let (freed, bytes) = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.take_old(SCRATCH_IDLE_MOST, |c| c.card && scratch_idle(c.given_ms, now))
+    };
+    if freed.is_empty() {
+        return;
+    }
+    let n = freed.len() as u64;
+    for (count, by) in [(1, n), (2, bytes), (3, n), (4, bytes)] {
+        ALIVE[count].fetch_sub(by, Ordering::Relaxed);
+    }
+    SCRATCH_IDLE_FREED.fetch_add(bytes, Ordering::Relaxed);
+    drop_later(freed);
+}
+
+/// For the once-a-minute memory line: bytes of scratch chunks alive, of them
+/// spare, and let go as idle since the start.
+pub(crate) fn scratch_bytes() -> [u64; 3] {
+    [
+        ALIVE[2].load(Ordering::Relaxed),
+        ALIVE[4].load(Ordering::Relaxed),
+        SCRATCH_IDLE_FREED.load(Ordering::Relaxed),
+    ]
 }
 
 /// Drops spare on-card scratch chunks held in [`SPARE`] (called by
@@ -11681,7 +12013,9 @@ fn say_heap_pass_ahead(need: u64, have: u64, moved: bool) {
     let n = HEAP_PASS_AHEAD[0].load(Ordering::Relaxed);
     if n <= 8 || n.is_power_of_two() {
         // Put right at once where the refresh moves along: no warning then.
-        const TEXT: &str = "heap pass: a submission holds lists that rely on the frame's heap pass before the list that                             made it was submitted (the pass's refresh of the copies picked views read, streamed geometry                             among them, had not gone up)";
+        const TEXT: &str = "heap pass: a submission holds lists that rely on the frame's heap pass before the list that \
+            made it was submitted (the pass's refresh of the copies picked views read, streamed geometry \
+            among them, had not gone up)";
         if moved {
             tracing::info!(times = n, pass = need, submitted = have, moved, "{TEXT}; the refresh goes with this submission (XIAOHU_HEAP_PASS_AT_SUBMIT)");
         } else {
@@ -15312,6 +15646,10 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         );
     }
     stood(waiting);
+    // (Without the lock another thread's submissions go on meanwhile.)
+    if was_working {
+        crate::frame_links::card_stood();
+    }
     working(was_working);
     let waited = waiting.elapsed();
     SubmissionPrep::waited(waited);
@@ -15319,6 +15657,45 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    CARD_WAIT_TOTAL[0].fetch_add(1, Ordering::Relaxed);
+    CARD_WAIT_TOTAL[1].fetch_add(us, Ordering::Relaxed);
+}
+
+/// Whether a submission waits until nothing is in the air, for upload memory
+/// for bytes that found none ([`Host::small_and_heap_send`]).
+///
+/// The fed heap's (`feed`) always: its arenas can be cut from again then, and
+/// draw records of an earlier frame can hang the card. Buffer objects' and
+/// pieces' (`others`) may need memory only the system can give. While it gives
+/// none, a wait at each of a frame's submissions would run processor and card in
+/// turns, and the lists would go without the bytes all the same. So after a wait
+/// that did not bring them (`rest`) the next ones only ask, for 20 ms at first
+/// and 640 at most.
+fn waits_for_owed(rest: &crate::texevents::Asking, feed: bool, others: bool, now: u64) -> bool {
+    if !others {
+        rest.given();
+    }
+    feed || (others && rest.due(now))
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_that_brought_no_memory_is_not_made_at_every_submission() {
+    let rest = crate::texevents::Asking::new();
+    assert!(!waits_for_owed(&rest, false, false, 0), "nothing is owed");
+    // A second of submissions a millisecond apart, the system giving nothing.
+    let mut waits = 0;
+    for now in 1000..2000 {
+        if waits_for_owed(&rest, false, true, now) {
+            waits += 1;
+            rest.refused(now);
+        }
+    }
+    assert_eq!(waits, 6, "at 0, 20, 60, 140, 300 and 620 ms");
+    assert!(waits_for_owed(&rest, true, true, 2000), "the fed heap's bytes are always waited for");
+    // Paid: the next shortage is waited for at once.
+    assert!(!waits_for_owed(&rest, false, false, 2001));
+    assert!(waits_for_owed(&rest, false, true, 2002));
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -16058,8 +16435,7 @@ impl Host {
             let mut h = blake3::Hasher::new();
             h.update(b"xiaohu-driver-stamp-v1\0");
             if let Some(adapter) = &self.adapter {
-                // SAFETY: plain DXGI descriptor query on our live adapter.
-                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                if let Ok(desc) = crate::adapter_ids::desc(adapter) {
                     h.update(&desc.VendorId.to_le_bytes());
                     h.update(&desc.DeviceId.to_le_bytes());
                     h.update(&desc.SubSysId.to_le_bytes());
@@ -16080,8 +16456,7 @@ impl Host {
             return info.name.clone();
         }
         if let Some(adapter) = &self.adapter
-            // SAFETY: plain DXGI descriptor query on our live adapter.
-            && let Ok(desc) = unsafe { adapter.GetDesc1() }
+            && let Ok(desc) = crate::adapter_ids::desc(adapter)
         {
             let end = desc
                 .Description
@@ -16102,8 +16477,7 @@ impl Host {
                 return None;
             }
             let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let desc = crate::adapter_ids::desc(adapter).ok()?;
             if desc.VendorId != 0x10de {
                 return None;
             }
@@ -16349,6 +16723,7 @@ impl Host {
                 heap_pass_at: std::sync::atomic::AtomicU64::new(0),
                 heap_pass_made: std::sync::atomic::AtomicU64::new(0),
                 view_heap: std::sync::atomic::AtomicUsize::new(0),
+                index_users: std::sync::atomic::AtomicU8::new(0),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -16684,6 +17059,25 @@ impl Host {
         // anything below takes copies, so the fed heap's later copies
         // (`heap`) are those announced after the helper's take.
         let mut ahead = feed_ahead.and_then(feed_ahead::join);
+        // Announcements, buffer objects and pieces that found no upload memory:
+        // these lists may read their bytes. Refused again, once nothing is in the air
+        // the arenas can be cut from again, and what the flights kept is let go;
+        // the takes below then ask once more ([`waits_for_owed`]). With the
+        // reserve nothing waits for the flights: the takes ask, and what is
+        // refused goes through it ([`Host::reserve_send`]).
+        static OWED_WAITS: crate::texevents::Asking = crate::texevents::Asking::new();
+        let waited = !crate::upload_reserve::is_ready() && {
+            let feed_owes = crate::heapfeed::pay_owed();
+            let others_owe = crate::shadow::pay_owed() | crate::pieces::pay_owed();
+            late() && waits_for_owed(&OWED_WAITS, feed_owes, others_owe, now_ms())
+        };
+        if waited {
+            let _zone = xiaohu_tracy::zone!("settle: upload memory for owed bytes");
+            relay_wait(WHY_POOL, |line| line.line.is_empty() && !line.settling);
+            // First, ahead of the pieces, which ask for a whole block: stale draw
+            // records can hang the card.
+            crate::heapfeed::pay_owed();
+        }
         let pieces = crate::pieces::take();
         let owned_taken = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
@@ -16704,6 +17098,9 @@ impl Host {
         } else {
             None
         };
+        if waited && (crate::shadow::owes() || crate::pieces::owes()) {
+            OWED_WAITS.refused(now_ms());
+        }
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |t| t.queued.len());
         if total > 0 || ahead.is_some() {
             if !pieces.is_empty() {
@@ -16932,6 +17329,63 @@ impl Host {
             retire_release_many(retired_up.len(), retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Behind submission `number`'s copies and ahead of its lists, under the
+    /// submission lock: what of them found no upload memory goes up through the
+    /// reserve (`crate::upload_reserve`), and is on the card at the return. Once
+    /// there is a reserve, no submission goes without bytes its lists read.
+    fn reserve_send(&self, number: u64) {
+        if !crate::upload_reserve::is_ready() {
+            if crate::heapfeed::owes() || crate::shadow::owes() || crate::pieces::owes() {
+                crate::upload_reserve::went_without(number);
+            }
+            return;
+        }
+        if !(crate::heapfeed::is_due() || crate::shadow::is_due() || crate::pieces::is_due()) {
+            return;
+        }
+        let _zone = xiaohu_tracy::zone!("reserve_send");
+        let mut send = |copies: Vec<CopyUp>| {
+            if copies.iter().any(|c| matches!(c.class, CopyClass::Pieces)) {
+                // Their chunks' mappings first, on the same queue.
+                crate::sparse::send(self);
+            }
+            self.copy_send(number, &copies);
+            self.signal_copies();
+            self.wait_for_copies();
+            // Lists in the air may read a piece's buffer whose last holder this is.
+            retire_references(
+                copies.into_iter().filter(|c| matches!(c.class, CopyClass::Pieces)).map(|c| c.to).collect(),
+            );
+        };
+        let written = crate::upload_reserve::pay(&mut send, |rounds| {
+            crate::heapfeed::pay_from_reserve(rounds);
+            crate::pieces::pay_from_reserve(rounds);
+            crate::shadow::pay_from_reserve(rounds)
+        });
+        retire_shadow_refs(written.unwrap_or_default());
+    }
+
+    /// Waits until the copy queue has made every copy signalled so far.
+    fn wait_for_copies(&self) {
+        let value = self.copy_sent.load(Ordering::Acquire);
+        // SAFETY: a plain query. (`u64::MAX` once the device is removed.)
+        let made = || unsafe { self.copy_fence.GetCompletedValue() } >= value;
+        if made() {
+            return;
+        }
+        let waiting = std::time::Instant::now();
+        let noted = crate::stall::doing(crate::stall::Doing::CardWait, value);
+        // SAFETY: our fence, whose signal for `value` is on the copy queue.
+        // Without an event the call returns once it is reached.
+        if unsafe { self.copy_fence.SetEventOnCompletion(value, HANDLE::default()) }.is_err() {
+            while !made() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        drop(noted);
+        SubmissionPrep::waited(waiting.elapsed());
     }
 
     /// [`Host::small_and_heap_send`] with the helper's list
@@ -19596,6 +20050,7 @@ impl Host {
                     let was_working = working(false);
                     wait_card(self.event, "a submission waited for at once");
                     stood(waiting);
+                    crate::frame_links::card_stood();
                     working(was_working);
                     Ok(())
                 })()
@@ -19795,11 +20250,11 @@ impl Host {
     }
 
     /// Executes one graphics/compute command-list slice. When `XIAOHU_FG_EVEN_SHOW=1`
-    /// is actively tracking 2x FG on `GRAPHICS`, counts executed host lists and, on
-    /// the single slice crossing the closed-loop GPU-midpoint list target, splits
-    /// `ExecuteCommandLists` around `dlssfg::even_show_inject_kept` so `Shown::Kept`
-    /// lands at ~0.1 ms GPU-list granularity without holding `graphics_turn`.
-    /// When `XIAOHU_FG_EVEN_SHOW` is off (default), executes the single unmodified call.
+    /// is actively tracking our frame generation on `GRAPHICS`, counts executed host lists
+    /// and splits `ExecuteCommandLists` behind the list each waiting picture belongs to
+    /// (one a frame at 2x, two at 3x), around `dlssfg::even_show_inject`, so that it lands
+    /// at ~0.1 ms GPU-list granularity without holding `graphics_turn`.
+    /// When `XIAOHU_FG_EVEN_SHOW` is off, executes the single unmodified call.
     #[inline]
     fn execute_slice_with_even_show(
         &self,
@@ -19808,50 +20263,35 @@ impl Host {
         slice: &[Option<ID3D12CommandList>],
         before: &mut Option<impl FnOnce()>,
     ) {
+        let mut call = |lists: &[Option<ID3D12CommandList>]| {
+            // SAFETY: closed lists and our queue.
+            self.with_queue_before(
+                queue,
+                || {
+                    if let Some(b) = before.take() {
+                        b();
+                    }
+                },
+                |q| unsafe { q.ExecuteCommandLists(lists) },
+            );
+        };
+        let mut rest = slice;
         if allow_even_show
             && queue == crate::queues::GRAPHICS
             && !slice.is_empty()
             && crate::dlssfg::even_show_word_active()
-            && let Some((split, epoch)) = crate::dlssfg::even_show_claim_split(slice.len())
         {
-            let (head, tail) = slice.split_at(split);
-            if !head.is_empty() {
-                // SAFETY: closed lists and our queue.
-                self.with_queue_before(
-                    queue,
-                    || {
-                        if let Some(b) = before.take() {
-                            b();
-                        }
-                    },
-                    |q| unsafe { q.ExecuteCommandLists(head) },
-                );
+            while let Some((split, epoch, target)) = crate::dlssfg::even_show_claim_split(rest.len()) {
+                let (head, tail) = rest.split_at(split);
+                call(head);
+                crate::dlssfg::even_show_inject(self, epoch, target);
+                rest = tail;
             }
-            crate::dlssfg::even_show_inject_kept(self, epoch);
-            if !tail.is_empty() {
-                // SAFETY: closed lists and our queue.
-                self.with_queue_before(
-                    queue,
-                    || {
-                        if let Some(b) = before.take() {
-                            b();
-                        }
-                    },
-                    |q| unsafe { q.ExecuteCommandLists(tail) },
-                );
+            if rest.is_empty() {
+                return;
             }
-            return;
         }
-        // SAFETY: closed lists and our queue.
-        self.with_queue_before(
-            queue,
-            || {
-                if let Some(b) = before.take() {
-                    b();
-                }
-            },
-            |q| unsafe { q.ExecuteCommandLists(slice) },
-        );
+        call(rest);
     }
 
     fn switch_run(&self, submitted: &mut [u64; 2], run: &mut QueueRun, next: usize) {
@@ -19917,6 +20357,9 @@ impl Host {
         crate::heapfeed::wc_sfence();
         let mut before = Some(before);
         let native = crate::queues::native_compute_queue();
+        if queue == crate::queues::GRAPHICS {
+            crate::dlssfg::even_show_submission();
+        }
         #[cfg(feature = "diagnostics")]
         let mut types = [false; 2];
         let now_ms = now_us() / 1000;
@@ -20742,16 +21185,24 @@ impl Host {
         let flags = if sync_interval > 0 { DXGI_PRESENT(0) } else { present_flags(tearing) };
         let used_tearing = flags == DXGI_PRESENT_ALLOW_TEARING;
         let pre_qpc = crate::present_trace::now_qpc_if_enabled();
+        let meta = meta.or_tick(reflex.as_ref().map_or(0, |frame| frame.tick_qpc()));
+        let called = used_tearing.then(std::time::Instant::now);
         let (hr, fence_seq) =
             self.present_call(swap_chain, sync_interval, flags, drawn_on_graphics, reflex, pre_qpc != 0);
+        if let Some(called) = called {
+            crate::screenpath::presented(swap_chain, called.elapsed());
+        }
         if matches!(
             crate::dxgi::classify_present_result(hr, used_tearing),
             crate::dxgi::PresentOutcome::TearingRefused(_)
         ) {
-            let _ = crate::dxgi::handle_present_result(hr, crate::frame::current(), true);
             // Retry once without `DXGI_PRESENT_ALLOW_TEARING`. (With a
             // present queue the buffer is already behind the gate: no second wait.)
             let (retry, retry_seq) = self.present_call(swap_chain, 0, DXGI_PRESENT(0), false, None, pre_qpc != 0);
+            if crate::dxgi::tearing_was_the_cause(retry) {
+                // Said, and kept for the rest of the run.
+                let _ = crate::dxgi::handle_present_result(hr, crate::frame::current(), true);
+            }
             crate::hitch_more::present_stats(swap_chain);
             if pre_qpc != 0 {
                 crate::present_trace::record(swap_chain, meta, pre_qpc, retry, retry_seq);
@@ -21016,8 +21467,13 @@ impl Host {
 
     /// The queue the swap chain is made on: the present queue
     /// (`crate::presentq`) if there is one, else the graphics queue.
-    fn swap_chain_queue(&self) -> &ID3D12CommandQueue {
-        self.present_queue.as_ref().map_or(&self.queues[crate::queues::GRAPHICS], |pq| &pq.queue)
+    pub(crate) fn swap_chain_queue(&self) -> &ID3D12CommandQueue {
+        self.own_present_queue().unwrap_or(&self.queues[crate::queues::GRAPHICS])
+    }
+
+    /// The present queue (`crate::presentq`), if there is one.
+    pub(crate) fn own_present_queue(&self) -> Option<&ID3D12CommandQueue> {
+        self.present_queue.as_ref().map(|pq| &pq.queue)
     }
 
     /// Signals the present queue's gate on the graphics queue, behind
@@ -21065,15 +21521,16 @@ impl Host {
     }
 
     /// Whether `XIAOHU_FG_EVEN_SHOW` may split a graphics `ExecuteCommandLists`
-    /// slice to inject `Shown::Kept` directly on the graphics queue: requires
+    /// slice to inject pictures directly on the graphics queue: requires
     /// single-queue mode (`present_queue.is_none()`), `!fg_retire_order()` (so
     /// `run_own_shown` never acquires `self.submitted`), and tearing enabled
-    /// (so `Present(0, ALLOW_TEARING)` is non-blocking).
+    /// (so `Present(0, ALLOW_TEARING)` is non-blocking), or V-Sync with
+    /// `XIAOHU_FG_EVEN_SHOW_VSYNC`.
     #[inline]
     pub(crate) fn even_show_host_can_inject(&self) -> bool {
         self.present_queue.is_none()
             && !fg_retire_order()
-            && TEARING.load(Ordering::Relaxed)
+            && (TEARING.load(Ordering::Relaxed) || crate::dlssfg::even_show_vsync())
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -21324,6 +21781,13 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::Lock);
         }
         let active = enter_submit_guard();
+        // Test only: the submission stays on its way ([`registered`]).
+        if let Some(stall) = crate::perf_flags::test_submit_stall() {
+            static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if SEEN.fetch_add(1, Ordering::Relaxed) % 16 == 15 {
+                std::thread::sleep(stall);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
@@ -21341,6 +21805,9 @@ impl Host {
         let prep = prep.acquired(waiting, std::time::Instant::now());
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
+        // (The clock was read a moment ago, by `working`.)
+        let held = WORKING.since.load(Ordering::Relaxed).saturating_sub(1);
+        crate::frame_links::ahead_of_lock(held.saturating_sub(us_of(prep.called)));
         submitting(1, runs.len());
         // The frame's heap pass refresh, if these lists rely on one that has
         // not gone up: counted, and with `XIAOHU_HEAP_PASS_AT_SUBMIT` asked
@@ -21424,6 +21891,9 @@ impl Host {
         if crate::upload_prep::enabled() {
             crate::texevents::kick_unread_offthread();
         }
+        // Before anything of this submission takes copies: what they find
+        // refused is then due ([`Host::reserve_send`]).
+        crate::upload_reserve::keep(|bytes| self.committed_upload_buffer(crate::hostmem::Pool::Upload, bytes));
         // `XIAOHU_COPY_PRE_SEND=1`: kick off already-queued copy-queue uploads
         // (fed heap + non-readback buffer/taken sends + open-lock buffer objects)
         // and signal `copy_fence` immediately so PCIe DMA overlaps with CPU
@@ -21988,6 +22458,8 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        // What of all that found no upload memory.
+        self.reserve_send(this_submission);
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
@@ -22285,6 +22757,7 @@ impl Host {
                             wait_card(self.event, "a synchronous host submission");
                         }
                         stood(started);
+                        crate::frame_links::card_stood();
                         working(true);
                     }
                     // Not sent, or sent and not waited for: what follows
@@ -22332,7 +22805,10 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        let gpu_us = gpu.as_micros() as u64;
+        SUBMISSION_US[1].fetch_add(gpu_us, Ordering::Relaxed);
+        CARD_WAIT_TOTAL[0].fetch_add(1, Ordering::Relaxed);
+        CARD_WAIT_TOTAL[1].fetch_add(gpu_us, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -22422,9 +22898,10 @@ impl Host {
         // let go (the drops need no lock of ours, and no other submission
         // need wait for them), and still before the caller hears that the
         // submission is done.
+        // (The work ends first: behind the lock the next holder's has begun.)
+        working(was_working);
         drop(submitted);
         bury(this_submission);
-        working(was_working);
         None
     }
 
@@ -23309,6 +23786,7 @@ impl HostList {
         self.heap_pass_at.store(0, Ordering::Relaxed);
         self.heap_pass_made.store(0, Ordering::Relaxed);
         self.view_heap.store(0, Ordering::Relaxed);
+        self.index_users.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         if !clear_fast || mask & CLEAR_TWINS != 0 {
             if reuse_sparse_map() {
@@ -23661,7 +24139,11 @@ impl HostList {
         mut repairs: Option<(usize, &mut Vec<(usize, crate::barriers::Texture)>)>,
     ) {
         let key = std::sync::Arc::as_ptr(copy) as usize;
-        let n = named.entry(key).or_insert_with(|| Named::of(copy));
+        let anew = barrier.layout[0] == crate::barriers::LAYOUT_UNDEFINED;
+        let n = named.entry(key).or_insert_with(|| Named { anew, ..Named::of(copy) });
+        if anew {
+            n.taken_at = entries.len();
+        }
         if written {
             n.write_epoch = n.write_epoch.wrapping_add(1);
         }
@@ -23868,32 +24350,51 @@ impl HostList {
         }
     }
 
+    /// How many textures the list names, and so holds until it is reset.
+    pub(crate) fn textures_named(&self) -> usize {
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Whether the list names a texture placed in one of the alias pool's
+    /// layouts `pools` (by id).
+    pub(crate) fn names_pool(&self, pools: &[u64]) -> bool {
+        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.values().any(|n| n._copy.pool_span().is_some_and(|span| pools.contains(&span.pool_id)))
+    }
+
     /// The list is submitted, in the title's order: its textures are in
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
-        if hostlist_clear_fast() && self.clear_mask.load(Ordering::Relaxed) & CLEAR_ENTRIES == 0 {
+        let mask = if hostlist_clear_fast() { self.clear_mask.load(Ordering::Relaxed) } else { u8::MAX };
+        if mask & CLEAR_ENTRIES != 0 {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            for (copy, sub, layout) in entries.iter() {
+                copy.stated(*sub, *layout);
+            }
+        }
+        // The textures that share memory with others in the alias pool, by a
+        // barrier or by a use without one: each is named once.
+        if mask & CLEAR_NAMED == 0 || !crate::poolheap::any_alive() {
             return;
         }
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pooled: Vec<(usize, usize, crate::poolheap::PoolSpan, Option<u32>, [u32; 3], u32)> = Vec::new();
-        for (copy, sub, layout) in entries.iter() {
-            copy.stated(*sub, *layout);
-        }
-        for (copy, _, _) in entries.iter() {
-            let Some(span) = copy.pool_span() else { continue };
-            if !span.has_overlap {
-                continue;
+        let mut taken = Vec::new();
+        {
+            let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            for n in named.values() {
+                let copy = &n._copy;
+                let Some(span) = copy.pool_span().filter(|span| span.has_overlap) else { continue };
+                let raw = copy.texture.as_raw() as usize;
+                let update = (raw, copy.pool_addr(), span, copy.live_layout(), copy.shape(), copy.flags());
+                taken.push((n.taken_at, n.anew, update));
             }
-            let raw = copy.texture.as_raw() as usize;
-            if pooled.iter().any(|u| u.0 == raw) {
-                continue;
-            }
-            pooled.push((raw, copy.pool_addr(), span, copy.live_layout(), copy.shape(), copy.flags()));
         }
-        drop(entries);
-        if !pooled.is_empty() {
-            crate::poolheap::note_submitted_pool_textures(&pooled, crate::frame::current());
+        if !taken.is_empty() {
+            // The map has no order. Of two textures over the same memory the
+            // later taken is the one that took it from the other.
+            taken.sort_unstable_by_key(|&(at, ..)| at);
+            let (anew, pooled): (Vec<_>, Vec<_>) = taken.into_iter().map(|(_, anew, update)| (anew, update)).unzip();
+            crate::poolheap::note_submitted_pool_textures(&pooled, &anew, crate::frame::current());
         }
     }
 
@@ -25214,6 +25715,27 @@ impl HostList {
             .push(Step::GpuWrite(shadow.clone(), address, len));
     }
 
+    /// Whether this list already has a deferred GPU write, deferred title copy,
+    /// or opaque title-writing step that could alter `[address, address + len)`
+    /// after recording time.
+    pub(crate) fn has_deferred_write_to(&self, address: u64, len: u64) -> bool {
+        self.deferred().copies.iter().any(|step| Self::step_writes_range(step, address, len))
+    }
+
+    fn deferred_write_overlaps(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+        a_len > 0 && b_len > 0 && a < b.saturating_add(b_len) && b < a.saturating_add(a_len)
+    }
+
+    fn step_writes_range(step: &Step, address: u64, len: u64) -> bool {
+        match step {
+            Step::GpuWrite(_, a, l) | Step::Copy(a, _, l, _) => {
+                Self::deferred_write_overlaps(*a as u64, *l as u64, address, len)
+            }
+            Step::Run(_) => true,
+            Step::Fill(..) | Step::Refresh(..) | Step::Exact(..) | Step::Host(_) | Step::HostRead(..) => false,
+        }
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
@@ -25784,6 +26306,13 @@ impl HostList {
             || deferred.held_span_batches.iter().any(|b| b.only_held_ptrs.contains(&ptr))
     }
 
+    /// How many copies the list holds each by itself (`XIAOHU_RECORDER_FAST_CHECK`:
+    /// one more after a use says the list did not hold what it used).
+    pub(crate) fn copies_held(&self) -> usize {
+        let deferred = self.deferred();
+        deferred.copies_held.len() + deferred.refresh_holds.len()
+    }
+
     /// Verify-mode helper: whether the list holds COM raw pointer `id` in `deferred.kept_ids`.
     pub(crate) fn kept_id_checked(&self, id: usize) -> bool {
         self.deferred().kept_ids.contains(&id)
@@ -26027,6 +26556,19 @@ impl HostList {
     /// The view heap of [`HostList::note_view_heap`] (0: none).
     pub(crate) fn view_heap(&self) -> usize {
         self.view_heap.load(Ordering::Relaxed)
+    }
+
+    /// A program of kind `user` on this list picks buffer views by index.
+    pub(crate) fn note_index_user(&self, user: crate::cullfirst::IndexUser) {
+        let bit = user as u8;
+        if self.index_users.load(Ordering::Relaxed) & bit != bit {
+            self.index_users.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether [`HostList::note_index_user`] was told of `user`.
+    pub(crate) fn has_index_user(&self, user: crate::cullfirst::IndexUser) -> bool {
+        self.index_users.load(Ordering::Relaxed) & user as u8 != 0
     }
 
     /// The list made the frame's heap pass stamped `stamp`, and relies on
@@ -27450,6 +27992,8 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::not_in_place(0, len);
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
+    // The kernel's read fails on a page that waits for its first touch.
+    crate::ontouch::ensure(src as usize, len);
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
@@ -27523,6 +28067,9 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
     };
     // (timed with `crate::vmcalls` in diagnostics builds)
     let write = |at: usize, n: usize| crate::vmcalls::timed(|| write(at, n), |_| crate::vmcalls::Vm::Write);
+    // (Nor does the kernel's write; the announcement did this already where
+    // there was one.)
+    crate::ontouch::ensure(dst as usize, len);
     if len == 0 || write(dst as usize, len) {
         return true;
     }
@@ -27591,17 +28138,19 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
+        let made = crate::heaps::again_if_refused(|| size, || {
+            // SAFETY: plain creation of a read-back buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+            }
+        });
         match made {
             Ok(()) => {
                 let b = buffer?;
@@ -27642,6 +28191,12 @@ impl Host {
                 return Some((buffer, data.cast()));
             }
         }
+        self.committed_upload_buffer(pool, size)
+    }
+
+    /// [`Host::upload_buffer`] as a resource of its own, in no heap of ours.
+    #[track_caller]
+    fn committed_upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         crate::made::at("upload buffer", size);
         let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Pc, size)?;
         let heap = D3D12_HEAP_PROPERTIES {
@@ -27663,22 +28218,26 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+        let made = crate::heaps::again_if_refused(|| size, || {
+            // One made and not mapped goes before it is made again.
+            buffer = None;
+            // SAFETY: plain creation and mapping of an upload buffer.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            }
+        });
         match made {
             Ok(()) => {
                 let b = buffer?;
@@ -27690,11 +28249,31 @@ impl Host {
             }
             Err(e) => {
                 drop(reservation);
-                tracing::warn!(error = %e, size, "host buffers: no upload buffer");
+                // While memory is short the bytes owed are asked for again at
+                // every submission (`Host::small_and_heap_send`).
+                static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if let Some(times) = refusal_to_say(&REFUSED) {
+                    tracing::warn!(error = %e, size, times, "host buffers: no upload buffer (the first 8 times, then at each doubling)");
+                }
                 None
             }
         }
     }
+}
+
+/// Counts a refusal in `refused`; which it is, where it is to be said: the
+/// first eight, then each time their count has doubled.
+fn refusal_to_say(refused: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let times = refused.fetch_add(1, Ordering::Relaxed) + 1;
+    (times <= 8 || times.is_power_of_two()).then_some(times)
+}
+
+#[cfg(test)]
+#[test]
+fn refused_upload_buffers_do_not_fill_the_log() {
+    let refused = std::sync::atomic::AtomicU64::new(0);
+    let said: Vec<u64> = (0..1000).filter_map(|_| refusal_to_say(&refused)).collect();
+    assert_eq!(said, [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512]);
 }
 
 /// Whether CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD` / NVAPI CVV)
@@ -27900,9 +28479,18 @@ fn borderless_match_mode() -> BorderlessMatchMode {
     })
 }
 
-/// Swap-chain size for `XIAOHU_BORDERLESS_MATCH=scale`: expands to `monitor`
-/// when active, in borderless mode, and `pic` is strictly smaller than `monitor`
-/// on at least one axis without exceeding it on either axis.
+/// Whether `XIAOHU_BORDERLESS_MATCH=scale` is asked for and can act: Streamline's frame
+/// generation keeps the swap chain at the picture's size.
+fn borderless_scale_asked() -> bool {
+    borderless_match_mode() == BorderlessMatchMode::MonitorScale
+        && !(crate::slfg::ready() || crate::slfg::backend_streamline())
+}
+
+/// Swap-chain size for `XIAOHU_BORDERLESS_MATCH=scale`: `monitor` when active and in
+/// borderless mode, whether `pic` is smaller (scaled up by us, not by the display
+/// hardware) or larger. A larger one shown as it is loses "tearing allowed" and variable
+/// refresh with it, and its window is kept a pixel short of the screen
+/// ([`Borderless::stays_short`]); scaled down here it needs neither.
 fn borderless_match_swap_size(
     pic: (u32, u32),
     monitor: Option<(u32, u32)>,
@@ -27916,15 +28504,28 @@ fn borderless_match_swap_size(
             if mw > 0
                 && mh > 0
                 && pic.0 > 0
-                && pic.1 > 0
-                && mw >= pic.0
-                && mh >= pic.1
-                && (mw > pic.0 || mh > pic.1) =>
+                && pic.1 > 0 =>
         {
             (mw, mh)
         }
         _ => pic,
     }
+}
+
+/// The buffers a borderless window keeps for a picture smaller than they are: `made`, where they are the
+/// monitor's size and `pic` has their shape. The title's interface is a plane of its own, 4K: a present
+/// without it is as large as the scene alone (1080p), and on a larger 16:9 monitor the buffers would be made
+/// again for it, and once more when the plane comes back. Each time the card is waited for and the screen
+/// changes how it scales. The picture is drawn larger into them instead, as the monitor would have shown it.
+fn kept_buffers(pic: (u32, u32), made: (u32, u32), monitor: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let same_shape = u64::from(pic.0) * u64::from(made.1) == u64::from(pic.1) * u64::from(made.0);
+    (monitor == Some(made) && pic.0 > 0 && pic.0 < made.0 && same_shape).then_some(made)
+}
+
+/// The size of the swap chain's buffers now (`(0, 0)` before there are any).
+fn made_size() -> (u32, u32) {
+    let size = OUTPUT_SIZE.load(Ordering::Relaxed);
+    ((size >> 32) as u32, size as u32)
 }
 
 /// Bytes per pixel for a DXGI swap-chain format supported by [`swap_format`].
@@ -28130,6 +28731,8 @@ enum CoverReason {
     MonitorUnknown,
     MonitorSmallerThanOutput,
     OutputAlreadyCoversMonitor,
+    /// `XIAOHU_FLIP_COVER_EQUAL` ([`cover_equal`]).
+    PictureOfMonitorSize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28169,7 +28772,10 @@ impl CoverDecision {
             }
             CoverReason::MonitorUnknown => "off (monitor size unknown)",
             CoverReason::MonitorSmallerThanOutput => "off (monitor smaller than output)",
-            CoverReason::OutputAlreadyCoversMonitor => "off (output already covers monitor)",
+            CoverReason::OutputAlreadyCoversMonitor => {
+                "off (picture as large as the monitor: the window stays a window, XIAOHU_FLIP_COVER_EQUAL=1 fills the screen)"
+            }
+            CoverReason::PictureOfMonitorSize => "on (XIAOHU_FLIP_COVER_EQUAL: picture as large as the monitor)",
         }
     }
 }
@@ -28273,7 +28879,7 @@ fn parse_startup_window_mode(
     startup_borderless: bool,
     explicit_geometry: bool,
 ) -> StartupWindowMode {
-    if let Some(raw) = display_mode_env.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(raw) = display_mode_env.map(str::trim).filter(|s| !s.is_empty() && !is_automatic_word(s)) {
         return match raw.to_ascii_lowercase().as_str() {
             "windowed" | "window" => StartupWindowMode::ExplicitWindowed,
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" => {
@@ -28298,15 +28904,23 @@ fn resolve_display_mode_env<'a>(xiaohu: Option<&'a str>, victory: Option<&'a str
         .or_else(|| victory.filter(|v| !v.trim().is_empty()))
 }
 
-fn startup_window_mode() -> StartupWindowMode {
+/// The words of `XIAOHU_DISPLAY_MODE` that ask for no mode, as an unset one.
+fn is_automatic_word(word: &str) -> bool {
+    ["automatic", "auto", "default"].iter().any(|w| word.trim().eq_ignore_ascii_case(w))
+}
+
+/// `XIAOHU_DISPLAY_MODE` / `VICTORY_DISPLAY_MODE` in small letters, if it names a mode.
+fn asked_display_mode() -> Option<String> {
     let dm_x = std::env::var("XIAOHU_DISPLAY_MODE").ok();
     let dm_v = std::env::var("VICTORY_DISPLAY_MODE").ok();
-    let dm = resolve_display_mode_env(dm_x.as_deref(), dm_v.as_deref())
-        .map(str::to_owned)
-        .ok_or(())
-        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-        .ok();
-    let explicit_geom = [
+    resolve_display_mode_env(dm_x.as_deref(), dm_v.as_deref())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !is_automatic_word(v))
+}
+
+/// Whether the window's place or size is given by a switch.
+fn explicit_geometry() -> bool {
+    [
         "XIAOHU_WINDOW_POS",
         "VICTORY_WINDOW_POS",
         "XIAOHU_WINDOW_SIZE",
@@ -28315,12 +28929,103 @@ fn startup_window_mode() -> StartupWindowMode {
         "VICTORY_WINDOW_RECT",
     ]
     .into_iter()
-    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()));
-    parse_startup_window_mode(
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// The settings' "Window mode".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WindowChoice {
+    /// Nobody has chosen, or "Automatic" was: the screen is filled where the cover rule
+    /// ([`decide_flip_cover_with`], [`cover_equal`]) says so, a window otherwise.
+    Automatic,
+    /// What a "Window" chosen in an older version left behind (they wrote it as an empty line). It
+    /// meant a window on a monitor of the picture's own size and cover on any other, and goes on
+    /// meaning that: `menu_defaults::WINDOW_FILLS_SCREEN` does not reach it.
+    WindowOfOld,
+    Window,
+    FullScreen,
+}
+
+impl WindowChoice {
+    const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Automatic),
+            1 => Some(Self::WindowOfOld),
+            2 => Some(Self::Window),
+            3 => Some(Self::FullScreen),
+            _ => None,
+        }
+    }
+}
+
+const NO_CHOICE: u8 = u8::MAX;
+/// The choice the settings started with.
+static STARTUP_CHOICE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(WindowChoice::Automatic as u8);
+/// The choice made while a window was shown, by the menu or Alt+Enter ([`NO_CHOICE`]: none). It goes
+/// over the start's, the environment's included.
+static LIVE_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(NO_CHOICE);
+/// The choice Alt+Enter left for a window, to go back to.
+static LEFT_FOR_WINDOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(NO_CHOICE);
+
+fn startup_choice() -> WindowChoice {
+    WindowChoice::from_u8(STARTUP_CHOICE.load(Ordering::Relaxed)).unwrap_or(WindowChoice::Automatic)
+}
+
+fn live_choice() -> Option<WindowChoice> {
+    WindowChoice::from_u8(LIVE_CHOICE.load(Ordering::Relaxed))
+}
+
+/// What the settings' row shows. A window left by an older version is named by what is on the screen.
+fn choice_to_show(live: Option<WindowChoice>, startup: WindowChoice, borderless: bool) -> WindowChoice {
+    match live.unwrap_or(startup) {
+        WindowChoice::WindowOfOld if borderless => WindowChoice::Automatic,
+        WindowChoice::WindowOfOld => WindowChoice::Window,
+        choice => choice,
+    }
+}
+
+/// The settings' "Window mode" as it is now, never [`WindowChoice::WindowOfOld`].
+pub fn window_choice() -> WindowChoice {
+    choice_to_show(live_choice(), startup_choice(), is_borderless())
+}
+
+/// Where Alt+Enter goes from a window: back to full screen if it came from there, else to the
+/// automatic way where that fills the screen (at the picture's own sharpness), else to full screen.
+fn back_from_window(left: Option<WindowChoice>, automatic_covers: bool) -> WindowChoice {
+    if automatic_covers && left != Some(WindowChoice::FullScreen) {
+        WindowChoice::Automatic
+    } else {
+        WindowChoice::FullScreen
+    }
+}
+
+fn startup_window_mode() -> StartupWindowMode {
+    match live_choice() {
+        Some(WindowChoice::Window) => return StartupWindowMode::ExplicitWindowed,
+        Some(WindowChoice::FullScreen) => return StartupWindowMode::Borderless,
+        Some(WindowChoice::Automatic | WindowChoice::WindowOfOld) => {
+            return parse_startup_window_mode(None, false, explicit_geometry());
+        }
+        None => {}
+    }
+    let dm_x = std::env::var("XIAOHU_DISPLAY_MODE").ok();
+    let dm_v = std::env::var("VICTORY_DISPLAY_MODE").ok();
+    let dm = resolve_display_mode_env(dm_x.as_deref(), dm_v.as_deref())
+        .map(str::to_owned)
+        .ok_or(())
+        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
+        .ok();
+    let mode = parse_startup_window_mode(
         dm.as_deref(),
         STARTUP_BORDERLESS.load(Ordering::Relaxed),
-        explicit_geom,
-    )
+        explicit_geometry(),
+    );
+    if mode == StartupWindowMode::DefaultWindowed && startup_choice() == WindowChoice::Window {
+        return StartupWindowMode::ExplicitWindowed;
+    }
+    mode
 }
 
 /// Pure cover-mode decision function:
@@ -28438,6 +29143,54 @@ fn decide_flip_cover_with(
     }
 }
 
+/// `XIAOHU_FLIP_COVER_EQUAL` (its default is `menu_defaults::WINDOW_FILLS_SCREEN`): cover also where the picture is exactly
+/// the monitor's size. The rule above leaves those out, taking the picture for the window:
+/// on every 16:9 monitor up to 4K the title's 4K interface makes the picture as large as
+/// the monitor ([`crate::output_mode`]), while its window keeps a frame and stands above
+/// the taskbar, so Windows composes it. Only monitors of another shape got cover.
+fn cover_equal(decision: CoverDecision, asked: bool) -> CoverDecision {
+    if asked && decision.reason == CoverReason::OutputAlreadyCoversMonitor {
+        CoverDecision { mode: FlipCoverMode::On, reason: CoverReason::PictureOfMonitorSize }
+    } else {
+        decision
+    }
+}
+
+/// Whether [`cover_equal`] is asked for: by the switch, else by the default, which leaves a window
+/// chosen in an older version alone.
+const fn cover_equal_asked(switch: Option<bool>, default: bool, choice: WindowChoice) -> bool {
+    match switch {
+        Some(on) => on,
+        None => default && !matches!(choice, WindowChoice::WindowOfOld),
+    }
+}
+
+/// The cover decision of a run for each "Window mode": the choice can change while the game runs, all
+/// else it depends on is fixed at the first present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoverDecisions {
+    /// As the game was started.
+    started: CoverDecision,
+    automatic: CoverDecision,
+    full_screen: CoverDecision,
+}
+
+impl CoverDecisions {
+    /// With "Window" the automatic one stands ready; [`cover_shows`] keeps it off the screen.
+    const fn at(self, live: Option<WindowChoice>) -> CoverDecision {
+        match live {
+            None => self.started,
+            Some(WindowChoice::FullScreen) => self.full_screen,
+            Some(WindowChoice::Automatic | WindowChoice::WindowOfOld | WindowChoice::Window) => self.automatic,
+        }
+    }
+}
+
+/// Whether cover is to be seen: decided for, and the player has not chosen a window since.
+fn cover_shows(mode: FlipCoverMode, live: Option<WindowChoice>) -> bool {
+    mode.is_on() && live != Some(WindowChoice::Window)
+}
+
 #[cfg(test)]
 fn decide_flip_cover(
     frame_gen_on: bool,
@@ -28459,7 +29212,21 @@ fn decide_flip_cover(
     )
 }
 
-static FLIP_COVER_DECISION: OnceLock<CoverDecision> = OnceLock::new();
+static FLIP_COVER_DECISION: OnceLock<CoverDecisions> = OnceLock::new();
+
+/// What is done when the automatic window mode fills a screen of the picture's own size, for a player
+/// who may be used to a window (`xiaohu-hle`'s settings say it once on the screen).
+static ON_SCREEN_FILLED: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what follows when [`cover_equal`]'s default fills the screen. Called on the presenting thread.
+pub fn on_screen_filled(filled: fn()) {
+    let _ = ON_SCREEN_FILLED.set(filled);
+}
+
+/// Whether "Automatic" fills the screen in this run (false before the first present).
+fn automatic_covers() -> bool {
+    FLIP_COVER_DECISION.get().is_some_and(|d| d.automatic.mode.is_on())
+}
 
 fn resolve_flip_cover_decision(
     host: &Host,
@@ -28467,7 +29234,7 @@ fn resolve_flip_cover_decision(
     monitor: Option<(u32, u32)>,
     format: DXGI_FORMAT,
 ) -> CoverDecision {
-    *FLIP_COVER_DECISION.get_or_init(|| {
+    FLIP_COVER_DECISION.get_or_init(|| {
         let streamline = crate::slfg::ready() || crate::slfg::backend_streamline();
         let swap_if_cover = flip_cover_swap_size(pic, monitor, true);
         let buf_count = buffers();
@@ -28478,16 +29245,31 @@ fn resolve_flip_cover_decision(
         } else {
             true
         };
-        let decision = decide_flip_cover_with(
-            crate::dlssfg::on_at_start(),
-            startup_window_mode(),
-            pic,
-            monitor,
-            flip_cover_env(),
-            flip_windowed_env(),
-            streamline,
-            budget_ok,
-        );
+        let equal = xiaohu_core::switch::asked_either("XIAOHU_FLIP_COVER_EQUAL", "VICTORY_FLIP_COVER_EQUAL");
+        let decide = |window_mode: StartupWindowMode, choice: WindowChoice| {
+            let decision = decide_flip_cover_with(
+                crate::dlssfg::on_at_start(),
+                window_mode,
+                pic,
+                monitor,
+                flip_cover_env(),
+                flip_windowed_env(),
+                streamline,
+                budget_ok,
+            );
+            let default = xiaohu_core::menu_defaults::WINDOW_FILLS_SCREEN;
+            cover_equal(decision, cover_equal_asked(equal, default, choice))
+        };
+        let choice = startup_choice();
+        let decisions = CoverDecisions {
+            started: decide(startup_window_mode(), choice),
+            automatic: decide(
+                parse_startup_window_mode(None, false, explicit_geometry()),
+                WindowChoice::Automatic,
+            ),
+            full_screen: decide(StartupWindowMode::Borderless, WindowChoice::FullScreen),
+        };
+        let decision = decisions.started;
         tracing::info!(
             output = %format!("{}x{}", pic.0, pic.1),
             monitor = %monitor.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}")),
@@ -28517,30 +29299,27 @@ fn resolve_flip_cover_decision(
                 buf_count,
             );
         }
-        decision
+        if decision.reason == CoverReason::PictureOfMonitorSize
+            && equal.is_none()
+            && choice == WindowChoice::Automatic
+            && let Some(filled) = ON_SCREEN_FILLED.get()
+        {
+            filled();
+        }
+        decisions
     })
+    .at(live_choice())
 }
 
 fn resolved_flip_cover_decision() -> CoverDecision {
-    FLIP_COVER_DECISION.get().copied().unwrap_or(CoverDecision {
-        mode: FlipCoverMode::Off,
-        reason: CoverReason::FrameGenOff,
-    })
+    FLIP_COVER_DECISION.get().map_or(
+        CoverDecision { mode: FlipCoverMode::Off, reason: CoverReason::FrameGenOff },
+        |decisions| decisions.at(live_choice()),
+    )
 }
 
 fn resolved_flip_cover_mode() -> FlipCoverMode {
     resolved_flip_cover_decision().mode
-}
-
-fn explicit_windowed_display_mode() -> bool {
-    std::env::var("XIAOHU_DISPLAY_MODE")
-        .or_else(|_| std::env::var("VICTORY_DISPLAY_MODE"))
-        .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
-        .ok()
-        .is_some_and(|v| {
-            let t = v.trim();
-            t.eq_ignore_ascii_case("windowed") || t.eq_ignore_ascii_case("window")
-        })
 }
 
 /// Swap-chain size for `XIAOHU_FLIP_COVER`: expands to `monitor` when active
@@ -28717,7 +29496,7 @@ fn oversized_generation_warning(output: (u32, u32), client: (u32, u32), offered:
     ))
 }
 
-fn with_per_monitor_dpi<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn with_per_monitor_dpi<T>(f: impl FnOnce() -> T) -> T {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
@@ -28738,7 +29517,7 @@ fn with_per_monitor_dpi<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn monitor_rect_pixels(hwnd: HWND) -> Option<RECT> {
+pub(crate) fn monitor_rect_pixels(hwnd: HWND) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     with_per_monitor_dpi(|| {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -28755,7 +29534,7 @@ fn pixel_size(rect: RECT) -> (u32, u32) {
 
 /// The client area of window `hwnd` in its own pixels (as the swap chain's
 /// are, whatever DPI awareness the process declared), if it can be read.
-fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+pub(crate) fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     let mut rect = RECT::default();
     // SAFETY: plain queries; the window may be gone, which only fails them.
     let read = with_per_monitor_dpi(|| unsafe { GetClientRect(HWND(hwnd as *mut _), &mut rect).is_ok() });
@@ -28929,6 +29708,24 @@ mod oversized_generation_tests {
     }
 
     #[test]
+    fn a_picture_without_the_interface_plane_keeps_a_full_screens_buffers() {
+        use super::kept_buffers;
+        let (hd, qhd, uhd) = ((1920, 1080), (2560, 1440), (3840, 2160));
+        // The 4K interface has made them the monitor's size; the scene alone is smaller.
+        assert_eq!(kept_buffers(hd, uhd, Some(uhd)), Some(uhd));
+        assert_eq!(kept_buffers(hd, qhd, Some(qhd)), Some(qhd));
+        // Nothing to keep: the same size, a larger picture, no buffers yet.
+        assert_eq!(kept_buffers(uhd, uhd, Some(uhd)), None);
+        assert_eq!(kept_buffers(uhd, qhd, Some(qhd)), None);
+        assert_eq!(kept_buffers(hd, (0, 0), Some(uhd)), None);
+        // Buffers of another size than the monitor's, or an unknown one: as before.
+        assert_eq!(kept_buffers(hd, qhd, Some((3440, 1440))), None);
+        assert_eq!(kept_buffers(hd, uhd, None), None);
+        // Another shape (cover's buffers after "Full screen" was chosen): "Full screen" stretches it.
+        assert_eq!(kept_buffers(qhd, (3440, 1440), Some((3440, 1440))), None);
+    }
+
+    #[test]
     fn flip_switches_parse_and_default_off() {
         use super::{
             CoverReason, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_SCALING_NONE,
@@ -28956,6 +29753,11 @@ mod oversized_generation_tests {
         assert_eq!(parse_startup_window_mode(None, true, false), StartupWindowMode::Borderless);
         assert_eq!(parse_startup_window_mode(None, false, true), StartupWindowMode::ExplicitGeometry);
         assert_eq!(parse_startup_window_mode(Some("windowed"), false, false), StartupWindowMode::ExplicitWindowed);
+        // The settings' "Automatic" is no mode of its own: cover must stay possible.
+        for word in ["automatic", " Auto ", "default"] {
+            assert_eq!(parse_startup_window_mode(Some(word), false, false), StartupWindowMode::DefaultWindowed);
+            assert_eq!(parse_startup_window_mode(Some(word), false, true), StartupWindowMode::ExplicitGeometry);
+        }
         assert_eq!(parse_startup_window_mode(Some("borderless"), false, false), StartupWindowMode::Borderless);
         assert_eq!(parse_startup_window_mode(Some("fullscreen"), false, false), StartupWindowMode::Fullscreen);
         assert_eq!(parse_startup_window_mode(Some("exclusive"), false, false), StartupWindowMode::Fullscreen);
@@ -29086,6 +29888,37 @@ mod oversized_generation_tests {
         );
         assert_eq!(d_equal.mode, FlipCoverMode::Off);
         assert_eq!(d_equal.reason, CoverReason::OutputAlreadyCoversMonitor);
+
+        // XIAOHU_FLIP_COVER_EQUAL turns that one case on and touches no other.
+        let equal = super::cover_equal(d_equal, true);
+        assert_eq!(equal.mode, FlipCoverMode::On);
+        assert_eq!(equal.reason, CoverReason::PictureOfMonitorSize);
+        assert_eq!(super::cover_equal(d_equal, false), d_equal);
+        assert_eq!(super::cover_equal(d_default, true), d_default);
+        // The words stand in the "; "-separated "in effect: display:" line, which the report cuts at each one.
+        for d in [d_equal, equal, d_default] {
+            assert!(!d.describe().contains(';'), "{}", d.describe());
+        }
+        // Whether it is asked for: the switch, else the default, which a window chosen before the update is
+        // left out of.
+        use super::{WindowChoice, cover_equal_asked};
+        for choice in [WindowChoice::Automatic, WindowChoice::WindowOfOld] {
+            assert!(cover_equal_asked(Some(true), false, choice));
+            assert!(!cover_equal_asked(Some(false), true, choice));
+            assert!(!cover_equal_asked(None, false, choice));
+        }
+        assert!(cover_equal_asked(None, true, WindowChoice::Automatic));
+        assert!(!cover_equal_asked(None, true, WindowChoice::WindowOfOld));
+        for (output, monitor, cover, wm) in [
+            ((2560, 1440), Some((2560, 1440)), FlipCoverEnv::ExplicitOff, StartupWindowMode::DefaultWindowed),
+            ((2560, 1440), Some((2560, 1440)), FlipCoverEnv::Unset, StartupWindowMode::ExplicitWindowed),
+            ((2560, 1440), Some((2560, 1440)), FlipCoverEnv::Unset, StartupWindowMode::ExplicitGeometry),
+            ((3840, 2160), Some((2560, 1440)), FlipCoverEnv::Unset, StartupWindowMode::DefaultWindowed),
+            ((2560, 1440), None, FlipCoverEnv::Unset, StartupWindowMode::DefaultWindowed),
+        ] {
+            let d = decide_flip_cover(true, wm, output, monitor, cover, FlipWindowedEnv::Unset);
+            assert_eq!(super::cover_equal(d, true).mode, FlipCoverMode::Off, "{output:?} {monitor:?} {wm:?}");
+        }
 
         // Monitor smaller than output on either axis -> default OFF.
         for (out, mon) in [((3840, 2160), (2560, 1440)), ((2560, 1440), (1920, 1440)), ((2560, 1440), (2560, 1080))] {
@@ -29225,7 +30058,14 @@ mod oversized_generation_tests {
         assert_eq!(borderless_match_swap_size((1920, 1080), Some((3840, 2160)), true), (3840, 2160));
         assert_eq!(borderless_match_swap_size((1920, 1080), Some((3440, 1440)), true), (3440, 1440));
         assert_eq!(borderless_match_swap_size((1920, 1080), Some((1920, 1080)), true), (1920, 1080));
-        assert_eq!(borderless_match_swap_size((3840, 2160), Some((2560, 1440)), true), (3840, 2160));
+        // A picture larger than the monitor is scaled down into a monitor-sized chain, which
+        // may tear again (variable refresh) and needs no pixel kept off the screen.
+        let larger = borderless_match_swap_size((3840, 2160), Some((2560, 1440)), true);
+        assert_eq!(larger, (2560, 1440));
+        assert!(super::SwapChainPolicy::new(larger, Some((2560, 1440)), true).tearing);
+        assert!(!super::SwapChainPolicy::new((3840, 2160), Some((2560, 1440)), true).tearing);
+        assert_eq!(borderless_match_swap_size((3840, 2160), Some((2560, 1440)), false), (3840, 2160));
+        assert_eq!(borderless_match_swap_size((3840, 2160), None, true), (3840, 2160));
         assert_eq!(borderless_match_swap_size((1920, 1080), Some((3840, 2160)), false), (1920, 1080));
 
         // Swap-chain params for BorderlessMatchMode.
@@ -30135,6 +30975,7 @@ impl Meter {
             };
             crate::overlay::perf::second(busy, copy_mb);
             crate::hostmem::second();
+            trim_idle_scratch();
             crate::placedrt::second();
             crate::heaps::second(now);
             crate::bgwork::tick(now);
@@ -30367,6 +31208,7 @@ impl Meter {
                 crate::list::record_priority_line();
                 crate::list::staged_texture_copy_line();
                 crate::cardzones::report();
+                crate::texevents::skip_same_line(line_frames);
                 crate::shadow::memory_line();
                 crate::shadow::tls_summary_line();
                 crate::descriptor::fill_line();
@@ -30392,6 +31234,7 @@ impl Meter {
                 crate::rt::instance_sanitize_line(line_frames);
                 crate::rt::compact_status_line();
                 crate::rt::fast_barriers_status_line();
+                crate::rt::kept_tops_line();
                 crate::rt_flags::tlas_fast_build_status_line();
                 vblanks::status_line();
                 crate::dlssfg::fsr_kept_timer_status_line();
@@ -34380,7 +35223,6 @@ impl Host {
         let cover_decision = resolve_flip_cover_decision(self, pic, mon_for_cover, format);
         let cover = cover_decision.mode;
         let windowed_opt = flip_windowed_mode();
-        let match_mode = borderless_match_mode();
         let shown_in = SHOWN_IN.load(Ordering::Acquire);
         // Once a window is shown the live borderless state below takes precedence.
         // Re-read the startup configuration on window replacement (shown_in == 0).
@@ -34389,18 +35231,26 @@ impl Host {
                 startup_window_mode(),
                 StartupWindowMode::Borderless | StartupWindowMode::Fullscreen
             );
+        let cover_wanted = cover_shows(cover, live_choice());
         let borderless_now = if shown_in == 0 {
-            startup_is_borderless || cover.is_on()
+            startup_is_borderless || cover_wanted
         } else {
             BORDERLESS_STATE.load(Ordering::Relaxed)
         };
-        let cover_active = cover.is_on()
-            && !explicit_windowed_display_mode()
-            && (shown_in == 0 || BORDERLESS_STATE.load(Ordering::Relaxed));
-        let borderless_scale_active = !cover_active
-            && match_mode == BorderlessMatchMode::MonitorScale
+        let cover_active =
+            cover_wanted && (shown_in == 0 || BORDERLESS_STATE.load(Ordering::Relaxed));
+        // Streamline's frame generation wants the buffers as large as the picture. The monitor is asked for as
+        // `for_planes` does: `mon_for_cover` can still be the old one after the window was moved to another
+        // monitor, and buffers of that size would be kept on a smaller screen (no tearing, no variable refresh).
+        let kept = (shown_in != 0
             && borderless_now
-            && !(crate::slfg::ready() || crate::slfg::backend_streamline());
+            && !cover_active
+            && !(crate::slfg::ready() || crate::slfg::backend_streamline()))
+        .then(|| kept_buffers(pic, made_size(), monitor_pixels()))
+        .flatten();
+        let borderless_scale_active = !cover_active
+            && borderless_now
+            && borderless_scale_asked();
         let (width, height, desired_picture_size, desired_scale_fit) = if cover_active {
             let target = flip_cover_swap_size(pic, mon_for_cover, true);
             let packed = if target != pic {
@@ -34408,7 +35258,9 @@ impl Host {
             } else {
                 0
             };
-            (target.0, target.1, packed, false)
+            // A present without the interface plane can be smaller than the monitor-sized
+            // picture this was decided for: it fills the screen as that one does.
+            (target.0, target.1, packed, cover_decision.reason == CoverReason::PictureOfMonitorSize)
         } else if borderless_scale_active {
             let target = borderless_match_swap_size(pic, mon_for_cover, true);
             if target != pic {
@@ -34434,6 +35286,18 @@ impl Host {
         } else if windowed_opt.is_on() && !cover.is_on() && !is_borderless() {
             let target = flip_windowed_swap_size(pic, window_client_pixels(), monitor_pixels(), true);
             (target.0, target.1, 0, false)
+        } else if let Some(made) = kept {
+            static KEPT_LOGGED: std::sync::Once = std::sync::Once::new();
+            KEPT_LOGGED.call_once(|| {
+                tracing::info!(
+                    picture = ?pic,
+                    buffers = ?made,
+                    frame,
+                    "swap chain: a picture without the title's interface plane is drawn into the buffers as they \
+                     are, instead of making them again (said once)"
+                );
+            });
+            (made.0, made.1, u64::from(pic.0) << 32 | u64::from(pic.1), true)
         } else {
             (pic.0, pic.1, 0, false)
         };
@@ -35434,6 +36298,7 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             tracing::info!("{}", crate::dxgi::vsync_status_line(!tearing_on));
+            xiaohu_core::logging::title_runs();
             {
                 static DISPLAY_LOGGED: std::sync::Once = std::sync::Once::new();
                 DISPLAY_LOGGED.call_once(|| {
@@ -35450,11 +36315,7 @@ impl Host {
                     } else {
                         "off (unsupported)"
                     };
-                    let dm_env = std::env::var("XIAOHU_DISPLAY_MODE")
-                        .or_else(|_| std::env::var("VICTORY_DISPLAY_MODE"))
-                        .ok()
-                        .map(|v| v.trim().to_ascii_lowercase())
-                        .filter(|v| !v.is_empty());
+                    let dm_env = asked_display_mode();
                     let borderless_queued = matches!(
                         display_mode.as_str(),
                         "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive"
@@ -35465,7 +36326,10 @@ impl Host {
                         if dm_env.is_some() {
                             "borderless (environment)"
                         } else if cover_mode.is_on() {
-                            if cover_decision.reason == CoverReason::DefaultFrameGenSmallerThanMonitor {
+                            if matches!(
+                                cover_decision.reason,
+                                CoverReason::DefaultFrameGenSmallerThanMonitor | CoverReason::PictureOfMonitorSize
+                            ) {
                                 "borderless (default cover)"
                             } else {
                                 "borderless (XIAOHU_FLIP_COVER)"
@@ -35527,6 +36391,7 @@ impl Host {
                     );
                 });
             }
+            crate::screenpath::start();
             self.log_video_memory("right after the swap chain is made");
             static CACHE_BACK_BUFFERS: OnceLock<bool> = OnceLock::new();
             let cache = !is_proxy && crate::perf_flags::env_bool_default_off(
@@ -35614,6 +36479,27 @@ pub(crate) fn monitor_pixels() -> Option<(u32, u32)> {
         MONITOR_PIXELS_CACHE.store(u64::from(size.0) << 32 | u64::from(size.1), Ordering::Relaxed);
     }
     Some(size)
+}
+
+/// The window the swap chain was made for.
+pub(crate) fn shown_window() -> Option<HWND> {
+    let hwnd = SHOWN_IN.load(Ordering::Acquire);
+    (hwnd != 0).then_some(HWND(hwnd as *mut _))
+}
+
+/// Whether a framed window is made so that Windows can show it directly (`XIAOHU_FLIP_WINDOWED`).
+pub(crate) fn window_promoted() -> bool {
+    flip_windowed_mode().is_on() && !resolved_flip_cover_mode().is_on()
+}
+
+/// The monitor the picture's window is on (an `HMONITOR` as a number): the title's window
+/// before the swap chain is made, the primary monitor while there is none.
+pub(crate) fn shown_monitor() -> isize {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow};
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    let window = if shown != 0 { HWND(shown as *mut _) } else { title_window().unwrap_or_default() };
+    // SAFETY: a plain query; no window or one that is gone gives the primary monitor.
+    unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY) }.0 as isize
 }
 
 /// Candidate visible top-level window of this process inspected for unhooked
@@ -37290,13 +38176,29 @@ pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.contains(&result.0) {
         said.push(result.0);
-        tracing::warn!(
-            result = format_args!("{:#010x}", result.0 as u32),
-            message = %result.message(),
-            "swap chain: Present did not plainly succeed (said once per result)"
-        );
+        if is_occluded(result) {
+            tracing::info!(
+                result = format_args!("{:#010x}", result.0 as u32),
+                message = %result.message(),
+                "swap chain: Present skipped while the window is occluded (said once per result)"
+            );
+        } else {
+            tracing::warn!(
+                result = format_args!("{:#010x}", result.0 as u32),
+                message = %result.message(),
+                "swap chain: Present did not plainly succeed (said once per result)"
+            );
+        }
     }
     false
+}
+
+/// `DXGI_STATUS_OCCLUDED`: the window is minimized, covered, or the screen
+/// is locked; not a fault.
+const DXGI_STATUS_OCCLUDED: i32 = 0x087A_0001;
+
+fn is_occluded(result: windows::core::HRESULT) -> bool {
+    result.0 == DXGI_STATUS_OCCLUDED
 }
 
 /// Whether a Present with this result took the picture ([`presented`]).
@@ -37306,8 +38208,16 @@ fn took(result: windows::core::HRESULT) -> bool {
 
 #[cfg(test)]
 mod present_count_tests {
-    use super::{presented, took};
+    use super::{is_occluded, presented, took};
     use windows::core::HRESULT;
+
+    #[test]
+    fn occluded_present_is_classified_as_benign_info() {
+        assert!(is_occluded(HRESULT(0x087A_0001)));
+        assert!(!is_occluded(HRESULT(0)));
+        assert!(!is_occluded(HRESULT(0x087A_0008)));
+        assert!(!is_occluded(HRESULT(0x887A_0005_u32 as i32)));
+    }
 
     #[test]
     fn only_a_present_the_swap_chain_took_is_counted() {
@@ -37405,14 +38315,13 @@ impl Host {
         Some([own_budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
-    /// Cached `(VendorId, DedicatedVideoMemory)` queried once via `GetDesc1`.
-    fn cached_adapter_info(&self) -> Option<(u32, u64)> {
+    /// Cached `(VendorId, DedicatedVideoMemory, is_amd)` queried once via `GetDesc1`.
+    fn cached_adapter_info(&self) -> Option<(u32, u64, bool)> {
         *self.adapter_info.get_or_init(|| {
-            // SAFETY: plain query on the host's live DXGI adapter.
             self.adapter
                 .as_ref()
-                .and_then(|a| unsafe { a.GetDesc1() }.ok())
-                .map(|d| (d.VendorId, d.DedicatedVideoMemory as u64))
+                .and_then(|a| crate::adapter_ids::desc(a).ok())
+                .map(|d| (d.VendorId, d.DedicatedVideoMemory as u64, desc_amd(&d)))
         })
     }
 
@@ -37421,13 +38330,13 @@ impl Host {
     /// budget this does not move with other processes or `--card-budget`.
     /// Capped by `XIAOHU_SIMULATE_VRAM_MB` when simulation is active.
     pub(crate) fn adapter_memory(&self) -> u64 {
-        let real = self.cached_adapter_info().map_or(0, |(_, mem)| mem);
+        let real = self.cached_adapter_info().map_or(0, |(_, mem, _)| mem);
         crate::dxgi::cap_dedicated_bytes(real)
     }
 
     /// PCI vendor ID of the host GPU adapter (`GetDesc1().VendorId`), if known.
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
-        self.cached_adapter_info().map(|(vendor, _)| vendor)
+        self.cached_adapter_info().map(|(vendor, _, _)| vendor)
     }
 
     /// The resolved host policy, preserving an unknown architecture for the pager.
@@ -37435,9 +38344,10 @@ impl Host {
         self.uma
     }
 
-    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002` and not a
+    /// hidden NVIDIA or Intel card under Wine/DXVK).
     pub(crate) fn is_amd(&self) -> bool {
-        self.cached_adapter_info().is_some_and(|(vendor, _)| vendor == 0x1002)
+        self.cached_adapter_info().is_some_and(|(_, _, is_amd)| is_amd)
     }
 
     /// Whether the host D3D12 device is backed by vkd3d-proton under Wine/Proton.
@@ -37450,14 +38360,14 @@ impl Host {
     /// Whether the host uses NVIDIA's proprietary driver and reports dedicated video memory.
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.cached_adapter_info()
-            .is_some_and(|(_, mem)| self.nvidia_driver && mem > 0)
+            .is_some_and(|(_, mem, _)| self.nvidia_driver && mem > 0)
     }
 
     /// Dedicated local video memory of the host GPU in MiB, from DXGI `GetDesc1`
     /// (capped by `XIAOHU_SIMULATE_VRAM_MB` when active).
     pub(crate) fn dedicated_vram_mb(&self) -> Option<u64> {
         self.cached_adapter_info()
-            .map(|(_, mem)| crate::dxgi::cap_dedicated_mb(mem >> 20))
+            .map(|(_, mem, _)| crate::dxgi::cap_dedicated_mb(mem >> 20))
             .filter(|&mb| mb > 0)
     }
 
@@ -37659,23 +38569,27 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
-        // SAFETY: plain creation and mapping of a CPU-visible buffer.
-        let made = unsafe {
+        let made = crate::heaps::again_if_refused(|| size, || {
+            // One made and not mapped goes before it is made again.
+            buffer = None;
             let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommitShared);
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+            // SAFETY: plain creation and mapping of a CPU-visible buffer.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .and_then(|()| {
+                        let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                        b.Map(0, None, Some(&mut data))
+                    })
+            }
+        });
         match made {
             Ok(()) => {
                 let b = buffer?;
@@ -38124,18 +39038,20 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        let made = crate::heaps::again_if_refused(|| size, || {
             let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommitUav);
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
+            // SAFETY: plain creation of a device-local buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }
+        });
         match made {
             Ok(()) => {
                 let b = buffer?;
@@ -38256,11 +39172,12 @@ impl Host {
             if !crate::hitch::in_bg_alloc() {
                 crate::alloc_bg::note_fg_heap_grow(crate::alloc_bg::HeapGrowKind::UavInHeap, need);
             }
-            let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::HeapGrow);
-            let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateHeap);
-            // SAFETY: plain creation.
-            let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-            drop(_hitch);
+            let made = crate::heaps::again_if_refused(|| need, || {
+                let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::HeapGrow);
+                let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateHeap);
+                // SAFETY: plain creation.
+                unsafe { self.device.CreateHeap(&desc, &mut heap) }
+            });
             match made.ok().and(heap) {
                 Some(heap) => {
                     let _ = crate::alloc_bg::enqueue_default_heap_refill(self.device.clone(), need);
@@ -38384,10 +39301,11 @@ impl Host {
         if !crate::hitch::in_bg_alloc() {
             crate::alloc_bg::note_fg_heap_grow(crate::alloc_bg::HeapGrowKind::BufferHeap, need);
         }
-        let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::HeapGrow);
-        // SAFETY: plain creation.
-        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
-        drop(_hitch);
+        let made = crate::heaps::again_if_refused(|| need, || {
+            let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::HeapGrow);
+            // SAFETY: plain creation.
+            unsafe { self.device.CreateHeap(&desc, &mut heap) }
+        });
         match made.as_ref().ok().and(heap) {
             Some(heap) => {
                 reservation.commit();
@@ -38555,11 +39473,18 @@ fn marker_texts(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: 
 /// Says when a list's `history` has another number of marker commands
 /// than the `notes` kept for it: the host list was reset or recorded again
 /// since, and the texts paired with its commands may be another
-/// recording's. Nothing when they agree.
+/// recording's. Nothing when they agree. Fewer commands than notes and a first
+/// command that does not begin the list: the start of the history seems to be
+/// lost, and the count of commands done need not be a place in the rest.
 fn notes_against(history: &[D3D12_AUTO_BREADCRUMB_OP], notes: usize) -> String {
     let markers = history.iter().filter(|op| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
     if markers == notes {
         String::new()
+    } else if markers < notes && history.first() != Some(&D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST) {
+        format!(
+            " (its {markers} marker commands against {notes} texts kept, and it does not start with the list's begin: \
+             the start of its history seems lost, and the count may not say where the card stopped)"
+        )
     } else {
         format!(
             " (its {markers} marker commands against {notes} texts kept: the list was recorded again since, the \
@@ -38751,6 +39676,10 @@ mod removal_report_tests {
         assert_eq!(notes_against(&history(), 6), "");
         let text = notes_against(&history(), 4);
         assert!(text.contains("its 6 marker commands against 4 texts kept"), "{text}");
+        // A history that has lost its start.
+        let text = notes_against(&[M, D], 4);
+        assert!(text.contains("its 1 marker commands against 4 texts kept"), "{text}");
+        assert!(text.contains("the start of its history seems lost"), "{text}");
     }
 
     #[test]
@@ -38990,16 +39919,27 @@ const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
 static STARTUP_BORDERLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BORDERLESS_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Sets whether the swap chain's window starts in borderless fullscreen when
-/// `XIAOHU_DISPLAY_MODE` is not set in the environment.
-pub fn set_startup_borderless(on: bool) {
-    STARTUP_BORDERLESS.store(on, Ordering::Relaxed);
+/// Takes the settings' "Window mode": for the start while no window is shown yet (`XIAOHU_DISPLAY_MODE`
+/// in the environment goes over it), else at once, over everything the game was started with.
+pub fn set_window_choice(choice: WindowChoice) {
+    STARTUP_CHOICE.store(choice as u8, Ordering::Relaxed);
+    STARTUP_BORDERLESS.store(choice == WindowChoice::FullScreen, Ordering::Relaxed);
+    // Between two windows (the title makes its own again) a choice made before stands, and is changed.
+    if SHOWN_IN.load(Ordering::Acquire) == 0 && live_choice().is_none() {
+        return;
+    }
+    LIVE_CHOICE.store(choice as u8, Ordering::Relaxed);
+    set_borderless(match choice {
+        WindowChoice::FullScreen => true,
+        WindowChoice::Window => false,
+        WindowChoice::Automatic | WindowChoice::WindowOfOld => automatic_covers(),
+    });
 }
 
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
 /// no window is shown yet.
-pub fn set_borderless(on: bool) -> bool {
+fn set_borderless(on: bool) -> bool {
     let hwnd = SHOWN_IN.load(Ordering::Acquire);
     if hwnd == 0 {
         return false;
@@ -39297,13 +40237,43 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return false;
     }
     if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        // On the window's own thread and synchronous: the style and place
-        // are changed and `WINDOWED` updated before it returns (only the
-        // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
-        report_key_switch(ON_ALT_ENTER.get());
+        key_switch(HWND(hwnd));
     }
     true
+}
+
+/// Alt+Enter's switch between a window and the filled screen, with the choice that goes with it.
+fn key_switch(hwnd: HWND) {
+    let filling = || {
+        WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.hwnd == hwnd.0 as usize)
+    };
+    let leaving = filling();
+    let before = LIVE_CHOICE.load(Ordering::Relaxed);
+    let to = if leaving {
+        LEFT_FOR_WINDOW.store(window_choice() as u8, Ordering::Relaxed);
+        WindowChoice::Window
+    } else {
+        back_from_window(
+            WindowChoice::from_u8(LEFT_FOR_WINDOW.load(Ordering::Relaxed)),
+            automatic_covers(),
+        )
+    };
+    // Before the switch: a present in between then has the buffers for what is coming.
+    LIVE_CHOICE.store(to as u8, Ordering::Relaxed);
+    // On the window's own thread and synchronous: the style and place
+    // are changed and `WINDOWED` updated before it returns (only the
+    // menu's and the start's switches are posted, as `WM_APP_*`).
+    switch_borderless(hwnd);
+    if filling() == leaving {
+        // It could not be made: nothing has changed, and nothing is kept.
+        LIVE_CHOICE.store(before, Ordering::Relaxed);
+        return;
+    }
+    report_key_switch(ON_ALT_ENTER.get());
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -39357,18 +40327,20 @@ pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize
 }
 
 fn startup_display_mode(cover_mode: FlipCoverMode) -> String {
-    std::env::var("XIAOHU_DISPLAY_MODE")
-        .or_else(|_| std::env::var("VICTORY_DISPLAY_MODE"))
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| {
-            if cover_mode.is_on() || STARTUP_BORDERLESS.load(Ordering::Relaxed) {
-                "borderless".to_owned()
-            } else {
-                String::new()
-            }
-        })
+    // A choice made in the game goes over what it was started with.
+    let live = live_choice();
+    let asked = if live.is_none() { asked_display_mode() } else { None };
+    asked.unwrap_or_else(|| {
+        let full_screen = match live {
+            Some(choice) => choice == WindowChoice::FullScreen,
+            None => STARTUP_BORDERLESS.load(Ordering::Relaxed),
+        };
+        if cover_shows(cover_mode, live) || full_screen {
+            "borderless".to_owned()
+        } else {
+            String::new()
+        }
+    })
 }
 
 fn apply_startup_display_mode(hwnd: HWND) {
@@ -39519,7 +40491,10 @@ fn switch_borderless(hwnd: HWND) {
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         // The same switch words as the swap chain's `XIAOHU_NO_TEARING`.
         let size = OUTPUT_SIZE.load(Ordering::Relaxed);
-        let composed = is_oversized(((size >> 32) as u32, size as u32), pixel_size(m))
+        // With `scale` a larger chain is made again at the monitor's size once the window is
+        // borderless: nothing to keep the pixel off for. Not with cover, which leaves a larger one as it is.
+        let scaled = borderless_scale_asked() && !resolved_flip_cover_mode().is_on();
+        let composed = (is_oversized(((size >> 32) as u32, size as u32), pixel_size(m)) && !scaled)
             || (borderless_match_mode() == BorderlessMatchMode::Composed
                 && UNDERSIZED_SWAPCHAIN.load(Ordering::Relaxed))
             || xiaohu_core::switch::on_either("XIAOHU_NO_TEARING", "VICTORY_NO_TEARING")
@@ -39601,6 +40576,48 @@ mod alt_enter_tests {
 
     fn a_window_before() -> Windowed {
         Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
+    }
+
+    /// Alt+Enter goes from the filled screen to a window and back to where it came from.
+    #[test]
+    fn the_key_goes_back_to_what_it_came_from() {
+        use super::{WindowChoice, back_from_window, choice_to_show};
+        // Started in a window: the automatic way where it fills the screen, else full screen.
+        for left in [None, Some(WindowChoice::Automatic)] {
+            assert_eq!(back_from_window(left, true), WindowChoice::Automatic);
+            assert_eq!(back_from_window(left, false), WindowChoice::FullScreen);
+        }
+        assert_eq!(back_from_window(Some(WindowChoice::FullScreen), true), WindowChoice::FullScreen);
+
+        // The row: the live choice, else the start's; an old window by what is on the screen.
+        let old = WindowChoice::WindowOfOld;
+        assert_eq!(choice_to_show(None, WindowChoice::Automatic, false), WindowChoice::Automatic);
+        assert_eq!(choice_to_show(None, WindowChoice::Automatic, true), WindowChoice::Automatic);
+        assert_eq!(choice_to_show(None, old, false), WindowChoice::Window);
+        assert_eq!(choice_to_show(None, old, true), WindowChoice::Automatic);
+        assert_eq!(choice_to_show(Some(WindowChoice::Window), old, true), WindowChoice::Window);
+        for choice in [WindowChoice::Automatic, old, WindowChoice::Window, WindowChoice::FullScreen] {
+            assert_eq!(WindowChoice::from_u8(choice as u8), Some(choice));
+        }
+        assert_eq!(WindowChoice::from_u8(super::NO_CHOICE), None);
+    }
+
+    /// A window chosen in the game takes cover off the screen, and the other choices each have their own
+    /// decision, whatever the game was started with.
+    #[test]
+    fn each_window_choice_has_its_cover_decision() {
+        use super::{CoverDecision, CoverDecisions, CoverReason, FlipCoverMode, WindowChoice, cover_shows};
+        let off = CoverDecision { mode: FlipCoverMode::Off, reason: CoverReason::ExplicitWindowedDisplayMode };
+        let on = CoverDecision { mode: FlipCoverMode::On, reason: CoverReason::PictureOfMonitorSize };
+        let full = CoverDecision { mode: FlipCoverMode::Off, reason: CoverReason::OutputAlreadyCoversMonitor };
+        let decisions = CoverDecisions { started: off, automatic: on, full_screen: full };
+        assert_eq!(decisions.at(None), off);
+        assert_eq!(decisions.at(Some(WindowChoice::Automatic)), on);
+        assert_eq!(decisions.at(Some(WindowChoice::FullScreen)), full);
+        assert!(cover_shows(FlipCoverMode::On, None));
+        assert!(cover_shows(FlipCoverMode::On, Some(WindowChoice::Automatic)));
+        assert!(!cover_shows(FlipCoverMode::On, Some(WindowChoice::Window)));
+        assert!(!cover_shows(FlipCoverMode::Off, Some(WindowChoice::Automatic)));
     }
 
     /// The callback gets the mode the window ended in: borderless after a
@@ -40229,6 +41246,29 @@ fn pump() {
     }
 }
 
+/// Whether an adapter with this PCI vendor ID and description is really AMD
+/// (`VendorId == 0x1002`). Under Wine, DXVK's DXGI can report a hidden NVIDIA
+/// (`dxgi.hideNvidiaGpu`) or Intel (`dxgi.hideIntelGpu`) card with AMD's vendor
+/// ID while keeping the card's name in `Description`; checking the description
+/// avoids enabling AMD-only workarounds on those cards.
+fn amd_adapter(vendor: u32, description: &str) -> bool {
+    let name = description.to_ascii_uppercase();
+    vendor == 0x1002 && !name.contains("NVIDIA") && !name.contains("INTEL")
+}
+
+/// Whether `desc` describes a real AMD adapter ([`amd_adapter`]).
+pub(crate) fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    amd_adapter(
+        desc.VendorId,
+        &String::from_utf16_lossy(&desc.Description[..end]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -40248,6 +41288,54 @@ mod tests {
             assert_eq!(spare.take(SCRATCH_FIRST), Some(1));
             assert_eq!(spare.take(SCRATCH_CHUNK), Some(5));
             assert_eq!(spare.bytes, 0);
+        }
+    }
+
+    #[test]
+    fn idle_scratch_stays_unless_the_switch_asks() {
+        use super::scratch_idle_trim_for;
+        assert!(!scratch_idle_trim_for(None), "off by default");
+        assert!(!scratch_idle_trim_for(Some(false)));
+        assert!(scratch_idle_trim_for(Some(true)));
+    }
+
+    #[test]
+    fn idle_scratch_goes_a_few_at_a_time_and_chunks_in_use_stay() {
+        use super::{SCRATCH_CHUNK, SCRATCH_FIRST, SCRATCH_IDLE_MOST, SCRATCH_IDLE_MS, Spare, scratch_idle};
+        assert!(!scratch_idle(1_000, 1_000 + SCRATCH_IDLE_MS - 1));
+        assert!(scratch_idle(1_000, 1_000 + SCRATCH_IDLE_MS));
+        assert!(!scratch_idle(2_000, 1_000), "a clock read earlier than the stamp is not an age");
+        for indexed in [false, true] {
+            // The busiest frame takes ten chunks (id, given at) and gives them back at 0.
+            let mut spare = Spare::new(indexed);
+            for id in 0..10u64 {
+                let size = if id % 2 == 0 { SCRATCH_FIRST } else { SCRATCH_CHUNK };
+                assert_eq!(spare.give((id, 0u64), size, u64::MAX), None);
+            }
+            // After it every frame takes one of each size: always the same two.
+            let mut now = 0;
+            while now < SCRATCH_IDLE_MS {
+                now += 1_000;
+                for size in [SCRATCH_FIRST, SCRATCH_CHUNK] {
+                    let (id, _) = spare.take(size).unwrap();
+                    assert!(id >= 8);
+                    assert_eq!(spare.give((id, now), size, u64::MAX), None);
+                }
+            }
+            // The eight others go, a few each time, and nothing more after them.
+            let mut gone = Vec::new();
+            for _ in 0..5 {
+                let before = spare.bytes;
+                let (freed, bytes) = spare.take_old(SCRATCH_IDLE_MOST, |&(_, given)| scratch_idle(given, now));
+                assert!(freed.len() <= SCRATCH_IDLE_MOST);
+                assert_eq!(spare.bytes, before - bytes);
+                gone.extend(freed.into_iter().map(|(id, _)| id));
+            }
+            gone.sort_unstable();
+            assert_eq!(gone, (0..8).collect::<Vec<u64>>());
+            assert_eq!(spare.bytes, SCRATCH_FIRST + SCRATCH_CHUNK);
+            assert_eq!(spare.take(SCRATCH_FIRST).unwrap().0, 8);
+            assert_eq!(spare.take(SCRATCH_CHUNK).unwrap().0, 9);
         }
     }
 
@@ -42348,6 +43436,7 @@ pub(crate) mod pix_test_support {
             heap_pass_at: std::sync::atomic::AtomicU64::new(0),
             heap_pass_made: std::sync::atomic::AtomicU64::new(0),
             view_heap: std::sync::atomic::AtomicUsize::new(0),
+            index_users: std::sync::atomic::AtomicU8::new(0),
             rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -44034,12 +45123,17 @@ impl GraphicsTurn {
         if waiting {
             self.waiting.fetch_add(1, Ordering::AcqRel);
         }
+        let since = (*busy && crate::submitzones::timing()).then(std::time::Instant::now);
         let mut busy = self.available.wait_while(busy, |b| *b).unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         if waiting {
             self.waiting.fetch_sub(1, Ordering::AcqRel);
         }
         *busy = true;
+        drop(busy);
+        if let Some(since) = since {
+            crate::submitzones::turn_waited(since.elapsed());
+        }
         ReservedGraphics(self)
     }
 }
@@ -45407,5 +46501,44 @@ mod copy_pre_send_tests {
         let opaque = [Step::Run(Box::new(|| {}))];
         assert!(coalesce_steps_blocked(&writes, &opaque, &empty_close));
         assert!(!coalesce_steps_blocked(&[], &opaque, &empty_close));
+    }
+
+    #[test]
+    fn desc_amd_rejects_hidden_nvidia_and_intel_adapters_and_stops_at_nul() {
+        use super::{DXGI_ADAPTER_DESC1, amd_adapter, desc_amd};
+        let make = |vendor: u32, text: &str| {
+            let mut d = DXGI_ADAPTER_DESC1 {
+                VendorId: vendor,
+                ..Default::default()
+            };
+            for (slot, unit) in d.Description.iter_mut().zip(text.encode_utf16()) {
+                *slot = unit;
+            }
+            d
+        };
+        assert!(amd_adapter(0x1002, "AMD Radeon RX 9070 XT"));
+        assert!(amd_adapter(0x1002, "AMD graphics card"));
+        assert!(!amd_adapter(0x1002, "NVIDIA GeForce RTX 4070"));
+        assert!(!amd_adapter(0x1002, "Intel(R) Arc(TM) B580 Graphics"));
+        assert!(!amd_adapter(0x10de, "AMD Radeon RX 7900 XTX"));
+        assert!(!amd_adapter(0x8086, "AMD Radeon RX 7900 XTX"));
+
+        assert!(desc_amd(&make(0x1002, "AMD Radeon RX 7900 XTX")));
+        assert!(desc_amd(&make(0x1002, "AMD Radeon RX 6800\0NVIDIA")));
+        assert!(!desc_amd(&make(0x1002, "NVIDIA GeForce RTX 3080")));
+        assert!(!desc_amd(&make(0x1002, "Intel(R) Arc(TM) A770 Graphics")));
+    }
+
+    #[test]
+    fn deferred_write_check_flags_overlapping_writes_and_opaque_steps() {
+        use super::{HostList, Step, StepFrom};
+        assert!(HostList::deferred_write_overlaps(0x1000, 64, 0x1020, 64));
+        assert!(!HostList::deferred_write_overlaps(0x1000, 64, 0x1040, 64));
+        assert!(!HostList::deferred_write_overlaps(0x1000, 0, 0x1000, 64));
+        assert!(HostList::step_writes_range(&Step::Copy(0x1020, 0x2000, 64, StepFrom::CopyRegion), 0x1000, 64));
+        assert!(!HostList::step_writes_range(&Step::Copy(0x1040, 0x2000, 64, StepFrom::CopyRegion), 0x1000, 64));
+        assert!(HostList::step_writes_range(&Step::Run(Box::new(|| {})), 0x1000, 64));
+        assert!(!HostList::step_writes_range(&Step::Host(Box::new(|| {})), 0x1000, 64));
+        assert!(!HostList::step_writes_range(&Step::Fill(0x1000, 0x2000, 64, StepFrom::FillRoot), 0x1000, 64));
     }
 }

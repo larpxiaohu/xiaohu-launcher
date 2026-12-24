@@ -19,6 +19,7 @@ pub mod critical_threads;
 pub mod host_call;
 pub mod i18n;
 pub mod logging;
+pub mod menu_defaults;
 pub mod mod_api;
 pub mod out;
 pub mod pad;

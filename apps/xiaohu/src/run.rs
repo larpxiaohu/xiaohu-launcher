@@ -160,6 +160,7 @@ pub fn run(
     // Our replacement shaders, before warmup key stamping or the title starts.
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     if execute {
+        crate::in_effect::count_blobs_ahead(&pipelines_for_report);
         if xiaohu_gpu::init_dred_after_hang(&cfg.data_dir)
             == xiaohu_gpu::DredAfterHangOutcome::ArmedOnce
         {
@@ -540,6 +541,7 @@ pub fn run(
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
     crate::hooks::frame_batch_take(&hash, image.base());
+    crate::hooks::stream_stop(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -581,6 +583,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::no_letterbox(&hash, image.base(), image.info().size_of_image as usize);
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -607,6 +610,9 @@ pub fn run(
     // build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // Live Cascade 0 sun shadow sharpness (F1 / XIAOHU_SHADOW_SHARPNESS), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -996,6 +1002,13 @@ fn bvh_builder(image: &xiaohu_loader::LoadedImage, hash: &str) -> Result<()> {
         tracing::debug!(hw_rt, "hook: {symbol} (ray-tracing structure builder)");
     }
     bvh::now_hooked(console_prebuild);
+    if hw_rt
+        && xiaohu_core::switch::asked_either("XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH")
+            .unwrap_or(xiaohu_core::menu_defaults::REFL_RAYS_HIGH)
+    {
+        xiaohu_hle::settings::more_reflection_rays();
+        tracing::info!("reflections: more rays, by global illumination quality high unless it is set (XIAOHU_REFL_RAYS_HIGH)");
+    }
     if !hw_rt {
         let rt = xiaohu_hle::hwrt_policy::decision();
         crate::outln!(
@@ -1115,10 +1128,11 @@ fn dlss(hash: &str, image: &xiaohu_loader::LoadedImage) -> Result<()> {
     Ok(())
 }
 
-/// `XIAOHU_REFL_FULL_GRID=<mask 1-7>|all` (default off): traces the chosen
-/// entries of the title's reflection-grid table on the full render-resolution
-/// grid instead of the stock half grid (more reflection rays; water, glass
-/// and glossy surfaces less blocky and steadier). Off, not a byte is touched.
+/// `XIAOHU_REFL_FULL_GRID=water` (or `4`; default off): traces and resolves
+/// the water's reflections on the full render-resolution grid instead of the
+/// title's half grid (up to four times the rays on water). The opaque
+/// surfaces and the glass cannot ([`xiaohu_game::FULL_GRID_REFUSED`]): who
+/// asks for them is told so. Off, not a byte is touched.
 fn apply_reflection_full_grid(hash: &str, base: usize, image_size: usize) {
     let raw = std::env::var("XIAOHU_REFL_FULL_GRID")
         .ok()
@@ -1128,27 +1142,32 @@ fn apply_reflection_full_grid(hash: &str, base: usize, image_size: usize) {
         Ok(0) => return,
         Ok(mask) => mask,
         Err(value) => {
-            tracing::warn!(value = %value, "XIAOHU_REFL_FULL_GRID: not a mask 1-7 or 'all'; stock reflection grid kept");
+            tracing::warn!(value = %value, "XIAOHU_REFL_FULL_GRID: not 'water', a mask 1-7 or 'all'; stock reflection grid kept");
             return;
         }
     };
+    if mask & xiaohu_game::FULL_GRID_REFUSED != 0 {
+        tracing::warn!(
+            mask,
+            "XIAOHU_REFL_FULL_GRID: only the water (4) can go to the full grid; the title's programs for opaque surfaces (1) and glass (2) take the half grid alone, theirs stays"
+        );
+    }
+    let sites = xiaohu_game::reflection_full_grid_patches(mask);
+    if sites.is_empty() {
+        return;
+    }
     if xiaohu_game::identify(hash).is_none() {
         crate::outln!("title patch    XIAOHU_REFL_FULL_GRID={mask}: reflection grid not known for this build; stock grid kept");
         return;
     }
-    let sites = xiaohu_game::reflection_full_grid_patches(mask);
     // SAFETY: build hash matches `KNOWN_BUILDS`, `base..base + image_size` is the
     // mapped PE image, every site is verified before writing, and no title thread has started.
-    match unsafe { xiaohu_game::apply_rr_patches(base, image_size, &sites) } {
+    match unsafe { xiaohu_game::apply_rr_patches(base, image_size, sites) } {
         xiaohu_game::RrPatchOutcome::Applied(applied) => {
-            tracing::info!(mask, applied, "reflections: full render-resolution grid (XIAOHU_REFL_FULL_GRID)");
-            if mask & 1 != 0 {
-                tracing::warn!(
-                    "XIAOHU_REFL_FULL_GRID: entry 0 is the opaque surfaces'; their ray-traced reflections go black, with blue dots on the full grid (22 Dec 2026)"
-                );
-            }
+            xiaohu_gpu::refl_calm::water_on_the_full_grid();
+            tracing::info!(mask, applied, "reflections: the water's on the full render-resolution grid (XIAOHU_REFL_FULL_GRID)");
             crate::outln!(
-                "title patch    XIAOHU_REFL_FULL_GRID={mask}: {applied} reflection-grid entries set to the full grid"
+                "title patch    XIAOHU_REFL_FULL_GRID={mask}: the water's reflections on the full grid ({applied} sites)"
             );
         }
         xiaohu_game::RrPatchOutcome::Differs { name, rva } => {

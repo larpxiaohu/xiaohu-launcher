@@ -2,6 +2,7 @@
 // Hand-optimized exact SM 6.6 replacement candidate for 3b8e20bfbc47af72.pixel
 // Verified bit-exact under -O3 -Gis across 1M and 2M view heaps
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 
 static float lmul(float a, float b) {
     return select(min(abs(a), abs(b)) < asfloat(0x00800000u), 0.0f, a * b);
@@ -2061,7 +2062,7 @@ PSOut main(PSIn inp) {
     v2 = inp.in_0.y;
     v3 = inp.in_0.w;
     uint4 v6 = ud[4u];
-    uint v7 = v6.y;
+    uint v7 = XIAOHU_HOST_ZERO(v6.y);
     uint v8 = (2u + v7);
     uint4 v9 = ud[v8];
     v10 = v9.y;
@@ -2079,7 +2080,7 @@ PSOut main(PSIn inp) {
     bool v35 = (v34 != 0u);
     uint v36 = select(v35, HEAP_VIEW_SLOT, v33);
     uint v37 = (v33 << 4u);
-    uint v38 = min(v36, NULL_SLOT);
+    uint v38 = XIAOHU_ONE_SLOT(min(v36, NULL_SLOT));
     uint v41 = select(v35, 0u, v33);
     uint v42 = min(v41, 0x001fffffu);
     uint v43 = (v42 << 2u);
@@ -2108,7 +2109,7 @@ PSOut main(PSIn inp) {
     uint v70 = select(v69, HEAP_VIEW_SLOT, v67);
     uint v71 = (v67 << 4u);
     uint v72 = select(v69, v71, 0u);
-    uint v73 = min(v70, NULL_SLOT);
+    uint v73 = XIAOHU_ONE_SLOT(min(v70, NULL_SLOT));
     uint v76 = min(v72, 0x7fffffc0u);
     ByteAddressBuffer _r2 = ResourceDescriptorHeap[v73];
     float4 v77 = asfloat(_r2.Load4(v76));
@@ -2125,7 +2126,7 @@ PSOut main(PSIn inp) {
     bool v89 = (v88 != 0u);
     uint v90 = select(v89, HEAP_VIEW_SLOT, v87);
     uint v91 = (v87 << 4u);
-    uint v92 = min(v90, NULL_SLOT);
+    uint v92 = XIAOHU_ONE_SLOT(min(v90, NULL_SLOT));
     uint v95 = select(v89, 0u, v87);
     uint v96 = min(v95, 0x001fffffu);
     uint v97 = (v96 << 2u);
@@ -2163,7 +2164,7 @@ PSOut main(PSIn inp) {
     uint v131 = select(v130, HEAP_VIEW_SLOT, v128);
     uint v132 = (v128 << 4u);
     v133 = select(v130, v132, 0u);
-    v134 = min(v131, NULL_SLOT);
+    v134 = XIAOHU_ONE_SLOT(min(v131, NULL_SLOT));
     uint v137 = min(v133, 0x7fffffc0u);
     ByteAddressBuffer _r5 = ResourceDescriptorHeap[v134];
     float4 v138 = asfloat(_r5.Load4(v137));
@@ -2245,7 +2246,7 @@ PSOut main(PSIn inp) {
     bool v246 = (v245 != 0u);
     uint v247 = select(v246, HEAP_VIEW_SLOT, v244);
     uint v248 = (v244 << 4u);
-    uint v249 = min(v247, NULL_SLOT);
+    uint v249 = XIAOHU_ONE_SLOT(min(v247, NULL_SLOT));
     uint v252 = select(v246, 0u, v244);
     uint v253 = min(v252, 0x001fffffu);
     uint v254 = (v253 << 2u);
@@ -2287,7 +2288,7 @@ PSOut main(PSIn inp) {
     float v298 = inp.in_14.x;
     uint v299 = asuint(v298);
     uint v300 = (v112 & 0x07ffffffu);
-    uint v301 = min(v300, TITLE_LIMIT);
+    uint v301 = XIAOHU_ONE_SLOT(min(v300, TITLE_LIMIT));
     float v308 = asfloat(v290);
     float v309 = asfloat(v291);
     Texture2D<float4> _r14 = ResourceDescriptorHeap[v301];
@@ -2312,13 +2313,13 @@ PSOut main(PSIn inp) {
     v327 = inp.in_8.x;
     v328 = asuint(v327);
     uint v329 = (v185 & 0x07ffffffu);
-    uint v330 = min(v329, TITLE_LIMIT);
+    uint v330 = XIAOHU_ONE_SLOT(min(v329, TITLE_LIMIT));
     Texture2D<float4> _r16 = ResourceDescriptorHeap[v330];
     SamplerState _r17 = SamplerDescriptorHeap[67u];
     float4 v337 = _r16.Sample(_r17, float2(v308, v309));
     v338 = v337.w;
     uint v339 = (v120 & 0x07ffffffu);
-    uint v340 = min(v339, TITLE_LIMIT);
+    uint v340 = XIAOHU_ONE_SLOT(min(v339, TITLE_LIMIT));
     Texture2D<float4> _r18 = ResourceDescriptorHeap[v340];
     SamplerState _r19 = SamplerDescriptorHeap[75u];
     float4 v344 = _r18.Sample(_r19, float2(v308, v309));
@@ -2326,7 +2327,7 @@ PSOut main(PSIn inp) {
     v346 = v344.y;
     v347 = v344.z;
     uint v348 = (v192 & 0x07ffffffu);
-    uint v349 = min(v348, TITLE_LIMIT);
+    uint v349 = XIAOHU_ONE_SLOT(min(v348, TITLE_LIMIT));
     Texture2D<float4> _r20 = ResourceDescriptorHeap[v349];
     SamplerState _r21 = SamplerDescriptorHeap[67u];
     float4 v353 = _r20.Sample(_r21, float2(v308, v309));
@@ -2877,7 +2878,7 @@ PSOut main(PSIn inp) {
         v906 = select(v893, v905, v902);
         uint v907 = (v884 + v906);
         uint v909 = max(v907, v884);
-        v910 = min(v894, NULL_SLOT);
+        v910 = XIAOHU_ONE_SLOT(min(v894, NULL_SLOT));
         uint v913 = min(v909, 0x7fffffc0u);
         ByteAddressBuffer _r23 = ResourceDescriptorHeap[v910];
         float4 v914 = float4(asfloat(_r23.Load(v913)), 0.0f, 0.0f, 0.0f);
@@ -2910,7 +2911,7 @@ PSOut main(PSIn inp) {
             v944 = select(v931, v943, v940);
             uint v945 = (v922 + v944);
             uint v947 = max(v945, v922);
-            v948 = min(v932, NULL_SLOT);
+            v948 = XIAOHU_ONE_SLOT(min(v932, NULL_SLOT));
             uint v951 = min(v947, 0x7fffffc0u);
             ByteAddressBuffer _r24 = ResourceDescriptorHeap[v948];
             float4 v952 = float4(asfloat(_r24.Load(v951)), 0.0f, 0.0f, 0.0f);
@@ -3025,7 +3026,7 @@ PSOut main(PSIn inp) {
             v1081 = select(v1068, v1080, v1077);
             uint v1082 = (v1059 + v1081);
             uint v1084 = max(v1082, v1059);
-            v1085 = min(v1069, NULL_SLOT);
+            v1085 = XIAOHU_ONE_SLOT(min(v1069, NULL_SLOT));
             uint v1088 = min(v1084, 0x7fffffc0u);
             ByteAddressBuffer _r29 = ResourceDescriptorHeap[v1085];
             float4 v1089 = float4(asfloat(_r29.Load(v1088)), 0.0f, 0.0f, 0.0f);
@@ -3160,7 +3161,7 @@ PSOut main(PSIn inp) {
     bool v1243 = (v1242 != 0u);
     uint v1244 = select(v1243, HEAP_VIEW_SLOT, v1241);
     uint v1245 = (v1241 << 4u);
-    v1246 = min(v1244, NULL_SLOT);
+    v1246 = XIAOHU_ONE_SLOT(min(v1244, NULL_SLOT));
     uint v1249 = select(v1243, 0u, v1241);
     uint v1250 = min(v1249, 0x001fffffu);
     uint v1251 = (v1250 << 2u);
@@ -3213,7 +3214,7 @@ PSOut main(PSIn inp) {
         uint v1293 = select(v1280, v1292, v1289);
         uint v1294 = (v1271 + v1293);
         uint v1296 = max(v1294, v1271);
-        uint v1297 = min(v1281, NULL_SLOT);
+        uint v1297 = XIAOHU_ONE_SLOT(min(v1281, NULL_SLOT));
         uint v1300 = min(v1296, 0x7fffffc0u);
         ByteAddressBuffer _r34 = ResourceDescriptorHeap[v1297];
         float4 v1301 = float4(asfloat(_r34.Load(v1300)), 0.0f, 0.0f, 0.0f);
@@ -3243,7 +3244,7 @@ PSOut main(PSIn inp) {
         v1327 = select(v1314, v1326, v1323);
         uint v1328 = (v1305 + v1327);
         uint v1330 = max(v1328, v1305);
-        v1331 = min(v1315, NULL_SLOT);
+        v1331 = XIAOHU_ONE_SLOT(min(v1315, NULL_SLOT));
         uint v1334 = min(v1330, 0x7fffffc0u);
         ByteAddressBuffer _r35 = ResourceDescriptorHeap[v1331];
         float4 v1335 = float4(asfloat(_r35.Load(v1334)), 0.0f, 0.0f, 0.0f);
@@ -3277,7 +3278,7 @@ PSOut main(PSIn inp) {
         bool v1366 = (v1365 != 0u);
         uint v1367 = select(v1366, HEAP_VIEW_SLOT, v1364);
         uint v1368 = (v1364 << 4u);
-        uint v1369 = min(v1367, NULL_SLOT);
+        uint v1369 = XIAOHU_ONE_SLOT(min(v1367, NULL_SLOT));
         uint v1372 = select(v1366, 0u, v1364);
         uint v1373 = min(v1372, 0x001fffffu);
         uint v1374 = (v1373 << 2u);
@@ -3310,7 +3311,7 @@ PSOut main(PSIn inp) {
             bool v1401 = (v1400 != 0u);
             uint v1402 = select(v1401, HEAP_VIEW_SLOT, v1399);
             uint v1403 = (v1399 << 4u);
-            uint v1404 = min(v1402, NULL_SLOT);
+            uint v1404 = XIAOHU_ONE_SLOT(min(v1402, NULL_SLOT));
             uint v1407 = select(v1401, 0u, v1399);
             uint v1408 = min(v1407, 0x001fffffu);
             uint v1409 = (v1408 << 2u);
@@ -3353,7 +3354,7 @@ PSOut main(PSIn inp) {
             uint v1449 = select(v1436, v1448, v1445);
             uint v1450 = (v1427 + v1449);
             uint v1452 = max(v1450, v1427);
-            uint v1453 = min(v1437, NULL_SLOT);
+            uint v1453 = XIAOHU_ONE_SLOT(min(v1437, NULL_SLOT));
             uint v1456 = min(v1452, 0x7fffffc0u);
             ByteAddressBuffer _r38 = ResourceDescriptorHeap[v1453];
             float4 v1457 = float4(asfloat(_r38.Load(v1456)), 0.0f, 0.0f, 0.0f);
@@ -3378,7 +3379,7 @@ PSOut main(PSIn inp) {
         bool v1478 = (v1477 != 0u);
         uint v1479 = select(v1478, HEAP_VIEW_SLOT, v1476);
         uint v1480 = (v1476 << 4u);
-        v1481 = min(v1479, NULL_SLOT);
+        v1481 = XIAOHU_ONE_SLOT(min(v1479, NULL_SLOT));
         uint v1484 = select(v1478, 0u, v1476);
         uint v1485 = min(v1484, 0x001fffffu);
         uint v1486 = (v1485 << 2u);
@@ -3405,7 +3406,7 @@ PSOut main(PSIn inp) {
         float v1523 = lmul(v1515, v275);
         float v1528 = lmul(v1515, v277);
         uint v1529 = (v220 & 0x07ffffffu);
-        uint v1530 = min(v1529, TITLE_LIMIT);
+        uint v1530 = XIAOHU_ONE_SLOT(min(v1529, TITLE_LIMIT));
         Texture2D<float4> _r41 = ResourceDescriptorHeap[v1530];
         SamplerState _r42 = SamplerDescriptorHeap[67u];
         float4 v1534 = _r41.Sample(_r42, float2(v1523, v1528));
@@ -3493,7 +3494,7 @@ PSOut main(PSIn inp) {
             float v1627 = lmul(v1619, v400);
             float v1632 = lmul(v1619, v487);
             uint v1633 = (v206 & 0x07ffffffu);
-            uint v1634 = min(v1633, TITLE_LIMIT);
+            uint v1634 = XIAOHU_ONE_SLOT(min(v1633, TITLE_LIMIT));
             Texture2D<float4> _r44 = ResourceDescriptorHeap[v1634];
             SamplerState _r45 = SamplerDescriptorHeap[67u];
             float4 v1638 = _r44.Sample(_r45, float2(v1627, v1632));
@@ -3516,7 +3517,7 @@ PSOut main(PSIn inp) {
             v1670 = 0u;
         } else {
             uint v1654 = (v199 & 0x07ffffffu);
-            uint v1655 = min(v1654, TITLE_LIMIT);
+            uint v1655 = XIAOHU_ONE_SLOT(min(v1654, TITLE_LIMIT));
             Texture2D<float4> _r46 = ResourceDescriptorHeap[v1655];
             SamplerState _r47 = SamplerDescriptorHeap[67u];
             float4 v1659 = _r46.Sample(_r47, float2(v327, v398));
@@ -3939,7 +3940,7 @@ PSOut main(PSIn inp) {
         uint v2419 = select(v2406, v2418, v2415);
         uint v2420 = (v2397 + v2419);
         uint v2422 = max(v2420, v2397);
-        uint v2423 = min(v2407, NULL_SLOT);
+        uint v2423 = XIAOHU_ONE_SLOT(min(v2407, NULL_SLOT));
         uint v2426 = min(v2422, 0x7fffffc0u);
         ByteAddressBuffer _r64 = ResourceDescriptorHeap[v2423];
         float4 v2427 = float4(asfloat(_r64.Load(v2426)), 0.0f, 0.0f, 0.0f);
@@ -3972,7 +3973,7 @@ PSOut main(PSIn inp) {
             v2457 = select(v2444, v2456, v2453);
             uint v2458 = (v2435 + v2457);
             uint v2460 = max(v2458, v2435);
-            v2461 = min(v2445, NULL_SLOT);
+            v2461 = XIAOHU_ONE_SLOT(min(v2445, NULL_SLOT));
             uint v2464 = min(v2460, 0x7fffffc0u);
             ByteAddressBuffer _r65 = ResourceDescriptorHeap[v2461];
             float4 v2465 = float4(asfloat(_r65.Load(v2464)), 0.0f, 0.0f, 0.0f);
@@ -4088,7 +4089,7 @@ PSOut main(PSIn inp) {
     bool v2594 = (v2593 != 0u);
     uint v2595 = select(v2594, HEAP_VIEW_SLOT, v2592);
     uint v2596 = (v2592 << 4u);
-    v2597 = min(v2595, NULL_SLOT);
+    v2597 = XIAOHU_ONE_SLOT(min(v2595, NULL_SLOT));
     uint v2600 = select(v2594, 0u, v2592);
     uint v2601 = min(v2600, 0x001fffffu);
     uint v2602 = (v2601 << 2u);
@@ -4118,7 +4119,7 @@ PSOut main(PSIn inp) {
     bool v2629 = (v2628 != 0u);
     uint v2630 = select(v2629, HEAP_VIEW_SLOT, v2627);
     uint v2631 = (v2627 << 4u);
-    uint v2632 = min(v2630, NULL_SLOT);
+    uint v2632 = XIAOHU_ONE_SLOT(min(v2630, NULL_SLOT));
     uint v2635 = select(v2629, 0u, v2627);
     uint v2636 = min(v2635, 0x001fffffu);
     uint v2637 = (v2636 << 2u);
@@ -4170,7 +4171,7 @@ PSOut main(PSIn inp) {
     v2685 = select(v2672, v2684, v2681);
     uint v2686 = (v2663 + v2685);
     uint v2688 = max(v2686, v2663);
-    v2689 = min(v2673, NULL_SLOT);
+    v2689 = XIAOHU_ONE_SLOT(min(v2673, NULL_SLOT));
     uint v2692 = min(v2688, 0x7fffffc0u);
     ByteAddressBuffer _r72 = ResourceDescriptorHeap[v2689];
     float4 v2693 = float4(asfloat(_r72.Load(v2692)), 0.0f, 0.0f, 0.0f);
@@ -4384,7 +4385,7 @@ PSOut main(PSIn inp) {
             float v2923 = v_vld_8000138.z;
             uint v2924 = asuint(v2923);
             uint v2925 = (v178 & 0x07ffffffu);
-            v2926 = min(v2925, TITLE_LIMIT);
+            v2926 = XIAOHU_ONE_SLOT(min(v2925, TITLE_LIMIT));
             Texture2D<float4> _r79 = ResourceDescriptorHeap[v2926];
             SamplerState _r80 = SamplerDescriptorHeap[67u];
             float4 v2930 = _r79.Sample(_r80, float2(v2832, v2834));
@@ -4929,7 +4930,7 @@ PSOut main(PSIn inp) {
             v3694 = asuint(v3693);
             bool v3695 = (1u == v3684);
             uint v3696 = (v178 & 0x07ffffffu);
-            uint v3697 = min(v3696, TITLE_LIMIT);
+            uint v3697 = XIAOHU_ONE_SLOT(min(v3696, TITLE_LIMIT));
             Texture2D<float4> _r92 = ResourceDescriptorHeap[v3697];
             SamplerState _r93 = SamplerDescriptorHeap[67u];
             float4 v3701 = _r92.Sample(_r93, float2(v2832, v2834));
@@ -4940,7 +4941,7 @@ PSOut main(PSIn inp) {
             float v3706 = v3701.z;
             uint v3707 = asuint(v3706);
             uint v3708 = (v227 & 0x07ffffffu);
-            uint v3709 = min(v3708, TITLE_LIMIT);
+            uint v3709 = XIAOHU_ONE_SLOT(min(v3708, TITLE_LIMIT));
             Texture2D<float4> _r94 = ResourceDescriptorHeap[v3709];
             SamplerState _r95 = SamplerDescriptorHeap[67u];
             float4 v3713 = _r94.Sample(_r95, float2(v2773, v2836));
@@ -5152,7 +5153,7 @@ PSOut main(PSIn inp) {
         uint v3952 = select(v3939, v3951, v3948);
         uint v3953 = (v3930 + v3952);
         uint v3955 = max(v3953, v3930);
-        uint v3956 = min(v3940, NULL_SLOT);
+        uint v3956 = XIAOHU_ONE_SLOT(min(v3940, NULL_SLOT));
         uint v3959 = min(v3955, 0x7fffffc0u);
         ByteAddressBuffer _r96 = ResourceDescriptorHeap[v3956];
         float4 v3960 = float4(asfloat(_r96.Load(v3959)), 0.0f, 0.0f, 0.0f);
@@ -5216,7 +5217,7 @@ PSOut main(PSIn inp) {
         uint v_vs_8000153 = (v3967 + v3989);
         uint v_vu_8000154 = max(v_vs_8000153, v3967);
         uint v_vm_8000155 = min(v_vu_8000154, 0x7fffffc0u);
-        ByteAddressBuffer _r97 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r97 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v_vld_8000152 = asfloat(_r97.Load4(v_vm_8000155));
         float v3998 = v_vld_8000152.x;
         v3999 = asuint(v3998);
@@ -5278,7 +5279,7 @@ PSOut main(PSIn inp) {
         uint v4068 = (v4067 + v3989);
         uint v4070 = max(v4068, v4067);
         uint v4071 = min(v4070, 0x7fffffc0u);
-        ByteAddressBuffer _r98 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r98 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v4072 = float4(asfloat(_r98.Load(v4071)), 0.0f, 0.0f, 0.0f);
         float v4073 = v4072.x;
         v4074 = asuint(v4073);
@@ -5330,7 +5331,7 @@ PSOut main(PSIn inp) {
         uint v4099 = (v4098 + v3989);
         uint v4101 = max(v4099, v4098);
         uint v4102 = min(v4101, 0x7fffffc0u);
-        ByteAddressBuffer _r101 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r101 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v4103 = float4(asfloat(_r101.Load(v4102)), 0.0f, 0.0f, 0.0f);
         float v4104 = v4103.x;
         v4105 = asuint(v4104);
@@ -5360,7 +5361,7 @@ PSOut main(PSIn inp) {
         uint v_vs_8000160 = (v_va_8000159 + v3989);
         uint v_vu_8000161 = max(v_vs_8000160, v_va_8000159);
         uint v_vm_8000162 = min(v_vu_8000161, 0x7fffffc0u);
-        ByteAddressBuffer _r102 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r102 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v_vld_8000158 = asfloat(_r102.Load4(v_vm_8000162));
         float v4117 = v_vld_8000158.x;
         uint v4118 = asuint(v4117);
@@ -5374,7 +5375,7 @@ PSOut main(PSIn inp) {
         uint v4144 = (v4143 + v3989);
         uint v4146 = max(v4144, v4143);
         uint v4147 = min(v4146, 0x7fffffc0u);
-        ByteAddressBuffer _r103 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r103 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v4148 = float4(asfloat(_r103.Load(v4147)), 0.0f, 0.0f, 0.0f);
         float v4149 = v4148.x;
         uint v4150 = asuint(v4149);
@@ -5524,7 +5525,7 @@ PSOut main(PSIn inp) {
         uint v4409 = (v4408 + v3989);
         uint v4411 = max(v4409, v4408);
         uint v4412 = min(v4411, 0x7fffffc0u);
-        ByteAddressBuffer _r104 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r104 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v4413 = float4(asfloat(_r104.Load(v4412)), 0.0f, 0.0f, 0.0f);
         float v4414 = v4413.x;
         uint v4415 = asuint(v4414);
@@ -5532,7 +5533,7 @@ PSOut main(PSIn inp) {
         uint v4417 = (v4416 + v3989);
         uint v4419 = max(v4417, v4416);
         uint v4420 = min(v4419, 0x7fffffc0u);
-        ByteAddressBuffer _r105 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r105 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v4421 = float4(asfloat(_r105.Load(v4420)), 0.0f, 0.0f, 0.0f);
         float v4422 = v4421.x;
         uint v4423 = asuint(v4422);
@@ -5648,7 +5649,7 @@ PSOut main(PSIn inp) {
         uint v4590 = (v4589 + v3989);
         uint v4592 = max(v4590, v4589);
         uint v4593 = min(v4592, 0x7fffffc0u);
-        ByteAddressBuffer _r106 = ResourceDescriptorHeap[v3993];
+        ByteAddressBuffer _r106 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v3993)];
         float4 v4594 = float4(asfloat(_r106.Load(v4593)), 0.0f, 0.0f, 0.0f);
         float v4595 = v4594.x;
         v4596 = asuint(v4595);
@@ -5894,7 +5895,7 @@ PSOut main(PSIn inp) {
         uint v4723 = select(v4710, v4722, v4719);
         uint v4724 = (v4701 + v4723);
         uint v4726 = max(v4724, v4701);
-        uint v4727 = min(v4711, NULL_SLOT);
+        uint v4727 = XIAOHU_ONE_SLOT(min(v4711, NULL_SLOT));
         uint v4730 = min(v4726, 0x7fffffc0u);
         ByteAddressBuffer _r109 = ResourceDescriptorHeap[v4727];
         float4 v4731 = float4(asfloat(_r109.Load(v4730)), 0.0f, 0.0f, 0.0f);
@@ -5957,7 +5958,7 @@ PSOut main(PSIn inp) {
         uint v_vs_8000166 = (v4738 + v4760);
         uint v_vu_8000167 = max(v_vs_8000166, v4738);
         uint v_vm_8000168 = min(v_vu_8000167, 0x7fffffc0u);
-        ByteAddressBuffer _r110 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r110 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v_vld_8000165 = asfloat(_r110.Load4(v_vm_8000168));
         float v4769 = v_vld_8000165.x;
         v4770 = asuint(v4769);
@@ -6018,7 +6019,7 @@ PSOut main(PSIn inp) {
         uint v4838 = (v4837 + v4760);
         uint v4840 = max(v4838, v4837);
         uint v4841 = min(v4840, 0x7fffffc0u);
-        ByteAddressBuffer _r111 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r111 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v4842 = float4(asfloat(_r111.Load(v4841)), 0.0f, 0.0f, 0.0f);
         float v4843 = v4842.x;
         v4844 = asuint(v4843);
@@ -6072,7 +6073,7 @@ PSOut main(PSIn inp) {
         uint v4869 = (v4868 + v4760);
         uint v4871 = max(v4869, v4868);
         uint v4872 = min(v4871, 0x7fffffc0u);
-        ByteAddressBuffer _r114 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r114 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v4873 = float4(asfloat(_r114.Load(v4872)), 0.0f, 0.0f, 0.0f);
         float v4874 = v4873.x;
         v4875 = asuint(v4874);
@@ -6101,7 +6102,7 @@ PSOut main(PSIn inp) {
         uint v_vs_8000173 = (v_va_8000172 + v4760);
         uint v_vu_8000174 = max(v_vs_8000173, v_va_8000172);
         uint v_vm_8000175 = min(v_vu_8000174, 0x7fffffc0u);
-        ByteAddressBuffer _r115 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r115 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v_vld_8000171 = asfloat(_r115.Load4(v_vm_8000175));
         float v4887 = v_vld_8000171.x;
         uint v4888 = asuint(v4887);
@@ -6115,7 +6116,7 @@ PSOut main(PSIn inp) {
         uint v4914 = (v4913 + v4760);
         uint v4916 = max(v4914, v4913);
         uint v4917 = min(v4916, 0x7fffffc0u);
-        ByteAddressBuffer _r116 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r116 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v4918 = float4(asfloat(_r116.Load(v4917)), 0.0f, 0.0f, 0.0f);
         float v4919 = v4918.x;
         uint v4920 = asuint(v4919);
@@ -6271,7 +6272,7 @@ PSOut main(PSIn inp) {
         uint v5215 = (v5214 + v4760);
         uint v5217 = max(v5215, v5214);
         uint v5218 = min(v5217, 0x7fffffc0u);
-        ByteAddressBuffer _r117 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r117 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v5219 = float4(asfloat(_r117.Load(v5218)), 0.0f, 0.0f, 0.0f);
         float v5220 = v5219.x;
         uint v5221 = asuint(v5220);
@@ -6279,7 +6280,7 @@ PSOut main(PSIn inp) {
         uint v5223 = (v5222 + v4760);
         uint v5225 = max(v5223, v5222);
         uint v5226 = min(v5225, 0x7fffffc0u);
-        ByteAddressBuffer _r118 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r118 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v5227 = float4(asfloat(_r118.Load(v5226)), 0.0f, 0.0f, 0.0f);
         float v5228 = v5227.x;
         uint v5229 = asuint(v5228);
@@ -6426,7 +6427,7 @@ PSOut main(PSIn inp) {
         uint v5429 = (v5428 + v4760);
         uint v5431 = max(v5429, v5428);
         uint v5432 = min(v5431, 0x7fffffc0u);
-        ByteAddressBuffer _r119 = ResourceDescriptorHeap[v4764];
+        ByteAddressBuffer _r119 = ResourceDescriptorHeap[XIAOHU_ONE_SLOT(v4764)];
         float4 v5433 = float4(asfloat(_r119.Load(v5432)), 0.0f, 0.0f, 0.0f);
         float v5434 = v5433.x;
         v5435 = asuint(v5434);
@@ -6693,7 +6694,7 @@ PSOut main(PSIn inp) {
             float4 v5645 = float4(asfloat(t252.Load(v5643)), 0.0f, 0.0f, 0.0f);
             float v5646 = v5645.x;
             uint v5647 = asuint(v5646);
-            uint v5648 = min(v5647, NULL_SLOT);
+            uint v5648 = XIAOHU_ONE_SLOT(min(v5647, NULL_SLOT));
             Texture2D<float4> _r123 = ResourceDescriptorHeap[v5648];
             SamplerState _r124 = SamplerDescriptorHeap[67u];
             float4 v5651 = _r123.Sample(_r124, float2(v5638, v5639));
@@ -6745,7 +6746,7 @@ PSOut main(PSIn inp) {
                 float4 v5733 = float4(asfloat(t252.Load(v5731)), 0.0f, 0.0f, 0.0f);
                 float v5734 = v5733.x;
                 uint v5735 = asuint(v5734);
-                uint v5736 = min(v5735, NULL_SLOT);
+                uint v5736 = XIAOHU_ONE_SLOT(min(v5735, NULL_SLOT));
                 Texture2DArray<float4> _r128 = ResourceDescriptorHeap[v5736];
                 SamplerState _r129 = SamplerDescriptorHeap[67u];
                 float4 v5739 = _r128.Sample(_r129, float3(v5719, v5724, v5728));
@@ -6831,7 +6832,7 @@ PSOut main(PSIn inp) {
                 float4 v5849 = float4(asfloat(t252.Load(v5847)), 0.0f, 0.0f, 0.0f);
                 float v5850 = v5849.x;
                 uint v5851 = asuint(v5850);
-                uint v5852 = min(v5851, NULL_SLOT);
+                uint v5852 = XIAOHU_ONE_SLOT(min(v5851, NULL_SLOT));
                 Texture2DArray<float4> _r134 = ResourceDescriptorHeap[v5852];
                 SamplerState _r135 = SamplerDescriptorHeap[67u];
                 float4 v5855 = _r134.Sample(_r135, float3(v5835, v5840, v5844));
@@ -6975,7 +6976,7 @@ PSOut main(PSIn inp) {
         v5971 = select(v5958, v5970, v5967);
         uint v5972 = (v5949 + v5971);
         uint v5974 = max(v5972, v5949);
-        v5975 = min(v5959, NULL_SLOT);
+        v5975 = XIAOHU_ONE_SLOT(min(v5959, NULL_SLOT));
         uint v5978 = min(v5974, 0x7fffffc0u);
         ByteAddressBuffer _r138 = ResourceDescriptorHeap[v5975];
         float4 v5979 = float4(asfloat(_r138.Load(v5978)), 0.0f, 0.0f, 0.0f);
@@ -7062,7 +7063,7 @@ PSOut main(PSIn inp) {
         float v6085 = trunc(v6084);
         float v6086 = (asfloat(0x3b808081u) * v6066);
         uint v6087 = (v164 & 0x07ffffffu);
-        uint v6088 = min(v6087, TITLE_LIMIT);
+        uint v6088 = XIAOHU_ONE_SLOT(min(v6087, TITLE_LIMIT));
         Texture2DArray<float4> _r144 = ResourceDescriptorHeap[v6088];
         SamplerState _r145 = SamplerDescriptorHeap[75u];
         float4 v6092 = _r144.Sample(_r145, float3(v6075, v6078, v6052));
@@ -7077,7 +7078,7 @@ PSOut main(PSIn inp) {
         float v6101 = mad(asfloat(0x3c010204u), v6050, -1.0f);
         float v6102 = mad(asfloat(0x3c010204u), v6098, -1.0f);
         uint v6104 = (v157 & 0x07ffffffu);
-        uint v6105 = min(v6104, TITLE_LIMIT);
+        uint v6105 = XIAOHU_ONE_SLOT(min(v6104, TITLE_LIMIT));
         Texture2DArray<float4> _r146 = ResourceDescriptorHeap[v6105];
         SamplerState _r147 = SamplerDescriptorHeap[75u];
         float4 v6109 = _r146.Sample(_r147, float3(v6075, v6078, v6099));
@@ -7240,7 +7241,7 @@ PSOut main(PSIn inp) {
         uint v6318 = (v6317 & 12u);
         uint v6319 = (v6309 | v6318);
         uint v6320 = select(v6307, v6319, v6316);
-        uint v6324 = min(v6308, NULL_SLOT);
+        uint v6324 = XIAOHU_ONE_SLOT(min(v6308, NULL_SLOT));
         uint v_va_8000193 = (v6297 + 16u);
         uint v_vs_8000194 = (v_va_8000193 + v6320);
         uint v_vu_8000195 = max(v_vs_8000194, v_va_8000193);
@@ -7291,7 +7292,7 @@ PSOut main(PSIn inp) {
         float v6383 = mad(v6375, v354, v6361);
         v6384 = asuint(v6383);
         uint v6385 = (v171 & 0x07ffffffu);
-        uint v6386 = min(v6385, TITLE_LIMIT);
+        uint v6386 = XIAOHU_ONE_SLOT(min(v6385, TITLE_LIMIT));
         Texture2DArray<float4> _r155 = ResourceDescriptorHeap[v6386];
         SamplerState _r156 = SamplerDescriptorHeap[64u];
         float4 v6393 = _r155.SampleLevel(_r156, float3(v6286, v6377, v6359), 0.0f);
@@ -7398,7 +7399,7 @@ PSOut main(PSIn inp) {
         uint v6494 = (v6493 & 12u);
         uint v6495 = (v6485 | v6494);
         uint v6496 = select(v6483, v6495, v6492);
-        uint v6500 = min(v6484, NULL_SLOT);
+        uint v6500 = XIAOHU_ONE_SLOT(min(v6484, NULL_SLOT));
         uint v_va_8000200 = (v6473 + 20u);
         uint v_vs_8000201 = (v_va_8000200 + v6496);
         uint v_vu_8000202 = max(v_vs_8000201, v_va_8000200);
@@ -7439,7 +7440,7 @@ PSOut main(PSIn inp) {
         float v6550 = lmul(v6528, v6541);
         float v6551 = saturate(v6550);
         uint v6552 = (v171 & 0x07ffffffu);
-        uint v6553 = min(v6552, TITLE_LIMIT);
+        uint v6553 = XIAOHU_ONE_SLOT(min(v6552, TITLE_LIMIT));
         Texture2DArray<float4> _r160 = ResourceDescriptorHeap[v6553];
         SamplerState _r161 = SamplerDescriptorHeap[64u];
         float4 v6560 = _r160.SampleLevel(_r161, float3(v6551, v6543, v6534), 0.0f);
@@ -7637,7 +7638,7 @@ PSOut main(PSIn inp) {
         uint v6783 = (v6782 & 12u);
         uint v6784 = (v6774 | v6783);
         v6785 = select(v6772, v6784, v6781);
-        v6789 = min(v6773, NULL_SLOT);
+        v6789 = XIAOHU_ONE_SLOT(min(v6773, NULL_SLOT));
         uint v_va_8000214 = (v6762 + 16u);
         uint v_vs_8000215 = (v_va_8000214 + v6785);
         uint v_vu_8000216 = max(v_vs_8000215, v_va_8000214);
@@ -7660,7 +7661,7 @@ PSOut main(PSIn inp) {
         uint v6813 = (v6812 & 255u);
         float v6814 = float(v6813);
         uint v6815 = (v171 & 0x07ffffffu);
-        uint v6816 = min(v6815, TITLE_LIMIT);
+        uint v6816 = XIAOHU_ONE_SLOT(min(v6815, TITLE_LIMIT));
         Texture2DArray<float4> _r166 = ResourceDescriptorHeap[v6816];
         SamplerState _r167 = SamplerDescriptorHeap[64u];
         float4 v6823 = _r166.SampleLevel(_r167, float3(v6761, v6811, v6809), 0.0f);
@@ -9317,7 +9318,7 @@ PSOut main(PSIn inp) {
         uint v8567 = (v8566 & 255u);
         float v8568 = float(v8567);
         uint v8569 = (v235 & 0x07ffffffu);
-        uint v8570 = min(v8569, TITLE_LIMIT);
+        uint v8570 = XIAOHU_ONE_SLOT(min(v8569, TITLE_LIMIT));
         Texture2D<float4> _r214 = ResourceDescriptorHeap[v8570];
         SamplerState _r215 = SamplerDescriptorHeap[67u];
         float4 v8574 = _r214.Sample(_r215, float2(v8561, v8562));
@@ -9592,7 +9593,7 @@ PSOut main(PSIn inp) {
         uint v8912 = select(v8899, v8911, v8908);
         uint v8913 = (v8890 + v8912);
         uint v8915 = max(v8913, v8890);
-        uint v8916 = min(v8900, NULL_SLOT);
+        uint v8916 = XIAOHU_ONE_SLOT(min(v8900, NULL_SLOT));
         uint v8919 = min(v8915, 0x7fffffc0u);
         ByteAddressBuffer _r217 = ResourceDescriptorHeap[v8916];
         float4 v8920 = float4(asfloat(_r217.Load(v8919)), 0.0f, 0.0f, 0.0f);
@@ -9667,7 +9668,7 @@ PSOut main(PSIn inp) {
         uint v8996 = select(v8983, v8995, v8992);
         uint v8997 = (v8974 + v8996);
         uint v8999 = max(v8997, v8974);
-        uint v9000 = min(v8984, NULL_SLOT);
+        uint v9000 = XIAOHU_ONE_SLOT(min(v8984, NULL_SLOT));
         uint v9003 = min(v8999, 0x7fffffc0u);
         ByteAddressBuffer _r219 = ResourceDescriptorHeap[v9000];
         float4 v9004 = float4(asfloat(_r219.Load(v9003)), 0.0f, 0.0f, 0.0f);
@@ -9734,7 +9735,7 @@ PSOut main(PSIn inp) {
         uint v9080 = select(v9067, v9079, v9076);
         uint v9081 = (v9058 + v9080);
         uint v9083 = max(v9081, v9058);
-        uint v9084 = min(v9068, NULL_SLOT);
+        uint v9084 = XIAOHU_ONE_SLOT(min(v9068, NULL_SLOT));
         uint v9087 = min(v9083, 0x7fffffc0u);
         ByteAddressBuffer _r221 = ResourceDescriptorHeap[v9084];
         float4 v9088 = float4(asfloat(_r221.Load(v9087)), 0.0f, 0.0f, 0.0f);
@@ -9942,7 +9943,7 @@ PSOut main(PSIn inp) {
             float v9405 = (v9269 - v9249);
             float v9407 = (v9269 - v9262);
             uint v9409 = (v164 & 0x07ffffffu);
-            uint v9410 = min(v9409, TITLE_LIMIT);
+            uint v9410 = XIAOHU_ONE_SLOT(min(v9409, TITLE_LIMIT));
             Texture2DArray<float4> _r234 = ResourceDescriptorHeap[v9410];
             SamplerState _r235 = SamplerDescriptorHeap[75u];
             float4 v9414 = _r234.Sample(_r235, float3(v9385, v9388, v9370));
@@ -9980,7 +9981,7 @@ PSOut main(PSIn inp) {
             float v9461 = (1.0f / v9441);
             float v9463 = (v9193 - v9421);
             uint v9466 = (v157 & 0x07ffffffu);
-            v9467 = min(v9466, TITLE_LIMIT);
+            v9467 = XIAOHU_ONE_SLOT(min(v9466, TITLE_LIMIT));
             Texture2DArray<float4> _r237 = ResourceDescriptorHeap[v9467];
             SamplerState _r238 = SamplerDescriptorHeap[75u];
             float4 v9471 = _r237.Sample(_r238, float3(v9385, v9388, v9460));
@@ -10286,7 +10287,7 @@ PSOut main(PSIn inp) {
             bool v9896 = (v9895 != 0u);
             uint v9897 = select(v9896, HEAP_VIEW_SLOT, v9894);
             uint v9898 = (v9894 << 4u);
-            uint v9899 = min(v9897, NULL_SLOT);
+            uint v9899 = XIAOHU_ONE_SLOT(min(v9897, NULL_SLOT));
             uint v9902 = select(v9896, 0u, v9894);
             uint v9903 = min(v9902, 0x001fffffu);
             uint v9904 = (v9903 << 2u);
@@ -10403,7 +10404,7 @@ PSOut main(PSIn inp) {
                     float v10049 = trunc(v10048);
                     float v10050 = round(v10049);
                     uint v10051 = (v157 & 0x07ffffffu);
-                    uint v10052 = min(v10051, TITLE_LIMIT);
+                    uint v10052 = XIAOHU_ONE_SLOT(min(v10051, TITLE_LIMIT));
                     Texture2DArray<float4> _r254 = ResourceDescriptorHeap[v10052];
                     SamplerState _r255 = SamplerDescriptorHeap[75u];
                     float4 v10056 = _r254.Sample(_r255, float3(v10044, v10047, v10050));
@@ -10498,7 +10499,7 @@ PSOut main(PSIn inp) {
                     v10186 = select(v10173, v10185, v10182);
                     uint v10187 = (v10164 + v10186);
                     uint v10189 = max(v10187, v10164);
-                    v10190 = min(v10174, NULL_SLOT);
+                    v10190 = XIAOHU_ONE_SLOT(min(v10174, NULL_SLOT));
                     uint v10193 = min(v10189, 0x7fffffc0u);
                     ByteAddressBuffer _r260 = ResourceDescriptorHeap[v10190];
                     float4 v10194 = float4(asfloat(_r260.Load(v10193)), 0.0f, 0.0f, 0.0f);
@@ -10705,7 +10706,7 @@ PSOut main(PSIn inp) {
             uint v10355 = select(v10342, v10354, v10351);
             uint v10356 = (v10333 + v10355);
             uint v10358 = max(v10356, v10333);
-            uint v10359 = min(v10343, NULL_SLOT);
+            uint v10359 = XIAOHU_ONE_SLOT(min(v10343, NULL_SLOT));
             uint v10362 = min(v10358, 0x7fffffc0u);
             ByteAddressBuffer _r263 = ResourceDescriptorHeap[v10359];
             float4 v10363 = float4(asfloat(_r263.Load(v10362)), 0.0f, 0.0f, 0.0f);
@@ -10719,7 +10720,7 @@ PSOut main(PSIn inp) {
             float v10376 = lmul(v10367, v275);
             float v10379 = lmul(v10367, v277);
             uint v10380 = (v213 & 0x07ffffffu);
-            uint v10381 = min(v10380, TITLE_LIMIT);
+            uint v10381 = XIAOHU_ONE_SLOT(min(v10380, TITLE_LIMIT));
             Texture2DArray<float4> _r264 = ResourceDescriptorHeap[v10381];
             SamplerState _r265 = SamplerDescriptorHeap[75u];
             float4 v10385 = _r264.Sample(_r265, float3(v10376, v10379, v10371));
@@ -10816,7 +10817,7 @@ PSOut main(PSIn inp) {
         bool v10489 = (v10488 != 0u);
         uint v10490 = select(v10489, HEAP_VIEW_SLOT, v10487);
         uint v10491 = (v10487 << 4u);
-        v10492 = min(v10490, NULL_SLOT);
+        v10492 = XIAOHU_ONE_SLOT(min(v10490, NULL_SLOT));
         uint v10495 = select(v10489, 0u, v10487);
         uint v10496 = min(v10495, 0x001fffffu);
         uint v10497 = (v10496 << 2u);
@@ -12825,7 +12826,7 @@ PSOut main(PSIn inp) {
     bool v13033 = (v13032 != 0u);
     uint v13034 = select(v13033, HEAP_VIEW_SLOT, v13031);
     uint v13035 = (v13031 << 4u);
-    v13036 = min(v13034, NULL_SLOT);
+    v13036 = XIAOHU_ONE_SLOT(min(v13034, NULL_SLOT));
     uint v13039 = select(v13033, 0u, v13031);
     uint v13040 = min(v13039, 0x001fffffu);
     uint v13041 = (v13040 << 2u);
@@ -13081,7 +13082,7 @@ PSOut main(PSIn inp) {
         bool v13409 = (v13408 != 0u);
         uint v13410 = select(v13409, HEAP_VIEW_SLOT, v13407);
         uint v13411 = (v13407 << 4u);
-        uint v13412 = min(v13410, NULL_SLOT);
+        uint v13412 = XIAOHU_ONE_SLOT(min(v13410, NULL_SLOT));
         uint v13415 = select(v13409, 0u, v13407);
         uint v13416 = min(v13415, 0x001fffffu);
         uint v13417 = (v13416 << 2u);
@@ -13259,7 +13260,7 @@ PSOut main(PSIn inp) {
             bool v13596 = (v13595 != 0u);
             uint v13597 = select(v13596, HEAP_VIEW_SLOT, v13594);
             uint v13598 = (v13594 << 4u);
-            uint v13599 = min(v13597, NULL_SLOT);
+            uint v13599 = XIAOHU_ONE_SLOT(min(v13597, NULL_SLOT));
             uint v13602 = select(v13596, 0u, v13594);
             uint v13603 = min(v13602, 0x001fffffu);
             uint v13604 = (v13603 << 2u);
@@ -13457,7 +13458,7 @@ PSOut main(PSIn inp) {
                     float4 v13819 = float4(asfloat(t252.Load(v13817)), 0.0f, 0.0f, 0.0f);
                     float v13820 = v13819.x;
                     uint v13821 = asuint(v13820);
-                    uint v13822 = min(v13821, NULL_SLOT);
+                    uint v13822 = XIAOHU_ONE_SLOT(min(v13821, NULL_SLOT));
                     Texture2D<float4> _r286 = ResourceDescriptorHeap[v13822];
                     SamplerState _r287 = SamplerDescriptorHeap[67u];
                     float4 v13825 = _r286.SampleLevel(_r287, float2(v13813, v13814), 0.0f);
@@ -13499,7 +13500,7 @@ PSOut main(PSIn inp) {
                         float4 v13866 = float4(asfloat(t252.Load(v13864)), 0.0f, 0.0f, 0.0f);
                         float v13867 = v13866.x;
                         uint v13868 = asuint(v13867);
-                        uint v13869 = min(v13868, NULL_SLOT);
+                        uint v13869 = XIAOHU_ONE_SLOT(min(v13868, NULL_SLOT));
                         Texture2D<float4> _r289 = ResourceDescriptorHeap[v13869];
                         SamplerState _r290 = SamplerDescriptorHeap[67u];
                         float4 v13872 = _r289.SampleLevel(_r290, float2(v13860, v13861), 0.0f);
@@ -13648,7 +13649,7 @@ PSOut main(PSIn inp) {
     bool v14057 = (v14056 != 0u);
     uint v14058 = select(v14057, HEAP_VIEW_SLOT, v14055);
     uint v14059 = (v14055 << 4u);
-    uint v14060 = min(v14058, NULL_SLOT);
+    uint v14060 = XIAOHU_ONE_SLOT(min(v14058, NULL_SLOT));
     uint v14063 = select(v14057, 0u, v14055);
     uint v14064 = min(v14063, 0x001fffffu);
     uint v14065 = (v14064 << 2u);
@@ -15034,7 +15035,7 @@ PSOut main(PSIn inp) {
                                 bool v15632 = (v15631 != 0u);
                                 uint v15633 = select(v15632, HEAP_VIEW_SLOT, v15630);
                                 uint v15634 = (v15630 << 4u);
-                                uint v15635 = min(v15633, NULL_SLOT);
+                                uint v15635 = XIAOHU_ONE_SLOT(min(v15633, NULL_SLOT));
                                 uint v15638 = select(v15632, 0u, v15630);
                                 uint v15639 = min(v15638, 0x001fffffu);
                                 uint v15640 = (v15639 << 2u);
@@ -15208,7 +15209,7 @@ PSOut main(PSIn inp) {
                                     bool v15829 = (v15828 != 0u);
                                     uint v15830 = select(v15829, HEAP_VIEW_SLOT, v15827);
                                     uint v15831 = (v15827 << 4u);
-                                    uint v15832 = min(v15830, NULL_SLOT);
+                                    uint v15832 = XIAOHU_ONE_SLOT(min(v15830, NULL_SLOT));
                                     uint v15835 = select(v15829, 0u, v15827);
                                     uint v15836 = min(v15835, 0x001fffffu);
                                     uint v15837 = (v15836 << 2u);
@@ -16951,7 +16952,7 @@ PSOut main(PSIn inp) {
                                                                 bool v17705 = (v17704 != 0u);
                                                                 uint v17706 = select(v17705, HEAP_VIEW_SLOT, v17703);
                                                                 uint v17707 = (v17703 << 4u);
-                                                                uint v17708 = min(v17706, NULL_SLOT);
+                                                                uint v17708 = XIAOHU_ONE_SLOT(min(v17706, NULL_SLOT));
                                                                 uint v17711 = select(v17705, 0u, v17703);
                                                                 uint v17712 = min(v17711, 0x001fffffu);
                                                                 uint v17713 = (v17712 << 2u);
@@ -17500,7 +17501,7 @@ PSOut main(PSIn inp) {
         bool v18330 = (v18329 != 0u);
         uint v18331 = select(v18330, HEAP_VIEW_SLOT, v18328);
         uint v18332 = (v18328 << 4u);
-        uint v18333 = min(v18331, NULL_SLOT);
+        uint v18333 = XIAOHU_ONE_SLOT(min(v18331, NULL_SLOT));
         uint v18336 = select(v18330, 0u, v18328);
         uint v18337 = min(v18336, 0x001fffffu);
         uint v18338 = (v18337 << 2u);

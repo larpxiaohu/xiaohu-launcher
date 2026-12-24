@@ -11,9 +11,9 @@ use std::fmt::Write as _;
 use xiaohu_game::settings::{Page, SETTINGS, Setting, Target, When};
 
 use super::file::victory_txt;
-use super::menu::{PAGE0_LAYOUT, Page0Item, opt_offered, section_fallback};
+use super::menu::{PAGE0_LAYOUT, Page0Item, UNREAD, opt_offered, section_fallback};
 use super::{
-    EXTRAS, ExtraDef, choice_label_key, extra_choice_label_key, title_case_choice,
+    EXTRAS, ExtraDef, SWITCH_ROWS, choice_label_key, extra_choice_label_key, title_case_choice,
     victory_env_alias, victory_key_for_opt, victory_writes_for_opt,
 };
 
@@ -82,6 +82,9 @@ struct MenuSchema {
     pages: Vec<PageSpec>,
     sections: Vec<SectionSpec>,
     settings: Vec<SettingSpec>,
+    /// Rows no longer shown ([`UNREAD`]) whose lines may still be in a player's
+    /// file: not exported, but their keys stay the menu's.
+    hidden: Vec<SettingSpec>,
     managed_keys: BTreeSet<String>,
 }
 
@@ -140,18 +143,34 @@ fn opt_read_keys(def: &Setting, primary: &str) -> Vec<String> {
     keys
 }
 
-fn extra_read_keys(def: &ExtraDef) -> Vec<String> {
+pub(super) fn extra_read_keys(def: &ExtraDef) -> Vec<String> {
     let mut keys = vec![def.victory_var.to_owned()];
     if let Some(x) = def.xiaohu_var {
         push_unique_str(&mut keys, x);
     }
     match def.key {
+        "display_mode" => push_unique_str(&mut keys, "VICTORY_DISPLAY_MODE"),
         "fps_pill" => push_unique_str(&mut keys, "XIAOHU_FPS_LINE"),
         "perf_panel" => push_unique_str(&mut keys, "VICTORY_PERF_OVERLAY"),
+        "mnk_mode" => push_unique_str(&mut keys, "XIAOHU_CONTROLS"),
         "mnk_preset" => push_unique_str(&mut keys, "VICTORY_MNK_PRESET"),
         "hdr" => push_unique_str(&mut keys, "VICTORY_HDR"),
         "hdr_peak" => push_unique_str(&mut keys, "VICTORY_HDR_MAX_NITS"),
         "hdr_paper_white" => push_unique_str(&mut keys, "VICTORY_HDR_PAPER_WHITE"),
+        "ds5_icons" => {
+            for k in [
+                "VICTORY_DUALSENSE_ICONS",
+                "VICTORY_DUALSENSE_PROMPTS",
+                "VICTORY_PROMPTS",
+                "XIAOHU_PROMPTS",
+            ] {
+                push_unique_str(&mut keys, k);
+            }
+        }
+        "ds5_triggers" => {
+            push_unique_str(&mut keys, "VICTORY_DUALSENSE_TRIGGERS");
+            push_unique_str(&mut keys, "VICTORY_DS_TRIGGERS");
+        }
         _ => {}
     }
     keys
@@ -500,7 +519,7 @@ fn build_extra_spec(
     for &(ini_val, vic_val, disp) in def.choices {
         let label_key = extra_choice_label_key(disp);
         let label_fallback = match label_key {
-            Some("look.display.windowed" | "look.display.borderless") => disp.to_owned(),
+            Some("look.display.automatic" | "look.display.windowed" | "look.display.borderless") => disp.to_owned(),
             Some(_) => title_case_choice(disp),
             None => disp.to_owned(),
         };
@@ -515,6 +534,17 @@ fn build_extra_spec(
                 "fullscreen",
                 "exclusive",
             ] {
+                push_unique_str(&mut aliases, a);
+            }
+        }
+        if def.key == "display_mode" && ini_val == "automatic" {
+            for a in ["auto", "default"] {
+                push_unique_str(&mut aliases, a);
+            }
+        }
+        if def.key == "display_mode" && ini_val == "windowed" {
+            // The empty line older versions wrote for "Window".
+            for a in ["window", ""] {
                 push_unique_str(&mut aliases, a);
             }
         }
@@ -542,15 +572,51 @@ fn build_extra_spec(
                 _ => {}
             }
         }
-        if def.is_toggle {
-            if ini_val == "off" {
-                for a in ["0", "false", "no"] {
+        if def.key == "mnk_mode" {
+            match ini_val {
+                "off" => {
+                    for a in ["false", "no", "pad", "controller", "gamepad"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                "on" => {
+                    for a in ["true", "yes", "mnk", "kbm", "auto", "default"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if def.key == "ds5_icons" {
+            match ini_val {
+                "off" => {
+                    for a in ["false", "no", "xbox"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                "on" => {
+                    for a in ["true", "yes", "playstation", "ps", "dualsense"] {
+                        push_unique_str(&mut aliases, a);
+                    }
+                }
+                "auto" => push_unique_str(&mut aliases, "default"),
+                _ => {}
+            }
+        }
+        if def.is_toggle || SWITCH_ROWS.contains(&def.key) {
+            if matches!(ini_val, "off" | "normal") {
+                for a in ["0", "off", "false", "no"] {
                     push_unique_str(&mut aliases, a);
                 }
-            } else if ini_val == "on" {
-                for a in ["1", "true", "yes"] {
+            } else if matches!(ini_val, "on" | "more") {
+                for a in ["1", "on", "true", "yes"] {
                     push_unique_str(&mut aliases, a);
                 }
+            }
+            if def.key == "steady_shadows" && ini_val == "on" {
+                // Set by hand, the switch has a stronger mode.
+                push_unique_str(&mut aliases, "2");
+                push_unique_str(&mut aliases, "strong");
             }
         }
         values.push(ValueSpec {
@@ -674,12 +740,17 @@ fn build_schema() -> MenuSchema {
     }
 
     // Page 2 (Untested): exact same filter & order as `menu::entries_for_page(s, 2)`.
-    for def in SETTINGS.iter().filter(|s| s.page == Page::Untested) {
+    for def in SETTINGS.iter().filter(|s| s.page == Page::Untested && opt_offered(s.key)) {
         settings.push(build_opt_spec(def, "untested", None));
     }
+    let hidden: Vec<SettingSpec> = SETTINGS
+        .iter()
+        .filter(|s| UNREAD.contains(&s.key))
+        .map(|def| build_opt_spec(def, "untested", None))
+        .collect();
 
     let mut managed_keys = BTreeSet::new();
-    for s in &settings {
+    for s in settings.iter().chain(&hidden) {
         managed_keys.insert(s.key.clone());
         for v in &s.values {
             for w in &v.writes {
@@ -695,6 +766,7 @@ fn build_schema() -> MenuSchema {
         pages,
         sections,
         settings,
+        hidden,
         managed_keys,
     }
 }
@@ -737,6 +809,40 @@ pub(super) fn managed_keys() -> Vec<String> {
     ] {
         keys.insert(legacy.to_owned());
     }
+    keys.into_iter().collect()
+}
+
+/// Every menu row's variables: its key and the aliases read for it. V-Sync's
+/// also has the tearing switches, which win over it at startup.
+pub(super) fn row_keys() -> Vec<Vec<String>> {
+    let schema = build_schema();
+    schema
+        .settings
+        .into_iter()
+        .chain(schema.hidden)
+        .map(|s| {
+            let mut keys = s.read_keys;
+            if s.id == "vsync" {
+                for k in [
+                    "XIAOHU_TEARING",
+                    "VICTORY_TEARING",
+                    "XIAOHU_NO_TEARING",
+                    "VICTORY_NO_TEARING",
+                ] {
+                    push_unique_str(&mut keys, k);
+                }
+            }
+            keys
+        })
+        .collect()
+}
+
+/// The `victory-settings.txt` keys "Reset to Defaults" removes: the menu's own
+/// and the aliases read for its rows, which would bring the old value back.
+/// Lines that belong to no row (paths, diagnostics) stay.
+pub(super) fn all_reset_keys() -> Vec<String> {
+    let mut keys: BTreeSet<String> = managed_keys().into_iter().collect();
+    keys.extend(row_keys().into_iter().flatten());
     keys.into_iter().collect()
 }
 
@@ -1009,9 +1115,10 @@ mod tests {
             );
         }
         for opt in SETTINGS {
-            assert!(
+            assert_eq!(
                 schema.settings.iter().any(|s| s.id == opt.key),
-                "SETTINGS {} missing from schema",
+                !UNREAD.contains(&opt.key),
+                "SETTINGS {}: a row for every setting but those nothing reads",
                 opt.key
             );
             let k = victory_key_for_opt(opt.key);
@@ -1322,6 +1429,60 @@ mod tests {
     }
 
     #[test]
+    fn the_switch_rows_export_with_their_defaults_and_words() {
+        use xiaohu_core::menu_defaults as defaults;
+        let schema = build_schema();
+        let json = menu_schema_json();
+        let at = |id: &str| {
+            schema
+                .settings
+                .iter()
+                .position(|s| s.id == id && s.page == "xiaohu")
+                .unwrap_or_else(|| panic!("{id} in xiaohu page schema"))
+        };
+        let rt = at("ray_tracing");
+        assert_eq!([at("steady_shadows"), at("reflection_rays"), at("room_light")], [rt + 2, rt + 3, rt + 4]);
+        assert_eq!(at("even_frames"), at("frame_generator") + 1);
+        for (id, var, alias, section, live, on) in [
+            ("steady_shadows", "XIAOHU_GI_FRESH", "VICTORY_GI_FRESH", "visual", true, defaults::GI_FRESH),
+            ("reflection_rays", "XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH", "visual", false, defaults::REFL_RAYS_HIGH),
+            ("room_light", "XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR", "visual", false, defaults::AMBIENT_ROOM_NEAR),
+            ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
+        ] {
+            assert!(SWITCH_ROWS.contains(&id), "{id}");
+            let s = &schema.settings[at(id)];
+            assert_eq!(s.section.as_deref(), Some(section), "{id}");
+            assert_eq!(s.key, var);
+            assert_eq!(s.read_keys, vec![var, alias]);
+            assert_eq!(s.restart_needed, !live, "{id}");
+            let words = if id == "reflection_rays" { ["normal", "more"] } else { ["off", "on"] };
+            assert_eq!(s.kind, if id == "reflection_rays" { "choice" } else { "toggle" });
+            assert_eq!(s.default_id, words[usize::from(on)], "{id}");
+            assert_eq!(s.values.len(), 2);
+            for (value, (word, (number, said))) in
+                s.values.iter().zip(words.into_iter().zip([("0", ["off", "false", "no"]), ("1", ["on", "true", "yes"])]))
+            {
+                assert_eq!((value.id.as_str(), value.value.as_str()), (word, number));
+                assert!(value.label_key.is_some(), "{id} {word} has a translated name");
+                for alias in said.into_iter().chain([word, number]) {
+                    assert!(value.aliases.iter().any(|a| a == alias), "{id} {word}: {alias}");
+                }
+                let writes: Vec<_> = value.writes.iter().map(|w| (w.key.as_str(), w.value.as_str())).collect();
+                assert_eq!(writes, [(var, number)]);
+            }
+            assert!(schema.managed_keys.contains(var));
+            assert!(all_reset_keys().iter().any(|k| k == alias), "{alias}");
+            // What the row says of when it changes.
+            let about = &s.about_fallback;
+            assert_eq!(about.contains("Changes at once."), live, "{id}");
+            assert_eq!(about.contains("Takes effect after a restart."), !live, "{id}");
+        }
+        for id in UNREAD {
+            assert!(!json.contains(&format!("\"id\": \"{id}\"")), "{id} has no row in the launcher");
+        }
+    }
+
+    #[test]
     fn aniso_16_exports_under_picture_default_off_restart_only() {
         let schema = build_schema();
         let entry = schema
@@ -1335,6 +1496,28 @@ mod tests {
         assert_eq!(entry.key, "XIAOHU_ANISO_16");
         assert!(schema.managed_keys.contains("XIAOHU_ANISO_16"));
         assert!(schema.managed_keys.contains("VICTORY_ANISO_16"));
+    }
+
+    #[test]
+    fn window_mode_exports_three_choices_and_the_old_empty_line_is_a_window() {
+        let schema = build_schema();
+        let entry = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "display_mode" && s.page == "xiaohu")
+            .expect("display_mode in xiaohu page schema");
+        assert_eq!(entry.section.as_deref(), Some("display"));
+        // No line at all: nobody has chosen.
+        assert_eq!(entry.default_id, "automatic");
+        assert!(!entry.restart_needed);
+        let values: Vec<_> = entry.values.iter().map(|v| (v.id.as_str(), v.value.as_str())).collect();
+        assert_eq!(values, [("automatic", "automatic"), ("windowed", "windowed"), ("borderless", "borderless")]);
+        for (value, empty) in entry.values.iter().zip([false, true, false]) {
+            assert_eq!(value.aliases.iter().any(|a| a.is_empty()), empty, "{}", value.id);
+            assert_eq!(value.writes.len(), 1);
+            assert_eq!(value.writes[0].key, "XIAOHU_DISPLAY_MODE");
+            assert!(value.label_key.is_some());
+        }
     }
 
     #[test]
@@ -1381,5 +1564,76 @@ mod tests {
         assert!(entry.values[1].aliases.iter().any(|a| a == "1"));
         assert!(entry.values[2].aliases.iter().any(|a| a == "0"));
         assert!(schema.managed_keys.contains("XIAOHU_SKIP_INTRO"));
+    }
+
+    #[test]
+    fn every_env_backed_setting_maps_to_a_loaded_victory_key() {
+        let schema = build_schema();
+        for opt in SETTINGS.iter().filter(|s| s.env.is_some()) {
+            let vkey = victory_key_for_opt(opt.key);
+            assert!(
+                !vkey.starts_with("XIAOHU_SETTING_"),
+                "env-backed setting {} fell through to unread key {vkey}",
+                opt.key
+            );
+        }
+        let shadow = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "shadow_sharpness")
+            .expect("shadow_sharpness in schema");
+        assert_eq!(shadow.key, "XIAOHU_SHADOW_SHARPNESS");
+        assert_eq!(
+            shadow.read_keys,
+            vec!["XIAOHU_SHADOW_SHARPNESS", "VICTORY_SHADOW_SHARPNESS"]
+        );
+        assert!(schema.managed_keys.contains("XIAOHU_SHADOW_SHARPNESS"));
+    }
+
+    #[test]
+    fn mnk_mode_and_ds5_icons_match_runtime_defaults_and_explicit_off() {
+        let schema = build_schema();
+        let mnk = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "mnk_mode" && s.page == "xiaohu")
+            .expect("mnk_mode in schema");
+        assert_eq!(mnk.default_id, "on");
+        assert!(mnk.read_keys.iter().any(|k| k == "XIAOHU_CONTROLS"));
+
+        let ds_icons = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "ds5_icons" && s.page == "xiaohu")
+            .expect("ds5_icons in schema");
+        assert_eq!(ds_icons.default_id, "auto");
+        let off = ds_icons.values.iter().find(|v| v.id == "off").unwrap();
+        let auto = ds_icons.values.iter().find(|v| v.id == "auto").unwrap();
+        assert_eq!(off.value, "0");
+        assert_eq!(auto.value, "");
+        assert!(ds_icons.read_keys.iter().any(|k| k == "XIAOHU_PROMPTS"));
+        assert!(ds_icons.read_keys.iter().any(|k| k == "VICTORY_DUALSENSE_ICONS"));
+
+        let reset_keys = all_reset_keys();
+        for expected in [
+            "XIAOHU_SHARPENING",
+            "VICTORY_SHADOW_SHARPNESS",
+            "VICTORY_HDR",
+            "VICTORY_HDR_MAX_NITS",
+            "VICTORY_HDR_PAPER_WHITE",
+            "XIAOHU_TEARING",
+            "XIAOHU_UPSCALER",
+        ] {
+            assert!(
+                reset_keys.iter().any(|k| k == expected),
+                "all_reset_keys missing {expected}"
+            );
+        }
+        for kept in ["XIAOHU_CONTROLS_INI", "VICTORY_MNK_BINDINGS", "XIAOHU_FRAME_INTERVAL_US", "XIAOHU_CARD_TIMES"] {
+            assert!(
+                !reset_keys.iter().any(|k| k == kept),
+                "a reset must leave the hand-written {kept}"
+            );
+        }
     }
 }

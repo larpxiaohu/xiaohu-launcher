@@ -135,7 +135,24 @@ pub fn recommended_nv_heap_mb(vram_mb: Option<u64>) -> u32 {
     }
 }
 
-/// Actionable VRAM advice for 6 GB (`< 7,000 MB`) and 8 GB (`7,000..8,704 MB`) cards.
+/// Cards under this many MB are of the 4 GB class: the game needs about 2 GB
+/// more than Windows leaves it there.
+const VRAM_4GB_BELOW_MB: u64 = 5_000;
+/// Under this many MB it is no graphics card the game starts on (they begin at
+/// 4 GB) but a processor's graphics, which take the rest from the PC's memory:
+/// what Windows leaves a card says nothing about them.
+const VRAM_OWN_BELOW_MB: u64 = 3_000;
+/// What the game needs on the card as a Series S at 1080p with DLSS at 0.5,
+/// ray tracing and frame generation off, standing in the city, in MB.
+const NEEDS_1080P_MB: u64 = 5_400;
+
+/// What Windows leaves the game of a card's `mb`, in MB (84 %, as
+/// `XIAOHU_SIMULATE_VRAM_MB` takes it).
+fn windows_leaves_mb(mb: u64) -> u64 {
+    mb * 84 / 100
+}
+
+/// Actionable VRAM advice for 4 GB (`< 5,000 MB`), 6 GB (`< 7,000 MB`) and 8 GB (`7,000..8,704 MB`) cards.
 /// Returns `None` for 10 GB+ / 12 GB+ or unknown VRAM.
 pub fn vram_tier_advice(vram_mb: Option<u64>, card6_profile: bool) -> Option<String> {
     let mb = vram_mb?;
@@ -150,11 +167,31 @@ pub fn vram_tier_advice(vram_mb: Option<u64>, card6_profile: bool) -> Option<Str
                  Performance scale 0.5). Use 1024 MiB NVIDIA shader heap (not 2048 MiB)."
             ));
         }
+        if mb < VRAM_OWN_BELOW_MB {
+            return Some(format!(
+                "{mb} MB of graphics memory of its own: integrated graphics take the rest from the PC's \
+                 memory. Use 1280x720 output (XIAOHU_RESOLUTION=1280x720), Series S, ray tracing off and \
+                 frame generation off."
+            ));
+        }
+        let leaves = windows_leaves_mb(mb);
+        if mb < VRAM_4GB_BELOW_MB {
+            return Some(format!(
+                "4 GB VRAM ({mb} MB): too little for this game. It needs about {NEEDS_1080P_MB} MB at \
+                 1080p with everything off, and Windows leaves it about {leaves} MB: expect low and \
+                 uneven frame rates. Use 1280x720 output (XIAOHU_RESOLUTION=1280x720), Series S, ray \
+                 tracing off, frame generation off, and keep stream budget at 2500 MB (never below \
+                 2500)."
+            ));
+        }
         return Some(format!(
-            "6 GB VRAM ({mb} MB): turn ray tracing off first, turn frame generation off, step \
-             texture detail down 1 level (XIAOHU_TEXTURE_DETAIL=1) if VRAM fills, keep stream \
-             budget at 2500 MB (never below 2500), and use 1024 MiB NVIDIA shader heap. \
-             Opt in with XIAOHU_CARD6_PROFILE=1 or the launcher's 6 GB VRAM profile button."
+            "6 GB VRAM ({mb} MB): Windows leaves the game about {leaves} MB, and at 1080p it needs \
+             about {NEEDS_1080P_MB} MB with ray tracing off and frame generation off. Turn ray \
+             tracing off first, then DLSS frame generation (it takes about 500 MB), use Series S, \
+             close browsers and other programs that use the card, keep stream budget at 2500 MB \
+             (never below 2500), and use 1024 MiB NVIDIA shader heap. Texture detail 1 level down \
+             (XIAOHU_TEXTURE_DETAIL=1) frees only about 40 MB. Opt in with XIAOHU_CARD6_PROFILE=1 or \
+             the launcher's 6 GB VRAM profile button."
         ));
     }
     Some(format!(
@@ -1142,7 +1179,8 @@ mod tests {
     #[test]
     fn vram_tier_advice_covers_6gb_and_8gb_and_leaves_10gb_plus_silent() {
         let a6_off = vram_tier_advice(Some(6_144), false).expect("6 GB advice");
-        assert!(a6_off.contains("ray tracing off first"), "{a6_off}");
+        assert!(a6_off.contains("tracing off first"), "{a6_off}");
+        assert!(a6_off.contains("about 5160 MB"), "{a6_off}");
         assert!(a6_off.contains("frame generation off"), "{a6_off}");
         assert!(a6_off.contains("XIAOHU_TEXTURE_DETAIL=1"), "{a6_off}");
         assert!(a6_off.contains("2500 MB"), "{a6_off}");
@@ -1151,6 +1189,17 @@ mod tests {
 
         let a6_on = vram_tier_advice(Some(6_144), true).expect("6 GB active advice");
         assert!(a6_on.contains("opt-in 6 GB card profile active"), "{a6_on}");
+
+        let a4 = vram_tier_advice(Some(4_096), false).expect("4 GB advice");
+        assert!(a4.contains("too little for this game"), "{a4}");
+        assert!(a4.contains("about 3440 MB"), "{a4}");
+        assert!(a4.contains("2500 MB"), "{a4}");
+
+        // Integrated graphics: nothing is said of what Windows leaves a card.
+        for mb in [128, 512, 2_048] {
+            let own = vram_tier_advice(Some(mb), false).expect("integrated advice");
+            assert!(own.contains("integrated graphics") && !own.contains("Windows leaves"), "{own}");
+        }
 
         let a8 = vram_tier_advice(Some(8_151), false).expect("8 GB advice");
         assert!(a8.contains("8 GB VRAM"), "{a8}");

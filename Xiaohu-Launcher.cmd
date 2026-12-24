@@ -21,6 +21,24 @@ if /i "%~1"=="selftest" (
   pause
   exit /b
 )
+rem Windows can be told to run no scripts at all, over the Bypass below. The hidden window would end without a word.
+set "RULE=SOFTWARE\Policies\Microsoft\Windows\PowerShell"
+if "%PSH%"=="pwsh" set "RULE=SOFTWARE\Policies\Microsoft\PowerShellCore"
+set "BLOCKED="
+rem The PC's rule counts before the user's: one of the PC that allows scripts is not overruled.
+set "SEEN="
+for %%R in (HKLM HKCU) do if not defined SEEN (
+  reg query "%%R\%RULE%" /v EnableScripts >nul 2>nul && set "SEEN=1"
+  reg query "%%R\%RULE%" /v ExecutionPolicy 2>nul | findstr /r /i /c:"REG_SZ *AllSigned" /c:"REG_SZ *Restricted" >nul && set "BLOCKED=1"
+  reg query "%%R\%RULE%" /v EnableScripts 2>nul | findstr /r /i /c:"REG_DWORD *0x0" >nul && set "BLOCKED=1"
+)
+if defined BLOCKED (
+  echo A rule on this PC stops all PowerShell scripts, so the launcher cannot start.
+  echo The rule is called "Turn on Script Execution" ^(ExecutionPolicy^).
+  echo On a work or school PC, please ask the person who looks after it.
+  pause
+  exit /b 1
+)
 rem Its own hidden PowerShell (minimized until it hides itself): this window closes at once, and a terminal it was
 rem typed in is never hidden.
 start "Xiaohu Launcher" /min %PSH% -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%PS1%"

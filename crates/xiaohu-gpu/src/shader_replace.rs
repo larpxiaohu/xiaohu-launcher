@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 use xiaohu_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, USER_RTAS_HEAP, is_rtas_slot};
 use xiaohu_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, UserData,
+    USER_GROUP_BASE, USER_ZERO, UserData,
 };
 use xiaohu_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -165,6 +165,10 @@ struct File {
     /// Optional opt-in sidecar compiled with `-DXIAOHU_ROAD_SAMPLE_GRAD=1` in
     /// `road-sample-grad/<file>` (`XIAOHU_ROAD_SAMPLE_GRAD=1`, default OFF).
     road_sample_grad: Option<Box<File>>,
+    /// Optional opt-in sidecar compiled with `-DXIAOHU_LOOP_BOUNDS=1` in `loop-bounds/<file>`
+    /// (`XIAOHU_REPLACE_LOOP_BOUNDS=1`, default OFF): the same program with an end for every
+    /// loop whose number of turns it reads from memory.
+    loop_bounds: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Same program and interface compiled with `XIAOHU_COMMITTED_GUARD` defined (`intel/`),
@@ -215,6 +219,9 @@ pub(crate) fn identity() -> [u8; 32] {
     if xiaohu_shader::emit::road_sample_grad() {
         hash.update(b"road-sample-grad=1");
     }
+    if loop_bounds_enabled() {
+        hash.update(b"loop-bounds=1");
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -232,9 +239,10 @@ pub(crate) fn identity() -> [u8; 32] {
 }
 
 /// The folder's path and its files and those of its variant folders
-/// (`heap-2097152`, `nvidia-od`, and `candidates` when opt-in candidates are
-/// enabled), each by its path in the folder and its bytes, in sorted order; a
-/// file that does not read counts by its error's kind.
+/// (`heap-2097152`, `nvidia-od`, `candidates` when opt-in candidates are enabled,
+/// and `portable` when a switch may ask for it), each by its path in the folder
+/// and its bytes, in sorted order; a file that does not read counts by its
+/// error's kind.
 fn folder_identity(dir: &Path) -> [u8; 32] {
     folder_identity_with(dir, replace_candidates_enabled())
 }
@@ -300,6 +308,14 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
     if xiaohu_shader::emit::road_sample_grad() {
         subdirs.push(ROAD_SAMPLE_GRAD_SUBDIR);
         subdirs.push("heap-2097152/road-sample-grad");
+    }
+    if loop_bounds_enabled() {
+        subdirs.push(LOOP_BOUNDS_SUBDIR);
+        subdirs.push("heap-2097152/loop-bounds");
+    }
+    if portable_wanted() {
+        subdirs.push(PORTABLE_SUBDIR);
+        subdirs.push("heap-2097152/portable");
     }
     for sub in subdirs {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
@@ -509,6 +525,9 @@ const LOCAL_SHADOW_AVG_SUBDIR: &str = "local-shadow-avg";
 /// Subfolder under `shader-replace/` holding the opt-in road `SampleGrad` sidecar DXIL.
 const ROAD_SAMPLE_GRAD_SUBDIR: &str = "road-sample-grad";
 
+/// Subfolder under `shader-replace/` holding the opt-in builds whose loops all have an end.
+const LOOP_BOUNDS_SUBDIR: &str = "loop-bounds";
+
 /// Subfolder under `shader-replace/` holding opt-in candidate replacements
 /// compiled from `shaders/replace-candidates/` (`XIAOHU_REPLACE_CANDIDATES=1`, default off).
 const CANDIDATES_SUBDIR: &str = "candidates";
@@ -589,6 +608,41 @@ pub fn local_shadow_avg_enabled() -> bool {
             });
         parse_rt_counters_switch(raw.as_deref())
     })
+}
+
+/// Whether the replacements that read a loop's number of turns from memory are taken as their
+/// builds with a cap on it (`XIAOHU_REPLACE_LOOP_BOUNDS`, alias `VICTORY_REPLACE_LOOP_BOUNDS`).
+/// Default OFF. A translated loop always has such a cap (the translator's iteration limit);
+/// these sources were written without: a count of four billion, read before its bytes arrived,
+/// keeps the card until the driver removes it.
+pub fn loop_bounds_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_REPLACE_LOOP_BOUNDS", "VICTORY_REPLACE_LOOP_BOUNDS")
+            .unwrap_or(false)
+    })
+}
+
+/// The `loop-bounds/` build in folder `dir` of the replacement `base`, with `base`'s
+/// declarations; `None` where there is none, and with a warning where it does not load.
+fn loop_bounds_build(dir: &Path, base: &File, bundled: bool, refused: &mut u64) -> Option<Box<File>> {
+    let path = dir.join(LOOP_BOUNDS_SUBDIR).join(base.path.file_name()?);
+    if !path.is_file() {
+        return None;
+    }
+    match load(&path, bundled) {
+        Ok((_, mut file)) => {
+            file.views.clone_from(&base.views);
+            file.interface.clone_from(&base.interface);
+            file.heap = base.heap;
+            Some(Box::new(file))
+        }
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(file = %path.display(), "loop-bounds shader replacement refused: {why}");
+            None
+        }
+    }
 }
 
 /// Whether RT replacement diagnostic counters are actively loaded for this run
@@ -831,8 +885,7 @@ fn native_adapter_info() -> Option<&'static AdapterInfo> {
 
         let on_wine = crate::host::on_wine();
         let read_adapter = |adapter: &IDXGIAdapter1| -> Option<AdapterInfo> {
-            // SAFETY: plain DXGI descriptor and UMD version queries on a live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            let desc = crate::adapter_ids::desc(adapter).ok()?;
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 return None;
             }
@@ -940,9 +993,11 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
 /// bit-exact against its translation on NVIDIA's 32-lane waves only, and
 /// several rely on 32-lane masks and quad reads. On an AMD RX 9060 XT
 /// (18 Dec 2026) the G-buffer pixel shader 19acd330 hung the card (device hung
-/// at its first ExecuteIndirect). Off NVIDIA the translation is used instead,
-/// as before 3.3.6; `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` loads them on any card
-/// (for testing).
+/// at its first ExecuteIndirect): like every pixel and mesh program here
+/// it reads the host's zero (`USER_ZERO`), a root constant only
+/// NVIDIA's translations declare. Off NVIDIA the translation is used instead,
+/// as before 3.3.6. For testing there: `XIAOHU_REPLACE_AMD_SET=safe`
+/// ([`AMD_SAFE`]), or `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` for all of them.
 const NVIDIA_ONLY: [&str; 43] = [
     "915ed81ea580a276",
     "5a51983c7d66607b",
@@ -989,45 +1044,356 @@ const NVIDIA_ONLY: [&str; 43] = [
     "6695d7f5e3f6d351",
 ];
 
-/// Whether `hash` is an NVIDIA-only replacement to leave out on a card of
-/// `vendor_id` (`None`: no adapter known, which counts as not NVIDIA).
-fn nvidia_only_left_out(hash: &str, vendor_id: Option<u32>, any_card: bool) -> bool {
-    !any_card && NVIDIA_ONLY.contains(&hash) && vendor_id != Some(NVIDIA_VENDOR_ID)
+/// The replacements of [`NVIDIA_ONLY`] read as sound on a card of another maker, and whether
+/// they need their `portable/` build there (the source includes `host_forms.hlsli`): it reads
+/// no host zero, which only NVIDIA's translations declare, makes the heap indices of a pixel
+/// program scalar and asks a buffer's size through a handle of its own. Compute first, then
+/// mesh, then pixel programs: `XIAOHU_REPLACE_AMD_SET=safe,1/2` halves the list in this order.
+/// Kept equal to the sources by `apps/xiaohu/tests/shader_sources.rs`.
+///
+/// Not here, and so never loaded by the set: `a53a7977fe762268`, `be6ce5d849d51127`,
+/// `55679a0547649d0b` and `71883e40620a567a`. They run a 64-lane console wave as waves of 32
+/// that meet at group barriers, the first and third also in branches; a card with 64 lanes
+/// runs their translations without any of it.
+const AMD_SAFE: [(&str, bool); 39] = [
+    ("915ed81ea580a276", false),
+    ("8bbcbda6008eaa37", false),
+    ("2bf91065944bcff4", false),
+    ("2fe078146e7045ff", false),
+    ("2dc364df5d3278b8", false),
+    ("940c2635dc1312f4", false),
+    ("34fb51b8a0312e82", false),
+    ("f0c91b4d2578f5bf", false),
+    ("5a51983c7d66607b", true),
+    ("fd08d25a8c755b78", true),
+    ("18bbb989c875c8fb", true),
+    ("da22b2adfd4f76d3", true),
+    ("adc5c689b0552cc2", true),
+    ("89a622617919c92a", true),
+    ("903776ba469c8bac", true),
+    ("fe660f2d6d57de76", true),
+    ("ff2afa5e9a460ff0", true),
+    ("9b330a4c15bc3e97", true),
+    ("19acd330dacc8f32", true),
+    ("2af15279e972b948", true),
+    ("64ea0f3428db6a24", true),
+    ("6539386abadf88c7", true),
+    ("6318f669e4f17d65", true),
+    ("3084ebdc38f9b9ec", true),
+    ("b0e293b1b8fa5a77", true),
+    ("47ec43235084505f", true),
+    ("43e24028d4a1faef", true),
+    ("d4f7cbbbf181e452", true),
+    ("94d281151ca58b4f", true),
+    ("c5d4ff74b695d1f2", true),
+    ("1cd9bc634417a981", true),
+    ("3b8e20bfbc47af72", true),
+    ("398971d1222d8f95", true),
+    ("b3d05023ed08e15e", true),
+    ("573d1857e903fab5", true),
+    ("a9a0b814cd938ec0", true),
+    ("4cde906781d9b043", true),
+    ("b37565055f2f7d3b", true),
+    ("6695d7f5e3f6d351", true),
+];
+
+/// The pixel replacements of [`AMD_SAFE`] that sample through a per-lane heap index. Where the
+/// translation keeps the console's loop over the lanes instead
+/// (`xiaohu_shader::emit::ps_keep_waterfall_enabled`, RDNA 1 under Windows), that sampling
+/// hangs the card: they are left out there.
+const PER_LANE_HEAP_PIXELS: [&str; 10] = [
+    "19acd330dacc8f32",
+    "2af15279e972b948",
+    "398971d1222d8f95",
+    "3b8e20bfbc47af72",
+    "4cde906781d9b043",
+    "6695d7f5e3f6d351",
+    "94d281151ca58b4f",
+    "b3d05023ed08e15e",
+    "c5d4ff74b695d1f2",
+    "d4f7cbbbf181e452",
+];
+
+/// The replacement with `SV_Barycentrics` among its inputs. A card without them gets
+/// translations with other inputs (`xiaohu_shader::emit::barycentrics_emulated`).
+const READS_BARYCENTRICS: &str = "c5d4ff74b695d1f2";
+
+/// Subfolder under `shader-replace/` (and under its `heap-2097152/`) with the builds for a
+/// card of another maker.
+const PORTABLE_SUBDIR: &str = "portable";
+
+/// Every replacement [`AMD_SAFE`] says needs a `portable/` build, in its order (for the source
+/// check in `apps/xiaohu/tests/shader_sources.rs`).
+pub fn portable_hashes() -> Vec<&'static str> {
+    AMD_SAFE.iter().filter(|s| s.1).map(|s| s.0).collect()
 }
 
-fn nvidia_only_skipped(hash: &str) -> bool {
-    if !NVIDIA_ONLY.contains(&hash) {
-        return false;
+/// What `XIAOHU_REPLACE_AMD_SET` chooses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MakerSet {
+    /// The chosen programs of [`AMD_SAFE`], in its order.
+    chosen: Vec<&'static str>,
+    /// `here`: on an NVIDIA card too the chosen programs take their `portable/` builds, to look
+    /// at the picture they give.
+    here: bool,
+}
+
+/// Parses `XIAOHU_REPLACE_AMD_SET`: words with commas between them.
+/// - `safe` (or `1`, `on`, `true`, `yes`): all of [`AMD_SAFE`]; `0`, `off`, `false`, `no`: none;
+/// - `K/N`: only the Kth of N parts of them, so `1/2` and `2/2`, then `1/4` to `4/4` halve the
+///   set until one program is left; several of these are taken together;
+/// - `<hash>`, 8 to 16 hex digits: this program (without `safe`, only those named);
+/// - `-<hash>`: not this program;
+/// - `here`: see [`MakerSet::here`].
+///
+/// A word that is none of these, or names no program of the list, is an error: the caller
+/// then loads none, since a tester who mistyped must not believe that a set ran.
+fn parse_amd_set(value: Option<&str>) -> Result<MakerSet, String> {
+    let find = |digits: &str| -> Result<&'static str, String> {
+        let digits = digits.to_ascii_lowercase();
+        let hex = (8..=16).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        AMD_SAFE
+            .iter()
+            .map(|s| s.0)
+            .find(|hash| hex && hash.starts_with(digits.as_str()))
+            .ok_or_else(|| format!("{digits:?} is no word of this switch and no program of the set"))
+    };
+    let mut set = MakerSet::default();
+    let mut all = false;
+    let mut off = false;
+    let mut parts: Vec<(usize, usize)> = Vec::new();
+    let mut with: Vec<&'static str> = Vec::new();
+    let mut without: Vec<&'static str> = Vec::new();
+    for word in value.unwrap_or_default().split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        if ["safe", "1", "on", "true", "yes"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            all = true;
+        } else if ["0", "off", "false", "no"].iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            off = true;
+        } else if word.eq_ignore_ascii_case("here") {
+            set.here = true;
+        } else if let Some((k, n)) = word.split_once('/') {
+            match (k.trim().parse::<usize>(), n.trim().parse::<usize>()) {
+                (Ok(k), Ok(n)) if (1..=n).contains(&k) && n <= AMD_SAFE.len() => parts.push((k, n)),
+                _ => return Err(format!("{word:?} is no part K/N of the set")),
+            }
+        } else if let Some(hash) = word.strip_prefix('-') {
+            without.push(find(hash)?);
+        } else {
+            with.push(find(word)?);
+        }
     }
+    if off {
+        return Ok(MakerSet::default());
+    }
+    // A part alone, or only programs to leave out, mean the whole set less those.
+    let all = all || (with.is_empty() && (!parts.is_empty() || !without.is_empty()));
+    let in_parts = |i: usize| {
+        let len = AMD_SAFE.len();
+        parts.is_empty() || parts.iter().any(|&(k, n)| ((k - 1) * len / n..k * len / n).contains(&i))
+    };
+    for (i, &(hash, _)) in AMD_SAFE.iter().enumerate() {
+        let taken = (all && in_parts(i)) || with.contains(&hash);
+        if taken && !without.contains(&hash) {
+            set.chosen.push(hash);
+        }
+    }
+    Ok(set)
+}
+
+/// `XIAOHU_REPLACE_AMD_SET` (alias `VICTORY_REPLACE_AMD_SET`), read once; off by default.
+fn amd_set() -> &'static MakerSet {
+    static SET: OnceLock<MakerSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let value = std::env::var("XIAOHU_REPLACE_AMD_SET")
+            .or_else(|_| std::env::var("VICTORY_REPLACE_AMD_SET"))
+            .ok();
+        parse_amd_set(value.as_deref()).unwrap_or_else(|why| {
+            tracing::warn!("XIAOHU_REPLACE_AMD_SET is not used, none of its replacements load: {why}");
+            MakerSet::default()
+        })
+    })
+}
+
+/// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1`: all of [`NVIDIA_ONLY`] on any card, the four that
+/// [`AMD_SAFE`] leaves out too; those that need a `portable/` build take it.
+fn nvidia_only_any() -> bool {
     static ANY: OnceLock<bool> = OnceLock::new();
-    let any = *ANY.get_or_init(|| {
+    *ANY.get_or_init(|| {
         std::env::var("XIAOHU_REPLACE_NVIDIA_ONLY_ANY")
             .or_else(|_| std::env::var("VICTORY_REPLACE_NVIDIA_ONLY_ANY"))
             .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
-    });
+    })
+}
+
+/// Whether a switch may ask for `portable/` builds: they are read only then.
+fn portable_wanted() -> bool {
+    !amd_set().chosen.is_empty() || nvidia_only_any()
+}
+
+/// The build of a replacement a card gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MakerBuild {
+    /// The one every card gets, by the rules that follow ([`resolve_file`]).
+    Ordinary,
+    /// The one in `portable/`.
+    Portable,
+    /// None: the translation runs.
+    LeftOut,
+}
+
+/// What of the host decides [`maker_build`].
+#[derive(Debug, Clone, Copy, Default)]
+struct MakerHost {
+    /// `None`: no adapter known, which counts as not NVIDIA.
+    vendor_id: Option<u32>,
+    any_card: bool,
+    /// Pixel translations keep the console's loops over the lanes.
+    keeps_waterfall: bool,
+    no_barycentrics: bool,
+}
+
+/// The build of replacement `hash` for `host` with the programs `set` chooses. Off NVIDIA the
+/// programs of [`NVIDIA_ONLY`] load only when they are asked for, and one that needs a
+/// `portable/` build never as its ordinary one: that reads a root constant the card's
+/// translation does not declare, and takes its tables from what it finds there.
+fn maker_build(hash: &str, host: MakerHost, set: &MakerSet) -> MakerBuild {
+    let portable = AMD_SAFE.iter().any(|s| s.0 == hash && s.1);
+    let chosen = set.chosen.iter().any(|s| *s == hash);
+    if host.vendor_id == Some(NVIDIA_VENDOR_ID) {
+        return if set.here && portable && chosen {
+            MakerBuild::Portable
+        } else {
+            MakerBuild::Ordinary
+        };
+    }
+    if !NVIDIA_ONLY.contains(&hash) {
+        return MakerBuild::Ordinary;
+    }
+    let refused = (host.keeps_waterfall && PER_LANE_HEAP_PIXELS.contains(&hash))
+        || (host.no_barycentrics && hash == READS_BARYCENTRICS);
+    if refused || !(host.any_card || chosen) {
+        MakerBuild::LeftOut
+    } else if portable {
+        MakerBuild::Portable
+    } else {
+        MakerBuild::Ordinary
+    }
+}
+
+/// [`maker_build`] on this host, saying once what it comes to.
+fn maker_choice(hash: &str) -> MakerBuild {
+    if !NVIDIA_ONLY.contains(&hash) {
+        return MakerBuild::Ordinary;
+    }
+    let set = amd_set();
     let vendor_id = native_adapter_info().map(|a| a.vendor_id);
-    let skip = nvidia_only_left_out(hash, vendor_id, any);
+    let host = MakerHost {
+        vendor_id,
+        any_card: nvidia_only_any(),
+        keeps_waterfall: xiaohu_shader::emit::ps_keep_waterfall_enabled(),
+        no_barycentrics: xiaohu_shader::emit::barycentrics_emulated(),
+    };
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         let vendor = vendor_id.map_or_else(|| "none".to_owned(), |v| format!("0x{v:04x}"));
+        let mut loaded: Vec<&str> = Vec::new();
+        let (mut portable, mut missing) = (0usize, 0usize);
+        for hash in NVIDIA_ONLY {
+            match maker_build(hash, host, set) {
+                MakerBuild::LeftOut => continue,
+                MakerBuild::Ordinary => {}
+                MakerBuild::Portable if has_portable(hash) => portable += 1,
+                MakerBuild::Portable => {
+                    missing += 1;
+                    continue;
+                }
+            }
+            loaded.push(&hash[..8]);
+        }
         tracing::info!(
             vendor = %vendor,
-            left_out = skip,
             count = NVIDIA_ONLY.len(),
-            "shader replacements proven on NVIDIA only: {} on this card (XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1 loads them anywhere)",
-            if skip { "the translations are used" } else { "loaded" }
+            chosen = set.chosen.len(),
+            loaded = loaded.len(),
+            portable,
+            missing,
+            "shader replacements proven on NVIDIA only: {} of {} may load on this card, the translations are used for \
+             the others (XIAOHU_REPLACE_AMD_SET=safe loads those read as sound on other cards)",
+            loaded.len(),
+            NVIDIA_ONLY.len()
         );
+        if set.here || (vendor_id != Some(NVIDIA_VENDOR_ID) && !loaded.is_empty()) {
+            tracing::info!(programs = %loaded.join(","), "XIAOHU_REPLACE_AMD_SET: the replacements that may load");
+        }
+        if missing > 0 {
+            tracing::warn!(
+                missing,
+                "shader replacements: programs without a usable build in shader-replace\\portable, their translations \
+                 are used"
+            );
+        }
     });
-    skip
+    maker_build(hash, host, set)
+}
+
+/// The `portable/` builds by program, each with its build for the 2M-slot heap as `wide`; read
+/// by [`open`] only when a switch may ask for them.
+static PORTABLE: OnceLock<HashMap<(ReplacementHash, &'static str), File>> = OnceLock::new();
+
+/// Reads the `portable/` builds of the folder `dir`. One that does not load is refused with a
+/// warning, and its program's translation runs.
+fn read_portable(dir: &Path, bundled: bool) -> HashMap<(ReplacementHash, &'static str), File> {
+    let read = |path: PathBuf| -> Option<File> {
+        if !path.is_file() {
+            return None;
+        }
+        match load(&path, bundled) {
+            Ok((_, file)) => Some(file),
+            Err(why) => {
+                REFUSED.fetch_add(1, Relaxed);
+                tracing::warn!(file = %path.display(), "portable shader replacement refused: {why}");
+                None
+            }
+        }
+    };
+    let mut out = HashMap::new();
+    for hash in portable_hashes() {
+        let Some(key) = ReplacementHash::parse(hash) else {
+            continue;
+        };
+        for (stage, _) in STAGES {
+            let name = format!("{hash}.{stage}.dxil");
+            let Some(mut file) = read(dir.join(PORTABLE_SUBDIR).join(&name)) else {
+                continue;
+            };
+            file.wide = read(dir.join("heap-2097152").join(PORTABLE_SUBDIR).join(&name)).map(Box::new);
+            out.insert((key, stage), file);
+        }
+    }
+    out
+}
+
+/// The `portable/` build of program `hash` of `stage` for the active heap.
+fn portable_file(hash: &str, stage: &str) -> Option<&'static File> {
+    let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+    let key = ReplacementHash::parse(hash)?;
+    select_heap_variant(PORTABLE.get()?.get(&(key, stage))?)
+}
+
+/// Whether the folder has a usable `portable/` build of program `hash`, of whichever stage.
+fn has_portable(hash: &str) -> bool {
+    STAGES.iter().any(|s| portable_file(hash, s.0).is_some())
 }
 
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
 /// `XIAOHU_RT_COUNTERS` diagnostic variant and the `191ecaed66eea3b1.compute`
 /// policy, logging the decision once when `log_decision` is `true`.
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
-    if nvidia_only_skipped(hash) {
-        return None;
-    }
+    let base = match maker_choice(hash) {
+        MakerBuild::LeftOut => return None,
+        MakerBuild::Ordinary => base,
+        MakerBuild::Portable => portable_file(hash, stage)?,
+    };
     if rt_counters_enabled()
         && let Some(diag) = base.rt_counters.as_deref()
     {
@@ -1068,6 +1434,21 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
             }
         }
         return Some(road);
+    }
+    if loop_bounds_enabled()
+        && let Some(bounded) = base.loop_bounds.as_deref()
+    {
+        if log_decision {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Relaxed) {
+                tracing::info!(
+                    hash,
+                    stage,
+                    "XIAOHU_REPLACE_LOOP_BOUNDS=1: replacements with an end for every loop are used"
+                );
+            }
+        }
+        return Some(bounded);
     }
     if hash != NVIDIA_616_OOM_HASH || stage != NVIDIA_616_OOM_STAGE {
         return Some(base);
@@ -1190,6 +1571,9 @@ pub fn open() -> Result<(), String> {
                 Some((dir, bundled)) => {
                     // Before the files load: an edit while reading changes this, so it fails closed.
                     let _ = READ_IDENTITY.set(folder_identity(&dir));
+                    if portable_wanted() {
+                        let _ = PORTABLE.set(read_portable(&dir, bundled));
+                    }
                     read_with_candidates(&dir, replace_candidates_enabled(), bundled).map(compact)
                 }
                 None => Ok(HashMap::new()),
@@ -1654,6 +2038,13 @@ fn read_with_candidates(
             }
         }
     }
+    // Attach the opt-in builds with an end for every loop from `loop-bounds/<file>`.
+    if loop_bounds_enabled() {
+        for base in files.values_mut() {
+            let bounded = loop_bounds_build(dir, base, bundled, &mut refused);
+            base.loop_bounds = bounded;
+        }
+    }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
     // If matching wide `-Od`, `-O3` small, structured `-O3`, or `rt-counters` sidecars exist under
@@ -1794,6 +2185,10 @@ fn read_with_candidates(
                                 }
                             }
                         }
+                    }
+                    if loop_bounds_enabled() {
+                        let bounded = loop_bounds_build(&wide_dir, &wide, bundled, &mut refused);
+                        wide.loop_bounds = bounded;
                     }
                     file.wide = Some(Box::new(wide));
                 }
@@ -2149,6 +2544,7 @@ fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), St
         rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
         wide: None,
         intel: None,
     };
@@ -2332,6 +2728,19 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
     Ok(with)
 }
 
+/// Whether `build` of program `hash` reads the host's zero (`USER_ZERO`) and the translation,
+/// whose root constants are `user_data`, has none: the dword lies past the constants then, and
+/// the row picked with it gives any tables, or none. The loader goes by the PC's first card
+/// ([`native_adapter_info`]) and the translator by the card the device is on and its switch, so
+/// the two can differ. Every pixel and mesh program with a `portable/` build reads the zero in
+/// its ordinary one; compute programs have none.
+fn misses_host_zero(hash: &str, stage: &str, build: MakerBuild, user_data: &[UserData]) -> bool {
+    build == MakerBuild::Ordinary
+        && stage != "compute"
+        && AMD_SAFE.iter().any(|s| s.0 == hash && s.1)
+        && !user_data.iter().any(|u| u.root == RootType::Other(USER_ZERO))
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -2386,6 +2795,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
             "shader replacement refused: it binds {b}, which the host does not declare for this program (it \
              declares: {}); the translation is used",
             interface(&with)
+        );
+        return None;
+    }
+    if misses_host_zero(hash, stage, maker_choice(hash), &with.user_data) {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement refused: it adds the host's zero to the rows of its root constants, and this \
+             translation declares none (XIAOHU_NVIDIA_USER_ZERO=0, or the game runs on another maker's card than \
+             the first one of this PC); the translation is used"
         );
         return None;
     }
@@ -2954,19 +3375,131 @@ mod tests {
         assert_eq!((k0.slot, k0.dword), (1, 24));
     }
 
+    fn maker(vendor_id: Option<u32>) -> MakerHost {
+        MakerHost { vendor_id, ..Default::default() }
+    }
+
+    const NOT_NVIDIA: [Option<u32>; 3] = [Some(0x1002), Some(0x8086), None];
+
+    #[test]
+    fn a_replacement_that_reads_the_hosts_zero_needs_one_declared() {
+        // The final composite: tables at dwords 8 and 9, the zero at 10.
+        let tables = [
+            UserData { index: 8, slot: 0, root: RootType::Table, dword: 0 },
+            UserData { index: 9, slot: 1, root: RootType::Table, dword: 0 },
+        ];
+        let zero = UserData { index: 10, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 };
+        let with_zero = [tables[0], tables[1], zero];
+        let composite = "6318f669e4f17d65";
+        assert!(!misses_host_zero(composite, "pixel", MakerBuild::Ordinary, &with_zero));
+        assert!(misses_host_zero(composite, "pixel", MakerBuild::Ordinary, &tables));
+        assert!(misses_host_zero("fd08d25a8c755b78", "mesh", MakerBuild::Ordinary, &tables));
+        // The portable build reads none, nor do compute programs and the replacements for every card.
+        assert!(!misses_host_zero(composite, "pixel", MakerBuild::Portable, &tables));
+        assert!(!misses_host_zero("5a51983c7d66607b", "compute", MakerBuild::Ordinary, &tables));
+        assert!(!misses_host_zero("7c649c422f6208e4", "pixel", MakerBuild::Ordinary, &tables));
+    }
+
     #[test]
     fn nvidia_only_replacements_are_left_out_off_nvidia() {
-        let amd = Some(0x1002);
-        let intel = Some(0x8086);
-        let nvidia = Some(NVIDIA_VENDOR_ID);
+        let none = MakerSet::default();
         for hash in NVIDIA_ONLY {
-            assert!(nvidia_only_left_out(hash, amd, false), "{hash} on AMD");
-            assert!(nvidia_only_left_out(hash, intel, false), "{hash} on Intel");
-            assert!(nvidia_only_left_out(hash, None, false), "{hash} with no adapter");
-            assert!(!nvidia_only_left_out(hash, nvidia, false), "{hash} on NVIDIA");
-            assert!(!nvidia_only_left_out(hash, amd, true), "{hash} forced on any card");
+            for vendor in NOT_NVIDIA {
+                assert_eq!(maker_build(hash, maker(vendor), &none), MakerBuild::LeftOut, "{hash} on {vendor:?}");
+                let any = MakerHost { any_card: true, ..maker(vendor) };
+                assert_ne!(maker_build(hash, any, &none), MakerBuild::LeftOut, "{hash} forced on any card");
+            }
+            assert_eq!(maker_build(hash, maker(Some(NVIDIA_VENDOR_ID)), &none), MakerBuild::Ordinary, "{hash} on NVIDIA");
         }
-        assert!(!nvidia_only_left_out("191ecaed66eea3b1", amd, false), "older replacements stay on every card");
+        assert_eq!(
+            maker_build("191ecaed66eea3b1", maker(Some(0x1002)), &none),
+            MakerBuild::Ordinary,
+            "older replacements stay on every card"
+        );
+    }
+
+    #[test]
+    fn amd_set_safe_loads_exactly_the_safe_ones_and_never_an_unfit_build() {
+        let keep_off = ["a53a7977fe762268", "be6ce5d849d51127", "55679a0547649d0b", "71883e40620a567a"];
+        let safe = parse_amd_set(Some("safe")).unwrap();
+        assert_eq!(safe.chosen.len(), 39);
+        for vendor in NOT_NVIDIA {
+            let mut loaded: Vec<&str> = Vec::new();
+            for hash in NVIDIA_ONLY {
+                if maker_build(hash, maker(vendor), &safe) != MakerBuild::LeftOut {
+                    loaded.push(hash);
+                }
+            }
+            assert_eq!(loaded.len(), 39, "{vendor:?}");
+            for hash in keep_off {
+                assert!(NVIDIA_ONLY.contains(&hash) && !loaded.contains(&hash), "{hash}");
+            }
+            // One that needs a portable build is never given its ordinary one, forced or not.
+            for (hash, portable) in AMD_SAFE {
+                let build = if portable { MakerBuild::Portable } else { MakerBuild::Ordinary };
+                assert_eq!(maker_build(hash, maker(vendor), &safe), build, "{hash}");
+                let any = MakerHost { any_card: true, ..maker(vendor) };
+                assert_eq!(maker_build(hash, any, &MakerSet::default()), build, "{hash} forced");
+            }
+        }
+        // An NVIDIA card keeps what it has, unless it is asked to show the portable builds.
+        let nvidia = maker(Some(NVIDIA_VENDOR_ID));
+        let here = parse_amd_set(Some("safe,here")).unwrap();
+        for hash in NVIDIA_ONLY {
+            assert_eq!(maker_build(hash, nvidia, &safe), MakerBuild::Ordinary, "{hash}");
+            let build =
+                if portable_hashes().contains(&hash) { MakerBuild::Portable } else { MakerBuild::Ordinary };
+            assert_eq!(maker_build(hash, nvidia, &here), build, "{hash} here");
+        }
+        // Cards whose translations keep the lane loops or lack barycentrics.
+        let old = MakerHost { keeps_waterfall: true, no_barycentrics: true, ..maker(Some(0x1002)) };
+        assert_eq!(maker_build("19acd330dacc8f32", old, &safe), MakerBuild::LeftOut);
+        assert_eq!(maker_build("64ea0f3428db6a24", old, &safe), MakerBuild::Portable);
+        let arc = MakerHost { no_barycentrics: true, ..maker(Some(0x8086)) };
+        assert_eq!(maker_build(READS_BARYCENTRICS, arc, &safe), MakerBuild::LeftOut);
+        assert_eq!(maker_build("19acd330dacc8f32", arc, &safe), MakerBuild::Portable);
+    }
+
+    #[test]
+    fn amd_set_is_off_by_default_and_halves_down_to_one_program() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("safe,off")] {
+            assert_eq!(parse_amd_set(off), Ok(MakerSet::default()), "{off:?}");
+        }
+        let chosen = |v: &str| parse_amd_set(Some(v)).unwrap().chosen;
+        let all = chosen("safe");
+        for n in [2usize, 4, 8, 16, 32, 39] {
+            let parts: Vec<&str> = (1..=n).flat_map(|k| chosen(&format!("safe,{k}/{n}"))).collect();
+            assert_eq!(parts, all, "the {n} parts are the set, each program once");
+        }
+        // Each half is made of the two quarters inside it.
+        for k in 1..=2 {
+            let mut quarters = chosen(&format!("{}/4", 2 * k - 1));
+            quarters.extend(chosen(&format!("{}/4", 2 * k)));
+            assert_eq!(chosen(&format!("{k}/2")), quarters);
+        }
+        assert!((1..=39).all(|k| chosen(&format!("{k}/39")).len() == 1));
+        // Two parts in one value are both taken, not the last alone.
+        assert_eq!(chosen("safe,1/2,2/2"), all);
+        assert_eq!(chosen("safe,1/4,2/4"), chosen("1/2"));
+        assert_eq!(chosen("19acd330"), ["19acd330dacc8f32"]);
+        assert_eq!(chosen("safe,-19acd330dacc8f32").len(), 38);
+        assert_eq!(chosen("-19acd330").len(), 38);
+        for wrong in ["save", "3/2", "0/2", "1/0", "19acd33", "a53a7977", "safe,-ffffffff"] {
+            assert!(parse_amd_set(Some(wrong)).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn amd_set_lists_are_whole() {
+        let mut hashes: Vec<&str> = AMD_SAFE.iter().map(|s| s.0).collect();
+        assert!(hashes.iter().all(|hash| NVIDIA_ONLY.contains(hash)));
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 39, "no program twice");
+        assert_eq!(portable_hashes().len(), 31);
+        for hash in PER_LANE_HEAP_PIXELS {
+            assert!(portable_hashes().contains(&hash), "{hash}");
+        }
     }
 
     #[test]
@@ -3094,6 +3627,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3315,6 +3849,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3332,6 +3867,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3349,6 +3885,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3398,6 +3935,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3429,6 +3967,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3446,6 +3985,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3463,6 +4003,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: None,
             intel: None,
         };
@@ -3488,6 +4029,7 @@ mod tests {
             rt_counters: None,
         local_shadow_avg: None,
         road_sample_grad: None,
+        loop_bounds: None,
             wide: Some(Box::new(wide)),
             intel: None,
         };
@@ -3559,6 +4101,31 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\xiaohu\shader-replace")), Some(PathBuf::from(r"D:\xiaohu\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+
+    /// NVIDIA's drivers return old root constants for some reads at a constant row in graphics
+    /// stages (`xiaohu_shader` `USER_ZERO`): a graphics replacement for them reads its tables at
+    /// a row with the host's zero added, as the translation does.
+    #[test]
+    fn nvidia_graphics_replacements_read_their_tables_with_the_hosts_zero() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut read = 0;
+        for hash in super::NVIDIA_ONLY {
+            for stage in ["pixel", "mesh"] {
+                let Ok(source) = std::fs::read_to_string(dir.join(format!("{hash}.{stage}.hlsl"))) else {
+                    continue;
+                };
+                // The other mesh programs take theirs from a shared include.
+                if source.contains("cbuffer UserData") {
+                    read += 1;
+                    assert!(source.contains("XIAOHU_HOST_ZERO("), "{hash}.{stage}: root constants at a constant row");
+                }
+            }
+        }
+        assert!(read >= 15, "{read}");
+        let composite = std::fs::read_to_string(dir.join("6318f669e4f17d65.pixel.hlsl")).expect("the composite");
+        assert!(composite.contains("uint tableA = ud[row].x;") && composite.contains("uint tableB = ud[row].y;"));
+        assert!(!composite.contains("= ud[2].x;"));
     }
 
     #[test]
@@ -3938,6 +4505,78 @@ mod env_tests {
         );
     }
 
+    /// The sources that read a loop's number of turns from title memory, and how many caps each has.
+    const COUNTS_FROM_MEMORY: [(&str, usize); 11] = [
+        ("07fb4c723c4241ed", 1),
+        ("1aa247ed3653b616", 1),
+        ("2561af9577c47289", 1),
+        ("6871d6e4b3ac9a10", 1),
+        ("7c1419b5888b6d38", 2),
+        ("926c46bab3b86bd6", 1),
+        ("a10179ab7eda0dc3", 1),
+        ("a1bf269d5b19f025", 1),
+        ("d3c330847c597f3c", 2),
+        ("d72397c79be4bd1a", 1),
+        ("ecbdc68c0c21db6f", 2),
+    ];
+
+    /// Each caps the count by the shared macros, which are their bare argument in the ordinary
+    /// build, and no other source is built into `loop-bounds/`.
+    #[test]
+    fn counts_read_from_memory_have_a_capped_build() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let header = std::fs::read_to_string(dir.join("loop_bounds.hlsli")).unwrap();
+        let (capped, plain) = header.split_once("#else").unwrap();
+        assert!(capped.contains("#ifdef XIAOHU_LOOP_BOUNDS"));
+        assert!(capped.contains("#define XIAOHU_AT_MOST(n, most) min((n), (most))"));
+        assert!(capped.contains("#define XIAOHU_AT_LEAST(n, least) max((n), (least))"));
+        assert!(plain.contains("#define XIAOHU_AT_MOST(n, most) (n)"));
+        assert!(plain.contains("#define XIAOHU_AT_LEAST(n, least) (n)"));
+
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            if !name.ends_with(".hlsl") {
+                continue;
+            }
+            let source = std::fs::read_to_string(entry.path()).unwrap();
+            let caps = source.matches("XIAOHU_AT_MOST(").count() + source.matches("XIAOHU_AT_LEAST(").count();
+            let included = source.lines().any(|line| line.trim() == "#include \"loop_bounds.hlsli\"");
+            assert_eq!(included, caps != 0, "{name}");
+            if included {
+                found.push((name.split('.').next().unwrap().to_owned(), caps));
+            }
+        }
+        found.sort();
+        let listed: Vec<(String, usize)> = COUNTS_FROM_MEMORY.iter().map(|&(h, n)| (h.to_owned(), n)).collect();
+        assert_eq!(found, listed);
+    }
+
+    /// Off by default: builds that only lie there change neither the folder's identity nor, with
+    /// it, the pipelines kept from the last run.
+    #[test]
+    fn capped_builds_are_not_taken_unasked() {
+        assert!(!super::loop_bounds_enabled(), "the switch is off unless asked for");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("xiaohu-loop-bounds-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        struct Clean(std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _clean = Clean(tmp.clone());
+        let before = super::folder_identity_with(&tmp, false);
+        let builds = tmp.join(super::LOOP_BOUNDS_SUBDIR);
+        std::fs::create_dir_all(&builds).unwrap();
+        std::fs::write(builds.join("07fb4c723c4241ed.compute.dxil"), b"not dxil").unwrap();
+        assert_eq!(super::folder_identity_with(&tmp, false), before);
+    }
+
     #[test]
     fn guarded_list_is_sorted_and_missing_guarded_build_falls_back_to_translation() {
         fn file(intel: Option<super::File>, wide: bool) -> super::File {
@@ -3955,6 +4594,7 @@ mod env_tests {
                 rt_counters: None,
                 local_shadow_avg: None,
                 road_sample_grad: None,
+                loop_bounds: None,
                 wide: wide.then(|| Box::new(file(None, false))),
                 intel: intel.map(Box::new),
             }

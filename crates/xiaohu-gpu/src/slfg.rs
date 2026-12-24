@@ -270,13 +270,16 @@ impl<T: Clone> HudlessState<T> {
             self.device_removed = true;
             return Vec::new();
         }
+        // Retired resources are unordered; keep this Vec capacity while entries
+        // wait on fences instead of rebuilding it on every present.
         let mut dropped = Vec::new();
-        let entries = std::mem::take(&mut self.retired);
-        for entry in entries {
+        let mut at = 0;
+        while at < self.retired.len() {
+            let entry = &self.retired[at];
             if slot_is_busy(entry.1, entry.2, completed, present_completed) {
-                self.retired.push(entry);
+                at += 1;
             } else {
-                dropped.push(entry.0);
+                dropped.push(self.retired.swap_remove(at).0);
             }
         }
         dropped
@@ -3086,7 +3089,9 @@ pub(crate) fn before_present(
         // bars included, so they miss the picture and every edge that moves
         // gets a halo in the generated frames (a 2560x1440 swap chain on a
         // 3440x1440 monitor: each vector 1.34x too wide).
-        let picture = picture_in(crate::planes::aspect_viewport(size), size);
+        // (`planes::present_viewport`, as the picture is drawn: a picture laid
+        // in the middle of a monitor-wide buffer has bars too.)
+        let picture = picture_in(crate::planes::present_viewport(size), size);
         // Drawn as the back buffer is: where the window's size, the picture
         // lies in them where it lies in the back buffer.
         let extent_of = |texture: [u32; 2]| if texture == size { picture } else { abi::Extent::sized(texture) };
@@ -4799,6 +4804,112 @@ pub(super) mod tests {
         assert_eq!(dropped.len(), 1);
         drop(dropped);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn age_retired_at_reuses_capacity_and_visits_swapped_entries() {
+        use std::sync::Arc;
+
+        let mut state: HudlessState<Arc<usize>> = HudlessState::new();
+        state.retired.reserve_exact(64);
+        let retired_capacity = state.retired.capacity();
+        state.retired.push((Arc::new(0), 100, 100));
+        state.retired.push((Arc::new(1), 1, 1));
+        state.retired.push((Arc::new(2), 100, 100));
+
+        let dropped = state.age_retired_at(1, Some(1));
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(*dropped[0], 1);
+        assert_eq!(state.retired.len(), 2);
+        assert_eq!(state.retired.capacity(), retired_capacity);
+
+        let dropped = state.age_retired_at(100, Some(100));
+        assert_eq!(dropped.len(), 2);
+        assert!(state.retired.is_empty());
+        assert_eq!(state.retired.capacity(), retired_capacity);
+    }
+
+    /// Compare the previous rebuild algorithm with in-place aging for a fully
+    /// fence-busy queue (the case that used to allocate on every pass).
+    ///
+    /// Run with:
+    /// `cargo test --release --locked -p xiaohu-gpu --lib age_retired_at_rebuild_vs_in_place_throughput -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn age_retired_at_rebuild_vs_in_place_throughput() {
+        use std::sync::Arc;
+
+        const ENTRIES: usize = 1024;
+        const ROUNDS: usize = 2_000;
+
+        fn make_state() -> HudlessState<Arc<usize>> {
+            let mut state = HudlessState::new();
+            state.retired.reserve_exact(ENTRIES);
+            for value in 0..ENTRIES {
+                state.retired.push((Arc::new(value), 100, 100));
+            }
+            state
+        }
+
+        fn rebuild(state: &mut HudlessState<Arc<usize>>) -> Vec<Arc<usize>> {
+            let completed = 1;
+            let present_completed = Some(1);
+            if state.check_completed_value(completed).is_none() {
+                return Vec::new();
+            }
+            if present_completed.is_some_and(fence_device_removed) {
+                state.device_removed = true;
+                return Vec::new();
+            }
+
+            let retired = std::mem::take(&mut state.retired);
+            let mut dropped = Vec::new();
+            for (resource, graphics_busy_until, present_busy_until) in retired {
+                if slot_is_busy(
+                    graphics_busy_until,
+                    present_busy_until,
+                    completed,
+                    present_completed,
+                ) {
+                    state
+                        .retired
+                        .push((resource, graphics_busy_until, present_busy_until));
+                } else {
+                    dropped.push(resource);
+                }
+            }
+            dropped
+        }
+
+        fn in_place(state: &mut HudlessState<Arc<usize>>) -> Vec<Arc<usize>> {
+            state.age_retired_at(1, Some(1))
+        }
+
+        fn measure(
+            state: &mut HudlessState<Arc<usize>>,
+            age: fn(&mut HudlessState<Arc<usize>>) -> Vec<Arc<usize>>,
+        ) -> f64 {
+            let started = std::time::Instant::now();
+            for _ in 0..ROUNDS {
+                std::hint::black_box(age(state));
+                std::hint::black_box(state.retired.len());
+            }
+            started.elapsed().as_secs_f64() * 1e9 / ROUNDS as f64
+        }
+
+        let mut rebuild_state = make_state();
+        let mut in_place_state = make_state();
+        let mut rebuild_best = f64::MAX;
+        let mut in_place_best = f64::MAX;
+        for _ in 0..5 {
+            rebuild_best = rebuild_best.min(measure(&mut rebuild_state, rebuild));
+            in_place_best = in_place_best.min(measure(&mut in_place_state, in_place));
+        }
+
+        println!(
+            "retired queue ({ENTRIES} busy entries): rebuild {rebuild_best:.0} ns/pass, in-place {in_place_best:.0} ns/pass, {:.2}x",
+            rebuild_best / in_place_best
+        );
     }
 
     #[test]

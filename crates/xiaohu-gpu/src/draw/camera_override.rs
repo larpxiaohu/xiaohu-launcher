@@ -732,6 +732,13 @@ impl State {
                         placed.source = Source::Own(off);
                         off
                     }
+                    // (None is kept or named under a camera override.)
+                    Source::Kept(at, i) => {
+                        let off = words.len();
+                        words.extend_from_slice(self.built_ref(compute, at).own_words(i));
+                        placed.source = Source::Own(off);
+                        off
+                    }
                 };
                 if let Some(mask) = mask_slot {
                     words[start + 13] = mask;

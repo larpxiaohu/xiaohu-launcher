@@ -65,6 +65,13 @@
 //! only for a change that lasts ([`Rays`], `strong` in the shader). Glass
 //! and polished paint stay as short as under `on`.
 //!
+//! With ray tracing off the title's programs run all the same: a ray that
+//! finds nothing on the screen gets the sky's light (`CS_RayMiss`), or the
+//! layer's stand-in for it, and goes through the same filters and resolves. On
+//! dark paint a few such rays among dark ones are bright specks. The passes
+//! hold those too, but are off there unless `XIAOHU_REFL_CALM_RT_OFF=1` asks
+//! for them ([`without_rays`]).
+//!
 //! The pipelines are made on a thread of their own when the switch is first
 //! turned on; until they are there the title's images stay as they are.
 
@@ -305,6 +312,13 @@ fn default_on(vendor: u32) -> Mode {
     if matches!(vendor, 0x10DE | 0x1002) { Mode::DEFAULT } else { Mode::Off }
 }
 
+/// The title traces its water's reflections on the full grid from now on
+/// (`XIAOHU_REFL_FULL_GRID`): their dispatches may ask for more groups than the
+/// host runs in one and are split then (`crate::indirect`).
+pub fn water_on_the_full_grid() {
+    crate::indirect::water_on_the_full_grid();
+}
+
 /// Asks for a setting's value (0 off, 1 on, 2 strong), None for the default.
 pub fn ask_value(value: Option<f64>) {
     ask_number(value.map_or(AUTO, |v| Mode::of_value(Some(v)) as u8));
@@ -323,7 +337,8 @@ pub(crate) fn ask_number(mode: u8) {
     tracing::info!(
         mode,
         ray_tracing = xiaohu_shader::emit::hw_rt(),
-        "calmer ray-traced reflections (XIAOHU_REFL_CALM): 0 off, 1 on, 3 strong, 255 the card's default; off without ray tracing"
+        without_ray_tracing = without_rays(),
+        "calmer ray-traced reflections (XIAOHU_REFL_CALM): 0 off, 1 on, 3 strong, 255 the card's default; off without ray tracing unless XIAOHU_REFL_CALM_RT_OFF=1"
     );
     let mut histories = HISTORIES.lock().unwrap_or_else(|e| e.into_inner());
     if mode == 0 {
@@ -355,11 +370,38 @@ pub(crate) fn asked() -> u8 {
     mode()
 }
 
+/// `XIAOHU_REFL_CALM_RT_OFF=1` (or `VICTORY_REFL_CALM_RT_OFF=1`, default OFF):
+/// the passes run with ray tracing off as well. The images' formats, sizes and
+/// places are the same there; the lengths of rays that found nothing are the
+/// title's 10,000 m.
+fn without_rays() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_REFL_CALM_RT_OFF", "VICTORY_REFL_CALM_RT_OFF");
+        tracing::info!(on, "calmer reflections with ray tracing off (XIAOHU_REFL_CALM_RT_OFF)");
+        on
+    })
+}
+
+/// Whether the title's reflections as they are now (`rays`: ray-traced) are
+/// ones the passes may run on.
+#[inline]
+fn fit(rays: bool, without_rays: impl FnOnce() -> bool) -> bool {
+    rays || without_rays()
+}
+
+/// Whether the passes may run at all, whatever the mode; the recorder
+/// ([`crate::refl_record`]) goes by it too.
+#[inline]
+pub(crate) fn may_run() -> bool {
+    fit(xiaohu_shader::emit::hw_rt(), without_rays)
+}
+
 /// Whether the passes run. (Without ray tracing the title's images hold the
-/// layer's stand-ins, not rays.)
+/// screen's and the layer's stand-ins, not rays: only if asked for.)
 #[inline]
 pub(crate) fn on() -> bool {
-    mode() != 0 && xiaohu_shader::emit::hw_rt()
+    mode() != 0 && may_run()
 }
 
 /// Switched off with a picture of ours still in an image of the title's.
@@ -382,7 +424,7 @@ pub fn status() -> String {
     let text = |key| xiaohu_core::i18n::text(key).to_owned();
     match mode() {
         0 => text("status.refl_calm_off"),
-        _ if !xiaohu_shader::emit::hw_rt() => text("status.refl_calm_no_rt"),
+        _ if !on() => text("status.refl_calm_no_rt"),
         _ if ready().is_some() => text("status.refl_calm_running"),
         _ if READY[Set::Plain as usize].get().is_some() => text("status.refl_calm_failed"),
         _ => text("status.refl_calm_making"),
@@ -1001,6 +1043,7 @@ pub(crate) fn after(
             height = size[1],
             known = constants.known,
             mode,
+            ray_tracing = xiaohu_shader::emit::hw_rt(),
             set = ?pass.set,
             "calmer reflections: first pass recorded"
         );
@@ -1028,6 +1071,15 @@ mod tests {
         assert!(is_strong(Mode::Strong as u8, Target::Opaque));
         assert!(!is_strong(Mode::Strong as u8, Target::Glass), "glass stays as under `on`");
         assert!(!is_strong(Mode::On as u8, Target::Opaque) && !is_strong(WATCH, Target::Opaque));
+    }
+
+    #[test]
+    fn without_ray_tracing_only_if_asked_for() {
+        assert!(fit(true, || unreachable!("not asked with ray tracing on")));
+        assert!(!fit(false, || false), "as it was");
+        assert!(fit(false, || true));
+        assert!(!without_rays(), "off unless set");
+        assert_eq!(may_run(), xiaohu_shader::emit::hw_rt());
     }
 
     #[test]

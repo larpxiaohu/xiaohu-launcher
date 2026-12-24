@@ -2,5 +2,6 @@
 // Paired with pixel shader 3084ebdc38f9b9ec (PS_CascadeShadows_texture).
 // xiaohu-dxc: -Gis
 #include "view_heap_layout.hlsli"
+#include "host_forms.hlsli"
 #define CASCADE_FOLIAGE_LEAF_FLUTTER 1
 #include "cascade_foliage_mesh_common.hlsli"

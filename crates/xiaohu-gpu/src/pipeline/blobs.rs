@@ -83,10 +83,58 @@ pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
     let _ = WINDOWS_IDENTITY.set(identity);
 }
 
+/// The native Windows folders' names: this, the adapter's hash in 64 hex
+/// digits, `-`, the driver version, `-`, the capture mode.
+const NATIVE_DIR_PREFIX: &str = "blobs-windows-v1-";
+
 fn native_windows_dir(root: &Path, identity: WindowsIdentity) -> PathBuf {
     let adapter = blake3::Hash::from_bytes(identity.adapter);
     let mode = if identity.pix { "pix" } else { "plain" };
-    root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver))
+    root.join(format!("{NATIVE_DIR_PREFIX}{adapter}-{:016x}-{mode}", identity.driver))
+}
+
+/// With no folder for this adapter yet: the fullest one of the same card
+/// model, driver and capture mode that another place in the PC made. The
+/// adapter's hash holds the path Windows gives the device, which changes when
+/// the card moves to another slot or the firmware numbers the slots anew; the
+/// blobs do not, and without this every pipeline was compiled again. The stamp
+/// ([`crate::host::Host::driver_stamp`]) names the model and the driver, not
+/// the place, and the driver checks each blob itself.
+fn same_card_entries_dir(root: &Path, target: &Path, stamp: &[u8; 32]) -> Option<PathBuf> {
+    if target.exists() {
+        return None;
+    }
+    let own = target.file_name()?.to_str()?;
+    // The driver version and the capture mode.
+    let ending = own.strip_prefix(NATIVE_DIR_PREFIX)?.get(64..)?;
+    let mut fullest: Option<(u64, PathBuf)> = None;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let name = entry.file_name();
+        let other = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(NATIVE_DIR_PREFIX))
+            .and_then(|n| n.get(64..));
+        if other != Some(ending) {
+            continue;
+        }
+        let dir = entry.path();
+        if std::fs::read(dir.join(DRIVER_STAMP_FILE)).ok().as_deref() != Some(&stamp[..]) {
+            continue;
+        }
+        let indexed: u64 = (0..WRITER_SHARDS)
+            .filter_map(|shard| std::fs::metadata(dir.join(format!("blobs-{shard}.idx"))).ok())
+            .map(|m| m.len())
+            .sum();
+        if indexed > 0 && fullest.as_ref().is_none_or(|(most, _)| indexed > *most) {
+            fullest = Some((indexed, dir));
+        }
+    }
+    let (_, dir) = fullest?;
+    tracing::info!(
+        dir = %dir.display(),
+        "pipeline blobs: the same card and driver in another slot made these; they are used on"
+    );
+    Some(dir)
 }
 
 /// Adopts an existing pre-scoped `blobs/` (or `blobs-pix/`) directory once into
@@ -202,7 +250,9 @@ fn entries() -> Option<PathBuf> {
             .get_or_init(|| {
                 let target = native_windows_dir(dir, identity);
                 let stamp = crate::host::host().map(crate::host::Host::driver_stamp);
-                adopt_legacy_entries_dir(dir, &target, identity.pix, stamp)
+                stamp
+                    .and_then(|stamp| same_card_entries_dir(dir, &target, &stamp))
+                    .unwrap_or_else(|| adopt_legacy_entries_dir(dir, &target, identity.pix, stamp))
             })
             .clone(),
     )
@@ -845,8 +895,7 @@ pub(crate) fn warm_manifest_on() -> bool {
     })
 }
 
-/// The loaded module `name`: its path and the bytes of its file, or that it
-/// is not loaded.
+/// The loaded module `name`: the bytes of its file, or that it is not loaded.
 fn module_identity(name: &str) -> Vec<u8> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
@@ -868,15 +917,22 @@ fn module_identity(name: &str) -> Vec<u8> {
         out.extend_from_slice(b": no path");
         return out;
     };
-    let path = PathBuf::from(OsString::from_wide(path));
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match module_bytes(&path) {
+    out.extend_from_slice(&module_file_identity(&PathBuf::from(OsString::from_wide(path))));
+    out
+}
+
+/// The module's file by its bytes alone: every release brings its own copy of
+/// `D3D12Core.dll` in a folder of its own, and the same bytes in another folder
+/// make the same pipelines. Only a file that cannot be read goes by its path.
+fn module_file_identity(path: &Path) -> Vec<u8> {
+    let mut out = b": ".to_vec();
+    match module_bytes(path) {
         Ok(identity) => {
             out.push(1);
             out.extend_from_slice(&identity);
         }
         Err(e) => {
+            out.extend_from_slice(path.as_os_str().as_encoded_bytes());
             out.push(0);
             out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
         }
@@ -914,6 +970,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("draw.rs", include_str!("../draw.rs")),
     ("draw/camera_cb.rs", include_str!("../draw/camera_cb.rs")),
     ("draw/camera_override.rs", include_str!("../draw/camera_override.rs")),
+    ("draw/recheck.rs", include_str!("../draw/recheck.rs")),
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),
     ("hwrt_policy.rs", include_str!("../hwrt_policy.rs")),
@@ -923,6 +980,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/archive.rs", include_str!("archive.rs")),
     ("pipeline/blobs.rs", include_str!("blobs.rs")),
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
+    ("pipeline/crash_journal.rs", include_str!("crash_journal.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/drive.rs", include_str!("drive.rs")),
     ("pipeline/first_start.rs", include_str!("first_start.rs")),
@@ -943,6 +1001,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("root.rs", include_str!("../root.rs")),
     ("rootsize.rs", include_str!("../rootsize.rs")),
     ("rt.rs", include_str!("../rt.rs")),
+    ("rt/kept_tops.rs", include_str!("../rt/kept_tops.rs")),
     ("sampler.rs", include_str!("../sampler.rs")),
     ("shader_cache.rs", include_str!("../shader_cache.rs")),
     ("shader_cache/digest_manifest.rs", include_str!("../shader_cache/digest_manifest.rs")),
@@ -997,6 +1056,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("draw.rs", "draw recording; quad/rect variants are chosen by keyed state"),
     ("draw/camera_cb.rs", "constant-buffer reads at run time"),
     ("draw/camera_override.rs", "constant-buffer writes at run time"),
+    ("draw/recheck.rs", "compares answers of the bind path at run time, no pipeline state"),
     ("formatviews.rs", "views made at bind time"),
     ("halves.rs", "16-bit twin views made at bind time"),
     ("hwrt_policy.rs", "its decision is keyed by value (`hw_rt` in settings_digest, replacement digest)"),
@@ -1005,6 +1065,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("pipeline/archive.rs", "archive recipe loader for opt-in precompilation; pending and blob keys come from actual shaders and state"),
     ("pipeline/blobs.rs", "blob I/O; key framing is pinned by BLOB_KEY_FORMAT_TAG and `blob_key_framing_is_pinned`"),
     ("pipeline/catalog.rs", "record storage; pending keys are recomputed from the described state"),
+    ("pipeline/crash_journal.rs", "names what the driver compiles in a file of its own; a pipeline it leaves out gets no blob, never another one"),
     ("pipeline/drive.rs", "scheduling"),
     ("pipeline/first_start.rs", "scheduling"),
     ("pipeline/first_use.rs", "scheduling"),
@@ -1021,6 +1082,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("root.rs", "the title's own root signatures, not host pipelines'"),
     ("rootsize.rs", "root view sizes at bind time"),
     ("rt.rs", "root-UAV slot tables are hashed by value (hash_evaluated_descriptor_tables)"),
+    ("rt/kept_tops.rs", "which top levels are built again at run time, no pipeline state"),
     ("shader_cache/digest_manifest.rs", "serves only translations whose output digest it verifies"),
     ("shader_cache/reuse.rs", "promotes translations into the shader cache; their bytes are what the translator makes"),
     ("signature.rs", "command signatures, not pipelines"),
@@ -1146,6 +1208,8 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_RT_COUNTERS",
     "XIAOHU_LOCAL_SHADOW_AVG",
     "VICTORY_LOCAL_SHADOW_AVG",
+    "XIAOHU_REPLACE_LOOP_BOUNDS",
+    "VICTORY_REPLACE_LOOP_BOUNDS",
     "XIAOHU_NVIDIA_SHADOW_REPLACE",
     "VICTORY_NVIDIA_SHADOW_REPLACE",
     "XIAOHU_FORCE_191ECAED",
@@ -1160,21 +1224,32 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_D16_S8_DEPTH_BIAS",
     "XIAOHU_REPLACE_NVIDIA_ONLY_ANY",
     "VICTORY_REPLACE_NVIDIA_ONLY_ANY",
+    "XIAOHU_REPLACE_AMD_SET",
+    "VICTORY_REPLACE_AMD_SET",
     "XIAOHU_ROOT_CONSTANTS_FIRST",
     "VICTORY_ROOT_CONSTANTS_FIRST",
     "XIAOHU_ROOT_DENY_UNUSED",
     "VICTORY_ROOT_DENY_UNUSED",
+    "XIAOHU_MESH_CONSERVATIVE",
+    "VICTORY_MESH_CONSERVATIVE",
+    "XIAOHU_INTEL_SHARED_ROOTS",
+    "VICTORY_INTEL_SHARED_ROOTS",
 ];
 
 /// AMD root-signature layout switches (`pipeline/host.rs`: `constants_first`,
-/// `deny_unused_stages`): they change the root signature, so its blob key,
-/// with no settings value capturing them. Hashed by raw value only when set,
-/// so fingerprints without them stay as they were.
+/// `deny_unused_stages`), `XIAOHU_MESH_CONSERVATIVE` and
+/// `XIAOHU_INTEL_SHARED_ROOTS`: they change a pipeline's description or root
+/// signature, so its blob key, with no settings value capturing them. Hashed by
+/// raw value only when set, so fingerprints without them stay as they were.
 const ROOT_LAYOUT_ENV_VARS: &[&str] = &[
     "XIAOHU_ROOT_CONSTANTS_FIRST",
     "VICTORY_ROOT_CONSTANTS_FIRST",
     "XIAOHU_ROOT_DENY_UNUSED",
     "VICTORY_ROOT_DENY_UNUSED",
+    "XIAOHU_MESH_CONSERVATIVE",
+    "VICTORY_MESH_CONSERVATIVE",
+    "XIAOHU_INTEL_SHARED_ROOTS",
+    "VICTORY_INTEL_SHARED_ROOTS",
 ];
 
 /// Whether the environment variable `name` may change [`warm_map_fingerprint`]
@@ -2136,7 +2211,111 @@ fn store() -> Option<&'static PackStore> {
     }
     static STORE: OnceLock<PackStore> = OnceLock::new();
     let dir = entries()?;
-    Some(STORE.get_or_init(|| PackStore::open(dir)))
+    Some(STORE.get_or_init(|| {
+        if crate::perf_flags::blobs_old_clean() {
+            clean_old_drivers_later(dir.clone());
+        }
+        PackStore::open(dir)
+    }))
+}
+
+/// How long a driver was neither started with (each start writes its stamp anew,
+/// [`commit_driver_stamp`]) nor written for before its blobs may go: a driver
+/// gone back to within that time finds them. The packs' times alone would not
+/// do: with everything compiled nothing is written to them for weeks, and the
+/// first start after a driver update would remove what was played with the day
+/// before.
+const OLD_DRIVER_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// `XIAOHU_BLOBS_OLD_CLEAN`: removes, on an idle thread two minutes in, the
+/// blobs of drivers and cards other than those that made `own`.
+fn clean_old_drivers_later(own: PathBuf) {
+    let Some(root) = DIR.get().filter(|_| !crate::host::on_wine()) else {
+        return;
+    };
+    let Some(stamp) = crate::host::host().map(crate::host::Host::driver_stamp) else {
+        return;
+    };
+    let spawned = std::thread::Builder::new().name("xiaohu-old-blobs".into()).spawn(move || {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE};
+        // SAFETY: the pseudo-handle of the calling thread and a documented priority.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        }
+        std::thread::sleep(Duration::from_secs(120));
+        let (folders, bytes) = clean_old_drivers(root, &own, &stamp, std::time::SystemTime::now());
+        tracing::info!(
+            folders,
+            mb = bytes >> 20,
+            "pipeline blobs: those of drivers no longer used here removed (XIAOHU_BLOBS_OLD_CLEAN)"
+        );
+    });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "pipeline blobs: no thread to remove old ones");
+    }
+}
+
+/// Removes the blobs in the folders of `root` that another driver's or card's
+/// stamp names, that were not used for [`OLD_DRIVER_AGE`] and that no other copy
+/// of the game has open: only files this module writes, and the folder once it
+/// is empty. How many folders went, and how many bytes.
+fn clean_old_drivers(root: &Path, own: &Path, stamp: &[u8; 32], now: std::time::SystemTime) -> (usize, u64) {
+    let (mut folders, mut bytes) = (0, 0);
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir == own || !entry.file_name().to_str().is_some_and(|n| n.starts_with(NATIVE_DIR_PREFIX)) {
+            continue;
+        }
+        let stamp_file = dir.join(DRIVER_STAMP_FILE);
+        let Ok(theirs) = std::fs::read(&stamp_file) else { continue };
+        if theirs.len() != DRIVER_STAMP_LEN || theirs == stamp {
+            continue;
+        }
+        let packs: Vec<(PathBuf, std::fs::Metadata)> = (0..WRITER_SHARDS)
+            .flat_map(|shard| ["idx", "pak"].map(|kind| dir.join(format!("blobs-{shard}.{kind}"))))
+            .filter_map(|path| std::fs::metadata(&path).ok().map(|meta| (path, meta)))
+            .collect();
+        // (A time that cannot be told, or one to come, is no age.)
+        let old = |meta: &std::fs::Metadata| {
+            meta.modified()
+                .ok()
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|age| age >= OLD_DRIVER_AGE)
+        };
+        let started_long_ago = std::fs::metadata(&stamp_file).is_ok_and(|meta| old(&meta));
+        if packs.is_empty() || !started_long_ago || !packs.iter().all(|(_, meta)| old(meta)) {
+            continue;
+        }
+        // A copy running on another card holds its packs open. Its index files
+        // may be free, and without them the packs would be lost all the same.
+        let in_use =
+            |path: &Path| std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(path).is_err();
+        if packs.iter().any(|(path, _)| in_use(path)) {
+            continue;
+        }
+        for key in scan_loose_blob_dir(&dir) {
+            let path = path_of(&dir, &format_hex16(&key));
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                bytes += len;
+            }
+            if let Some(parent) = path.parent() {
+                // Goes with its last file.
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+        for (path, meta) in packs {
+            if std::fs::remove_file(path).is_ok() {
+                bytes += meta.len();
+            }
+        }
+        let _ = std::fs::remove_file(stamp_file);
+        folders += usize::from(std::fs::remove_dir(&dir).is_ok());
+    }
+    (folders, bytes)
 }
 
 struct PendingEntry {
@@ -2547,7 +2726,53 @@ fn read_key(key: &[u8; 16], name: Option<&str>) -> Found {
 // In-flight singleflight dedup (16 shards)
 // ---------------------------------------------------------------------------
 
-type FlightWaiter = Arc<(Mutex<bool>, Condvar)>;
+/// How the creation others wait for stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlightState {
+    Running,
+    Over,
+    /// Its thread never comes back ([`abandon_flights_of`]).
+    Lost,
+}
+
+/// What a twin of a [`FlightState::Lost`] creation is refused with, and a
+/// pipeline `make::crash_journal` leaves out; no driver answers a creation so.
+/// The driver was not asked, so nothing is to be tried in the pipeline's place
+/// (`super::host::with_rect_fallback`).
+pub(super) const TWIN_LOST: HRESULT = windows::Win32::Foundation::E_ABORT;
+
+/// One creation under way, and the thread that does it.
+struct FlightSlot {
+    owner: u32,
+    state: Mutex<FlightState>,
+    ended: Condvar,
+}
+
+impl FlightSlot {
+    fn new() -> Self {
+        Self {
+            owner: crate::host::thread_id(),
+            state: Mutex::new(FlightState::Running),
+            ended: Condvar::new(),
+        }
+    }
+
+    fn end(&self, state: FlightState) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        self.ended.notify_all();
+    }
+
+    /// Waits until the creation is over or lost; which of the two.
+    fn wait(&self) -> FlightState {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *state == FlightState::Running {
+            state = self.ended.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        *state
+    }
+}
+
+type FlightWaiter = Arc<FlightSlot>;
 
 fn inflight_shards() -> &'static [Mutex<HashMap<[u8; 16], FlightWaiter>>; INDEX_SHARDS] {
     static INFLIGHT: OnceLock<[Mutex<HashMap<[u8; 16], FlightWaiter>>; INDEX_SHARDS]> = OnceLock::new();
@@ -2563,9 +2788,22 @@ impl Drop for FlightGuard {
     fn drop(&mut self) {
         let shard = &inflight_shards()[index_shard(&self.key)];
         shard.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
-        let (lock, cv) = &*self.waiter;
-        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        cv.notify_all();
+        self.waiter.end(FlightState::Over);
+    }
+}
+
+/// The thread `owner` crashed inside the driver's compiler and is parked for
+/// good (`make::amd_guard`), so its [`FlightGuard`] never drops. Whoever waits
+/// for its creation, or asks for the same blob later (about one pipeline in
+/// nine has a twin with the same blob), is refused instead of waiting for
+/// ever: the entry stays, as the driver would crash on it again.
+pub(super) fn abandon_flights_of(owner: u32) {
+    for shard in inflight_shards() {
+        for flight in shard.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            if flight.owner == owner {
+                flight.end(FlightState::Lost);
+            }
+        }
     }
 }
 
@@ -2966,7 +3204,7 @@ fn pipeline_inner_with_ir<T>(
                 if let Some(waiter) = map.get(&key) {
                     Flight::Wait(Arc::clone(waiter))
                 } else {
-                    let waiter = Arc::new((Mutex::new(false), Condvar::new()));
+                    let waiter = Arc::new(FlightSlot::new());
                     map.insert(key, Arc::clone(&waiter));
                     Flight::Leader(FlightGuard { key, waiter })
                 }
@@ -3018,12 +3256,9 @@ fn pipeline_inner_with_ir<T>(
                     break Some(guard);
                 }
                 Flight::Wait(waiter) => {
-                    let (lock, cv) = &*waiter;
-                    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    while !*done {
-                        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+                    if waiter.wait() == FlightState::Lost {
+                        return Err(Error::from(TWIN_LOST));
                     }
-                    drop(done);
                     if mode.active && skip_kind && !driver_changed() && on_disk_key(&key) {
                         WARMING.set(WarmMode { passed: true, ..mode });
                         PASSED_OVER.fetch_add(1, Relaxed);
@@ -3369,17 +3604,24 @@ pub(crate) fn save_soon() {
     }
 }
 
-/// At the end (`end_title`): waits up to 3 s for the writers' queues to drain,
-/// persists the warm-skip manifest, flushes pending translated shader writes,
-/// and says the counts.
+/// Maximum combined time [`end`] spends waiting for queued blob and
+/// translated-shader writes during process exit, leaving room inside
+/// `lifecycle::CLEANUP_DEADLINE` (5 s) for `save_warm_map`, `save_created`,
+/// and the remaining exit steps.
+const EXIT_FLUSH_BUDGET: Duration = Duration::from_secs(2);
+
+/// At the end (`end_title`): waits up to [`EXIT_FLUSH_BUDGET`] across the
+/// writers' queues and pending translated shader writes, persists the warm-skip
+/// manifest, and says the counts.
 pub(crate) fn end() {
     set_preload_priority(true);
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(3) {
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < EXIT_FLUSH_BUDGET {
         std::thread::sleep(Duration::from_millis(10));
     }
     save_warm_map();
-    crate::shader_cache::flush_writer();
+    let remaining = EXIT_FLUSH_BUDGET.saturating_sub(began.elapsed());
+    crate::shader_cache::flush_writer_bounded(remaining);
     say("the end");
 }
 
@@ -4269,6 +4511,8 @@ pub(super) mod tests {
             "XIAOHU_TITLE_MEMORY",
             "XIAOHU_SKIP_INTRO",
             "VICTORY_SKIP_INTRO",
+            "XIAOHU_GAME_LANGUAGE",
+            "VICTORY_GAME_LANGUAGE",
             "XIAOHU_LOAD_TIP",
             "VICTORY_LOAD_TIP",
             "XIAOHU_SKIP_BINK",
@@ -4423,6 +4667,110 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_same_card_in_another_slot_keeps_its_blobs() {
+        let root = unique_temp_dir("same-card");
+        let stamp = [0x11u8; DRIVER_STAMP_LEN];
+        let here = WindowsIdentity { adapter: [0xA1; 32], driver: 10, pix: false };
+        let target = native_windows_dir(&root, here);
+        let make = |identity: WindowsIdentity, stamp: Option<[u8; 32]>, idx_len: usize| {
+            let dir = native_windows_dir(&root, identity);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(stamp) = stamp {
+                std::fs::write(dir.join(DRIVER_STAMP_FILE), stamp).unwrap();
+            }
+            std::fs::write(dir.join("blobs-0.idx"), vec![0u8; idx_len]).unwrap();
+            dir
+        };
+        // Not taken: another model or driver by the stamp, no stamp, another
+        // driver or capture mode by the name.
+        make(WindowsIdentity { adapter: [0xB1; 32], ..here }, Some([0x22; DRIVER_STAMP_LEN]), 900);
+        make(WindowsIdentity { adapter: [0xB2; 32], ..here }, None, 900);
+        make(WindowsIdentity { adapter: [0xB3; 32], driver: 11, ..here }, Some(stamp), 900);
+        make(WindowsIdentity { adapter: [0xB4; 32], pix: true, ..here }, Some(stamp), 900);
+        assert_eq!(same_card_entries_dir(&root, &target, &stamp), None);
+
+        // The fullest of those that match.
+        make(WindowsIdentity { adapter: [0xC1; 32], ..here }, Some(stamp), 40);
+        let fullest = make(WindowsIdentity { adapter: [0xC2; 32], ..here }, Some(stamp), 400);
+        assert_eq!(same_card_entries_dir(&root, &target, &stamp), Some(fullest));
+
+        // A folder of this place's own is always the one used.
+        std::fs::create_dir_all(&target).unwrap();
+        assert_eq!(same_card_entries_dir(&root, &target, &stamp), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_blobs_of_drivers_long_unused_are_removed() {
+        let root = unique_temp_dir("old-drivers");
+        let (now, theirs) = ([0x11u8; DRIVER_STAMP_LEN], [0x22u8; DRIVER_STAMP_LEN]);
+        let make = |driver: u64, stamp: [u8; 32]| {
+            let dir = native_windows_dir(&root, WindowsIdentity { adapter: [0xA1; 32], driver, pix: false });
+            let loose = path_of(&dir, &format_hex16(&key_for(1)));
+            std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+            std::fs::write(&loose, build_record(&payload_for(1, 64)).as_ref()).unwrap();
+            std::fs::write(dir.join(DRIVER_STAMP_FILE), stamp).unwrap();
+            std::fs::write(dir.join("blobs-0.pak"), [1u8; 100]).unwrap();
+            std::fs::write(dir.join("blobs-0.idx"), [1u8; 40]).unwrap();
+            dir
+        };
+        let own = make(1, now);
+        let same_card = make(2, now);
+        let old = make(3, theirs);
+        let with_more = make(4, theirs);
+        std::fs::write(with_more.join("notes.txt"), b"not ours").unwrap();
+        let other = root.join("blobs");
+        std::fs::create_dir_all(&other).unwrap();
+
+        // Written to today: a driver just updated may be gone back from.
+        let today = std::time::SystemTime::now();
+        assert_eq!(clean_old_drivers(&root, &own, &now, today), (0, 0));
+        assert!(old.join("blobs-0.pak").is_file());
+
+        // Nothing new to write for a month, but started with today: kept.
+        for file in ["blobs-0.pak", "blobs-0.idx"] {
+            let file = std::fs::OpenOptions::new().write(true).open(old.join(file)).unwrap();
+            file.set_modified(today - 2 * OLD_DRIVER_AGE).unwrap();
+        }
+        assert_eq!(clean_old_drivers(&root, &own, &now, today), (0, 0));
+        assert!(old.join("blobs-0.idx").is_file());
+
+        // Another copy of the game reads them: nothing goes, not the index either.
+        let later = today + OLD_DRIVER_AGE + Duration::from_secs(60);
+        let open = [&old, &with_more].map(|dir| open_pak_reader(&dir.join("blobs-0.pak")).unwrap());
+        assert_eq!(clean_old_drivers(&root, &own, &now, later), (0, 0));
+        assert!(old.join("blobs-0.idx").is_file());
+        drop(open);
+
+        let (folders, bytes) = clean_old_drivers(&root, &own, &now, later);
+        assert_eq!(folders, 1);
+        assert_eq!(bytes, 2 * (100 + 40 + (HEADER as u64 + 64)));
+        assert!(!old.exists());
+        assert!(own.join("blobs-0.pak").is_file() && same_card.join("blobs-0.pak").is_file());
+        assert!(other.is_dir());
+        assert!(with_more.join("notes.txt").is_file(), "a file that is not ours stays");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_module_is_known_by_its_bytes_in_any_folder() {
+        let root = unique_temp_dir("module-identity");
+        let (old, new) = (root.join("v1"), root.join("v2"));
+        for dir in [&old, &new] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("D3D12Core.dll"), b"the same module").unwrap();
+        }
+        let (old, new) = (old.join("D3D12Core.dll"), new.join("D3D12Core.dll"));
+        assert_eq!(module_file_identity(&old), module_file_identity(&new));
+        std::fs::write(&new, b"another module!").unwrap();
+        assert_ne!(module_file_identity(&old), module_file_identity(&new));
+        // One that cannot be read says which it is.
+        let (a, b) = (root.join("a.dll"), root.join("b.dll"));
+        assert_ne!(module_file_identity(&a), module_file_identity(&b));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
         assert!(blobs_switch(None));
         assert!(blobs_switch(Some("1")));
@@ -4544,6 +4892,47 @@ pub(super) mod tests {
             assert!(!*persisted.borrow());
             assert_eq!(calls.into_inner(), [true], "cached vs fresh attempts for {code:?}");
         }
+    }
+
+    /// A compiler crash the AMD guard caught parks its thread inside the
+    /// creation. A twin (the same blob) must be refused, not wait for ever.
+    #[test]
+    fn a_creation_whose_thread_is_parked_refuses_its_twins() {
+        use std::sync::mpsc::channel;
+
+        let key = key_for(0x4690);
+        let make = move |create: &dyn Fn() -> windows::core::Result<u32>| {
+            pipeline_inner(Some(key), "graphics", || Found::Absent, |_| create(), |_, _, _| {})
+                .map_err(|e| e.code())
+        };
+        let (inside, is_inside) = channel::<u32>();
+        let (release, released) = channel::<()>();
+        let parked = std::thread::spawn(move || {
+            make(&|| {
+                inside.send(crate::host::thread_id()).unwrap();
+                released.recv().unwrap();
+                Ok(1)
+            })
+        });
+        let owner = is_inside.recv().unwrap();
+
+        let (done, twin) = channel();
+        std::thread::spawn(move || done.send(make(&|| Ok(2))).unwrap());
+        assert!(twin.recv_timeout(Duration::from_millis(100)).is_err(), "it waits while the first is made");
+        // Another thread's crash is not this creation's.
+        abandon_flights_of(u32::MAX);
+        assert!(twin.recv_timeout(Duration::from_millis(100)).is_err());
+
+        abandon_flights_of(owner);
+        let refused = twin.recv_timeout(Duration::from_secs(10)).expect("the twin is let go");
+        assert_eq!(refused, Err(TWIN_LOST));
+        // One that asks later is not made either: the driver would crash again.
+        assert_eq!(make(&|| Ok(3)), Err(TWIN_LOST));
+
+        // (A parked thread never gets here; the test's own ends cleanly.)
+        release.send(()).unwrap();
+        assert_eq!(parked.join().unwrap(), Ok(1));
+        assert_eq!(make(&|| Ok(4)), Ok(4));
     }
 
     pub(in crate::pipeline) fn reset_after_cached_creation() -> windows::core::Result<()> {

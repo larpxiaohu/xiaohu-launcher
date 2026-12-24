@@ -177,6 +177,81 @@ impl Drop for Mapped {
     }
 }
 
+/// The container catalog's bytes where it stays mapped for the run
+/// ([`stay_mapped`]).
+static CONTAINERS: OnceLock<&'static [u8]> = OnceLock::new();
+
+/// Whether the container catalog (`created-shaders.bin`) stays mapped after
+/// the start and the shaders listed from it keep their containers there
+/// ([`ContainerBytes`]) instead of a private copy of each
+/// (`XIAOHU_CONTAINERS_MAPPED=1`, off by default). Read once, logged once.
+pub(crate) fn containers_stay_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON,
+        "XIAOHU_CONTAINERS_MAPPED",
+        "keep the earlier runs' shader containers in their mapped file instead of private memory",
+    )
+}
+
+/// Keeps `catalog`, a mapping, for the rest of the run: containers cut from
+/// it are not copied from here on. The writer may go on appending to the
+/// file behind it (as behind the start's mapping, module text). Windows does
+/// not cut a mapped file short of its mapping: only a save that found the
+/// file changed by someone else would ask for that, and it fails then as on
+/// a full disk, its records put aside for the next one.
+pub(crate) fn stay_mapped(catalog: Catalog) -> &'static Catalog {
+    let kept: &'static Catalog = Box::leak(Box::new(catalog));
+    let _ = CONTAINERS.set(kept.bytes());
+    kept
+}
+
+/// A shader container's bytes: a copy of its own, or a part of the mapped
+/// catalog, whose pages are the file's: they count against no commit limit,
+/// and Windows takes them back without writing them anywhere.
+#[derive(Clone, Debug)]
+pub(crate) enum ContainerBytes {
+    Own(Vec<u8>),
+    Mapped(&'static [u8]),
+}
+
+impl ContainerBytes {
+    /// `bytes` as they are where they lie in the kept catalog, else copied.
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self::within(CONTAINERS.get().copied(), bytes)
+    }
+
+    fn within(file: Option<&'static [u8]>, bytes: &[u8]) -> Self {
+        let part = file.and_then(|file| {
+            let from = (bytes.as_ptr() as usize).checked_sub(file.as_ptr() as usize)?;
+            file.get(from..from.checked_add(bytes.len())?)
+        });
+        match part {
+            Some(part) if !bytes.is_empty() => Self::Mapped(part),
+            _ => Self::Own(bytes.to_vec()),
+        }
+    }
+
+    /// The bytes held in private memory.
+    pub(crate) fn private(&self) -> usize {
+        match self {
+            Self::Own(bytes) => bytes.len(),
+            Self::Mapped(_) => 0,
+        }
+    }
+}
+
+impl std::ops::Deref for ContainerBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Own(bytes) => bytes,
+            Self::Mapped(bytes) => bytes,
+        }
+    }
+}
+
 /// Whether catalogs are mapped: off unless `XIAOHU_CATALOG_MMAP` is `1` /
 /// `on` / `true` / `yes`. Read once, logged once.
 pub(crate) fn mmap_enabled() -> bool {
@@ -217,6 +292,43 @@ mod tests {
         assert_eq!(mapped.bytes(), &data[..]);
         assert_eq!(Catalog::from_vec(data.clone()).bytes(), &data[..]);
         drop((mapped, copied));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_container_in_the_kept_catalog_is_not_copied_and_any_other_is() {
+        let file: &'static [u8] = Box::leak((0..=255u8).collect::<Vec<u8>>().into_boxed_slice());
+        let inside = ContainerBytes::within(Some(file), &file[16..48]);
+        assert!(matches!(inside, ContainerBytes::Mapped(part) if std::ptr::eq(part, &file[16..48])));
+        assert_eq!((&inside[..], inside.private()), (&file[16..48], 0));
+        // The same bytes from elsewhere, none at all, and no kept catalog.
+        let elsewhere = file[16..48].to_vec();
+        let copied = ContainerBytes::within(Some(file), &elsewhere);
+        assert!(matches!(copied, ContainerBytes::Own(_)));
+        assert_eq!((&copied[..], copied.private()), (&file[16..48], 32));
+        assert!(matches!(ContainerBytes::within(Some(file), &file[8..8]), ContainerBytes::Own(_)));
+        assert!(matches!(ContainerBytes::within(None, &file[16..48]), ContainerBytes::Own(_)));
+    }
+
+    /// A catalog kept for the run goes on being appended to.
+    #[test]
+    fn a_kept_catalog_reads_its_snapshot_after_an_append() {
+        let dir = temp_dir("kept");
+        let path = dir.join("catalog.bin");
+        std::fs::write(&path, b"first record").unwrap();
+        // (Not through `stay_mapped`: that is the process's one catalog.)
+        let kept = Catalog::open_with(&path, true, |b| b.len() as u64).unwrap();
+        // SAFETY: `kept` is alive until the last use of `file`.
+        let file: &'static [u8] = unsafe { std::mem::transmute::<&[u8], &'static [u8]>(kept.bytes()) };
+        let held = ContainerBytes::within(Some(file), &kept.bytes()[6..]);
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b", second").unwrap();
+        }
+        assert!(matches!(held, ContainerBytes::Mapped(_)));
+        assert_eq!(&held[..], b"record");
+        drop((held, kept));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
