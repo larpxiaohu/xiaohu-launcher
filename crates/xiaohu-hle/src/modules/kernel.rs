@@ -145,7 +145,9 @@ fn asked_locale(value: Option<&str>) -> Option<Vec<u16>> {
         );
         return None;
     }
-    tracing::info!("the title's language is asked for by XIAOHU_GAME_LANGUAGE: {name}");
+    tracing::info!(
+        "XIAOHU_GAME_LANGUAGE: the title is told {name} as the system's language; one chosen in the game's own settings wins over it"
+    );
     Some(wide)
 }
 
@@ -618,8 +620,7 @@ fn background_mode_unheard(asked: i32, min: Option<i32>) -> bool {
 fn keep_priority_boost() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        xiaohu_core::switch::opt_in("XIAOHU_KEEP_PRIORITY_BOOST")
-            || xiaohu_core::switch::opt_in("VICTORY_KEEP_PRIORITY_BOOST")
+        xiaohu_core::switch::asked_either("XIAOHU_KEEP_PRIORITY_BOOST", "VICTORY_KEEP_PRIORITY_BOOST").unwrap_or(true)
     })
 }
 
@@ -627,21 +628,39 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
     if keep_boost { 0 } else { asked_disable }
 }
 
-/// Opt-in (`XIAOHU_KEEP_PRIORITY_BOOST=1`, default off) intercept for
-/// `SetProcessPriorityBoost`: when enabled, keeps Windows' dynamic scheduler
-/// priority boost active (`disable_boost = 0`). When off, passes through unchanged.
+/// Windows lifts a thread for a moment when what it waits for arrives. The
+/// title switches that off once, at its start, for the whole process: its
+/// threads, ours and the driver's, those made later too. We leave the lift on
+/// (`XIAOHU_KEEP_PRIORITY_BOOST`, default on; `0` passes the title's call on):
+/// beside 12 busy programs, at normal process priority, the title made 28 and
+/// 22 frames a second without it, 49 and 55 with it, and none took over 40 ms.
+/// The log says once what the title asked and what Windows then has in effect.
 pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable_boost: i32) -> i32 {
+    static SAID: std::sync::Once = std::sync::Once::new();
     let keep = keep_priority_boost();
-    let effective = boost_disable_arg(disable_boost, keep);
-    if keep && disable_boost != 0 {
-        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::info!(
-                "kernel: keeping Windows dynamic priority boost enabled (XIAOHU_KEEP_PRIORITY_BOOST=1)"
-            );
-        }
+    let done = host::set_process_priority_boost(process, boost_disable_arg(disable_boost, keep));
+    SAID.call_once(|| {
+        // The title reads the call's error, not the log's.
+        let error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        tracing::info!(
+            asked = lift_word(Some(disable_boost != 0)),
+            in_effect = lift_word(host::process_priority_boost_disabled(process)),
+            accepted = done != 0,
+            kept_by_switch = keep,
+            "kernel: the title sets Windows' lift of woken threads for the whole process (XIAOHU_KEEP_PRIORITY_BOOST)"
+        );
+        host::set_last_error(error as u32);
+    });
+    done
+}
+
+/// Windows' lift of woken threads, from its "disabled" flag, for the log.
+fn lift_word(disabled: Option<bool>) -> &'static str {
+    match disabled {
+        Some(true) => "off",
+        Some(false) => "on",
+        None => "not told",
     }
-    host::set_process_priority_boost(process, effective)
 }
 
 /// [`title_priority`], [`priority_max`] and [`priority_min`].
@@ -1048,7 +1067,7 @@ mod host {
         GetModuleHandleW, GetProcAddress, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::{
-        ExitProcess, GetCurrentThreadId, GetThreadId, SetProcessPriorityBoost, SetThreadPriority,
+        ExitProcess, GetCurrentThreadId, GetProcessPriorityBoost, GetThreadId, SetProcessPriorityBoost, SetThreadPriority,
         TerminateProcess,
     };
 
@@ -1163,6 +1182,14 @@ mod host {
     pub(super) fn set_process_priority_boost(process: *mut c_void, disable_boost: i32) -> i32 {
         // SAFETY: see above.
         unsafe { SetProcessPriorityBoost(process, disable_boost) }
+    }
+
+    /// Whether `process` has Windows' lift of woken threads switched off;
+    /// `None` if Windows does not say.
+    pub(super) fn process_priority_boost_disabled(process: *mut c_void) -> Option<bool> {
+        let mut disabled = 0;
+        // SAFETY: the title's own handle; one flag is written.
+        (unsafe { GetProcessPriorityBoost(process, &mut disabled) } != 0).then_some(disabled != 0)
     }
 
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
@@ -1293,6 +1320,7 @@ mod tests {
         assert_eq!(boost_disable_arg(0, true), 0);
         assert_eq!(boost_disable_arg(1, false), 1);
         assert_eq!(boost_disable_arg(0, false), 0);
+        assert_eq!([Some(true), Some(false), None].map(super::lift_word), ["off", "on", "not told"]);
         assert_eq!(parse_priority_max(Some("0")), Some(0));
         assert_eq!(parse_priority_max(Some("1")), Some(1));
         assert_eq!(parse_priority_max(Some("2")), Some(2));

@@ -53,6 +53,11 @@ impl Fonts {
         let from = |font: &Option<Font>| font.as_ref()?.glyph(character);
         from(&self.letters).or_else(|| from(&self.signs))
     }
+
+    /// Whether every character of `text` has an outline.
+    pub(super) fn draws(&self, text: &str) -> bool {
+        text.chars().all(|character| self.glyph(character).is_some())
+    }
 }
 /// The size outlines are taken at.
 const EM_PIXELS: i32 = 1024;

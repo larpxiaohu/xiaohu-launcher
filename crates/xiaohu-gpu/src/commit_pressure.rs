@@ -273,6 +273,9 @@ pub(crate) fn note(reading: Reading) {
     }
     if now > was {
         crate::mips::trim_kept(now);
+        if now == CommitPressure::Critical {
+            crate::ram_back::commit_is_short();
+        }
     } else {
         crate::pipeline::wake_workers();
     }

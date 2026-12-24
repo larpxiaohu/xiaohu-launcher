@@ -421,6 +421,7 @@ impl Hudless {
             .and(made)
             .map(|tex| {
                 crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &tex);
+                crate::residency::set_resource(&host.device, &tex, crate::residency::Priority::Critical);
                 tex
             })
             .or_else(|| {

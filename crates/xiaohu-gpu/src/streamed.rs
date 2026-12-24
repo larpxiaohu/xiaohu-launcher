@@ -280,14 +280,29 @@ fn placed_filtered(windows: Windows, chunks: Vec<(usize, usize)>) {
 /// decommitted (`crate::pager::decommit_placed_pages`) to release pagefile
 /// commit, and any remaining fallback ranges use `DiscardVirtualMemory` /
 /// `MEM_RESET`.
+///
+/// With `XIAOHU_PLACED_PAGES_RESET` ([`reset_only`]) all of them stay
+/// committed instead: marked as no longer needed (`MEM_RESET`) and taken out of
+/// the working set. That holds no lock of the pager's, and the title's next
+/// write there commits nothing; but the pages keep counting against the
+/// commit limit.
 fn give_up(pages: &[(usize, usize)]) {
-    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
+    use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
     if pages.is_empty() {
         return;
     }
+    let began = std::time::Instant::now();
     let _zone = xiaohu_tracy::zone!("streamed: loaded textures' pages given up");
-    let (_decommitted, fallback) = crate::pager::decommit_placed_pages(pages);
+    let bytes_of = |ranges: &[(usize, usize)]| ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>();
+    let all = bytes_of(pages);
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
+    let fallback = if reset_only() {
+        let left = reset_and_leave(pages);
+        reset = all - bytes_of(&left);
+        left
+    } else {
+        crate::pager::decommit_placed_pages(pages).1
+    };
     for &(a, b) in &fallback {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
@@ -298,15 +313,136 @@ fn give_up(pages: &[(usize, usize)]) {
             discarded += len as u64;
             continue;
         }
-        // SAFETY: as above; the protection is ignored for a reset.
-        let done = !unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) }.is_null();
-        if done {
+        if reset_pages(a, len) {
             reset += len as u64;
         } else {
             refused += len as u64;
         }
     }
     crate::mips::given_up(discarded, reset, refused);
+    GIVING.gave(all.saturating_sub(refused), began.elapsed().as_nanos() as u64);
+}
+
+fn reset_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_PLACED_PAGES_RESET", "VICTORY_PLACED_PAGES_RESET"))
+}
+
+/// Marks the `len` bytes of pages at `a` as no longer needed.
+fn reset_pages(a: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
+    // SAFETY: [`give_up`]'s pages: committed, and nothing reads what they
+    // hold; the protection is ignored for a reset.
+    !unsafe { VirtualAlloc(a as *const _, len, MEM_RESET, PAGE_NOACCESS) }.is_null()
+}
+
+/// Resets each of `pages` and takes it out of the working set; those the
+/// system would not reset.
+fn reset_and_leave(pages: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::VirtualUnlock;
+    pages
+        .iter()
+        .copied()
+        .filter(|&(a, b)| {
+            let done = reset_pages(a, b - a);
+            if done {
+                // SAFETY: committed pages, as above. On pages that are not
+                // locked the call only takes them out of the working set (and
+                // answers that they were not locked).
+                unsafe { VirtualUnlock(a as *const _, b - a) };
+            }
+            !done
+        })
+        .collect()
+}
+
+/// What giving up loaded textures' pages takes the title's thread, said once
+/// a minute.
+struct Giving {
+    times: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+    ns: std::sync::atomic::AtomicU64,
+    longest_ns: std::sync::atomic::AtomicU64,
+    said_ms: std::sync::atomic::AtomicU64,
+}
+
+static GIVING: Giving = Giving::new();
+
+impl Giving {
+    const fn new() -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            times: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            ns: AtomicU64::new(0),
+            longest_ns: AtomicU64::new(0),
+            said_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn gave(&self, bytes: u64, ns: u64) {
+        if let Some([times, bytes, ns, longest]) = self.gave_at(bytes, ns, crate::host::now_ms()) {
+            tracing::info!(
+                times,
+                mb = bytes >> 20,
+                ms = format_args!("{:.2}", ns as f64 / 1e6),
+                longest_us = longest / 1000,
+                reset = reset_only(),
+                "streamed: loaded textures' pages given back to the system (XIAOHU_PLACED_PAGES_RESET)"
+            );
+        }
+    }
+
+    /// Counts one; what there is to say, a minute after the last time.
+    fn gave_at(&self, bytes: u64, ns: u64, now_ms: u64) -> Option<[u64; 4]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.times.fetch_add(1, Relaxed);
+        self.bytes.fetch_add(bytes, Relaxed);
+        self.ns.fetch_add(ns, Relaxed);
+        self.longest_ns.fetch_max(ns, Relaxed);
+        let last = self.said_ms.load(Relaxed);
+        if now_ms.saturating_sub(last) < 60_000
+            || self.said_ms.compare_exchange(last, now_ms, Relaxed, Relaxed).is_err()
+        {
+            return None;
+        }
+        Some([&self.times, &self.bytes, &self.ns, &self.longest_ns].map(|n| n.swap(0, Relaxed)))
+    }
+}
+
+#[cfg(test)]
+mod giving_tests {
+    use super::{Giving, reset_and_leave};
+
+    #[test]
+    fn what_was_given_back_is_said_once_a_minute() {
+        let giving = Giving::new();
+        assert_eq!(giving.gave_at(10, 5, 59_999), None);
+        assert_eq!(giving.gave_at(20, 9, 60_000), Some([2, 30, 14, 9]));
+        assert_eq!(giving.gave_at(1, 1, 60_001), None);
+        assert_eq!(giving.gave_at(1, 2, 120_000), Some([2, 2, 3, 2]));
+    }
+
+    #[test]
+    fn reset_pages_can_be_written_again_and_those_beside_them_keep_their_bytes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 4096;
+        // SAFETY: eight pages of the test's own.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let word = |page: usize| (at + page * PAGE) as *mut u64;
+        // SAFETY: inside the eight pages, here and below.
+        (0..8).for_each(|page| unsafe { word(page).write_volatile(page as u64 + 1) });
+        let refused = reset_and_leave(&[(at + PAGE, at + 4 * PAGE), (at + 6 * PAGE, at + 7 * PAGE)]);
+        assert!(refused.is_empty());
+        assert_eq!([0, 4, 5, 7].map(|page| unsafe { word(page).read_volatile() }), [1, 5, 6, 8]);
+        (0..8).for_each(|page| unsafe { word(page).write_volatile(9) });
+        assert!((0..8).all(|page| unsafe { word(page).read_volatile() } == 9));
+        // SAFETY: the reservation made above.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+    }
 }
 
 /// The title finished writing the vertices of a vertex-buffer editor copy

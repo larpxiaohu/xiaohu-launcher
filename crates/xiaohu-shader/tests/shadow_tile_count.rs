@@ -441,7 +441,7 @@ fn trace_shadow_rays_combines_both_wave32_halves_via_lds() {
         "{",
         "_gs_tile_ballot[_13676 ? 1u : 0u] = _13675;",
         "}",
-        "GroupMemoryBarrierWithGroupSync();",
+        "AllMemoryBarrierWithGroupSync();",
         "bool _13684 = (_gs_tile_ballot[0u] | _gs_tile_ballot[1u]) != 0u;",
     ];
     find(&lines, combine1).expect("first 32-lane LDS combine block");

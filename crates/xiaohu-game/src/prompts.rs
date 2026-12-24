@@ -30,7 +30,7 @@ mod keyboard;
 #[cfg(windows)]
 pub fn printed_binding(vk: u8) -> Option<String> {
     (vk.is_ascii_uppercase() || vk.is_ascii_digit() || matches!(vk, 0xBA..=0xE2))
-        .then(|| keyboard::printed_key(vk, keyboard::active_layout()))
+        .then(|| keyboard::printed_key(vk, keyboard::active_layout(), &|_| true))
         .flatten()
 }
 

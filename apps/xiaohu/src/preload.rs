@@ -807,6 +807,18 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
         hasher.update(b"\n");
     }
 
+    // Programs left out of the preparation while no ray hits anything. Like the
+    // note above: a name that is always hashed would change every PC's key, so
+    // this adds nothing unless something is left out.
+    if let Some(part) = xiaohu_gpu::rayless_hits::key_part(
+        get("XIAOHU_RAYLESS_HITS_SKIP").as_deref(),
+        get("VICTORY_RAYLESS_HITS_SKIP").as_deref(),
+        hw_rt,
+        bool_on("XIAOHU_BVH_MISS", "VICTORY_BVH_MISS", true) == "1",
+    ) {
+        hasher.update(part.as_bytes());
+    }
+
     // Mix active `shader-replace/` contents (`.dxil`, `.views`, `.interface`)
     // so any replacement shader update invalidates `shader-key` and
     // `preloaded-keys.txt` on the very first launch.
@@ -974,6 +986,13 @@ pub fn run(
 ) -> Result<PreloadOutcome> {
     #[cfg(windows)]
     set_process_below_normal();
+    let full_speed = xiaohu_hle::runtime::use_full_speed();
+    tracing::info!(
+        full_speed,
+        "preload: Windows is asked not to slow this process down (XIAOHU_NO_ECOQOS=0 leaves it to Windows)"
+    );
+    // Until this function returns, on every path.
+    let _keep_awake = crate::keepawake::while_preparing();
     let _ = xiaohu_hle::hwrt_policy::init(None);
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
@@ -1481,6 +1500,21 @@ mod tests {
         assert_eq!(on, key("XIAOHU_SHADER_OPT=1279"));
         assert_eq!(on, key("XIAOHU_SHADER_HOIST=1\nXIAOHU_SHADER_HOIST= \nVICTORY_SHADER_HOIST=1"));
         assert_eq!(off, key("XIAOHU_SHADER_HOIST=0"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_changes_with_rayless_hits_only_while_they_are_left_out() {
+        let dir = test_dir("rayless-hits");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("XIAOHU_HW_RT=0");
+        assert_eq!(off, key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=0"));
+        assert_ne!(off, key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=1"));
+        assert_eq!(key("XIAOHU_HW_RT=1"), key("XIAOHU_HW_RT=1\nXIAOHU_RAYLESS_HITS_SKIP=1"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

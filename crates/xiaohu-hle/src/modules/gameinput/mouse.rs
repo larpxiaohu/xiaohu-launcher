@@ -4894,7 +4894,7 @@ extern "system" fn raw_input_window_proc(
 ) -> windows_sys::Win32::Foundation::LRESULT {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     if message == wm::WM_INPUT {
-        handle_raw_input_lparam(lparam, true);
+        raw_mouse_packet(lparam, super::now());
     }
     // SAFETY: standard default processing (also performs required WM_INPUT cleanup).
     unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -4998,6 +4998,7 @@ enum MockOsOp {
     ShowCursor,
     Unclip,
     PostCursorSync(usize),
+    PostAsk(usize, WindowAsk),
 }
 
 #[cfg(all(windows, test))]
@@ -5012,6 +5013,7 @@ struct MockOsState {
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
     foreground: usize,
+    clip_strayed: bool,
 }
 
 #[cfg(all(windows, test))]
@@ -5192,8 +5194,6 @@ fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
 /// windows behind the game.
 #[cfg(windows)]
 fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
     if !CAPTURED.load(Ordering::Relaxed) {
         return;
     }
@@ -5202,19 +5202,98 @@ fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
         return;
     }
     CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
-    // SAFETY: plain calls with local out values.
+    if clip_strayed(hwnd) {
+        let _ = os_clip_center(hwnd);
+    }
+}
+
+/// Whether the window is in front and the cursor's clip is not its own.
+#[cfg(windows)]
+fn clip_strayed(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    #[cfg(test)]
+    if let Some(strayed) = with_mock_os(|mock| mock.clip_strayed) {
+        return strayed;
+    }
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    // SAFETY: a plain call.
     if unsafe { GetForegroundWindow() } != hwnd {
-        return;
+        return false;
     }
     let Some(want) = centre_clip(hwnd) else {
-        return;
+        return false;
     };
     let mut clip = RECT::default();
     // SAFETY: a local out value.
     let same = unsafe { GetClipCursor(&mut clip) } != 0
         && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
-    if !same {
-        let _ = os_clip_center(hwnd);
+    !same
+}
+
+/// When the raw-input thread last asked the window to let go for the map (us).
+#[cfg(windows)]
+static MAP_TAKEN_AT: AtomicU64 = AtomicU64::new(0);
+/// `wparam` of the `WM_NULL` that asks the window to let the mouse go for the
+/// open map.
+#[cfg(windows)]
+const MOUSE_TAKES_MAP: usize = 0x4D41_5054;
+
+/// One mouse packet on the raw-input thread, at `now` (us). With that thread
+/// the title's window gets no `WM_INPUT`, so what the window's handler does
+/// beside the motion starts here: the clip's check, and the hand moving the
+/// mouse over an open map. The window itself is asked to act: the cursor's
+/// count is its thread's, and it may be letting go at this moment.
+#[cfg(windows)]
+fn raw_mouse_packet(lparam: isize, now: u64) {
+    handle_raw_input_lparam(lparam, true);
+    let hwnd = capture_hwnd();
+    if hwnd == 0 || !is_captured() || crate::settings::is_open() {
+        return;
+    }
+    if clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), false) {
+        CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+        if clip_strayed(hwnd as windows_sys::Win32::Foundation::HWND) {
+            os_post_to_window(hwnd, WindowAsk::Clip);
+        }
+    }
+    if is_map_open_fast()
+        && !crate::mapmouse::wheel_only()
+        && clip_check_due(now, MAP_TAKEN_AT.load(Ordering::Relaxed), false)
+        && os_is_foreground(hwnd)
+        && os_raw_mouse_delta(lparam)
+            .is_some_and(|(dx, dy)| dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4)
+    {
+        MAP_TAKEN_AT.store(now, Ordering::Relaxed);
+        note_kbm_activity();
+        os_post_to_window(hwnd, WindowAsk::Map);
+    }
+}
+
+/// What the raw-input thread asks of the window that holds the mouse.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowAsk {
+    /// The capture timer's look, now: clip the cursor again, or let go.
+    Clip,
+    /// Let the mouse go for the open map.
+    Map,
+}
+
+#[cfg(windows)]
+fn os_post_to_window(hwnd: usize, ask: WindowAsk) {
+    #[cfg(test)]
+    if with_mock_os(|mock| mock.ops.push(MockOsOp::PostAsk(hwnd, ask))).is_some() {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL, WM_TIMER};
+    let (message, wparam) = match ask {
+        WindowAsk::Clip => (WM_TIMER, KBM_CAPTURE_TIMER),
+        WindowAsk::Map => (WM_NULL, MOUSE_TAKES_MAP),
+    };
+    // SAFETY: messages without pointers to a window of ours; one that is gone
+    // fails the call.
+    unsafe {
+        let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, message, wparam, 0);
     }
 }
 
@@ -5759,6 +5838,9 @@ pub fn handle_presenter_message(
     wparam: usize,
     lparam: isize,
 ) -> bool {
+    if crate::modules::front::message(hwnd, message, wparam) {
+        return true;
+    }
     matches!(
         handle_window_message(hwnd, message, wparam, lparam),
         WindowAction::Handled(_)
@@ -6093,6 +6175,13 @@ fn handle_mnk_window_message(
         crate::mapmouse::active_input_generation()
     };
     if let Some(generation) = map_generation {
+        if message == wm::WM_NULL && wparam == MOUSE_TAKES_MAP {
+            if owns_capture(target) {
+                let _ = set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+            }
+            return WindowAction::PassThrough;
+        }
         let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && owns_capture(target) && !pad_active {
@@ -9705,6 +9794,7 @@ mod tests {
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
                 foreground: 0,
+                clip_strayed: false,
             });
             Self
         }
@@ -10283,6 +10373,66 @@ mod tests {
         assert!(!handle_presenter_message(hwnd, wm::WM_INPUT, 0, 0));
         assert!(mouse_captured());
         assert!(pad_last_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_raw_input_thread_has_a_lost_clip_put_back_and_the_map_let_go() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const TEST_RAW: usize = 0x1007;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        CLIP_CHECKED_AT.store(0, Ordering::Relaxed);
+        MAP_TAKEN_AT.store(0, Ordering::Relaxed);
+        let packet = |now: u64| {
+            raw_mouse_packet(0, now);
+            MockOsGuard::take_ops()
+        };
+        let strayed = |on: bool| {
+            let _ = with_mock_os(|mock| mock.clip_strayed = on);
+        };
+
+        // Nobody's mouse: nothing to put back.
+        strayed(true);
+        assert_eq!(packet(1_000_000), vec![]);
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+        // Lost: asked for at once, then every 50 ms until it is back.
+        assert_eq!(packet(1_000_000), vec![MockOsOp::PostAsk(TEST_RAW, WindowAsk::Clip)]);
+        assert_eq!(packet(1_049_999), vec![]);
+        assert_eq!(packet(1_050_000), vec![MockOsOp::PostAsk(TEST_RAW, WindowAsk::Clip)]);
+        assert!(handle_presenter_message(hwnd, wm::WM_TIMER, KBM_CAPTURE_TIMER, 0));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
+        assert!(mouse_captured());
+        strayed(false);
+        assert_eq!(packet(1_200_000), vec![]);
+
+        // A map opened with the pad: a nudge leaves it, a real move takes it.
+        crate::mapmouse::set_map_active_for_test(true);
+        CONTROLS_FOLLOW_DEVICE_TEST_OVERRIDE.store(2, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        MockOsGuard::set_raw_mouse_delta(Some((1, -2)));
+        assert_eq!(packet(2_000_000), vec![]);
+        assert!(pad_last_active());
+        MockOsGuard::set_raw_mouse_delta(Some((3, -2)));
+        assert_eq!(packet(2_000_000), vec![MockOsOp::PostAsk(TEST_RAW, WindowAsk::Map)]);
+        assert!(!pad_last_active());
+        assert_eq!(packet(2_001_000), vec![], "asked for a moment ago");
+        assert!(mouse_captured(), "the window lets go, not this thread");
+        // The stick moved in between: the window lets go all the same.
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!handle_presenter_message(hwnd, wm::WM_NULL, MOUSE_TAKES_MAP, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        CLIP_CHECKED_AT.store(0, Ordering::Relaxed);
+        MAP_TAKEN_AT.store(0, Ordering::Relaxed);
     }
 
     #[cfg(windows)]

@@ -1,4 +1,4 @@
-# Controls, Mouse & Keyboard, DualSense & Trainer Guide
+# Controls, Controller, Mouse & Keyboard, DualSense & Trainer Guide
 
 ---
 
@@ -122,16 +122,29 @@ XIAOHU_PROMPTS=keys
 
 ---
 
-## 2. PlayStation DualSense / DualSense Edge / DualShock 4
+## 2. Controller settings
+
+The launcher's **Controller** tab and **F1 > Controller** have the same rows and keep them in the same file. What is changed in the menu is in effect at once, except for the rows marked for a restart; what is changed in the launcher counts from the next start.
+
+- **Sticks**, each on its own: sensitivity (50 to 200 %), response curve (linear, or quadratic for finer aim) and dead zone (for a worn stick that drifts). A dead zone for both triggers.
+- **Vibration**: its strength from off to 150 %, and the trigger motors of an Xbox One or Series controller.
+- **PlayStation controller**: how it is read (auto, direct, or as an Xbox controller through Steam Input or DS4Windows), button icons, adaptive triggers and their resistance, and the light bar (its own, the game's colours, one colour, or off).
+- **Buttons**: another button, a key, a menu action or nothing for every button and paddle. In the F1 menu they are under **Controller Bindings**, which also has the `Create +` combinations of PlayStation controllers and finds a button when you press it.
+
+With every row at its default the game gets the controller exactly as it is.
+
+---
+
+## 3. PlayStation DualSense / DualSense Edge / DualShock 4
 
 `victory.exe` includes **native HID support** over **both USB and Bluetooth** — no third-party remappers needed!
 
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and start the game from `Xiaohu-Launcher.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `XIAOHU_PROMPTS=auto` detects a PlayStation controller.
-4. **Adaptive Triggers** (`XIAOHU_DS_TRIGGERS=1`) can be enabled in `victory-settings.txt`. On DualSense pads, 95% of trigger travel reads as fully pressed (with or without adaptive trigger resistance) so worn triggers or resistance effects never stop hold prompts or workout reps short of 1.0.
+4. **Adaptive Triggers** can be turned on in the launcher's **Controller** tab or in F1 > Controller (`XIAOHU_DS_TRIGGERS=1`), with the resistance light, normal or strong. On DualSense pads, 95% of trigger travel reads as fully pressed (with or without adaptive trigger resistance) so worn triggers or resistance effects never stop hold prompts or workout reps short of 1.0.
 5. **Optional Customization** (in `victory-settings.txt`):
-   - `XIAOHU_DS_LIGHTBAR=FF0080` (hex RGB color, or `'off'` to turn off the LED bar)
+   - `XIAOHU_DS_LIGHTBAR=FF0080` (any colour by its number; the Controller tab has the common ones, the game's own and off)
    - `XIAOHU_DS_TRIGGER_RUMBLE=1` (mirrors game rumble motors onto adaptive triggers)
    - `XIAOHU_PROMPTS=xbox` (if you prefer Xbox ABXY icons on a PlayStation pad)
 
@@ -139,7 +152,7 @@ When SDL is unavailable, the startup log identifies XInput and the native PlaySt
 
 ---
 
-## 3. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
+## 4. Native `mods\` Loader & Trainers (WorldSmith / Z-ROX / Kerosene)
 
 `victory.exe` loads `.dll` and `.asi` mods natively at startup — no `xinput1_4.dll` proxy needed:
 

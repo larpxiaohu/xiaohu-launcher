@@ -19,6 +19,8 @@ use xiaohu_core::menu_defaults;
 use xiaohu_game::hooks::SettingsManager;
 use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+use crate::modules::gameinput::{bindings, feel};
+
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys, input_with_state, is_open, wheel,
@@ -544,6 +546,236 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         live: false,
         is_toggle: false,
     },
+    ExtraDef {
+        key: "pad_left_sens",
+        victory_var: "XIAOHU_PAD_LEFT_SENS",
+        xiaohu_var: Some("VICTORY_PAD_LEFT_SENS"),
+        label_key: "setting.pad_left_sens.label",
+        label_fallback: "Left stick: sensitivity",
+        about_key: "setting.pad_left_sens.about",
+        about_fallback: "How much a push of this stick counts. Over 100 % the end is reached sooner; under 100 % even a full push stays short of it. Menus and the weapon wheel follow it too. Under 100 % you may not be able to run.",
+        choices: &[
+            ("50", "50", "50 %"),
+            ("60", "60", "60 %"),
+            ("70", "70", "70 %"),
+            ("80", "80", "80 %"),
+            ("90", "90", "90 %"),
+            ("100", "", "100 %"),
+            ("110", "110", "110 %"),
+            ("120", "120", "120 %"),
+            ("130", "130", "130 %"),
+            ("150", "150", "150 %"),
+            ("200", "200", "200 %"),
+        ],
+        default_idx: 5,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_left_curve",
+        victory_var: "XIAOHU_PAD_LEFT_CURVE",
+        xiaohu_var: Some("VICTORY_PAD_LEFT_CURVE"),
+        label_key: "setting.pad_left_curve.label",
+        label_fallback: "Left stick: response curve",
+        about_key: "setting.pad_left_curve.about",
+        about_fallback: "Linear: the stick counts as far as you push it. Quadratic: small moves count less, for finer aim, and a full push stays a full push.",
+        choices: &[("linear", "", "linear"), ("quadratic", "quadratic", "quadratic")],
+        default_idx: 0,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_left_dead",
+        victory_var: "XIAOHU_PAD_LEFT_DEADZONE",
+        xiaohu_var: Some("VICTORY_PAD_LEFT_DEADZONE"),
+        label_key: "setting.pad_left_dead.label",
+        label_fallback: "Left stick: dead zone",
+        about_key: "setting.pad_left_dead.about",
+        about_fallback: "How far off its middle the stick may stand and still count as at rest. Helps with a worn stick that drifts. The game has a small dead zone of its own on top.",
+        choices: &[
+            ("off", "", "off"),
+            ("2", "2", "2 %"),
+            ("5", "5", "5 %"),
+            ("8", "8", "8 %"),
+            ("10", "10", "10 %"),
+            ("15", "15", "15 %"),
+            ("20", "20", "20 %"),
+            ("25", "25", "25 %"),
+            ("30", "30", "30 %"),
+        ],
+        default_idx: 0,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_right_sens",
+        victory_var: "XIAOHU_PAD_RIGHT_SENS",
+        xiaohu_var: Some("VICTORY_PAD_RIGHT_SENS"),
+        label_key: "setting.pad_right_sens.label",
+        label_fallback: "Right stick: sensitivity",
+        about_key: "setting.pad_right_sens.about",
+        about_fallback: "How much a push of this stick counts. Over 100 % the end is reached sooner; under 100 % even a full push stays short of it. Menus and the weapon wheel follow it too.",
+        choices: &[
+            ("50", "50", "50 %"),
+            ("60", "60", "60 %"),
+            ("70", "70", "70 %"),
+            ("80", "80", "80 %"),
+            ("90", "90", "90 %"),
+            ("100", "", "100 %"),
+            ("110", "110", "110 %"),
+            ("120", "120", "120 %"),
+            ("130", "130", "130 %"),
+            ("150", "150", "150 %"),
+            ("200", "200", "200 %"),
+        ],
+        default_idx: 5,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_right_curve",
+        victory_var: "XIAOHU_PAD_RIGHT_CURVE",
+        xiaohu_var: Some("VICTORY_PAD_RIGHT_CURVE"),
+        label_key: "setting.pad_right_curve.label",
+        label_fallback: "Right stick: response curve",
+        about_key: "setting.pad_right_curve.about",
+        about_fallback: "Linear: the stick counts as far as you push it. Quadratic: small moves count less, for finer aim, and a full push stays a full push.",
+        choices: &[("linear", "", "linear"), ("quadratic", "quadratic", "quadratic")],
+        default_idx: 0,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_right_dead",
+        victory_var: "XIAOHU_PAD_RIGHT_DEADZONE",
+        xiaohu_var: Some("VICTORY_PAD_RIGHT_DEADZONE"),
+        label_key: "setting.pad_right_dead.label",
+        label_fallback: "Right stick: dead zone",
+        about_key: "setting.pad_right_dead.about",
+        about_fallback: "How far off its middle the stick may stand and still count as at rest. Helps with a worn stick that drifts. The game has a small dead zone of its own on top.",
+        choices: &[
+            ("off", "", "off"),
+            ("2", "2", "2 %"),
+            ("5", "5", "5 %"),
+            ("8", "8", "8 %"),
+            ("10", "10", "10 %"),
+            ("15", "15", "15 %"),
+            ("20", "20", "20 %"),
+            ("25", "25", "25 %"),
+            ("30", "30", "30 %"),
+        ],
+        default_idx: 0,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_trigger_dead",
+        victory_var: "XIAOHU_PAD_TRIGGER_DEADZONE",
+        xiaohu_var: Some("VICTORY_PAD_TRIGGER_DEADZONE"),
+        label_key: "setting.pad_trigger_dead.label",
+        label_fallback: "Triggers: dead zone",
+        about_key: "setting.pad_trigger_dead.about",
+        about_fallback: "How far both triggers may be pulled and still count as let go. Helps with a trigger that no longer comes all the way back.",
+        choices: &[
+            ("off", "", "off"),
+            ("5", "5", "5 %"),
+            ("10", "10", "10 %"),
+            ("15", "15", "15 %"),
+            ("20", "20", "20 %"),
+            ("30", "30", "30 %"),
+        ],
+        default_idx: 0,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "pad_vibration",
+        victory_var: "XIAOHU_PAD_VIBRATION",
+        xiaohu_var: Some("VICTORY_PAD_VIBRATION"),
+        label_key: "setting.pad_vibration.label",
+        label_fallback: "Vibration strength",
+        about_key: "setting.pad_vibration.about",
+        about_fallback: "How strongly the controller shakes, compared with what the game asks for. Off keeps it still.",
+        choices: &[
+            ("off", "0", "off"),
+            ("25", "25", "25 %"),
+            ("50", "50", "50 %"),
+            ("75", "75", "75 %"),
+            ("100", "", "100 %"),
+            ("125", "125", "125 %"),
+            ("150", "150", "150 %"),
+        ],
+        default_idx: 4,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "xbox_triggers",
+        victory_var: "XIAOHU_XBOX_TRIGGER_RUMBLE",
+        xiaohu_var: Some("VICTORY_XBOX_TRIGGER_RUMBLE"),
+        label_key: "setting.xbox_triggers.label",
+        label_fallback: "Xbox trigger vibration",
+        about_key: "setting.xbox_triggers.about",
+        about_fallback: "Lets the triggers of an Xbox One or Series controller shake as well: braking, wheelspin, impacts, shots. For one Xbox controller by cable or Xbox Wireless Adapter.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: 0,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "ps_input",
+        victory_var: "XIAOHU_DUALSENSE",
+        xiaohu_var: Some("VICTORY_DUALSENSE"),
+        label_key: "setting.ps_input.label",
+        label_fallback: "PlayStation controller input",
+        about_key: "setting.ps_input.about",
+        about_fallback: "How a DualSense or DualShock 4 is read. Auto: directly, unless Windows already lists an Xbox controller. Direct: always, beside Xbox controllers. As an Xbox controller: only through Steam Input or DS4Windows; trigger effects and light bar are then theirs. If every press counts twice, choose Auto.",
+        choices: &[
+            ("auto", "", "auto"),
+            ("direct", "1", "direct"),
+            ("xbox", "0", "as an Xbox controller"),
+        ],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "ds_trigger_strength",
+        victory_var: "XIAOHU_DS_TRIGGER_STRENGTH",
+        xiaohu_var: Some("VICTORY_DS_TRIGGER_STRENGTH"),
+        label_key: "setting.ds_trigger_strength.label",
+        label_fallback: "Trigger resistance",
+        about_key: "setting.ds_trigger_strength.about",
+        about_fallback: "How firmly the DualSense triggers push back. Needs DualSense Adaptive Triggers on.",
+        choices: &[("light", "light", "light"), ("normal", "", "normal"), ("strong", "strong", "strong")],
+        default_idx: 1,
+        live: true,
+        is_toggle: false,
+    },
+    ExtraDef {
+        key: "ds_light",
+        victory_var: "XIAOHU_DS_LIGHTBAR",
+        xiaohu_var: Some("VICTORY_DS_LIGHTBAR"),
+        label_key: "setting.ds_light.label",
+        label_fallback: "Light bar",
+        about_key: "setting.ds_light.about",
+        about_fallback: "The colour of the light bar of a DualSense or DualShock 4 that is read directly. From the game: the colours the game asks for, for example police red and blue. Its own: left as the controller has it.",
+        choices: &[
+            ("own", "", "its own"),
+            ("game", "game", "from the game"),
+            ("blue", "blue", "blue"),
+            ("green", "green", "green"),
+            ("red", "red", "red"),
+            ("amber", "amber", "amber"),
+            ("magenta", "magenta", "magenta"),
+            ("purple", "purple", "purple"),
+            ("white", "white", "white"),
+            ("off", "off", "off"),
+        ],
+        default_idx: 0,
+        live: true,
+        is_toggle: false,
+    },
 ];
 
 pub(super) struct ExtraOpt {
@@ -593,6 +825,21 @@ pub(super) fn extra_choice_label_key(disp: &str) -> Option<&'static str> {
         "normal" => Some("menu.choice.normal"),
         "more" => Some("menu.choice.more"),
         "low" => Some("menu.choice.low"),
+        "linear" => Some("menu.choice.linear"),
+        "quadratic" => Some("menu.choice.quadratic"),
+        "light" => Some("menu.choice.light"),
+        "strong" => Some("menu.choice.strong"),
+        "direct" => Some("menu.choice.pad_direct"),
+        "as an Xbox controller" => Some("menu.choice.pad_as_xbox"),
+        "its own" => Some("menu.choice.light_own"),
+        "from the game" => Some("menu.choice.light_game"),
+        "blue" => Some("menu.choice.blue"),
+        "green" => Some("menu.choice.green"),
+        "red" => Some("menu.choice.red"),
+        "amber" => Some("menu.choice.amber"),
+        "magenta" => Some("menu.choice.magenta"),
+        "purple" => Some("menu.choice.purple"),
+        "white" => Some("menu.choice.white"),
         "Automatic (full picture)" => Some("look.display.automatic"),
         "Window" => Some("look.display.windowed"),
         "Full screen" => Some("look.display.borderless"),
@@ -864,6 +1111,14 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
             _ => None,
         };
     }
+    if def.key == "ps_input" {
+        return match t.to_ascii_lowercase().as_str() {
+            "" | "auto" | "default" => Some(0),
+            "1" | "both" | "direct" | "on" => Some(1),
+            "0" | "off" | "xbox" => Some(2),
+            _ => None,
+        };
+    }
     if def.key == "graphics_preset" {
         // Another preset's key, set by hand, is neither of the two.
         return match t.to_ascii_lowercase().as_str() {
@@ -902,6 +1157,23 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
                 || disp.eq_ignore_ascii_case(t)
         })
         .or_else(|| nearest_nits_choice(def, t))
+        .or_else(|| nearest_percent_choice(def, t))
+}
+
+/// A number of a controller row that is not in its list (`XIAOHU_PAD_LEFT_SENS=85`
+/// typed by hand) counts as the nearest listed one, the first of equals: the row
+/// shows what is in effect.
+fn nearest_percent_choice(def: &ExtraDef, t: &str) -> Option<usize> {
+    if !feel::PERCENT_ROWS.contains(&def.key) {
+        return None;
+    }
+    let want = t.trim_end_matches('%').trim_end().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0)?;
+    def.choices
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((i, (feel::percent(c.0)? as f32 - want).abs())))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 /// A brightness in nits not in the list (`XIAOHU_HDR_MAX_NITS=1200` typed
@@ -936,9 +1208,10 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
 
 /// Whether the row's value is handed on at the start. "Even frames" that nobody has chosen is not: its default is
 /// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator. Nor are the
-/// two whose switches know their default themselves: a value the row does not understand is left to them.
+/// two whose switches know their default themselves: a value the row does not understand is left to them. The light
+/// bar's is one as well: a colour typed as `RRGGBB` is none of the row's.
 fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
-    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "fast_detail") && source == Source::Default)
+    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "fast_detail" | "ds_light") && source == Source::Default)
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -964,7 +1237,10 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
         "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
         "fast_detail" => crate::fast_detail::ask(idx != 0),
-        _ => {}
+        "ds_light" => crate::modules::gameinput::ask_light(def.choices[idx].0),
+        row => {
+            feel::ask(row, def.choices[idx].0);
+        }
     }
 }
 
@@ -2646,6 +2922,7 @@ pub fn load(path: PathBuf) {
     for warn in crate::modules::gameinput::bindings::load_from_entries(controller_entries) {
         tracing::warn!("settings: {} [controller] {warn}", path.display());
     }
+    load_button_lines(&victory_map);
 
     let mut old_window = false;
     for ex in &mut extras {
@@ -2972,8 +3249,71 @@ fn alt_enter_switched_state(s: &mut State, to: usize, sync_victory: bool) {
     );
 }
 
-/// Persists one `[controller]` binding key in `settings.ini` (`None` removes it back to default).
+/// Lays the buttons' variables (the environment's, else the lines of
+/// `victory-settings.txt`) over the bindings of `settings.ini`. A binding only
+/// `settings.ini` has gets its line, so that the launcher shows it too.
+fn load_button_lines(lines: &[(String, String)]) {
+    let line = |name: &str| lines.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone());
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    for warn in bindings::lay_over(|name| env(name).or_else(|| line(name))) {
+        tracing::warn!("settings: controller: {warn}");
+    }
+    let missing: Vec<(&str, String)> = bindings::BUTTONS
+        .iter()
+        .enumerate()
+        .filter(|(_, def)| {
+            [def.var.to_owned(), bindings::alias_var(def.var)].iter().all(|name| line(name).is_none() && env(name).is_none())
+        })
+        .map(|(idx, def)| (def.var, bindings::action_for_button(idx)))
+        .filter(|(_, action)| *action != bindings::TargetAction::Default)
+        .map(|(var, action)| (var, action.to_ini_value()))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let missing: Vec<(&str, &str)> = missing.iter().map(|(var, value)| (*var, value.as_str())).collect();
+    if let Err(e) = file::victory_txt::update_many(&missing) {
+        tracing::debug!("settings: victory-settings.txt has no lines for the controller's buttons ({e})");
+    }
+}
+
+/// Writes a button's action to its line of `victory-settings.txt`; back to its
+/// own, the line is emptied if there is one. The `Create +` combinations have none.
+fn sync_button_line(key: &str, value: Option<&str>) {
+    let Some(def) = bindings::BUTTONS.iter().find(|def| def.row == key) else {
+        return;
+    };
+    let alias = bindings::alias_var(def.var);
+    let saved = match value {
+        Some(value) => {
+            file::victory_txt::update_many_clearing_aliases(&[(def.var, value)], &[alias.as_str()]).map(|_| ())
+        }
+        None => empty_lines(&[def.var, alias.as_str()]),
+    };
+    if let Err(e) = saved {
+        tracing::warn!("settings: {} not saved to victory-settings.txt ({e})", def.var);
+    }
+}
+
+/// Empties the lines of the settings file with one of these names; a file that
+/// has none with a value is left alone.
+fn empty_lines(names: &[&str]) -> std::io::Result<()> {
+    let lines = file::victory_txt::read_all();
+    let empty: Vec<(&str, &str)> = names
+        .iter()
+        .filter(|name| lines.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && !v.trim().is_empty()))
+        .map(|name| (*name, ""))
+        .collect();
+    if empty.is_empty() {
+        return Ok(());
+    }
+    file::victory_txt::update_many(&empty).map(|_| ())
+}
+
+/// Persists one `[controller]` binding key in `settings.ini` (`None` removes it back to default),
+/// and a button's line in `victory-settings.txt`, which goes over it at the next start.
 fn save_controller_binding(s: &mut State, key: &str, value: Option<&str>) {
+    sync_button_line(key, value);
     match value {
         Some(v) => s.file.set_in_section(key, v, "controller"),
         None => s.file.remove(key),
@@ -2985,8 +3325,15 @@ fn save_controller_binding(s: &mut State, key: &str, value: Option<&str>) {
     }
 }
 
-/// Removes every `[controller]` binding entry from `settings.ini` and saves.
+/// Removes every `[controller]` binding entry from `settings.ini` and saves; the buttons' lines in
+/// `victory-settings.txt` are emptied.
 fn clear_controller_bindings(s: &mut State) {
+    let names: Vec<String> =
+        bindings::BUTTONS.iter().flat_map(|def| [def.var.to_owned(), bindings::alias_var(def.var)]).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Err(e) = empty_lines(&names) {
+        tracing::warn!("settings: the buttons' lines in victory-settings.txt not cleared ({e})");
+    }
     s.file
         .remove_where(crate::modules::gameinput::bindings::is_controller_key);
     if !s.path.as_os_str().is_empty()
@@ -6583,6 +6930,46 @@ mod hdr_settings_tests {
         }
         assert!(super::applied_at_start(row("steady_shadows"), super::Source::Default));
         assert!(!super::applied_at_start(row("room_light"), super::Source::SettingsIni));
+    }
+
+    #[test]
+    fn a_controller_rows_number_counts_as_the_nearest_listed() {
+        for (key, typed, want) in [
+            ("pad_left_sens", "", "100"),
+            ("pad_left_sens", "100", "100"),
+            ("pad_left_sens", "87", "90"),
+            ("pad_right_sens", "1000", "200"),
+            ("pad_right_sens", "120 %", "120"),
+            ("pad_left_dead", "0", "off"),
+            ("pad_right_dead", "12", "10"),
+            ("pad_trigger_dead", "off", "off"),
+            ("pad_vibration", "0", "off"),
+            ("pad_vibration", "150", "150"),
+        ] {
+            assert_eq!(chosen(key, typed), Some(want), "{key} {typed:?}");
+        }
+        for (key, typed) in [("pad_left_sens", "fast"), ("pad_left_dead", "-3"), ("pad_left_curve", "7")] {
+            assert_eq!(chosen(key, typed), None, "{key} {typed:?}");
+        }
+        assert_eq!(chosen("pad_left_curve", "Quadratic"), Some("quadratic"));
+        // Every choice is one the engine knows.
+        for key in crate::modules::gameinput::feel::PERCENT_ROWS {
+            for &(choice, _, _) in def(key).choices {
+                assert!(crate::modules::gameinput::feel::percent(choice).is_some(), "{key} {choice}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_playstation_rows_read_the_words_their_switches_take() {
+        for (typed, want) in [("", "auto"), ("both", "direct"), ("1", "direct"), ("0", "xbox"), ("off", "xbox")] {
+            assert_eq!(chosen("ps_input", typed), Some(want), "{typed:?}");
+        }
+        assert_eq!(chosen("ds_light", "off"), Some("off"));
+        assert_eq!(chosen("ds_light", "game"), Some("game"));
+        assert_eq!(chosen("ds_light", "FF0080"), None, "a colour by its number is the pad's to read");
+        assert!(!super::applied_at_start(def("ds_light"), super::Source::Default));
+        assert!(super::applied_at_start(def("ds_light"), super::Source::VictorySettings));
     }
 
     #[test]

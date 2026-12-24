@@ -50,16 +50,18 @@ pub(crate) fn is_windows_rdna3() -> bool {
 }
 
 /// Whether an adapter of `vendor` and `device_id` is a desktop or mobile RDNA 3 card: Navi 31
-/// (`0x7440` to `0x745f`), Navi 32 (`0x7460` to `0x747f`) and Navi 33 (`0x7480` to `0x749f`).
-/// Its integrated relatives are left out: no report is of one.
+/// (`0x7440` to `0x745f`), Navi 32 (`0x7460` to `0x747f`) and Navi 33 (`0x7480` to `0x749f`, and
+/// `0x73f0`, the RX 7600M XT). Its integrated relatives are left out: no report is of one.
 fn is_rdna3_device(vendor: u32, device_id: u32) -> bool {
-    vendor == 0x1002 && matches!(device_id, 0x7440..=0x749f)
+    vendor == 0x1002
+        && !crate::amdgen::is_integrated(device_id)
+        && crate::amdgen::generation(device_id) == Some(crate::amdgen::AmdGen::Rdna3)
 }
 
 #[cfg(test)]
 #[test]
 fn rdna3_is_amd_device_0x7440_to_0x749f() {
-    for id in [0x744c, 0x747e, 0x7480, 0x7440, 0x749f] {
+    for id in [0x744c, 0x747e, 0x7480, 0x7440, 0x749f, 0x73f0] {
         assert!(is_rdna3_device(0x1002, id), "{id:#x}");
         assert!(!is_rdna3_device(0x10de, id), "{id:#x}");
     }
@@ -12106,6 +12108,7 @@ const OWN_VIEWS: u8 = 0x80;
 /// that pass asked for them on its list: the batched hold
 /// (`XIAOHU_HEAP_SPANS_BATCH_HOLD`), the spans with the batched refresh
 /// (`true`), or the spans one by one (`false`).
+#[derive(Clone)]
 pub(crate) enum HeapPassSpans {
     Batch(std::sync::Arc<HeldSpanBatch>),
     Spans(std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>, bool),
@@ -12192,6 +12195,36 @@ pub(crate) fn heap_pass_at_submit() -> bool {
     })
 }
 
+/// `XIAOHU_HEAP_PASS_OWN_FRAME` (or `VICTORY_HEAP_PASS_OWN_FRAME`): a
+/// submission of one frame leaves a later frame's heap pass waiting for that
+/// frame's own first submission ([`HeapPassLate::take_own`]). Without it the
+/// earlier submission takes the later pass's refresh along, the later frame's
+/// submissions take none, and what the title wrote in between (streamed
+/// geometry has no write watch) does not go up for them.
+///
+/// Recorded at their calls, a frame's lists hardly ever meet the next frame's
+/// pass. Translated later (`XIAOHU_THIN_LISTS`) they do as soon as our
+/// threads are behind, so unset it is on exactly then.
+pub(crate) fn heap_pass_own_frame() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_HEAP_PASS_OWN_FRAME")
+            .or_else(|_| std::env::var("VICTORY_HEAP_PASS_OWN_FRAME"))
+            .ok();
+        parse_heap_pass_own_frame(raw.as_deref())
+    });
+    asked.unwrap_or_else(crate::list::translated_later)
+}
+
+/// `None` (unset, or a word that is neither): as the lists are translated.
+fn parse_heap_pass_own_frame(raw: Option<&str>) -> Option<bool> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// On unless the value is an off word (`0`, `off`, `false`, `no`); unset is on.
 fn parse_heap_pass_at_submit(raw: Option<&str>) -> bool {
     !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
@@ -12258,6 +12291,27 @@ impl HeapPassLate {
         self.sent = self.sent.max(taken.0);
         Some(std::mem::take(&mut self.older).into_iter().chain(std::iter::once(taken)))
     }
+
+    /// [`Self::take`] with [`heap_pass_own_frame`]: if the pass waiting is a
+    /// later one than `need`, its copies, which are those of the pass of
+    /// `need` and more, are asked at the frame of `need` (`need - 1`: a copy
+    /// without a write watch stays due for the later frame), and it goes on
+    /// waiting for a submission of its own frame.
+    fn take_own(&mut self, need: u64) -> Option<Vec<(u64, u64, HeapPassSpans)>> {
+        if need <= self.sent {
+            return None;
+        }
+        let ahead = self.pending.as_ref().filter(|p| p.0 > need).map(|p| (need, need - 1, p.2.clone()));
+        let Some(ahead) = ahead else {
+            return self.take(need).map(Iterator::collect);
+        };
+        let (mut passes, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.older).into_iter().partition(|p| p.0 <= need);
+        self.older = later;
+        passes.push(ahead);
+        self.sent = need;
+        Some(passes)
+    }
 }
 
 /// Without `XIAOHU_HEAP_PASS_AT_SUBMIT`: a submission whose lists rely on
@@ -12289,18 +12343,15 @@ fn heap_pass_order(runs: &[&HostList]) {
         return;
     }
     if heap_pass_at_submit() {
-        let taken = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).take(need);
-        let Some(passes) = taken else {
-            return;
-        };
-        if made < need {
-            HEAP_PASS_AHEAD[0].fetch_add(1, Ordering::Relaxed);
-            HEAP_PASS_AHEAD[1].fetch_add(1, Ordering::Relaxed);
-            say_heap_pass_ahead(need, made, true);
-        }
-        if let Some(first) = runs.first() {
-            for (_, frame, spans) in passes {
-                spans.ask(first, frame, true);
+        if heap_pass_own_frame() {
+            let taken = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).take_own(need);
+            if let Some(passes) = taken {
+                heap_pass_goes_up(runs, need, made, passes);
+            }
+        } else {
+            let taken = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).take(need);
+            if let Some(passes) = taken {
+                heap_pass_goes_up(runs, need, made, passes);
             }
         }
     } else {
@@ -12308,6 +12359,25 @@ fn heap_pass_order(runs: &[&HostList]) {
         if ahead {
             HEAP_PASS_AHEAD[0].fetch_add(1, Ordering::Relaxed);
             say_heap_pass_ahead(need, before, false);
+        }
+    }
+}
+
+/// The refresh of `passes` is asked on the first list of a submission.
+fn heap_pass_goes_up(
+    runs: &[&HostList],
+    need: u64,
+    made: u64,
+    passes: impl IntoIterator<Item = (u64, u64, HeapPassSpans)>,
+) {
+    if made < need {
+        HEAP_PASS_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+        HEAP_PASS_AHEAD[1].fetch_add(1, Ordering::Relaxed);
+        say_heap_pass_ahead(need, made, true);
+    }
+    if let Some(first) = runs.first() {
+        for (_, frame, spans) in passes {
+            spans.ask(first, frame, true);
         }
     }
 }
@@ -13222,7 +13292,8 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// extra frame for optical flow/interpolation, so capping at 256 preserves
 /// NVIDIA Reflex pacing and keeps FG 2x P99 tight (~16 ms). Without FG, 512
 /// holds ~2.4 frames safely within `IDLE_MOST` (1,024 lists) and 131,072
-/// dynamic descriptor slots.
+/// dynamic descriptor slots. Where the title's lists are cut into short ones
+/// ([`late_most_for`]) a frame has several times as many.
 fn late_most() -> usize {
     static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
     if let Some(n) = *OVERRIDE.get_or_init(|| {
@@ -13236,7 +13307,26 @@ fn late_most() -> usize {
     }) {
         return n;
     }
-    if crate::dlssfg::generated_each() > 0 { 256 } else { 512 }
+    late_most_for(crate::list::list_cut() != 0, crate::dlssfg::generated_each() > 0)
+}
+
+/// [`late_most`] with nothing asked for. With `cut` (`XIAOHU_LIST_CUT`: Arc B cards and the
+/// Arc 140V) a frame is several hundred host lists: 256 or 512 of them can be less than one
+/// frame, and the submitting thread then stands in the middle of it until the card has drawn
+/// part of it. The work in the air is the same, in more pieces.
+fn late_most_for(cut: bool, generating: bool) -> usize {
+    match (cut, generating) {
+        (true, _) => 1024,
+        (false, true) => 256,
+        (false, false) => 512,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_cut_into_short_lists_has_room_in_the_air() {
+    assert_eq!([true, false].map(|generating| late_most_for(false, generating)), [256, 512], "uncut: as ever");
+    assert_eq!([true, false].map(|generating| late_most_for(true, generating)), [1024, 1024]);
 }
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
@@ -31448,6 +31538,7 @@ impl Meter {
             if crate::reflex::feed::enabled() {
                 crate::reflex::feed::meter(busy, ms, draws, frames);
             }
+            crate::reflex::rest::meter(busy, ms, draws, frames);
             let headline_figures = {
                 let mut headline = headline.lock().unwrap_or_else(|e| e.into_inner());
                 headline.add(
@@ -43339,6 +43430,37 @@ mod heap_pass_order_tests {
         // sent, so the pass's refresh goes with the next one.
         assert!(late.take(8).is_none());
         assert_eq!(late.sent, 7);
+    }
+
+    #[test]
+    fn a_late_list_leaves_the_next_frames_pass_to_that_frame() {
+        let frames = |passes: Option<Vec<(u64, u64, HeapPassSpans)>>| {
+            passes.map(|passes| passes.iter().map(|(stamp, frame, _)| (*stamp, *frame)).collect::<Vec<_>>())
+        };
+        // Frame 6's pass (stamp 7) is made before frame 5's lists go up.
+        for merge in [false, true] {
+            let mut late = HeapPassLate { sent: 0, pending: None, older: Vec::new() };
+            late.publish_with_coalescing(6, 5, no_spans(), merge, false);
+            late.publish_with_coalescing(7, 6, no_spans(), merge, false);
+            let first = if merge { vec![(6, 5), (6, 5)] } else { vec![(6, 5)] };
+            assert_eq!(frames(late.take_own(6)), Some(first));
+            assert!(late.older.is_empty());
+            assert!(late.take_own(6).is_none(), "once for a frame");
+            assert_eq!(frames(late.take_own(7)), Some(vec![(7, 6)]), "frame 6 has its own refresh");
+            assert!(late.pending.is_none() && late.take_own(7).is_none());
+            // In order: as without it.
+            late.publish_with_coalescing(8, 7, no_spans(), merge, false);
+            assert_eq!(frames(late.take_own(8)), Some(vec![(8, 7)]));
+            assert!(late.take_own(9).is_none());
+            assert_eq!(late.sent, 8);
+        }
+    }
+
+    #[test]
+    fn the_own_frame_switch_follows_the_deferred_lists_unless_it_is_set() {
+        assert_eq!([Some("1"), Some(" ON "), Some("yes")].map(parse_heap_pass_own_frame), [Some(true); 3]);
+        assert_eq!([Some("0"), Some("off"), Some("no")].map(parse_heap_pass_own_frame), [Some(false); 3]);
+        assert_eq!([None, Some(""), Some("2")].map(parse_heap_pass_own_frame), [None; 3]);
     }
 
     #[test]

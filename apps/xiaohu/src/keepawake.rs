@@ -8,6 +8,11 @@
 //! ES_SYSTEM_REQUIRED)` on the launcher's main thread and clear it with
 //! `SetThreadExecutionState(ES_CONTINUOUS)` when the title exits.
 //!
+//! `xiaohu preload` holds the PC awake too, but not the display, and only while
+//! it is plugged in ([`while_preparing`]): Windows 11 sends a PC nobody touches
+//! to sleep after a few minutes however busy its processor is, and a build of
+//! all shaders then stood still until its owner came back.
+//!
 //! Enabled by default; set `XIAOHU_KEEP_AWAKE=0` (alias `VICTORY_KEEP_AWAKE=0`,
 //! or `off`/`false`/`no`) to leave Windows power/display timers completely
 //! untouched.
@@ -25,11 +30,17 @@ const CLEAR_FLAGS: u32 = windows_sys::Win32::System::Power::ES_CONTINUOUS;
 const ACTIVE_FLAGS: u32 = windows_sys::Win32::System::Power::ES_CONTINUOUS
     | windows_sys::Win32::System::Power::ES_DISPLAY_REQUIRED
     | windows_sys::Win32::System::Power::ES_SYSTEM_REQUIRED;
+/// While shaders are prepared: the PC stays on, its display may go dark.
+#[cfg(windows)]
+const PREPARING_FLAGS: u32 = windows_sys::Win32::System::Power::ES_CONTINUOUS
+    | windows_sys::Win32::System::Power::ES_SYSTEM_REQUIRED;
 
 #[cfg(not(windows))]
 const CLEAR_FLAGS: u32 = 0x8000_0000;
 #[cfg(not(windows))]
 const ACTIVE_FLAGS: u32 = 0x8000_0000 | 0x0000_0002 | 0x0000_0001;
+#[cfg(not(windows))]
+const PREPARING_FLAGS: u32 = 0x8000_0000 | 0x0000_0001;
 
 trait ExecutionStateApi {
     fn set(&mut self, flags: u32) -> u32;
@@ -62,7 +73,11 @@ struct InnerGuard<A: ExecutionStateApi> {
 }
 
 impl<A: ExecutionStateApi> InnerGuard<A> {
-    fn acquire(enabled: bool, mut api: A) -> Self {
+    fn acquire(enabled: bool, api: A) -> Self {
+        Self::acquire_with(enabled, ACTIVE_FLAGS, api)
+    }
+
+    fn acquire_with(enabled: bool, flags: u32, mut api: A) -> Self {
         if !enabled {
             return Self {
                 api,
@@ -70,7 +85,7 @@ impl<A: ExecutionStateApi> InnerGuard<A> {
                 _not_send: PhantomData,
             };
         }
-        let prev = api.set(ACTIVE_FLAGS);
+        let prev = api.set(flags);
         Self {
             api,
             active: prev != 0,
@@ -94,7 +109,8 @@ impl<A: ExecutionStateApi> Drop for InnerGuard<A> {
 }
 
 /// RAII guard that holds Windows awake (`ES_CONTINUOUS | ES_DISPLAY_REQUIRED |
-/// ES_SYSTEM_REQUIRED`) until dropped, then clears it (`ES_CONTINUOUS`).
+/// ES_SYSTEM_REQUIRED`, without the display for [`while_preparing`]) until
+/// dropped, then clears it (`ES_CONTINUOUS`).
 ///
 /// `!Send` by design because `SetThreadExecutionState` is per-thread.
 #[must_use = "keep the guard alive for the duration of the game run"]
@@ -193,6 +209,42 @@ pub fn start() -> KeepAwakeGuard {
     KeepAwakeGuard { _inner: guard }
 }
 
+/// Whether a preparation of shaders keeps the PC awake: with the switch on, and
+/// not on battery, where sleep protects what is left of it.
+fn holds_while_preparing(enabled: bool, on_battery: bool) -> bool {
+    enabled && !on_battery
+}
+
+/// Whether the PC runs from its battery. A PC that does not say (255) counts as
+/// plugged in, as a desktop is.
+#[cfg(windows)]
+fn on_battery() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: fills the struct it is given.
+    unsafe { GetSystemPowerStatus(&mut status) != 0 && status.ACLineStatus == 0 }
+}
+
+#[cfg(not(windows))]
+fn on_battery() -> bool {
+    false
+}
+
+/// Keeps the PC (not its display) awake while the guard lives: for `xiaohu
+/// preload`, which runs for minutes with nobody at the keyboard. The power
+/// source is read once, at the start. Hold and drop it on one thread.
+pub fn while_preparing() -> KeepAwakeGuard {
+    let (enabled, on_battery) = (enabled_once(), on_battery());
+    let wanted = cfg!(windows) && holds_while_preparing(enabled, on_battery);
+    let guard = InnerGuard::acquire_with(wanted, PREPARING_FLAGS, SystemPower);
+    tracing::info!(
+        on = guard.active,
+        on_battery,
+        "keep-awake: the PC does not go to sleep by itself while shaders are prepared, except on battery ({ENV_PRIMARY}=0 to disable)"
+    );
+    KeepAwakeGuard { _inner: guard }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -200,7 +252,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        ACTIVE_FLAGS, CLEAR_FLAGS, ExecutionStateApi, InnerGuard, resolve_enabled,
+        ACTIVE_FLAGS, CLEAR_FLAGS, ExecutionStateApi, InnerGuard, PREPARING_FLAGS,
+        holds_while_preparing, resolve_enabled,
     };
 
     struct MockPower {
@@ -285,6 +338,25 @@ mod tests {
             assert_eq!(*calls.borrow(), vec![ACTIVE_FLAGS]);
         }
         assert_eq!(*calls.borrow(), vec![ACTIVE_FLAGS, CLEAR_FLAGS]);
+    }
+
+    #[test]
+    fn preparing_keeps_the_pc_awake_but_not_the_display_and_not_on_battery() {
+        assert!(holds_while_preparing(true, false));
+        assert!(!holds_while_preparing(true, true));
+        assert!(!holds_while_preparing(false, false));
+
+        const DISPLAY_REQUIRED: u32 = 0x0000_0002;
+        assert_eq!(PREPARING_FLAGS, ACTIVE_FLAGS & !DISPLAY_REQUIRED);
+        assert_ne!(PREPARING_FLAGS, CLEAR_FLAGS);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let api = MockPower {
+            calls: Rc::clone(&calls),
+            next_return: CLEAR_FLAGS,
+        };
+        drop(InnerGuard::acquire_with(true, PREPARING_FLAGS, api));
+        assert_eq!(*calls.borrow(), vec![PREPARING_FLAGS, CLEAR_FLAGS]);
     }
 
     #[test]

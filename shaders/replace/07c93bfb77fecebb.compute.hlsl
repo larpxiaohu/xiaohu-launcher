@@ -111,7 +111,10 @@ void comp_main()
         uint _315 = WaveReadLaneFirst(asuint(_276.x));
         uint _321 = WaveReadLaneFirst(uint(asfloat(asuint(table_cbv(asuint(asfloat(_54.Load<uint>((_126 >> 2u) * 4 + 0))), 12u)).y)));
         uint _324 = ((_315 & 2u) == 0u) ? _321 : 0u;
-        heap_rwtex2d(min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_274, _275)] = 0.0f.xxxx;
+        // (The console erases the tile's marks here, after its one wave of 64 has read them above. The
+        // two host waves are not in step: one could erase them before the other had read them, and the
+        // halves of the tile then drew its shadow in two ways. Thread 0 writes them whole below, after
+        // both have read them.)
         uint _338 = (_217 << 3u) + _200;
         uint _340 = (_221 << 3u) + _197;
         uint _341 = 63u & _200;
@@ -3493,7 +3496,7 @@ void comp_main()
         {
             _gs_tile_ballot[_13676 ? 1u : 0u] = _13675;
         }
-        GroupMemoryBarrierWithGroupSync();
+        AllMemoryBarrierWithGroupSync(); // the marks too: read by both waves above, written below
         bool _13684 = (_gs_tile_ballot[0u] | _gs_tile_ballot[1u]) != 0u;
         uint _13690 = min(asuint(asfloat(_54.Load<uint>((_180 >> 2u) * 4 + 0))), NULL_SLOT);
         uint _13697 = min(asuint(asfloat(_54.Load<uint>((_254 >> 2u) * 4 + 0))), NULL_SLOT);

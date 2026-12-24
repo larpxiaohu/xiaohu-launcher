@@ -1105,9 +1105,19 @@ fn ensure_workers() -> bool {
     })
 }
 
+/// Whether the workers run beside the title's threads, not below them
+/// (`XIAOHU_ALLOC_PACE`, off by default). Below normal, a worker gets no
+/// processor while all are busy: the heap that was to be there before it was
+/// asked for comes late, and the thread that needs it makes it itself.
+/// `XIAOHU_LOCK_CEILING=2` raises a worker only once it has a job in hand,
+/// which it needs a processor for first.
+fn beside_the_title() -> bool {
+    xiaohu_core::switch::on_either("XIAOHU_ALLOC_PACE", "VICTORY_ALLOC_PACE")
+}
+
 fn worker_loop() {
     #[cfg(windows)]
-    {
+    if !beside_the_title() {
         use windows_sys::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };

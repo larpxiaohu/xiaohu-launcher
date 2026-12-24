@@ -303,6 +303,39 @@ fn apply_process_power_throttling(control_mask: u32) -> bool {
     }
 }
 
+/// The bits Windows holds for this process now (`ControlMask`); `None` where
+/// it does not tell.
+fn process_power_control_mask() -> Option<u32> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, ProcessPowerThrottling,
+    };
+    let mut state = process_power_throttling_state(0);
+    // SAFETY: plain query of our own process; `state` outlives the call.
+    let read = unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw mut state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    };
+    read.then_some(state.ControlMask)
+}
+
+/// Asks for exact timers and, with `speed`, full processor speed. Windows
+/// takes each call as the whole state (a bit left out goes back to "the
+/// system decides"), so both go in one call. Windows 10 does not know the
+/// timer bit and refuses a call that carries it: then speed alone. Returns the
+/// bits taken.
+fn ask_process_power(speed: bool, mut apply: impl FnMut(u32) -> bool) -> u32 {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMER,
+    };
+    let asks: &[u32] = if speed { &[SPEED | TIMER, SPEED, TIMER] } else { &[TIMER] };
+    asks.iter().copied().find(|&mask| apply(mask)).unwrap_or(0)
+}
+
 fn apply_current_thread_ecoqos_opt_out() -> bool {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadInformation, ThreadPowerThrottling,
@@ -329,6 +362,16 @@ pub fn disable_current_thread_ecoqos() -> bool {
     apply_current_thread_ecoqos_opt_out()
 }
 
+/// Asks Windows for the processor's full speed for this process, unless
+/// `XIAOHU_NO_ECOQOS=0`: for a preparation of shaders, which has no window and
+/// runs below normal priority. Windows may slow such a process down or keep it
+/// on the efficiency cores. Its priority stays as it is, so other programs still
+/// go first. Returns whether it was applied.
+pub fn use_full_speed() -> bool {
+    use windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    no_ecoqos_enabled() && apply_process_power_throttling(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+}
+
 /// Gives the process the console's millisecond timers and, unless
 /// `XIAOHU_NO_ECOQOS=0`, opts it out of Windows background execution-speed
 /// throttling (EcoQoS). Titles pace themselves with short waits (the title's
@@ -343,13 +386,20 @@ pub fn use_console_timers() {
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
         PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     };
-    // Call separately from EXECUTION_SPEED: Windows 10 does not recognize
-    // IGNORE_TIMER_RESOLUTION, so combining both flags in one call fails.
-    let _ = apply_process_power_throttling(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
-    if no_ecoqos_enabled() {
-        let applied = apply_process_power_throttling(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+    let speed = no_ecoqos_enabled();
+    let taken = ask_process_power(speed, apply_process_power_throttling);
+    // What Windows says it holds, not what was asked for.
+    let held = process_power_control_mask();
+    let in_force = held.unwrap_or(taken);
+    tracing::info!(
+        exact_timers = in_force & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION != 0,
+        full_speed = in_force & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0,
+        read_back = held.is_some(),
+        "power throttling: what Windows holds for a covered or minimised window"
+    );
+    if speed {
         let _ = apply_current_thread_ecoqos_opt_out();
-        if applied {
+        if taken & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0 {
             tracing::info!("power throttling: Windows EcoQoS opt-out active (XIAOHU_NO_ECOQOS=1)");
         } else {
             tracing::info!(
@@ -402,6 +452,28 @@ mod tests {
         assert_eq!(thread.Version, THREAD_POWER_THROTTLING_CURRENT_VERSION);
         assert_eq!(thread.ControlMask, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
         assert_eq!(thread.StateMask, 0);
+    }
+
+    #[test]
+    fn speed_and_timers_are_asked_for_in_one_call_and_singly_only_where_refused() {
+        const SPEED: u32 = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        const TIMER: u32 = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        let ask = |speed: bool, knows: u32| {
+            let mut asked = Vec::new();
+            let taken = ask_process_power(speed, |mask| {
+                asked.push(mask);
+                mask & !knows == 0
+            });
+            (taken, asked)
+        };
+        // Windows 11: one call, nothing after it that would undo it.
+        assert_eq!(ask(true, SPEED | TIMER), (SPEED | TIMER, vec![SPEED | TIMER]));
+        // Windows 10 knows no timer bit.
+        assert_eq!(ask(true, SPEED), (SPEED, vec![SPEED | TIMER, SPEED]));
+        assert_eq!(ask(true, 0), (0, vec![SPEED | TIMER, SPEED, TIMER]));
+        // `XIAOHU_NO_ECOQOS=0`: the timers only.
+        assert_eq!(ask(false, SPEED | TIMER), (TIMER, vec![TIMER]));
+        assert_eq!(ask(false, SPEED), (0, vec![TIMER]));
     }
 
     #[test]
@@ -480,6 +552,12 @@ mod tests {
         assert_ne!(clear(), 0);
         use_console_timers();
         assert_eq!(clear(), ES_CONTINUOUS, "timer setup left a sleep inhibitor active");
+        // What Windows holds now is all of what it takes when asked again.
+        let held = process_power_control_mask();
+        let taken = ask_process_power(no_ecoqos_enabled(), apply_process_power_throttling);
+        if let Some(held) = held {
+            assert_eq!(held, taken, "a later power call wiped out an earlier one");
+        }
     }
 
     #[test]

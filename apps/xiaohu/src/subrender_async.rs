@@ -167,6 +167,8 @@ fn give(free: &AtomicU32, bit: u32, width: u32) {
 fn fatal(what: std::fmt::Arguments<'_>) -> ! {
     log::say(true, format_args!("async compute: {what}; the process stops (XIAOHU_TITLE_ASYNC_COMPUTE=1 off runs without it)"));
     eprintln!("victory: async compute: {what}; stopping (unset XIAOHU_TITLE_ASYNC_COMPUTE to run without it)");
+    // A warning is left to the log's own thread, which ends with the process.
+    xiaohu_core::logging::flush_on_termination();
     std::process::abort()
 }
 
@@ -705,9 +707,12 @@ mod tests {
         let hash = blake3::hash(&file).to_hex();
         let Some(s) = xiaohu_game::hooks::hooks(hash.as_str()).and_then(|h| h.subrender) else { return };
         let a = s.async_slots.expect("the async places");
-        let image = mapped(&file);
+        let image = crate::hook_bytes::mapped(&file);
+        // As the hooks find it: the loader has been over the code.
+        let mut loaded = image.clone();
+        crate::hook_bytes::rewrite_loads(&file, &mut loaded);
         let base = image.as_ptr() as usize;
-        assert_eq!(a.mismatched(|rva, len| image.get(rva..rva + len).map(<[u8]>::to_vec)), Vec::<String>::new());
+        assert_eq!(a.mismatched(|rva, len| loaded.get(rva..rva + len).map(<[u8]>::to_vec)), Vec::<String>::new());
         // The search reads no `room`.
         let mut all: Vec<xiaohu_loader::Moved> = s
             .tables
@@ -720,45 +725,5 @@ mod tests {
             Ok((sites, ..)) => eprintln!("{} places as the table has them; {} ranges, {} references as counted", a.sites().len(), all.len(), sites.len()),
             Err(e) => panic!("{e}"),
         }
-    }
-
-    /// `file` laid out as the loader maps it, its 64-bit pointers aimed at
-    /// the buffer.
-    fn mapped(file: &[u8]) -> Vec<u8> {
-        let u16_at = |at: usize| u16::from_le_bytes([file[at], file[at + 1]]) as usize;
-        let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
-        let pe = u32_at(0x3C);
-        let optional = pe + 24;
-        let mut image = vec![0u8; u32_at(optional + 56)];
-        let headers = u32_at(optional + 60);
-        image[..headers].copy_from_slice(&file[..headers]);
-        let first = optional + u16_at(pe + 20);
-        for s in 0..u16_at(pe + 6) {
-            let at = first + 40 * s;
-            let (va, raw) = (u32_at(at + 12), u32_at(at + 20));
-            let len = u32_at(at + 16).min(file.len() - raw).min(image.len() - va);
-            image[va..va + len].copy_from_slice(&file[raw..raw + len]);
-        }
-        let preferred = u64::from_le_bytes(file[optional + 24..optional + 32].try_into().unwrap());
-        let delta = (image.as_ptr() as u64).wrapping_sub(preferred);
-        let (relocations, size) = (u32_at(optional + 112 + 8 * 5), u32_at(optional + 112 + 8 * 5 + 4));
-        let mut at = relocations;
-        while at + 8 <= relocations + size {
-            let page = u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize;
-            let block = u32::from_le_bytes(image[at + 4..at + 8].try_into().unwrap()) as usize;
-            if block < 8 {
-                break;
-            }
-            for e in (at + 8..at + block).step_by(2) {
-                let entry = u16::from_le_bytes([image[e], image[e + 1]]) as usize;
-                if entry >> 12 == 10 {
-                    let p = page + (entry & 0xFFF);
-                    let value = u64::from_le_bytes(image[p..p + 8].try_into().unwrap()).wrapping_add(delta);
-                    image[p..p + 8].copy_from_slice(&value.to_le_bytes());
-                }
-            }
-            at += block;
-        }
-        image
     }
 }

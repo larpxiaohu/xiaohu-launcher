@@ -22,6 +22,8 @@ const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const TLS64_ADDRESS_OF_INDEX: usize = 16;
 /// `mov r64, gs:[0x58]` is `65 REX 8B ModRM 25 58 00 00 00`.
 const LOAD_LEN: usize = 9;
+/// What follows the call written over such a load: a four-byte `nop`.
+const CALL_FILL: [u8; 4] = [0x0F, 0x1F, 0x40, 0x00];
 const THUNK_SIZE: usize = 32;
 
 /// The TLS index the OS gave the title's image (`u32::MAX`: none yet).
@@ -109,6 +111,60 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     Ok(patched)
 }
 
+/// The register that `code` begins to load the thread's TLS array into, if it
+/// begins with `mov r64, gs:[0x58]`: what [`patch`] rewrites.
+fn array_load(code: &[u8]) -> Option<usize> {
+    let c = code.first_chunk::<LOAD_LEN>()?;
+    // shortcut: a byte match, not a decode. In the title all
+    // 53,246 hits are instruction starts and none is missed (checked
+    // against a full disassembly); decode .text if a title shows one.
+    if c[0] != 0x65
+        || !matches!(c[1], 0x48 | 0x4C)
+        || c[2] != 0x8B
+        || c[3] & 0xC7 != 0x04
+        || c[4..] != [0x25, 0x58, 0, 0, 0]
+    {
+        return None;
+    }
+    let reg = usize::from((c[3] >> 3) & 7) | if c[1] & 4 != 0 { 8 } else { 0 };
+    (reg != 4).then_some(reg)
+}
+
+/// Whether `found`, code of the mapped title, is the title file's `retail` as
+/// [`load`](crate::load) leaves it: the same bytes, except that each load of
+/// the thread's TLS array may already be the call [`patch`] puts in its place.
+/// For the check a hook makes before it writes: compared with the file's bytes
+/// alone, a hook whose code holds such a load refuses to start.
+pub fn title_code_matches(found: &[u8], retail: &[u8]) -> bool {
+    if found.len() != retail.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < retail.len() {
+        if array_load(&retail[i..]).is_none() {
+            if found[i] != retail[i] {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        let (was, is) = (&retail[i..i + LOAD_LEN], &found[i..i + LOAD_LEN]);
+        if is != was && (is[0] != 0xE8 || is[5..] != CALL_FILL) {
+            return false;
+        }
+        i += LOAD_LEN;
+    }
+    true
+}
+
+/// `code`, whole sections of the title file, as [`load`](crate::load) leaves
+/// it in the running game (the calls' distances aside): for tests of the
+/// tables that name title code. Returns the loads rewritten.
+#[doc(hidden)]
+pub fn rewrite_as_loaded(code: &mut [u8]) -> usize {
+    patch(code, 0, code.len()).expect("the thunks follow the code")
+}
+
 /// Rewrites each `mov r64, gs:[0x58]` in `code` (at address `at`) as
 /// `call thunks[r]; nop4`. `thunks` must be within 2 GiB of `code`; if a
 /// thunk is out of `rel32` reach, bails before writing that site's bytes
@@ -117,26 +173,14 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> Result<usize> {
     let mut count = 0;
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
-        let c = &code[i..i + LOAD_LEN];
-        let rex = c[1];
-        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
-        // shortcut: a byte match, not a decode. In the title all
-        // 53,246 hits are instruction starts and none is missed (checked
-        // against a full disassembly); decode .text if a title shows one.
-        if c[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
-            && c[2] == 0x8B
-            && c[3] & 0xC7 == 0x04
-            && c[4..] == [0x25, 0x58, 0, 0, 0]
-            && reg != 4
-        {
+        if let Some(reg) = array_load(&code[i..]) {
             let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
             let Ok(rel) = i32::try_from(rel) else {
                 bail!("TLS thunk out of rel32 reach");
             };
             code[i] = 0xE8;
             code[i + 1..i + 5].copy_from_slice(&rel.to_le_bytes());
-            code[i + 5..i + 9].copy_from_slice(&[0x0F, 0x1F, 0x40, 0x00]);
+            code[i + 5..i + 9].copy_from_slice(&CALL_FILL);
             count += 1;
             i += LOAD_LEN;
         } else {
@@ -278,5 +322,27 @@ mod tests {
         let err = patch(&mut code, at, thunks).unwrap_err();
         assert!(err.to_string().contains("rel32"), "{err}");
         assert_eq!(code, before, "code must be untouched on bail");
+    }
+
+    #[test]
+    fn a_hooks_check_knows_the_loaders_own_rewrite_and_nothing_else() {
+        // push rsi; mov rdx, gs:[0x58]; cmovne r8, rax
+        let retail = [0x56, 0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0, 0, 0, 0x4C, 0x0F, 0x45, 0xC0];
+        assert!(title_code_matches(&retail, &retail));
+        let mut loaded = retail;
+        assert_eq!(rewrite_as_loaded(&mut loaded), 1);
+        assert_ne!(loaded, retail);
+        assert!(title_code_matches(&loaded, &retail));
+        assert!(!title_code_matches(&retail, &loaded), "the table holds the file's bytes");
+        assert!(!title_code_matches(&loaded[..13], &retail));
+        // Any byte but the call's distance.
+        for i in (0..retail.len()).filter(|i| !(2..6).contains(i)) {
+            let mut other = loaded;
+            other[i] ^= 1;
+            assert!(!title_code_matches(&other, &retail), "byte {i}");
+        }
+        assert_eq!(array_load(&[0x65, 0x4C, 0x8B, 0x04, 0x25, 0x58, 0, 0, 0]), Some(8));
+        assert_eq!(array_load(&[0x65, 0x48, 0x8B, 0x24, 0x25, 0x58, 0, 0, 0]), None, "the stack pointer");
+        assert_eq!(array_load(&LOAD[..8]), None);
     }
 }

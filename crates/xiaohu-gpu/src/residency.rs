@@ -13,7 +13,9 @@
 //!
 //! - [`Priority::Critical`] (`D3D12_RESIDENCY_PRIORITY_HIGH`, `0xA001_0000`):
 //!   committed render targets, depth-stencil textures and depth twins, frame
-//!   generation and sharpening surfaces, and card-local buffer heaps (`heaps::Kind::Card`).
+//!   generation and sharpening surfaces, the history of the calmer reflections,
+//!   and card-local buffer heaps (`heaps::Kind::Card`: copies of title memory
+//!   and ray tracing structures alike; a structure made alone as well).
 //! - [`Priority::Elevated`] (`0x9000_0000`, midpoint between `NORMAL` and `HIGH`):
 //!   committed unordered-access textures, shader-writable card buffers, and
 //!   CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV) allocations.

@@ -2426,7 +2426,9 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = xiaohu_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = xiaohu_hle::cardzones::title_records(names.map(|n| n.0));
+    let deferred = xiaohu_gpu::list::phase_begins(id);
     let result = original(phase);
+    xiaohu_gpu::list::phase_ends(deferred);
     xiaohu_hle::cardzones::title_records(before);
     result
 }
@@ -2434,13 +2436,15 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// In a build that is a profiler's client or when `XIAOHU_CARD_TIMES=1` sums
 /// GPU time by render phase: detours the title's call of a render phase in
 /// the image at `base`, if it is a build we have it for, so the zones of
-/// the card's time are grouped by the phase whose work they are. Call
+/// the card's time are grouped by the phase whose work they are. Also when
+/// `XIAOHU_THIN_LISTS` names phases, whose lists our threads translate. Call
 /// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !xiaohu_hle::cardzones::on() {
+    if !xiaohu_hle::cardzones::on() && !xiaohu_gpu::list::deferred_by_phase() {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and no list is \
+                           translated later by phase (XIAOHU_THIN_LISTS=lighting)";
     let Some(phases) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
@@ -3825,6 +3829,9 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
                 return false;
             }
         }
+    }
+    if let Some(sizes) = hooks.and_then(|h| h.bvh_sizes) {
+        crate::structure_room::install(&sizes, hooks.and_then(|h| h.bvh_alloc_fail), base);
     }
     true
 }

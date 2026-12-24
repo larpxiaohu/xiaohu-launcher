@@ -24,7 +24,7 @@
 //! path detection are ported from Darner contributors (GPL-3.0-or-later),
 //! with exit-time trigger release and USB report length safety.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -592,21 +592,131 @@ pub(super) fn trace_rumble(low: f32, high: f32, lt: f32, rt: f32) {
     trace::rumble(low, high, lt, rt);
 }
 
-/// Optional DualSense lightbar override via `VICTORY_DUALSENSE_LIGHTBAR`,
-/// `VICTORY_DS5_LIGHTBAR`, or `XIAOHU_DS_LIGHTBAR`
-/// (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`).
+/// What a PlayStation pad's light bar shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Light {
+    /// The pad's own colour: nothing is sent.
+    Own,
+    /// The colour the title asks for, the pad's own until it asks.
+    Game,
+    /// One colour; black is off.
+    Fixed([u8; 3]),
+}
+
+/// The blue a pad shows by itself, sent when it is to have its own colour back.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
-    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
-        let raw = first_env(&[
+const OWN_BLUE: [u8; 3] = [0x00, 0x00, 0x40];
+
+/// [`Light`] of a value of `XIAOHU_DS_LIGHTBAR`: `off`, `game`, a colour by name or
+/// `RRGGBB` (`#RRGGBB`); `None` for anything else.
+fn parse_light(raw: &str) -> Option<Light> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "own" | "default" => Some(Light::Own),
+        "game" => Some(Light::Game),
+        "off" | "0" | "none" => Some(Light::Fixed([0; 3])),
+        other => parse_lightbar_color(other).map(Light::Fixed),
+    }
+}
+
+/// What `XIAOHU_DS_LIGHTBAR` (`VICTORY_DS_LIGHTBAR`, `VICTORY_DUALSENSE_LIGHTBAR`,
+/// `VICTORY_DS5_LIGHTBAR`) says.
+fn configured_light() -> Light {
+    static LIGHT: std::sync::LazyLock<Light> = std::sync::LazyLock::new(|| {
+        first_env(&[
             "XIAOHU_DS_LIGHTBAR",
             "VICTORY_DS_LIGHTBAR",
             "VICTORY_DUALSENSE_LIGHTBAR",
             "VICTORY_DS5_LIGHTBAR",
-        ])?;
-        parse_lightbar_color(&raw)
+        ])
+        .and_then(|raw| parse_light(&raw))
+        .unwrap_or(Light::Own)
     });
-    *LIGHTBAR
+    *LIGHT
+}
+
+/// A colour in an atomic: [`COLOUR`] and `RRGGBB`.
+const COLOUR: u32 = 1 << 24;
+const CHOSE_OWN: u32 = 2 << 24;
+const CHOSE_GAME: u32 = 3 << 24;
+
+const fn packed_colour([r, g, b]: [u8; 3]) -> u32 {
+    COLOUR | (r as u32) << 16 | (g as u32) << 8 | b as u32
+}
+
+fn colour_of(packed: u32) -> [u8; 3] {
+    let [_, r, g, b] = packed.to_be_bytes();
+    [r, g, b]
+}
+
+/// The settings menu's choice, which goes over the variable; 0 before it has one.
+static LIGHT_CHOSEN: AtomicU32 = AtomicU32::new(0);
+/// The colour the title asked for last; 0 when it asked for none or gave it back.
+static LIGHT_OF_TITLE: AtomicU32 = AtomicU32::new(0);
+
+fn light() -> Light {
+    match LIGHT_CHOSEN.load(Ordering::Relaxed) {
+        0 => configured_light(),
+        CHOSE_OWN => Light::Own,
+        CHOSE_GAME => Light::Game,
+        colour => Light::Fixed(colour_of(colour)),
+    }
+}
+
+/// Puts a choice of the settings menu in effect ([`parse_light`]'s words).
+pub(super) fn ask_light(choice: &str) {
+    let Some(light) = parse_light(choice) else {
+        return;
+    };
+    let packed = match light {
+        Light::Own => CHOSE_OWN,
+        Light::Game => CHOSE_GAME,
+        Light::Fixed(colour) => packed_colour(colour),
+    };
+    LIGHT_CHOSEN.store(packed, Ordering::Relaxed);
+    // The title's colours are read where its trigger effects are. Before the
+    // title is mapped this does nothing, and the runner asks again.
+    #[cfg(windows)]
+    if light == Light::Game {
+        install_hook();
+    }
+}
+
+/// Notes a light bar effect the title applied: kind 1 holds the colour, kind 2
+/// gives the bar back to the pad.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn note_title_light(kind: i32, raw: &[u8; 16]) {
+    match kind {
+        1 => LIGHT_OF_TITLE.store(packed_colour([raw[0], raw[1], raw[2]]), Ordering::Relaxed),
+        2 => LIGHT_OF_TITLE.store(0, Ordering::Relaxed),
+        _ => {}
+    }
+}
+
+/// The colour a pad's light bar is to have, `None` for its own.
+fn light_wanted(light: Light, title: u32) -> Option<[u8; 3]> {
+    match light {
+        Light::Own => None,
+        Light::Game => (title != 0).then(|| colour_of(title)),
+        Light::Fixed(colour) => Some(colour),
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn light_wanted_now() -> Option<[u8; 3]> {
+    light_wanted(light(), LIGHT_OF_TITLE.load(Ordering::Relaxed))
+}
+
+/// The colour to send now, `sent` being the last one this connection was sent:
+/// none while the pad shows what it should.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn light_to_send(wanted: Option<[u8; 3]>, sent: Option<[u8; 3]>) -> Option<[u8; 3]> {
+    // Its own colour is sent only to a pad that was given another.
+    let colour = match (wanted, sent) {
+        (None, None) => return None,
+        (None, Some(_)) => OWN_BLUE,
+        (Some(colour), _) => colour,
+    };
+    (sent != Some(colour)).then_some(colour)
 }
 
 /// How `VICTORY_DUALSENSE_ICONS` (`VICTORY_DS5_ICONS`) selects PlayStation
@@ -647,6 +757,11 @@ pub(super) fn icons_selected_from_env() -> bool {
 
 fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
+    for (name, colour) in [("blue", [0x00, 0x00, 0xFF]), ("green", [0x00, 0xFF, 0x00]), ("purple", [0x80, 0x00, 0xFF])] {
+        if s.eq_ignore_ascii_case(name) {
+            return Some(colour);
+        }
+    }
     if s.eq_ignore_ascii_case("red") {
         return Some(title_presets::LIGHTBAR_RED);
     }
@@ -1404,10 +1519,45 @@ pub(super) fn triggers_at(now_ms: u64) -> Triggers {
     if !enabled() || STOPPING.load(Ordering::Acquire) {
         return Triggers::default();
     }
-    ENGINE
+    let wanted = ENGINE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .evaluate(now_ms)
+        .evaluate(now_ms);
+    // The fixed test and demo effects are what they are.
+    if !matches!(configured_trigger_mode(), TriggerMode::Active | TriggerMode::Classic) {
+        return wanted;
+    }
+    let percent = super::feel::trigger_strength();
+    Triggers {
+        left: at_strength(wanted.left, percent),
+        right: at_strength(wanted.right, percent),
+    }
+}
+
+/// An effect with its forces at `percent`. A zone with a force keeps one: at
+/// the least the lightest (1 of 8), at the most the pad's own most.
+fn at_strength(mut effect: Trigger, percent: u32) -> Trigger {
+    if percent == 100 {
+        return effect;
+    }
+    // A force of 1 to 8 is written as 0 to 7.
+    let scaled = |written: u32| (((written + 1) * percent + 50) / 100).clamp(1, 8) - 1;
+    match effect[0] {
+        0x21 | 0x26 => {
+            let zones = u16::from_le_bytes([effect[1], effect[2]]);
+            let forces = u32::from_le_bytes([effect[3], effect[4], effect[5], effect[6]]);
+            let mut out = 0u32;
+            for zone in 0..10 {
+                if zones & (1 << zone) != 0 {
+                    out |= scaled((forces >> (3 * zone)) & 7) << (3 * zone);
+                }
+            }
+            effect[3..7].copy_from_slice(&out.to_le_bytes());
+        }
+        0x25 => effect[3] = scaled(u32::from(effect[3] & 7)) as u8,
+        _ => {}
+    }
+    effect
 }
 
 /// Pure single-step transition helper: emits `effect_off()` (`0x05`) when an
@@ -1553,8 +1703,10 @@ const IMAGE_MAX: usize = 0xb06c200;
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
 /// it builds and then runs the original. Only when `VICTORY_DUALSENSE_TRIGGERS`
-/// (`VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`) is enabled, and only when the
-/// slot still holds the expected function.
+/// (`VICTORY_DS5_TRIGGERS` / `XIAOHU_DS_TRIGGERS`) is enabled or the light bar
+/// is to have the title's colours, and only when the slot still holds the
+/// expected function. Asked for again, it is placed if it was not yet: the
+/// slot is one pointer, and the original stays what it runs.
 #[cfg(windows)]
 pub(super) fn install_hook() {
     use windows_sys::Win32::System::Memory::{
@@ -1562,12 +1714,13 @@ pub(super) fn install_hook() {
         VirtualProtect, VirtualQuery,
     };
 
-    static INSTALLED: AtomicBool = AtomicBool::new(false);
-    if INSTALLED.swap(true, Ordering::AcqRel) {
+    static INSTALLED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut installed = INSTALLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *installed {
         return;
     }
     let mode = configured_trigger_mode();
-    if mode == TriggerMode::Off && !trace_enabled() {
+    if mode == TriggerMode::Off && !trace_enabled() && light() != Light::Game {
         return;
     }
     host::register_exit_cleanup();
@@ -1609,6 +1762,7 @@ pub(super) fn install_hook() {
     // SAFETY: writable now, and the original is stored before it is replaced.
     ORIGINAL.store(original, Ordering::Release);
     unsafe { std::ptr::write_volatile(slot, apply_hook as *const () as usize) };
+    *installed = true;
     // SAFETY: restore the page's protection.
     unsafe {
         VirtualProtect(
@@ -1648,8 +1802,9 @@ unsafe extern "system" fn apply_hook(
 }
 
 /// Reads the effect objects the title built and forwards actual adaptive-trigger
-/// targets (`target == 2` L2, `target == 3` R2) to the trigger state machine.
-/// Rumble motors (`0`, `1`) and light bar (`4`) are ignored here.
+/// targets (`target == 2` L2, `target == 3` R2) to the trigger state machine,
+/// and notes the light bar's colour (`4`). Rumble motors (`0`, `1`) are
+/// ignored here.
 /// The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
@@ -1706,8 +1861,10 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         if do_trace {
             traced.push((target, ty, raw_bytes));
         }
-        if matches!(target, 2 | 3) {
-            trigger_updates.push((target, ty, raw_bytes));
+        match target {
+            2 | 3 => trigger_updates.push((target, ty, raw_bytes)),
+            4 => note_title_light(ty, &raw_bytes),
+            _ => {}
         }
     }
     if do_trace {
@@ -1980,7 +2137,8 @@ pub(super) fn rumble_report_with_lightbar(
         }
     };
     // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: the motors only (not the light bar).
+    // that carry an effect. DualShock 4: the motors, plus the light bar when it
+    // is given a colour.
     r[common] = match pad {
         Sony::DualSense => 0x03,
         Sony::DualShock4 => 0x01,
@@ -2011,6 +2169,12 @@ pub(super) fn rumble_report_with_lightbar(
             r[common + 45] = green;
             r[common + 46] = blue;
         }
+    }
+    if pad == Sony::DualShock4
+        && let Some(colour) = lightbar
+    {
+        r[common] |= 0x02;
+        r[motors + 2..motors + 5].copy_from_slice(&colour);
     }
     if bluetooth {
         let crc = crc32(&[&[0xA2], &r[..74]]);
@@ -2196,7 +2360,7 @@ mod host {
 
     use super::{
         BT_RELEASE_RETRIES, DONGLE, PadState, PadTriggerDriver, SONY, STOPPING, Sony, Triggers,
-        clear_triggers_for_exit, configured_lightbar, dongle_empty, effect_off, enabled,
+        clear_triggers_for_exit, dongle_empty, effect_off, enabled, light_to_send, light_wanted_now,
         full_press_short_of_end, mac, motors_after, output_rests, parse, rest_from,
         rumble_report_with_lightbar, serial_mac, trace, trigger_clock_ms, triggers,
     };
@@ -2762,12 +2926,8 @@ mod host {
         let mut failed_stops = 0;
         let ds_triggers_on = kind == Sony::DualSense && enabled();
         let mut driver = PadTriggerDriver::new(ds_triggers_on, bluetooth);
-        let lightbar = if kind == Sony::DualSense {
-            configured_lightbar()
-        } else {
-            None
-        };
-        let mut sent_lightbar = false;
+        // The colour this connection's light bar was sent last.
+        let mut sent_light = None;
         let mut write_failed = false;
         // When the last write that held the reading up ended.
         let mut rest_ms = None;
@@ -2781,7 +2941,8 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let need_lightbar = lightbar.is_some() && !sent_lightbar;
+            let new_light = light_to_send(light_wanted_now(), sent_light);
+            let need_lightbar = new_light.is_some();
             let rumble_changed = sent != Some(wanted);
             let need_output_check = !fast || ds_triggers_on || rumble_changed || need_lightbar;
             if need_output_check {
@@ -2804,13 +2965,13 @@ mod host {
                         wanted.0,
                         wanted.1,
                         outgoing_triggers,
-                        lightbar,
+                        new_light.or(sent_light),
                     );
                     let ok = write(handle, wrote, &report);
                     rest_ms = rest_from(ok, now_ms, trigger_clock_ms());
                     sent = motors_after(ok, wanted, &mut failed_stops);
                     if ok {
-                        sent_lightbar = true;
+                        sent_light = new_light.or(sent_light);
                     } else if !write_failed && !STOPPING.load(Ordering::Acquire) {
                         write_failed = true;
                         tracing::info!(
@@ -2922,7 +3083,7 @@ mod host {
                     if kind == Sony::DualSense {
                         full_press_short_of_end(&mut state);
                     }
-                    if super::super::bindings::enabled() {
+                    if super::super::bindings::reads_extra() {
                         state.buttons |= super::extra_buttons_from_report(kind, report, bluetooth);
                     }
                     Some(state)
@@ -4050,6 +4211,80 @@ mod tests {
     }
 
     #[test]
+    fn the_light_bar_reads_off_the_game_and_colours() {
+        assert_eq!(parse_light("off"), Some(Light::Fixed([0; 3])));
+        assert_eq!(parse_light("Game"), Some(Light::Game));
+        assert_eq!(parse_light(" "), Some(Light::Own));
+        assert_eq!(parse_light("#FF0080"), Some(Light::Fixed([0xFF, 0x00, 0x80])));
+        assert_eq!(parse_light("red"), Some(Light::Fixed([0xFF, 0x00, 0x00])));
+        assert_eq!(parse_light("nonsense"), None);
+        for colour in [[0, 0, 0], [0xF3, 0x30, 0xD9], [0xFF; 3]] {
+            assert_eq!(colour_of(packed_colour(colour)), colour);
+            assert!(![0, CHOSE_OWN, CHOSE_GAME].contains(&packed_colour(colour)));
+        }
+    }
+
+    #[test]
+    fn the_light_bar_is_sent_a_colour_once_and_its_own_back() {
+        let red = Some([0xFF, 0x00, 0x00]);
+        let title = packed_colour([1, 2, 3]);
+        assert_eq!(light_wanted(Light::Own, title), None);
+        assert_eq!(light_wanted(Light::Game, 0), None, "the title has asked for nothing");
+        assert_eq!(light_wanted(Light::Game, title), Some([1, 2, 3]));
+        assert_eq!(light_wanted(Light::Fixed([0; 3]), title), Some([0; 3]));
+
+        assert_eq!(light_to_send(None, None), None, "a pad nobody chose for is left alone");
+        assert_eq!(light_to_send(red, None), red);
+        assert_eq!(light_to_send(red, red), None);
+        assert_eq!(light_to_send(Some([0; 3]), red), Some([0; 3]));
+        assert_eq!(light_to_send(None, red), Some(OWN_BLUE));
+        assert_eq!(light_to_send(None, Some(OWN_BLUE)), None);
+    }
+
+    /// Flag 0x02 and the three bytes after the motors, over both transports; the
+    /// report without a colour stays as it was.
+    #[test]
+    fn a_dualshock_4_takes_a_colour_beside_its_motors() {
+        let report = |bluetooth, colour| {
+            rumble_report_with_lightbar(
+                Sony::DualShock4,
+                bluetooth,
+                if bluetooth { 547 } else { 32 },
+                0x1200,
+                0x3400,
+                Triggers::default(),
+                colour,
+            )
+        };
+        let usb = report(false, Some([7, 8, 9]));
+        assert_eq!((usb[0], usb[1]), (0x05, 0x03));
+        assert_eq!(&usb[4..9], &[0x34, 0x12, 7, 8, 9]);
+        let bluetooth = report(true, Some([7, 8, 9]));
+        assert_eq!((bluetooth[0], bluetooth[3]), (0x11, 0x03));
+        assert_eq!(&bluetooth[6..11], &[0x34, 0x12, 7, 8, 9]);
+        let plain = report(false, None);
+        assert_eq!(plain[1], 0x01);
+        assert_eq!(&plain[6..9], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn the_resistance_scales_and_never_leaves_its_range() {
+        let effect = encode_multi_position(0x21, [0, 1, 2, 4, 6, 8, 0, 3, 5, 7], 0);
+        assert_eq!(at_strength(effect, 100), effect);
+        assert_eq!(at_strength(effect, 50), encode_multi_position(0x21, [0, 1, 1, 2, 3, 4, 0, 2, 3, 4], 0));
+        assert_eq!(at_strength(effect, 150), encode_multi_position(0x21, [0, 2, 3, 6, 8, 8, 0, 5, 8, 8], 0));
+        let buzz = encode_multi_position(0x26, [4; 10], 28);
+        assert_eq!(at_strength(buzz, 50), encode_multi_position(0x26, [2; 10], 28), "the frequency stays");
+        let mut weapon = [0u8; 11];
+        weapon[0] = 0x25;
+        weapon[3] = 5;
+        assert_eq!(at_strength(weapon, 50)[3], 2);
+        for still in [[0u8; 11], effect_off()] {
+            assert_eq!(at_strength(still, 150), still);
+        }
+    }
+
+    #[test]
     fn sony_pads_are_known_by_vendor_and_product() {
         assert_eq!(Sony::of(0x054C, 0x0CE6), Some(Sony::DualSense));
         assert_eq!(Sony::of(0x054C, 0x0DF2), Some(Sony::DualSense));
@@ -4130,6 +4365,7 @@ mod tests {
     /// more than one byte is not cut in two, and no sign is read as a digit.
     #[test]
     fn lightbar_color_parser_takes_six_hex_digits_only() {
+        assert_eq!(parse_lightbar_color(" Green "), Some([0x00, 0xFF, 0x00]));
         assert_eq!(parse_lightbar_color("0a1B2c"), Some([0x0A, 0x1B, 0x2C]));
         for other in [
             "€€",

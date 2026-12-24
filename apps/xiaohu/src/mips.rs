@@ -673,7 +673,7 @@ fn release_whole_in(
     }
     let counted = small_handles.remove(handle);
     cpu_read_handles.remove(handle);
-    layer::release(handle);
+    layer::given_back(handle);
     match counted {
         Some(bytes) if bytes != size => {
             warn(Warn::SmallCount, || format!("a small handle given back at {size:#x} bytes was counted at {bytes:#x}"));
@@ -699,7 +699,7 @@ fn release_in_place_in(handle: u64, cpu_read_handles: &TrackedHandles<()>) {
         return;
     }
     cpu_read_handles.remove(handle);
-    layer::release(handle);
+    layer::given_back(handle);
 }
 
 /// The in-place handle `handle` holds the levels from entry `first` on. The

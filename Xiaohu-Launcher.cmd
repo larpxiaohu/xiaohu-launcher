@@ -39,6 +39,14 @@ if defined BLOCKED (
   pause
   exit /b 1
 )
+rem Smart App Control (Windows 11) refuses programs without a signature Windows knows, and the hidden window would end
+rem without a word: said first, then tried all the same.
+reg query "HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy" /v VerifiedAndReputablePolicyState 2>nul | findstr /r /i /c:"REG_DWORD *0x1$" >nul && (
+  echo Smart App Control is on. It can stop this launcher and the game, because they have no signature Windows knows.
+  echo You find it in Windows Security, App and browser control, Smart App Control settings.
+  echo If nothing opens after this, that is the reason.
+  pause
+)
 rem Its own hidden PowerShell (minimized until it hides itself): this window closes at once, and a terminal it was
 rem typed in is never hidden.
 start "Xiaohu Launcher" /min %PSH% -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -STA -File "%PS1%"

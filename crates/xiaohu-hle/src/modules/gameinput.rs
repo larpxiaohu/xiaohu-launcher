@@ -28,7 +28,9 @@ use crate::HleModule;
 pub mod bindings;
 pub mod foxhound;
 pub(crate) mod fox_input;
+pub(crate) mod feel;
 mod generic;
+mod idle_pad;
 pub mod mouse;
 mod pedals;
 mod drop_pause;
@@ -306,6 +308,11 @@ pub(crate) fn install_console_ctrl_handler() {
     });
 }
 
+/// The light bar's choice in the settings menu, at the start and when it is changed.
+pub(crate) fn ask_light(choice: &str) {
+    playstation::ask_light(choice);
+}
+
 /// Whether DualSense adaptive triggers or `XIAOHU_TRIGGER_TRACE=1` are enabled.
 pub fn dualsense_triggers_or_trace_enabled() -> bool {
     playstation::enabled() || playstation::trace_enabled()
@@ -314,8 +321,10 @@ pub fn dualsense_triggers_or_trace_enabled() -> bool {
 /// Stops motors and cleanly releases any active DualSense adaptive-trigger
 /// effects on all open PlayStation HID pads (waiting briefly for `effect_off()`
 /// `0x05` reports to flush before exit or restart) and hard-zeroes Xbox impulse
-/// triggers when enabled.
+/// triggers when enabled. Every way the process ends comes through here, so Windows' keyboard shortcuts that
+/// [`super::front`] set aside are put back here too.
 pub fn stop_rumble() {
+    super::front::ends();
     crate::xbox_triggers::stop();
     playstation::stop_rumble_and_wait();
 }
@@ -1275,6 +1284,10 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Last polled host pad states, reused by on-demand `GetCurrentReading` refresh.
     last_pads: [Option<PadState>; PADS],
+    /// Keys the pads' buttons are bound to and held at the last poll
+    /// ([`bindings`]). The host's keyboard knows nothing of them, so the
+    /// on-demand refresh adds them; they are no use of the keyboard.
+    bound_keys: Vec<KeyState>,
     /// Timestamp (microseconds) of the last `FALLBACK` sample.
     last_fallback_us: u64,
 }
@@ -1291,6 +1304,15 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// Per pad, what the title asked for and what the host was told
+    /// ([`idle_pad`]); taken by the rumble thread alone.
+    motors: Mutex<[idle_pad::Motors; PADS]>,
+    /// Bitmask of the host slots whose pad had something pressed or held at
+    /// the last poll, before any remapping.
+    held_pads: AtomicU8,
+    /// The vibration's strength in per cent the host was told last: the levels
+    /// are set again when the player changes it.
+    rumble_percent: AtomicU32,
     /// Bitmask of currently connected host pad slots (`0..PADS`), for routing
     /// `FALLBACK` rumble in `VICTORY_ONE_PAD=1` mode without locking `source`.
     connected_pads: AtomicU8,
@@ -1359,6 +1381,9 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            motors: Mutex::default(),
+            held_pads: AtomicU8::new(0),
+            rumble_percent: AtomicU32::new(100),
             connected_pads: AtomicU8::new(0),
             one_pad,
             source: Mutex::new(source),
@@ -1371,6 +1396,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 last_pads: [None; PADS],
+                bound_keys: Vec::new(),
                 last_fallback_us: 0,
             }),
             returned: Condvar::new(),
@@ -1404,19 +1430,28 @@ impl Hub {
             xiaohu_tracy::thread_name("gameinput: rumble");
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(idle_pad::now(hub.held_pads.load(Ordering::Relaxed)));
             }
         });
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
-        for (slot, wanted) in self.rumble.iter().enumerate() {
+    /// time, the newest per pad, at the strength the player chose. The pads of
+    /// `idle` (a bit each) are kept still ([`idle_pad`]).
+    fn rumble(&self, idle: u8) {
+        self.rumble_at(feel::vibration(), idle);
+    }
+
+    fn rumble_at(&self, percent: u32, idle: u8) {
+        let changed = self.rumble_percent.swap(percent, Ordering::Relaxed) != percent;
+        let mut motors = lock(&self.motors);
+        for (slot, (wanted, motors)) in self.rumble.iter().zip(motors.iter_mut()).enumerate() {
             let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+            let call = (wanted & RUMBLE_SET != 0).then_some(((wanted >> 16) as u16, wanted as u16));
+            let again = motors.next(call, idle & (1 << slot) != 0).or_else(|| motors.running().filter(|_| changed));
+            if let Some((low, high)) = again {
+                (lock(&self.rumbler))(slot, feel::motor(low, percent), feel::motor(high, percent));
             }
         }
     }
@@ -1446,7 +1481,7 @@ impl Hub {
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             // `XIAOHU_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
-            let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
+            let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons) & !bindings::PRIVATE_BITS;
             let held_by_trainer = menu_share::exchange(all_buttons);
             if held_by_trainer != 0 {
                 for pad in pads.iter_mut().flatten() {
@@ -1459,6 +1494,9 @@ impl Hub {
             (pads, keys)
         };
         let (mut pads, mut keys) = (pads, keys);
+        let held = pads.iter().enumerate().filter(|(_, p)| p.is_some_and(|p| p.pressed())).fold(0u8, |all, (i, _)| all | 1 << i);
+        self.held_pads.store(held, Ordering::Relaxed);
+        let from_host = keys.len();
         let pad_menu_actions = if bindings::enabled() {
             // The pad's own buttons for the menu, and until the one that
             // closed it is let go.
@@ -1469,11 +1507,11 @@ impl Hub {
             }
             outcome.menu_actions
         } else {
-            if crate::settings::is_open() {
-                bindings::note_raw_held(&pads);
-            }
+            bindings::pass(&mut pads, crate::settings::is_open());
             0
         };
+        // `apply` adds only keys the keyboard does not hold itself.
+        let bound: Vec<u8> = keys[from_host..].iter().map(|k| k.virtual_key).collect();
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let mask = pads
@@ -1483,7 +1521,9 @@ impl Hub {
             .fold(0u8, |a, b| a | b);
         let before = self.connected_pads.swap(mask, Ordering::Relaxed);
         self.start_still(mask & !before);
-        let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys), pad_menu_actions));
+        let (mut pads, keys) = held_at_menu(menu_input(pads, perf_key(keys), pad_menu_actions));
+        // Our own menu has read the sticks as they are.
+        feel::shape(&mut pads);
         if playstation::enabled() || playstation::trace_enabled() {
             let (lt, rt) = pads
                 .iter()
@@ -1504,7 +1544,13 @@ impl Hub {
                 crate::settings::is_open() || xiaohu_gpu::pipeline::holding_input(),
             );
         }
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        // Those the menu and the window for a text have left.
+        let bound_keys = keys.iter().copied().filter(|k| bound.contains(&k.virtual_key)).collect();
+        let events = {
+            let mut state = self.state();
+            state.bound_keys = bound_keys;
+            state.poll(&self.devices, self.one_pad, pads, keys)
+        };
         stats::polled();
         self.deliver(events);
     }
@@ -1570,7 +1616,7 @@ impl State {
         let muted = blocked || text_entry::takes_input();
         if muted {
             mouse::clear_motion();
-        } else if !keys.is_empty() {
+        } else if keys.len() > self.bound_keys.len() {
             mouse::note_kbm_activity();
         }
         let any_pad = pads.iter().any(Option::is_some);
@@ -1636,12 +1682,13 @@ impl State {
     /// On-demand `FALLBACK` pad refresh on `GetCurrentReading`: drains freshly
     /// arrived raw mouse/keyboard state without touching XInput, rate-limited by
     /// `FRESH_FALLBACK_MIN_US` so duplicate reads in one frame never double-drain.
+    /// `sample_fb` gets the keys held by pad buttons ([`State::bound_keys`]).
     fn refresh_fallback_at(
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
         ts: u64,
-        sample_fb: impl FnOnce() -> PadState,
+        sample_fb: impl FnOnce(&[KeyState]) -> PadState,
     ) -> bool {
         if !self.slots[FALLBACK].connected
             || ts.saturating_sub(self.last_fallback_us) < FRESH_FALLBACK_MIN_US
@@ -1650,7 +1697,8 @@ impl State {
         }
         let capture =
             mouse::mnk_enabled() && (mouse::mouse_captured() || mouse::foreground_is_ours());
-        let fb = self.taps[FALLBACK].poll(sample_fb(), capture, ts);
+        let sampled = sample_fb(&self.bound_keys);
+        let fb = self.taps[FALLBACK].poll(sampled, capture, ts);
         let pad = if one_pad {
             self.last_pads.into_iter().flatten().fold(fb, merged)
         } else if let Some(slot) = self.takeover.slot() {
@@ -1975,6 +2023,26 @@ extern "system" fn timestamp(_: This) -> u64 {
     now()
 }
 
+/// The keys of an on-demand refresh: the keyboard's without those the closed
+/// menu still holds back, and the keys held by pad buttons (`bound`, which the
+/// last poll has cleared of the menu's).
+fn refresh_keys<'a>(
+    keys: &'a [KeyState],
+    bound: &[KeyState],
+    swallowed: impl Fn(u8) -> bool,
+) -> std::borrow::Cow<'a, [KeyState]> {
+    if bound.is_empty() && !keys.iter().any(|k| swallowed(k.virtual_key)) {
+        return keys.into();
+    }
+    let mut all: Vec<KeyState> = keys.iter().copied().filter(|k| !swallowed(k.virtual_key)).collect();
+    for key in bound {
+        if !all.iter().any(|k| k.virtual_key == key.virtual_key) {
+            all.push(*key);
+        }
+    }
+    all.into()
+}
+
 extern "system" fn current_reading(
     this: This,
     kind: u32,
@@ -1999,27 +2067,12 @@ extern "system" fn current_reading(
         && (device.is_null() || dev_idx == Some(FALLBACK))
     {
         let ts = now();
-        state.refresh_fallback_at(&hub.devices, hub.one_pad, ts, || {
+        state.refresh_fallback_at(&hub.devices, hub.one_pad, ts, |bound| {
+            let swallowed = crate::settings::is_swallowed_vk;
             if fast {
-                host::with_fallback_keys(|keys| {
-                    if keys
-                        .iter()
-                        .any(|k| crate::settings::is_swallowed_vk(k.virtual_key))
-                    {
-                        let filtered: Vec<KeyState> = keys
-                            .iter()
-                            .copied()
-                            .filter(|k| !crate::settings::is_swallowed_vk(k.virtual_key))
-                            .collect();
-                        fallback(&filtered)
-                    } else {
-                        fallback(keys)
-                    }
-                })
+                host::with_fallback_keys(|keys| fallback(&refresh_keys(keys, bound, swallowed)))
             } else {
-                let mut keys = host::keys();
-                keys.retain(|k| !crate::settings::is_swallowed_vk(k.virtual_key));
-                fallback(&keys)
+                fallback(&refresh_keys(&host::keys(), bound, swallowed))
             }
         });
     }
@@ -3524,6 +3577,7 @@ mod cpug_tests {
             pending: Vec::new(),
             running: Vec::new(),
             last_pads: [None; PADS],
+            bound_keys: Vec::new(),
             last_fallback_us: 0,
         };
         let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
@@ -3610,36 +3664,18 @@ mod cpug_tests {
             "VICTORY_XBOX_TRIGGER_RUMBLE",
             None,
         ));
-        assert!(!bindings::enabled());
-        assert!(!generic::enabled());
-        assert!(!crate::xbox_triggers::enabled());
-        assert!(!crate::xbox_triggers::owns_slot(0));
-
-        // 2. Populate aggressive bindings in the live table; with XIAOHU_PAD_BINDINGS unset,
-        //    the poll path must NOT enter bindings::apply and must deliver the exact input bytes.
         let _mouse_guard = mouse::test_lock();
         let _bind_guard = bindings::TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        struct ClearBindings;
-        impl Drop for ClearBindings {
-            fn drop(&mut self) {
-                bindings::reset_all();
-            }
-        }
-        let _clear = ClearBindings;
-        bindings::set_action_for_button(
-            bindings::button_index("a").unwrap(),
-            bindings::TargetAction::Disabled,
-        );
-        bindings::set_action_for_button(
-            bindings::button_index("b").unwrap(),
-            bindings::TargetAction::PadButton(X),
-        );
-        bindings::set_action_for_button(
-            bindings::button_index("y").unwrap(),
-            bindings::TargetAction::Key(0x20),
-        );
+        bindings::reset_all();
+        assert!(!generic::enabled());
+        assert!(!crate::xbox_triggers::enabled());
+        assert!(!crate::xbox_triggers::owns_slot(0));
+
+        // 2. With no button bound and XIAOHU_PAD_BINDINGS unset, the poll path must not enter
+        //    bindings::apply and must deliver the exact input bytes.
+        assert!(!bindings::enabled());
 
         let expected_pad = PadState {
             buttons: A | B | Y | LEFT_SHOULDER | UP,
@@ -3706,7 +3742,7 @@ mod cpug_tests {
         drop(state);
         let motors: [f32; 4] = [0.5, 0.25, 0.9, 0.8];
         set_rumble(&hub.devices[0], &motors);
-        hub.rumble();
+        hub.rumble(0);
         let want_low = (0.5f32 * f32::from(u16::MAX)) as u16;
         let want_high = (0.25f32 * f32::from(u16::MAX)) as u16;
         assert_eq!(
@@ -3716,6 +3752,16 @@ mod cpug_tests {
         if !playstation::enabled() && !playstation::trace_enabled() {
             assert_eq!(hub.devices[0].info.rumble_motors, 0x3);
         }
+
+        // Another strength is set at once, though the title asks for nothing new.
+        recorded_rumble.lock().unwrap().clear();
+        hub.rumble_at(50, 0);
+        hub.rumble_at(50, 0);
+        hub.rumble_at(0, 0);
+        assert_eq!(
+            *recorded_rumble.lock().unwrap(),
+            vec![(0, feel::motor(want_low, 50), feel::motor(want_high, 50)), (0, 0, 0)]
+        );
     }
 }
 
@@ -3743,6 +3789,7 @@ mod connection_tests {
             pending: Vec::new(),
             running: Vec::new(),
             last_pads: [None; PADS],
+            bound_keys: Vec::new(),
             last_fallback_us: 0,
         }
     }
@@ -3778,6 +3825,88 @@ mod connection_tests {
         // never connects.
         let mut s = state();
         assert_eq!(told(&mut s, &devices, [pad, None, None, None]), [(0, true)]);
+    }
+
+    #[test]
+    fn a_refresh_takes_the_bound_keys_and_not_the_menus() {
+        let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+        let vks = |keys: &[KeyState], bound: &[KeyState]| {
+            refresh_keys(keys, bound, |vk| vk == 0x1B).iter().map(|k| k.virtual_key).collect::<Vec<_>>()
+        };
+        assert_eq!(vks(&[key(b'W')], &[]), [b'W']);
+        assert_eq!(vks(&[key(0x1B), key(b'W')], &[]), [b'W']);
+        assert_eq!(vks(&[], &[key(b'X')]), [b'X']);
+        assert_eq!(vks(&[key(b'W'), key(b'X')], &[key(b'X')]), [b'W', b'X']);
+    }
+
+    #[test]
+    fn a_pad_button_bound_to_a_key_stays_held_and_is_no_use_of_the_keyboard() {
+        use std::sync::Arc;
+
+        struct Host(Arc<Mutex<(u32, Vec<KeyState>)>>);
+        impl Source for Host {
+            fn pad(&mut self, slot: usize) -> Option<PadState> {
+                (slot == 0).then(|| PadState { buttons: lock(&self.0).0, ..Default::default() })
+            }
+            fn keys(&mut self) -> Vec<KeyState> {
+                lock(&self.0).1.clone()
+            }
+            fn rumbler(&self) -> Rumbler {
+                Box::new(|_, _, _| {})
+            }
+        }
+        struct Restore(u8);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                bindings::reset_all();
+                LAST_INPUT.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _guard = mouse::test_lock();
+        let _bind_guard = bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore(LAST_INPUT.load(Ordering::Relaxed));
+        crate::settings::set_menu_open_for_test(false);
+        bindings::reset_all();
+        bindings::set_action_for_button(
+            bindings::button_index("paddle_l1").unwrap(),
+            bindings::TargetAction::Key(b'X'),
+        );
+        let host = Arc::new(Mutex::new((bindings::PADDLE_L1_BIT, Vec::new())));
+        let hub = Hub::new(Box::new(Host(host.clone())), true);
+        // The buttons of a reading the title asks for `after` us after the
+        // last sample; the keyboard itself holds nothing.
+        let read = |after: u64| {
+            let mut state = hub.state();
+            let ts = state.last_fallback_us + after;
+            assert!(state.refresh_fallback_at(&hub.devices, true, ts, |bound| {
+                fixed_fallback(&refresh_keys(&[], bound, |_| false))
+            }));
+            match &state.slots[FALLBACK].history.back().unwrap().value {
+                Value::Pad(pad) => pad.buttons,
+                Value::Keys(_) => panic!("a pad's reading"),
+            }
+        };
+
+        note_input(LastInput::Pad);
+        hub.poll();
+        assert_eq!(read(4_500), X, "held between two polls");
+        // (Other tests note pads of their own kind meanwhile.)
+        assert_ne!(last_input(), Some(LastInput::KeyboardMouse));
+        // Let go: the key goes with it, and the pad still vibrates.
+        lock(&host).0 = 0;
+        hub.poll();
+        assert_eq!(read(4_500), 0);
+        assert_ne!(last_input(), Some(LastInput::KeyboardMouse));
+        // A key of the keyboard is one, beside a bound button too.
+        *lock(&host) = (bindings::PADDLE_L1_BIT, vec![KeyState { virtual_key: b'W', ..Default::default() }]);
+        hub.poll();
+        assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
+        // The same key held on both is the keyboard's.
+        note_input(LastInput::Pad);
+        lock(&host).1 = vec![KeyState { virtual_key: b'X', ..Default::default() }];
+        hub.poll();
+        assert!(hub.state().bound_keys.is_empty());
+        assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
     }
 
     /// The slots' HID owners are the process's: one test at a time.
@@ -3839,23 +3968,30 @@ mod connection_tests {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let hub = Hub::new(Box::new(Blinking(pad.clone(), sent.clone())), true);
         hub.poll();
-        hub.rumble();
+        hub.rumble(0);
         lock(&sent).clear();
         set_rumble(&hub.devices[FALLBACK], &[1.0, 1.0, 0.0, 0.0]);
-        hub.rumble();
+        hub.rumble(0);
         *lock(&pad) = None;
         hub.poll();
         set_rumble(&hub.devices[FALLBACK], &[0.0; 4]);
-        hub.rumble();
+        hub.rumble(0);
         assert_eq!(*lock(&sent), [(0, u16::MAX, u16::MAX)], "no pad, no call");
         *lock(&pad) = Some(PadState::default());
         hub.poll();
-        hub.rumble();
+        hub.rumble(0);
         assert_eq!(*lock(&sent), [(0, u16::MAX, u16::MAX), (0, 0, 0)]);
         // Nothing more while it stays.
         hub.poll();
-        hub.rumble();
+        hub.rumble(0);
         assert_eq!(lock(&sent).len(), 2);
+        // Laid down (slot 0 idle) it stays still, picked up it goes on.
+        lock(&sent).clear();
+        set_rumble(&hub.devices[FALLBACK], &[1.0, 0.0, 0.0, 0.0]);
+        hub.rumble(0b0001);
+        assert!(lock(&sent).is_empty());
+        hub.rumble(0);
+        assert_eq!(*lock(&sent), [(0, u16::MAX, 0)]);
     }
 
     #[cfg(windows)]

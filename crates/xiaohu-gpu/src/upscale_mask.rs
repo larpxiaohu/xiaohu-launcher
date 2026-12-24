@@ -520,6 +520,7 @@ impl Own {
             unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made)? };
             let made = made.ok_or_else(windows::core::Error::empty)?;
             crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
+            crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
             Ok(made)
         };
         Ok(Own {

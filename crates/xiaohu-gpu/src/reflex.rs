@@ -79,6 +79,7 @@ use windows::core::Interface;
 
 pub(crate) mod band;
 pub(crate) mod feed;
+pub(crate) mod rest;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -189,6 +190,8 @@ struct Api {
     get_latency: Option<GetLatency>,
     /// The out-of-band calls, where they are asked for.
     band: Option<band::Calls>,
+    /// How the mode and the screen stand, by the driver.
+    sleep_status: Option<rest::status::Call>,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -477,6 +480,7 @@ fn load() -> Result<Api, String> {
             marker: unused_marker,
             get_latency: None,
             band: None,
+            sleep_status: None,
         });
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
@@ -522,7 +526,12 @@ fn load() -> Result<Api, String> {
         unsafe { std::mem::transmute::<*mut c_void, GetLatency>(f) }
     });
     let band = band::Calls::find(&find);
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, get_latency, band })
+    let sleep_status = find(rest::status::GET_SLEEP_STATUS, "NvAPI_D3D_GetSleepStatus").ok().map(|f| {
+        // SAFETY: as for GetLatency.
+        unsafe { std::mem::transmute::<*mut c_void, rest::status::Call>(f) }
+    });
+    let device = host.device.as_raw() as usize;
+    Ok(Api { streamline: false, device, set_sleep_mode, sleep, marker, get_latency, band, sleep_status })
 }
 
 /// A frame's number (0: none, the frame goes without markers), and whether a
@@ -821,7 +830,7 @@ pub fn tick_begin() {
     } else {
         TickPacing::Native
     };
-    if !matches!(pacing, TickPacing::Native)
+    if (!matches!(pacing, TickPacing::Native) || rest::on())
         && cpu_pause_needs_sync()
         && let Some(Ok(api)) = API.get()
         && !api.streamline
@@ -886,6 +895,7 @@ fn slept(us: u64) {
     SLEEPS.fetch_add(1, Relaxed);
     SLEPT_US.fetch_add(us, Relaxed);
     crate::loadwatch::reflex_slept(us);
+    rest::slept(us);
     LONGEST_US.fetch_max(us, Relaxed);
 }
 
@@ -2155,16 +2165,15 @@ fn current_mode_stamp() -> ModeStamp {
 }
 
 /// Returns true when Reflex low-latency sleep must remain active and cannot be
-/// paused (Frame Generation, Streamline, hardware Reflex FPS limit, or
-/// markers-only / off modes).
+/// paused (Frame Generation, unless the mode rests there ([`rest`]), Streamline,
+/// hardware Reflex FPS limit, or markers-only / off modes).
 fn cpu_pause_held(wanted: u8, interval_us: u32) -> bool {
     wanted == Mode::Off as u8
         || wanted == MARKERS_ONLY
         || interval_us != 0
         || !sleep_enabled()
         || crate::slfg::live()
-        || crate::dlssfg::asked_count() != 0
-        || crate::dlssfg::generated_each() != 0
+        || (!rest::resting() && (crate::dlssfg::asked_count() != 0 || crate::dlssfg::generated_each() != 0))
 }
 
 fn paused_sleep_mode() -> SleepMode {
@@ -2404,7 +2413,7 @@ fn sync_cpu_pause(api: &Api) -> SyncOutcome {
         wanted,
         interval_us,
         held,
-        feed::enabled(),
+        feed::enabled() || rest::resting(),
         min_queue_enabled(),
         crate::host::now_us(),
         |mode| {

@@ -1132,10 +1132,6 @@ fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
 /// committed when it is mapped.
 struct Section(HANDLE, Box<[std::sync::atomic::AtomicU64]>, usize, Mutex<Places>, bool);
 
-/// Tries of a page's commit the host refused in a fault handler, again,
-/// after a yield each: a free on another thread meanwhile gives commit back.
-const COMMIT_RETRIES: usize = 3;
-
 /// The count of pages the title asks for its alias pool, 0 when not known
 /// ([`alias_pool_pages`]).
 static ALIAS_POOL_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1190,31 +1186,46 @@ pub fn alias_pool_pages(count: usize) {
         // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: queries the process's own address space into `info`.
-        let known = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
-        if !known || info.Type != MEM_MAPPED || info.State != MEM_RESERVE {
+        let mut query = || unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) != 0 }.then_some((info.Type, info.State));
+        if query() != Some((MEM_MAPPED, MEM_RESERVE)) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // SAFETY: a reserved page of a view of the pool's reserved section.
         // The pool's pages are never marked in `Section`'s committed bits
         // (`commit` returns at once for the pool), so none is left unset here
         // for a later `commit` to trust.
-        let commit_page = || unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) };
-        // Refused (the commit limit): again after a yield, a few times, with
-        // no lock held and nothing allocated; then recorded for the crash
-        // report, which this fault, passed on, ends in.
-        let mut done = commit_page();
-        for _ in 0..COMMIT_RETRIES {
-            if !done.is_null() {
-                break;
+        let commit_page = || {
+            if !unsafe { VirtualAlloc(page as *const c_void, 0x1000, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+                return Ok(());
             }
-            std::thread::yield_now();
-            done = commit_page();
-        }
-        if done.is_null() {
             // `raw_os_error` of the last error: a plain code, no allocation.
-            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            xiaohu_core::commit::record_failure(xiaohu_core::commit::Subsystem::AliasPoolFault, page, 0x1000, code);
-            return EXCEPTION_CONTINUE_SEARCH;
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        };
+        // Refused (the commit limit): again, for a while, with no lock taken
+        // and nothing allocated; then recorded for the crash report, which
+        // this fault, passed on, ends in. Before each further try the page is
+        // looked at again: another thread that touched it can have had it
+        // committed, and given it a protection since.
+        let mut first = true;
+        let ask = || {
+            if !std::mem::take(&mut first) && query() == Some((MEM_MAPPED, MEM_COMMIT)) {
+                return Ok(());
+            }
+            commit_page()
+        };
+        let naps = match xiaohu_gpu::wcdemand::commit_touched(ask, xiaohu_gpu::wcdemand::touch_nap) {
+            Ok(naps) => naps,
+            Err(code) => {
+                xiaohu_core::commit::record_failure(xiaohu_core::commit::Subsystem::AliasPoolFault, page, 0x1000, code);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        };
+        if naps != 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                waited_ms = naps * 10,
+                "alias pool: Windows refused a page at its commit limit and gave it after a wait"
+            );
         }
         let n = ALIAS_POOL_TOUCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {
@@ -1529,7 +1540,7 @@ fn lazy_commit_on_low_ram() -> bool {
         if on {
             tracing::info!(
                 total_ram_mb = total_phys >> 20,
-                "xmem: lazy SEC_RESERVE enabled for physical page sections on <20 GiB RAM (XIAOHU_LAZY_COMMIT=0 disables)"
+                "xmem: physical page sections below 64 MiB are lazy SEC_RESERVE too (on its own under 20 GiB RAM; XIAOHU_LAZY_COMMIT=0 commits these whole, larger ones are always lazy)"
             );
         }
         on

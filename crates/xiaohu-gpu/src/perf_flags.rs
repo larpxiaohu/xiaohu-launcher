@@ -4406,6 +4406,20 @@ pub(crate) fn upload_reserve() -> bool {
     )
 }
 
+/// `XIAOHU_PIPELINE_LATER` (alias `VICTORY_PIPELINE_LATER`, default on): a
+/// pipeline the host refused for want of memory is made later, once there is
+/// memory again (`crate::pipeline::make::refused`). Off, it stays missing
+/// until the game is started again.
+pub(crate) fn pipeline_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_PIPELINE_LATER",
+        "VICTORY_PIPELINE_LATER",
+        "pipelines refused for want of memory are made later",
+    )
+}
+
 /// `XIAOHU_TEST_UPLOAD_REFUSE` (test only, unset: none, `2..=1000`): of the
 /// asks for upload memory whose bytes can be owed, one in so many is let
 /// through and the others are refused, as by a PC whose memory is used up.
@@ -4981,6 +4995,20 @@ pub(crate) fn window_fence() -> bool {
         "XIAOHU_WINDOW_FENCE",
         "VICTORY_WINDOW_FENCE",
         "pre-indirect barrier for distant night windows",
+    )
+}
+
+/// Opt-in (`XIAOHU_MESH_ORDER=1`, alias `VICTORY_MESH_ORDER`, default OFF): each draw of the
+/// plants a car throws up in the crop fields waits for the one before it
+/// (`Wait::MeshOrder`), for Radeon RX 7000 cards that stop responding there.
+#[inline]
+pub(crate) fn mesh_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_MESH_ORDER",
+        "VICTORY_MESH_ORDER",
+        "draws of the plants of the fields one after the other",
     )
 }
 

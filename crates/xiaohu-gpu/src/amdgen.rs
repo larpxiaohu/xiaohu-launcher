@@ -9,7 +9,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Discrete AMD Radeon Navi generation, identified by PCI device ID.
+/// AMD Radeon generation, identified by PCI device ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AmdGen {
     Rdna1,
@@ -29,9 +29,29 @@ impl AmdGen {
     }
 }
 
-/// Identifies the discrete Navi generation from the adapter's PCI `DeviceId`.
+/// The generation of the graphics built into a processor or a handheld's chip, by PCI `DeviceId`.
+fn integrated_generation(device_id: u32) -> Option<AmdGen> {
+    match device_id {
+        // Ryzen 7000 and 9000 desktop (0x164e, 0x13c0), 680M and 660M (0x1681), the two Steam Decks
+        // (0x163f, 0x1435), Ryzen 7020 (0x1506)
+        0x13c0 | 0x1435 | 0x1506 | 0x163f | 0x164e | 0x1681 => Some(AmdGen::Rdna2),
+        // 780M, 760M and 740M (0x15bf, 0x15c8, 0x1900, 0x1901), 890M and 880M (0x150e), 860M and
+        // 840M (0x1114), 8060S and 8050S (0x1586)
+        0x1114 | 0x150e | 0x1586 | 0x15bf | 0x15c8 | 0x1900 | 0x1901 => Some(AmdGen::Rdna3),
+        _ => None,
+    }
+}
+
+/// Whether `device_id` is one of the integrated graphics [`generation`] knows.
+pub(crate) fn is_integrated(device_id: u32) -> bool {
+    integrated_generation(device_id).is_some()
+}
+
+/// Identifies the generation from the adapter's PCI `DeviceId`, cards and integrated graphics.
 pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
+        // Navi 33 under a number of the RX 6000 range (RX 7600M XT)
+        0x73f0 => Some(AmdGen::Rdna3),
         // Navi 10 / 12 / 14 (RX 5000)
         0x7310..=0x737f => Some(AmdGen::Rdna1),
         // Navi 21 / 22 / 23 / 24 (RX 6000)
@@ -40,7 +60,7 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
         0x7440..=0x749f => Some(AmdGen::Rdna3),
         // Navi 48 (0x7550: RX 9070 / 9070 XT), Navi 44 (0x7590: RX 9060 XT)
         0x7500..=0x75ff => Some(AmdGen::Rdna4),
-        _ => None,
+        _ => integrated_generation(device_id),
     }
 }
 
@@ -192,6 +212,7 @@ pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
         is_amd,
         device_id = format_args!("{device_id:#06x}"),
         amd_gen,
+        integrated = is_amd && is_integrated(device_id),
         heap_index_split = u8::from(xiaohu_shader::emit::amd_heap_index_split()),
         heap_first_lane = u8::from(xiaohu_shader::emit::amd_heap_first_lane()),
         no_live_quads = %nlq,
@@ -266,7 +287,17 @@ mod tests {
         assert_eq!(generation(0x73bf), Some(AmdGen::Rdna2)); // RX 6800 XT / 6900 XT
         assert_eq!(generation(0x73df), Some(AmdGen::Rdna2)); // RX 6700 XT / 6750 XT
         assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
-        assert_eq!(generation(0x15bf), None); // integrated
+        assert_eq!(generation(0x73f0), Some(AmdGen::Rdna3)); // RX 7600M XT, among the RX 6000's numbers
+        for id in [0x13c0, 0x1435, 0x1506, 0x163f, 0x164e, 0x1681] {
+            assert_eq!(generation(id), Some(AmdGen::Rdna2), "{id:#x}");
+            assert!(is_integrated(id), "{id:#x}");
+        }
+        for id in [0x1114, 0x150e, 0x1586, 0x15bf, 0x15c8, 0x1900, 0x1901] {
+            assert_eq!(generation(id), Some(AmdGen::Rdna3), "{id:#x}");
+            assert!(is_integrated(id), "{id:#x}");
+        }
+        assert!(!is_integrated(0x73f0) && !is_integrated(0x744c));
+        assert_eq!(generation(0x1638), None); // integrated, before RDNA
         assert_eq!(generation(0x2786), None); // NVIDIA
     }
 

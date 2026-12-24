@@ -4145,8 +4145,12 @@ impl FrameReset {
     }
 }
 
+/// Whether the generation starts anew: as asked (`anew`), or behind a gap far
+/// longer than the usual frame, whose two pictures have too little to do with
+/// each other to make one between them. FSR is told the frame's time and is left
+/// to judge a gap itself; DLSS and MVFG do not.
 fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, anew: bool) -> FrameReset {
-    FrameReset(if generator == Generator::Dlss {
+    FrameReset(if generator != Generator::Fsr {
         history.needs_reset(now, anew)
     } else {
         *history = DlssHistory::default();
@@ -7590,6 +7594,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    crate::ngxmem::give(&map);
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
@@ -15311,6 +15316,22 @@ mod dlss_history_tests {
             let reset = frame_reset(Generator::Dlss, &mut history, now, false);
             assert_eq!(reset.ngx_value(1), u32::from(gap == 300), "gap {gap} ms");
             assert_eq!(reset.ngx_value(2), 0);
+        }
+    }
+
+    #[test]
+    fn our_own_generator_starts_anew_behind_a_long_gap_as_dlss_does() {
+        use super::{Generator, frame_reset};
+        let ms = Duration::from_millis;
+        let (mut dlss, mut ours) = (DlssHistory::default(), DlssHistory::default());
+        let mut now = Instant::now();
+        assert!(frame_reset(Generator::Mvfg, &mut ours, now, true).0);
+        assert!(frame_reset(Generator::Dlss, &mut dlss, now, true).0);
+        for gap in [20; 60].into_iter().chain([90, 20, 300, 20, 900, 20]) {
+            now += ms(gap);
+            let reset = frame_reset(Generator::Mvfg, &mut ours, now, false).0;
+            assert_eq!(reset, gap >= 300, "gap {gap} ms");
+            assert_eq!(reset, frame_reset(Generator::Dlss, &mut dlss, now, false).0);
         }
     }
 

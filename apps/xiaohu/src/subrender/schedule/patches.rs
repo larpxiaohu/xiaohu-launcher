@@ -67,9 +67,11 @@ pub(super) const FREE_PHASE_CODE: [u8; 16] = [
 ];
 
 /// Whether that function still begins as in the retail image. Like
-/// [`foreign_call`], asked before anything is written.
+/// [`foreign_call`], asked before anything is written. The load behind the
+/// first seven bytes is by then the loader's own call to its thread block,
+/// which is no change by somebody else (`xiaohu_loader::title_code_matches`).
 pub(super) fn free_phase_matches<'a>(read: impl FnOnce(usize, usize) -> &'a [u8]) -> bool {
-    read(FREE_PHASE, FREE_PHASE_CODE.len()) == FREE_PHASE_CODE.as_slice()
+    xiaohu_loader::title_code_matches(read(FREE_PHASE, FREE_PHASE_CODE.len()), &FREE_PHASE_CODE)
 }
 
 /// Returns whether the mapped caller and both helpers match the retail ABI.

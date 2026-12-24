@@ -589,7 +589,7 @@ mod win {
                 layout.apply_buttons(
                     &usages[..usage_count.min(usages.len() as u32) as usize],
                     &mut pad,
-                    super::super::bindings::enabled(),
+                    super::super::bindings::reads_extra(),
                 );
             }
 

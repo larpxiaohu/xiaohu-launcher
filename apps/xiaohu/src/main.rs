@@ -38,6 +38,8 @@ mod load_polls;
 mod load_tip;
 mod load_tip_trace;
 mod script_natives;
+#[cfg(test)]
+mod hook_bytes;
 mod host_name;
 mod in_effect;
 mod inspect;
@@ -62,6 +64,7 @@ mod road_ahead;
 mod run;
 mod save_import;
 mod shader;
+mod structure_room;
 mod subrender;
 mod subrender_async;
 mod sunshadow;

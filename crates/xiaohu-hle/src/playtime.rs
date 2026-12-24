@@ -9,6 +9,12 @@ use std::time::{Duration, Instant};
 
 static SESSION: OnceLock<Session> = OnceLock::new();
 
+/// The waiting thread looks at the clock this often.
+const BEAT_SECS: u64 = 60;
+/// After a longer silence than this the PC was asleep: the clock runs on
+/// while no thread does.
+const ASLEEP_SECS: u64 = 90;
+
 struct Session {
     path: PathBuf,
     started: Instant,
@@ -16,6 +22,9 @@ struct Session {
     previous: AtomicU64,
     known: AtomicBool,
     saved: Mutex<u64>,
+    // The last beat (high half) and the time asleep before it, in seconds
+    // since `started`: one word, so that no reader sees half of a change.
+    clock: AtomicU64,
 }
 
 fn read_total(path: &Path) -> io::Result<u64> {
@@ -38,11 +47,39 @@ impl Session {
             previous: AtomicU64::new(previous.unwrap_or_default()),
             known: AtomicBool::new(previous.is_some()),
             saved: Mutex::new(0),
+            clock: AtomicU64::new(0),
         }
     }
 
-    fn minutes(&self, now: Instant) -> Minutes {
+    /// Seconds since the start at `now`, and how many of them the PC was
+    /// asleep: a silence of more than [`ASLEEP_SECS`] since the last beat
+    /// counts as one beat's time.
+    fn clock_at(&self, now: Instant) -> (u64, u64) {
         let elapsed = now.saturating_duration_since(self.started).as_secs();
+        let clock = self.clock.load(Ordering::Acquire);
+        let (beat, mut asleep) = (clock >> 32, clock & 0xffff_ffff);
+        let silent = elapsed.saturating_sub(beat);
+        if silent > ASLEEP_SECS {
+            asleep += silent - BEAT_SECS;
+        }
+        (elapsed, asleep)
+    }
+
+    /// Seconds played at `now`, without the time the PC was asleep.
+    fn played(&self, now: Instant) -> u64 {
+        let (elapsed, asleep) = self.clock_at(now);
+        elapsed.saturating_sub(asleep)
+    }
+
+    /// The waiting thread is awake at `now`. Only that thread calls this.
+    fn beat(&self, now: Instant) {
+        let (elapsed, asleep) = self.clock_at(now);
+        // 32 bits of seconds are 136 years.
+        self.clock.store((elapsed << 32) | (asleep & 0xffff_ffff), Ordering::Release);
+    }
+
+    fn minutes(&self, now: Instant) -> Minutes {
+        let elapsed = self.played(now);
         Minutes {
             session: elapsed / 60,
             total: self.known.load(Ordering::Acquire).then(|| {
@@ -167,7 +204,12 @@ pub fn track<T>(main: &std::thread::JoinHandle<T>, path: PathBuf) {
 
     let _ = SESSION.set(Session::open(path));
     // SAFETY: the caller owns the join handle for this whole wait.
-    while unsafe { WaitForSingleObject(main.as_raw_handle(), 60_000) } == WAIT_TIMEOUT {
+    while unsafe { WaitForSingleObject(main.as_raw_handle(), BEAT_SECS as u32 * 1000) }
+        == WAIT_TIMEOUT
+    {
+        if let Some(s) = SESSION.get() {
+            s.beat(Instant::now());
+        }
         checkpoint();
     }
     checkpoint();
@@ -177,7 +219,7 @@ pub fn track<T>(main: &std::thread::JoinHandle<T>, path: PathBuf) {
 #[cfg(windows)]
 pub(crate) fn checkpoint() {
     if let Some(s) = SESSION.get()
-        && let Err(e) = s.save(s.started.elapsed().as_secs())
+        && let Err(e) = s.save(s.played(Instant::now()))
     {
         tracing::warn!("playtime not saved: {e}");
     }
@@ -196,6 +238,27 @@ pub(crate) fn minutes(now: Instant) -> Option<Minutes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hours_asleep_are_not_played() {
+        let session = Session::open(std::env::temp_dir().join("xiaohu-playtime-never-written.txt"));
+        let at = |secs| session.started + Duration::from_secs(secs);
+        session.beat(at(60));
+        session.beat(at(120));
+        assert_eq!(session.played(at(150)), 150);
+        // Eight hours asleep; the game may be closed before the next beat.
+        assert_eq!(session.played(at(28_905)), 180);
+        session.beat(at(28_920));
+        assert_eq!(session.played(at(28_920)), 180);
+        assert_eq!(session.minutes(at(28_920)).session, 3);
+        session.beat(at(28_980));
+        assert_eq!(session.played(at(29_000)), 260);
+        // A beat that is only a little late is play; a second sleep adds up.
+        session.beat(at(29_065));
+        assert_eq!(session.played(at(29_065)), 325);
+        session.beat(at(40_000));
+        assert_eq!(session.played(at(40_000)), 385);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -284,6 +347,7 @@ mod tests {
         fs::write(&path, "broken").unwrap();
         let unreadable = Session::open(path.clone());
         let now = unreadable.started + Duration::from_secs(120);
+        unreadable.beat(unreadable.started + Duration::from_secs(60));
         assert_eq!(
             unreadable.minutes(now),
             Minutes {

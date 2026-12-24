@@ -361,6 +361,35 @@ function Get-CacheDir([string]$Named, [string]$Repo) {
     return ''
 }
 
+# The folder the game keeps its saves in when the launcher starts it, as play-foxhound.ps1 hands it on: XIAOHU_DATA_DIR,
+# then VICTORY_DATA_DIR, each from victory-settings.txt ($Menu) before this window; else data under VICTORY_HOME; else
+# %LOCALAPPDATA%\victory\data. A relative path is taken from $Repo, the folder the game is started in. '' where none can
+# be made out.
+function Get-GameDataDir($Menu, [string]$Repo) {
+    $clean = { param($v) "$v".Trim().Trim('"').Trim() }
+    $named = {
+        param($key)
+        $v = if ($Menu -and $Menu.Contains($key)) { & $clean $Menu[$key] } else { '' }
+        if ($v) { $v } else { & $clean ([Environment]::GetEnvironmentVariable($key)) }
+    }
+    try {
+        $dir = & $named 'XIAOHU_DATA_DIR'
+        if (-not $dir) { $dir = & $named 'VICTORY_DATA_DIR' }
+        if (-not $dir) {
+            $appHome = & $named 'VICTORY_HOME'
+            if (-not $appHome) {
+                $local = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+                if (-not $local) { return '' }
+                $appHome = Join-Path $local 'victory'
+            }
+            $dir = [IO.Path]::Combine($appHome, 'data')
+        }
+        if (-not [IO.Path]::IsPathRooted($dir) -and $Repo) { $dir = [IO.Path]::Combine($Repo, $dir) }
+        return [IO.Path]::GetFullPath($dir)
+    }
+    catch { return '' }
+}
+
 # nvidia-smi's memory.total in MB, only where it answers with one card within 3 s (a stuck driver must not hold the
 # start); else 0.
 function Get-SmiMB {
@@ -593,6 +622,21 @@ function Get-CardOwnMB([string]$Named, [switch]$NameOnly) {
     catch { }
     if ($NameOnly) { return '' }
     return [int64]0
+}
+
+# Cards whose Direct3D 12 driver has no mesh shaders, by known family names only (an unknown
+# name gets no advice). Most of the title's world is drawn with mesh shaders, and the engine
+# drops those draws there. GeForce GTX 16 and RTX, Radeon RX 6000 and Arc cards have them.
+function Test-CardWithoutMeshShaders([string]$Name) {
+    return [bool]($Name -match '\bGeForce\s+GTX\s*(?:10\d{2}|[4-9]\d{2})M?\b' -or
+        $Name -match '\bGeForce\s+GT\s+\d' -or
+        $Name -match '\bRadeon(?:\s*\(TM\))?\s+RX\s*(?:[45]\d{2}|5[3-7]\d{2}[MS]?|Vega)\b' -or
+        $Name -match '\bIntel(?:\(R\))?\s+(?:UHD|HD)\s+Graphics\b')
+}
+
+function Get-NoMeshShaderAdvice([string]$Name) {
+    if (-not (Test-CardWithoutMeshShaders $Name)) { return }
+    return 'this card has no mesh shaders, which draw most of the world: buildings, ground and plants stay invisible. The game needs a GeForce GTX 16 or RTX, a Radeon RX 6000, an Intel Arc or a newer card'
 }
 
 # DLSS availability is independent of hardware RT. Match known model families only.
@@ -875,6 +919,67 @@ function Get-HagsState {
     catch { return '' }
 }
 
+# The channel a memory stick sits on, as the mainboard names it ('0/A': controller and letter), or '' where the names
+# do not say it clearly. $Module: BankLabel and DeviceLocator of Win32_PhysicalMemory.
+function Get-MemoryChannelKey($Module) {
+    $text = "$($Module.BankLabel) $($Module.DeviceLocator)"
+    $letters = @([regex]::Matches($text, '(?i)CHANNEL[\s_-]*([A-P])(?![A-Z])') | ForEach-Object { $_.Groups[1].Value.ToUpperInvariant() })
+    $letters += @([regex]::Matches("$($Module.DeviceLocator)", '(?i)DIMM[\s_-]*([A-P])[\s_-]*\d') | ForEach-Object { $_.Groups[1].Value.ToUpperInvariant() })
+    $letters = @($letters | Select-Object -Unique)
+    if ($letters.Count -ne 1) { return '' }
+    $controller = if ($text -match '(?i)CONTROLLER[\s_-]*(\d)') { $Matches[1] } else { '' }
+    return "$controller/$($letters[0])"
+}
+
+# Memory in single channel: one stick, or all of them on one channel. '' when it is not so, or cannot be told: a slot
+# without a clear name, soldered memory (LPDDR, or anything that is no DIMM or SODIMM). $Modules: Win32_PhysicalMemory.
+function Get-MemoryChannelAdvice($Modules) {
+    $sticks = @($Modules | Where-Object { $_ -and $_.Capacity -gt 0 })
+    if (-not $sticks.Count) { return '' }
+    # 8: DIMM, 12: SODIMM. 27 to 30 and 35: LPDDR to LPDDR5.
+    if (@($sticks | Where-Object { [int]$_.FormFactor -notin 8, 12 -or [int]$_.SMBIOSMemoryType -in 27, 28, 29, 30, 35 }).Count) { return '' }
+    $slow = 'so the processor reads memory at about half the speed it could: a busy city can get slower and less even.'
+    if ($sticks.Count -eq 1) {
+        $gb = [int][math]::Round([double]$sticks[0].Capacity / 1GB)
+        return "RAM in single channel: this PC has one memory stick ($gb GB), $slow A second stick of the same kind helps (the mainboard's manual names the two slots to use)."
+    }
+    $keys = @($sticks | ForEach-Object { Get-MemoryChannelKey $_ })
+    if ($keys -contains '' -or @($keys | Select-Object -Unique).Count -ne 1) { return '' }
+    return "RAM in single channel: all $($sticks.Count) memory sticks sit on the same channel, $slow Move one: the mainboard's manual names the slots for two sticks (often the second and the fourth from the processor)."
+}
+
+# The running microcode from the registry's bytes ('Update Revision'): 4 bytes, or 8 with the number in the last 4.
+function ConvertFrom-MicrocodeBytes($Bytes) {
+    $b = @($Bytes)
+    if ($b.Count -ge 8) {
+        $high = [BitConverter]::ToUInt32([byte[]]$b[4..7], 0)
+        if ($high) { return [int64]$high }
+    }
+    if ($b.Count -ge 4) { return [int64][BitConverter]::ToUInt32([byte[]]$b[0..3], 0) }
+    return [int64]0
+}
+
+# Intel's desktop processors of the 13th and 14th generation (Family 6 Model 183 Stepping 1; not those of laptops, HX)
+# need microcode 0x12B or newer against crashes and wear from too high a voltage. '' when all is well or not known.
+$intelMicrocodeMin = 0x12B
+function Get-IntelMicrocodeAdvice([string]$Name, [string]$Identifier, [int64]$Microcode) {
+    if ($Microcode -le 0 -or $Microcode -ge $intelMicrocodeMin) { return '' }
+    if ($Identifier -notmatch 'Family 6 Model 183 Stepping 1\b') { return '' }
+    if ($Name -notmatch '(?i)\bi[579]-1[34]\d{3}(KF|KS|K|F)?(?![A-Z0-9])') { return '' }
+    return ("Processor: this Intel processor of the 13th or 14th generation runs old microcode (0x{0:X}). Without Intel's fix (0x{1:X} or newer) such processors can crash games, most of all while shaders are prepared, and can wear out. Install the newest BIOS from the maker of your mainboard or PC." -f $Microcode, $intelMicrocodeMin)
+}
+
+# Windows 11's Smart App Control: $true when it is on (it refuses programs without a signature Windows knows), $false when
+# off or only watching, $null not read.
+function Test-SmartAppControl {
+    try {
+        $v = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\CI\Policy', 'VerifiedAndReputablePolicyState', $null)
+        if ($null -eq $v) { return $null }
+        return [int]$v -eq 1
+    }
+    catch { return $null }
+}
+
 # What the checks read: RAM Windows sees (MB), the memory in all that RAM and the page files can reach (MB; 0 not
 # read), the page files' drives, the drive of %LOCALAPPDATA%, the game's drive ($GameDir), free MB of each drive, and
 # GPU scheduling. The page files from the registry (PagingFiles): a set size reaches its largest size; one Windows
@@ -883,7 +988,8 @@ function Get-HagsState {
 # its storage WMI classes, over a second a drive, or a compiled call, a third of a second and more.)
 function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     $r = @{ RamMB = [int64]0; CommitMB = [int64]0; TotalCommitMB = [int64]0; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = ''
-        WindowsBuild = (Get-WindowsBuildNumber); DriverAdvice = $null; Cold = $null; OnBattery = $false; PowerSaver = $false }
+        WindowsBuild = (Get-WindowsBuildNumber); DriverAdvice = $null; Cold = $null; OnBattery = $false; PowerSaver = $false
+        MemoryChannel = ''; Microcode = ''; SmartAppControl = $null }
     $free = {
         param($d)
         if (-not $r.FreeMB.ContainsKey($d)) {
@@ -941,6 +1047,14 @@ function Get-LaunchReadings([string]$GameDir, [string]$CacheDir) {
     }
     catch { }
     $r.Hags = Get-HagsState
+    try { $r.MemoryChannel = Get-MemoryChannelAdvice @(Get-CimInstance Win32_PhysicalMemory -OperationTimeoutSec 3 -ErrorAction Stop) } catch { }
+    try {
+        $cpuKey = 'HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\CentralProcessor\0'
+        $ask = { param($n) [Microsoft.Win32.Registry]::GetValue($cpuKey, $n, $null) }
+        $r.Microcode = Get-IntelMicrocodeAdvice "$(& $ask 'ProcessorNameString')" "$(& $ask 'Identifier')" (ConvertFrom-MicrocodeBytes (& $ask 'Update Revision'))
+    }
+    catch { }
+    $r.SmartAppControl = Test-SmartAppControl
     # Cold start: no pipeline library of the driver's yet (pipelines\host-pipelines.bin beside the shader cache, 1 MB
     # or more once a run has made some). $true, $false, or $null (no cache folder known). A new driver or a translator
     # change also makes pipelines again; neither is seen here.
@@ -1053,6 +1167,11 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
         if ($R.CommitMB -gt 0 -and $R.CommitMB -lt $checkCommitMB) {
             $lines += "RAM and page file together reach only about $(& $gb $R.CommitMB) GB. The game alone commits about 28 GB at a load; Windows and other programs come on top, so RAM and page file together should reach about $checkCommitGB GB: make the page file at least $checkCommitGB GB less the RAM (here: $([math]::Ceiling(($checkCommitMB - $R.RamMB) / 1024)) GB), or let Windows manage it on a drive with 40 GB free."
         }
+        if ($R.SmartAppControl -eq $true) {
+            $lines += "Smart App Control is on: Windows can refuse to start the game's program (victory.exe), which has no signature Windows knows. If the game does not start, look in Windows Security > App & browser control > Smart App Control settings."
+        }
+        if ($R.Microcode) { $lines += [string]$R.Microcode }
+        if ($R.MemoryChannel) { $lines += [string]$R.MemoryChannel }
         foreach ($d in @(@($R.PageDrives) + @($R.DataDrive) + @($R.GameDrive) | Where-Object { $_ } | Select-Object -Unique)) {
             $mb = $R.FreeMB[$d]
             if ($null -eq $mb -or $mb -lt 0 -or $mb -ge $checkFreeMB) { continue }
@@ -1714,11 +1833,16 @@ function Get-ArchivePrepareWorkers([int]$LogicalThreads = 0, [int64]$RamMB = 0) 
         $perWorker = [int][Math]::Floor([Math]::Max(0, $halfMB - 1536) / 1024.0)
         $halfRamCap = [Math]::Max(1, $perWorker)
         $ramCap = [Math]::Min($baseCap, $halfRamCap)
+        # From 12 GB on at least 8 (LOW_RAM_PRELOAD_WORKERS).
+        if ($RamMB -ge 12288) { $ramCap = [Math]::Max(8, $ramCap) }
     } else {
         $ramCap = $baseCap
     }
     $raw = if ($RamMB -gt 0 -and $RamMB -lt 20480) {
-        [Math]::Max(1, [Math]::Min([Math]::Max(2, $ramCap), [int][Math]::Floor($LogicalThreads / 2.0)))
+        # low_ram_preload_workers()
+        $before = [Math]::Max(1, [Math]::Min($baseCap, [int][Math]::Floor($LogicalThreads / 2.0)))
+        if ($RamMB -lt 12288) { $before }
+        else { [Math]::Max($before, [Math]::Min(8, [int][Math]::Floor($LogicalThreads * 2 / 3.0))) }
     } elseif ($RamMB -ge 24576) {
         [Math]::Max(1, [Math]::Min(32, $LogicalThreads))
     } else {

@@ -16,11 +16,14 @@
 //! ([`title_runs`]) a thread per destination: a write that stands (a drive busy
 //! with something else, a launcher that does not read) held up whichever title
 //! threads had something to say, 1.36 s of one frame in a bench run.
-//! A warning or an error is in the file, with every line before it, when the
-//! call that says it returns: the process may end right after without running
-//! anything of ours (`abort`, a fast-fail in a driver). A panic, a reported
-//! crash and the process's own end drain what waits, within a limit. What a
-//! kill or a fast-fail can still take is the last information lines.
+//! An error is in the file, with every line before it, when the call that says
+//! it returns: the process may end right after without running anything of ours
+//! (`abort`, a fast-fail in a driver). A warning is given two milliseconds to
+//! get there and never written by the thread that says it: warnings come when
+//! something is slow already, and one more write that stands would be the
+//! title's frame again. A panic, a reported crash and the process's own end
+//! drain what waits, within a limit. What a kill or a fast-fail can still take
+//! is the last lines that are no errors.
 //! `XIAOHU_ASYNC_LOG=0` keeps every write on the thread that logs;
 //! `XIAOHU_ASYNC_LOG=1` puts every line, from the first on, through one
 //! `xiaohu-log` thread.
@@ -165,10 +168,12 @@ static FINISHED: AtomicU64 = AtomicU64::new(0);
 const LANE_BYTES: usize = 1 << 20;
 /// Room past [`LANE_BYTES`] for warnings and errors alone.
 const WARN_BYTES: usize = 64 << 10;
-/// How long a thread that says a warning, or an error, waits for the write
-/// another thread is at.
-const WARN_WAIT: Duration = Duration::from_millis(50);
+/// How long a thread that says a warning waits for the lane's thread to write
+/// it, and one that says an error for the write another thread is at.
+const WARN_WAIT: Duration = Duration::from_millis(2);
 const ERROR_WAIT: Duration = Duration::from_millis(250);
+/// A write this long is said in the log.
+const LONG_WRITE: Duration = Duration::from_millis(50);
 /// The most [`flush`] waits.
 const FLUSH_MOST: Duration = Duration::from_millis(250);
 /// The most the end of the process waits for the file: longer than the
@@ -198,6 +203,9 @@ struct Lane {
     /// for them without a lock.
     given: AtomicU64,
     written: AtomicU64,
+    /// The longest long write ([`LONG_WRITE`]), in milliseconds, that another
+    /// thread than the lane's did itself and the log does not say yet.
+    own_long_ms: AtomicU64,
 }
 
 struct Out {
@@ -220,6 +228,7 @@ impl Lane {
             more: Condvar::new(),
             given: AtomicU64::new(0),
             written: AtomicU64::new(0),
+            own_long_ms: AtomicU64::new(0),
         }
     }
 
@@ -229,16 +238,16 @@ impl Lane {
         held(&self.waiting).lines = Vec::with_capacity(LANE_BYTES + WARN_BYTES);
     }
 
-    /// Takes a line of `level`: left to the lane's thread, but a warning or an
-    /// error is in the file when this returns. The console's reader may be
-    /// slow, so there only an error waits.
+    /// Takes a line of `level`: left to the lane's thread, but an error is in
+    /// the file when this returns, and a warning is given a moment to get
+    /// there. The console's reader may be slow, so there only an error waits.
     fn say(&self, line: &[u8], level: tracing::Level) {
         let warning = level <= tracing::Level::WARN;
         self.give(line, warning);
         if level == tracing::Level::ERROR {
-            self.write_now(ERROR_WAIT);
+            self.write_now(ERROR_WAIT, !self.console);
         } else if warning && !self.console {
-            self.write_now(WARN_WAIT);
+            self.write_now(WARN_WAIT, false);
         }
     }
 
@@ -260,22 +269,22 @@ impl Lane {
         }
     }
 
-    /// Returns once what was given so far is written. The file: by the calling
-    /// thread, unless another is writing. The console: by its thread alone. For
-    /// another thread's write it waits at most `most`.
-    fn write_now(&self, most: Duration) {
+    /// Returns once what was given so far is written: with `own` by the calling
+    /// thread, unless another is writing, else by the lane's thread alone. For
+    /// another thread's write it waits at most `most`; its own has no limit.
+    fn write_now(&self, most: Duration, own: bool) {
         let upto = self.given.load(Ordering::Acquire);
         let began = Instant::now();
         let mut looks = 0u32;
         while self.written.load(Ordering::Acquire) < upto {
-            if !self.console {
+            if own {
                 let free = match self.out.try_lock() {
                     Ok(out) => Some(out),
                     Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
                     Err(TryLockError::WouldBlock) => None,
                 };
                 if let Some(out) = free {
-                    self.write_from(out);
+                    self.note_own(self.write_from(out));
                     return;
                 }
             }
@@ -289,6 +298,14 @@ impl Lane {
             } else {
                 std::thread::sleep(Duration::from_millis(1));
             }
+        }
+    }
+
+    /// Keeps a long write another thread than the lane's did itself, for the
+    /// lane's thread to say: that thread is inside a log call here.
+    fn note_own(&self, took: Duration) {
+        if took >= LONG_WRITE {
+            self.own_long_ms.fetch_max(took.as_millis() as u64, Ordering::Relaxed);
         }
     }
 
@@ -319,8 +336,6 @@ impl Lane {
 
     /// The lane's thread.
     fn run(&self) {
-        /// A write this long is said: the frames it no longer holds up.
-        const LONG: Duration = Duration::from_millis(50);
         static LONG_WRITES: AtomicU64 = AtomicU64::new(0);
         loop {
             {
@@ -332,7 +347,15 @@ impl Lane {
                 waiting.asleep = false;
             }
             let took = self.write_out();
-            if took >= LONG {
+            let own_ms = self.own_long_ms.swap(0, Ordering::Relaxed);
+            if own_ms != 0 {
+                tracing::info!(
+                    ms = own_ms,
+                    to = if self.console { "the console or launcher" } else { "the file" },
+                    "log: a thread that said an error, or left a pipeline breadcrumb, wrote it itself and stood in the write"
+                );
+            }
+            if took >= LONG_WRITE {
                 // Not each: with a console that is always slow, the line about
                 // one long write would be the next.
                 let times = LONG_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -487,7 +510,7 @@ fn drain(file_most: Duration) -> bool {
 pub fn flush_pipeline_breadcrumb() {
     if OFF_THREAD.load(Ordering::Acquire) {
         for lane in LANES.get().into_iter().flatten() {
-            lane.write_out();
+            lane.note_own(lane.write_out());
         }
     } else if !ASYNC_LOG.load(Ordering::Relaxed) {
         flush();
@@ -1118,14 +1141,55 @@ mod tests {
     /// No thread of the lane's runs here, as if the process ended before it
     /// woke: an `abort` right after an error must not take the line along.
     #[test]
-    fn a_warning_is_written_with_what_came_before_when_the_call_returns() {
+    fn an_error_is_written_with_what_came_before_when_the_call_returns() {
         let (lane, to) = gated();
         lane.say(b"note\n", tracing::Level::INFO);
-        assert!(held(to).is_empty(), "left to the lane's thread");
         lane.say(b"warning\n", tracing::Level::WARN);
-        assert_eq!(held(to).as_slice(), b"note\nwarning\n");
+        assert!(held(to).is_empty(), "left to the lane's thread");
         lane.say(b"error\n", tracing::Level::ERROR);
         assert_eq!(held(to).as_slice(), b"note\nwarning\nerror\n");
+    }
+
+    /// The write would stand and nobody is at it yet: the thread that says the
+    /// warning must not begin it.
+    #[test]
+    fn a_warning_is_never_written_by_the_thread_that_says_it() {
+        let (lane, to) = gated();
+        let gate = held(to);
+        let (told, back) = mpsc::channel();
+        std::thread::spawn(move || {
+            // The quickest of a few: the test's own thread can lose the
+            // processor for longer than the limit.
+            let quickest = (0..10).map(|_| {
+                let began = Instant::now();
+                lane.say(b"warning\n", tracing::Level::WARN);
+                began.elapsed()
+            });
+            let _ = told.send(quickest.min().unwrap());
+        });
+        let took = back.recv_timeout(Duration::from_secs(20)).expect("it stood in the write");
+        assert!(took >= WARN_WAIT && took < Duration::from_millis(20), "{took:?}");
+        assert!(gate.is_empty());
+        drop(gate);
+
+        // The lane's thread writes them, without another line to wake it.
+        std::thread::spawn(move || lane.run());
+        let began = Instant::now();
+        while !lane.settled() {
+            assert!(began.elapsed() < Duration::from_secs(20), "the lane's thread never wrote");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(held(to).as_slice(), b"warning\n".repeat(10).as_slice());
+    }
+
+    #[test]
+    fn a_long_write_of_the_thread_that_logs_is_kept_for_the_log() {
+        let (lane, _) = gated();
+        lane.note_own(LONG_WRITE - Duration::from_millis(1));
+        assert_eq!(lane.own_long_ms.load(Ordering::Relaxed), 0);
+        lane.note_own(Duration::from_millis(300));
+        lane.note_own(Duration::from_millis(60));
+        assert_eq!(lane.own_long_ms.load(Ordering::Relaxed), 300, "the longest");
     }
 
     #[test]

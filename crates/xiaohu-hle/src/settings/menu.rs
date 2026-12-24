@@ -190,7 +190,17 @@ fn post_close_step(
 
 /// Rows shown at once in the scrollable settings pane.
 const VISIBLE: usize = 19;
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 4;
+/// The controller's page.
+const PAGE_PAD: usize = 3;
+/// The pages as their tabs stand, from left to right.
+const PAGE_ORDER: [usize; PAGE_COUNT] = [0, PAGE_PAD, 1, 2];
+
+/// The page `steps` tabs to the right of `page`, round at both ends.
+fn page_beside(page: usize, steps: isize) -> usize {
+    let at = PAGE_ORDER.iter().position(|&p| p == page).unwrap_or(0);
+    PAGE_ORDER[(at as isize + steps).rem_euclid(PAGE_COUNT as isize) as usize]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
@@ -269,9 +279,6 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("mnk_mode"),
     Page0Item::Extra("mnk_preset"),
     Page0Item::Action(Action::ControlsEditor),
-    Page0Item::Action(Action::PadBindingsEditor),
-    Page0Item::Extra("ds5_icons"),
-    Page0Item::Extra("ds5_triggers"),
     Page0Item::Section("menu.section.actions"),
     Page0Item::Action(Action::Close),
     Page0Item::Action(Action::SaveAndRestart),
@@ -281,6 +288,30 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Action(Action::PreloadShaders),
     Page0Item::Action(Action::RecordReflections),
     Page0Item::Action(Action::ExitGame),
+];
+
+/// The controller's page, in the menu and the launcher alike. The launcher has
+/// a row for each button under `menu.section.pad_buttons`, the menu its editor.
+pub(super) const PAD_LAYOUT: &[Page0Item] = &[
+    Page0Item::Section("menu.section.pad_sticks"),
+    Page0Item::Extra("pad_left_sens"),
+    Page0Item::Extra("pad_left_curve"),
+    Page0Item::Extra("pad_left_dead"),
+    Page0Item::Extra("pad_right_sens"),
+    Page0Item::Extra("pad_right_curve"),
+    Page0Item::Extra("pad_right_dead"),
+    Page0Item::Extra("pad_trigger_dead"),
+    Page0Item::Section("menu.section.pad_feel"),
+    Page0Item::Extra("pad_vibration"),
+    Page0Item::Extra("xbox_triggers"),
+    Page0Item::Section("menu.section.playstation"),
+    Page0Item::Extra("ps_input"),
+    Page0Item::Extra("ds5_icons"),
+    Page0Item::Extra("ds5_triggers"),
+    Page0Item::Extra("ds_trigger_strength"),
+    Page0Item::Extra("ds_light"),
+    Page0Item::Section("menu.section.pad_buttons"),
+    Page0Item::Action(Action::PadBindingsEditor),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,7 +469,8 @@ pub(super) struct Menu {
     /// The session and total minutes shown last (the menu is shown again when
     /// they change while it is open).
     playtime: Option<crate::playtime::Minutes>,
-    /// 0 = Xiaohu curated F1 page, 1 = Picture (all Xiaohu Picture opts), 2 = Untested.
+    /// 0 = Xiaohu curated F1 page, 1 = Picture (all Xiaohu Picture opts), 2 = Untested,
+    /// [`PAGE_PAD`] = the controller's.
     page: usize,
     /// Per page: index of the currently selected selectable item (0-based among selectable items).
     cursor: [usize; PAGE_COUNT],
@@ -512,32 +544,36 @@ fn idle_note(key: &str, ray_tracing: bool, frame_generation: Option<f64>, genera
     }
 }
 
+/// The rows of a page laid out by hand.
+fn entries_of(s: &State, layout: &[Page0Item]) -> Vec<Entry> {
+    let mut out = Vec::with_capacity(layout.len());
+    for &item in layout {
+        match item {
+            Page0Item::Section(key) => out.push(Entry::Section(key)),
+            Page0Item::Opt(key) if !opt_offered(key) => {}
+            Page0Item::Opt(key) => {
+                if let Some(i) = find_opt(s, key) {
+                    out.push(Entry::Opt(i));
+                }
+            }
+            Page0Item::Extra(key) => {
+                if let Some(i) = find_extra(s, key) {
+                    out.push(Entry::Extra(i));
+                }
+            }
+            Page0Item::Action(Action::RestoreLegacyPreset) if !performance_backup_available(s) => {}
+            Page0Item::Action(Action::RecordReflections) if !recorder_offered() => {}
+            Page0Item::Action(action) => out.push(Entry::Action(action)),
+        }
+    }
+    out
+}
+
 /// Builds the flat display list (including section headers) for `page`.
 pub(super) fn entries_for_page(s: &State, page: usize) -> Vec<Entry> {
     match page {
-        0 => {
-            let mut out = Vec::with_capacity(PAGE0_LAYOUT.len());
-            for &item in PAGE0_LAYOUT {
-                match item {
-                    Page0Item::Section(key) => out.push(Entry::Section(key)),
-                    Page0Item::Opt(key) if !opt_offered(key) => {}
-                    Page0Item::Opt(key) => {
-                        if let Some(i) = find_opt(s, key) {
-                            out.push(Entry::Opt(i));
-                        }
-                    }
-                    Page0Item::Extra(key) => {
-                        if let Some(i) = find_extra(s, key) {
-                            out.push(Entry::Extra(i));
-                        }
-                    }
-                    Page0Item::Action(Action::RestoreLegacyPreset) if !performance_backup_available(s) => {}
-                    Page0Item::Action(Action::RecordReflections) if !recorder_offered() => {}
-                    Page0Item::Action(action) => out.push(Entry::Action(action)),
-                }
-            }
-            out
-        }
+        0 => entries_of(s, PAGE0_LAYOUT),
+        PAGE_PAD => entries_of(s, PAD_LAYOUT),
         1 => (0..s.opts.len())
             .filter(|&i| s.opts[i].def.page == Page::Picture && opt_offered(s.opts[i].def.key))
             .map(Entry::Opt)
@@ -1915,6 +1951,8 @@ fn reset_all_settings(s: &mut State) {
             change_extra(s, i, def_idx);
         }
     }
+    crate::modules::gameinput::bindings::reset_all();
+    clear_controller_bindings(s);
     let managed = super::schema::all_reset_keys();
     let managed_refs: Vec<&str> = managed.iter().map(String::as_str).collect();
     let _ = file::victory_txt::remove_keys(&managed_refs);
@@ -2005,18 +2043,18 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & PREV_PAGE != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
-        s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+        s.menu.page = page_beside(page, -1);
     } else if act & NEXT_PAGE != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
-        s.menu.page = (page + 1) % PAGE_COUNT;
+        s.menu.page = page_beside(page, 1);
     } else if act & LEFT != 0 {
         s.menu.confirm_action = None;
         s.menu.note = None;
         if !on_top && matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
             step_entry(s, current, -1);
         } else {
-            s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
+            s.menu.page = page_beside(page, -1);
         }
     } else if act & RIGHT != 0 {
         s.menu.confirm_action = None;
@@ -2024,7 +2062,7 @@ fn act_on(s: &mut State, act: u32) {
         if !on_top && matches!(current, Entry::Opt(_) | Entry::Extra(_)) {
             step_entry(s, current, 1);
         } else {
-            s.menu.page = (page + 1) % PAGE_COUNT;
+            s.menu.page = page_beside(page, 1);
         }
     } else if act & CONFIRM != 0 {
         match current {
@@ -2073,11 +2111,8 @@ fn act_on(s: &mut State, act: u32) {
             }
             Entry::Action(Action::PadBindingsEditor) => {
                 s.menu.confirm_action = None;
-                s.menu.note = if crate::modules::gameinput::bindings::enabled() {
-                    None
-                } else {
-                    Some(xiaohu_core::i18n::text("pad_bind.menu.inactive_note").to_owned())
-                };
+                s.menu.note = crate::modules::gameinput::bindings::switched_off()
+                    .then(|| xiaohu_core::i18n::text("pad_bind.menu.inactive_note").to_owned());
                 s.menu.pad_bindings_editor = Some(PadBindingsEditor::default());
                 return;
             }
@@ -2622,7 +2657,7 @@ fn pending_restarts(s: &State) -> Vec<PendingRestart> {
         }
     };
 
-    for &item in PAGE0_LAYOUT {
+    for &item in PAGE0_LAYOUT.iter().chain(PAD_LAYOUT) {
         match item {
             Page0Item::Opt(key) => {
                 if let Some(o) = find_opt(s, key)
@@ -2711,6 +2746,10 @@ pub(super) fn section_fallback(key: &str) -> &str {
         "menu.section.display" => "DISPLAY / OVERLAYS",
         "menu.section.controls" => "CONTROLS / INPUT",
         "menu.section.actions" => "ACTIONS",
+        "menu.section.pad_sticks" => "STICKS AND TRIGGERS",
+        "menu.section.pad_feel" => "VIBRATION",
+        "menu.section.playstation" => "PLAYSTATION CONTROLLER",
+        "menu.section.pad_buttons" => "BUTTONS",
         _ => key,
     }
 }
@@ -2726,6 +2765,8 @@ fn section_icon(key: &str) -> MenuIcon {
         "menu.section.display" => MenuIcon::Fullscreen,
         "menu.section.controls" => MenuIcon::Mouse,
         "menu.section.actions" => MenuIcon::StarGear,
+        "menu.section.pad_sticks" | "menu.section.playstation" => MenuIcon::Gamepad,
+        "menu.section.pad_feel" => MenuIcon::Wave,
         _ => MenuIcon::KeyList,
     }
 }
@@ -2777,7 +2818,10 @@ fn extra_icon(key: &str) -> MenuIcon {
         "fps_pill" => MenuIcon::FpsBadge,
         "perf_panel" => MenuIcon::Bars,
         "mnk_mode" | "mnk_preset" => MenuIcon::Keyboard,
-        "ds5_icons" | "ds5_triggers" => MenuIcon::Gamepad,
+        "pad_vibration" | "xbox_triggers" => MenuIcon::Wave,
+        "ds_light" => MenuIcon::Sun,
+        "ds5_icons" | "ds5_triggers" | "ds_trigger_strength" | "ps_input" => MenuIcon::Gamepad,
+        key if key.starts_with("pad_") => MenuIcon::Gamepad,
         _ => MenuIcon::KeyList,
     }
 }
@@ -2829,7 +2873,7 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
         Action::RestoreLegacyPreset => "Enter",
         Action::ControlsEditor => "Enter Opens",
         Action::PadBindingsEditor => {
-            if crate::modules::gameinput::bindings::enabled() {
+            if !crate::modules::gameinput::bindings::switched_off() {
                 xiaohu_core::i18n::lookup("pad_bind.menu.badge_on").unwrap_or("Enter Opens")
             } else {
                 xiaohu_core::i18n::lookup("pad_bind.menu.badge_off").unwrap_or("Off (Enter)")
@@ -2912,6 +2956,12 @@ fn page_tabs_for_menu(page: usize) -> Vec<PageTab> {
                 .to_owned(),
             active: page == 0,
         },
+        // In the order of `PAGE_ORDER`.
+        PageTab {
+            icon: MenuIcon::Gamepad,
+            label: xiaohu_core::i18n::text("menu.page.controller").to_owned(),
+            active: page == PAGE_PAD,
+        },
         PageTab {
             icon: MenuIcon::Eye,
             label: xiaohu_core::i18n::text("menu.page.picture").to_owned(),
@@ -2927,8 +2977,9 @@ fn page_tabs_for_menu(page: usize) -> Vec<PageTab> {
 
 fn sidebar_tabs_for_page(page: usize, active_section: usize) -> Vec<SidebarTab> {
     if page != 0 {
-        // Pages 1 and 2 have no subsections; their pages live in the top tab
-        // bar, so drop the sidebar and give its width to the setting rows.
+        // The other pages need no way from section to section (the controller's
+        // fit on the screen at once); their tabs are in the bar at the top, so
+        // drop the sidebar and give its width to the setting rows.
         return Vec::new();
     }
     vec![
@@ -3405,7 +3456,7 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
                 pad_button_label(btn_idx).to_owned(),
                 RowControl::Choice {
                     value: action.display_label(),
-                    live: bindings::enabled(),
+                    live: !bindings::switched_off(),
                     amber_dot: action != TargetAction::Default,
                     pending_tag: None,
                 },
@@ -3418,7 +3469,7 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
                 pad_chord_row_label(btn_idx),
                 RowControl::Choice {
                     value: action.display_label(),
-                    live: bindings::enabled(),
+                    live: !bindings::switched_off(),
                     amber_dot: action != TargetAction::Default,
                     pending_tag: None,
                 },
@@ -3461,7 +3512,7 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
         } else if ed.cursor < single_end {
             let label = pad_button_label(ed.cursor - 1);
             let mut text = xiaohu_core::i18n::format("pad_bind.menu.row_about", &[&label]);
-            if !bindings::enabled() {
+            if bindings::switched_off() {
                 text.push(' ');
                 text.push_str(xiaohu_core::i18n::text("pad_bind.menu.inactive_note"));
             }
@@ -3469,7 +3520,7 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
         } else if ed.cursor < reset_row {
             let label = pad_button_label(chords[ed.cursor - single_end]);
             let mut text = xiaohu_core::i18n::format("pad_bind.menu.create_about", &[&label]);
-            if !bindings::enabled() {
+            if bindings::switched_off() {
                 text.push(' ');
                 text.push_str(xiaohu_core::i18n::text("pad_bind.menu.inactive_note"));
             }
@@ -3560,6 +3611,7 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
     let page_badge = match page {
         0 => None,
         1 => Some(xiaohu_core::i18n::text("menu.page.picture").to_uppercase()),
+        PAGE_PAD => Some(xiaohu_core::i18n::text("menu.page.controller").to_uppercase()),
         _ => Some(xiaohu_core::i18n::text("menu.page.untested").to_uppercase()),
     };
 
@@ -4234,7 +4286,9 @@ mod tests {
         let mut s = sample_state();
         assert_eq!(s.menu.page, 0);
 
-        // Forward wrap: 0 -> 1 -> 2 -> 0.
+        // Forward wrap: 0 -> controller -> 1 -> 2 -> 0.
+        act_on(&mut s, NEXT_PAGE);
+        assert_eq!(s.menu.page, PAGE_PAD);
         act_on(&mut s, NEXT_PAGE);
         assert_eq!(s.menu.page, 1);
         act_on(&mut s, NEXT_PAGE);
@@ -4242,11 +4296,13 @@ mod tests {
         act_on(&mut s, NEXT_PAGE);
         assert_eq!(s.menu.page, 0);
 
-        // Backward wrap: 0 -> 2 -> 1 -> 0.
+        // Backward wrap: 0 -> 2 -> 1 -> controller -> 0.
         act_on(&mut s, PREV_PAGE);
         assert_eq!(s.menu.page, 2);
         act_on(&mut s, PREV_PAGE);
         assert_eq!(s.menu.page, 1);
+        act_on(&mut s, PREV_PAGE);
+        assert_eq!(s.menu.page, PAGE_PAD);
         act_on(&mut s, PREV_PAGE);
         assert_eq!(s.menu.page, 0);
 
@@ -4268,7 +4324,48 @@ mod tests {
         s.menu.page = 0;
         s.menu.cursor[0] = sel.len() - 1;
         act_on(&mut s, RIGHT);
-        assert_eq!(s.menu.page, 1);
+        assert_eq!(s.menu.page, PAGE_PAD);
+    }
+
+    #[test]
+    fn the_controllers_page_has_every_row_of_it_on_one_screen() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let mut s = sample_state();
+        let entries = entries_for_page(&s, PAGE_PAD);
+        assert_eq!(entries.len(), PAD_LAYOUT.len(), "a row of the page is no row of the table");
+        assert!(entries.len() <= VISIBLE, "{} rows", entries.len());
+        s.menu.page = PAGE_PAD;
+        let view = build_menu_view(&s);
+        assert_eq!(view.page_badge.as_deref(), Some("CONTROLLER"));
+        assert_eq!(view.rows.len(), entries.len());
+        // The mouse and keyboard rows stay on the first page, the pad's are not there twice.
+        let first = entries_for_page(&s, 0);
+        assert!(entries.iter().all(|e| matches!(e, Entry::Section(_)) || !first.contains(e)));
+    }
+
+    #[test]
+    fn a_controller_row_is_in_effect_at_once_and_saved() {
+        use crate::modules::gameinput::feel;
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Held by the tests that read a pad through the poll.
+        let _bind_lock = crate::modules::gameinput::bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = xiaohu_core::test_home::TestHome::new("menu-pad-rows");
+        let mut s = sample_state();
+        let row = find_extra(&s, "pad_left_sens").unwrap();
+        s.menu.page = PAGE_PAD;
+        s.menu.cursor[PAGE_PAD] = 0;
+        act_on(&mut s, RIGHT);
+        assert_eq!(s.extras[row].def.choices[s.extras[row].wanted].0, "110");
+        assert!(!s.extras[row].pending_restart());
+        assert_eq!(s.file.get("pad_left_sens"), Some("110"));
+        let saved = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(saved.contains("XIAOHU_PAD_LEFT_SENS=110\r\n"), "{saved:?}");
+        // Back to the default: no value in the file, nothing changed for the pad.
+        act_on(&mut s, LEFT);
+        let saved = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(saved.contains("XIAOHU_PAD_LEFT_SENS=\r\n"), "{saved:?}");
+        assert!(feel::ask("pad_left_sens", "100"));
     }
 
     #[test]
@@ -4314,21 +4411,25 @@ mod tests {
         let mut s = sample_state();
 
         let p0 = build_menu_view(&s);
-        assert_eq!(p0.page_tabs.len(), 3);
-        assert!(p0.page_tabs[0].active && !p0.page_tabs[1].active && !p0.page_tabs[2].active);
+        let active = |view: &MenuView| view.page_tabs.iter().map(|t| t.active).collect::<Vec<_>>();
+        assert_eq!(active(&p0), [true, false, false, false]);
         assert_eq!(p0.tabs.len(), 5, "Page 0 keeps its 5-section sidebar");
 
         s.menu.page = 1;
         let p1 = build_menu_view(&s);
-        assert_eq!(p1.page_tabs.len(), 3);
-        assert!(!p1.page_tabs[0].active && p1.page_tabs[1].active && !p1.page_tabs[2].active);
+        assert_eq!(active(&p1), [false, false, true, false]);
         assert!(p1.tabs.is_empty(), "Page 1 removes the page-repeating sidebar");
 
         s.menu.page = 2;
         let p2 = build_menu_view(&s);
-        assert_eq!(p2.page_tabs.len(), 3);
-        assert!(!p2.page_tabs[0].active && !p2.page_tabs[1].active && p2.page_tabs[2].active);
+        assert_eq!(active(&p2), [false, false, false, true]);
         assert!(p2.tabs.is_empty(), "Page 2 removes the page-repeating sidebar");
+
+        s.menu.page = PAGE_PAD;
+        let pad = build_menu_view(&s);
+        assert_eq!(active(&pad), [false, true, false, false]);
+        assert_eq!(pad.page_tabs[1].label, "Controller");
+        assert!(pad.tabs.is_empty());
 
         // All 10 locales render every page cleanly at 1920x1080 and 2560x1440.
         let langs: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(t, _)| t).collect();
@@ -5381,6 +5482,8 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         xiaohu_core::i18n::set_language(Some("en"));
+        let home = xiaohu_core::test_home::TestHome::new("pad-bind-editor");
+        let saved = || std::fs::read_to_string(home.victory_settings()).unwrap_or_default();
         bindings::reset_all();
 
         let mut s = sample_state();
@@ -5408,6 +5511,8 @@ mod tests {
         act_on(&mut s, RIGHT);
         assert_eq!(bindings::action_for_button(paddle_idx), TargetAction::Menu);
         assert_eq!(s.file.get("bind_paddle_r1"), Some("menu"));
+        // The launcher reads the same choice.
+        assert!(saved().contains("XIAOHU_PAD_BIND_PADDLE_R1=menu\r\n"), "{:?}", saved());
 
         // Clear selected row returns it to Default and removes the key from settings file.
         assert!(try_clear_selected_pad_binding(&mut s));
@@ -5416,6 +5521,7 @@ mod tests {
             TargetAction::Default
         );
         assert_eq!(s.file.get("bind_paddle_r1"), None);
+        assert!(saved().contains("XIAOHU_PAD_BIND_PADDLE_R1=\r\n"), "{:?}", saved());
 
         // Set a binding again, move to Reset row, verify two-press confirmation clears it.
         act_on(&mut s, RIGHT);
@@ -6209,6 +6315,7 @@ mod swallow_tests {
     #[test]
     fn reset_all_settings_removes_shadowing_alias_keys_from_victory_settings() {
         let _guard = crate::settings::test_globals();
+        let _bind_lock = crate::modules::gameinput::bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = xiaohu_core::test_home::TestHome::new("reset-all-alias-clear");
         let ini_path = home.path().join("settings.ini");
         std::fs::write(&ini_path, "[xiaohu]\n").unwrap();
@@ -6220,6 +6327,8 @@ mod swallow_tests {
                 "VICTORY_HDR_MAX_NITS=1000\r\n",
                 "XIAOHU_UPSCALER=fsr\r\n",
                 "VICTORY_CUSTOM_KEEP=42\r\n",
+                "XIAOHU_PAD_BIND_A=pad:b\r\n",
+                "XIAOHU_PAD_RIGHT_CURVE=quadratic\r\n",
                 "XIAOHU_DISPLAY_MODE=\r\n",
             ),
         )
@@ -6227,7 +6336,9 @@ mod swallow_tests {
         let mut s = State {
             path: ini_path,
             // "Window" as an older version left it, with the empty line above.
-            file: crate::settings::file::File::parse("[xiaohu]\ndisplay_mode = windowed\n"),
+            file: crate::settings::file::File::parse(
+                "[xiaohu]\ndisplay_mode = windowed\n[controller]\nbind_a = pad:b\n",
+            ),
             opts: xiaohu_game::settings::SETTINGS
                 .iter()
                 .map(|def| crate::settings::Opt {
@@ -6265,6 +6376,8 @@ mod swallow_tests {
         assert!(!out.contains("XIAOHU_UPSCALER"), "{out:?}");
         assert!(out.contains("VICTORY_CUSTOM_KEEP=42"), "{out:?}");
         assert!(!out.contains("DISPLAY_MODE"), "{out:?}");
+        assert!(!out.contains("XIAOHU_PAD_"), "{out:?}");
+        assert_eq!(s.file.get("bind_a"), None, "a button's action does not come back either");
         assert_eq!(s.file.get("display_mode"), Some("automatic"), "the old window does not come back");
     }
 }

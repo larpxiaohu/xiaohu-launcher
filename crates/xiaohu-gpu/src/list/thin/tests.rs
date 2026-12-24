@@ -889,6 +889,69 @@ fn the_default_is_off_at_every_processor_count_and_the_switch_turns_it_on() {
 }
 
 #[test]
+fn the_switch_can_name_render_phases() {
+    let phases = |asked: &str| decide(asked).phases;
+    let lighting = phases(" Lighting ").expect("the lighting");
+    assert!(decide("lighting").on && lighting.has(1));
+    assert!((0..300).filter(|&id| id != 1).all(|id| !lighting.has(id)));
+    let three = phases("phases: 1, 69,255").expect("three phases");
+    assert_eq!([1, 69, 255].map(|id| three.has(id)), [true; 3]);
+    assert_eq!([0, 2, 5, 191, 256, u32::MAX].map(|id| three.has(id)), [false; 6]);
+    for asked in ["phases:", "phases:256", "phases:1,", "phases:x", "phases", "1,11", "light"] {
+        assert!(!decide(asked).on && phases(asked).is_none(), "asked {asked:?}");
+    }
+    for asked in ["", "0", "1"] {
+        assert_eq!(phases(asked), None, "asked {asked:?}: every list or none");
+    }
+}
+
+#[test]
+fn fewer_threads_of_ours_translate_the_lists_of_chosen_phases() {
+    assert_eq!([4, 8, 12, 16, 24].map(|n| threads_for(n, false)), [2, 4, 6, 6, 6]);
+    assert_eq!([1, 4, 8, 12, 15, 16, 24, 32].map(|n| threads_for(n, true)), [1, 1, 2, 2, 2, 5, 5, 5]);
+}
+
+#[test]
+fn only_a_recording_begun_in_a_chosen_phase_is_written_down_and_then_to_its_close() {
+    FORCE_BY_PHASE.set(true);
+    let list = thin_list();
+    let this = this_of(&list);
+    let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+
+    // Outside: made at the calls, as without the switch.
+    assert_eq!(t_reset(this, allocator, std::ptr::null()), S_OK);
+    assert!(front(&list).rec.is_none());
+    t_topology(this, 4);
+    assert!(!t_allocate_upload(this, 32, 16).is_null());
+    assert_eq!(list.uploads.lock().unwrap().len(), 1);
+    assert_eq!(t_close(this), S_OK);
+    submitted_with_policy(&[this], false);
+
+    // Inside: written down, also after the phase, until the close.
+    let before = IN_CHOSEN.replace(true);
+    assert_eq!(t_reset(this, allocator, std::ptr::null()), S_OK);
+    phase_ends(before);
+    assert!(!chosen_here());
+    assert!(front(&list).open && front(&list).rec.is_some());
+    assert!(!t_allocate_upload(this, 32, 16).is_null());
+    assert!(list.uploads.lock().unwrap().is_empty(), "written down, not made yet");
+    // Closed without asking a thread of ours: the submission translates it.
+    let f = front(&list);
+    f.put(CLOSE, &[], &[]);
+    f.open = false;
+    f.publish();
+    let rec = f.rec().clone();
+    submitted_with_policy(&[this], false);
+    assert!(rec.done.load(Ordering::Acquire));
+    assert_eq!(list.uploads.lock().unwrap().len(), 1);
+
+    // Outside again: nothing of the recording before is left.
+    assert_eq!(t_reset(this, allocator, std::ptr::null()), S_OK);
+    assert!(front(&list).rec.is_none() && !front(&list).open);
+    FORCE_BY_PHASE.set(false);
+}
+
+#[test]
 fn our_threads_are_behind_when_as_many_recordings_wait_as_there_are_threads() {
     assert!(!behind(0, 2));
     assert!(!behind(1, 2));

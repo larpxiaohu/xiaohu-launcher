@@ -993,6 +993,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/permits.rs", include_str!("permits.rs")),
     ("pipeline/preload_process.rs", include_str!("preload_process.rs")),
     ("pipeline/pso_first.rs", include_str!("pso_first.rs")),
+    ("pipeline/refused.rs", include_str!("refused.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
     ("pipeline/spec.rs", include_str!("spec.rs")),
     ("primitive.rs", include_str!("../primitive.rs")),
@@ -1075,6 +1076,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("pipeline/permits.rs", "scheduling"),
     ("pipeline/preload_process.rs", "scheduling"),
     ("pipeline/pso_first.rs", "scheduling"),
+    ("pipeline/refused.rs", "scheduling: when one refused for want of memory is made again"),
     ("pipeline/spec.rs", "compute specialization made after the PSO, never recorded in the warm map"),
     ("primitive.rs", "rectangle/quad index expansion at draw time"),
     ("resource.rs", "format tables are hashed by value (hash_evaluated_descriptor_tables)"),
@@ -3023,6 +3025,8 @@ pub(crate) fn pipeline_key_with_ir(
         checked,
         persist_d3d12_blob,
     )
+    // The error of the last way tried: one refused for memory is made later.
+    .inspect_err(super::make::refused::note)
 }
 
 fn persist_d3d12_blob(pso: &ID3D12PipelineState, key: [u8; 16], replace: bool) {
@@ -4409,6 +4413,8 @@ pub(super) mod tests {
             "SAMPLER_SANITIZE",
             "HITCH_EXPLAIN",
             "GAME_CLOCK_LOG",
+            "TIMER_CARRY",
+            "SHORT_STEPS",
             "BG_COMMIT",
             "FRAME_RATE",
         ];

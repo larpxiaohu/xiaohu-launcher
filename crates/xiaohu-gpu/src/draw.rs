@@ -12792,6 +12792,9 @@ impl State {
         if self.masked_out_with(&p) {
             return Err(DrawSkip::Masked);
         }
+        if p.static_meta.in_turn {
+            crate::barriers::wait(list, crate::barriers::Wait::MeshOrder);
+        }
         self.prepare_resolved::<CAMERA>(list, &p, indexed, mesh).ok_or(DrawSkip::Dropped)
     }
 
@@ -15795,11 +15798,15 @@ impl State {
             // on another thread: its submission waits for it
             // ([`wait_for_heap_pass`]) and its refresh goes up before the
             // list runs (`crate::host::heap_pass_order`).
-            list.note_heap_pass(heap_pass_relied_on(
+            let stamp = frame.saturating_add(1);
+            let newest = heap_pass_relied_on(
                 HEAP_PASS_CLAIMED.load(Ordering::Acquire),
                 HEAP_PASS_COMPLETED.load(Ordering::Acquire),
-                frame.saturating_add(1),
-            ));
+                stamp,
+            );
+            // A list translated late may find a later frame's pass made: that
+            // one's refresh belongs to its own frame.
+            list.note_heap_pass(if crate::host::heap_pass_own_frame() { newest.min(stamp) } else { newest });
             return Some(gpu);
         };
         let _hitch = crate::hitch::Kind::HeapPass.enter();
@@ -22877,6 +22884,13 @@ impl State {
         }
         if kind == DISPATCH && p.static_meta.hair_resolve {
             self.note_hair_tables();
+        }
+        if p.static_meta.in_turn {
+            crate::barriers::wait(list, crate::barriers::Wait::MeshOrder);
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!("plants of the fields: each draw waits for the one before it (XIAOHU_MESH_ORDER)");
+            });
         }
         if kind != DISPATCH && p.static_meta.window_mask && crate::perf_flags::window_fence() {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
@@ -30380,6 +30394,7 @@ mod picks_tests {
             tess_domain_mesh: false,
             needs_exposure_check: false,
             window_mask: false,
+            in_turn: false,
             hair_resolve: false,
             lights: None,
         };
@@ -32446,6 +32461,7 @@ mod cpub_tests {
             tess_domain_mesh: false,
             needs_exposure_check: false,
             window_mask: false,
+            in_turn: false,
             hair_resolve: false,
             lights: None,
         };

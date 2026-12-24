@@ -1,9 +1,10 @@
 //! JSON schema export of the F1 settings menu for the Xiaohu Launcher.
 //!
 //! Built directly from the same Rust tables the in-game F1 overlay uses
-//! (`menu::PAGE0_LAYOUT`, `xiaohu_game::settings::SETTINGS`, `super::EXTRAS`,
-//! and `super::victory_writes_for_opt`) so the launcher and F1 menu cannot
-//! drift apart.
+//! (`menu::PAGE0_LAYOUT`, `menu::PAD_LAYOUT`, `xiaohu_game::settings::SETTINGS`,
+//! `super::EXTRAS`, and `super::victory_writes_for_opt`) so the launcher and F1
+//! menu cannot drift apart. The controller's buttons, an editor in the menu, are
+//! a row each here (`gameinput::bindings::BUTTONS`).
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -11,11 +12,12 @@ use std::fmt::Write as _;
 use xiaohu_game::settings::{Page, SETTINGS, Setting, Target, When};
 
 use super::file::victory_txt;
-use super::menu::{PAGE0_LAYOUT, Page0Item, UNREAD, opt_offered, section_fallback};
+use super::menu::{PAD_LAYOUT, PAGE0_LAYOUT, Page0Item, UNREAD, opt_offered, section_fallback};
 use super::{
     EXTRAS, ExtraDef, SWITCH_ROWS, choice_label_key, extra_choice_label_key, title_case_choice,
     victory_env_alias, victory_key_for_opt, victory_writes_for_opt,
 };
+use crate::modules::gameinput::bindings::{self, TargetAction};
 
 struct PageSpec {
     id: &'static str,
@@ -170,6 +172,10 @@ pub(super) fn extra_read_keys(def: &ExtraDef) -> Vec<String> {
         "ds5_triggers" => {
             push_unique_str(&mut keys, "VICTORY_DUALSENSE_TRIGGERS");
             push_unique_str(&mut keys, "VICTORY_DS_TRIGGERS");
+        }
+        "ds_light" => {
+            push_unique_str(&mut keys, "VICTORY_DUALSENSE_LIGHTBAR");
+            push_unique_str(&mut keys, "VICTORY_DS5_LIGHTBAR");
         }
         _ => {}
     }
@@ -606,6 +612,19 @@ fn build_extra_spec(
                 _ => {}
             }
         }
+        if def.key == "ps_input" {
+            let more: &[&str] = match ini_val {
+                "direct" => &["both", "on"],
+                "xbox" => &["off"],
+                _ => &["default"],
+            };
+            for &a in more {
+                push_unique_str(&mut aliases, a);
+            }
+        }
+        if ini_val == "off" && crate::modules::gameinput::feel::PERCENT_ROWS.contains(&def.key) {
+            push_unique_str(&mut aliases, "0");
+        }
         if def.is_toggle || SWITCH_ROWS.contains(&def.key) {
             if matches!(ini_val, "off" | "normal") {
                 for a in ["0", "off", "false", "no"] {
@@ -676,6 +695,110 @@ fn build_extra_spec(
     }
 }
 
+/// The launcher's row for one of the controller's buttons: the menu's editor
+/// (`menu::Action::PadBindingsEditor`) offers the same actions and keeps the
+/// choice in the same line.
+fn build_button_spec(def: &'static bindings::ButtonDef, page: &'static str, section: &'static str) -> SettingSpec {
+    let values = bindings::menu_action_choices()
+        .iter()
+        .map(|&action| {
+            let id = action.to_ini_value();
+            // The button's own action is an empty line.
+            let value = if action == TargetAction::Default { String::new() } else { id.clone() };
+            let (label_key, detail, label_fallback) = match action {
+                TargetAction::Default => ("pad_bind.action.default", None, "Default".to_owned()),
+                TargetAction::Disabled => ("pad_bind.action.none", None, "Nothing".to_owned()),
+                TargetAction::Menu => ("pad_bind.action.menu", None, "F1 Menu".to_owned()),
+                TargetAction::PerfPanel => ("pad_bind.action.perf_panel", None, "Perf Panel (F9)".to_owned()),
+                TargetAction::FirstPerson => ("pad_bind.action.first_person", None, "First Person (F7)".to_owned()),
+                TargetAction::PadButton(bit) => {
+                    let to = bindings::BUTTONS.iter().find(|b| b.bit == bit).unwrap_or(&bindings::BUTTONS[0]);
+                    (to.label_key, None, to.fallback_label.to_owned())
+                }
+                TargetAction::Key(vk) => {
+                    let key = bindings::display_key_name(vk);
+                    let label = format!("Key: {key}");
+                    ("pad_bind.action.key", Some(key), label)
+                }
+            };
+            let mut aliases = vec![value.clone(), id.clone()];
+            aliases.dedup();
+            ValueSpec {
+                id,
+                value: value.clone(),
+                label_key: Some(label_key),
+                label_detail_key: None,
+                label_detail_fallback: detail,
+                label_fallback,
+                aliases,
+                writes: vec![WritePair { key: def.var.to_owned(), value }],
+                clear_if: Vec::new(),
+                match_when: Vec::new(),
+            }
+        })
+        .collect();
+    SettingSpec {
+        id: def.row,
+        page,
+        section: Some(section_id_from_key(section)),
+        section_label_key: Some(section),
+        section_label_fallback: Some(section_fallback(section).to_owned()),
+        label_key: def.label_key.to_owned(),
+        label_fallback: def.fallback_label.to_owned(),
+        about_key: "pad_bind.row.about".to_owned(),
+        about_fallback: "What this button does in the game. Default is its own action.".to_owned(),
+        key: def.var.to_owned(),
+        read_keys: vec![def.var.to_owned(), bindings::alias_var(def.var)],
+        kind: "choice",
+        default_id: TargetAction::Default.to_ini_value(),
+        restart_needed: false,
+        values,
+    }
+}
+
+/// Walks a page laid out by hand: its rows with an exported setting, under the
+/// section each stands in. A section with no such row is left out.
+fn add_layout(
+    page: &'static str,
+    layout: &[Page0Item],
+    sections: &mut Vec<SectionSpec>,
+    settings: &mut Vec<SettingSpec>,
+) {
+    let mut cur_section: Option<&'static str> = None;
+    for &item in layout {
+        let rows: Vec<SettingSpec> = match item {
+            Page0Item::Section(sec_key) => {
+                cur_section = Some(sec_key);
+                continue;
+            }
+            Page0Item::Opt(key) if opt_offered(key) => {
+                SETTINGS.iter().filter(|s| s.key == key).take(1).map(|def| build_opt_spec(def, page, cur_section)).collect()
+            }
+            Page0Item::Extra(key) => {
+                EXTRAS.iter().filter(|e| e.key == key).take(1).map(|def| build_extra_spec(def, page, cur_section)).collect()
+            }
+            Page0Item::Action(super::menu::Action::PadBindingsEditor) => cur_section.map_or_else(Vec::new, |section| {
+                bindings::BUTTONS.iter().map(|def| build_button_spec(def, page, section)).collect()
+            }),
+            Page0Item::Opt(_) | Page0Item::Action(_) => Vec::new(),
+        };
+        if rows.is_empty() {
+            continue;
+        }
+        if let Some(sec_key) = cur_section
+            && !sections.iter().any(|s| s.label_key == sec_key)
+        {
+            sections.push(SectionSpec {
+                id: section_id_from_key(sec_key),
+                page,
+                label_key: sec_key,
+                label_fallback: section_fallback(sec_key).to_owned(),
+            });
+        }
+        settings.extend(rows);
+    }
+}
+
 fn build_schema() -> MenuSchema {
     let pages = vec![
         PageSpec {
@@ -687,6 +810,13 @@ fn build_schema() -> MenuSchema {
                 "{} — Upscaling, Frame Gen, Overlays, DualSense & Saves.",
                 xiaohu_core::version::brand()
             ),
+        },
+        PageSpec {
+            id: "controller",
+            label_key: "menu.page.controller",
+            label_fallback: "Controller",
+            about_key: "menu.page_about.controller",
+            about_fallback: "Sticks, vibration, PlayStation controllers and what each button does.".to_owned(),
         },
         PageSpec {
             id: "picture",
@@ -707,47 +837,9 @@ fn build_schema() -> MenuSchema {
     let mut sections: Vec<SectionSpec> = Vec::new();
     let mut settings: Vec<SettingSpec> = Vec::new();
 
-    // Page 0 (Xiaohu curated): walk `menu::PAGE0_LAYOUT` directly.
-    let mut cur_section: Option<&'static str> = None;
-    for &item in PAGE0_LAYOUT {
-        match item {
-            Page0Item::Section(sec_key) => {
-                cur_section = Some(sec_key);
-            }
-            Page0Item::Opt(key) if !opt_offered(key) => {}
-            Page0Item::Opt(key) => {
-                if let Some(def) = SETTINGS.iter().find(|s| s.key == key) {
-                    if let Some(sec_key) = cur_section
-                        && !sections.iter().any(|s| s.label_key == sec_key)
-                    {
-                        sections.push(SectionSpec {
-                            id: section_id_from_key(sec_key),
-                            page: "xiaohu",
-                            label_key: sec_key,
-                            label_fallback: section_fallback(sec_key).to_owned(),
-                        });
-                    }
-                    settings.push(build_opt_spec(def, "xiaohu", cur_section));
-                }
-            }
-            Page0Item::Extra(key) => {
-                if let Some(def) = EXTRAS.iter().find(|e| e.key == key) {
-                    if let Some(sec_key) = cur_section
-                        && !sections.iter().any(|s| s.label_key == sec_key)
-                    {
-                        sections.push(SectionSpec {
-                            id: section_id_from_key(sec_key),
-                            page: "xiaohu",
-                            label_key: sec_key,
-                            label_fallback: section_fallback(sec_key).to_owned(),
-                        });
-                    }
-                    settings.push(build_extra_spec(def, "xiaohu", cur_section));
-                }
-            }
-            Page0Item::Action(_) => {}
-        }
-    }
+    // Page 0 (Xiaohu curated) and the controller's: the menu's own layouts.
+    add_layout("xiaohu", PAGE0_LAYOUT, &mut sections, &mut settings);
+    add_layout("controller", PAD_LAYOUT, &mut sections, &mut settings);
 
     // Page 1 (Picture): exact same filter & order as `menu::entries_for_page(s, 1)`.
     for def in SETTINGS.iter().filter(|s| s.page == Page::Picture && opt_offered(s.key)) {
@@ -1090,7 +1182,7 @@ mod tests {
         let schema = build_schema();
         let json = menu_schema_json();
 
-        let page_ids = ["xiaohu", "picture", "untested"];
+        let page_ids = ["xiaohu", "picture", "untested", "controller"];
         for (page_idx, page_id) in page_ids.iter().enumerate() {
             let expected: Vec<&str> = menu::entries_for_page(&state, page_idx)
                 .into_iter()
@@ -1105,6 +1197,8 @@ mod tests {
                 .iter()
                 .filter(|s| s.page == *page_id)
                 .map(|s| s.id)
+                // A row each here, one editor in the menu.
+                .filter(|id| !bindings::is_controller_key(id))
                 .collect();
             assert_eq!(
                 actual, expected,
@@ -1633,6 +1727,31 @@ mod tests {
         assert!(schema.managed_keys.contains("XIAOHU_SHADOW_SHARPNESS"));
     }
 
+    /// The launcher writes what the bindings read, and shows what the menu wrote.
+    #[test]
+    fn the_controllers_buttons_are_a_row_each_that_the_bindings_read() {
+        let schema = build_schema();
+        let rows: Vec<&SettingSpec> =
+            schema.settings.iter().filter(|s| s.section.as_deref() == Some("pad_buttons")).collect();
+        assert_eq!(rows.len(), bindings::BUTTON_COUNT);
+        for (row, def) in rows.iter().zip(&bindings::BUTTONS) {
+            assert_eq!((row.id, row.page, row.key.as_str()), (def.row, "controller", def.var));
+            assert_eq!(row.default_id, "default");
+            assert!(schema.managed_keys.contains(def.var), "{}", def.var);
+            assert_eq!(row.values.len(), bindings::menu_action_choices().len());
+            for (value, &action) in row.values.iter().zip(bindings::menu_action_choices()) {
+                assert_eq!(value.writes.len(), 1);
+                assert_eq!(value.writes[0].key, def.var);
+                assert_eq!(TargetAction::parse(&value.writes[0].value), Some(action), "{}", value.id);
+                assert_eq!(value.id, action.to_ini_value());
+            }
+        }
+        let reset = all_reset_keys();
+        for key in ["XIAOHU_PAD_BIND_A", "VICTORY_PAD_BIND_A", "XIAOHU_PAD_VIBRATION", "VICTORY_DS5_LIGHTBAR"] {
+            assert!(reset.iter().any(|k| k == key), "{key}");
+        }
+    }
+
     #[test]
     fn mnk_mode_and_ds5_icons_match_runtime_defaults_and_explicit_off() {
         let schema = build_schema();
@@ -1647,7 +1766,7 @@ mod tests {
         let ds_icons = schema
             .settings
             .iter()
-            .find(|s| s.id == "ds5_icons" && s.page == "xiaohu")
+            .find(|s| s.id == "ds5_icons" && s.page == "controller")
             .expect("ds5_icons in schema");
         assert_eq!(ds_icons.default_id, "auto");
         let off = ds_icons.values.iter().find(|v| v.id == "off").unwrap();

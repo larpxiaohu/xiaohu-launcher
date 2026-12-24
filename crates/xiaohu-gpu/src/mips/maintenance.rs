@@ -4,12 +4,37 @@
 
 use std::collections::HashMap;
 
-use super::{Store, StoreTexture};
+use super::{Name, Store, StoreTexture};
 use crate::cardmem::Figures;
 use crate::texheap::{self, Block};
 
 const SWEEP_MS: u64 = 1000;
 const WHOLE_HEAP_MILLI: u64 = 1000;
+
+/// A texture on the kept side, with where it lies written beside its name.
+///
+/// The looks over all of them (up to many thousands, under the lock the
+/// title's threads wait for) then read this map alone, not the store's entry
+/// and the texture of each, which lie all over the memory.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kept {
+    pub(super) name: Name,
+    /// Its heap and its bytes there. Both stay as they are while the texture
+    /// lives. None: not known when it was kept; asked for at each look.
+    place: Option<(u64, u64)>,
+}
+
+impl Kept {
+    pub(super) fn of(name: Name, texture: &impl StoreTexture) -> Self {
+        Self { name, place: texture.placement().map(|p| (p.heap(), p.bytes())) }
+    }
+}
+
+impl From<Name> for Kept {
+    fn from(name: Name) -> Self {
+        Self { name, place: None }
+    }
+}
 
 /// Cached occupancy and store eligibility at the last pressure sweep.
 #[derive(Default)]
@@ -37,6 +62,18 @@ impl Sweep {
 }
 
 impl<T: StoreTexture> Store<T> {
+    /// The kept textures that lie in a heap of streamed textures, least
+    /// recently kept first.
+    pub(super) fn places(&self) -> impl Iterator<Item = KeptPiece> + '_ {
+        self.kept.iter().filter_map(|(&since, kept)| {
+            let (heap, bytes) = kept.place.or_else(|| {
+                let entry = self.by_name.get(&kept.name).filter(|entry| entry.users == 0)?;
+                entry.hosted.placement().map(|p| (p.heap(), p.bytes()))
+            })?;
+            (heap != 0).then_some(KeptPiece { since, heap, bytes })
+        })
+    }
+
     /// Drop complete cache-only heaps up to the device deficit.
     pub(super) fn compact(&mut self, frame: u64, card: Figures) -> u64 {
         if self.kept.is_empty() {
@@ -58,20 +95,10 @@ impl<T: StoreTexture> Store<T> {
             return 0;
         }
         self.sweep.checked_tick = Some(self.tick);
-        let kept = self.kept.iter().filter_map(|(&since, name)| {
-            let entry = self.by_name.get(name)?;
-            let placement = entry.hosted.placement()?;
-            let heap = placement.heap();
-            (heap != 0 && entry.users == 0).then_some(KeptPiece {
-                since,
-                heap,
-                bytes: placement.bytes(),
-            })
-        });
         let mut selected = Vec::new();
         let rejected = select(
             self.sweep.last_sparse.blocks(),
-            kept,
+            self.places(),
             texheap::block(),
             need,
             texheap::drain,
@@ -87,10 +114,10 @@ impl<T: StoreTexture> Store<T> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct KeptPiece {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KeptPiece {
     since: u64,
-    heap: u64,
+    pub(super) heap: u64,
     bytes: u64,
 }
 
@@ -149,8 +176,81 @@ fn select(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
     use super::*;
+    use crate::texheap::Placement;
     const MIB: u64 = 1 << 20;
+
+    /// A texture that counts how often it is asked where it lies.
+    #[derive(Clone)]
+    struct Placed(Arc<(Option<Placement>, AtomicUsize)>);
+
+    impl Placed {
+        fn at(place: Option<(u64, u64)>) -> Self {
+            let placement = place.map(|(heap, bytes)| {
+                let (piece, _) = crate::pieces::test_support::counted_resource();
+                Placement::test_piece_at(piece.into(), heap, bytes)
+            });
+            Self(Arc::new((placement, AtomicUsize::new(0))))
+        }
+
+        fn asked(&self) -> usize {
+            self.0.1.load(Relaxed)
+        }
+    }
+
+    impl StoreTexture for Placed {
+        fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+
+        fn unmade(&self) -> bool {
+            false
+        }
+
+        fn bytes(&self) -> Option<u64> {
+            Some(MIB)
+        }
+
+        fn placement(&self) -> Option<&Placement> {
+            self.0.1.fetch_add(1, Relaxed);
+            self.0.0.as_ref()
+        }
+
+        fn leaving(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_look_over_the_kept_textures_finds_what_each_would_say_and_asks_none() {
+        let mut store = Store::<Placed> { limit: u64::MAX, ..Store::default() };
+        // The third has no piece of a heap, the fourth's heap is not known.
+        let places = [Some((7, 3 * MIB)), Some((9, MIB)), None, Some((0, MIB)), Some((7, MIB))];
+        let textures = places.map(Placed::at);
+        for (n, texture) in textures.iter().enumerate() {
+            let name = Name { path: 1, index: n as u32, first: 0 };
+            assert!(store.enter_at(name, [0; 14], texture, None, 1, false));
+            assert!(store.release_at(name, texture, 1, false));
+        }
+        let asked = || textures.each_ref().map(Placed::asked);
+        let before = asked();
+        let beside: Vec<KeptPiece> = store.places().collect();
+        // Only the one that said nothing when it was kept is asked again.
+        let mut expected = before;
+        expected[2] += 1;
+        assert_eq!(asked(), expected);
+        let piece = |since, heap, bytes| KeptPiece { since, heap, bytes };
+        assert_eq!(beside, [piece(1, 7, 3 * MIB), piece(2, 9, MIB), piece(5, 7, MIB)]);
+
+        // Kept with the name alone, each is asked: the same places.
+        for kept in store.kept.values_mut() {
+            *kept = kept.name.into();
+        }
+        assert_eq!(store.places().collect::<Vec<_>>(), beside);
+    }
 
     #[test]
     fn block_evict_ignores_the_reserve_and_checks_at_most_once_a_second() {

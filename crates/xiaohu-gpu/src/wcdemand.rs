@@ -32,7 +32,8 @@
 //! times, the live allocations' lock let go meanwhile so a free can give
 //! pages back ([`COMMIT_RETRIES`]); still refused, the allocation stays
 //! live and uncommitted, its pages committed one by one as they are touched,
-//! and a page the handler cannot commit either is recorded
+//! and a page the handler cannot commit either, two seconds long
+//! ([`commit_touched`]), is recorded
 //! (`xiaohu_core::commit`) and left to the crash report.
 //!
 //! With `XIAOHU_TITLE_HEAPS_ON_TOUCH` the whole 64 KiB chunks of a large
@@ -73,6 +74,10 @@ struct LiveRange {
 /// Tries of a commit refused at the commit limit, again, after a yield
 /// each: a free on another thread meanwhile gives commit back.
 const COMMIT_RETRIES: usize = 3;
+/// Naps of 10 ms ([`touch_nap`]) in which a page touched at the commit limit
+/// is asked for again: Windows grows the page file meanwhile, or another
+/// thread or program gives memory back. The other way out is the crash.
+const TOUCH_NAPS: u32 = 200;
 /// Refused commits said in full before only the powers of two are.
 const SAID_REFUSALS: u64 = 8;
 
@@ -462,6 +467,38 @@ fn refused_live_at(live: &BTreeMap<usize, LiveRange>, at: usize) -> bool {
         .is_some_and(|(&start, range)| range.commit_failed && at - start < range.len)
 }
 
+/// For a handler of a touched page, where a refusal ends the game: `ask`s for
+/// its commit (the host's error code if refused), again after a few yields,
+/// then after a `nap` each, [`TOUCH_NAPS`] at most, while the refusal is the
+/// commit limit's. The naps it took, or the last error. Takes no lock and no
+/// memory.
+pub fn commit_touched(mut ask: impl FnMut() -> Result<(), i32>, mut nap: impl FnMut()) -> Result<u32, i32> {
+    let mut asked = ask();
+    for _ in 0..COMMIT_RETRIES {
+        if asked.is_ok() {
+            break;
+        }
+        std::thread::yield_now();
+        asked = ask();
+    }
+    let mut naps = 0;
+    while let Err(code) = asked {
+        if naps == TOUCH_NAPS || !xiaohu_core::commit::is_commitment_limit_code(Some(code)) {
+            return Err(code);
+        }
+        nap();
+        naps += 1;
+        asked = ask();
+    }
+    Ok(naps)
+}
+
+/// The nap of [`commit_touched`]: 10 ms.
+pub fn touch_nap() {
+    // SAFETY: takes a plain duration.
+    unsafe { windows_sys::Win32::System::Threading::Sleep(10) };
+}
+
 /// Installs the handler for an access of the heap outside a live
 /// allocation, once. (`crate::ontouch` has it installed before its own, which
 /// must be asked first.)
@@ -485,23 +522,31 @@ pub(crate) fn install() {
         // SAFETY: a page of the heap's reservation. No lock is taken: a
         // free giving the same page back at this moment leaves it to fault
         // once more.
-        let commit = || unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-        // Refused (the commit limit): again after a yield, a few times, with
-        // no lock held and nothing allocated; then recorded for the crash
-        // report, which this fault, passed on, ends in.
-        let mut done = commit();
-        for _ in 0..COMMIT_RETRIES {
-            if !done.is_null() {
-                break;
+        let commit = || {
+            let done = unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+            if done.is_null() {
+                // `raw_os_error` of the last error: a plain code, no allocation.
+                Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            } else {
+                Ok(())
             }
-            std::thread::yield_now();
-            done = commit();
-        }
-        if done.is_null() {
-            // `raw_os_error` of the last error: a plain code, no allocation.
-            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            xiaohu_core::commit::record_failure(xiaohu_core::commit::Subsystem::WriteCombinedFault, page, PAGE, code);
-            return EXCEPTION_CONTINUE_SEARCH;
+        };
+        // Refused (the commit limit): again, for a while, with no lock taken
+        // and nothing allocated; then recorded for the crash report, which
+        // this fault, passed on, ends in.
+        let naps = match commit_touched(commit, touch_nap) {
+            Ok(naps) => naps,
+            Err(code) => {
+                xiaohu_core::commit::record_failure(xiaohu_core::commit::Subsystem::WriteCombinedFault, page, PAGE, code);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        };
+        if naps != 0 {
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                waited_ms = naps * 10,
+                "write-combined heap: Windows refused a page at its commit limit and gave it after a wait"
+            );
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {
             // A page of a live allocation whose eager commit was refused is
@@ -541,6 +586,32 @@ pub(crate) fn install() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_touched_page_waits_out_the_commit_limit_and_nothing_else() {
+        const LIMIT: i32 = xiaohu_core::commit::ERROR_COMMITMENT_LIMIT;
+        // How the host answers while `until` naps have not passed.
+        let run = |until: u32, code: i32| {
+            let naps = std::cell::Cell::new(0);
+            let mut asks = 0;
+            let got = commit_touched(
+                || {
+                    asks += 1;
+                    if naps.get() < until { Err(code) } else { Ok(()) }
+                },
+                || naps.set(naps.get() + 1),
+            );
+            (got, naps.get(), asks)
+        };
+        assert_eq!(run(0, LIMIT), (Ok(0), 0, 1), "given at once: asked once");
+        // 300 ms at the limit, then a page: the crash of before.
+        let yields = COMMIT_RETRIES as u32;
+        assert_eq!(run(30, LIMIT), (Ok(30), 30, 1 + yields + 30));
+        assert_eq!(run(TOUCH_NAPS, LIMIT).0, Ok(TOUCH_NAPS));
+        assert_eq!(run(u32::MAX, LIMIT), (Err(LIMIT), TOUCH_NAPS, 1 + yields + TOUCH_NAPS), "not for ever");
+        // Another refusal (no such address) will not pass: no nap.
+        assert_eq!(run(u32::MAX, 487), (Err(487), 0, 1 + yields));
+    }
 
     #[test]
     fn failed_commit_then_first_touch_preserves_shared_page_until_a_frees() {

@@ -151,7 +151,13 @@ impl Placement {
     /// A reference-counted test piece for drop tests only. Never pass it to the allocator.
     #[cfg(test)]
     pub(crate) fn test_piece(piece: windows::core::IUnknown) -> Self {
-        Self { piece, heap: 0, bytes: 0 }
+        Self::test_piece_at(piece, 0, 0)
+    }
+
+    /// [`Placement::test_piece`], said to lie in `heap` with `bytes`.
+    #[cfg(test)]
+    pub(crate) fn test_piece_at(piece: windows::core::IUnknown, heap: u64, bytes: u64) -> Self {
+        Self { piece, heap, bytes }
     }
 
     /// Takes a reference to the private piece of a newly made mip.

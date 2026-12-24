@@ -1,11 +1,13 @@
-//! Controller button remapping (`XIAOHU_PAD_BINDINGS=1`, alias `VICTORY_PAD_BINDINGS`, off by default).
+//! Controller button remapping: in effect as soon as a button has another action than its own
+//! (`XIAOHU_PAD_BINDINGS`, alias `VICTORY_PAD_BINDINGS`: `0` never, `1` always).
 //!
-//! When enabled, reads `[controller]` entries from `settings.ini` (`bind_<button> = <action>`)
-//! and remaps pad buttons, triggers, and extra buttons/paddles after host pads are read and
-//! before the title sees them. When the switch is off, the runtime hook is never entered and
-//! pad state passes through unchanged.
+//! The actions are `[controller]` entries of `settings.ini` (`bind_<button> = <action>`), under
+//! a line for the button in `victory-settings.txt` ([`ButtonDef::var`], which the launcher
+//! writes). They remap pad buttons, triggers, and extra buttons/paddles after host pads are
+//! read and before the title sees them. With nothing bound the runtime hook is never entered
+//! and pad state passes through unchanged.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use super::{
@@ -54,6 +56,10 @@ pub const TITLE_BUTTON_COUNT: usize = 16;
 #[derive(Clone, Copy, Debug)]
 pub struct ButtonDef {
     pub key: &'static str,
+    /// The button's row in the launcher, and its `settings.ini` key.
+    pub row: &'static str,
+    /// The variable (a line of `victory-settings.txt`) that names its action.
+    pub var: &'static str,
     pub bit: u32,
     pub label_key: &'static str,
     pub fallback_label: &'static str,
@@ -62,9 +68,11 @@ pub struct ButtonDef {
 }
 
 /// All bindable controller buttons in menu order (title buttons first, then extra buttons/paddles).
-pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
+pub static BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     ButtonDef {
         key: "a",
+        row: "bind_a",
+        var: "XIAOHU_PAD_BIND_A",
         bit: A,
         label_key: "pad_bind.btn.a",
         fallback_label: "A / Cross",
@@ -73,6 +81,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "b",
+        row: "bind_b",
+        var: "XIAOHU_PAD_BIND_B",
         bit: B,
         label_key: "pad_bind.btn.b",
         fallback_label: "B / Circle",
@@ -81,6 +91,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "x",
+        row: "bind_x",
+        var: "XIAOHU_PAD_BIND_X",
         bit: X,
         label_key: "pad_bind.btn.x",
         fallback_label: "X / Square",
@@ -89,6 +101,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "y",
+        row: "bind_y",
+        var: "XIAOHU_PAD_BIND_Y",
         bit: Y,
         label_key: "pad_bind.btn.y",
         fallback_label: "Y / Triangle",
@@ -97,6 +111,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "lb",
+        row: "bind_lb",
+        var: "XIAOHU_PAD_BIND_LB",
         bit: LEFT_SHOULDER,
         label_key: "pad_bind.btn.lb",
         fallback_label: "LB / L1",
@@ -105,6 +121,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "rb",
+        row: "bind_rb",
+        var: "XIAOHU_PAD_BIND_RB",
         bit: RIGHT_SHOULDER,
         label_key: "pad_bind.btn.rb",
         fallback_label: "RB / R1",
@@ -113,6 +131,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "lt",
+        row: "bind_lt",
+        var: "XIAOHU_PAD_BIND_LT",
         bit: LT_BIT,
         label_key: "pad_bind.btn.lt",
         fallback_label: "LT / L2",
@@ -121,6 +141,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "rt",
+        row: "bind_rt",
+        var: "XIAOHU_PAD_BIND_RT",
         bit: RT_BIT,
         label_key: "pad_bind.btn.rt",
         fallback_label: "RT / R2",
@@ -129,6 +151,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "ls",
+        row: "bind_ls",
+        var: "XIAOHU_PAD_BIND_LS",
         bit: LEFT_STICK,
         label_key: "pad_bind.btn.ls",
         fallback_label: "LS / L3",
@@ -137,6 +161,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "rs",
+        row: "bind_rs",
+        var: "XIAOHU_PAD_BIND_RS",
         bit: RIGHT_STICK,
         label_key: "pad_bind.btn.rs",
         fallback_label: "RS / R3",
@@ -145,6 +171,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "view",
+        row: "bind_view",
+        var: "XIAOHU_PAD_BIND_VIEW",
         bit: VIEW,
         label_key: "pad_bind.btn.view",
         fallback_label: "View / Back",
@@ -153,6 +181,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "menu",
+        row: "bind_menu",
+        var: "XIAOHU_PAD_BIND_MENU",
         bit: MENU,
         label_key: "pad_bind.btn.menu",
         fallback_label: "Menu / Options",
@@ -161,6 +191,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "up",
+        row: "bind_up",
+        var: "XIAOHU_PAD_BIND_UP",
         bit: UP,
         label_key: "pad_bind.btn.up",
         fallback_label: "D-pad Up",
@@ -169,6 +201,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "down",
+        row: "bind_down",
+        var: "XIAOHU_PAD_BIND_DOWN",
         bit: DOWN,
         label_key: "pad_bind.btn.down",
         fallback_label: "D-pad Down",
@@ -177,6 +211,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "left",
+        row: "bind_left",
+        var: "XIAOHU_PAD_BIND_LEFT",
         bit: LEFT,
         label_key: "pad_bind.btn.left",
         fallback_label: "D-pad Left",
@@ -185,6 +221,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "right",
+        row: "bind_right",
+        var: "XIAOHU_PAD_BIND_RIGHT",
         bit: RIGHT,
         label_key: "pad_bind.btn.right",
         fallback_label: "D-pad Right",
@@ -193,6 +231,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "create",
+        row: "bind_create",
+        var: "XIAOHU_PAD_BIND_CREATE",
         bit: CREATE_BIT,
         label_key: "pad_bind.btn.create",
         fallback_label: "Create / Share (PS)",
@@ -201,6 +241,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "touchpad",
+        row: "bind_touchpad",
+        var: "XIAOHU_PAD_BIND_TOUCHPAD",
         bit: TOUCHPAD_BIT,
         label_key: "pad_bind.btn.touchpad",
         fallback_label: "Touchpad click (PS)",
@@ -209,6 +251,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "guide",
+        row: "bind_guide",
+        var: "XIAOHU_PAD_BIND_GUIDE",
         bit: GUIDE_BIT,
         label_key: "pad_bind.btn.guide",
         fallback_label: "Guide / PS",
@@ -217,6 +261,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "misc",
+        row: "bind_misc",
+        var: "XIAOHU_PAD_BIND_MISC",
         bit: MISC_BIT,
         label_key: "pad_bind.btn.misc",
         fallback_label: "Share / Mute",
@@ -225,6 +271,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "paddle_r1",
+        row: "bind_paddle_r1",
+        var: "XIAOHU_PAD_BIND_PADDLE_R1",
         bit: PADDLE_R1_BIT,
         label_key: "pad_bind.btn.paddle_r1",
         fallback_label: "Paddle R1 (P1)",
@@ -233,6 +281,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "paddle_l1",
+        row: "bind_paddle_l1",
+        var: "XIAOHU_PAD_BIND_PADDLE_L1",
         bit: PADDLE_L1_BIT,
         label_key: "pad_bind.btn.paddle_l1",
         fallback_label: "Paddle L1 (P2)",
@@ -241,6 +291,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "paddle_r2",
+        row: "bind_paddle_r2",
+        var: "XIAOHU_PAD_BIND_PADDLE_R2",
         bit: PADDLE_R2_BIT,
         label_key: "pad_bind.btn.paddle_r2",
         fallback_label: "Paddle R2 (P3)",
@@ -249,6 +301,8 @@ pub const BUTTONS: [ButtonDef; BUTTON_COUNT] = [
     },
     ButtonDef {
         key: "paddle_l2",
+        row: "bind_paddle_l2",
+        var: "XIAOHU_PAD_BIND_PADDLE_L2",
         bit: PADDLE_L2_BIT,
         label_key: "pad_bind.btn.paddle_l2",
         fallback_label: "Paddle L2 (P4)",
@@ -298,19 +352,47 @@ const MENU_KEY_TARGETS: &[u8] = &[
     0x78, // F9
 ];
 
-/// Whether controller button bindings are active (`XIAOHU_PAD_BINDINGS=1` / `VICTORY_PAD_BINDINGS=1`).
-/// Read once at startup and logged once; off by default.
-pub fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either("XIAOHU_PAD_BINDINGS", "VICTORY_PAD_BINDINGS");
+/// `XIAOHU_PAD_BINDINGS` / `VICTORY_PAD_BINDINGS` as set from outside, if at all.
+/// Read once and logged once.
+fn switch() -> Option<bool> {
+    static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
+    *SWITCH.get_or_init(|| {
+        let asked = xiaohu_core::switch::asked_either("XIAOHU_PAD_BINDINGS", "VICTORY_PAD_BINDINGS");
         tracing::info!(
-            enabled = on,
             "controller bindings: {} (XIAOHU_PAD_BINDINGS)",
-            if on { "on" } else { "off" }
+            match asked {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "on once a button has another action",
+            }
         );
-        on
+        asked
     })
+}
+
+/// Whether a button or combination has another action than its own.
+static BOUND: AtomicBool = AtomicBool::new(false);
+
+fn runs(switch: Option<bool>, bound: bool) -> bool {
+    switch.unwrap_or(bound)
+}
+
+/// Whether the bindings are in effect: something is bound, or
+/// `XIAOHU_PAD_BINDINGS=1`; never with `XIAOHU_PAD_BINDINGS=0`.
+pub fn enabled() -> bool {
+    runs(switch(), BOUND.load(Ordering::Relaxed))
+}
+
+/// Whether `XIAOHU_PAD_BINDINGS=0` holds the bindings back.
+pub fn switched_off() -> bool {
+    switch() == Some(false)
+}
+
+/// Whether the pads' readers report the buttons the title does not know
+/// (paddles, Create, Guide): for the bindings, and for the F1 menu's "Find a
+/// button" while it is open.
+pub(super) fn reads_extra() -> bool {
+    enabled() || (crate::settings::is_open() && !switched_off())
 }
 
 /// Looks up a button index in [`BUTTONS`] by canonical key or alias (ASCII case-insensitive).
@@ -337,8 +419,7 @@ pub fn setting_key_for_button(idx: usize) -> String {
 
 /// Whether `key` belongs to the `[controller]` bindings family in `settings.ini`.
 pub fn is_controller_key(key: &str) -> bool {
-    let k = key.trim();
-    k.len() > 5 && k[..5].eq_ignore_ascii_case("bind_")
+    strip_prefix_ignore_ascii_case(key.trim(), "bind_").is_some_and(|name| !name.is_empty())
 }
 
 /// Parses a virtual-key specification after `key:` (named key, single ASCII letter/digit, or `0xNN`).
@@ -519,11 +600,9 @@ impl TargetAction {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    // `get`: a text of the player's may have a longer character there.
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
 }
 
 /// Ordered list of actions offered when cycling a binding in the F1 menu.
@@ -696,6 +775,12 @@ impl BindingRouter {
         }
     }
 
+    /// Takes the buttons held now as held before, and drops every combination.
+    fn note_held(&mut self, pads: &[Option<PadState>; PADS]) {
+        self.prev_bits = std::array::from_fn(|slot| pads[slot].as_ref().map_or(0, effective_bits));
+        self.latched_chords = [0; PADS];
+    }
+
     /// Applies `table` across all connected pads, mutating `pads` and appending any
     /// bound keyboard keys to `keys`. Always strips [`PRIVATE_BITS`] from every pad.
     pub(super) fn apply_poll(
@@ -757,8 +842,8 @@ impl BindingRouter {
 
             let mut strip_mask = PRIVATE_BITS;
             let mut add_buttons = 0u32;
-            let mut add_lt = false;
-            let mut add_rt = false;
+            let mut add_lt = 0.0f32;
+            let mut add_rt = 0.0f32;
             let mut zero_lt = false;
             let mut zero_rt = false;
 
@@ -779,6 +864,22 @@ impl BindingRouter {
             if active_chords != 0 && (current & CREATE_BIT) != 0 {
                 // Keep Create's underlying VIEW bit from leaking to the title while firing a chord.
                 strip_mask |= VIEW;
+            }
+
+            // PlayStation pads report `VIEW` with Create and with the touchpad.
+            // If those of the two that are held have actions of their own, it
+            // is not pressed; but Create + Options still opens the menu.
+            let mut held = current;
+            let view_from = current & (CREATE_BIT | TOUCHPAD_BIT);
+            if view_from != 0
+                && BUTTONS.iter().zip(&table.single).all(|(def, &action)| {
+                    view_from & def.bit == 0 || action != TargetAction::Default
+                })
+            {
+                held &= !VIEW;
+                if current & (CREATE_BIT | MENU) != CREATE_BIT | MENU {
+                    strip_mask |= VIEW;
+                }
             }
 
             for (idx, def) in BUTTONS.iter().enumerate() {
@@ -805,22 +906,36 @@ impl BindingRouter {
                 }
 
                 let action = table.single[idx];
-                if action == TargetAction::Default || (current & def.bit) == 0 {
+                if action == TargetAction::Default {
+                    continue;
+                }
+                // A bound trigger does not reach the title by its first half
+                // either, and on a trigger it stays as far down as it is pulled.
+                if def.bit == LT_BIT || def.bit == RT_BIT {
+                    let pull = if def.bit == LT_BIT {
+                        zero_lt = true;
+                        pad.left_trigger
+                    } else {
+                        zero_rt = true;
+                        pad.right_trigger
+                    };
+                    match action {
+                        TargetAction::PadButton(LT_BIT) => {
+                            add_lt = add_lt.max(pull);
+                            continue;
+                        }
+                        TargetAction::PadButton(RT_BIT) => {
+                            add_rt = add_rt.max(pull);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if (held & def.bit) == 0 {
                     continue;
                 }
                 // Consume the source button so the title does not also receive it.
                 strip_mask |= def.bit;
-                if def.bit == LT_BIT {
-                    zero_lt = true;
-                }
-                if def.bit == RT_BIT {
-                    zero_rt = true;
-                }
-                // On PlayStation pads touchpad click also sets `VIEW`; suppress `VIEW`
-                // when `touchpad` is bound unless `create` is also held.
-                if def.bit == TOUCHPAD_BIT && (current & CREATE_BIT) == 0 {
-                    strip_mask |= VIEW;
-                }
                 let pressed = (rising & def.bit) != 0;
                 apply_action(
                     action,
@@ -841,12 +956,8 @@ impl BindingRouter {
             if zero_rt {
                 pad.right_trigger = 0.0;
             }
-            if add_lt {
-                pad.left_trigger = 1.0;
-            }
-            if add_rt {
-                pad.right_trigger = 1.0;
-            }
+            pad.left_trigger = pad.left_trigger.max(add_lt);
+            pad.right_trigger = pad.right_trigger.max(add_rt);
         }
 
         outcome
@@ -859,8 +970,8 @@ fn apply_action(
     pressed: bool,
     outcome: &mut PollOutcome,
     add_buttons: &mut u32,
-    add_lt: &mut bool,
-    add_rt: &mut bool,
+    add_lt: &mut f32,
+    add_rt: &mut f32,
     keys: &mut Vec<KeyState>,
     scan_code: &impl Fn(u8) -> u32,
 ) {
@@ -876,8 +987,8 @@ fn apply_action(
             outcome.menu_actions |= crate::settings::FIRST_PERSON;
         }
         TargetAction::PadButton(target_bit) => match target_bit {
-            LT_BIT => *add_lt = true,
-            RT_BIT => *add_rt = true,
+            LT_BIT => *add_lt = 1.0,
+            RT_BIT => *add_rt = 1.0,
             b => *add_buttons |= b & !PRIVATE_BITS,
         },
         TargetAction::Key(vk) => {
@@ -926,11 +1037,40 @@ pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 /// on the latest poll. Read by the F1 "Find a button" helper.
 static RAW_HELD_BITS: AtomicU32 = AtomicU32::new(0);
 
+/// Changes the live table and notes whether anything is bound now.
+fn change(by: impl FnOnce(&mut BindingTable)) {
+    let mut table = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    by(&mut table);
+    BOUND.store(!table.is_all_default(), Ordering::Relaxed);
+}
+
 /// Loads `[controller]` entries from `settings.ini` into the active binding table.
 pub fn load_from_entries<'a>(entries: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
     let (parsed, warnings) = BindingTable::parse_entries(entries);
-    let mut guard = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = parsed;
+    change(|table| *table = parsed);
+    warnings
+}
+
+/// The `VICTORY_*` spelling of a button's variable.
+pub fn alias_var(var: &str) -> String {
+    var.replacen("XIAOHU_", "VICTORY_", 1)
+}
+
+/// Lays the buttons' variables over the table: `get` gives a name's value, if
+/// there is one. An empty value is the button's own action. Returns warnings.
+pub fn lay_over(get: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    change(|table| {
+        for (idx, def) in BUTTONS.iter().enumerate() {
+            let Some(raw) = get(def.var).or_else(|| get(&alias_var(def.var))) else {
+                continue;
+            };
+            match TargetAction::parse(&raw) {
+                Some(action) => table.set(idx, action),
+                None => warnings.push(format!("{}: unknown action `{raw}`", def.var)),
+            }
+        }
+    });
     warnings
 }
 
@@ -941,10 +1081,7 @@ pub fn action_for_button(idx: usize) -> TargetAction {
 
 /// Updates the live binding for button index `idx`.
 pub fn set_action_for_button(idx: usize, action: TargetAction) {
-    TABLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set(idx, action);
+    change(|table| table.set(idx, action));
 }
 
 /// Returns the current PlayStation `Create + <button>` binding for button index `idx`.
@@ -957,15 +1094,12 @@ pub fn action_for_create_chord(idx: usize) -> TargetAction {
 
 /// Updates the live PlayStation `Create + <button>` binding for button index `idx`.
 pub fn set_action_for_create_chord(idx: usize, action: TargetAction) {
-    TABLE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .set_create_chord(idx, action);
+    change(|table| table.set_create_chord(idx, action));
 }
 
 /// Resets every binding in the live table back to `TargetAction::Default`.
 pub fn reset_all() {
-    TABLE.lock().unwrap_or_else(|e| e.into_inner()).clear_all();
+    change(BindingTable::clear_all);
 }
 
 /// Returns the raw button bitmask (including `LT_BIT`, `RT_BIT`, and extra/paddle bits)
@@ -974,9 +1108,23 @@ pub fn raw_held_bits() -> u32 {
     RAW_HELD_BITS.load(Ordering::Relaxed)
 }
 
-/// Records raw held bits from `pads` (called even when `XIAOHU_PAD_BINDINGS=0` if the
-/// F1 Controller Bindings screen is open, or on every poll when enabled).
-pub(super) fn note_raw_held(pads: &[Option<PadState>; PADS]) {
+/// What a poll does while the bindings are not in effect: with the F1 menu open
+/// it notes what is held, for "Find a button" and so that a button held while
+/// the first binding is made does not count as pressed anew. The title never
+/// gets a private bit.
+pub(super) fn pass(pads: &mut [Option<PadState>; PADS], menu_open: bool) {
+    if menu_open {
+        note_raw_held(pads);
+        ROUTER.lock().unwrap_or_else(|e| e.into_inner()).note_held(pads);
+    }
+    for pad in pads.iter_mut().flatten() {
+        pad.buttons &= !PRIVATE_BITS;
+    }
+}
+
+/// Records raw held bits from `pads`: on every poll with the bindings in
+/// effect, and while the F1 menu is open.
+fn note_raw_held(pads: &[Option<PadState>; PADS]) {
     let all = pads
         .iter()
         .flatten()
@@ -1010,6 +1158,60 @@ mod tests {
             None,
             None,
         ]
+    }
+
+    #[test]
+    fn bindings_run_once_something_is_bound_unless_switched_off() {
+        assert!(!runs(None, false));
+        assert!(runs(None, true));
+        assert!(runs(Some(true), false));
+        assert!(!runs(Some(false), true));
+    }
+
+    #[test]
+    fn a_buttons_variable_goes_over_its_line_in_the_menus_file() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(load_from_entries([("bind_a", "pad:b"), ("bind_x", "none"), ("bind_y", "menu")]).is_empty());
+        let lines = [
+            ("XIAOHU_PAD_BIND_A", "pad:y"),
+            ("XIAOHU_PAD_BIND_X", ""),
+            ("VICTORY_PAD_BIND_PADDLE_L1", "key:space"),
+            ("XIAOHU_PAD_BIND_B", "nonsense"),
+        ];
+        let warnings =
+            lay_over(|name| lines.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned()));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let action = |name: &str| action_for_button(button_index(name).unwrap());
+        assert_eq!(action("a"), TargetAction::PadButton(Y));
+        assert_eq!(action("x"), TargetAction::Default, "an empty line is the button's own");
+        assert_eq!(action("y"), TargetAction::Menu, "no line: the menu's file counts");
+        assert_eq!(action("b"), TargetAction::Default);
+        assert_eq!(action("paddle_l1"), TargetAction::Key(0x20));
+        assert!(BOUND.load(Ordering::Relaxed));
+        reset_all();
+        assert!(!BOUND.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn every_button_has_its_own_row_and_variable() {
+        for (idx, def) in BUTTONS.iter().enumerate() {
+            assert_eq!(def.row, setting_key_for_button(idx));
+            assert_eq!(def.var, format!("XIAOHU_PAD_BIND_{}", def.key.to_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn a_button_held_when_the_first_binding_is_made_is_not_pressed_anew() {
+        let mut router = BindingRouter::new();
+        let mut table = BindingTable::new();
+        table.set(button_index("a").unwrap(), TargetAction::Menu);
+        router.note_held(&pad_with(A));
+        let mut keys = Vec::new();
+        let outcome = router.apply_poll(&table, &mut pad_with(A), &mut keys, true, |_| 0);
+        assert_eq!(outcome, PollOutcome::default());
+        router.apply_poll(&table, &mut pad_with(0), &mut keys, true, |_| 0);
+        let outcome = router.apply_poll(&table, &mut pad_with(A), &mut keys, true, |_| 0);
+        assert_eq!(outcome.menu_actions, crate::settings::TOGGLE);
     }
 
     #[test]
@@ -1170,6 +1372,67 @@ mod tests {
         assert_eq!(p.buttons, LEFT_SHOULDER);
         assert_eq!(p.left_trigger, 0.0);
         assert_eq!(p.right_trigger, 1.0);
+    }
+
+    /// One poll of a pad at rest before, with the bindings `entries`.
+    fn polled(entries: &[(&str, &str)], pad: PadState) -> PadState {
+        let (table, warnings) = BindingTable::parse_entries(entries.iter().copied());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut pads = [Some(pad), None, None, None];
+        BindingRouter::new().apply_poll(&table, &mut pads, &mut Vec::new(), false, |_| 0);
+        pads[0].unwrap()
+    }
+
+    #[test]
+    fn a_bound_trigger_gives_the_title_nothing_of_its_first_half() {
+        let pulled = |left_trigger| PadState { left_trigger, right_trigger: 0.2, ..Default::default() };
+        for (pull, buttons) in [(0.1, 0), (0.49, 0), (0.5, X), (1.0, X)] {
+            let out = polled(&[("bind_lt", "pad:x")], pulled(pull));
+            assert_eq!((out.buttons, out.left_trigger, out.right_trigger), (buttons, 0.0, 0.2), "{pull}");
+        }
+        assert_eq!(polled(&[("bind_lt", "none")], pulled(0.4)).left_trigger, 0.0);
+    }
+
+    #[test]
+    fn triggers_that_change_places_keep_their_pull() {
+        let pad = PadState { left_trigger: 0.3, right_trigger: 0.8, ..Default::default() };
+        let out = polled(&[("bind_lt", "pad:rt"), ("bind_rt", "pad:lt")], pad);
+        assert_eq!((out.buttons, out.left_trigger, out.right_trigger), (0, 0.8, 0.3));
+        // Both on one: the further pull; a button on a trigger pulls it whole.
+        let out = polled(&[("bind_lt", "pad:rt")], pad);
+        assert_eq!((out.left_trigger, out.right_trigger), (0.0, 0.8));
+        let out = polled(&[("bind_a", "pad:lt")], PadState { buttons: A, ..pad });
+        assert_eq!((out.buttons, out.left_trigger, out.right_trigger), (0, 1.0, 0.8));
+    }
+
+    #[test]
+    fn a_bound_create_or_touchpad_is_not_view_as_well() {
+        let buttons = |entries: &[(&str, &str)], buttons| {
+            polled(entries, PadState { buttons, ..Default::default() }).buttons
+        };
+        let create = VIEW | CREATE_BIT;
+        let touchpad = VIEW | TOUCHPAD_BIT;
+        assert_eq!(buttons(&[("bind_create", "pad:x")], create), X);
+        assert_eq!(buttons(&[("bind_create", "none")], create), 0);
+        assert_eq!(buttons(&[("bind_create", "pad:x"), ("bind_view", "pad:y")], create), X);
+        assert_eq!(buttons(&[("bind_touchpad", "pad:x")], touchpad), X);
+        // The one that is not bound is View still.
+        assert_eq!(buttons(&[("bind_create", "none")], touchpad), VIEW);
+        assert_eq!(buttons(&[("bind_touchpad", "none")], create | TOUCHPAD_BIT), VIEW);
+        // Create + Options opens the F1 menu whatever Create does.
+        assert_eq!(buttons(&[("bind_create", "none")], create | MENU), VIEW | MENU);
+    }
+
+    #[test]
+    fn a_line_in_any_script_is_read_without_harm() {
+        for text in ["тест", "пробел", "按键空格", "é", "bin\u{e9}_a", "bind_"] {
+            assert!(!is_controller_key(text), "{text}");
+            assert_eq!(TargetAction::parse(text), None, "{text}");
+        }
+        assert!(is_controller_key(" BIND_a "));
+        let (table, warnings) = BindingTable::parse_entries([("bind_é", "none"), ("bind_a", "клавиша")]);
+        assert!(table.is_all_default());
+        assert_eq!(warnings.len(), 2);
     }
 
     #[test]

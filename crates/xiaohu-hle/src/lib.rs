@@ -53,6 +53,7 @@ pub mod fast_detail;
 pub mod firstperson;
 pub mod fov;
 pub mod gameclock;
+mod movesteps;
 pub mod title_presets;
 mod host;
 pub mod moment_feed;

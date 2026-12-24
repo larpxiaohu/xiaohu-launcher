@@ -15,6 +15,11 @@ pub fn install(hash: &str, base: usize) {
     {
         return;
     }
+    // Its pop_lock has the same call, and orders the ready jobs itself.
+    if crate::subrender::split_recording() {
+        tracing::warn!("XIAOHU_LIGHTING_AFTER_PREPASS is left out: split recording (XIAOHU_REA_SCHED) is on and owns the same call");
+        return;
+    }
     BASE.store(base, Ordering::Release);
     // Only the worker's lock call immediately before its pop. Coordinator
     // enqueues, signals, joins and submits continue through native code.

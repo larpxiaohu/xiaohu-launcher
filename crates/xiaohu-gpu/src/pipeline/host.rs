@@ -230,6 +230,16 @@ fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, int
 /// levels of detail discards pixels by a dither.
 const CABLE_MESH: &str = "38ad582f523fd7cf";
 
+/// The mesh program of the pieces of plants a car throws up in the crop fields. An RX 7900 XT is
+/// reported to hang in its draws where they run side by side.
+const FIELD_PLANTS: &str = "b09233175cb86373";
+
+/// Whether each draw of mesh program `mesh` waits for the one before it (`on`:
+/// `XIAOHU_MESH_ORDER`, off by default).
+fn drawn_in_turn(mesh: &str, on: bool) -> bool {
+    on && mesh.eq_ignore_ascii_case(FIELD_PLANTS)
+}
+
 /// Whether a mesh pipeline of mesh program `mesh` is made without the conservative
 /// rasterization the title asks for.
 ///
@@ -1225,6 +1235,8 @@ pub(crate) struct StaticDispatchMeta {
     pub(crate) tess_domain_mesh: bool,
     pub(crate) needs_exposure_check: bool,
     pub(crate) window_mask: bool,
+    /// Each draw waits for the one before it ([`drawn_in_turn`]).
+    pub(crate) in_turn: bool,
     pub(crate) hair_resolve: bool,
     /// The title's lights, counted for the log (`crate::picturewatch`).
     pub(crate) lights: Option<crate::picturewatch::Lights>,
@@ -1270,6 +1282,8 @@ impl StaticDispatchMeta {
             tess_domain_mesh,
             needs_exposure_check,
             window_mask,
+            in_turn: mesh
+                && stages.first().is_some_and(|s| drawn_in_turn(&s.shader.hash, crate::perf_flags::mesh_order())),
             hair_resolve,
             lights,
         }
@@ -4544,6 +4558,14 @@ mod host_blend_tests {
         let host = host_blend_for(&both, &t, false);
         assert_eq!(target(&host.RenderTarget[0]), target(&both.RenderTarget[0]));
         assert!(!host.RenderTarget[1].BlendEnable.as_bool());
+    }
+
+    #[test]
+    fn only_the_plants_of_the_fields_are_drawn_in_turn_and_only_when_asked() {
+        assert!(drawn_in_turn(FIELD_PLANTS, true));
+        assert!(drawn_in_turn("B09233175CB86373", true));
+        assert!(!drawn_in_turn(FIELD_PLANTS, false));
+        assert!(!drawn_in_turn(CABLE_MESH, true) && !drawn_in_turn("", true));
     }
 
     #[test]

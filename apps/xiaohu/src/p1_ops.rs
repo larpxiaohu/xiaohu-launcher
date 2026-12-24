@@ -113,6 +113,11 @@ pub fn install(hash: &str, base: usize) {
     if !xiaohu_gpu::diag_p1_ops() || hash != crate::hooks::RETAIL_BUILD {
         return;
     }
+    // Its first_rt has the first of the two calls below.
+    if crate::subrender::split_recording() {
+        tracing::warn!("XIAOHU_DIAG_P1_OPS is left out: split recording (XIAOHU_REA_SCHED) is on and owns one of the same calls");
+        return;
+    }
     BASE.store(base, Ordering::Release);
     let sites = [
         (

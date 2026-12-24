@@ -881,6 +881,7 @@ pub fn resolve_settings_updates(
             || k == "XIAOHU_TEST_FEED_HANDOVER_STALL_MS"
             || k == "XIAOHU_TEST_STALE_PAGES"
             || k == "XIAOHU_TEST_UPLOAD_REFUSE"
+            || k == "XIAOHU_TEST_REFUSE_PIPELINES"
             || k == "XIAOHU_TEST_PIECE_ZERO"
             || k == "XIAOHU_TEST_SMALL_COPY_FILL"
             || k == "XIAOHU_TEST_SUBMIT_STALL_MS"
@@ -938,6 +939,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_CARD_BUDGET", "XIAOHU_CARD_BUDGET"),
         ("VICTORY_SIMULATE_VRAM_MB", "XIAOHU_SIMULATE_VRAM_MB"),
         ("VICTORY_BVH_MISS", "XIAOHU_BVH_MISS"),
+        ("VICTORY_RAYLESS_HITS_SKIP", "XIAOHU_RAYLESS_HITS_SKIP"),
         ("VICTORY_HW_RT_LIFT", "XIAOHU_HW_RT_LIFT"),
         ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
         ("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET"),
@@ -964,9 +966,12 @@ pub fn resolve_settings_updates(
         ("VICTORY_AMD_WAVE32_LANE_MASK", "XIAOHU_AMD_WAVE32_LANE_MASK"),
         ("VICTORY_AMD_LOOP_EXIT", "XIAOHU_AMD_LOOP_EXIT"),
         ("VICTORY_AMD_JOIN_EDGES", "XIAOHU_AMD_JOIN_EDGES"),
+        ("VICTORY_RT_BROKEN_POINTS", "XIAOHU_RT_BROKEN_POINTS"),
+        ("VICTORY_MESH_ORDER", "XIAOHU_MESH_ORDER"),
         ("VICTORY_COMMITTED_GUARD", "XIAOHU_COMMITTED_GUARD"),
         ("VICTORY_SHADER_PLAIN_BRANCH", "XIAOHU_SHADER_PLAIN_BRANCH"),
         ("VICTORY_FSR_RESOLVE_ORDER", "XIAOHU_FSR_RESOLVE_ORDER"),
+        ("VICTORY_FSR_VERSION", "XIAOHU_FSR_VERSION"),
         ("VICTORY_INDIRECT_CLAMP_FLUSH", "XIAOHU_INDIRECT_CLAMP_FLUSH"),
         ("VICTORY_INDIRECT_OVER_EXTRA", "XIAOHU_INDIRECT_OVER_EXTRA"),
         ("VICTORY_AMD_SCALAR_CLAMP", "XIAOHU_AMD_SCALAR_CLAMP"),
@@ -991,6 +996,8 @@ pub fn resolve_settings_updates(
         ("VICTORY_INTEL_EVERY_THREAD_WAITS", "XIAOHU_INTEL_EVERY_THREAD_WAITS"),
         ("VICTORY_INTEL_MESH_FOLD", "XIAOHU_INTEL_MESH_FOLD"),
         ("VICTORY_INTEL_SHARED_ROOTS", "XIAOHU_INTEL_SHARED_ROOTS"),
+        ("VICTORY_HEAP_PASS_OWN_FRAME", "XIAOHU_HEAP_PASS_OWN_FRAME"),
+        ("VICTORY_PIPELINE_LATER", "XIAOHU_PIPELINE_LATER"),
         ("VICTORY_TEST_VENDOR", "XIAOHU_TEST_VENDOR"),
         ("VICTORY_PIPELINE_TRACE", "XIAOHU_PIPELINE_TRACE"),
         ("VICTORY_NVIDIA_SHADOW_REPLACE", "XIAOHU_NVIDIA_SHADOW_REPLACE"),
@@ -998,8 +1005,12 @@ pub fn resolve_settings_updates(
         ("VICTORY_CONTROLS", "XIAOHU_CONTROLS"),
         ("VICTORY_MNK_BINDINGS", "XIAOHU_CONTROLS_INI"),
         ("VICTORY_MNK_PRESET", "XIAOHU_MNK_PRESET"),
+        ("VICTORY_AUDIO_RETRY", "XIAOHU_AUDIO_RETRY"),
+        ("VICTORY_AUDIO_51", "XIAOHU_AUDIO_51"),
         ("VICTORY_CORES", "XIAOHU_CORES"),
         ("VICTORY_HYBRID_POOLS", "XIAOHU_HYBRID_POOLS"),
+        ("VICTORY_HYBRID_ANY_PROCESSOR", "XIAOHU_HYBRID_ANY_PROCESSOR"),
+        ("VICTORY_ACCESS_KEYS_GUARD", "XIAOHU_ACCESS_KEYS_GUARD"),
         ("VICTORY_DUALSENSE", "XIAOHU_DUALSENSE"),
         ("VICTORY_DUALSENSE_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
         ("VICTORY_DS5_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
@@ -1007,6 +1018,40 @@ pub fn resolve_settings_updates(
         ("VICTORY_DUALSENSE_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
         ("VICTORY_DS5_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
         ("VICTORY_DS_LIGHTBAR", "XIAOHU_DS_LIGHTBAR"),
+        ("VICTORY_PAD_BINDINGS", "XIAOHU_PAD_BINDINGS"),
+        ("VICTORY_PAD_LEFT_SENS", "XIAOHU_PAD_LEFT_SENS"),
+        ("VICTORY_PAD_LEFT_CURVE", "XIAOHU_PAD_LEFT_CURVE"),
+        ("VICTORY_PAD_LEFT_DEADZONE", "XIAOHU_PAD_LEFT_DEADZONE"),
+        ("VICTORY_PAD_RIGHT_SENS", "XIAOHU_PAD_RIGHT_SENS"),
+        ("VICTORY_PAD_RIGHT_CURVE", "XIAOHU_PAD_RIGHT_CURVE"),
+        ("VICTORY_PAD_RIGHT_DEADZONE", "XIAOHU_PAD_RIGHT_DEADZONE"),
+        ("VICTORY_PAD_TRIGGER_DEADZONE", "XIAOHU_PAD_TRIGGER_DEADZONE"),
+        ("VICTORY_PAD_VIBRATION", "XIAOHU_PAD_VIBRATION"),
+        ("VICTORY_DS_TRIGGER_STRENGTH", "XIAOHU_DS_TRIGGER_STRENGTH"),
+        ("VICTORY_PAD_BIND_A", "XIAOHU_PAD_BIND_A"),
+        ("VICTORY_PAD_BIND_B", "XIAOHU_PAD_BIND_B"),
+        ("VICTORY_PAD_BIND_X", "XIAOHU_PAD_BIND_X"),
+        ("VICTORY_PAD_BIND_Y", "XIAOHU_PAD_BIND_Y"),
+        ("VICTORY_PAD_BIND_LB", "XIAOHU_PAD_BIND_LB"),
+        ("VICTORY_PAD_BIND_RB", "XIAOHU_PAD_BIND_RB"),
+        ("VICTORY_PAD_BIND_LT", "XIAOHU_PAD_BIND_LT"),
+        ("VICTORY_PAD_BIND_RT", "XIAOHU_PAD_BIND_RT"),
+        ("VICTORY_PAD_BIND_LS", "XIAOHU_PAD_BIND_LS"),
+        ("VICTORY_PAD_BIND_RS", "XIAOHU_PAD_BIND_RS"),
+        ("VICTORY_PAD_BIND_VIEW", "XIAOHU_PAD_BIND_VIEW"),
+        ("VICTORY_PAD_BIND_MENU", "XIAOHU_PAD_BIND_MENU"),
+        ("VICTORY_PAD_BIND_UP", "XIAOHU_PAD_BIND_UP"),
+        ("VICTORY_PAD_BIND_DOWN", "XIAOHU_PAD_BIND_DOWN"),
+        ("VICTORY_PAD_BIND_LEFT", "XIAOHU_PAD_BIND_LEFT"),
+        ("VICTORY_PAD_BIND_RIGHT", "XIAOHU_PAD_BIND_RIGHT"),
+        ("VICTORY_PAD_BIND_CREATE", "XIAOHU_PAD_BIND_CREATE"),
+        ("VICTORY_PAD_BIND_TOUCHPAD", "XIAOHU_PAD_BIND_TOUCHPAD"),
+        ("VICTORY_PAD_BIND_GUIDE", "XIAOHU_PAD_BIND_GUIDE"),
+        ("VICTORY_PAD_BIND_MISC", "XIAOHU_PAD_BIND_MISC"),
+        ("VICTORY_PAD_BIND_PADDLE_R1", "XIAOHU_PAD_BIND_PADDLE_R1"),
+        ("VICTORY_PAD_BIND_PADDLE_L1", "XIAOHU_PAD_BIND_PADDLE_L1"),
+        ("VICTORY_PAD_BIND_PADDLE_R2", "XIAOHU_PAD_BIND_PADDLE_R2"),
+        ("VICTORY_PAD_BIND_PADDLE_L2", "XIAOHU_PAD_BIND_PADDLE_L2"),
         ("VICTORY_PERF_OVERLAY", "XIAOHU_PERF_OVERLAY"),
         ("VICTORY_PANEL", "XIAOHU_PERF_OVERLAY"),
         ("VICTORY_DSTORAGE_STAGING_MB", "XIAOHU_DSTORAGE_STAGING_MB"),
@@ -1026,12 +1071,24 @@ pub fn resolve_settings_updates(
         ("VICTORY_SKIP_INTRO", "XIAOHU_SKIP_INTRO"),
         ("VICTORY_LOAD_TIP", "XIAOHU_LOAD_TIP"),
         ("VICTORY_FG_AUTO", "XIAOHU_FG_AUTO"),
+        ("VICTORY_REFLEX_FG_REST", "XIAOHU_REFLEX_FG_REST"),
         ("VICTORY_LOAD_GOVERNOR", "XIAOHU_LOAD_GOVERNOR"),
         ("VICTORY_FAST_DETAIL", "XIAOHU_FAST_DETAIL"),
         ("VICTORY_ROAD_AHEAD", "XIAOHU_ROAD_AHEAD"),
         ("VICTORY_BIND_SCOUT", "XIAOHU_BIND_SCOUT"),
+        ("VICTORY_TIMER_CARRY", "XIAOHU_TIMER_CARRY"),
+        ("VICTORY_SHORT_STEPS", "XIAOHU_SHORT_STEPS"),
+        ("VICTORY_NGX_PRIORITY", "XIAOHU_NGX_PRIORITY"),
+        ("VICTORY_RUMBLE_IDLE_PAD", "XIAOHU_RUMBLE_IDLE_PAD"),
+        ("VICTORY_BVH_FULL_ROOM", "XIAOHU_BVH_FULL_ROOM"),
+        ("VICTORY_ALLOC_PACE", "XIAOHU_ALLOC_PACE"),
+        ("VICTORY_MIP_RELEASE_APART", "XIAOHU_MIP_RELEASE_APART"),
+        ("VICTORY_RAM_LEAVE_START", "XIAOHU_RAM_LEAVE_START"),
+        ("VICTORY_HEAP_GIVE_BACK", "XIAOHU_HEAP_GIVE_BACK"),
+        ("VICTORY_PLACED_PAGES_RESET", "XIAOHU_PLACED_PAGES_RESET"),
         ("VICTORY_DRED_AFTER_HANG", "XIAOHU_DRED_AFTER_HANG"),
         ("VICTORY_INDIRECT_CPU_GATE", "XIAOHU_INDIRECT_CPU_GATE"),
+        ("VICTORY_READ_BOUNCE", "XIAOHU_READ_BOUNCE"),
         ("VICTORY_INDIRECT_BATCH_CLAMP", "XIAOHU_INDIRECT_BATCH_CLAMP"),
         ("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT", "XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT"),
         ("VICTORY_CACHE_ON_GAME_VOLUME", "XIAOHU_CACHE_ON_GAME_VOLUME"),
@@ -1616,6 +1673,8 @@ mod tests {
              VICTORY_NIS_SHARPEN=0.4\n\
              VICTORY_DUALSENSE_TRIGGERS=1\n\
              VICTORY_DUALSENSE_LIGHTBAR=amber\n\
+             VICTORY_PAD_RIGHT_CURVE=quadratic\n\
+             VICTORY_PAD_BIND_A=pad:b\n\
              VICTORY_DUALSENSE_ICONS=1\n",
         );
         let updates = resolve_settings_updates(&process_env, &entries);
@@ -1639,6 +1698,8 @@ mod tests {
         assert_eq!(updates.get("XIAOHU_SHARPENING").map(String::as_str), Some("0.4"));
         assert_eq!(updates.get("XIAOHU_DS_TRIGGERS").map(String::as_str), Some("1"));
         assert_eq!(updates.get("XIAOHU_DS_LIGHTBAR").map(String::as_str), Some("amber"));
+        assert_eq!(updates.get("XIAOHU_PAD_RIGHT_CURVE").map(String::as_str), Some("quadratic"));
+        assert_eq!(updates.get("XIAOHU_PAD_BIND_A").map(String::as_str), Some("pad:b"));
         assert_eq!(updates.get("XIAOHU_PROMPTS").map(String::as_str), Some("playstation"));
     }
 
@@ -2258,6 +2319,21 @@ mod pipeline_dir_tests {
         assert_eq!(updates.get("XIAOHU_DRED_AFTER_HANG"), None);
     }
 
+    /// The launcher sets the old name on Windows 10.
+    #[test]
+    fn victory_read_bounce_aliases_to_xiaohu() {
+        let process = BTreeMap::from([("VICTORY_READ_BOUNCE".to_owned(), "1".to_owned())]);
+        let updates = resolve_settings_updates(&process, &parse_settings_file(""));
+        assert_eq!(updates.get("XIAOHU_READ_BOUNCE").map(String::as_str), Some("1"));
+
+        let off = BTreeMap::from([
+            ("VICTORY_READ_BOUNCE".to_owned(), "1".to_owned()),
+            ("XIAOHU_READ_BOUNCE".to_owned(), "0".to_owned()),
+        ]);
+        let updates = resolve_settings_updates(&off, &parse_settings_file(""));
+        assert_eq!(updates.get("XIAOHU_READ_BOUNCE"), None);
+    }
+
     #[test]
     fn victory_indirect_cpu_gate_aliases_to_xiaohu() {
         let entries = parse_settings_file("VICTORY_INDIRECT_CPU_GATE=0\n");
@@ -2592,6 +2668,7 @@ mod pipeline_dir_tests {
             ("XIAOHU_SIMULATE_RAM_MB".to_owned(), "16259".to_owned()),
             ("XIAOHU_SIMULATE_CORES".to_owned(), "6+4".to_owned()),
             ("XIAOHU_TEST_STALE_PAGES".to_owned(), "1".to_owned()),
+            ("XIAOHU_TEST_REFUSE_PIPELINES".to_owned(), "40".to_owned()),
             ("XIAOHU_TEST_FRESH_VIEWS_HOLD_MS".to_owned(), "8".to_owned()),
             ("XIAOHU_UPLOAD_HEAP_KEEP".to_owned(), "0".to_owned()),
         ];
@@ -2602,6 +2679,7 @@ mod pipeline_dir_tests {
         assert_eq!(updates.get("XIAOHU_SIMULATE_RAM_MB"), None);
         assert_eq!(updates.get("XIAOHU_SIMULATE_CORES"), None);
         assert_eq!(updates.get("XIAOHU_TEST_STALE_PAGES"), None);
+        assert_eq!(updates.get("XIAOHU_TEST_REFUSE_PIPELINES"), None);
         assert_eq!(updates.get("XIAOHU_TEST_FRESH_VIEWS_HOLD_MS"), None);
         assert_eq!(updates.get("XIAOHU_UPLOAD_HEAP_KEEP").map(String::as_str), Some("0"));
     }

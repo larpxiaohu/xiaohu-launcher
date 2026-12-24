@@ -1,5 +1,6 @@
 //! Deferred translation of the title's command lists (`XIAOHU_THIN_LISTS`:
-//! off by default at every processor count, `=1` turns it on; see
+//! off by default at every processor count, `=1` turns it on for every
+//! list, `=lighting` for those of the title's lighting alone; see
 //! [`decide`]).
 //!
 //! Why: on a six-core CPU the frame waits for one title worker that records
@@ -89,33 +90,135 @@ static THREADS_N: AtomicUsize = AtomicUsize::new(0);
 /// Recordings waiting in [`READY`] (its length, kept beside it).
 static QUEUED_LEN: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether the title's lists are translated by threads of ours, and why
-/// (said once).
+/// The title's number for its lighting phase, the longest a recording thread
+/// has: the frame waits for it alone (13.6 ms in the parking scene, last of
+/// all recorders in 1,648 of 1,653 frames).
+const LIGHTING: u32 = 1;
+
+/// Render phases, by the title's numbers for them (below 256).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Phases([u64; 4]);
+
+impl Phases {
+    fn with(mut self, id: u32) -> Option<Phases> {
+        *self.0.get_mut(id as usize / 64)? |= 1 << (id % 64);
+        Some(self)
+    }
+
+    fn has(&self, id: u32) -> bool {
+        self.0.get(id as usize / 64).is_some_and(|word| (word >> (id % 64)) & 1 != 0)
+    }
+
+    /// `lighting`, or `phases:` and numbers with commas between them.
+    fn read(asked: &str) -> Option<Phases> {
+        if asked == "lighting" {
+            return Phases::default().with(LIGHTING);
+        }
+        asked
+            .strip_prefix("phases:")?
+            .split(',')
+            .try_fold(Phases::default(), |phases, id| phases.with(id.trim().parse().ok()?))
+    }
+}
+
+/// Whether the title's lists are translated by threads of ours, which, and
+/// why (said once).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Decision {
     pub(super) on: bool,
+    /// Only the recordings begun in these phases (none: every recording).
+    phases: Option<Phases>,
     pub(super) reason: &'static str,
 }
 
 /// `asked`: the value of `XIAOHU_THIN_LISTS` (or `VICTORY_THIN_LISTS`),
-/// empty when unset. `1` (on/true/yes) turns it on; anything else leaves it
-/// off, at every processor count.
+/// empty when unset. `1` (on/true/yes) turns it on for every list,
+/// `lighting` for the recordings of the title's lighting alone and
+/// `phases:1,11` for those of these phases; anything else leaves it off, at
+/// every processor count.
 ///
 /// Why off by default: in the city (10-11k draws a frame) our translating
 /// threads fall behind and the frame waits on them. A bench of the 12-or-more
 /// processors default against the released build gave +10.9 % fps but six
 /// hitch windows against one, and the owner's rule is never more stutter by
 /// default. (Earlier camera-turn runs: 12 logical processors +9 % fps, 4 no
-/// gain with more hitches.)
+/// gain with more hitches.) `lighting` is the answer to that: the one thread
+/// the frame waits for is relieved, and our threads get a fraction of the
+/// lists. Not measured yet.
 pub(super) fn decide(asked: &str) -> Decision {
-    match asked.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Decision { on: true, reason: "XIAOHU_THIN_LISTS=1 asks for it on" },
-        "0" | "off" | "false" | "no" => Decision { on: false, reason: "XIAOHU_THIN_LISTS=0 asks for it off" },
+    let asked = asked.trim().to_ascii_lowercase();
+    if let Some(phases) = Phases::read(&asked) {
+        return Decision {
+            on: true,
+            phases: Some(phases),
+            reason: "XIAOHU_THIN_LISTS asks for the lists of these render phases alone",
+        };
+    }
+    match asked.as_str() {
+        "1" | "on" | "true" | "yes" => {
+            Decision { on: true, phases: None, reason: "XIAOHU_THIN_LISTS=1 asks for it on" }
+        }
+        "0" | "off" | "false" | "no" => {
+            Decision { on: false, phases: None, reason: "XIAOHU_THIN_LISTS=0 asks for it off" }
+        }
         _ => Decision {
             on: false,
+            phases: None,
             reason: "default: off at every processor count (our threads fall behind in the city at 10-11k draws a frame: more hitches; XIAOHU_THIN_LISTS=1 turns it on)",
         },
     }
+}
+
+/// What `XIAOHU_THIN_LISTS` (or `VICTORY_THIN_LISTS`) asks for.
+fn decided() -> Decision {
+    static DECIDED: OnceLock<Decision> = OnceLock::new();
+    *DECIDED.get_or_init(|| {
+        let asked = std::env::var("XIAOHU_THIN_LISTS")
+            .or_else(|_| std::env::var("VICTORY_THIN_LISTS"))
+            .unwrap_or_default();
+        decide(&asked)
+    })
+}
+
+/// Only recordings begun in chosen phases are written down (set before
+/// [`ACTIVE`]).
+static BY_PHASE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The title records a chosen phase on this thread now.
+    static IN_CHOSEN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the render phases must be told ([`phase_begins`]): the switch
+/// names some. Asked before the title runs.
+pub(super) fn by_phase() -> bool {
+    decided().phases.is_some()
+}
+
+/// The title begins to record phase `id` on this thread. Returns what
+/// [`phase_ends`] is to put back.
+pub(super) fn phase_begins(id: u32) -> bool {
+    IN_CHOSEN.replace(decided().phases.is_some_and(|phases| phases.has(id)))
+}
+
+pub(super) fn phase_ends(before: bool) {
+    IN_CHOSEN.set(before);
+}
+
+/// Whether a recording begun on this thread now is written down for our
+/// threads. One begun is written down to its close, wherever that comes.
+pub(super) fn chosen_here() -> bool {
+    #[cfg(test)]
+    if FORCE_BY_PHASE.get() {
+        return IN_CHOSEN.get();
+    }
+    !BY_PHASE.load(Ordering::Relaxed) || IN_CHOSEN.get()
+}
+
+/// Whether threads of ours translate lists, later than the title records
+/// them.
+pub(super) fn translates_later() -> bool {
+    THREADS_N.load(Ordering::Relaxed) != 0
 }
 
 fn parse_thin_flag(primary: Option<&str>, alias: Option<&str>) -> bool {
@@ -147,11 +250,8 @@ pub(super) fn native_compute(kind: u32) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var("XIAOHU_THIN_LISTS")
-            .or_else(|_| std::env::var("VICTORY_THIN_LISTS"))
-            .unwrap_or_default();
         let processors = allowed_processors();
-        let decision = decide(&asked);
+        let decision = decided();
         if !decision.on {
             tracing::info!(
                 on = false,
@@ -178,7 +278,7 @@ pub(crate) fn on() -> bool {
         let submit_order = crate::perf_flags::env_bool_default_off(&ORDER, order_var, "thin submit order");
         let early_large = crate::perf_flags::thin_early_large();
         let tail_boost = crate::perf_flags::thin_tail_boost();
-        let requested = threads();
+        let requested = threads(decision.phases.is_some());
         let diag = queue_diag::start();
         if early_large {
             held(&READY).early_large = EarlyLarge::Scan;
@@ -194,9 +294,11 @@ pub(crate) fn on() -> bool {
         THREADS_N.store(threads.get(), Ordering::Relaxed);
         SELF_ON.store(self_translate, Ordering::Relaxed);
         crate::frame::enable_override();
+        BY_PHASE.store(decision.phases.is_some(), Ordering::Relaxed);
         ACTIVE.store(true, Ordering::SeqCst);
         tracing::info!(
             on = true,
+            by_phase = decision.phases.is_some(),
             threads = threads.get(),
             processors,
             reason = decision.reason,
@@ -224,6 +326,8 @@ thread_local! {
     /// Tests: this thread's kicks act as with `XIAOHU_THIN_SELF=1` and our
     /// threads behind.
     static FORCE_SELF: Cell<bool> = const { Cell::new(false) };
+    /// Tests: this thread's resets act as with `XIAOHU_THIN_LISTS=lighting`.
+    static FORCE_BY_PHASE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether a kick on this thread translates here ([`Front::kick`]).
@@ -248,9 +352,9 @@ fn translate_here(rec: &Arc<Rec>) -> bool {
     false
 }
 
-/// Translating threads: `XIAOHU_THIN_THREADS` (1-16), else half the logical
-/// processors the process may run on, 2 to 6.
-fn threads() -> usize {
+/// Translating threads: `XIAOHU_THIN_THREADS` (1-16), else
+/// [`threads_for`] the logical processors the process may run on.
+fn threads(by_phase: bool) -> usize {
     if let Some(n) = std::env::var("XIAOHU_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -258,7 +362,18 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
-    (allowed_processors() / 2).clamp(2, 6)
+    threads_for(allowed_processors(), by_phase)
+}
+
+/// Half the `processors`, 2 to 6. For the lists of chosen phases a third:
+/// 2 at most below 16 processors, where the title's own threads leave no
+/// room, and 5 from there on.
+fn threads_for(processors: usize, by_phase: bool) -> usize {
+    match (by_phase, processors) {
+        (false, _) => (processors / 2).clamp(2, 6),
+        (true, 16..) => (processors / 3).min(5),
+        (true, _) => (processors / 3).clamp(1, 2),
+    }
 }
 
 /// Logical processors in the process's affinity mask (the bench pins runs
@@ -637,7 +752,7 @@ impl Front {
         self.publish();
         self.kicked = self.written;
         let rec = self.rec();
-        if self.native_compute && !on() {
+        if self.native_compute && !(on() && chosen_here()) {
             let rec = rec.clone();
             let target = self.written;
             settle_rec(&rec, target);
@@ -666,6 +781,7 @@ impl Front {
     }
 
     fn begin_inner(&mut self, list: This, deferred_reset: bool) {
+        add(N::Recordings, 1);
         let compute = is_compute_list(list);
         let first = take_block(BLOCK_WORDS, compute);
         let frame = crate::frame::global_plus_one();
@@ -812,8 +928,9 @@ enum N {
     IndirectCallsSaved,
     SelfRuns,
     EarlyLargePicks,
+    Recordings,
 }
-static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 fn add(n: N, v: u64) {
     COUNTS[n as usize].fetch_add(v, Ordering::Relaxed);
 }
@@ -834,11 +951,12 @@ fn report() {
             _ => *last = Some(now),
         }
     }
-    let c: [u64; 10] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 11] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let subs = c[N::Submissions as usize].max(1) as f64;
     let tail_on = TAIL_BOOST_ON.load(Ordering::Relaxed);
     tracing::info!(
         submissions = c[N::Submissions as usize],
+        recordings = c[N::Recordings as usize],
         lists_behind = c[N::ListsBehind as usize],
         submit_wait_us_per_submission = format_args!("{:.1}", c[N::SubmitUs as usize] as f64 / subs),
         submit_wait_ms_total = format_args!("{:.1}", c[N::SubmitUs as usize] as f64 / 1000.0),
@@ -2724,8 +2842,9 @@ extern "system" fn t_reset(this: This, allocator: This, pipeline: This) -> HRESU
     }
     let hr = super::reset(this, allocator, pipeline);
     // Without a stream the thin methods use their ordinary inline implementations.
-    // The following reset probes deferred recording again.
-    if !inline {
+    // The following reset probes deferred recording again. Outside the chosen
+    // phases the list is recorded at its calls, as without the switch.
+    if !inline && chosen_here() {
         front.begin(this);
     }
     hr

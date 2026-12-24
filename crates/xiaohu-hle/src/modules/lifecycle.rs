@@ -328,6 +328,7 @@ fn hook(hwnd: HWND) {
     xiaohu_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
+    super::front::made(hwnd);
 }
 
 /// Decides whether Windows IME detach is active for a session: default ON when
@@ -388,6 +389,10 @@ extern "system" fn window_proc(
     // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    // The screen saver, and Windows' keyboard shortcuts, while the window is in front.
+    if super::front::message(hwnd, message, wparam) {
         return 0;
     }
     // Alt+Enter is the layer's (a console title has no such key): the

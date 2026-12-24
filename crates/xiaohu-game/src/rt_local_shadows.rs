@@ -481,13 +481,16 @@ pub fn build_bind_stub(
 }
 
 /// Verifies all seven signature sites against `image` without modifying a byte.
+/// `image` is as the loader left it: the TLS array load inside the `t232` pick
+/// is its call by then (`xiaohu_loader::title_code_matches`). The bytes
+/// written over start behind that load.
 pub fn verify_image(image: &[u8]) -> Result<(), (&'static str, usize)> {
     for site in VERIFY_SITES {
         let matched = site
             .rva
             .checked_add(site.expect.len())
             .and_then(|end| image.get(site.rva..end))
-            == Some(site.expect);
+            .is_some_and(|found| xiaohu_loader::title_code_matches(found, site.expect));
         if !matched {
             return Err((site.name, site.rva));
         }
@@ -653,6 +656,22 @@ mod tests {
         let zeros = vec![0u8; 0x600_0000];
         let err = verify_image(&zeros).unwrap_err();
         assert_eq!(err.1, SITE_DENOISE_END.rva);
+    }
+
+    #[test]
+    fn the_sites_match_the_title_as_the_loader_leaves_it() {
+        let mut image = vec![0u8; 0x600_0000];
+        for site in VERIFY_SITES {
+            image[site.rva..site.rva + site.expect.len()].copy_from_slice(site.expect);
+        }
+        assert_eq!(verify_image(&image), Ok(()), "as in the file");
+        assert_eq!(xiaohu_loader::rewrite_as_loaded(&mut image), 1, "the pick's TLS load");
+        assert_eq!(verify_image(&image), Ok(()), "as in the game");
+        // What is written over still stands as checked at the write.
+        assert_eq!(image[BIND_PATCH_RVA..BIND_PATCH_RVA + BIND_PATCH_LEN], BIND_BYTES);
+        assert_eq!(image[EPILOGUE_PATCH_RVA..EPILOGUE_PATCH_RVA + EPILOGUE_PATCH_LEN], EPILOGUE_BYTES);
+        image[BIND_PATCH_RVA - 1] = 0x90;
+        assert_eq!(verify_image(&image), Err((SITE_BIND_PRIMARY.name, SITE_BIND_PRIMARY.rva)));
     }
 
     #[test]

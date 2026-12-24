@@ -25,7 +25,7 @@ param(
     [string]$Preview = '',
     # With -Preview: the window's size in pixels at 100 % (960x520 is a 1920x1080 screen at 200 %).
     [string]$PreviewSize = '1200x800',
-    [ValidateSet('Play', 'System', 'Saves', 'Mods', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
+    [ValidateSet('Play', 'System', 'Saves', 'Mods', 'Controller', 'Settings', 'Report', 'Help')][string]$PreviewPage = 'Play',
     [ValidateSet('', 'medium', 'high')][string]$PreviewRenderScale = '',
     [ValidateSet('', 'on', 'off')][string]$PreviewFlipCover = '',
     # Off-screen snapshot mode: renders all tabs and Settings pages to PNGs in this folder without showing a window
@@ -1165,6 +1165,10 @@ function Format-F1ChoiceLabel([hashtable]$Messages, $ValSpec) {
         }
         return "$defWord ($detail)"
     }
+    if ($lk -like 'pad_bind.*') {
+        # What a controller's button does: names of buttons and keys, written as they are.
+        return (Resolve-LocaleText $Messages $lk ([string]$ValSpec.label_fallback)).Replace('{0}', $df)
+    }
     if ($lk) {
         $raw = Resolve-LocaleText $Messages $lk ([string]$ValSpec.label_fallback)
         if ($lk -in @('look.display.automatic', 'look.display.windowed', 'look.display.borderless')) {
@@ -1494,6 +1498,7 @@ function Get-SelfTestSchemaFixture {
   "header": "# Saved by @@BRAND@@ F1 settings menu; applied over play settings at start (empty = unset).",
   "pages": [
     {"id": "xiaohu", "label_key": "menu.page.xiaohu", "label_fallback": "Xiaohu", "about_key": "menu.page_about.xiaohu", "about_fallback": "@@BRAND@@ - Upscaling, Frame Gen, Overlays, DualSense & Saves."},
+    {"id": "controller", "label_key": "menu.page.controller", "label_fallback": "Controller", "about_key": "menu.page_about.controller", "about_fallback": "Sticks, vibration, PlayStation controllers and what each button does."},
     {"id": "picture", "label_key": "menu.page.picture", "label_fallback": "Picture", "about_key": "menu.page_about.picture", "about_fallback": "Read in the title's code."},
     {"id": "untested", "label_key": "menu.page.untested", "label_fallback": "Untested", "about_key": "menu.page_about.untested", "about_fallback": "Read by the title; their effect on this host is not known."}
   ],
@@ -1501,9 +1506,13 @@ function Get-SelfTestSchemaFixture {
     {"id": "visual", "page": "xiaohu", "label_key": "menu.section.visual", "label_fallback": "VISUAL / UPSCALING"},
     {"id": "framegen", "page": "xiaohu", "label_key": "menu.section.framegen", "label_fallback": "FRAME GEN / PERFORMANCE"},
     {"id": "display", "page": "xiaohu", "label_key": "menu.section.display", "label_fallback": "DISPLAY / OVERLAYS"},
-    {"id": "controls", "page": "xiaohu", "label_key": "menu.section.controls", "label_fallback": "CONTROLS / INPUT"}
+    {"id": "controls", "page": "xiaohu", "label_key": "menu.section.controls", "label_fallback": "CONTROLS / INPUT"},
+    {"id": "pad_sticks", "page": "controller", "label_key": "menu.section.pad_sticks", "label_fallback": "STICKS AND TRIGGERS"},
+    {"id": "playstation", "page": "controller", "label_key": "menu.section.playstation", "label_fallback": "PLAYSTATION CONTROLLER"},
+    {"id": "pad_buttons", "page": "controller", "label_key": "menu.section.pad_buttons", "label_fallback": "BUTTONS"}
   ],
   "managed_keys": [
+    "XIAOHU_DS_LIGHTBAR", "XIAOHU_PAD_BIND_A", "XIAOHU_PAD_BIND_B", "XIAOHU_PAD_LEFT_CURVE", "XIAOHU_PAD_LEFT_SENS",
     "VICTORY_ANTILAG2", "VICTORY_DLSS_PRESET", "VICTORY_DS5_ICONS", "VICTORY_DS5_TRIGGERS", "VICTORY_FPS_LINE",
     "VICTORY_FRAME_INTERVAL_MS", "VICTORY_HW_RT", "VICTORY_MENU_DLSS", "VICTORY_MENU_FG_TYPE",
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
@@ -1912,6 +1921,72 @@ function Get-SelfTestSchemaFixture {
         {"id": "suggested", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Suggested (default)", "aliases": ["", "suggested", "Suggested (default)", "default"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": ""}]},
         {"id": "modern", "value": "modern", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Modern PC", "aliases": ["modern", "Modern PC"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "modern"}]},
         {"id": "classic", "value": "classic", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Classic PC", "aliases": ["classic"], "writes": [{"key": "XIAOHU_MNK_PRESET", "value": "classic"}]}
+      ]
+    },
+    {
+      "id": "pad_left_sens", "page": "controller", "section": "pad_sticks",
+      "section_label_key": "menu.section.pad_sticks", "section_label_fallback": "STICKS AND TRIGGERS",
+      "label_key": "setting.pad_left_sens.label", "label_fallback": "Left stick: sensitivity",
+      "about_key": "setting.pad_left_sens.about", "about_fallback": "How much a push of this stick counts. Over 100 % the end is reached sooner; under 100 % even a full push stays short of it. Menus and the weapon wheel follow it too. Under 100 % you may not be able to run.",
+      "key": "XIAOHU_PAD_LEFT_SENS", "read_keys": ["XIAOHU_PAD_LEFT_SENS","VICTORY_PAD_LEFT_SENS"],
+      "kind": "choice", "default": "100", "restart_needed": false,
+      "values": [
+        {"id":"50","value":"50","label_key":null,"label_detail_key":null,"label_detail_fallback":null,"label_fallback":"50 %","aliases":["50"],"writes":[{"key":"XIAOHU_PAD_LEFT_SENS","value":"50"}]},
+        {"id":"100","value":"","label_key":null,"label_detail_key":null,"label_detail_fallback":null,"label_fallback":"100 %","aliases":["","100"],"writes":[{"key":"XIAOHU_PAD_LEFT_SENS","value":""}]},
+        {"id":"150","value":"150","label_key":null,"label_detail_key":null,"label_detail_fallback":null,"label_fallback":"150 %","aliases":["150"],"writes":[{"key":"XIAOHU_PAD_LEFT_SENS","value":"150"}]}
+      ]
+    },
+    {
+      "id": "pad_left_curve", "page": "controller", "section": "pad_sticks",
+      "section_label_key": "menu.section.pad_sticks", "section_label_fallback": "STICKS AND TRIGGERS",
+      "label_key": "setting.pad_left_curve.label", "label_fallback": "Left stick: response curve",
+      "about_key": "setting.pad_left_curve.about", "about_fallback": "Linear: the stick counts as far as you push it. Quadratic: small moves count less, for finer aim, and a full push stays a full push.",
+      "key": "XIAOHU_PAD_LEFT_CURVE", "read_keys": ["XIAOHU_PAD_LEFT_CURVE","VICTORY_PAD_LEFT_CURVE"],
+      "kind": "choice", "default": "linear", "restart_needed": false,
+      "values": [
+        {"id":"linear","value":"","label_key":"menu.choice.linear","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Linear","aliases":["","linear"],"writes":[{"key":"XIAOHU_PAD_LEFT_CURVE","value":""}]},
+        {"id":"quadratic","value":"quadratic","label_key":"menu.choice.quadratic","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Quadratic","aliases":["quadratic"],"writes":[{"key":"XIAOHU_PAD_LEFT_CURVE","value":"quadratic"}]}
+      ]
+    },
+    {
+      "id": "ds_light", "page": "controller", "section": "playstation",
+      "section_label_key": "menu.section.playstation", "section_label_fallback": "PLAYSTATION CONTROLLER",
+      "label_key": "setting.ds_light.label", "label_fallback": "Light bar",
+      "about_key": "setting.ds_light.about", "about_fallback": "The colour of the light bar of a DualSense or DualShock 4 that is read directly. From the game: the colours the game asks for, for example police red and blue. Its own: left as the controller has it.",
+      "key": "XIAOHU_DS_LIGHTBAR", "read_keys": ["XIAOHU_DS_LIGHTBAR","VICTORY_DS_LIGHTBAR","VICTORY_DUALSENSE_LIGHTBAR","VICTORY_DS5_LIGHTBAR"],
+      "kind": "choice", "default": "own", "restart_needed": false,
+      "values": [
+        {"id":"own","value":"","label_key":"menu.choice.light_own","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Its Own","aliases":["","own"],"writes":[{"key":"XIAOHU_DS_LIGHTBAR","value":""}]},
+        {"id":"game","value":"game","label_key":"menu.choice.light_game","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"From The Game","aliases":["game"],"writes":[{"key":"XIAOHU_DS_LIGHTBAR","value":"game"}]},
+        {"id":"off","value":"off","label_key":"menu.choice.off","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Off","aliases":["off"],"writes":[{"key":"XIAOHU_DS_LIGHTBAR","value":"off"}]}
+      ]
+    },
+    {
+      "id": "bind_a", "page": "controller", "section": "pad_buttons",
+      "section_label_key": "menu.section.pad_buttons", "section_label_fallback": "BUTTONS",
+      "label_key": "pad_bind.btn.a", "label_fallback": "A / Cross",
+      "about_key": "pad_bind.row.about", "about_fallback": "What this button does in the game. Default is its own action.",
+      "key": "XIAOHU_PAD_BIND_A", "read_keys": ["XIAOHU_PAD_BIND_A","VICTORY_PAD_BIND_A"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id":"default","value":"","label_key":"pad_bind.action.default","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Default","aliases":["","default"],"writes":[{"key":"XIAOHU_PAD_BIND_A","value":""}]},
+        {"id":"none","value":"none","label_key":"pad_bind.action.none","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Nothing","aliases":["none"],"writes":[{"key":"XIAOHU_PAD_BIND_A","value":"none"}]},
+        {"id":"pad:b","value":"pad:b","label_key":"pad_bind.btn.b","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"B / Circle","aliases":["pad:b"],"writes":[{"key":"XIAOHU_PAD_BIND_A","value":"pad:b"}]},
+        {"id":"key:space","value":"key:space","label_key":"pad_bind.action.key","label_detail_key":null,"label_detail_fallback":"Space","label_fallback":"Key: Space","aliases":["key:space"],"writes":[{"key":"XIAOHU_PAD_BIND_A","value":"key:space"}]}
+      ]
+    },
+    {
+      "id": "bind_b", "page": "controller", "section": "pad_buttons",
+      "section_label_key": "menu.section.pad_buttons", "section_label_fallback": "BUTTONS",
+      "label_key": "pad_bind.btn.b", "label_fallback": "B / Circle",
+      "about_key": "pad_bind.row.about", "about_fallback": "What this button does in the game. Default is its own action.",
+      "key": "XIAOHU_PAD_BIND_B", "read_keys": ["XIAOHU_PAD_BIND_B","VICTORY_PAD_BIND_B"],
+      "kind": "choice", "default": "default", "restart_needed": false,
+      "values": [
+        {"id":"default","value":"","label_key":"pad_bind.action.default","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Default","aliases":["","default"],"writes":[{"key":"XIAOHU_PAD_BIND_B","value":""}]},
+        {"id":"none","value":"none","label_key":"pad_bind.action.none","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"Nothing","aliases":["none"],"writes":[{"key":"XIAOHU_PAD_BIND_B","value":"none"}]},
+        {"id":"pad:b","value":"pad:b","label_key":"pad_bind.btn.b","label_detail_key":null,"label_detail_fallback":null,"label_fallback":"B / Circle","aliases":["pad:b"],"writes":[{"key":"XIAOHU_PAD_BIND_B","value":"pad:b"}]},
+        {"id":"key:space","value":"key:space","label_key":"pad_bind.action.key","label_detail_key":null,"label_detail_fallback":"Space","label_fallback":"Key: Space","aliases":["key:space"],"writes":[{"key":"XIAOHU_PAD_BIND_B","value":"key:space"}]}
       ]
     },
     {
@@ -3511,7 +3586,7 @@ function Invoke-SelfTestHeadless {
         Get-SelfTestSchemaFixture
     }
     $schema = ConvertFrom-F1SchemaJson $fixtureJson
-    & $check ($schema.version -eq 1 -and @($schema.pages).Count -eq 3 -and @($schema.settings).Count -ge 10) "schema fixture loaded ($((@($schema.pages)).Count) pages, $((@($schema.settings)).Count) settings)"
+    & $check ($schema.version -eq 1 -and @($schema.pages).Count -eq 4 -and @($schema.settings).Count -ge 10) "schema fixture loaded ($((@($schema.pages)).Count) pages, $((@($schema.settings)).Count) settings)"
 
     # 3. Locale loading from locales\*.json (English + German + English fallback for unknown tag).
     $locEn = Read-LocaleCatalog $repo 'en'
@@ -3534,7 +3609,40 @@ function Invoke-SelfTestHeadless {
         # 5. Build model on empty file -> check pages, sections, order, kinds, defaults, restart flags.
         $emptyEntries = Read-SettingsFile $sp
         $model0 = New-F1SettingsModel $schema $emptyEntries $locEn @{}
-        & $check (@($model0.Pages).Count -eq 3 -and $model0.Pages[0].Id -eq 'xiaohu' -and $model0.Pages[1].Id -eq 'picture' -and $model0.Pages[2].Id -eq 'untested') 'model builds all 3 F1 pages in exact order (xiaohu, picture, untested)'
+        & $check ((@($model0.Pages | ForEach-Object { $_.Id }) -join ',') -eq 'xiaohu,controller,picture,untested') 'model builds all 4 F1 pages in exact order (xiaohu, controller, picture, untested)'
+
+        # The Controller tab: its rows, their texts, and the lines they write and read back.
+        $padPage = $model0.Pages | Where-Object { $_.Id -eq 'controller' } | Select-Object -First 1
+        $padSecs = @($padPage.Sections | ForEach-Object { $_.Label }) -join ' | '
+        & $check ($padPage.Label -eq 'Controller' -and $padSecs -like 'STICKS AND TRIGGERS | *PLAYSTATION CONTROLLER | BUTTONS') "the Controller tab has its sections ($padSecs)"
+        $padKey = ($model0.ItemsById['bind_a'].Choices | Where-Object { $_.Id -eq 'key:space' } | Select-Object -First 1).Label
+        $padBtn = ($model0.ItemsById['bind_a'].Choices | Where-Object { $_.Id -eq 'pad:b' } | Select-Object -First 1).Label
+        & $check ($model0.ItemsById['bind_a'].Label -eq 'A / Cross' -and $padKey -ceq 'Key: Space' -and $padBtn -ceq 'B / Circle') "a button's row names buttons and keys ($padKey, $padBtn)"
+        & $check ($model0.ItemsById['pad_left_sens'].CurrentId -eq '100' -and $model0.ItemsById['pad_left_curve'].CurrentId -eq 'linear' -and $model0.ItemsById['ds_light'].CurrentId -eq 'own' -and $model0.ItemsById['bind_a'].CurrentId -eq 'default') 'without a line every controller row is at its default'
+        & $check ($model0.ManagedKeys.Contains('XIAOHU_PAD_BIND_A') -and $model0.ManagedKeys.Contains('XIAOHU_PAD_LEFT_SENS')) 'the lines of the controller rows count as the menu''s'
+        $padSp = Join-Path (New-Item -ItemType Directory -Force (Join-Path $tmp 'controller-lines')).FullName 'victory-settings.txt'
+        foreach ($case in @(@('pad_left_sens', '150', 'XIAOHU_PAD_LEFT_SENS=150'), @('pad_left_sens', '100', 'XIAOHU_PAD_LEFT_SENS='), @('pad_left_curve', 'quadratic', 'XIAOHU_PAD_LEFT_CURVE=quadratic'),
+                @('ds_light', 'off', 'XIAOHU_DS_LIGHTBAR=off'), @('bind_a', 'pad:b', 'XIAOHU_PAD_BIND_A=pad:b'), @('bind_a', 'key:space', 'XIAOHU_PAD_BIND_A=key:space'), @('bind_a', 'default', 'XIAOHU_PAD_BIND_A='))) {
+            [IO.File]::WriteAllText($padSp, "VICTORY_CUSTOM_KEEP=1`r`n", (New-Object Text.UTF8Encoding($false)))
+            $padEntries = Read-SettingsFile $padSp
+            Apply-F1SettingToEntries $model0.ItemsById[$case[0]].Spec $case[1] $padEntries $model0.Header
+            Write-SettingsFile $padSp $padEntries
+            $padLines = [IO.File]::ReadAllLines($padSp)
+            $padBack = (New-F1SettingsModel $schema (Read-SettingsFile $padSp) $locEn @{}).ItemsById[$case[0]].CurrentId
+            & $check (($padLines -contains $case[2]) -and ($padLines -contains 'VICTORY_CUSTOM_KEEP=1') -and $padBack -eq $case[1]) "$($case[0]) -> $($case[1]) writes '$($case[2])' and reads back ($padBack)"
+        }
+        $padDe = New-F1SettingsModel $schema $emptyEntries $locDe @{}
+        & $check ($padDe.ItemsById['pad_left_sens'].Label -eq 'Linker Stick: Empfindlichkeit' -and ($padDe.ItemsById['bind_a'].Choices | Where-Object { $_.Id -eq 'key:space' }).Label -like '*Space*') 'the controller rows speak German'
+        # Every language has every text of the tab.
+        $padTexts = @($locEn.Messages.Keys | Where-Object { $_ -like 'setting.pad_*' -or $_ -like 'menu.section.pad_*' -or $_ -like 'pad_bind.*' -or $_ -in @('menu.page.controller', 'menu.page_about.controller', 'menu.section.playstation', 'setting.ps_input.about', 'setting.ds_light.about', 'setting.ds_trigger_strength.about', 'setting.xbox_triggers.about') })
+        $padMissing = New-Object System.Collections.ArrayList
+        foreach ($tag in $SupportedLocales) {
+            $own = @{}
+            $ownJson = [IO.File]::ReadAllText((Join-Path $repo "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json
+            foreach ($prop in $ownJson.messages.PSObject.Properties) { $own[$prop.Name] = [string]$prop.Value }
+            foreach ($k in $padTexts) { if (-not $own[$k]) { [void]$padMissing.Add("${tag}:$k") } }
+        }
+        & $check ($padTexts.Count -ge 60 -and $padMissing.Count -eq 0) "all $($SupportedLocales.Count) languages have the $($padTexts.Count) texts of the Controller tab$(if ($padMissing.Count) { ": missing $($padMissing -join ', ')" })"
         & $check (@($model0.Pages[0].Sections).Count -eq 4 -and $model0.Pages[0].Sections[0].Label -eq 'VISUAL / UPSCALING' -and $model0.Pages[0].Sections[3].Label -eq 'CONTROLS / INPUT') 'page 0 builds all 4 F1 sections with localized labels'
         & $check ($model0.ItemsById['ray_tracing'].Kind -eq 'toggle' -and $model0.ItemsById['ray_tracing'].CurrentId -eq 'off' -and $model0.ItemsById['ray_tracing'].RestartNeeded) 'ray_tracing: toggle, default off, restart_needed=true'
         & $check ($model0.ItemsById['fps_pill'].Kind -eq 'toggle' -and $model0.ItemsById['fps_pill'].CurrentId -eq 'on' -and (-not $model0.ItemsById['fps_pill'].RestartNeeded)) 'fps_pill: toggle, default on, restart_needed=false'
@@ -3837,6 +3945,11 @@ function Invoke-SelfTestHeadless {
         & $check ($mDef.ItemsById['upscaler'].CurrentId -eq 'default') 'upscaler=default clears stale VICTORY_MENU_DLSS=off cleanly'
         & $check ((-not $mDef.FgNeedsUpscalerHint) -and (-not $mDef.ItemsById['frame_generation'].Hint)) 'restoring upscaler clears frame-generation-needs-upscaler hint'
         # Ray tracing on a card under 10 GB: a hint only, no setting written.
+        # Cards without mesh shaders are told so; cards that have them, and unknown names, are not.
+        $noMesh = @('NVIDIA GeForce GTX 1060 6GB', 'NVIDIA GeForce GTX 1080 Ti', 'NVIDIA GeForce GTX 970', 'NVIDIA GeForce GT 1030', 'AMD Radeon RX 5700 XT', 'AMD Radeon RX 5500M', 'AMD Radeon RX 580', 'Radeon RX Vega 56', 'Intel(R) UHD Graphics 770')
+        $hasMesh = @('', 'NVIDIA GeForce GTX 1650', 'NVIDIA GeForce GTX 1660 Ti', 'NVIDIA GeForce RTX 2060', 'NVIDIA GeForce RTX 4070', 'AMD Radeon RX 6600', 'AMD Radeon RX 7900 XTX', 'AMD Radeon(TM) Graphics', 'Intel(R) Arc(TM) A770 Graphics')
+        & $check ((@($noMesh | Where-Object { -not (Get-NoMeshShaderAdvice $_) }).Count -eq 0) -and
+            (@($hasMesh | Where-Object { Get-NoMeshShaderAdvice $_ }).Count -eq 0)) 'mesh shader advice: only cards known to lack them'
         & $check (((Get-RtSmallCardHint 'on' 8188) -match 'ray tracing off frees card memory for textures') -and
             (-not (Get-RtSmallCardHint 'off' 8188)) -and (-not (Get-RtSmallCardHint 'on' 12282)) -and
             (-not (Get-RtSmallCardHint 'on' 0)) -and (-not (Get-RtSmallCardHint 'default' 8188))) 'ray-tracing small-card hint: on + under 10 GB only'
@@ -3875,6 +3988,25 @@ function Invoke-SelfTestHeadless {
         $chk6Fg = @(Format-LaunchChecks $chk6Read $true 6144 $true '(auto)' $false)
         $chk6OptIn = @(Format-LaunchChecks $chk6Read $false 6144 $true '(auto)' $true)
         & $check (($chk6Fg | Where-Object { $_ -match '^6 GB card \+ frame generation:' }).Count -eq 1 -and ($chk6OptIn | Where-Object { $_ -match '^6 GB card \+ frame generation:' }).Count -eq 0) 'Format-LaunchChecks warns on 6 GB + FG when opt-in 6 GB profile is off'
+        $stick = { param($bank, $slot, $form = 8, $type = 34) [pscustomobject]@{ BankLabel = $bank; DeviceLocator = $slot; Capacity = [int64]16GB; FormFactor = $form; SMBIOSMemoryType = $type } }
+        $chOne = Get-MemoryChannelAdvice @(& $stick 'BANK 0' 'DIMM 1')
+        $chSame = Get-MemoryChannelAdvice @((& $stick 'BANK 0' 'ChannelA-DIMM0'), (& $stick 'BANK 1' 'ChannelA-DIMM1'))
+        & $check (($chOne -like 'RAM in single channel: this PC has one memory stick (16 GB)*') -and ($chSame -like 'RAM in single channel: all 2 memory sticks*')) 'Get-MemoryChannelAdvice names one stick and two sticks on one channel'
+        $chQuiet = @(
+            (Get-MemoryChannelAdvice @((& $stick 'P0 CHANNEL A' 'DIMMA2'), (& $stick 'P0 CHANNEL B' 'DIMMB2'))),
+            (Get-MemoryChannelAdvice @((& $stick 'BANK 0' 'Controller0-ChannelA-DIMM1'), (& $stick 'BANK 0' 'Controller1-ChannelA-DIMM1'))),
+            (Get-MemoryChannelAdvice @((& $stick 'BANK 0' 'DIMM 0'), (& $stick 'BANK 1' 'DIMM 1'))),
+            (Get-MemoryChannelAdvice @((& $stick 'P0 CHANNEL A' 'DIMM_B1'), (& $stick 'P0 CHANNEL A' 'DIMM_A1'))),
+            (Get-MemoryChannelAdvice @(& $stick 'BANK 0' 'Onboard' 12 35)), (Get-MemoryChannelAdvice @(& $stick 'BANK 0' 'Onboard' 0)), (Get-MemoryChannelAdvice @()))
+        & $check (@($chQuiet | Where-Object { $_ }).Count -eq 0) 'Get-MemoryChannelAdvice is quiet for two channels, unclear slot names and soldered memory'
+        $rpl = 'Intel64 Family 6 Model 183 Stepping 1'
+        & $check ((Get-IntelMicrocodeAdvice '13th Gen Intel(R) Core(TM) i7-13700K' $rpl 0x11D) -like '*microcode (0x11D)*0x12B*BIOS*' -and (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i5-14600' $rpl 0x129)) 'Get-IntelMicrocodeAdvice names old microcode on 13th and 14th generation desktop processors'
+        $mcQuiet = @((Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900K' $rpl 0x12B), (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900K' $rpl 0), (Get-IntelMicrocodeAdvice 'Intel(R) Core(TM) i9-14900HX' $rpl 0x11D),
+            (Get-IntelMicrocodeAdvice '12th Gen Intel(R) Core(TM) i7-12700K' 'Intel64 Family 6 Model 151 Stepping 2' 0x26), (Get-IntelMicrocodeAdvice 'AMD Ryzen 7 9800X3D 8-Core Processor' 'AMD64 Family 26 Model 68 Stepping 0' 0x0B404032))
+        & $check (@($mcQuiet | Where-Object { $_ }).Count -eq 0 -and (ConvertFrom-MicrocodeBytes ([byte[]](0, 0, 0, 0, 0x2B, 1, 0, 0))) -eq 0x12B -and (ConvertFrom-MicrocodeBytes ([byte[]](0x2B, 1, 0, 0))) -eq 0x12B -and (ConvertFrom-MicrocodeBytes $null) -eq 0) 'Get-IntelMicrocodeAdvice is quiet with new microcode, laptops, other processors; both registry forms are read'
+        $chkPc = $chk6Read.Clone(); $chkPc.MemoryChannel = $chOne; $chkPc.Microcode = 'Processor: test'; $chkPc.SmartAppControl = $true
+        $chkPcLines = @(Format-LaunchChecks $chkPc $false 16384 $false '')
+        & $check ($chkPcLines.Count -eq 3 -and $chkPcLines[0] -like 'Smart App Control is on:*' -and $chkPcLines[1] -eq 'Processor: test' -and $chkPcLines[2] -eq $chOne) 'Format-LaunchChecks says Smart App Control, old microcode and single channel memory'
         $nv512_6gb = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB)" $true 6144
         & $check ($nv512_6gb.NeedsFix -and $nv512_6gb.CanAutoFix -and $nv512_6gb.HeapTarget -eq 'Ours' -and $nv512_6gb.TargetMB -eq 1024 -and $nv512_6gb.Detail -like '*Fix Shader Heap (1 GB)*') 'ConvertFrom-NvidiaShaderHeapOutput recommends 1 GB (1024 MiB) shader heap on 6 GB cards'
         $nvExHeadless = ConvertFrom-NvidiaShaderHeapOutput "victory.exe: profile `"The Culling`", matched application `"victory.exe`" (lookup `"E:\vt\bench-junc\target\release\victory.exe`"), shader heap not set (the driver's 512 MiB)" $true 12288 'victory.exe'
@@ -4394,7 +4526,7 @@ function Invoke-SelfTestHeadless {
         & $check (($dwLow -like 'Low disk space*') -and ($dwOk -eq '')) 'disk space check warns plainly when short and stays silent when sufficient'
 
         # 9b2. Optional ahead-of-time shader preparation: half-RAM worker cap, time estimate, driver cache drive info, and CRLF ASCII scripts.
-        & $check ((Get-ArchivePrepareWorkers 16 8192) -eq 2 -and (Get-ArchivePrepareWorkers 16 16384) -eq 4 -and (Get-ArchivePrepareWorkers 16 24576) -eq 6 -and (Get-ArchivePrepareWorkers 16 32768) -eq 12 -and (Get-ArchivePrepareWorkers 32 65536) -eq 16 -and (Get-ArchivePrepareWorkers 64 131072) -eq 24) 'Get-ArchivePrepareWorkers mirrors make.rs half-RAM worker cap across 8-128 GB'
+        & $check ((Get-ArchivePrepareWorkers 16 8192) -eq 2 -and (Get-ArchivePrepareWorkers 16 16384) -eq 8 -and (Get-ArchivePrepareWorkers 12 16259) -eq 8 -and (Get-ArchivePrepareWorkers 8 16259) -eq 5 -and (Get-ArchivePrepareWorkers 4 16259) -eq 2 -and (Get-ArchivePrepareWorkers 16 24576) -eq 8 -and (Get-ArchivePrepareWorkers 16 32768) -eq 12 -and (Get-ArchivePrepareWorkers 32 65536) -eq 16 -and (Get-ArchivePrepareWorkers 64 131072) -eq 24) 'Get-ArchivePrepareWorkers mirrors make.rs half-RAM worker cap across 8-128 GB'
         $apCold = Get-ArchivePrepareEstimate -LogicalThreads 16 -RamMB 32768 -AlreadyCached 0
         $apHalf = Get-ArchivePrepareEstimate -LogicalThreads 16 -RamMB 32768 -AlreadyCached 4300
         $apDone = Get-ArchivePrepareEstimate -LogicalThreads 16 -RamMB 32768 -AlreadyCached 8600
@@ -5236,6 +5368,69 @@ function Invoke-SelfTestHeadless {
             & $check ((Get-UpdateDiskErrorText (New-Object IO.IOException('x', -2147024784))) -like 'The drive is full*' -and (Get-UpdateDiskErrorText (New-Object IO.IOException('x'))) -eq '') 'a full drive is named as the reason, not the internet'
         }
 
+        # The backup before a start: from the folder the game saves to, without the game's own older copies, and
+        # nothing a player has is ever deleted.
+        $bkRoot = Join-Path $tmp 'save-backup'
+        $bkEnvNames = 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR', 'VICTORY_HOME', 'LOCALAPPDATA'
+        $bkEnv = @{}
+        foreach ($n in $bkEnvNames) { $bkEnv[$n] = [Environment]::GetEnvironmentVariable($n) }
+        try {
+            foreach ($n in 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR', 'VICTORY_HOME') { [Environment]::SetEnvironmentVariable($n, $null) }
+            $env:LOCALAPPDATA = Join-Path $bkRoot 'local'
+            $bkFixed = Get-GameDataDir @{} $bkRoot
+            $env:VICTORY_HOME = Join-Path $bkRoot 'home'
+            $bkHome = Get-GameDataDir @{} $bkRoot
+            $env:VICTORY_DATA_DIR = '"' + (Join-Path $bkRoot 'old-name') + '"'
+            $bkOld = Get-GameDataDir @{} $bkRoot
+            $env:XIAOHU_DATA_DIR = Join-Path $bkRoot 'new-name'
+            $bkNew = Get-GameDataDir @{ VICTORY_DATA_DIR = 'from-the-file' } $bkRoot
+            $bkFile = Get-GameDataDir @{ XIAOHU_DATA_DIR = 'from-the-file' } $bkRoot
+        } finally {
+            foreach ($n in $bkEnvNames) { [Environment]::SetEnvironmentVariable($n, $bkEnv[$n]) }
+        }
+        & $check ($bkFixed -eq (Join-Path $bkRoot 'local\victory\data') -and $bkHome -eq (Join-Path $bkRoot 'home\data') -and $bkOld -eq (Join-Path $bkRoot 'old-name') -and $bkNew -eq (Join-Path $bkRoot 'new-name') -and $bkFile -eq (Join-Path $bkRoot 'from-the-file')) 'the backup looks for the saves where the start sends the game: settings file, window, old name, home, default'
+
+        $bkPut = {
+            param($rel, $text)
+            $p = Join-Path $bkRoot $rel
+            $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $p)
+            [IO.File]::WriteAllText($p, $text)
+        }
+        & $bkPut 'data\7952987A\saves\1\slot.bin' 'live'
+        & $bkPut 'data\7952987A\storage\a.bin' 'store'
+        & $bkPut 'data\7952987A\settings.ini' 'x=1'
+        & $bkPut 'data\7952987A\temp\crash.dmp' 'dump'
+        foreach ($i in 1..5) { & $bkPut "data\7952987A\save-backups\saves-2026122$i-101010\1\slot.bin" "old $i" }
+        & $bkPut 'data\7952987A\save-backups\saves-backup-20261220-101010.zip' 'zip'
+        & $bkPut 'data\00000000\saves\1\slot.bin' 'zero'
+        & $bkPut 'data\00000000\save-backups\saves-20261201-101010\1\slot.bin' 'zero old'
+        & $bkPut 'out\7952987A-20261201-101010-before-nvidia\saves\1\slot.bin' 'a backup of before'
+        # In a scope of its own: that script's parameters have the names of variables here.
+        $bk = & {
+            param($script, $root)
+            . $script
+            $r = @{}
+            foreach ($n in 1..2) { $r["run$n"] = Backup-GameSaves -DataDir (Join-Path $root 'data') -Destination (Join-Path $root "out\b$n") -KeptRoot (Join-Path $root 'out') }
+            # The saves of 00000000 were brought over: it is an old copy from then on.
+            $null = New-Item -ItemType Directory -Force -Path (Join-Path $root 'data\7952987A\save-backups\zero-id-recovery-20261224-101010')
+            [IO.File]::WriteAllText((Join-Path $root 'data\7952987A\save-backups\zero-id-recovery-20261224-101010\z.bin'), 'z')
+            $r.run3 = Backup-GameSaves -DataDir (Join-Path $root 'data') -Destination (Join-Path $root 'out\b3') -KeptRoot (Join-Path $root 'out')
+            $r.none = Test-ZeroIdSaves (Join-Path $root 'nowhere')
+            # A log another program holds open is no reason to stop the start; a save is.
+            $log = [IO.File]::Open((Join-Path $root 'data\7952987A\settings.ini'), 'Open', 'ReadWrite', 'None')
+            try { $r.log = Backup-GameSaves -DataDir (Join-Path $root 'data') -Destination (Join-Path $root 'out\b4') -KeptRoot '' } finally { $log.Dispose() }
+            $save = [IO.File]::Open((Join-Path $root 'data\7952987A\saves\1\slot.bin'), 'Open', 'ReadWrite', 'None')
+            try { $null = Backup-GameSaves -DataDir (Join-Path $root 'data') -Destination (Join-Path $root 'out\b5') -KeptRoot ''; $r.save = 'went on' } catch { $r.save = 'stopped' } finally { $save.Dispose() }
+            $r
+        } (Join-Path $scripts 'play-gta6-framegen.ps1') $bkRoot
+        $bkRead = { param($rel) $p = Join-Path $bkRoot $rel; if (Test-Path -LiteralPath $p -PathType Leaf) { [IO.File]::ReadAllText($p) } else { '' } }
+        & $check ($bk.run1.Files -eq 4 -and $bk.run1.Bad -eq 0 -and $bk.run1.Other -eq 0 -and (& $bkRead 'out\b1\saves\1\slot.bin') -eq 'live' -and (& $bkRead 'out\b1\storage\a.bin') -eq 'store' -and (& $bkRead 'out\b1\00000000\saves\1\slot.bin') -eq 'zero') "a backup holds the saves of the title and of 00000000 ($($bk.run1.Files) files)"
+        & $check (-not (Test-Path -LiteralPath (Join-Path $bkRoot 'out\b1\save-backups')) -and -not (Test-Path -LiteralPath (Join-Path $bkRoot 'out\b1\temp')) -and -not (Test-Path -LiteralPath (Join-Path $bkRoot 'out\b1\00000000\save-backups'))) 'older backups and crash dumps are not copied again'
+        & $check ($bk.run1.Kept -eq 1 -and $bk.run2.Kept -eq 0 -and $bk.run3.Kept -eq 1 -and (& $bkRead 'out\7952987A-imports\saves-backup-20261220-101010.zip') -eq 'zip' -and (& $bkRead 'out\7952987A-imports\zero-id-recovery-20261224-101010\z.bin') -eq 'z' -and @(Get-ChildItem -LiteralPath (Join-Path $bkRoot 'out\7952987A-imports')).Count -eq 2) 'import zips and recovered saves are kept once, not at every start'
+        & $check ($bk.run3.Files -eq 3 -and -not $bk.none) '00000000 is left out once its saves were brought over, and where there is none'
+        & $check ($bk.log.Bad -eq 0 -and $bk.log.Other -eq 1 -and $bk.save -eq 'stopped') 'a settings file that is held open is only named; a save that cannot be copied makes no backup'
+        & $check ((& $bkRead 'out\7952987A-20261201-101010-before-nvidia\saves\1\slot.bin') -eq 'a backup of before' -and @(Get-ChildItem -LiteralPath (Join-Path $bkRoot 'data\7952987A\save-backups')).Count -eq 7) 'no backup a player has is deleted or changed'
+
         # What a bare Windows lacks, and the scripts every player runs from a folder with brackets in its name.
         $rtDir = Join-Path $tmp 'rt'; $rtSys = Join-Path $tmp 'rt-sys'
         [void][IO.Directory]::CreateDirectory($rtDir); [void][IO.Directory]::CreateDirectory($rtSys)
@@ -5385,6 +5580,7 @@ $ReadPc = {
     if ($o.Checks -and $o.GpuName) {
         if ($OverrideCard -or ($sel -and $sel.Name)) {
             $o.NoRtAdvice = Get-NoRtCardAdvice $o.GpuName
+            $o.NoMeshAdvice = Get-NoMeshShaderAdvice $o.GpuName
         }
         $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
         $o.IsIntel = [bool]((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $o.GpuName))
@@ -6323,6 +6519,7 @@ $Xaml = @'
               </RadioButton>
               <RadioButton x:Name="NavSaves" Style="{StaticResource Nav}" Tag="&#xE74E;" Content="Sa_ves" ToolTip="Ctrl+3"/>
               <RadioButton x:Name="NavMods" Style="{StaticResource Nav}" Tag="&#xE7B8;" Content="_Mods" ToolTip="Ctrl+4"/>
+              <RadioButton x:Name="NavController" Style="{StaticResource Nav}" Tag="&#xE7FC;" Content="C_ontroller" ToolTip="Ctrl+8"/>
               <RadioButton x:Name="NavSettings" Style="{StaticResource Nav}" Tag="&#xE713;" Content="_Settings" ToolTip="Ctrl+5"/>
               <RadioButton x:Name="NavReport" Style="{StaticResource Nav}" Tag="&#xE8A5;" Content="_Report" ToolTip="Ctrl+6"/>
               <RadioButton x:Name="NavHelp" Style="{StaticResource Nav}" Tag="&#xE897;" Content="_Help" ToolTip="Ctrl+7"/>
@@ -6699,6 +6896,18 @@ $Xaml = @'
           </ScrollViewer>
 
           <!-- SETTINGS -->
+          <!-- Filled from the Controller page of victory.exe's settings-schema (Show-PadPage). -->
+          <ScrollViewer x:Name="PageController" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
+            <StackPanel>
+              <TextBlock x:Name="PadTitle" Text="Controller" Style="{StaticResource H1}"/>
+              <TextBlock x:Name="PadAbout" Style="{StaticResource Muted}" Margin="0,3,0,14" Text="Sticks, vibration, PlayStation controllers and what each button does."/>
+              <Border x:Name="PadUnavailableBox" Style="{StaticResource WarnCard}" Margin="0,0,0,14">
+                <TextBlock x:Name="PadUnavailableText" TextWrapping="Wrap" Foreground="#F1DDB8" FontSize="13" Text="The controller settings are read from victory.exe, which has not answered yet."/>
+              </Border>
+              <StackPanel x:Name="PadSectionsHost"/>
+              <TextBlock x:Name="PadStatus" Style="{StaticResource Muted}" FontSize="12.5" Margin="4,2,0,0"/>
+            </StackPanel>
+          </ScrollViewer>
           <ScrollViewer x:Name="PageSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="26,20,26,26" Focusable="False">
             <StackPanel>
               <TextBlock Text="Settings" Style="{StaticResource H1}"/>
@@ -6931,7 +7140,7 @@ $Xaml = @'
               <Border Style="{StaticResource Card}" Margin="0,0,12,14">
                 <StackPanel>
                   <TextBlock Text="In this window" Style="{StaticResource H2}"/>
-                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+7 (or Alt+P, Alt+C, Alt+V, Alt+M, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
+                  <TextBlock Style="{StaticResource Muted}" Margin="0,6,0,0" Text="Ctrl+1 to Ctrl+8 (or Alt+P, Alt+C, Alt+V, Alt+M, Alt+O, Alt+S, Alt+R, Alt+H): the pages. Ctrl+Enter: PLAY. F5: read this PC again. Tab moves between controls, the arrow keys between the modes, Space or Enter presses."/>
                 </StackPanel>
               </Border>
               <Border Style="{StaticResource Card}" Margin="0,0,12,0">
@@ -7161,10 +7370,11 @@ function Open-Logs {
 # ---- Pages and layout -------------------------------------------------------------------------------------------
 
 function Show-Page([string]$Name) {
-    foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageSettings', 'PageReport', 'PageHelp') {
+    foreach ($p in 'PagePlay', 'PageSystem', 'PageSaves', 'PageMods', 'PageController', 'PageSettings', 'PageReport', 'PageHelp') {
         if ($ui[$p]) { $ui[$p].Visibility = if ($p -eq "Page$Name") { 'Visible' } else { 'Collapsed' } }
     }
     if ($Name -eq 'Settings') { Update-SettingsUi -IfChanged }
+    elseif ($Name -eq 'Controller') { Update-SettingsUi -IfChanged; Show-PadPage }
     elseif ($Name -eq 'Saves') { Update-SavesUi }
     elseif ($Name -eq 'Mods') { Update-ModsUi }
 }
@@ -7393,24 +7603,9 @@ function Update-ModsUi {
 }
 
 function Get-SavePaths {
+    # The folder a start hands to the game, the same the backup before a start copies (launch-checks.ps1).
     $dataDir = ''
-    try {
-        $sp = Get-SettingsPath
-        if (Test-Path -LiteralPath $sp -PathType Leaf) {
-            foreach ($line in [IO.File]::ReadAllLines($sp)) {
-                if ($line -match '^\s*(?:XIAOHU|VICTORY)_DATA_DIR\s*=(.+)$') {
-                    $v = $Matches[1].Trim().Trim('"').Trim("'")
-                    if ($v) { $dataDir = $v }
-                }
-            }
-        }
-    } catch { }
-    if (-not $dataDir -and $env:XIAOHU_DATA_DIR) { $dataDir = $env:XIAOHU_DATA_DIR }
-    if (-not $dataDir -and $env:VICTORY_DATA_DIR) { $dataDir = $env:VICTORY_DATA_DIR }
-    if (-not $dataDir) {
-        $homeDir = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:XIAOHU_HOME) { $env:XIAOHU_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
-        if ($homeDir) { $dataDir = Join-Path $homeDir 'data' }
-    }
+    try { $dataDir = Get-GameDataDir (Read-VictorySettingsMap (Get-SettingsPath)) $repo } catch { }
     $titleDir = if ($dataDir) { Join-Path $dataDir '7952987A' } else { '' }
     return @{
         DataDir    = $dataDir
@@ -8319,6 +8514,7 @@ function Show-Readings($r, $err) {
         $gpuSub += if ($r.HasXess) { "Intel card: runs as Series S with Intel XeSS (DLSS and Reflex off)" } else { "Intel card: runs as Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS and Reflex off)" }
     }
     elseif ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
+    if ($r.NoMeshAdvice) { $gpuSub = @($r.NoMeshAdvice) + $gpuSub; $gpuState = 'warn' }
     if ($r.NoRtAdvice) { $gpuSub += $r.NoRtAdvice; $gpuState = 'warn' }
     if ($r.GpuName) { Set-Row 'Gpu' $gpuState $r.GpuName ($gpuSub -join '; ') } else { Set-Row 'Gpu' 'none' 'not read' ($gpuSub -join '; ') }
     # NVIDIA Shader Heap
@@ -8461,6 +8657,9 @@ $script:F1SchemaTriedExe = ''
 $script:F1Model = $null
 $script:F1ActivePage = 'xiaohu'
 $script:F1Controls = @{}
+$script:PadControls = @{}
+# Whether the Controller tab shows the model there is now. Its many lists are made when it is opened.
+$script:PadBuilt = $false
 $script:F1Syncing = $false
 $script:F1LocaleTag = ''
 
@@ -8486,9 +8685,13 @@ function Show-F1Unavailable([string]$Reason) {
     $ui.AdvancedExpander.Visibility = 'Collapsed'
     $ui.F1UnavailableText.Text = "$Reason Only the Play controls are available until victory.exe can report its F1 settings."
     $ui.F1UnavailableBox.Visibility = 'Visible'
+    $script:PadBuilt = $false
+    Show-PadPage $Reason
 }
 
-function New-F1SettingRowControl($Item) {
+# One setting's row. Its control goes into $Controls (setting id -> controls), which Sync-F1ControlsFromEntries keeps
+# current. -NoAbout leaves the text under the name out (it is in the tooltip still).
+function New-F1SettingRowControl($Item, [hashtable]$Controls, [switch]$NoAbout) {
     $grid = New-Object Windows.Controls.Grid
     $grid.Margin = New-Object Windows.Thickness(0, 6, 0, 6)
     $col0 = New-Object Windows.Controls.ColumnDefinition
@@ -8525,7 +8728,7 @@ function New-F1SettingRowControl($Item) {
     [void]$hdr.Children.Add($pill)
     [void]$left.Children.Add($hdr)
 
-    if ($Item.About) {
+    if ($Item.About -and -not $NoAbout) {
         $sub = New-Object Windows.Controls.TextBlock
         $sub.Style = $ui.RootBorder.FindResource('Muted')
         $sub.Text = $Item.About
@@ -8566,8 +8769,8 @@ function New-F1SettingRowControl($Item) {
             })
         [Windows.Controls.Grid]::SetColumn($tb, 1)
         [void]$grid.Children.Add($tb)
-        if (-not $script:F1Controls.ContainsKey($Item.Id)) { $script:F1Controls[$Item.Id] = New-Object System.Collections.ArrayList }
-        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'toggle'; Control = $tb; OnLabel = $onLabel; OffLabel = $offLabel; HintBlock = $hintBlock })
+        if (-not $Controls.ContainsKey($Item.Id)) { $Controls[$Item.Id] = New-Object System.Collections.ArrayList }
+        [void]$Controls[$Item.Id].Add(@{ Kind = 'toggle'; Control = $tb; OnLabel = $onLabel; OffLabel = $offLabel; HintBlock = $hintBlock })
     } else {
         $cb = New-Object Windows.Controls.ComboBox
         $cb.Style = $ui.RootBorder.FindResource('F1Combo')
@@ -8593,8 +8796,8 @@ function New-F1SettingRowControl($Item) {
             })
         [Windows.Controls.Grid]::SetColumn($cb, 1)
         [void]$grid.Children.Add($cb)
-        if (-not $script:F1Controls.ContainsKey($Item.Id)) { $script:F1Controls[$Item.Id] = New-Object System.Collections.ArrayList }
-        [void]$script:F1Controls[$Item.Id].Add(@{ Kind = 'choice'; Control = $cb; HintBlock = $hintBlock })
+        if (-not $Controls.ContainsKey($Item.Id)) { $Controls[$Item.Id] = New-Object System.Collections.ArrayList }
+        [void]$Controls[$Item.Id].Add(@{ Kind = 'choice'; Control = $cb; HintBlock = $hintBlock })
     }
     return $grid
 }
@@ -8628,6 +8831,78 @@ function Update-F1SearchFilter {
     }
 }
 
+# A page's settings as cards, one a section, put into $HostPanel. Returns the cards with their rows (for the filter).
+function Add-F1SectionCards($Page, $HostPanel, [hashtable]$Controls) {
+    $cards = New-Object System.Collections.ArrayList
+    $groups = New-Object System.Collections.ArrayList
+    if ($Page.Sections -and $Page.Sections.Count -gt 0) {
+        foreach ($sec in @($Page.Sections)) {
+            [void]$groups.Add(@{ Label = $sec.Label; Items = @($sec.Items); BottomMargin = 12 })
+        }
+    } else {
+        [void]$groups.Add(@{ Label = ''; Items = @($Page.Items); BottomMargin = 0 })
+    }
+    foreach ($grp in @($groups)) {
+        $card = New-Object Windows.Controls.Border
+        $card.Style = $ui.RootBorder.FindResource('Card')
+        if ($grp.BottomMargin -gt 0) { $card.Margin = New-Object Windows.Thickness(0, 0, 0, $grp.BottomMargin) }
+        $sp = New-Object Windows.Controls.StackPanel
+        if ($grp.Label) {
+            $title = New-Object Windows.Controls.TextBlock
+            $title.Style = $ui.RootBorder.FindResource('Caps')
+            $title.Foreground = $Brush.accent
+            $title.Text = $grp.Label
+            $title.Margin = New-Object Windows.Thickness(0, 0, 0, 8)
+            [void]$sp.Children.Add($title)
+        }
+        $cardRows = New-Object System.Collections.ArrayList
+        $firstRow = $true
+        $lastAbout = ''
+        foreach ($it in @($grp.Items)) {
+            $sep = $null
+            if (-not $firstRow) {
+                $sep = New-Object Windows.Controls.Border
+                $sep.Height = 1
+                $sep.Background = $Brush.cardBd
+                $sep.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
+                [void]$sp.Children.Add($sep)
+            }
+            $firstRow = $false
+            # The same text row after row (the controller's buttons) is said once.
+            $row = New-F1SettingRowControl $it $Controls -NoAbout:($lastAbout -and $it.About -eq $lastAbout)
+            $lastAbout = [string]$it.About
+            [void]$sp.Children.Add($row)
+            $hay = "$($it.Label) $($it.About) $($it.Id) $($it.Key) $($grp.Label)"
+            [void]$cardRows.Add(@{ Row = $row; Sep = $sep; Haystack = $hay })
+        }
+        $card.Child = $sp
+        [void]$HostPanel.Children.Add($card)
+        [void]$cards.Add(@{ Card = $card; Rows = $cardRows })
+    }
+    return , $cards
+}
+
+# The Controller tab: the model's own page for it, made anew when the model or the language is another.
+function Show-PadPage([string]$Reason = '') {
+    if ($script:PadBuilt) { return }
+    $ui.PadSectionsHost.Children.Clear()
+    $script:PadControls = @{}
+    $page = if ($script:F1Model) { $script:F1Model.Pages | Where-Object { $_.Id -eq 'controller' } | Select-Object -First 1 } else { $null }
+    if (-not $page) {
+        $ui.PadUnavailableText.Text = if ($Reason) { "$Reason The controller settings are read from it." }
+        elseif ($script:F1Model) { 'This victory.exe has no controller settings yet: it is older than the launcher.' }
+        else { 'The controller settings are read from victory.exe, which has not answered yet.' }
+        $ui.PadUnavailableBox.Visibility = 'Visible'
+        return
+    }
+    $ui.PadUnavailableBox.Visibility = 'Collapsed'
+    $ui.PadTitle.Text = $page.Label
+    $ui.PadAbout.Text = $page.About
+    $script:F1Syncing = $true
+    try { [void](Add-F1SectionCards $page $ui.PadSectionsHost $script:PadControls) } finally { $script:F1Syncing = $false }
+    $script:PadBuilt = $true
+}
+
 function Show-F1SubPage([string]$PageId) {
     if (-not $script:F1Model) { return }
     $page = $script:F1Model.Pages | Where-Object { $_.Id -eq $PageId } | Select-Object -First 1
@@ -8641,50 +8916,8 @@ function Show-F1SubPage([string]$PageId) {
     $script:F1SectionCards = New-Object System.Collections.ArrayList
     $script:F1Syncing = $true
     try {
-        $groups = New-Object System.Collections.ArrayList
-        if ($page.Sections -and $page.Sections.Count -gt 0) {
-            foreach ($sec in @($page.Sections)) {
-                [void]$groups.Add(@{ Label = $sec.Label; Items = @($sec.Items); BottomMargin = 12 })
-            }
-        } else {
-            [void]$groups.Add(@{ Label = ''; Items = @($page.Items); BottomMargin = 0 })
-        }
-        foreach ($grp in @($groups)) {
-            $card = New-Object Windows.Controls.Border
-            $card.Style = $ui.RootBorder.FindResource('Card')
-            if ($grp.BottomMargin -gt 0) { $card.Margin = New-Object Windows.Thickness(0, 0, 0, $grp.BottomMargin) }
-            $sp = New-Object Windows.Controls.StackPanel
-            if ($grp.Label) {
-                $title = New-Object Windows.Controls.TextBlock
-                $title.Style = $ui.RootBorder.FindResource('Caps')
-                $title.Foreground = $Brush.accent
-                $title.Text = $grp.Label
-                $title.Margin = New-Object Windows.Thickness(0, 0, 0, 8)
-                [void]$sp.Children.Add($title)
-            }
-            $cardRows = New-Object System.Collections.ArrayList
-            $firstRow = $true
-            foreach ($it in @($grp.Items)) {
-                $sep = $null
-                if (-not $firstRow) {
-                    $sep = New-Object Windows.Controls.Border
-                    $sep.Height = 1
-                    $sep.Background = $Brush.cardBd
-                    $sep.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
-                    [void]$sp.Children.Add($sep)
-                }
-                $firstRow = $false
-                $row = New-F1SettingRowControl $it
-                [void]$sp.Children.Add($row)
-                $hay = "$($it.Label) $($it.About) $($it.Id) $($it.Key) $($grp.Label)"
-                $rec = @{ Row = $row; Sep = $sep; Haystack = $hay }
-                [void]$cardRows.Add($rec)
-                [void]$script:F1RowRecords.Add($rec)
-            }
-            $card.Child = $sp
-            [void]$ui.F1SectionsHost.Children.Add($card)
-            [void]$script:F1SectionCards.Add(@{ Card = $card; Rows = $cardRows })
-        }
+        $script:F1SectionCards = Add-F1SectionCards $page $ui.F1SectionsHost $script:F1Controls
+        foreach ($cardRec in @($script:F1SectionCards)) { foreach ($rec in @($cardRec.Rows)) { [void]$script:F1RowRecords.Add($rec) } }
     } finally {
         $script:F1Syncing = $false
     }
@@ -8735,7 +8968,8 @@ function Build-F1SettingsUi($Entries) {
     $ui.F1TabBar.Children.Clear()
     $script:F1Syncing = $true
     try {
-        foreach ($p in @($model.Pages)) {
+        # The controller's page is a tab of its own at the left.
+        foreach ($p in @($model.Pages | Where-Object { $_.Id -ne 'controller' })) {
             $rb = New-Object Windows.Controls.RadioButton
             $rb.Style = $ui.RootBorder.FindResource('SubTab')
             $cnt = @($p.Items).Count
@@ -8753,6 +8987,8 @@ function Build-F1SettingsUi($Entries) {
         $script:F1Syncing = $false
     }
     Show-F1SubPage $script:F1ActivePage
+    $script:PadBuilt = $false
+    if ($ui.PageController.Visibility -eq 'Visible') { Show-PadPage }
 }
 
 function Sync-F1ControlsFromEntries($Entries) {
@@ -8769,10 +9005,11 @@ function Sync-F1ControlsFromEntries($Entries) {
     $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
     $script:F1Syncing = $true
     try {
-        foreach ($id in @($script:F1Controls.Keys)) {
+        foreach ($shown in @(@($script:F1Controls, $script:PadControls) | ForEach-Object { $_.GetEnumerator() })) {
+            $id = [string]$shown.Key
             if (-not $script:F1Model.ItemsById.ContainsKey($id)) { continue }
             $item = $script:F1Model.ItemsById[$id]
-            foreach ($entry in @($script:F1Controls[$id])) {
+            foreach ($entry in @($shown.Value)) {
                 if ($entry.Kind -eq 'toggle') {
                     $on = $item.CurrentId -ieq 'on'
                     $entry.Control.IsChecked = $on
@@ -8821,6 +9058,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
     } catch {
         $ui.SetStatus.Text = "Not saved: $($_.Exception.Message)"
     }
+    $ui.PadStatus.Text = $ui.SetStatus.Text
 }
 
 function Start-F1SchemaLoad {
@@ -9932,7 +10170,7 @@ $window.Add_StateChanged({
         $ui.MaxBtn.Content = if ($max) { [string][char]0xE923 } else { [string][char]0xE922 }
     })
 $window.Add_Activated({
-        if ($ui.PageSettings.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged }
+        if ($ui.PageSettings.Visibility -eq 'Visible' -or $ui.PageController.Visibility -eq 'Visible') { Update-SettingsUi -IfChanged }
         elseif ($ui.PageMods.Visibility -eq 'Visible') { Update-ModsUi }
     })
 $ui.Pages.Add_SizeChanged({ Update-Layout })
@@ -9941,6 +10179,7 @@ $ui.NavPlay.Add_Checked({ Show-Page 'Play' })
 $ui.NavSystem.Add_Checked({ Show-Page 'System' })
 $ui.NavSaves.Add_Checked({ Show-Page 'Saves' })
 $ui.NavMods.Add_Checked({ Show-Page 'Mods' })
+$ui.NavController.Add_Checked({ Show-Page 'Controller' })
 $ui.NavSettings.Add_Checked({ Show-Page 'Settings' })
 $ui.NavReport.Add_Checked({ Show-Page 'Report' })
 $ui.NavHelp.Add_Checked({ Show-Page 'Help' })
@@ -10431,6 +10670,7 @@ $window.Add_PreviewKeyDown({
         elseif ($e.Key -eq $K::D5 -or $e.Key -eq $K::NumPad5) { $ui.NavSettings.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D6 -or $e.Key -eq $K::NumPad6) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D7 -or $e.Key -eq $K::NumPad7) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
+        elseif ($e.Key -eq $K::D8 -or $e.Key -eq $K::NumPad8) { $ui.NavController.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
     })
 
@@ -10478,7 +10718,7 @@ function Invoke-SelfTest {
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
-    $need = @('RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
@@ -10486,6 +10726,7 @@ function Invoke-SelfTest {
         'PageSystem', 'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
+        'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
         'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
@@ -10769,6 +11010,36 @@ function Invoke-SelfTest {
         $done = Wait-Background 180
     } finally {
         $script:ReadOnlyMode = $prevReadOnly
+        $script:SettingsDir = $realDir
+    }
+    try {
+        # The Controller tab: rows of its own, kept current with the file, and none of them in the Settings tab.
+        $padDir = Join-Path $tmp 'controller-tab'
+        New-Item -ItemType Directory -Force $padDir | Out-Null
+        $script:SettingsDir = $padDir
+        $schemaBefore = $script:F1Schema
+        try {
+            $script:F1Schema = ConvertFrom-F1SchemaJson (Get-SelfTestSchemaFixture)
+            Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath))
+            & $check (@($ui.F1TabBar.Children | Where-Object { [string]$_.Tag -eq 'controller' }).Count -eq 0) 'the Settings tab leaves the controller page to its own tab'
+            Show-Page 'Controller'
+            & $check ($ui.PageController.Visibility -eq 'Visible' -and $ui.PadUnavailableBox.Visibility -eq 'Collapsed' -and $ui.PadSectionsHost.Children.Count -eq 3 -and $script:PadControls.Count -eq 5) "the Controller tab shows its rows ($($script:PadControls.Count) in $($ui.PadSectionsHost.Children.Count) cards)"
+            $padCombo = $script:PadControls['bind_a'][0].Control
+            for ($pi = 0; $pi -lt $padCombo.Items.Count; $pi++) { if ($padCombo.Items[$pi].Tag.Id -eq 'pad:b') { $padCombo.SelectedIndex = $pi } }
+            $padText = [IO.File]::ReadAllText((Get-SettingsPath))
+            & $check ($padText -like '*XIAOHU_PAD_BIND_A=pad:b*' -and $ui.PadStatus.Text -like '*saved to*') 'a choice in the Controller tab is written to victory-settings.txt'
+            [IO.File]::WriteAllText((Get-SettingsPath), "XIAOHU_PAD_LEFT_SENS=150`r`n", (New-Object Text.UTF8Encoding($false)))
+            $script:SetStamp = ''
+            Update-SettingsUi
+            & $check ($script:PadControls['pad_left_sens'][0].Control.SelectedItem.Tag.Id -eq '150' -and $padCombo.SelectedItem.Tag.Id -eq 'default') 'the Controller tab follows the file'
+            Show-Page 'Play'
+            [void](Wait-Background 60)
+        } finally {
+            $script:F1Schema = $schemaBefore
+            $script:F1Model = $null
+            $script:PadBuilt = $false
+        }
+    } finally {
         $script:SettingsDir = $realDir
     }
     & $check ($done -and $null -ne $script:Readings) "This PC read in the background (status bar: $($ui.StatusText.Text))"
@@ -11130,6 +11401,12 @@ function Invoke-Snapshot {
         Update-Layout ($w - 220 - 2)
         Save-ScrollableSnapshot $root $ui.PageMods $w $h $scale $outDir 'tab-mods'
 
+        # Controller tab
+        $ui.NavController.IsChecked = $true
+        Show-Page 'Controller'
+        Update-Layout ($w - 220 - 2)
+        Save-ScrollableSnapshot $root $ui.PageController $w $h $scale $outDir 'tab-controller'
+
         # 4. Report tab
         $ui.NavReport.IsChecked = $true
         Show-Page 'Report'
@@ -11147,7 +11424,7 @@ function Invoke-Snapshot {
         Show-Page 'Settings'
         Update-Layout ($w - 220 - 2)
         if ($script:F1Model) {
-            foreach ($p in @($script:F1Model.Pages)) {
+            foreach ($p in @($script:F1Model.Pages | Where-Object { $_.Id -ne 'controller' })) {
                 foreach ($rb in @($ui.F1TabBar.Children)) {
                     if ([string]$rb.Tag -eq $p.Id) {
                         $script:F1Syncing = $true

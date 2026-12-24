@@ -41,8 +41,8 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   please send screenshots with and without.
 
 ## Frame-rate cap
-- `XIAOHU_SKIP_MISSED_CAP_WAIT=1` (only matters with an FPS cap set): when a frame is already late for the cap, it is
-  shown at once instead of waiting one more cap interval. Players using an FPS cap who see uneven pacing below the cap.
+- `XIAOHU_SKIP_MISSED_CAP_WAIT=0` (only matters with an FPS cap set): when a frame is already late for the cap, it waits
+  one more cap interval, as it did before. By default it is now shown at once. Only for a comparison.
 
 ## Async compute experiments (CPU-limited PCs; advanced)
 - `XIAOHU_COMPUTE_QUEUE_TYPE=compute`: runs the game's async compute on a separate compute queue on the card (same as
@@ -94,6 +94,8 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
 - `XIAOHU_THIN_LISTS`: the title's command lists are recorded on threads of ours and replayed in order. Off by default
   at every processor count: in the city (10-11k draws a frame) our threads fall behind (a bench of an on-from-12-processors
   default: +10.9 % fps but six hitch windows against one). `=1` turns it on. The log's start line says which and why.
+- `XIAOHU_THIN_LISTS=lighting` (test, not measured yet): only the lists of the lighting, which the frame waits for,
+  with 5 threads from 16 processors on and 2 below. The log line `deferred lists` must show `recordings` above 0.
 - `XIAOHU_THIN_SELF=1` (test, default off; only with the above on): while our threads are behind, the game's own
   recording thread translates its list itself, as without the switch. Meant for PCs with few processors.
 - `XIAOHU_THIN_BIND=1` (test, default off): apply frame-thread placement and request above-normal Windows

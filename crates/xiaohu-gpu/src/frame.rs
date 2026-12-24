@@ -348,15 +348,23 @@ pub fn set_fps_cap(fps: Option<f64>) {
     FPS_CAP_NS.store(ns, Ordering::Relaxed);
 }
 
+/// Whether a frame late for the FPS cap goes out at once (the default) and
+/// not a whole interval later, which made 29 fps of a cap of 60 with frames
+/// of 18 ms.
 fn skip_missed_cap_wait() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let enabled = std::env::var("XIAOHU_SKIP_MISSED_CAP_WAIT")
-            .or_else(|_| std::env::var("VICTORY_SKIP_MISSED_CAP_WAIT"))
-            .is_ok_and(|value| value.trim() == "1");
-        tracing::info!(enabled, "present pacing: skip missed FPS cap wait");
-        enabled
-    })
+    crate::perf_flags::env_bool_alias(
+        &ENABLED,
+        "XIAOHU_SKIP_MISSED_CAP_WAIT",
+        "VICTORY_SKIP_MISSED_CAP_WAIT",
+        "a frame late for the FPS cap goes out at once",
+    )
+}
+
+/// Whether taking the FPS cap `now` away (`u64::MAX`: not read yet) takes away
+/// the one the environment asked for, `asked` (0: none).
+fn takes_asked_cap(now: u64, asked: u64) -> bool {
+    asked != 0 && (now == u64::MAX || now == asked)
 }
 
 fn cap_deadline(
@@ -460,7 +468,13 @@ static LAST_TITLE_INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
 pub fn set_menu_uncapped(mode: Option<bool>) {
     let raw = match mode {
         Some(true) => {
-            FPS_CAP_NS.store(0, Ordering::Relaxed);
+            let asked = init_fps_cap_from_env();
+            if takes_asked_cap(FPS_CAP_NS.swap(0, Ordering::Relaxed), asked) {
+                tracing::warn!(
+                    "XIAOHU_FPS_CAP / VICTORY_FPS_CAP does not act: the game's frame rate is set to uncapped \
+                     (F1 menu or launcher); choose 30, 40 or 60 there and start again to keep the cap"
+                );
+            }
             MENU_UNCAPPED
         }
         Some(false) => MENU_FOLLOW_TITLE,
@@ -991,6 +1005,7 @@ pub(crate) extern "system" fn wait(
         crate::resource::idle_residency_tick(frame);
         crate::stall::start();
         crate::ramtrim::start();
+        crate::ram_back::start();
         // The frame begins here for Reflex's count of frames. Its submission
         // is marked at its first work (`crate::reflex::submit_started`).
         crate::reflex::submit_begin();
@@ -2027,6 +2042,31 @@ mod tests {
             assert_eq!(cap_deadline(Some(deadline), arrival, interval, true), arrival + interval);
             assert_eq!(cap_deadline(Some(start), arrival, interval, false), arrival + interval);
         }
+    }
+
+    #[test]
+    fn frames_just_short_of_the_cap_keep_their_own_pace_by_default() {
+        if ["XIAOHU_SKIP_MISSED_CAP_WAIT", "VICTORY_SKIP_MISSED_CAP_WAIT"].iter().any(|k| std::env::var_os(k).is_some()) {
+            return;
+        }
+        let cap = Duration::from_nanos(16_666_667);
+        let work = Duration::from_millis(18);
+        let mut released = Instant::now();
+        for _ in 0..5 {
+            let next = cap_deadline(Some(released), released + work, cap, skip_missed_cap_wait());
+            assert_eq!(next - released, work, "not {:?}", work + cap);
+            released = next;
+        }
+    }
+
+    #[test]
+    fn an_uncapped_choice_says_when_it_takes_the_asked_cap() {
+        const ASKED: u64 = 22_222_222;
+        assert!(takes_asked_cap(u64::MAX, ASKED), "at the start: not read yet");
+        assert!(takes_asked_cap(ASKED, ASKED));
+        assert!(!takes_asked_cap(0, ASKED), "gone already: said once");
+        assert!(!takes_asked_cap(16_666_667, ASKED), "another cap, set live");
+        assert!(!takes_asked_cap(u64::MAX, 0), "none was asked for");
     }
 
     #[test]

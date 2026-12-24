@@ -81,6 +81,14 @@ extern "system" fn text_entry_async(
         }
     })
 }
+/// A pad's answer to the open text window: its OK (`accept`) or its Cancel.
+/// Nothing where no window is open.
+pub(super) fn answer_text_entry(accept: bool) {
+    if dialog::press(accept) {
+        tracing::info!(accept, "text entry: answered with the pad");
+    }
+}
+
 /// Bytes of the result, its NUL included.
 extern "system" fn text_entry_size(_: This, block: *mut AsyncBlock, out: *mut u32) -> HRESULT {
     let mut size = 0;
@@ -115,6 +123,8 @@ fn limit(typed: &str, max: u32) -> String {
 }
 
 mod dialog {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -124,6 +134,19 @@ mod dialog {
     // Edit control messages (the controls headers).
     const EM_SETSEL: u32 = 0xb1;
     const EM_LIMITTEXT: u32 = 0xc5;
+
+    /// The open dialog's window, 0 for none.
+    static OPEN: AtomicIsize = AtomicIsize::new(0);
+
+    /// Presses OK or Cancel of the open dialog, from any thread; whether
+    /// there was one.
+    pub(super) fn press(accept: bool) -> bool {
+        let dialog = OPEN.load(Ordering::Acquire);
+        let button = if accept { wm::IDOK } else { wm::IDCANCEL };
+        // SAFETY: only posts a message; a window gone since fails the call.
+        dialog != 0
+            && unsafe { wm::PostMessageW(dialog as HWND, wm::WM_COMMAND, button as WPARAM, 0) } != 0
+    }
 
     /// The dialog's state, behind its user data while it runs.
     pub(super) struct Entry {
@@ -216,6 +239,7 @@ mod dialog {
             match message {
                 wm::WM_INITDIALOG => {
                     wm::SetWindowLongPtrW(dialog, wm::GWLP_USERDATA, lparam);
+                    OPEN.store(dialog as isize, Ordering::Release);
                     if let Some(ptr) = entry_ptr(lparam) {
                         let entry = &*ptr;
                         if !edit.is_null() {
@@ -245,6 +269,11 @@ mod dialog {
                         _ => return 0,
                     }
                     1
+                }
+                wm::WM_DESTROY => {
+                    let this = dialog as isize;
+                    let _ = OPEN.compare_exchange(this, 0, Ordering::AcqRel, Ordering::Relaxed);
+                    0
                 }
                 _ => 0,
             }
@@ -279,6 +308,11 @@ static VTABLE: Methods<20> = Methods([
 mod tests {
     use super::dialog::{decode_dialog_text, entry_ptr, text_buffer_len};
     use super::limit;
+
+    #[test]
+    fn a_press_without_a_window_goes_nowhere() {
+        assert!(!super::dialog::press(true) && !super::dialog::press(false));
+    }
 
     #[test]
     fn text_buffer_len_handles_negative_zero_and_positive_lengths() {

@@ -2483,6 +2483,9 @@ impl Read {
             self.take_from(Global { sync: r.sync, access: r.access }, false);
         }
         if let Some(twin) = twin {
+            if is_unordered_layout(r.layout[1]) {
+                twin.usage.note_written();
+            }
             if order == TwinOrder::Scoped {
                 self.note_twin_uav(&twin, r.layout, r.sync, r.sub);
             }
@@ -2815,6 +2818,9 @@ impl Read {
             self.take_fused_from(Global { sync: r.sync, access: r.access }, false);
         }
         if let Some(twin) = twin {
+            if is_unordered_layout(r.layout[1]) {
+                twin.usage.note_written();
+            }
             if order == TwinOrder::Scoped {
                 self.note_twin_uav(twin, r.layout, r.sync, r.sub);
             }
@@ -3538,6 +3544,9 @@ pub(crate) enum Wait {
     /// `PS_DistantWindowEmissivesDeferred` (`a09dcf112c9345a7`), ordering
     /// compute UAV writes before indirect argument fetch and all shader reads.
     WindowMask,
+    /// Opt-in (`XIAOHU_MESH_ORDER=1`): before each draw of the plants of the fields
+    /// (`crate::pipeline::host` `FIELD_PLANTS`), which write memory the next draw may write.
+    MeshOrder,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -3588,6 +3597,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
             },
+            Wait::MeshOrder => Global {
+                sync: [SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING; 2],
+                access: [ACCESS_UNORDERED_ACCESS; 2],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -3610,6 +3623,7 @@ impl Wait {
             Wait::ClampAfter => "after a clamp",
             Wait::WindowVisibility => "after the window visibility dispatch",
             Wait::WindowMask => "before a distant window draw",
+            Wait::MeshOrder => "before a draw of the plants of the fields",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -3625,6 +3639,7 @@ impl Wait {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::WindowMask => stats::SITE_WINDOW_MASK,
+            Wait::MeshOrder => stats::SITE_SYNC,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -10349,6 +10364,16 @@ mod scoped_barrier_tests {
         assert!(terminal);
         assert!(!narrowed);
         assert_eq!(native, (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+    }
+
+    #[test]
+    fn draws_in_turn_wait_for_the_mesh_and_pixel_writes_of_the_one_before() {
+        let g = Wait::MeshOrder.global();
+        assert_eq!(g.sync, [SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING; 2]);
+        assert_eq!(g.access, [ACCESS_UNORDERED_ACCESS; 2]);
+        assert!(!g.orders_indirect());
+        assert!(g.global_takes());
+        assert!(dirty_stages::valid_sync_access(g.sync[0], g.access[0]));
     }
 
     #[test]

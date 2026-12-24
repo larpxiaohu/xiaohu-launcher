@@ -102,6 +102,25 @@ fn full_adaptive() {
     }
 }
 
+/// The full-rate program runs a tile in two waves of 32: the marks the tile keeps from the frame
+/// before are written once, by thread 0, after both waves have read them.
+#[test]
+fn full_writes_its_marks_after_both_waves_read_them() {
+    const READ: &str = "[uint2(_274, _275)].xxxx;";
+    const WRITE: &str = "= asfloat((_13684 ? 2u : 0u) | (_315 & 16u)).x;";
+    const MARKS: &str = "[uint2(_274, _275)] =";
+    let code = body(include_str!(
+        "../../../shaders/replace/07c93bfb77fecebb.compute.hlsl"
+    ));
+    let (before, after) = code.split_once("AllMemoryBarrierWithGroupSync();").expect("sync");
+    assert_eq!(depth(before), 2, "every thread comes by");
+    assert!(before.contains(READ));
+    assert!(!before.contains(MARKS), "marks erased while the other wave may still read them");
+    let (guard, _) = after.split_once(WRITE).expect("the write");
+    assert!(guard.contains("if (0u == _150){"));
+    assert!(!guard.contains(READ));
+}
+
 #[test]
 fn rejects_missing_or_late_sync() {
     let check = |code: &str| ordered(code, "store;", "load;", 1);

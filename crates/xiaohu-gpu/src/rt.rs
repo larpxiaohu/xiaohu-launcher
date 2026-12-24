@@ -387,6 +387,41 @@ fn checked_meshlets() -> bool {
     })
 }
 
+/// Whether a packed shape whose numbers are broken has all its corners at one point
+/// (`XIAOHU_RT_BROKEN_POINTS`, on AMD cards by default).
+///
+/// A shape whose header is still loading decodes to corners that are not numbers, which
+/// Direct3D 12 takes for inactive triangles. The update that follows with the numbers there
+/// would make them active again, and an update must not: the triangles active in the build and
+/// in its updates have to be the same ones. NVIDIA's driver takes it, AMD's may lose the card. A
+/// triangle of one point is active and no ray meets it, so the picture is the same.
+fn broken_points() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = xiaohu_core::switch::asked_either("XIAOHU_RT_BROKEN_POINTS", "VICTORY_RT_BROKEN_POINTS");
+        let on = broken_points_for(asked, xiaohu_shader::emit::host_is_amd());
+        tracing::info!(on, "host ray tracing: a shape with broken numbers is built as one point (XIAOHU_RT_BROKEN_POINTS)");
+        on
+    })
+}
+
+fn broken_points_for(asked: Option<bool>, is_amd: bool) -> bool {
+    asked.unwrap_or(is_amd)
+}
+
+/// The pass that decodes quantised positions: [`ORIGINAL_POSITIONS`], or, where broken corners
+/// are looked for, [`POSITIONS`], which writes them as no numbers, or with `points` as one point.
+fn positions_source(points: bool, checked: bool) -> std::borrow::Cow<'static, str> {
+    match (points, checked) {
+        (true, _) => POSITIONS.replace(NO_NUMBERS, "uint3(0u, 0u, 0u)").into(),
+        (false, true) => POSITIONS.into(),
+        (false, false) => ORIGINAL_POSITIONS.into(),
+    }
+}
+
+/// What [`POSITIONS`] writes for a corner that is broken.
+const NO_NUMBERS: &str = "uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u)";
+
 /// Why `XIAOHU_RT_INSTANCE_SANITIZE` resolved to its active setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstanceSanitizeReason {
@@ -725,7 +760,12 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", if checked_meshlets() { DECODE } else { ORIGINAL_DECODE }, if checked_meshlets() { &DECODE_ROOT } else { &POSITIONS_ROOT })?;
-    let positions = pass(&host.device, "quantised positions", if checked_meshlets() { POSITIONS } else { ORIGINAL_POSITIONS }, &POSITIONS_ROOT)?;
+    let positions = pass(
+        &host.device,
+        "quantised positions",
+        &positions_source(broken_points(), checked_meshlets()),
+        &POSITIONS_ROOT,
+    )?;
     let (sanitize, _) = instance_sanitize_policy();
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size, sanitize) else {
@@ -1294,6 +1334,9 @@ fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str)
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            // Made alone because a heap of ours was refused (a full card) or
+            // is too small for it: as much in use as a piece of one.
+            crate::residency::set_resource(&host.device, b, crate::heaps::Kind::Card.residency_priority());
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {
@@ -10120,6 +10163,7 @@ mod helper_shader_gpu_tests {
                 vec![1.5f32.to_bits(), 2.5f32.to_bits(), 3.5f32.to_bits()]
             );
             let original = pass(device, "original positions", super::ORIGINAL_POSITIONS, &POSITIONS_ROOT).unwrap();
+            let points = pass(device, "broken as points", &super::positions_source(true, false), &POSITIONS_ROOT).unwrap();
             let mut random = 0x613a291du32;
             for _ in 0..32 {
                 let values: [f32; 3] = std::array::from_fn(|_| {
@@ -10128,6 +10172,8 @@ mod helper_shader_gpu_tests {
                 });
                 let input = build_pos(values, [0.125, -0.5, 0.0]);
                 assert_eq!(run_pass(&positions, &input, &[1, 8, 0, 0], 12),
+                           run_pass(&original, &input, &[1, 8, 0, 0], 12));
+                assert_eq!(run_pass(&points, &input, &[1, 8, 0, 0], 12),
                            run_pass(&original, &input, &[1, 8, 0, 0], 12));
             }
             for bad_offset in [
@@ -10142,6 +10188,8 @@ mod helper_shader_gpu_tests {
                     12,
                 ));
                 assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
+                let input = build_pos(bad_offset, [1.0, 1.0, 1.0]);
+                assert_eq!(to_u32s(run_pass(&points, &input, &[1, 8, 0, 0], 12)), vec![0; 3], "{bad_offset:?}");
             }
 
             // Exercise the remaining structured-buffer helpers on the same D3D12 path.
@@ -10606,6 +10654,22 @@ mod live_parts_tests {
             compile_cs_5_1(name, src);
         }
     }
+
+    #[test]
+    fn a_broken_shape_is_one_point_on_amd_and_as_before_elsewhere() {
+        use super::{NO_NUMBERS, ORIGINAL_POSITIONS, POSITIONS, broken_points_for, positions_source};
+        assert!(broken_points_for(None, true) && !broken_points_for(None, false));
+        assert!(!broken_points_for(Some(false), true) && broken_points_for(Some(true), false));
+        assert_eq!(positions_source(false, false), ORIGINAL_POSITIONS);
+        assert_eq!(positions_source(false, true), POSITIONS);
+        assert_eq!(POSITIONS.matches(NO_NUMBERS).count(), 1);
+        for checked in [false, true] {
+            let points = positions_source(true, checked);
+            assert!(!points.contains("0x7FC00000u"));
+            compile_cs_5_1("rt::POSITIONS as points", &points);
+        }
+    }
+
     #[test]
     fn position_counters_report_says_counters_off_when_disabled() {
         let delta = vec![0u32; (super::POSITION_COUNTS_AT + 16) as usize];

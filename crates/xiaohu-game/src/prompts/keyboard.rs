@@ -12,23 +12,39 @@ pub(super) fn active_layout() -> usize {
     }
 }
 
-pub(super) fn printed_key(vk: u8, layout: usize) -> Option<String> {
-    key_with_layout(vk, |vk| unshifted_key(vk, layout), || named_key(vk, layout))
+/// The legend of `vk` on the keyboard of `layout`. A letter `draws` refuses
+/// (no font of the caps has a Thai or Hindi one) is not used: the key then has
+/// the Latin legend those keyboards print beside it.
+pub(super) fn printed_key(
+    vk: u8,
+    layout: usize,
+    draws: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    key_with_layout(
+        vk,
+        |vk| unshifted_key(vk, layout),
+        draws,
+        || named_key(vk, layout),
+    )
 }
 
-fn key_with_layout(
+pub(super) fn key_with_layout(
     vk: u8,
     translate: impl FnOnce(u8) -> Option<String>,
+    draws: &dyn Fn(&str) -> bool,
     named: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
     if (vk.is_ascii_uppercase() || vk.is_ascii_digit() || matches!(vk, 0xBA..=0xE2))
         && let Some(text) = translate(vk)
     {
-        return Some(if vk.is_ascii_uppercase() {
+        let text = if vk.is_ascii_uppercase() {
             text.to_uppercase()
         } else {
             text
-        });
+        };
+        if draws(&text) {
+            return Some(text);
+        }
     }
     super::key_label(vk).map(str::to_owned).or_else(named)
 }
@@ -103,7 +119,40 @@ mod tests {
             (0xDE, "²"),
         ] {
             assert_eq!(
-                super::key_with_layout(vk, french, || None).as_deref(),
+                super::key_with_layout(vk, french, &|_| true, || None).as_deref(),
+                Some(label)
+            );
+        }
+    }
+
+    #[test]
+    fn a_legend_no_font_draws_gives_way_to_the_latin_one() {
+        // Two characters, one of them drawn: not enough.
+        let hindi = |vk| {
+            Some(
+                match vk {
+                    b'F' => "\u{0E1F}",
+                    b'K' => "a\u{0915}",
+                    b'Q' => "\u{0444}",
+                    b'5' => "\u{0E16}",
+                    _ => "\u{0E27}",
+                }
+                .to_owned(),
+            )
+        };
+        let draws =
+            |text: &str| !text.to_lowercase().chars().any(|c| ('\u{0900}'..'\u{0F00}').contains(&c));
+        for (vk, label) in [
+            (b'F', "F"),
+            (b'K', "K"),
+            // Cyrillic is drawn: it stays, in upper case.
+            (b'Q', "\u{0424}"),
+            (b'5', "5"),
+            // A sign's key has no Latin legend of ours: its name.
+            (0xBA, "named"),
+        ] {
+            assert_eq!(
+                super::key_with_layout(vk, hindi, &draws, || Some("named".to_owned())).as_deref(),
                 Some(label)
             );
         }

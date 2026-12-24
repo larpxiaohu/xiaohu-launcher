@@ -336,6 +336,29 @@ pub fn ready() -> bool {
     PREPARED.get().is_some_and(Result::is_ok)
 }
 
+/// The newest major version of FSR to run (`XIAOHU_FSR_VERSION`): 3 for `3` and `3.1`, `None` for
+/// the newest AMD's runtime offers this card, which is the default.
+fn newest_major() -> Option<u32> {
+    static NEWEST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *NEWEST.get_or_init(|| {
+        let asked = env_var("VICTORY_FSR_VERSION", "XIAOHU_FSR_VERSION")?;
+        let newest = newest_major_of(&asked);
+        tracing::info!(asked, newest_major = ?newest, "FSR: version asked for (XIAOHU_FSR_VERSION: 3.1, or auto)");
+        newest
+    })
+}
+
+fn newest_major_of(asked: &str) -> Option<u32> {
+    matches!(asked.trim(), "3" | "3.1").then_some(3)
+}
+
+/// The versions to try, in order: the one picked, and behind an FSR 4 the newest FSR 3 there is.
+fn to_try(offered: &[(u64, String)], newest: Option<u32>) -> Vec<(u64, &str)> {
+    let first = ffx::pick_provider(offered, newest);
+    let older = ffx::pick_provider(offered, Some(3));
+    first.into_iter().chain(older.filter(|&(id, _)| first.is_some_and(|f| f.0 != id))).collect()
+}
+
 /// The version the last context made runs, as the runtime names it.
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
@@ -346,7 +369,7 @@ pub fn version() -> Option<String> {
     running.or_else(|| {
         if ready() {
             let offered = ffx::versions(ffx::CREATE_UPSCALE);
-            ffx::pick_provider(&offered, None).map(|(_, name)| name.to_owned())
+            ffx::pick_provider(&offered, newest_major()).map(|(_, name)| name.to_owned())
         } else {
             None
         }
@@ -585,7 +608,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     };
     let version = title_version(desc);
     let offered = ffx::versions(ffx::CREATE_UPSCALE);
-    let picked = ffx::pick_provider(&offered, None);
+    let picked = to_try(&offered, newest_major());
     let try_create = |override_id: Option<u64>| -> (ffx::Context, u32) {
         let Some(mut backend) = ffx::backend() else {
             return (std::ptr::null_mut(), ffx::ERROR);
@@ -651,22 +674,21 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         }
     };
     memory("right before the FSR context is made");
-    let (mut context, result) = match picked.map(|(id, _)| id) {
-        Some(id) => {
-            let (ctx, res) = try_create(Some(id));
-            if res == ffx::OK && !ctx.is_null() {
-                (ctx, res)
-            } else {
-                tracing::warn!(
-                    result = res,
-                    provider = picked.map(|(_, name)| name).unwrap_or("?"),
-                    "Xiaohu FSR: provider override failed; retrying with FidelityFX loader default"
-                );
-                try_create(None)
-            }
+    let (mut made, mut selected) = (None, "default");
+    for &(id, name) in &picked {
+        let (ctx, res) = try_create(Some(id));
+        if res == ffx::OK && !ctx.is_null() {
+            made = Some((ctx, res));
+            selected = name;
+            break;
         }
-        None => try_create(None),
-    };
+        tracing::warn!(
+            result = res,
+            provider = name,
+            "Xiaohu FSR: this version was refused; trying the next one, the FidelityFX loader's default last"
+        );
+    }
+    let (mut context, result) = made.unwrap_or_else(|| try_create(None));
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -681,7 +703,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
-        selected = picked.map(|(_, name)| name).unwrap_or("default"),
+        selected,
         runs = running.as_deref().unwrap_or("?"),
         "Xiaohu FSR: the title's upscaler context made"
     );
@@ -1063,6 +1085,20 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_fsr_4_is_followed_by_fsr_3_and_3_1_can_be_asked_for() {
+        assert_eq!(newest_major_of(" 3.1 "), Some(3));
+        assert_eq!(newest_major_of("3"), Some(3));
+        for other in ["auto", "4", "", "2"] {
+            assert_eq!(newest_major_of(other), None, "{other}");
+        }
+        let offered = [(7, "4.1.2".to_owned()), (4, "3.1.6".to_owned()), (2, "2.3.4".to_owned())];
+        assert_eq!(to_try(&offered, None), [(7, "4.1.2"), (4, "3.1.6")]);
+        assert_eq!(to_try(&offered, Some(3)), [(4, "3.1.6")]);
+        assert_eq!(to_try(&offered[1..], None), [(4, "3.1.6")]);
+        assert!(to_try(&[], None).is_empty());
+    }
 
     #[test]
     fn victory_fg_env_aliases_respect_xiaohu_precedence_and_combos() {

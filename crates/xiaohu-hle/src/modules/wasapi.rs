@@ -821,15 +821,60 @@ extern "system" fn enum_get_device(
     hr
 }
 
+/// The title's `IMMNotificationClient` objects that are registered now.
+static CALLBACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The one registered last on this thread.
+    static REGISTERED_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The title's device-change object registered last on this thread, if it still is.
+pub(crate) fn registered_here() -> Option<usize> {
+    REGISTERED_HERE.get().filter(|cb| lock(&CALLBACKS).contains(cb))
+}
+
+fn forget_callback(callbacks: &mut Vec<usize>, cb: usize) {
+    if let Some(at) = callbacks.iter().position(|&c| c == cb) {
+        callbacks.swap_remove(at);
+    }
+}
+
+/// Tells the title's object `cb` that the default playback device changed, as
+/// Windows does (`IMMNotificationClient::OnDefaultDeviceChanged`, slot 6). The
+/// title's only sets a flag its mixer thread reads (title+0x43AD560) and ignores
+/// one that comes while it opens its sound already. `false` if `cb` is no longer
+/// registered. The lock is held over the call: taking the object back waits for it.
+pub(crate) fn tell_default_changed(cb: usize, device_id: &str) -> bool {
+    let callbacks = lock(&CALLBACKS);
+    if !callbacks.contains(&cb) {
+        return false;
+    }
+    let id: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a registered COM object of this interface, alive while it is in the list.
+    let changed: extern "system" fn(*mut Host, u32, u32, *const u16) -> HRESULT =
+        unsafe { Host::method(cb as *mut Host, 6) };
+    // eRender, eConsole.
+    changed(cb as *mut Host, 0, 0, id.as_ptr());
+    true
+}
+
 extern "system" fn enum_register_cb(this: *mut EnumeratorProxy, cb: *mut c_void) -> HRESULT {
     let _hitch = xiaohu_gpu::hitch_audio();
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *mut c_void) -> HRESULT = unsafe { Host::method(host, 6) };
-    f(host, cb)
+    let hr = f(host, cb);
+    if hr >= 0 && !cb.is_null() {
+        lock(&CALLBACKS).push(cb as usize);
+        REGISTERED_HERE.set(Some(cb as usize));
+    }
+    hr
 }
 
 extern "system" fn enum_unregister_cb(this: *mut EnumeratorProxy, cb: *mut c_void) -> HRESULT {
     let _hitch = xiaohu_gpu::hitch_audio();
+    // Before the host: from here on no call of ours reaches the object.
+    forget_callback(&mut lock(&CALLBACKS), cb as usize);
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *mut c_void) -> HRESULT = unsafe { Host::method(host, 7) };
     f(host, cb)
@@ -3181,6 +3226,50 @@ mod tests {
         title.join().unwrap();
         endpoint.join().unwrap();
         assert!(went_null && came_back, "null: {went_null}, back: {came_back}");
+    }
+
+    #[test]
+    fn a_change_of_device_reaches_only_an_object_that_is_registered() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn other(_: *mut c_void) -> HRESULT {
+            E_FAIL
+        }
+        extern "system" fn changed(_: *mut c_void, flow: u32, role: u32, id: *const u16) -> HRESULT {
+            // SAFETY: the caller passes a text of two letters that ends with 0.
+            let text = unsafe { std::slice::from_raw_parts(id, 3) };
+            if (flow, role) == (0, 0) && text == [u16::from(b'a'), u16::from(b'b'), 0] {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            S_OK
+        }
+        static VTABLE: Vtable<8> = Vtable([
+            other as *const c_void,
+            other as *const c_void,
+            other as *const c_void,
+            other as *const c_void,
+            other as *const c_void,
+            other as *const c_void,
+            changed as *const c_void,
+            other as *const c_void,
+        ]);
+        #[repr(C)]
+        struct Object {
+            vtable: &'static Vtable<8>,
+        }
+        let object = Box::into_raw(Box::new(Object { vtable: &VTABLE }));
+        let cb = object as usize;
+
+        assert!(!tell_default_changed(cb, "ab"));
+        lock(&CALLBACKS).push(cb);
+        assert!(tell_default_changed(cb, "ab"));
+        REGISTERED_HERE.set(Some(cb));
+        assert_eq!(registered_here(), Some(cb));
+        forget_callback(&mut lock(&CALLBACKS), cb);
+        assert_eq!(registered_here(), None);
+        assert!(!tell_default_changed(cb, "ab"));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        // SAFETY: made by `Box::into_raw` above and no longer registered.
+        drop(unsafe { Box::from_raw(object) });
     }
 
     #[test]

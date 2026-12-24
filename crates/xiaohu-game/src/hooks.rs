@@ -16,6 +16,19 @@ pub struct Function {
     pub rip_relative: &'static [usize],
 }
 
+/// The size of the room the title keeps its ray-tracing structures in
+/// (`apps/xiaohu` `structure_room.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct StructureRoom {
+    /// `(quality: u32)`: picks the sizes of the structure memory for a quality
+    /// of ray tracing (0 the lowest) and the console, and stores them in globals.
+    pub choose: Function,
+    /// Offset in the image of the global it stores the room's size in: bytes,
+    /// a qword. 250 MB at quality 0 and on a Series S, 500 MB at 1 and 2 on a
+    /// Series X, 700 MB at 3 on both.
+    pub bytes: usize,
+}
+
 /// Streamed buffers on the card as pieces of the layer's buffers
 /// (`xiaohu_gpu` `pieces`, `apps/xiaohu` `pieces.rs`): the title functions
 /// that give a buffer object its GPU address or read one, replaced whole
@@ -1365,8 +1378,10 @@ pub struct Hooks {
     /// address) whether the address lies in its block (`xiaohu_gpu::bvh`).
     pub bvh_arena: Option<usize>,
     /// Offset in the image of `g_mem_bvh_alloc_fail_count_q`: two qwords counting the title's
-    /// failed allocations of structure memory (read by diagnostics builds).
+    /// failed allocations of structure memory.
     pub bvh_alloc_fail: Option<usize>,
+    /// The size of that arena.
+    pub bvh_sizes: Option<StructureRoom>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
     /// single views back by storing the free list's link into the first
     /// dword of the slot's 32-byte record; no device call. The only writer
@@ -1939,6 +1954,11 @@ const HOOKS: &[Hooks] = &[Hooks {
     bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
+    bvh_sizes: Some(StructureRoom {
+        // sub rsp, 28h; cmp ecx, 3.
+        choose: Function { rva: 0x325_E740, entry: &[0x48, 0x83, 0xEC, 0x28, 0x83, 0xF9, 0x03], rip_relative: &[] },
+        bytes: 0x842_07E0,
+    }),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,

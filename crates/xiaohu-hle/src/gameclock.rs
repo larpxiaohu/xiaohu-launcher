@@ -17,6 +17,8 @@
 //!   Reads only.
 //! - `XIAOHU_REAL_GAME_TIME=1`: use zero as the timer minimum at the read.
 //!   Each update uses its measured interval, including short frames under a cap.
+//! - `XIAOHU_TIMER_CARRY` and `XIAOHU_SHORT_STEPS`: what else ran at the wrong
+//!   pace, in `crate::movesteps`.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -109,11 +111,32 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
         std::env::var_os("XIAOHU_REAL_GAME_TIME").as_deref(),
         std::env::var_os("VICTORY_REAL_GAME_TIME").as_deref(),
     );
-    if !log && !fix {
+    // On by default: the steps in whole milliseconds add up to the timer's total.
+    let carry = xiaohu_core::switch::asked_either("XIAOHU_TIMER_CARRY", "VICTORY_TIMER_CARRY").unwrap_or(true);
+    let short_steps = xiaohu_core::switch::on_either("XIAOHU_SHORT_STEPS", "VICTORY_SHORT_STEPS");
+    if !log && !fix && !carry && !short_steps {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
-        tracing::warn!("game clock: XIAOHU_GAME_CLOCK_LOG / XIAOHU_REAL_GAME_TIME left out: not for this game build (1.0.2.1 only)");
+        tracing::warn!("game clock: XIAOHU_GAME_CLOCK_LOG / XIAOHU_REAL_GAME_TIME / XIAOHU_TIMER_CARRY / XIAOHU_SHORT_STEPS left out: not for this game build (1.0.2.1 only)");
+        return;
+    }
+    if carry {
+        // SAFETY: the caller's mapped image, no title thread runs yet.
+        match unsafe { crate::movesteps::carry_milliseconds(base, size) } {
+            Ok(()) => tracing::info!("game clock: what a frame leaves of a millisecond counts in the next step (XIAOHU_TIMER_CARRY=1)"),
+            Err(e) => tracing::warn!("game clock: XIAOHU_TIMER_CARRY left out: {e}"),
+        }
+    }
+    if short_steps || log {
+        // SAFETY: as above.
+        match unsafe { crate::movesteps::follow(base, size, short_steps) } {
+            Ok(()) if short_steps => tracing::info!("game clock: movements with a least step follow shorter frames (XIAOHU_SHORT_STEPS=1)"),
+            Ok(()) => {}
+            Err(e) => tracing::warn!("game clock: the frame's last timer step is not followed as asked (XIAOHU_SHORT_STEPS / XIAOHU_GAME_CLOCK_LOG): {e}"),
+        }
+    }
+    if !log && !fix {
         return;
     }
     // SAFETY: the caller's mapped image.
@@ -162,6 +185,8 @@ struct Window {
     wall: Instant,
     game_ms: u32,
     frames: u32,
+    /// `crate::movesteps::counted` when the window began.
+    counted: (u32, u32),
     /// Wall time the title's pause byte was set.
     paused: Duration,
 }
@@ -180,7 +205,13 @@ fn watch(patched: bool) {
         // SAFETY: verified globals.
         let (game_ms, frames, paused): (u32, u32, u8) =
             unsafe { (at(GAME_TIMER), at(GAME_TIMER + 4), at(PAUSED)) };
-        let w = window.get_or_insert_with(|| Window { wall: now, game_ms, frames, paused: Duration::ZERO });
+        let w = window.get_or_insert_with(|| Window {
+            wall: now,
+            game_ms,
+            frames,
+            counted: crate::movesteps::counted(),
+            paused: Duration::ZERO,
+        });
         if paused != 0 {
             w.paused += now - last;
         }
@@ -199,6 +230,8 @@ fn watch(patched: bool) {
         let dgame = game_ms.wrapping_sub(w.game_ms);
         let secs = wall.as_secs_f64();
         let running = (wall.saturating_sub(w.paused)).as_secs_f64();
+        let (total, steps) = crate::movesteps::counted();
+        let (total, steps) = (total.wrapping_sub(w.counted.0), steps.wrapping_sub(w.counted.1));
         let per = |v: f64, n: u32| if n == 0 { 0.0 } else { v / f64::from(n) };
         tracing::info!(
             wall_s = format_args!("{secs:.2}"),
@@ -209,6 +242,7 @@ fn watch(patched: bool) {
             game_ms = dgame,
             game_ms_per_frame = format_args!("{:.2}", per(f64::from(dgame), dframes)),
             speed = format_args!("{:.3}", if running > 0.0 { f64::from(dgame) / (running * 1000.0) } else { 0.0 }),
+            timers = format_args!("{:.3}", per(f64::from(steps), total)),
             effective_least_ms = format_args!("{:.2}", effective * 1000.0),
             configured_least_ms = format_args!("{:.2}", least * 1000.0),
             last_step_ms = format_args!("{:.2}", step * 1000.0),

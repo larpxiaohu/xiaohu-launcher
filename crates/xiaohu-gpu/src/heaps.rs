@@ -463,8 +463,10 @@ impl Kind {
         matches!(self, Kind::Card | Kind::GpuUpload | Kind::Brief)
     }
 
+    /// The priority of its heaps, and of a buffer made alone in place of a
+    /// piece of one.
     #[inline]
-    fn residency_priority(self) -> crate::residency::Priority {
+    pub(crate) fn residency_priority(self) -> crate::residency::Priority {
         match self {
             Kind::Card | Kind::Brief => crate::residency::Priority::Critical,
             Kind::GpuUpload => crate::residency::Priority::Elevated,
@@ -6556,6 +6558,15 @@ mod shared_buf_pool_tests {
         assert!(pool.needs_refill(Kind::Card, HEAP, false, true, true));
         assert!(pool.needs_refill(Kind::Shared, HEAP, false, true, true));
         assert!(pool.needs_refill(Kind::GpuUpload, GPU_UPLOAD_HEAP, false, true, true));
+    }
+
+    #[test]
+    fn card_heaps_and_what_stands_in_for_them_leave_the_card_with_the_targets() {
+        // Ray tracing structures lie in card heaps, or alone where those are
+        // refused (`crate::rt` `committed_buffer`, which asks here).
+        let target = crate::residency::for_texture_flags(1);
+        assert_eq!([Kind::Card, Kind::Brief].map(|k| Some(k.residency_priority())), [target; 2]);
+        assert_eq!(target, Some(crate::residency::Priority::Critical));
     }
 
     #[test]

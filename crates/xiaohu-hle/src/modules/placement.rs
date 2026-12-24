@@ -1910,8 +1910,48 @@ fn pool_room() -> PoolRoom {
     *ROOM.get_or_init(|| parse_pool_room(std::env::var_os("XIAOHU_HYBRID_POOL_ROOM").as_deref()))
 }
 
+/// What the title asks for a thread it wants on no processor in particular:
+/// `!(-1 << n)` on 32 bits, `n` the processors Windows counts. The shift
+/// takes `n` modulo 32, so a host with 32 gives 0.
+fn title_mask_of_all(processors: usize) -> usize {
+    !(u32::MAX << (processors as u32 & 31)) as usize
+}
+
+/// Every P-core and compute-tile E-core processor, if `mask` is the title's
+/// mask of "any processor" ([`title_mask_of_all`]) and no mask of console
+/// processors: a run from the first one on that names more than the console
+/// has, or exactly as many as this host has. The console's job pool
+/// (`0x00FF`) reads the same as "any" where the host has eight; there it
+/// stays the pool. Never LP-E.
+fn any_processor_mask(topo: &CpuTopology, mask: usize) -> Option<usize> {
+    let run = mask.count_ones() >= 2 && mask & mask.wrapping_add(1) == 0;
+    if !topo.is_hybrid || !run || mask == CONSOLE_MASK_JOB_WORKERS {
+        return None;
+    }
+    let past_the_console = (mask as u64) >> CONSOLE_PROCESSORS != 0;
+    if !past_the_console && mask != title_mask_of_all(topo.logical_count) {
+        return None;
+    }
+    let all = lp_mask(&topo.p_core_lps) | lp_mask(&topo.e_core_lps);
+    (all != 0).then_some(all)
+}
+
+/// `XIAOHU_HYBRID_ANY_PROCESSOR` (default off until a player with such a
+/// processor has tried it: the console remap once cured late generated
+/// pictures): the title's mask of "any processor" gets every P- and E-core.
+/// Off, it goes through the console remap.
+fn any_processor_heard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_HYBRID_ANY_PROCESSOR"))
+}
+
 /// The mask of [`HybridPoolsPolicy::Legacy`] for a title thread.
 fn legacy_title_mask(topo: &CpuTopology, mask: usize) -> usize {
+    if let Some(all) = any_processor_mask(topo, mask)
+        && any_processor_heard()
+    {
+        return all;
+    }
     widen_short_pool(topo, mask, remap_title_affinity_mask_for(topo, mask), pool_room())
 }
 
@@ -3606,7 +3646,10 @@ fn note_affinity_critical_thread(thread: *mut c_void, mask: usize) {
     }
     let tier = if mask == CONSOLE_MASK_RECORDING_WORKERS {
         xiaohu_core::threads::CriticalTier::Recorder
-    } else if mask == CONSOLE_MASK_JOB_WORKERS {
+    } else if mask == CONSOLE_MASK_JOB_WORKERS
+        && title_mask_of_all(topology().logical_count) != mask
+    {
+        // (On a host with eight processors the title's "any processor" reads the same.)
         xiaohu_core::threads::CriticalTier::JobWorker
     } else {
         return;
@@ -3643,7 +3686,9 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
                 TitleAffinityMode::Remap => {
                     let policy = hybrid_pools_policy();
                     if policy == HybridPoolsPolicy::Legacy {
-                        let m = if mask != 0 && (mask as u64) >> CONSOLE_PROCESSORS == 0 {
+                        let m = if (mask != 0 && (mask as u64) >> CONSOLE_PROCESSORS == 0)
+                            || (any_processor_heard() && any_processor_mask(topo, mask).is_some())
+                        {
                             clamp_to_process(legacy_title_mask(topo, mask))
                         } else {
                             mask
@@ -4723,6 +4768,30 @@ mod tests {
                 assert_eq!(widened(topo, mask), remap_title_affinity_mask_for(topo, mask), "{mask:#x}");
             }
         }
+    }
+
+    #[test]
+    fn the_titles_any_processor_is_every_fast_and_slow_core_and_no_console_pool() {
+        for (host, mask) in [(12, 0xFFF_usize), (16, 0xFFFF), (20, 0xF_FFFF), (24, 0xFF_FFFF), (28, 0xFFF_FFFF), (32, 0)] {
+            assert_eq!(title_mask_of_all(host), mask, "{host}");
+        }
+        // 12450H, 12600K, 12700K, 13700K, 14700K: every processor, where the console remap left the second halves out.
+        for (p, e, was) in [(4, 4, 8), (6, 4, 10), (8, 4, 12), (8, 8, 16), (8, 12, 20)] {
+            let topo = classify_topology(&made_up(p, true, e, 0));
+            let mask = title_mask_of_all(topo.logical_count);
+            assert_eq!(any_processor_mask(&topo, mask), Some(mask), "{p}+{e}");
+            assert_eq!(remap_title_affinity_mask_for(&topo, mask).count_ones(), was, "{p}+{e}");
+        }
+        // Low-power cores stay out.
+        let laptop = classify_topology(&made_up(6, true, 8, 2));
+        assert_eq!(any_processor_mask(&laptop, title_mask_of_all(laptop.logical_count)), Some(0xF_FFFF));
+        // The console's pools and pins, 0 and a mask with a gap are no "any"; nor is anything with one kind of core.
+        for topo in [&laptop, &classify_topology(&made_up(8, true, 16, 0)), &classify_topology(&made_up(2, true, 4, 0))] {
+            for mask in CONSOLE_POOLS.into_iter().chain([0, 1, 1 << 1, 1 << 13, 1 << 15, 0x1F_FF00]) {
+                assert_eq!(any_processor_mask(topo, mask), None, "{mask:#x}");
+            }
+        }
+        assert_eq!(any_processor_mask(&classify_topology(&made_up(8, true, 0, 0)), 0xFFFF), None);
     }
 
     #[test]

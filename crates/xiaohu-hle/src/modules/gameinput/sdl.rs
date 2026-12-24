@@ -89,7 +89,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (13, LEFT),
     (14, RIGHT),
 ];
-/// Extra SDL3 buttons read ONLY when `XIAOHU_PAD_BINDINGS=1` is enabled (never exposed to the title).
+/// Extra SDL3 buttons read only for the controller bindings (never exposed to the title).
 const EXTRA_BUTTONS: [(c_int, u32); 7] = [
     (5, super::bindings::GUIDE_BIT),
     (15, super::bindings::MISC_BIT),
@@ -550,7 +550,7 @@ impl Raw {
                 .iter()
                 .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
                 .fold(0, |all, (_, bit)| all | bit);
-            if super::bindings::enabled() {
+            if super::bindings::reads_extra() {
                 for &(button, bit) in &EXTRA_BUTTONS {
                     if (api.get_gamepad_button)(gamepad, button) {
                         buttons |= bit;

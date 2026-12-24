@@ -1,7 +1,7 @@
 # One-click GTA VI on Xiaohu: DLSS / FSR Super Resolution + frame generation.
 # PLAY_FRAMEGEN.cmd runs this. What it does, in order:
 #   1. finds the game folder (game_dir.txt in this folder, else near this folder, else a search of every drive; asks if none)
-#   2. backs up the saves (%LOCALAPPDATA%\victory\data\7952987A without its temp folder) and checks every file by SHA-256
+#   2. backs up the saves (7952987A in the folder the game saves to, without temp and older backups), checked by SHA-256
 #   3. gets NVIDIA's DLSS files once (scripts\get-nvidia-sdks.ps1, from github.com/NVIDIA-RTX/Streamline)
 #   4. starts scripts\play-foxhound.ps1, which locates victory.exe / victory.exe (building release if needed)
 # Modes: 1 Series X 1440p + frame generation 2x
@@ -254,6 +254,87 @@ function Invoke-SaveBackupMaintenance {
     }
 }
 
+# Whether the game may still play from 00000000, where earlier versions kept the saves of a player whose game folder
+# names no title ID: it holds saves, and they were not brought over to $TitleId yet (as plays_on_zero_id in
+# apps\xiaohu\src\run.rs decides it). Once they were, 00000000 is an old copy that never changes.
+function Test-ZeroIdSaves([string]$DataDir, [string]$TitleId = '7952987A') {
+    $anyFile = {
+        param($d)
+        if (-not [IO.Directory]::Exists($d)) { return $false }
+        foreach ($f in [IO.Directory]::EnumerateFiles($d, '*', [IO.SearchOption]::AllDirectories)) { return $true }
+        return $false
+    }
+    try {
+        if (-not (& $anyFile (Join-Path $DataDir '00000000\saves'))) { return $false }
+        $title = Join-Path $DataDir $TitleId
+        if (-not (& $anyFile (Join-Path $title 'saves'))) { return $true }
+        return @(Get-ChildItem -LiteralPath (Join-Path $title 'save-backups') -Filter 'zero-id-recovery-*' -ErrorAction SilentlyContinue).Count -eq 0
+    } catch { return $true }
+}
+
+# Copies what the game saved under $DataDir into the new folder $Destination and compares every file by its hash.
+# Left out: temp (the title's scratch drive), half-done imports, and save-backups, the game's own older copies: they were
+# copied again at every start, five sixths of each backup. What the game does not renew there (zips of an import,
+# recovered 00000000 folders, anything the player put there) is kept once, in $KeptRoot\<title>-imports.
+# Throws when saves or storage cannot be copied. Bad: files of saves and storage that differ from their source. Other:
+# logs, settings and older zips that could not be copied; the saves are whole without them. Deletes nothing.
+function Backup-GameSaves {
+    param(
+        [Parameter(Mandatory)][string]$DataDir,
+        [Parameter(Mandatory)][string]$Destination,
+        [string]$KeptRoot = '',
+        [string]$TitleId = '7952987A'
+    )
+    $out = @{ Files = 0; Bad = 0; Other = 0; Kept = 0 }
+    $title = Join-Path $DataDir $TitleId
+    $sets = @()
+    if (Test-Path -LiteralPath $title -PathType Container) { $sets += @{ From = $title; To = $Destination } }
+    if (Test-ZeroIdSaves $DataDir $TitleId) { $sets += @{ From = (Join-Path $DataDir '00000000'); To = (Join-Path $Destination '00000000') } }
+    foreach ($set in $sets) {
+        $null = New-Item -ItemType Directory -Force -Path $set.To -ErrorAction Stop
+        $base = (Get-Item -LiteralPath $set.From -Force -ErrorAction Stop).FullName.TrimEnd('\')
+        foreach ($part in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction Stop)) {
+            if ($part.PSIsContainer -and ($part.Name -in 'temp', 'save-backups' -or $part.Name -like '.tmp-*' -or $part.Name -like '.import-apply-*')) { continue }
+            $vital = $part.PSIsContainer -and $part.Name -in 'saves', 'storage'
+            try { Copy-Item -LiteralPath $part.FullName -Destination $set.To -Recurse -Force -ErrorAction Stop }
+            catch {
+                if ($vital) { throw }
+                $out.Other++
+                continue
+            }
+            $files = @(if ($part.PSIsContainer) { Get-ChildItem -LiteralPath $part.FullName -Recurse -File -ErrorAction Stop } else { $part })
+            foreach ($f in $files) {
+                $same = $false
+                try {
+                    $copy = Join-Path $set.To $f.FullName.Substring($base.Length)
+                    $same = (Test-Path -LiteralPath $copy) -and (Get-FileHash -LiteralPath $f.FullName -ErrorAction Stop).Hash -eq (Get-FileHash -LiteralPath $copy -ErrorAction Stop).Hash
+                } catch { }
+                $out.Files++
+                if (-not $same) { if ($vital) { $out.Bad++ } else { $out.Other++ } }
+            }
+        }
+    }
+    $older = Join-Path $title 'save-backups'
+    if ($KeptRoot -and (Test-Path -LiteralPath $older -PathType Container)) {
+        $keptDir = Join-Path $KeptRoot "$TitleId-imports"
+        foreach ($item in @(Get-ChildItem -LiteralPath $older -Force -ErrorAction SilentlyContinue)) {
+            # The game's own copies, which it renews; half-done ones; and this launcher's, if its folder is this one.
+            if ($item.Name -match '^saves-\d{8}-\d{6}(-[1-9]\d*)?$' -or $item.Name -like '.tmp-*' -or $item.Name -like "$TitleId-*") { continue }
+            $to = Join-Path $keptDir $item.Name
+            if (Test-Path -LiteralPath $to) { continue }
+            try {
+                $null = New-Item -ItemType Directory -Force -Path $keptDir -ErrorAction Stop
+                # Under another name until it is whole.
+                $half = "$to.half-$PID-$([DateTime]::Now.Ticks)"
+                Copy-Item -LiteralPath $item.FullName -Destination $half -Recurse -Force -ErrorAction Stop
+                Move-Item -LiteralPath $half -Destination $to -ErrorAction Stop
+                $out.Kept++
+            } catch { $out.Other++ }
+        }
+    }
+    return $out
+}
+
 if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($DriverAdvicePrompt) {
@@ -402,6 +483,8 @@ foreach ($line in $menuLines) {
 $selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
 $gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
 if ($selectedCard -and $selectedCard.Name) {
+    $noMeshAdvice = Get-NoMeshShaderAdvice $selectedCard.Name
+    if ($noMeshAdvice) { Write-Warning "$($selectedCard.Name): $noMeshAdvice" }
     $noRtAdvice = Get-NoRtCardAdvice $selectedCard.Name
     if ($noRtAdvice) { Write-Warning "$($selectedCard.Name): $noRtAdvice" }
 }
@@ -566,9 +649,15 @@ if ($driverAdvice -and $env:VICTORY_DRIVER_ADVICE_SHOWN -ne '1' -and (Get-Comman
 # The `temp` folder stays out: it is the title's scratch drive (T:) and holds no save, but every crash dump the title
 # ever wrote (30 to 40 MB each). They were copied and read twice for their hashes at every start, and kept in every
 # backup: on one PC 458 of 466 MB, about 4 seconds a start and 76 GB of backups (22 Dec 2026).
+# The saves are taken from the folder this start hands to the game (Get-GameDataDir), not from a fixed one.
 if (-not $NoBackup) {
-    $src = Join-Path $env:LOCALAPPDATA 'victory\data\7952987A'
-    if (Test-Path -LiteralPath $src) {
+    $dataDir = ''
+    if ($checks -and (Get-Command Get-GameDataDir -ErrorAction SilentlyContinue)) { $dataDir = Get-GameDataDir (Read-VictorySettingsMap $menuFile) $repo }
+    if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'victory\data' }
+    $src = Join-Path $dataDir '7952987A'
+    if (-not (Test-Path -LiteralPath $src) -and -not (Test-ZeroIdSaves $dataDir)) {
+        Write-Host "No saves yet in $dataDir (normal before the first start): nothing to back up."
+    } else {
         $roots = @()
         foreach ($named in @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS)) { if ($named) { $roots += $named } }
         foreach ($old in @('D:\victory-save-backups', (Join-Path $env:USERPROFILE 'victory-save-backups'))) {
@@ -586,15 +675,13 @@ if (-not $NoBackup) {
                 break
             } catch { }
         }
-        $copied = $false
+        $copied = $null
         $dst = ''
         if ($root) {
             $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
             try {
                 New-Item -ItemType Directory -Path $dst -ErrorAction Stop | Out-Null
-                $parts = @(Get-ChildItem -LiteralPath $src -Force -ErrorAction Stop | Where-Object { -not ($_.PSIsContainer -and $_.Name -eq 'temp') })
-                foreach ($part in $parts) { Copy-Item -LiteralPath $part.FullName -Destination $dst -Recurse -Force -ErrorAction Stop }
-                $copied = $true
+                $copied = Backup-GameSaves -DataDir $dataDir -Destination $dst -KeptRoot $root
             }
             catch {
                 Write-Host "Saves NOT backed up this time ($($_.Exception.Message)). Starting anyway."
@@ -606,20 +693,14 @@ if (-not $NoBackup) {
             Write-Host '  (To choose a folder: set XIAOHU_SAVE_BACKUPS=<folder> before starting.)'
         }
         if ($copied) {
-            $files = @($parts | ForEach-Object { if ($_.PSIsContainer) { Get-ChildItem -LiteralPath $_.FullName -Recurse -File } else { $_ } })
-            $bad = 0
-            foreach ($f in $files) {
-                $t = Join-Path $dst $f.FullName.Substring($src.Length)
-                try {
-                    if (-not (Test-Path -LiteralPath $t) -or (Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $t).Hash) { $bad++ }
-                } catch { $bad++ }
-            }
-            if ($bad) {
-                Write-Host "Save backup check failed ($bad of $($files.Count) files). Not starting."
+            if ($copied.Bad) {
+                Write-Host "Save backup check failed ($($copied.Bad) of $($copied.Files) files). Not starting."
                 try { Rename-Item -LiteralPath $dst -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { }
                 exit 1
             }
-            Write-Host "Saves backed up and checked: $dst ($($files.Count) files)"
+            Write-Host "Saves backed up and checked: $dst ($($copied.Files) files)"
+            if ($copied.Kept) { Write-Host "  Older import zips and recovered saves kept once in $(Join-Path $root '7952987A-imports') ($($copied.Kept) new)." }
+            if ($copied.Other) { Write-Host "  $($copied.Other) other file(s) (logs, settings, older zips) could not be copied; the saves are whole." }
         }
         try {
             $maint = Invoke-SaveBackupMaintenance -BackupRoot $root -LiveDataDir $src -TitleId '7952987A'

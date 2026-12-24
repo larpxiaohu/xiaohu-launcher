@@ -1511,29 +1511,42 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
-    let trim = with_mips(|m| {
-        let pending = match mip_record(m, handle) {
-            Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => {
-                premise(kind, || format!("release({handle:#x})"));
-                return false;
-            }
-        };
-        if pending {
-            premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
-        }
-        add(RELEASED, 1);
-        let trim = if let Ok(r) = record_in(&mut m.slots, handle) {
-            let_go(&mut m.store, r)
-        } else {
-            false
-        };
-        free(m, handle);
-        trim
-    });
+    release_together(&[handle]);
+}
+
+/// [`release`] of each of `handles`, in their order, under one hold of the
+/// handles' lock and with one look at the kept side after them.
+fn release_together(handles: &[u64]) {
+    let trim = with_mips(|m| handles.iter().fold(false, |trim, &handle| release_in(m, handle) | trim));
     if trim {
         trim_store();
     }
+}
+
+/// Whether a thread holds the handles' lock now.
+fn busy() -> bool {
+    matches!(MIPS.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+fn release_in(m: &mut Mips, handle: u64) -> bool {
+    let pending = match mip_record(m, handle) {
+        Ok(r) => r.changes.iter().any(|c| c.open > 0),
+        Err(kind) => {
+            premise(kind, || format!("release({handle:#x})"));
+            return false;
+        }
+    };
+    if pending {
+        premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
+    }
+    add(RELEASED, 1);
+    let trim = if let Ok(r) = record_in(&mut m.slots, handle) {
+        let_go(&mut m.store, r)
+    } else {
+        false
+    };
+    free(m, handle);
+    trim
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -2521,7 +2534,9 @@ pub fn cpu_image(handle: u64) -> Option<CpuImage> {
 /// submissions running at the drop have finished (`crate::host::retire`).
 const GOING_FRAMES: u64 = 3;
 
+mod given_back;
 mod maintenance;
+pub use given_back::given_back;
 
 /// Opt-in (`XIAOHU_MIPS_RETIRE_COARSER=1` / `VICTORY_MIPS_RETIRE_COARSER=1`,
 /// default OFF): when the kept mip store is short of room, retire coarser
@@ -2628,7 +2643,7 @@ struct Store<T = Arc<Hosted>> {
     /// Keep removed textures alive until `with_locked_mips` releases MIPS.
     deferred: Vec<T>,
     /// The kept side, least recently kept first: by when, the name.
-    kept: BTreeMap<u64, Name>,
+    kept: BTreeMap<u64, maintenance::Kept>,
     tick: u64,
     kept_bytes: u64,
     sweep: maintenance::Sweep,
@@ -2856,13 +2871,13 @@ impl<T: StoreTexture> Store<T> {
     }
 
     fn release_at(&mut self, name: Name, hosted: &T, frame: u64, retire_coarser: bool) -> bool {
-        let (bytes, key) = {
+        let (bytes, key, kept) = {
             let Some(s) = self.by_name.get_mut(&name).filter(|s| s.hosted.same(hosted)) else { return false };
             s.users = s.users.saturating_sub(1);
             if s.users > 0 {
                 return false;
             }
-            (s.hosted.bytes(), s.key)
+            (s.hosted.bytes(), s.key, maintenance::Kept::of(name, &s.hosted))
         };
         let Some(bytes) = bytes else {
             if let Some(removed) = self.remove_entry(name) {
@@ -2884,7 +2899,7 @@ impl<T: StoreTexture> Store<T> {
         if let Some(s) = self.by_name.get_mut(&name) {
             (s.since, s.bytes) = (self.tick, bytes);
         }
-        self.kept.insert(self.tick, name);
+        self.kept.insert(self.tick, kept);
         self.kept_bytes += bytes;
         KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
         add(KEPT_ENTERED, 1);
@@ -3061,7 +3076,7 @@ impl<T: StoreTexture> Store<T> {
     }
 
     fn drop_kept(&mut self, frame: u64, since: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
-        let name = self.kept.remove(&since)?;
+        let name = self.kept.remove(&since)?.name;
         let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         KEPT_BYTES_ATOMIC.store(self.kept_bytes, Relaxed);
@@ -3449,7 +3464,7 @@ pub(crate) fn test_seed_kept(ceiling: u64, textures: Vec<(u32, Arc<Hosted>, u64)
             name,
             Stored { hosted, key: [0; 14], users: 0, since: store.tick, bytes, hashes: None },
         );
-        store.kept.insert(store.tick, name);
+        store.kept.insert(store.tick, name.into());
         store.kept_bytes += bytes;
     }
     let mut mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3460,7 +3475,7 @@ pub(crate) fn test_seed_kept(ceiling: u64, textures: Vec<(u32, Arc<Hosted>, u64)
 pub(crate) fn test_kept_resources() -> Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     let mips = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(m) = mips.as_ref() else { return Vec::new() };
-    m.store.kept.values().filter_map(|name| m.store.by_name.get(name)?.hosted.test_resource()).collect()
+    m.store.kept.values().filter_map(|kept| m.store.by_name.get(&kept.name)?.hosted.test_resource()).collect()
 }
 
 /// Runs `f` while this thread holds the handles' lock, for callers that must
@@ -3553,7 +3568,7 @@ mod kept_drop_tests {
         super::with_locked_mips(mips.lock().unwrap(), |m| {
             let store = &mut m.store;
             let name = Name { path: 0, index: 1, first: 0 };
-            store.kept.insert(1, name);
+            store.kept.insert(1, name.into());
             store.kept_bytes = MB;
             let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
             store.insert_entry(name, entry);
@@ -3577,7 +3592,7 @@ mod kept_drop_tests {
             store.limit = 16 * MB;
             store.ceiling = 16 * MB;
             let name = Name { path: 0, index: 2, first: 0 };
-            store.kept.insert(1, name);
+            store.kept.insert(1, name.into());
             store.kept_bytes = MB;
             let entry = Stored { hosted, key: [0; 14], users: 0, since: 1, bytes: MB, hashes: None };
             store.insert_entry(name, entry);
@@ -3633,18 +3648,16 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// How many kept textures (shown by no handle, taken by no open change) lie
 /// in each heap of streamed textures, by the heap's name: for
-/// `crate::texheap::review_cold_heaps`.
+/// `crate::texheap::review_cold_heaps`. Under the handles' lock the heaps are
+/// only written down; they are counted after it, as the title's threads that
+/// want a texture wait for it.
 pub(crate) fn kept_by_heap() -> HashMap<u64, u64> {
-    with_mips(|m| {
-        let mut heaps: HashMap<u64, u64> = HashMap::new();
-        for name in m.store.kept.values() {
-            let heap = m.store.by_name.get(name).filter(|s| s.users == 0).and_then(|s| s.hosted.placement()).map(|p| p.heap());
-            if let Some(heap) = heap.filter(|&h| h != 0) {
-                *heaps.entry(heap).or_insert(0) += 1;
-            }
-        }
-        heaps
-    })
+    let places: Vec<u64> = with_mips(|m| m.store.places().map(|place| place.heap).collect());
+    let mut heaps: HashMap<u64, u64> = HashMap::new();
+    for heap in places {
+        *heaps.entry(heap).or_insert(0) += 1;
+    }
+    heaps
 }
 
 /// Proactively evicts cold kept textures (oldest first) until `kept_bytes <= target_bytes`
@@ -3675,6 +3688,7 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// textures enforce the same limit in `Store::release`. The caller holds
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
+    given_back::submission();
     if let Some(sample) = sample_headroom() {
         with_mips(|m| m.store.update_headroom(sample));
     }
@@ -6568,7 +6582,7 @@ mod make_ahead_tests {
                 name(n),
                 Stored { hosted: Hosted::never_made(), key: [0; 14], users: 0, since: s.tick, bytes: 80 * MIB, hashes: None },
             );
-            s.kept.insert(s.tick, name(n));
+            s.kept.insert(s.tick, name(n).into());
             s.kept_bytes += 80 * MIB;
         }
         s.insert_entry(
@@ -6818,9 +6832,9 @@ mod store_content_tests {
         }
         assert_eq!(sorted(&store.by_content), sorted(&rebuilt));
         let mut bytes = 0;
-        for (&since, name) in &store.kept {
-            let stored = &store.by_name[name];
-            assert_eq!((stored.users, stored.since), (0, since), "{name:?}");
+        for (&since, kept) in &store.kept {
+            let stored = &store.by_name[&kept.name];
+            assert_eq!((stored.users, stored.since), (0, since), "{kept:?}");
             bytes += stored.bytes;
         }
         assert_eq!(store.kept_bytes, bytes);
@@ -7221,7 +7235,7 @@ mod store_content_tests {
                 texture_name,
                 Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, hashes: None },
             );
-            store.kept.insert(since, texture_name);
+            store.kept.insert(since, texture_name.into());
             store.kept_bytes += 1;
         }
         for first in 1..=variants {
@@ -7231,7 +7245,7 @@ mod store_content_tests {
                 texture_name,
                 Stored { hosted: FakeTexture::made(1), key: [0; 14], users: 0, since, bytes: 1, hashes: None },
             );
-            store.kept.insert(since, texture_name);
+            store.kept.insert(since, texture_name.into());
             store.kept_bytes += 1;
         }
         store

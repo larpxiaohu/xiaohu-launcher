@@ -669,6 +669,8 @@ impl Textures {
             }
             let made = made.ok_or_else(windows::core::Error::empty)?;
             crate::hostmem::committed(crate::hostmem::Pool::Stabilise, &heap, &made);
+            // (Read and written every frame, as a render target is.)
+            crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
             Ok::<_, windows::core::Error>(made)
         };
         Ok(Textures {

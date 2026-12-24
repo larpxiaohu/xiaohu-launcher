@@ -75,6 +75,8 @@ pub(crate) struct Shader {
     pub(crate) hash_u64: u64,
     /// A program in the title's dependent depth/culling chain.
     pub(crate) cull: bool,
+    /// Shades what a ray hit; known only with the switch of [`crate::rayless_hits`].
+    pub(crate) hit_shading: bool,
     /// [`Shader::index_user`].
     index_user: OnceLock<crate::cullfirst::IndexUser>,
     container: catalog::ContainerBytes,
@@ -162,6 +164,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                     hash: full.to_hex()[..16].to_owned(),
                     hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
                     cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+                    hit_shading: crate::rayless_hits::of_container(stage, bytes),
                     index_user: OnceLock::new(),
                     container,
                     builder: OnceLock::new(),
@@ -195,6 +198,7 @@ pub(super) fn shader_ephemeral(stage: &'static str, bytes: &[u8], full: blake3::
         hash: full.to_hex()[..16].to_owned(),
         hash_u64: u64::from_be_bytes(full.as_bytes()[..8].try_into().unwrap_or([0; 8])),
         cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
+        hit_shading: crate::rayless_hits::of_container(stage, bytes),
         index_user: OnceLock::new(),
         container: catalog::ContainerBytes::of(bytes),
         builder: OnceLock::new(),
@@ -841,6 +845,7 @@ impl Shader {
             hash: hash.to_owned(),
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull: false,
+            hit_shading: false,
             index_user: OnceLock::new(),
             container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
@@ -882,6 +887,7 @@ impl Shader {
             hash: hash.to_owned(),
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull: false,
+            hit_shading: false,
             index_user: OnceLock::new(),
             container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
@@ -1072,6 +1078,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
             hash_u64: first.hash_u64,
             cull: false,
+            hit_shading: false,
             index_user: OnceLock::new(),
             container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
@@ -1487,8 +1494,19 @@ fn skipped_shader_from<'a>(shaders: &'a [Arc<Shader>], hashes: &[String]) -> Opt
         .map(|shader| shader.hash.as_str())
 }
 
+/// The program of these that shades what a ray hit, while none can
+/// (`left_out`, [`crate::rayless_hits::leaves_out`]).
+fn hit_shading_from(shaders: &[Arc<Shader>], left_out: impl FnOnce() -> bool) -> Option<&str> {
+    shaders
+        .iter()
+        .find(|shader| shader.hit_shading)
+        .filter(|_| left_out())
+        .map(|shader| shader.hash.as_str())
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     skipped_shader_from(shaders, skip_hashes())
+        .or_else(|| hit_shading_from(shaders, crate::rayless_hits::leaves_out))
 }
 
 #[cfg(test)]
@@ -1501,6 +1519,7 @@ mod cullfirst_tests {
             hash: hash.to_owned(),
             hash_u64: u64::from_str_radix(hash, 16).unwrap_or(0),
             cull,
+            hit_shading: false,
             index_user: OnceLock::new(),
             container: catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
@@ -1533,6 +1552,17 @@ mod cullfirst_tests {
             skipped_shader_from(&[shader], &hashes),
             Some("0123456789abcdef")
         );
+    }
+
+    #[test]
+    fn what_shades_a_hit_is_skipped_only_while_no_ray_hits() {
+        let other = shader("0123456789abcdef", false);
+        let mut hit = shader("fedcba9876543210", false);
+        Arc::get_mut(&mut hit).expect("not shared yet").hit_shading = true;
+        let hit = [hit];
+        assert_eq!(hit_shading_from(&hit, || true), Some("fedcba9876543210"));
+        assert_eq!(hit_shading_from(&hit, || false), None);
+        assert_eq!(hit_shading_from(&[other], || unreachable!("not asked for the others")), None);
     }
 
     #[test]

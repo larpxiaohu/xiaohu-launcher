@@ -214,6 +214,28 @@ pub fn on_translation_thread(start: fn()) {
     let _ = TRANSLATION_THREAD_START.set(start);
 }
 
+/// Whether `XIAOHU_THIN_LISTS` names render phases, so that a hook around the
+/// title's phases must say which one a thread records ([`phase_begins`]).
+pub fn deferred_by_phase() -> bool {
+    thin::by_phase()
+}
+
+/// The title begins to record phase `id` on this thread. What it returns goes
+/// to [`phase_ends`] when the phase is recorded.
+pub fn phase_begins(id: u32) -> bool {
+    thin::phase_begins(id)
+}
+
+/// See [`phase_begins`].
+pub fn phase_ends(before: bool) {
+    thin::phase_ends(before);
+}
+
+/// Whether threads of ours translate title lists later than their calls.
+pub(crate) fn translated_later() -> bool {
+    thin::translates_later()
+}
+
 /// With `XIAOHU_THIN_LISTS=1`: before the layer touches title list `this`,
 /// what the title recorded into it so far is translated ([`thin`]).
 /// Nothing on the thread translating it, nothing with the switch off.
@@ -509,10 +531,15 @@ pub(crate) fn has_deferred_write_to(this: This, address: u64, len: u64) -> bool 
     }
     // SAFETY: one of our lists, by its table; recording is single-threaded per list.
     let list = unsafe { &*this.cast::<List>() };
-    let Some(host) = list.host.as_deref() else {
-        return true;
-    };
-    host.has_deferred_write_to(address, len)
+    list.host.is_none() || parts_write_to(list, address, len)
+}
+
+/// Whether any host list title list `list` was recorded into so far queued such a write
+/// ([`has_deferred_write_to`]): the parts before a cut ([`cut`], [`end_at_write`], [`maybe_cut`])
+/// have not run either while the part after it records, and their writes come first.
+fn parts_write_to(list: &List, address: u64, len: u64) -> bool {
+    (list.earlier.iter().map(|part| &*part.host).chain(list.host.as_deref()))
+        .any(|host| host.has_deferred_write_to(address, len))
 }
 
 /// Records an internal host compute pass on a title command list `this` that
@@ -892,7 +919,7 @@ pub(crate) fn keep_command_memory() -> bool {
 /// host list / allocator runs past the first 64 KiB piece of its command memory. With 0,
 /// [`maybe_cut`] returns at once: a title's list is recorded into the host lists it was before.
 #[inline(always)]
-fn list_cut() -> u32 {
+pub(crate) fn list_cut() -> u32 {
     static UNITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UNITS.get_or_init(|| {
         let raw = std::env::var("XIAOHU_LIST_CUT")
@@ -2677,7 +2704,7 @@ fn new_list(
         // handed out.
         if native_compute {
             unsafe { (*front).begin_native_compute(this, pipeline) };
-        } else {
+        } else if thin::chosen_here() {
             unsafe { (*front).begin(this) };
         }
         return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
@@ -3397,6 +3424,7 @@ fn host_barrier(
                 twin = crate::resource::ensure_twin(r);
             }
             if let Some(twin) = twin {
+                twin.usage.note_written();
                 #[cfg(feature = "diagnostics")]
                 let _ = crate::resource::twin_resource(r);
                 return Some(LegacyBarrierHost::Twin(
@@ -4987,7 +5015,9 @@ pub(super) fn copy_texture_region_snapshot(
                 snapshot.is_some(),
                 || crate::hairtables::should_snapshot(dst.kind == FOOTPRINT, dst.resource as usize),
                 || {
-                    list.has_deferred_write_to(data as u64, bytes)
+                    // SAFETY: `list` came from it above: one of our lists, recorded by this
+                    // thread.
+                    parts_write_to(unsafe { &*this.cast::<List>() }, data as u64, bytes)
                         || crate::host::flights_write(data as usize, (data as usize).saturating_add(bytes as usize))
                 },
             );
@@ -7928,6 +7958,21 @@ mod pix_table_tests {
         assert_eq!(indirect_cut_units(2, 8), 4);
         assert_eq!(indirect_cut_units(10, 8), 8);
         assert_eq!(indirect_cut_units(10, 16), 16);
+    }
+
+    /// A write queued before a cut still comes before what the part after it reads.
+    #[test]
+    fn a_write_queued_before_a_cut_is_known_after_it() {
+        let (part0, _log0) = mock_host_list();
+        part0.defer_copy(0x1000 as *mut u8, 0x9000 as *const u8, 64, crate::host::StepFrom::CopyRegion);
+        let mut list = test_list(part0);
+        assert!(parts_write_to(&list, 0x1020, 16));
+        let (part1, _log1) = mock_host_list();
+        let before = list.host.replace(Box::new(part1)).unwrap();
+        list.earlier.push(Part { waits: Vec::new(), host: before });
+        assert!(parts_write_to(&list, 0x1020, 16));
+        assert!(!parts_write_to(&list, 0x1040, 16), "beside the write");
+        assert!(!list.host.as_ref().unwrap().has_deferred_write_to(0x1020, 16), "the last part alone has none");
     }
 
     #[test]

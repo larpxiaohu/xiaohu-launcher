@@ -3137,6 +3137,7 @@ fn make_feature_with_flags(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    crate::ngxmem::give(&map);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -3495,6 +3496,7 @@ fn make_rr_feature(
     let map = Map { params, layout: ngx.layout };
     let (mut quality, flags) =
         fill_rr_create_params(map, ctx, render, output, auto_exposure, roughness_packed, rr_preset);
+    crate::ngxmem::give(&map);
     let mut handle = std::ptr::null_mut();
     let memory = |when| {
         if let Some(host) = crate::host::host() {

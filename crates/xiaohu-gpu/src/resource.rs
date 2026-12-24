@@ -514,6 +514,82 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// What it takes of the card and when the title last wrote through it.
+    pub(crate) usage: std::sync::Arc<TwinUsage>,
+}
+
+/// A twin's bytes, and the time ([`crate::host::coarse_ms`]) a list of the
+/// title's last took it for writing; 0: never. For the line that says how
+/// much of the twins' memory is in use ([`twins_line`]).
+#[derive(Default)]
+pub(crate) struct TwinUsage {
+    bytes: u64,
+    written_ms: std::sync::atomic::AtomicU64,
+}
+
+impl TwinUsage {
+    #[inline]
+    pub(crate) fn note_written(&self) {
+        self.written_ms.store(crate::host::coarse_ms().max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The usage of the twins alive. An entry nothing else holds is of a twin
+/// that is gone, and is taken out at the next look.
+static TWIN_USAGES: std::sync::Mutex<Vec<std::sync::Arc<TwinUsage>>> = std::sync::Mutex::new(Vec::new());
+
+/// How long after its last write a twin still counts as in use.
+const TWIN_IN_USE_MS: u64 = 10_000;
+
+fn note_twin_usage(bytes: u64) -> std::sync::Arc<TwinUsage> {
+    let usage = std::sync::Arc::new(TwinUsage { bytes, ..Default::default() });
+    let mut all = TWIN_USAGES.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() % 256 == 255 {
+        all.retain(|u| std::sync::Arc::strong_count(u) > 1);
+    }
+    all.push(usage.clone());
+    usage
+}
+
+/// How many twins and their bytes: all, those written in the last
+/// [`TWIN_IN_USE_MS`] before `now`, and those never written, of (bytes, time
+/// of the last write).
+fn twin_usage_of(twins: impl Iterator<Item = (u64, u64)>, now: u64) -> [[u64; 2]; 3] {
+    let mut out = [[0; 2]; 3];
+    for (bytes, written) in twins {
+        let counted = [true, written != 0 && now.saturating_sub(written) <= TWIN_IN_USE_MS, written == 0];
+        for (sum, _) in out.iter_mut().zip(counted).filter(|(_, counted)| *counted) {
+            sum[0] += 1;
+            sum[1] += bytes;
+        }
+    }
+    out
+}
+
+/// With the memory line (`crate::shadow::memory_line`): the second copies of
+/// depth textures, and how many of them the title is writing through.
+pub(crate) fn twins_line() {
+    let [all, in_use, never] = {
+        let mut twins = TWIN_USAGES.lock().unwrap_or_else(|e| e.into_inner());
+        twins.retain(|u| std::sync::Arc::strong_count(u) > 1);
+        let each = twins.iter().map(|u| (u.bytes, u.written_ms.load(std::sync::atomic::Ordering::Relaxed)));
+        twin_usage_of(each, crate::host::now_ms())
+    };
+    if all[0] == 0 {
+        return;
+    }
+    tracing::info!(
+        "  second copies of depth textures, for shaders to write (made at the first use: {}, XIAOHU_LAZY_DEPTH_TWINS): {} \
+         of {} MB; {} of {} MB written in the last {} s, {} of {} MB never",
+        crate::perf_flags::lazy_depth_twins(),
+        all[0],
+        all[1] >> 20,
+        in_use[0],
+        in_use[1] >> 20,
+        TWIN_IN_USE_MS / 1000,
+        never[0],
+        never[1] >> 20,
+    );
 }
 
 fn transfer_bytes(width: u64) -> u64 {
@@ -906,12 +982,20 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
+    let colour = std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS));
+    let usage = note_twin_usage(
+        colour.allocation_bytes
+            + plane.as_ref().map_or(0, |p| p.allocation_bytes)
+            // SAFETY: a plain question of our live buffer.
+            + through.as_ref().map_or(0, |b| transfer_bytes(unsafe { b.GetDesc() }.Width)),
+    );
     Some(std::sync::Arc::new(Twin {
-        colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
+        colour,
         through,
         through_rows,
         through_slices,
         plane,
+        usage,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -5305,6 +5389,7 @@ pub(crate) mod copyback_tests {
             through_rows: Box::default(),
             through_slices: 0,
             plane: Some(plane),
+            usage: Default::default(),
             #[cfg(feature = "diagnostics")]
             asked: Default::default(),
         });
@@ -6350,6 +6435,16 @@ mod lazy_twin_tests {
             layout: 0,
             flags,
         }
+    }
+
+    #[test]
+    fn a_twin_counts_as_in_use_for_ten_seconds_after_its_last_write() {
+        let now = 60_000;
+        // Never written, just now, ten seconds ago, a moment more.
+        let twins = [(1, 0), (10, now), (100, now - 10_000), (1_000, now - 10_001)];
+        assert_eq!(super::twin_usage_of(twins.into_iter(), now), [[4, 1_111], [2, 110], [1, 1]]);
+        // The coarse clock may be a little behind or ahead of the exact one.
+        assert_eq!(super::twin_usage_of([(5, now + 100)].into_iter(), now), [[1, 5], [1, 5], [0, 0]]);
     }
 
     #[test]

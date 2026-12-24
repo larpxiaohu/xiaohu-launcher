@@ -787,6 +787,41 @@ impl Drop for AlignedBounce {
 type HostReadFileFn =
     extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
 
+static READ_BOUNCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// `XIAOHU_READ_BOUNCE=1` (the launcher sets it below Windows 11): every
+/// synchronous `ReadFile` goes through our buffer, whatever its size. On a
+/// Windows 10 PC the one 271 MiB read of the shader database into mapped title
+/// memory reported every byte and left runs of zeros, and the title stopped
+/// about 2 s into the start; read in pieces through a buffer it was whole.
+fn read_bounce() -> bool {
+    *READ_BOUNCE.get_or_init(|| {
+        let on = xiaohu_core::switch::on("XIAOHU_READ_BOUNCE");
+        if on {
+            tracing::info!("large reads: in pieces through our buffer (XIAOHU_READ_BOUNCE=1)");
+        }
+        on
+    })
+}
+
+/// Whether a synchronous read of `len` bytes goes through our buffer.
+fn bounces(len: usize, fast: bool, all: bool) -> bool {
+    len > 0 && (all || (fast && len <= READFILE_BOUNCE_MAX))
+}
+
+/// Said once: that `XIAOHU_READ_BOUNCE` had a large read to act on.
+fn note_large_bounce(len: u32) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if len as usize > READFILE_BOUNCE_MAX {
+        SAID.call_once(|| {
+            tracing::info!(len, "large reads: a read went in pieces through our buffer");
+        });
+    }
+}
+
+/// Reads through `bounce`, [`READFILE_BOUNCE_MAX`] bytes at a time, up to
+/// `len` or the first short piece. A piece that fails fails the whole read,
+/// with the file's position where it was: the title asks again for all of it.
 fn read_file_bounced_with(
     file: *mut c_void,
     buffer: *mut u8,
@@ -796,23 +831,47 @@ fn read_file_bounced_with(
     host_read: HostReadFileFn,
 ) -> Option<i32> {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
-    let scratch = bounce.ensure(len as usize)?;
-    let mut got: u32 = 0;
-    let (done, error) = {
-        let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::ReadFile);
-        let done = host_read(file, scratch, len, &mut got, std::ptr::null_mut());
-        // SAFETY: plain call.
-        (done, unsafe { GetLastError() })
+    use windows_sys::Win32::Storage::FileSystem::{FILE_CURRENT, SetFilePointerEx};
+    let scratch = bounce.ensure((len as usize).min(READFILE_BOUNCE_MAX))?;
+    let mut total: u32 = 0;
+    let (done, error) = loop {
+        let want = (len - total).min(READFILE_BOUNCE_MAX as u32);
+        let mut got: u32 = 0;
+        let (mut done, error) = {
+            let _hitch = xiaohu_gpu::hitch_file_read_of(xiaohu_gpu::FileReadSource::ReadFile);
+            let done = host_read(file, scratch, want, &mut got, std::ptr::null_mut());
+            // SAFETY: plain call.
+            (done, unsafe { GetLastError() })
+        };
+        if done == 0 && total > 0 {
+            // SAFETY: plain call on the caller's handle; no new position asked for.
+            let back = unsafe {
+                SetFilePointerEx(file, -i64::from(total), std::ptr::null_mut(), FILE_CURRENT)
+            };
+            if back != 0 {
+                total = 0;
+            } else {
+                // No way back: what is in counts, as a short read.
+                done = 1;
+            }
+            break (done, error);
+        }
+        let copied = got.min(want);
+        if copied > 0 {
+            // SAFETY: `total + copied <= len`, and `buffer` holds `len` bytes.
+            let to = unsafe { buffer.add(total as usize) };
+            xiaohu_gpu::kernel_write_begins(to as usize, copied as usize);
+            // SAFETY: `scratch` holds at least `want` bytes, `to` the rest of `len`.
+            unsafe { std::ptr::copy_nonoverlapping(scratch, to, copied as usize) };
+            xiaohu_gpu::kernel_wrote(to as usize, copied as usize);
+        }
+        total += copied;
+        if done == 0 || copied < want || total == len {
+            break (done, error);
+        }
     };
     // SAFETY: caller passed a non-null `read` pointer for synchronous `ReadFile`.
-    unsafe { *read = got };
-    let copy_len = (got as usize).min(len as usize);
-    if copy_len > 0 {
-        xiaohu_gpu::kernel_write_begins(buffer as usize, copy_len);
-        // SAFETY: `scratch` holds at least `len` bytes and `buffer` holds `len` bytes.
-        unsafe { std::ptr::copy_nonoverlapping(scratch, buffer, copy_len) };
-        xiaohu_gpu::kernel_wrote(buffer as usize, copy_len);
-    }
+    unsafe { *read = total };
     bounce.trim();
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
@@ -853,15 +912,15 @@ pub extern "system" fn ReadFile(
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
     let host_read = host!("kernel32.dll", "ReadFile": HostReadFileFn);
-    if file_read_fast()
-        && overlapped.is_null()
+    if overlapped.is_null()
         && !buffer.is_null()
         && !read.is_null()
-        && len > 0
-        && (len as usize) <= READFILE_BOUNCE_MAX
-        && let Some(done) = try_read_file_bounced(file, buffer, len, read, host_read)
+        && bounces(len as usize, file_read_fast(), read_bounce())
     {
-        return done;
+        note_large_bounce(len);
+        if let Some(done) = try_read_file_bounced(file, buffer, len, read, host_read) {
+            return done;
+        }
     }
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
@@ -1511,6 +1570,71 @@ mod tests {
         assert!(bounce.cap > READFILE_BOUNCE_RETAIN);
         bounce.trim();
         assert_eq!(bounce.cap, 0);
+    }
+
+    #[test]
+    fn only_the_switch_sends_large_reads_through_the_buffer() {
+        let large = 271 << 20;
+        assert!(bounces(4096, true, false) && bounces(READFILE_BOUNCE_MAX, true, false));
+        assert!(!bounces(READFILE_BOUNCE_MAX + 1, true, false) && !bounces(large, true, false));
+        assert!(!bounces(4096, false, false));
+        assert!(bounces(large, true, true) && bounces(large, false, true));
+        assert!(!bounces(0, true, true));
+    }
+
+    #[test]
+    fn a_large_read_in_pieces_gives_the_same_bytes_count_and_position() {
+        use std::io::{Seek, SeekFrom};
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use windows_sys::Win32::Foundation::{ERROR_CRC, GetLastError, SetLastError};
+
+        let path =
+            std::env::temp_dir().join(format!("xiaohu-files-pieces-{}.bin", std::process::id()));
+        // Two whole pieces and a bit; no two pieces alike.
+        let size = 2 * READFILE_BOUNCE_MAX + 37;
+        let payload: Vec<u8> = (0..size).map(|i| (i ^ (i >> 8) ^ (i >> 17)) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let host_read = host!("kernel32.dll", "ReadFile": HostReadFileFn);
+        let mut bounce = AlignedBounce::empty();
+
+        // Past the end of the file: all there is, and success.
+        let mut into = vec![0xCCu8; size + 100];
+        let asked = into.len() as u32;
+        let mut got = 0u32;
+        let handle = file.as_raw_handle();
+        let ok = read_file_bounced_with(handle, into.as_mut_ptr(), asked, &mut got, &mut bounce, host_read);
+        assert_eq!((ok, got as usize), (Some(1), size));
+        assert!(into[..size] == payload[..]);
+        assert!(into[size..].iter().all(|&b| b == 0xCC));
+        // The large buffer is not kept.
+        assert_eq!(bounce.cap, 0);
+
+        // The second piece fails: so does the read, from where it began.
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn second_fails(
+            file: *mut c_void,
+            buffer: *mut u8,
+            len: u32,
+            read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32 {
+            if CALLS.fetch_add(1, Ordering::Relaxed) == 1 {
+                // SAFETY: plain call.
+                unsafe { SetLastError(ERROR_CRC) };
+                return 0;
+            }
+            host!("kernel32.dll", "ReadFile": HostReadFileFn)(file, buffer, len, read, overlapped)
+        }
+        file.seek(SeekFrom::Start(5)).unwrap();
+        let bad = read_file_bounced_with(handle, into.as_mut_ptr(), asked, &mut got, &mut bounce, second_fails);
+        // SAFETY: plain call.
+        assert_eq!((bad, got, unsafe { GetLastError() }), (Some(0), 0, ERROR_CRC));
+        assert_eq!(file.stream_position().unwrap(), 5);
+
+        drop(file);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

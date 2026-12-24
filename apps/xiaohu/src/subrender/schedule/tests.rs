@@ -118,6 +118,12 @@ fn whichever_part_is_late_the_others_keep_the_titles_order() {
 fn a_changed_phase_release_is_seen_before_anything_is_written() {
     let retail = patches::FREE_PHASE_CODE;
     assert!(patches::free_phase_matches(|_, len| &retail[..len]));
+    // As the loader leaves it: its own call in place of the thread block's load.
+    let mut loaded = retail;
+    loaded[7..].copy_from_slice(&[0xE8, 0x12, 0x34, 0x56, 0x02, 0x0F, 0x1F, 0x40, 0x00]);
+    assert!(patches::free_phase_matches(|_, len| &loaded[..len]));
+    loaded[15] = 0x90;
+    assert!(!patches::free_phase_matches(|_, len| &loaded[..len]));
     // As after a detour: a jump in place of the first instructions.
     let mut detoured = retail;
     detoured[0] = 0xE9;

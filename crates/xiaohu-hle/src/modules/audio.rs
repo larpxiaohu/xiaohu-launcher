@@ -342,6 +342,20 @@ const AUDIO_LOCK_CAP: usize = 1 << 30;
 #[cfg(any(windows, test))]
 const AUDIO_LOCK_HEADROOM: usize = 64 << 20;
 
+/// The PC's RAM in bytes; 0 if the system does not say.
+#[cfg(windows)]
+fn physical_ram() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return 0;
+    }
+    usize::try_from(m.ullTotalPhys).unwrap_or(0)
+}
+
 // Serialize the process-wide quota read/modify/write independently of
 // HEAP. The decoder only needs HEAP and never waits on these host calls.
 #[cfg(windows)]
@@ -373,7 +387,16 @@ impl AudioQuota {
         self.baseline.is_none() || self.held > self.peak
     }
 
-    fn limits(&self) -> Option<(usize, usize)> {
+    /// The least and the most of the working set to ask for, on a PC with
+    /// `physical` bytes of RAM (0: not known).
+    ///
+    /// The most is all of the RAM, also when the last audio block goes. The
+    /// system's usual most is about 1.4 MB: only a wish as long as nobody sets
+    /// it, but a call that sets the two takes everything above the most out of
+    /// the RAM at once. With the usual one plus the audio's bytes that was
+    /// nearly the whole game, gigabytes of it, in the call and page by page
+    /// after it.
+    fn limits(&self, physical: usize) -> Option<(usize, usize)> {
         let (base_min, base_max) = self.baseline?;
         let target = self.peak.max(self.held);
         let extra = if target == 0 {
@@ -382,7 +405,7 @@ impl AudioQuota {
             target.checked_add(AUDIO_LOCK_HEADROOM)?
         };
         let min = base_min.checked_add(extra)?;
-        let max = base_max.max(base_min).checked_add(extra)?;
+        let max = base_max.max(base_min).checked_add(extra)?.max(physical);
         Some((min, max))
     }
 
@@ -404,8 +427,9 @@ impl AudioQuota {
             }
             self.baseline = Some((min, max));
         }
-        if let Some((min, max)) = self.limits() {
-            // SAFETY: the saved process quota plus at most AUDIO_LOCK_CAP + AUDIO_LOCK_HEADROOM.
+        if let Some((min, max)) = self.limits(physical_ram()) {
+            // SAFETY: a least of the saved quota plus at most AUDIO_LOCK_CAP
+            // + AUDIO_LOCK_HEADROOM, and a most that is not below it.
             let ok = unsafe { SetProcessWorkingSetSize(process, min, max) } != 0;
             // Keep the baseline on failure so a retry cannot compound it.
             if ok {
@@ -4423,19 +4447,42 @@ mod tests {
         assert!(quota.reserve(AUDIO_LOCK_CAP));
         assert!(!quota.reserve(1));
         assert_eq!(
-            quota.limits(),
+            quota.limits(0),
             Some((
                 1024 + AUDIO_LOCK_CAP + AUDIO_LOCK_HEADROOM,
                 4096 + AUDIO_LOCK_CAP + AUDIO_LOCK_HEADROOM,
             ))
         );
         assert!(quota.release(AUDIO_LOCK_CAP));
-        assert_eq!(quota.limits(), Some((1024, 4096)));
+        assert_eq!(quota.limits(0), Some((1024, 4096)));
         assert!(quota.reserve(512));
         assert_eq!(
-            quota.limits(),
+            quota.limits(0),
             Some((1536 + AUDIO_LOCK_HEADROOM, 4608 + AUDIO_LOCK_HEADROOM))
         );
+    }
+
+    /// Setting a most below what the process holds takes the rest out of the RAM.
+    #[test]
+    fn the_most_ram_asked_for_with_the_audio_is_never_below_the_pcs() {
+        const RAM: usize = 32 << 30;
+        let mut quota = AudioQuota {
+            held: 0,
+            peak: 0,
+            baseline: Some((200 << 10, 1380 << 10)),
+        };
+        assert!(quota.reserve(300 << 20));
+        assert_eq!(
+            quota.limits(RAM),
+            Some(((200 << 10) + (300 << 20) + AUDIO_LOCK_HEADROOM, RAM))
+        );
+        // Also when the audio's memory goes and only the least goes back.
+        assert!(quota.release(300 << 20));
+        assert_eq!(quota.limits(RAM), Some((200 << 10, RAM)));
+        // On a PC with less than what is asked for, the most is not below the least.
+        assert!(quota.reserve(AUDIO_LOCK_CAP));
+        let (min, max) = quota.limits(1 << 20).unwrap();
+        assert!(min <= max);
     }
 
     #[test]
@@ -4445,10 +4492,10 @@ mod tests {
             peak: 4096,
             baseline: Some((1024, 8192)),
         };
-        let limits = quota.limits();
+        let limits = quota.limits(0);
         assert!(!quota.release(3072));
         assert_eq!((quota.held, quota.peak), (1024, 4096));
-        assert_eq!(quota.limits(), limits);
+        assert_eq!(quota.limits(0), limits);
         assert!(quota.reserve(2048));
         assert!(!quota.needs_growth());
         assert!(quota.reserve(1024));
@@ -4460,7 +4507,7 @@ mod tests {
         assert!(!quota.needs_growth());
         assert!(quota.release(4096));
         assert_eq!((quota.held, quota.peak), (0, 0));
-        assert_eq!(quota.limits(), Some((1024, 8192)));
+        assert_eq!(quota.limits(0), Some((1024, 8192)));
         assert!(quota.reserve(1024));
         assert!(quota.needs_growth());
     }

@@ -2957,6 +2957,8 @@ fn emit_memory_line(with_memdiag: bool) {
     );
     crate::longrun::line();
     crate::smallpack::line();
+    crate::ngxmem::line();
+    crate::resource::twins_line();
     if with_memdiag {
         crate::memdiag::log_after_memory_line(proc_mem);
     }

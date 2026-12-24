@@ -477,17 +477,22 @@ fn icon_movie(original: Box<[u8]>) -> Option<Arc<IconMovie>> {
 
 fn prompt_labels(revision: u64, layout: usize) -> Vec<(super::PadControl, String)> {
     use super::PromptKey;
+    // The fonts are opened for a layout with letters past ASCII only.
+    let fonts = OnceCell::new();
+    let draws = |text: &str| {
+        text.bytes().all(|b| b.is_ascii_graphic()) || fonts.get_or_init(Fonts::open).draws(text)
+    };
     let Some(source) = super::BOUND_KEYS.get() else {
         return super::PadControl::ALL
             .iter()
-            .filter_map(|&c| Some((c, printed_key(super::fallback_key(c), layout)?)))
+            .filter_map(|&c| Some((c, printed_key(super::fallback_key(c), layout, &draws)?)))
             .collect();
     };
     (source.keys)(revision)
         .into_iter()
         .filter_map(|(control, keys)| {
             let label = keys.into_iter().find_map(|key| match key {
-                PromptKey::Virtual(vk) => printed_key(vk, layout),
+                PromptKey::Virtual(vk) => printed_key(vk, layout, &draws),
                 PromptKey::WheelUp => Some("Wheel↑".to_owned()),
                 PromptKey::WheelDown => Some("Wheel↓".to_owned()),
             })?;
@@ -815,10 +820,46 @@ mod tests {
         };
         let ctrl = draw(1, "Ctrl");
         let e = draw(2, "E");
-        let mouse = draw(3, super::printed_key(0x05, 0).as_deref().unwrap());
+        let mouse = draw(3, super::printed_key(0x05, 0, &|_| true).as_deref().unwrap());
         assert_ne!(ctrl, e);
         assert_ne!(mouse, e);
         assert!(std::ptr::eq(ctrl, draw(4, "Ctrl")));
+    }
+
+    #[test]
+    fn a_key_with_a_thai_letter_still_becomes_a_cap() {
+        use super::{Fonts, IconMovie, Style};
+        use crate::prompts::PadControl;
+        let movie = IconMovie {
+            original: icon_movie(&known_icons()).into_boxed_slice(),
+            caps: Mutex::default(),
+        };
+        let fonts = Fonts::open();
+        // Beside a key that is always drawn, or nothing would be.
+        let draw = |rev, key: &str| {
+            movie
+                .for_bindings(Style::KeyCaps, (rev, 0), || {
+                    vec![
+                        (PadControl::A, "Space".to_owned()),
+                        (PadControl::B, key.to_owned()),
+                    ]
+                })
+                .unwrap()
+        };
+        let thai = "\u{0E1F}";
+        let label = super::super::keyboard::key_with_layout(
+            b'F',
+            |_| Some(thai.to_owned()),
+            &|text| fonts.draws(text),
+            || None,
+        )
+        .unwrap();
+        // A PC whose fonts have the letter shows it.
+        assert_eq!(label, if fonts.draws(thai) { thai } else { "F" });
+        if !fonts.draws(thai) {
+            // The letter itself would leave the icon as the title drew it.
+            assert_ne!(draw(1, &label), draw(2, thai));
+        }
     }
 
     /// A UI runtime string block: twelve bytes of header, then the text and

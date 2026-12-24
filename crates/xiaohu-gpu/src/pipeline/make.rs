@@ -1006,6 +1006,9 @@ pub(crate) fn log_residency_summary(when: &str) {
         priv_ws_mb = crate::host::private_resident().unwrap_or(0) >> 20,
         "pipelines: residency summary"
     );
+    if when == "exit" {
+        refused::end();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1203,7 +1206,7 @@ pub(crate) struct Pending {
     /// Packed on cache line 0 alongside `made_ptr` for single-line `ready()` hits.
     asked: AtomicU64,
     /// Stable pointer to the compiled `Box<HostPipeline>` stored inside `self.made`
-    /// when `lru_enabled()` is false (`null` until made or if compilation failed).
+    /// (or `self.again`) when `lru_enabled()` is false (`null` until made or if compilation failed).
     made_ptr: std::sync::atomic::AtomicPtr<HostPipeline>,
     /// Most recent title frame that bound/used this pipeline (`0` = never drawn yet).
     last_used_frame: AtomicU64,
@@ -1290,6 +1293,12 @@ pub(crate) struct Pending {
     /// set: released and asked for again, it can be queued anew before the
     /// worker that made it counts it.
     new_shaders: AtomicU64,
+    /// The pipeline of one whose `made` holds `None` because memory was short,
+    /// made later ([`refused`]). Read only where `made` holds `None`; draws
+    /// take it from `made_ptr` like every other.
+    again: OnceLock<Box<HostPipeline>>,
+    /// Queued for that ([`Queue::push_again`]).
+    try_again: AtomicBool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -1356,6 +1365,8 @@ impl Pending {
             blocked: AtomicU32::new(0),
             base: None,
             new_shaders: AtomicU64::new(0),
+            again: OnceLock::new(),
+            try_again: AtomicBool::new(false),
         }
     }
 
@@ -1395,6 +1406,8 @@ impl Pending {
             blocked: AtomicU32::new(0),
             base: Some(base.clone()),
             new_shaders: AtomicU64::new(0),
+            again: OnceLock::new(),
+            try_again: AtomicBool::new(false),
         }
     }
 
@@ -1426,11 +1439,11 @@ impl Pending {
     #[inline]
     fn get_live(&self) -> Option<HostPipelineRef<'_>> {
         if !lru_enabled() {
-            return self
-                .made
-                .get()
-                .and_then(Option::as_deref)
-                .map(HostPipelineRef::Borrowed);
+            return match self.made.get() {
+                Some(Some(made)) => Some(HostPipelineRef::Borrowed(made)),
+                Some(None) => self.again.get().map(|made| HostPipelineRef::Borrowed(made)),
+                None => None,
+            };
         }
         let guard = self.evictable.read().unwrap_or_else(|e| e.into_inner());
         match &*guard {
@@ -1523,6 +1536,10 @@ impl Pending {
 
     fn make_inner(self: &Arc<Self>, worker_cpu: Option<usize>) {
         if self.is_resolved() {
+            if self.try_again.swap(false, Ordering::AcqRel) {
+                self.make_again(|| self.host_pipeline(worker_cpu));
+                return;
+            }
             if self.take_carry_kind() != CARRY_NONE {
                 if self.get_live().is_some() && super::blobs::warm_map_hit(&self.key) {
                     CARRY_RESOLVED.fetch_add(1, Ordering::Relaxed);
@@ -1560,29 +1577,99 @@ impl Pending {
             current: Arc::as_ptr(self),
             prev: prev_making,
         };
-        let host = || {
-            // A released manifest hit skips this closure. A draw can ask
-            // during lookup, so check urgency again just before host work.
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            let _affinity = worker_cpu.and_then(|cpu| {
-                affinity::pin(cpu, warming_up(), self.asked.load(Ordering::Relaxed))
-            });
-            #[cfg(not(all(windows, target_arch = "x86_64")))]
-            let _ = worker_cpu;
-            match &self.base {
-                None => HostPipeline::new_for_pending(&self.shaders, self.graphics.as_deref(), false, &self.key),
-                Some(base) => {
-                    let made = HostPipeline::new_for_pending(&self.shaders, base.graphics.as_deref(), true, &self.key);
-                    if let Some(p) = &made {
-                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                        #[cfg(feature = "diagnostics")]
-                        crate::draw::quad_variant_made(p.quad_stage);
-                    }
-                    made
+        self.make_with(|| self.host_pipeline(worker_cpu), started, reload_started);
+    }
+
+    /// The host's making of it. Whether the host refused it for want of
+    /// memory is known to [`refused::memory_was_short`] afterwards.
+    fn host_pipeline(&self, worker_cpu: Option<usize>) -> Option<HostPipeline> {
+        refused::forget();
+        if refused::test_refuses(self.asked.load(Ordering::Relaxed) != u64::MAX) {
+            return None;
+        }
+        // A released manifest hit never comes here. A draw can ask
+        // during lookup, so check urgency again just before host work.
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let _affinity = worker_cpu.and_then(|cpu| {
+            affinity::pin(cpu, warming_up(), self.asked.load(Ordering::Relaxed))
+        });
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let _ = worker_cpu;
+        match &self.base {
+            None => HostPipeline::new_for_pending(&self.shaders, self.graphics.as_deref(), false, &self.key),
+            Some(base) => {
+                let made = HostPipeline::new_for_pending(&self.shaders, base.graphics.as_deref(), true, &self.key);
+                if let Some(p) = &made {
+                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                    #[cfg(feature = "diagnostics")]
+                    crate::draw::quad_variant_made(p.quad_stage);
                 }
+                made
             }
+        }
+    }
+
+    /// A new try of one refused for want of memory ([`refused`]), on the
+    /// worker that took it from the queue. "None" stays its answer until the
+    /// pipeline is there: no draw waits for this.
+    fn make_again(self: &Arc<Self>, host: impl FnOnce() -> Option<HostPipeline>) {
+        let mut trying = refused::Trying::begin(self);
+        if amd_guard::is_quarantined(&self.key) {
+            return;
+        }
+        let prev = MAKING_HERE.with(|m| m.replace(Arc::as_ptr(self)));
+        let _making_over = MakingOver {
+            current: Arc::as_ptr(self),
+            prev,
         };
-        self.make_with(host, started, reload_started);
+        refused::forget();
+        let (made, _) = super::blobs::in_play(
+            || false,
+            || super::blobs::run_with_mode(false, false, false, false, host),
+        );
+        trying.outcome = match made {
+            Some(host_pso) => {
+                self.publish_again(host_pso);
+                refused::Outcome::Made
+            }
+            None if refused::memory_was_short() => refused::Outcome::NoMemory,
+            None => refused::Outcome::Cannot,
+        };
+    }
+
+    /// Gives draws the pipeline a new try made, in place of the "none" kept
+    /// for it. Nothing took that "none" for good: every draw asks anew.
+    fn publish_again(self: &Arc<Self>, host_pso: HostPipeline) {
+        if crate::hitch::enabled() {
+            host_pso.mark_first_mesh_bind_pending();
+        }
+        let kind = pipeline_kind_of(self, &host_pso);
+        self.evict_kind.store(kind, Ordering::Relaxed);
+        if !lru_enabled() {
+            let boxed = Box::new(host_pso);
+            let ptr = std::ptr::from_ref::<HostPipeline>(&boxed).cast_mut();
+            if self.again.set(boxed).is_err() {
+                return;
+            }
+            self.made_ptr.store(ptr, Ordering::Release);
+        } else {
+            // Its first frame counts as a use, or the next sweep takes it.
+            self.record_use(crate::frame::current());
+            {
+                let mut slot = self.evictable.write().unwrap_or_else(|e| e.into_inner());
+                if !matches!(*slot, EvictSlot::Failed) {
+                    return;
+                }
+                *slot = EvictSlot::Live(Arc::new(host_pso));
+            }
+            RESIDENT_LRU
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::clone(self));
+        }
+        note_resident_added(kind);
+        let kept = if self.computes() { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
+        kept.fetch_add(1, Ordering::Relaxed);
     }
 
     fn make_with(
@@ -1616,6 +1703,7 @@ impl Pending {
         };
         let keep_drawn = !compute && !keep_all_graphics && keep_drawn_pipeline(&self.key);
         let (placed, cap) = if compute { (false, cap) } else { warm_place(&self.key, cap) };
+        refused::forget();
         // Loading draw history for the first time can publish a commit pause.
         let commit_low = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
         // A quad mask variant is kept once made, under the same commit guard
@@ -1732,6 +1820,15 @@ impl Pending {
                     CARRY_MISSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+        // Refused for want of memory: "none" is kept as the answer only if
+        // something asked for it, and it is made later then ([`refused`]).
+        // One nothing asked for goes back to those not queued.
+        let no_memory = made.is_none() && refused::memory_was_short();
+        if no_memory && self.release_unwarmed_if_unasked() {
+            refused::note_left_to_first_draw(self);
+            self.notify_done();
+            return;
         }
         // A worker or the progress thread can pause retention while the driver builds.
         // Check world retention under QUEUE even if it qualified for this sample:
@@ -1906,6 +2003,9 @@ impl Pending {
                     }
                     self.finish_world_publish(available);
                 }
+            }
+            if no_memory && self.get_live().is_none() {
+                refused::remember(self);
             }
             self.compiling.store(false, Ordering::Release);
         } else {
@@ -2477,8 +2577,11 @@ pub(super) fn current_compile_is_urgent() -> bool {
 
 /// Whether a title thread stands still for the pipeline this thread makes: it
 /// makes it itself, or waits for it now ([`DoneWaiterGuard`]).
+///
+/// A new try of a refused pipeline says so too: it is tried once more later,
+/// and leaves the long waits (`super::host`) to the first makings.
 pub(super) fn holds_up_the_title() -> bool {
-    if !is_pipeline_worker() {
+    if !is_pipeline_worker() || refused::trying() {
         return true;
     }
     let ptr = MAKING_HERE.with(std::cell::Cell::get);
@@ -3231,7 +3334,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
             let ptr = p.made_ptr.load(Ordering::Acquire);
             if !ptr.is_null() {
                 // SAFETY: `ptr` points to the heap-allocated `Box<HostPipeline>` owned by
-                // `p.made` for the lifetime of `p`.
+                // `p.made` or `p.again` for the lifetime of `p`.
                 return Some(HostPipelineRef::Borrowed(unsafe { &*ptr }));
             }
         }
@@ -8030,6 +8133,11 @@ fn progress() {
             }
             let waiting = WAITING.load(Ordering::Relaxed);
             let finished = FINISHED.load(Ordering::Relaxed);
+            // After the reading, so that the workers have these done by the
+            // next one and they are no batch for the bar.
+            if !HOLD.load(Ordering::Relaxed) && !AT_PHASES.load(Ordering::Relaxed) {
+                refused::tick();
+            }
             let made = finished.saturating_sub(batch_from);
             let of = made + waiting;
             let shaders_made = FINISHED_SHADERS.load(Ordering::Relaxed).saturating_sub(batch_shaders_from);
@@ -8813,6 +8921,17 @@ impl Queue {
         }
     }
 
+    /// Queues one refused for want of memory once more, behind the others
+    /// ([`refused`]). False while it is with the makers already.
+    fn push_again(&mut self, p: &Arc<Pending>) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != MAKING {
+            return false;
+        }
+        p.try_again.store(true, Ordering::Release);
+        p.queue_state.store(NOT_QUEUED, Ordering::Release);
+        self.push(p, QUEUED).is_some()
+    }
+
     fn pop_requested_blocking(&mut self, worker: usize) -> Option<Arc<Pending>> {
         self.done(worker);
         let p = std::iter::from_fn(|| self.requested_blocking.pop_front())
@@ -9095,6 +9214,26 @@ fn start(p: &Arc<Pending>, priority: u8) {
             }
         }
     }
+}
+
+/// Hands `p`, refused for want of memory, to the workers once more
+/// ([`refused::tick`]). False if it could not be.
+fn try_again(p: &Arc<Pending>) -> bool {
+    if !workers() {
+        p.try_again.store(true, Ordering::Release);
+        p.make(None);
+        return true;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let shaders_before = p.new_shaders.load(Ordering::Relaxed);
+    if !queue.push_again(p) {
+        return false;
+    }
+    let added = p.new_shaders.load(Ordering::Relaxed).saturating_sub(shaders_before);
+    WAITING_SHADERS.fetch_add(added, Ordering::Relaxed);
+    PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+    AVAILABLE.notify_one();
+    true
 }
 
 /// Non-overlapping worker IDs for urgent and replacement workers in
@@ -9526,6 +9665,9 @@ fn worker_count() -> usize {
     })
 }
 
+/// The most offline `preload` workers on a PC with 12 to 20 GiB.
+const LOW_RAM_PRELOAD_WORKERS: usize = 8;
+
 /// Offline `preload` workers on a PC with 12 to 20 GiB: two thirds of its
 /// logical processors, 8 at most. The game is not running then, and
 /// [`pace_worker_compile`] holds all but one back when free memory gets short.
@@ -9533,7 +9675,7 @@ fn worker_count() -> usize {
 /// pipelines a second with 4 workers, 74 with 8, 85 with 16).
 fn low_ram_preload_workers(logical: usize, total_phys: u64) -> usize {
     let before = (logical / 2).clamp(1, ram_worker_cap(Some(total_phys)));
-    if total_phys < (12 << 30) { before } else { (logical * 2 / 3).min(8).max(before) }
+    if total_phys < (12 << 30) { before } else { (logical * 2 / 3).min(LOW_RAM_PRELOAD_WORKERS).max(before) }
 }
 
 /// Default worker count for offline `preload`: uses every logical CPU (up to 32)
@@ -9553,8 +9695,12 @@ fn default_preload_workers(logical: usize, total_phys: Option<u64>) -> usize {
 
 /// Worker ceiling for archive-backed offline preload (`XIAOHU_ARCHIVE_PRECOMPILE`)
 /// so the standalone shader-preparation pass stays under roughly half of
-/// physical RAM. Reuses [`ram_worker_cap`] and tightens sub-16 GiB hosts where
-/// `ram_worker_cap` floors at 4.
+/// physical RAM. Reuses [`ram_worker_cap`] and tightens hosts under 12 GiB where
+/// `ram_worker_cap` floors at 4. From 12 GiB on it is at least the
+/// [`LOW_RAM_PRELOAD_WORKERS`] an offline build without the archive takes there:
+/// a compile was seen to take far less than the 1 GiB reckoned below (16 at once
+/// stayed within about 2.5 GiB), and under 20 GiB [`pace_worker_compile`] holds
+/// workers back when free memory gets short.
 fn archive_preload_worker_cap(total_phys: Option<u64>) -> usize {
     let base = ram_worker_cap(total_phys);
     match total_phys {
@@ -9565,7 +9711,8 @@ fn archive_preload_worker_cap(total_phys: Option<u64>) -> usize {
             let half_mib = (total >> 20) / 2;
             let per_worker = half_mib.saturating_sub(1536) / 1024;
             let half_ram_workers = (per_worker as usize).max(1);
-            base.min(half_ram_workers)
+            let least = if total < (12 << 30) { 1 } else { LOW_RAM_PRELOAD_WORKERS };
+            base.min(half_ram_workers).max(least)
         }
         _ => base,
     }
@@ -12211,6 +12358,7 @@ mod amd_guard {
                                 );
                                 record_crash(&p.key, &shaders);
                                 p.set_failed();
+                                super::refused::over(p, super::refused::Outcome::Cannot);
                                 p.notify_done();
                             }
                             if entry.spare.load(Ordering::Relaxed) {
@@ -12316,6 +12464,8 @@ pub(super) mod crash_journal;
 pub(super) mod first_start;
 #[path = "preload_process.rs"]
 pub(super) mod preload_process;
+#[path = "refused.rs"]
+pub(super) mod refused;
 pub use preload_process::run_child as run_preload_child;
 
 pub(super) fn intel_preload_processes() -> Option<usize> {
@@ -14344,6 +14494,68 @@ mod tests {
         }
 
         #[test]
+        fn one_refused_for_memory_is_made_later_or_left_to_its_first_draw() {
+            isolated(|| {
+                let no_memory = || {
+                    refused::set_short();
+                    None
+                };
+                // Nothing asked for it: its first draw queues it as new.
+                let p = making();
+                p.make_with(no_memory, None, None);
+                assert!(!p.is_resolved() && !refused::is_remembered(&p));
+                assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+                assert!(!p.warmed.load(Ordering::Relaxed), "it left no blob");
+
+                // A draw did: "none" for now, and remembered.
+                let p = making();
+                p.asked.store(7, Ordering::Relaxed);
+                p.make_with(no_memory, None, None);
+                assert!(p.is_resolved() && p.get_live().is_none());
+                assert!(refused::is_remembered(&p));
+
+                // Refused for another reason, right after one for memory on
+                // the same thread: not remembered.
+                let invalid = making();
+                invalid.asked.store(7, Ordering::Relaxed);
+                invalid.make_with(|| None, None, None);
+                assert!(invalid.is_resolved() && !refused::is_remembered(&invalid));
+
+                // A new try that finds no memory keeps it, one that shows it
+                // invalid does not.
+                p.make_again(no_memory);
+                assert!(refused::is_remembered(&p) && !refused::trying());
+                p.make_again(|| {
+                    assert!(refused::trying() && holds_up_the_title());
+                    None
+                });
+                assert!(!refused::is_remembered(&p) && !refused::trying());
+
+                // A panic in it is heard of too.
+                let p = making();
+                p.asked.store(7, Ordering::Relaxed);
+                p.make_with(no_memory, None, None);
+                assert!(refused::is_remembered(&p));
+                p.catch_make(|| p.make_again(|| panic!("simulated build panic")));
+                assert!(!refused::is_remembered(&p) && !refused::trying());
+            });
+        }
+
+        #[test]
+        fn a_refused_one_is_queued_again_once() {
+            let p = making();
+            let mut queue = Queue::new();
+            assert!(queue.push_again(&p));
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), QUEUED);
+            assert!(!queue.push_again(&p), "it is in the queue");
+            let (popped, asked) = queue.pop(0).expect("queued");
+            assert!(Arc::ptr_eq(&popped, &p) && !asked);
+            assert!(p.try_again.load(Ordering::Relaxed), "the worker makes it again");
+            assert!(queue.pop(0).is_none());
+            assert!(queue.push_again(&p), "and after another refusal once more");
+        }
+
+        #[test]
         fn a_commit_release_returns_its_place_and_cannot_bypass_the_guard() {
             isolated(|| {
                 let p = making();
@@ -15430,6 +15642,7 @@ mod tests {
             hash: crate::draw::BAKE_PIXEL_SHADERS[0].to_owned(),
             hash_u64: xiaohu_core::pipeline_in_flight::parse_hex16(crate::draw::BAKE_PIXEL_SHADERS[0]),
             cull: false,
+            hit_shading: false,
             index_user: OnceLock::new(),
             container: super::super::catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
@@ -16447,9 +16660,10 @@ quad short
         use super::{archive_preload_worker_cap, resolve_preload_workers_for};
         let gib = 1u64 << 30;
         assert_eq!(archive_preload_worker_cap(Some(8 * gib)), 2);
-        assert_eq!(archive_preload_worker_cap(Some(12 * gib)), 4);
-        assert_eq!(archive_preload_worker_cap(Some(16 * gib)), 4);
-        assert_eq!(archive_preload_worker_cap(Some(24 * gib)), 6);
+        assert_eq!(archive_preload_worker_cap(Some(12 * gib - 1)), 4);
+        assert_eq!(archive_preload_worker_cap(Some(12 * gib)), 8);
+        assert_eq!(archive_preload_worker_cap(Some(16 * gib)), 8);
+        assert_eq!(archive_preload_worker_cap(Some(24 * gib)), 8);
         assert_eq!(archive_preload_worker_cap(Some(32 * gib)), 12);
         assert_eq!(archive_preload_worker_cap(Some(64 * gib)), 16);
         assert_eq!(archive_preload_worker_cap(Some(128 * gib)), 24);
@@ -16465,11 +16679,19 @@ quad short
             resolve_preload_workers_for(16, None, Some(32 * gib), false, true),
             (12, Some(16), 12)
         );
-        // 24 GiB / 16T is capped to 6 when archive_on = true.
+        // 24 GiB / 16T is capped to 8 when archive_on = true.
         assert_eq!(
             resolve_preload_workers_for(16, None, Some(24 * gib), false, true),
-            (6, Some(16), 6)
+            (8, Some(16), 8)
         );
+        // 16 GiB: as many as a build from this PC's own list takes.
+        for (logical, workers) in [(4, 2), (8, 5), (12, 8), (16, 8)] {
+            for archive_on in [false, true] {
+                let (got, clamped_from, _) =
+                    resolve_preload_workers_for(logical, None, Some(16 * gib), false, archive_on);
+                assert_eq!((got, clamped_from), (workers, None), "{logical} threads, archive {archive_on}");
+            }
+        }
         // 8 GiB / 12T: default_preload_workers clamps to ram_worker_cap(8 GiB) = 4,
         // then archive_on = true caps to 2.
         assert_eq!(
@@ -17634,6 +17856,7 @@ mod lru_tests {
             hash: name.to_owned(),
             hash_u64: u64::from_str_radix(name, 16).unwrap_or(0),
             cull,
+            hit_shading: false,
             index_user: OnceLock::new(),
             container: super::super::catalog::ContainerBytes::Own(Vec::new()),
             builder: OnceLock::new(),
