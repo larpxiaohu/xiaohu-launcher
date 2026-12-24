@@ -590,8 +590,11 @@ fn record_texture_subresources(
     if desc.SampleDesc.Count > 1 || desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         return Vec::new();
     }
-    let moved = list
-        .last_use(tex)
+    let last = list.last_use(tex);
+    let unsaid = last.and_then(|state_val| crate::barriers::used_in(tex, state_val));
+    let exact = crate::poolsrv::there(list, tex, subresources.iter().copied(), unsaid);
+    let moved = last
+        .filter(|_| !tex.srv_exact())
         .and_then(|state_val| crate::barriers::read_first(&tex.texture, state_val, depth_stencil));
     if let Some([read, _]) = &moved {
         crate::barriers::record_textures(&list.list, std::slice::from_ref(read));
@@ -670,6 +673,7 @@ fn record_texture_subresources(
     if let Some([_, back]) = &moved {
         crate::barriers::record_textures(&list.list, std::slice::from_ref(back));
     }
+    crate::poolsrv::back(list, &exact);
     captured
 }
 

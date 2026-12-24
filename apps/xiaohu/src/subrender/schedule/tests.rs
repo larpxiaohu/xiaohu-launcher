@@ -1,19 +1,330 @@
 use super::*;
 
 #[test]
-fn scheduling_requires_explicit_one() {
-    assert!(enabled(Some(OsStr::new(" 1 "))));
-    for value in [
-        None,
-        Some(""),
-        Some("0 "),
-        Some("off"),
-        Some("yes"),
-        Some("true"),
-        Some("2"),
-    ] {
-        assert!(!enabled(value.map(OsStr::new)), "{value:?}");
+fn the_switch_decides_and_without_it_the_split_stays_off_until_the_flip() {
+    for by_itself in [false, true] {
+        for value in [" 1 ", "on", "true", "yes"] {
+            assert_eq!(choice(Some(OsStr::new(value)), by_itself), Choice::On, "{value:?}");
+        }
+        for value in ["0 ", "off", "false", "no"] {
+            assert_eq!(choice(Some(OsStr::new(value)), by_itself), Choice::Off, "{value:?}");
+        }
+        assert_eq!(choice(Some(OsStr::new("auto")), by_itself), Choice::Rule);
     }
+    for value in [None, Some(""), Some("2")] {
+        assert_eq!(choice(value.map(OsStr::new), false), Choice::Off, "{value:?}");
+        assert_eq!(choice(value.map(OsStr::new), true), Choice::Rule, "{value:?}");
+    }
+}
+
+#[test]
+fn a_cap_counts_waiting_and_not_the_time_the_pc_slept() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+
+    // Nobody signals: twenty naps of 250 ms, then the cap.
+    let mut patience = Patience::default();
+    let mut now = start;
+    let mut naps = 0;
+    while let Some(nap) = patience.nap(now, ORDER_WAIT_CAP) {
+        assert_eq!(nap, NAP);
+        naps += 1;
+        now += nap;
+    }
+    assert_eq!(naps, 20);
+    assert_eq!(patience.started, Some(start));
+
+    // Eight hours asleep in the middle of a nap cost half a second of the cap.
+    let mut patience = Patience::default();
+    assert!(patience.nap(start, ORDER_WAIT_CAP).is_some());
+    let woken = start + Duration::from_secs(8 * 3600);
+    assert!(patience.nap(woken, ORDER_WAIT_CAP).is_some());
+    assert_eq!(patience.spent, NAP_COUNTED);
+
+    // Early wakes count what they took, and the last nap ends at the cap.
+    let mut patience = Patience::default();
+    let cap = Duration::from_millis(100);
+    assert_eq!(patience.nap(start, cap), Some(cap));
+    let early = start + Duration::from_millis(30);
+    assert_eq!(patience.nap(early, cap), Some(Duration::from_millis(70)));
+    assert_eq!(patience.nap(early + Duration::from_millis(70), cap), None);
+}
+
+#[test]
+fn whichever_part_is_late_the_others_keep_the_titles_order() {
+    use Part::*;
+    use std::time::Duration;
+    let _serial = LIGHT_TEST.lock().unwrap();
+    let caps = WAITS.caps.load(Ordering::Relaxed);
+    // Every order in which four workers can get going.
+    for code in 0..256usize {
+        let rank = [code & 3, (code >> 2) & 3, (code >> 4) & 3, code >> 6];
+        if (0..4).any(|i| (0..i).any(|j| rank[i] == rank[j])) {
+            continue;
+        }
+        // The queue has handed out A1, as it does before any later part.
+        reset_frame(
+            Frame {
+                a1_claimed: true,
+                ..Frame::default()
+            },
+            false,
+        );
+        let mut threads = Vec::new();
+        for (part, rank) in [A1, A2, B, C].into_iter().zip(rank) {
+            threads.push(std::thread::spawn(move || {
+                let _sync = A1Sync::set(true);
+                let active = light_part(part);
+                let work = || std::thread::sleep(Duration::from_millis(2));
+                std::thread::sleep(Duration::from_millis(3 * rank as u64));
+                let _exit = active.enter();
+                match part {
+                    A1 => {
+                        active.rt_complete(1);
+                        work();
+                        active.publish(|f| f.dil = Some(1));
+                        work();
+                    }
+                    A2 => {
+                        assert_eq!(ACTIVE.get().dil, Some(1), "A2 before A1's predicate");
+                        work();
+                        active.publish(|f| f.shadow_lights_set = true);
+                        active.rt_complete(4);
+                        work();
+                        active.publish(|f| f.past_46 = true);
+                        work();
+                    }
+                    B => {
+                        let s = state();
+                        assert!(s.frame.rt4_ready && s.frame.past_46, "B before A2's targets");
+                    }
+                    _ => {
+                        assert!(state().frame.a1_done, "C beside A1");
+                        active.wait(Gate::ShadowMask, |f| f.shadow_lights_set || f.a2_done);
+                        assert!(state().frame.shadow_lights_set, "C before A2's lights");
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+    assert_eq!(WAITS.caps.load(Ordering::Relaxed), caps, "no part gave up");
+    reset_frame(Frame::default(), false);
+}
+
+#[test]
+fn a_changed_phase_release_is_seen_before_anything_is_written() {
+    let retail = patches::FREE_PHASE_CODE;
+    assert!(patches::free_phase_matches(|_, len| &retail[..len]));
+    // As after a detour: a jump in place of the first instructions.
+    let mut detoured = retail;
+    detoured[0] = 0xE9;
+    assert!(!patches::free_phase_matches(|_, len| &detoured[..len]));
+}
+
+#[test]
+fn split_recording_stays_off_by_itself_on_machines_unlike_the_measured_one() {
+    use xiaohu_hle::modules::placement::{FastL3Domain, fast_l3_domain};
+
+    let measured = Machine {
+        workers: 8,
+        async_compute: false,
+        fast_l3: Some(FastL3Domain { cores: 8, threads: 16 }),
+        workers_on_slow_cores: false,
+    };
+    assert_eq!(unsuited(measured), None);
+    assert_eq!(
+        unsuited(Machine {
+            fast_l3: Some(FastL3Domain { cores: 16, threads: 32 }),
+            ..measured
+        }),
+        None
+    );
+    for (what, m) in [
+        ("5 threads", Machine { workers: 5, ..measured }),
+        ("7 threads", Machine { workers: 7, ..measured }),
+        ("async compute", Machine { async_compute: true, ..measured }),
+        ("workers on slow cores", Machine { workers_on_slow_cores: true, ..measured }),
+        ("4 cores", Machine { fast_l3: Some(FastL3Domain { cores: 4, threads: 8 }), ..measured }),
+        ("6 cores", Machine { fast_l3: Some(FastL3Domain { cores: 6, threads: 12 }), ..measured }),
+        (
+            "8 cores with one thread each",
+            Machine { fast_l3: Some(FastL3Domain { cores: 8, threads: 8 }), ..measured },
+        ),
+        ("unknown", Machine { fast_l3: None, ..measured }),
+    ] {
+        assert!(unsuited(m).is_some(), "{what}");
+    }
+
+    // Pure end-to-end topology rule checks across real processor layouts and masks.
+    let smt_cores = |n: usize, class: u8, start_lp: usize| -> Vec<(u8, u64)> {
+        (0..n).map(|i| (class, 3u64 << (start_lp + 2 * i))).collect()
+    };
+    let single_cores = |n: usize, class: u8, start_lp: usize| -> Vec<(u8, u64)> {
+        (0..n).map(|i| (class, 1u64 << (start_lp + i))).collect()
+    };
+    let eval = |cores: &[(u8, u64)],
+                caches: &[(u64, u64)],
+                system: u64,
+                allowed: u64,
+                bound: Option<u64>,
+                workers_on_slow_cores: bool| {
+        let domain = fast_l3_domain(cores, caches, system, allowed, bound);
+        let on = unsuited(Machine {
+            workers: 8,
+            async_compute: false,
+            fast_l3: domain,
+            workers_on_slow_cores,
+        })
+        .is_none();
+        (domain, on)
+    };
+
+    // 1. 9800X3D: 8C/16T, single 96 MiB L3 -> ON.
+    let c_9800x3d = smt_cores(8, 0, 0);
+    let l3_9800x3d = [(96u64 << 20, 0xFFFF)];
+    assert_eq!(
+        eval(&c_9800x3d, &l3_9800x3d, 0xFFFF, 0xFFFF, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), true)
+    );
+
+    // 2. 8 threads masked out of 16 (on 9800X3D): both 1-thread/core (0x5555) and 4-core (0x00FF) -> OFF.
+    assert_eq!(
+        eval(&c_9800x3d, &l3_9800x3d, 0xFFFF, 0x5555, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 8 }), false)
+    );
+    assert_eq!(
+        eval(&c_9800x3d, &l3_9800x3d, 0xFFFF, 0x00FF, None, false),
+        (Some(FastL3Domain { cores: 4, threads: 8 }), false)
+    );
+
+    // 3. 7950X3D: 8C/16T (96 MiB L3) + 8C/16T (32 MiB L3).
+    let c_7950x3d = smt_cores(16, 0, 0);
+    let l3_7950x3d = [(96u64 << 20, 0x0000_FFFF), (32u64 << 20, 0xFFFF_0000)];
+    // Without mask (Mode::Fast pins CCD0) -> ON.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0xFFFF_FFFF, Some(0x0000_FFFF), false),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), true)
+    );
+    // Masked to CCD0 (8C/16T) -> ON.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0x0000_FFFF, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), true)
+    );
+    // Masked to CCD1 (8C/16T in one 32 MiB L3) -> ON.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0xFFFF_0000, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), true)
+    );
+    // Masked 4C/8T on CCD0 + 4C/8T on CCD1 (16 threads split across 2 L3s) -> OFF.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0x00FF_00FF, Some(0x0000_00FF), false),
+        (Some(FastL3Domain { cores: 4, threads: 8 }), false)
+    );
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0x00FF_00FF, None, false),
+        (Some(FastL3Domain { cores: 4, threads: 8 }), false)
+    );
+    // Masked 6C/12T on CCD0 -> OFF.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0x0000_0FFF, None, false),
+        (Some(FastL3Domain { cores: 6, threads: 12 }), false)
+    );
+    // Masked 8 single-SMT threads on CCD0 -> OFF.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0x0000_5555, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 8 }), false)
+    );
+    // Masked 4C on CCD0 + 8C on CCD1 while Mode::Fast binds CCD0 -> OFF.
+    assert_eq!(
+        eval(&c_7950x3d, &l3_7950x3d, 0xFFFF_FFFF, 0xFFFF_00FF, Some(0x0000_00FF), false),
+        (Some(FastL3Domain { cores: 4, threads: 8 }), false)
+    );
+    // 7950X3D with SMT off (8C/8T + 8C/8T = 16T across 2 CCDs) -> OFF.
+    let c_7950x3d_nosmt = single_cores(16, 0, 0);
+    let l3_7950x3d_nosmt = [(96u64 << 20, 0x00FF), (32u64 << 20, 0xFF00)];
+    assert_eq!(
+        eval(&c_7950x3d_nosmt, &l3_7950x3d_nosmt, 0xFFFF, 0xFFFF, Some(0x00FF), false),
+        (Some(FastL3Domain { cores: 8, threads: 8 }), false)
+    );
+
+    // 4. 7900X: 6C/12T (32 MiB L3) + 6C/12T (32 MiB L3) -> max 6C/12T in one L3 -> OFF.
+    let c_7900x = smt_cores(12, 0, 0);
+    let l3_7900x = [(32u64 << 20, 0x0000_0FFF), (32u64 << 20, 0x00FF_F000)];
+    assert_eq!(
+        eval(&c_7900x, &l3_7900x, 0x00FF_FFFF, 0x00FF_FFFF, None, false),
+        (Some(FastL3Domain { cores: 6, threads: 12 }), false)
+    );
+
+    // 5. 14900K: 8P/16T + 16E/16T, single 36 MiB L3.
+    let mut c_14900k = smt_cores(8, 1, 0);
+    c_14900k.extend(single_cores(16, 0, 16));
+    let l3_14900k = [(36u64 << 20, 0xFFFF_FFFF)];
+    // Default Mode::Fast (pinned to P-cores) -> ON.
+    assert_eq!(
+        eval(&c_14900k, &l3_14900k, 0xFFFF_FFFF, 0xFFFF_FFFF, Some(0x0000_FFFF), false),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), true)
+    );
+    // Opt-in Mode::Hybrid Legacy (recording workers remapped to E-cores) -> OFF.
+    assert_eq!(
+        eval(&c_14900k, &l3_14900k, 0xFFFF_FFFF, 0xFFFF_FFFF, None, true),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), false)
+    );
+    // Masked to 8 single-SMT P-core threads -> OFF.
+    assert_eq!(
+        eval(&c_14900k, &l3_14900k, 0xFFFF_FFFF, 0x0000_5555, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 8 }), false)
+    );
+    // Masked to E-cores only -> 0 fast cores -> OFF.
+    assert_eq!(
+        eval(&c_14900k, &l3_14900k, 0xFFFF_FFFF, 0xFFFF_0000, None, false),
+        (Some(FastL3Domain { cores: 0, threads: 0 }), false)
+    );
+
+    // 6. 12600K: 6P/12T + 4E/4T, single 20 MiB L3 -> 6 fast cores -> OFF.
+    let mut c_12600k = smt_cores(6, 1, 0);
+    c_12600k.extend(single_cores(4, 0, 12));
+    let l3_12600k = [(20u64 << 20, 0xFFFF)];
+    assert_eq!(
+        eval(&c_12600k, &l3_12600k, 0xFFFF, 0xFFFF, Some(0x0FFF), false),
+        (Some(FastL3Domain { cores: 6, threads: 12 }), false)
+    );
+
+    // 7. 5600X: 6C/12T, single 32 MiB L3 -> 6 fast cores -> OFF.
+    let c_5600x = smt_cores(6, 0, 0);
+    let l3_5600x = [(32u64 << 20, 0x0FFF)];
+    assert_eq!(
+        eval(&c_5600x, &l3_5600x, 0x0FFF, 0x0FFF, None, false),
+        (Some(FastL3Domain { cores: 6, threads: 12 }), false)
+    );
+
+    // 8. Unsure / incomplete topology always returns None and stays OFF.
+    // Missing L3 data:
+    assert_eq!(eval(&c_9800x3d, &[], 0xFFFF, 0xFFFF, None, false), (None, false));
+    // L3 does not cover all fast cores:
+    assert_eq!(
+        eval(&c_9800x3d, &[(96u64 << 20, 0x0FFF)], 0xFFFF, 0xFFFF, None, false),
+        (None, false)
+    );
+    // Overlapping distinct L3 domains:
+    assert_eq!(
+        eval(&c_9800x3d, &[(32u64 << 20, 0x0FFF), (32u64 << 20, 0xFFF0)], 0xFFFF, 0xFFFF, None, false),
+        (None, false)
+    );
+    // Zero-size L3 record:
+    assert_eq!(eval(&c_9800x3d, &[(0, 0xFFFF)], 0xFFFF, 0xFFFF, None, false), (None, false));
+    // Core list does not cover system mask (e.g., partial/multi-group):
+    assert_eq!(eval(&c_9800x3d, &l3_9800x3d, 0xFFFF_FFFF, 0xFFFF, None, false), (None, false));
+    // Zero or out-of-range allowed mask:
+    assert_eq!(eval(&c_9800x3d, &l3_9800x3d, 0xFFFF, 0, None, false), (None, false));
+    assert_eq!(eval(&c_9800x3d, &l3_9800x3d, 0xFFFF, 0x1_FFFF, None, false), (None, false));
+    // Duplicate identical L3 entries are accepted cleanly:
+    assert_eq!(
+        eval(&c_9800x3d, &[(96u64 << 20, 0xFFFF), (96u64 << 20, 0xFFFF)], 0xFFFF, 0xFFFF, None, false),
+        (Some(FastL3Domain { cores: 8, threads: 16 }), true)
+    );
 }
 
 #[test]

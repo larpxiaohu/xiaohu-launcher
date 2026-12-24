@@ -3862,6 +3862,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pending_reset = take_pending_history_reset();
     let force_reset = editor_reset || pending_reset;
     let reset = read::<u8>(desc, 0x198) != 0 || force_reset;
+    if reset {
+        crate::turns::cut();
+    }
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && is_dlss {
         static SAID: AtomicBool = AtomicBool::new(false);

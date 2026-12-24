@@ -5,6 +5,8 @@
 //! * [`commit`]: Windows' commit limit: refusals recorded for the crash
 //!   report, and the messages that say them.
 //! * [`config`]: where the user's files live (never inside the repository).
+//! * [`console_pace`]: one switch for five that let hidden work run 30 times
+//!   a second.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -15,6 +17,7 @@
 pub mod agility;
 pub mod commit;
 pub mod config;
+pub mod console_pace;
 pub mod critical_threads;
 pub mod host_call;
 pub mod i18n;

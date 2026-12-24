@@ -139,6 +139,8 @@ pub(crate) struct CpuTimesSample {
     pub(crate) sys_user_100ns: u64,
     /// This process's kernel + user time in 100 ns ticks.
     pub(crate) proc_total_100ns: u64,
+    /// The kernel part of it. A first touch of a page is in here.
+    pub(crate) proc_kernel_100ns: u64,
 }
 
 /// System-wide and process-wide CPU usage across one frame interval.
@@ -148,6 +150,8 @@ pub(crate) struct CpuBusyDelta {
     pub(crate) sys_busy_us: u64,
     /// This process's processor time in microseconds (`d_proc / 10`).
     pub(crate) proc_busy_us: u64,
+    /// The kernel part of it, in microseconds.
+    pub(crate) proc_kernel_us: u64,
     /// Average logical cores busy system-wide over the frame.
     pub(crate) sys_cores: f64,
     /// Average logical cores busy in this process over the frame.
@@ -172,6 +176,7 @@ pub(crate) fn compute_cpu_busy_delta(
 
     let sys_busy_us = d_sys_busy / 10;
     let proc_busy_us = d_proc / 10;
+    let proc_kernel_us = curr.proc_kernel_100ns.saturating_sub(prev.proc_kernel_100ns) / 10;
     let cpus = f64::from(logical_cpus.max(1));
 
     let (sys_cores, proc_cores) = if d_sys_total > 0 {
@@ -193,6 +198,7 @@ pub(crate) fn compute_cpu_busy_delta(
     CpuBusyDelta {
         sys_busy_us,
         proc_busy_us,
+        proc_kernel_us,
         sys_cores,
         proc_cores,
     }
@@ -453,7 +459,42 @@ pub(crate) fn sample_cpu_times() -> Option<CpuTimesSample> {
         sys_kernel_100ns: ft(s_kernel),
         sys_user_100ns: ft(s_user),
         proc_total_100ns: ft(p_kernel).saturating_add(ft(p_user)),
+        proc_kernel_100ns: ft(p_kernel),
     })
+}
+
+/// The process's page faults frame by frame: the long frame's own count, and
+/// beside it the usual one, the mean of the frames since the last long frame
+/// (the explainer writes nothing for those).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FaultMeter {
+    /// The system's count at the last present; it wraps at 32 bits.
+    last: Option<u32>,
+    quiet_faults: u64,
+    quiet_frames: u64,
+}
+
+impl FaultMeter {
+    /// One frame ended with the count at `now` (`None`: not known). For a
+    /// long frame: its faults and the usual number, as far as known.
+    fn frame(&mut self, now: Option<u32>, long: bool) -> (Option<u32>, Option<u64>) {
+        let here = match (self.last, now) {
+            (Some(last), Some(now)) => Some(now.wrapping_sub(last)),
+            _ => None,
+        };
+        self.last = now;
+        if long {
+            let usual = self.quiet_faults.checked_div(self.quiet_frames);
+            self.quiet_faults = 0;
+            self.quiet_frames = 0;
+            return (here, usual);
+        }
+        if let Some(here) = here {
+            self.quiet_faults += u64::from(here);
+            self.quiet_frames += 1;
+        }
+        (None, None)
+    }
 }
 
 fn open_query_thread(tid: u32) -> usize {
@@ -820,6 +861,7 @@ struct FrameState {
     active: Option<Box<PublishedList>>,
     baselines: [CycleBaseline; MAX_THREADS],
     prev_cpu: Option<CpuTimesSample>,
+    faults: FaultMeter,
 }
 
 impl FrameState {
@@ -832,6 +874,11 @@ impl FrameState {
                 has_baseline: false,
             }; MAX_THREADS],
             prev_cpu: None,
+            faults: FaultMeter {
+                last: None,
+                quiet_faults: 0,
+                quiet_frames: 0,
+            },
         }
     }
 
@@ -1077,6 +1124,9 @@ struct HitchLogRecord<'a> {
     self_us: u64,
     submit_us: [u64; SUBMIT_PHASES],
     cpu: CpuBusyDelta,
+    /// Page faults of the process in the frame, and a usual frame's.
+    page_faults: Option<u32>,
+    page_faults_usual: Option<u64>,
     frame_thread: &'a str,
     threads_sampled: usize,
     threads_total: usize,
@@ -1096,6 +1146,9 @@ fn emit_hitch_log(rec: &HitchLogRecord<'_>) {
         proc_cores = format_args!("{:.2}", rec.cpu.proc_cores),
         sys_busy_us = rec.cpu.sys_busy_us,
         proc_cpu_us = rec.cpu.proc_busy_us,
+        proc_kernel_us = rec.cpu.proc_kernel_us,
+        page_faults = rec.page_faults,
+        page_faults_usual = rec.page_faults_usual,
         frame_thread = %rec.frame_thread,
         threads_sampled = rec.threads_sampled,
         threads_total = rec.threads_total,
@@ -1146,6 +1199,7 @@ pub(crate) fn present(frame: u64, now: Instant, hitch: Option<Duration>) {
 
     let submit_us = take_submit_us();
     let cpu_now = sample_cpu_times();
+    let faults_now = crate::host::process_memory().page_faults;
     let is_hitch = hitch.is_some();
     // SAFETY: no preconditions.
     let frame_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -1170,6 +1224,7 @@ pub(crate) fn present(frame: u64, now: Instant, hitch: Option<Duration>) {
     if cpu_now.is_some() {
         st.prev_cpu = cpu_now;
     }
+    let (page_faults, page_faults_usual) = st.faults.frame(faults_now, is_hitch);
 
     let (top, top_len, frame_cycles) = st.sample_threads(is_hitch, frame_tid);
     let sampled = st.len();
@@ -1212,6 +1267,8 @@ pub(crate) fn present(frame: u64, now: Instant, hitch: Option<Duration>) {
         self_us,
         submit_us,
         cpu,
+        page_faults,
+        page_faults_usual,
         frame_thread: &frame_thread,
         threads_sampled: sampled,
         threads_total: total_threads,
@@ -1286,16 +1343,19 @@ mod tests {
             sys_kernel_100ns: 2_000_000,
             sys_user_100ns: 500_000,
             proc_total_100ns: 100_000,
+            proc_kernel_100ns: 40_000,
         };
         let curr = CpuTimesSample {
             sys_idle_100ns: prev.sys_idle_100ns + 3_000_000,
             sys_kernel_100ns: prev.sys_kernel_100ns + 5_000_000, // 3M idle + 2M kernel busy
             sys_user_100ns: prev.sys_user_100ns + 3_000_000,     // 3M user busy => 5M busy / 8M total = 10 cores
             proc_total_100ns: prev.proc_total_100ns + 1_250_000, // 1.25M / 8M * 16 = 2.5 cores
+            proc_kernel_100ns: prev.proc_kernel_100ns + 300_000,
         };
         let d = compute_cpu_busy_delta(prev, curr, 50_000, 16);
         assert_eq!(d.sys_busy_us, 500_000);
         assert_eq!(d.proc_busy_us, 125_000);
+        assert_eq!(d.proc_kernel_us, 30_000);
         assert!((d.sys_cores - 10.0).abs() < 1e-6, "got {}", d.sys_cores);
         assert!((d.proc_cores - 2.5).abs() < 1e-6, "got {}", d.proc_cores);
         assert!(d.sys_cores > d.proc_cores * 3.0);
@@ -1642,9 +1702,12 @@ mod tests {
                 cpu: CpuBusyDelta {
                     sys_busy_us: 200_000,
                     proc_busy_us: 90_000,
+                    proc_kernel_us: 12_000,
                     sys_cores: 4.0,
                     proc_cores: 1.8,
                 },
+                page_faults: Some(31_000),
+                page_faults_usual: Some(2_800),
                 frame_thread: "74896(frame)=12.34ms[blocked]",
                 threads_sampled: 64,
                 threads_total: 160,
@@ -1659,5 +1722,28 @@ mod tests {
         );
         assert!(line.contains("frame_us=51200"), "missing frame_us in: {line}");
         assert!(line.contains("threads_sampled=64"), "missing threads_sampled in: {line}");
+        assert!(
+            line.contains("proc_kernel_us=12000 page_faults=31000 page_faults_usual=2800"),
+            "missing the page faults in: {line}"
+        );
+    }
+
+    #[test]
+    fn page_faults_of_a_long_frame_stand_beside_the_usual_ones() {
+        let mut m = FaultMeter::default();
+        // The first count is only a start, whatever it is.
+        assert_eq!(m.frame(Some(u32::MAX - 99), false), (None, None));
+        // Two usual frames of 200 and 400; the count wraps in the first.
+        assert_eq!(m.frame(Some(100), false), (None, None));
+        assert_eq!(m.frame(Some(500), false), (None, None));
+        assert_eq!(m.frame(Some(30_500), true), (Some(30_000), Some(300)));
+        // Counted anew behind a long frame, which is not a usual one.
+        assert_eq!(m.frame(Some(30_510), true), (Some(10), None));
+        assert_eq!(m.frame(Some(30_560), false), (None, None));
+        assert_eq!(m.frame(Some(30_600), true), (Some(40), Some(50)));
+        // A count that is not known (Wine) is said as none, and spoils no later one.
+        assert_eq!(m.frame(None, true), (None, None));
+        assert_eq!(m.frame(Some(7), false), (None, None));
+        assert_eq!(m.frame(Some(9), true), (Some(2), None));
     }
 }

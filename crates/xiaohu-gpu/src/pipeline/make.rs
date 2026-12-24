@@ -1825,6 +1825,13 @@ impl Pending {
                             host_pso.mark_first_mesh_bind_pending();
                         }
                     }
+                } else if !offline {
+                    if crate::hitch::enabled() {
+                        host_pso.mark_first_mesh_bind_pending();
+                    }
+                    if host_pso.compute && holding && crate::perf_flags::entry_binds_compute() {
+                        collect_entry_compute(&self.key, host_pso);
+                    }
                 }
             }
             if ahead && keep_finished && made.is_some() {
@@ -3972,7 +3979,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let translating = super::TRANSLATION_NS[0].load(Ordering::Relaxed);
+    let look = WaitLook::begin();
     // Ensure dedicated NORMAL-priority urgent workers are immediately awake
     // whenever a title thread waits for any pipeline.
     notify_urgent();
@@ -4013,38 +4020,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         super::pso_first::record(frame, super::pso_first::Event::Wait, waited);
     }
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    if long_in_play(waited, holding_input()) {
-        // Said for the first 16 and then at each power of two: which pipeline
-        // a frame of the world stood for, and whether this thread made it.
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
-            let (from_blob, compiled) = super::blobs::in_play_counts();
-            tracing::info!(
-                ms = waited.as_millis() as u64,
-                // By all threads meanwhile: reading or making translations, beside the driver's part.
-                translating_ms = super::TRANSLATION_NS[0].load(Ordering::Relaxed).saturating_sub(translating) / 1_000_000,
-                made_by_this_thread = here,
-                compute = p.computes(),
-                lasting = p.lasting(),
-                shaders = ?p.shaders,
-                nth,
-                frame,
-                pso = %p.key(),
-                quad = p.base.is_some(),
-                base_pso = p.base.as_ref().map(|base| base.key()),
-                created_in_play = from_blob.n + compiled.n,
-                created_in_play_from_blob = from_blob.n,
-                from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
-                from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
-                created_in_play_compiled = compiled.n,
-                compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
-                compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
-                blocked_ms_total = format_args!("{:.3}", blocked_ms()),
-                "pipeline: a draw or dispatch waited for its pipeline in play"
-            );
-        }
-    }
+    look.say(p, frame, waited, here, "until it is made");
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
         e.waits += 1;
@@ -4057,14 +4033,120 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
 }
 
-/// A wait for a pipeline long enough to be seen as a hitch.
-const LONG_WAIT: Duration = Duration::from_millis(250);
+/// A wait for a pipeline that is said in the log: a quarter of a usual frame.
+const LONG_WAIT: Duration = Duration::from_millis(5);
 
-/// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
-/// once the title has its input (while it is held at its menu every draw
+/// A wait for a pipeline long enough to be seen as a hitch by itself.
+const HITCH_WAIT: Duration = Duration::from_millis(250);
+
+/// Whether a wait of `waited` is said in the log ([`WaitLook::say`]): a long
+/// one once the title has its input (while it is held at its menu every draw
 /// waits for the pipelines being made, and the count across the top says so).
 fn long_in_play(waited: Duration, holding: bool) -> bool {
     !holding && waited >= LONG_WAIT
+}
+
+/// Which of the long waits, and of the long first binds, get a line. Those
+/// of [`HITCH_WAIT`] or more: the first 16, then each at a power of two. The
+/// shorter ones: eight in ten seconds and 200 in a run, so that a start which
+/// still compiles does not fill the log.
+struct WaitLines {
+    window: u64,
+    in_window: u32,
+    short: u32,
+    hitches: u64,
+    /// Left out since the last line.
+    left_out: u64,
+}
+
+impl WaitLines {
+    const EACH_WINDOW: u32 = 8;
+    const EACH_RUN: u32 = 200;
+    const WINDOW_S: u64 = 10;
+
+    const fn new() -> Self {
+        Self { window: 0, in_window: 0, short: 0, hitches: 0, left_out: 0 }
+    }
+
+    /// One of `waited`, `s` seconds into the run: the number left out before
+    /// it, if it gets a line.
+    fn says(&mut self, waited: Duration, s: u64) -> Option<u64> {
+        let said = if waited >= HITCH_WAIT {
+            self.hitches += 1;
+            self.hitches <= 16 || self.hitches.is_power_of_two()
+        } else {
+            let window = s / Self::WINDOW_S;
+            if self.window != window {
+                (self.window, self.in_window) = (window, 0);
+            }
+            let room = self.in_window < Self::EACH_WINDOW && self.short < Self::EACH_RUN;
+            if room {
+                self.in_window += 1;
+                self.short += 1;
+            }
+            room
+        };
+        if said {
+            Some(std::mem::take(&mut self.left_out))
+        } else {
+            self.left_out += 1;
+            None
+        }
+    }
+}
+
+/// Seconds since the first call, for [`WaitLines`].
+fn lines_clock() -> u64 {
+    static FROM: OnceLock<Instant> = OnceLock::new();
+    FROM.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// What a title thread notes when it begins to wait for a pipeline, so that
+/// the line about it can say what went on meanwhile.
+struct WaitLook {
+    translating: u64,
+}
+
+impl WaitLook {
+    fn begin() -> Self {
+        Self { translating: super::TRANSLATION_NS[0].load(Ordering::Relaxed) }
+    }
+
+    /// Names the pipeline a frame of the world stood for, if `waited` was long.
+    /// `here`: the waiting thread made it. `how`: which wait it was.
+    fn say(&self, p: &Pending, frame: u64, waited: Duration, here: bool, how: &'static str) {
+        static LINES: Mutex<WaitLines> = Mutex::new(WaitLines::new());
+        if !long_in_play(waited, holding_input()) {
+            return;
+        }
+        let says = LINES.lock().unwrap_or_else(|e| e.into_inner()).says(waited, lines_clock());
+        let Some(left_out) = says else { return };
+        let (from_blob, compiled) = super::blobs::in_play_counts();
+        tracing::info!(
+            ms = format_args!("{:.1}", waited.as_secs_f64() * 1e3),
+            // By all threads meanwhile: reading or making translations, beside the driver's part.
+            translating_ms = super::TRANSLATION_NS[0].load(Ordering::Relaxed).saturating_sub(self.translating) / 1_000_000,
+            made_by_this_thread = here,
+            how,
+            compute = p.computes(),
+            lasting = p.lasting(),
+            shaders = ?p.shaders,
+            left_out,
+            frame,
+            pso = %p.key(),
+            quad = p.base.is_some(),
+            base_pso = p.base.as_ref().map(|base| base.key()),
+            created_in_play = from_blob.n + compiled.n,
+            created_in_play_from_blob = from_blob.n,
+            from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
+            from_blob_longest_ms = format_args!("{:.1}", from_blob.longest_ms),
+            created_in_play_compiled = compiled.n,
+            compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
+            compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
+            blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+            "pipeline: a draw or dispatch waited for its pipeline in play"
+        );
+    }
 }
 
 /// Ends the episode if no wait is under way and the last ended a second
@@ -4423,13 +4505,16 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     waiting_for(p);
     let started = Instant::now();
-    if !p.computes() && claim(p) {
+    let look = WaitLook::begin();
+    let here = !p.computes() && claim(p);
+    if here {
         make_here(p);
     } else {
         bump(p);
         until_made(p, left);
     }
     let whole = started.elapsed();
+    look.say(p, frame, whole, here, "past the frame's budget");
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
     {
@@ -8048,10 +8133,14 @@ fn progress() {
                         log_hold_mesh_warm_summary();
                     }
                     if !preload_env_enabled() {
-                        if crate::perf_flags::mesh_warm_early() {
+                        let early = crate::perf_flags::mesh_warm_early();
+                        if early {
                             run_early_mesh_warm_at_hold_end();
-                        } else if crate::perf_flags::entry_binds() {
-                            start_entry_binds();
+                        }
+                        let mesh = !early && crate::perf_flags::entry_binds();
+                        let compute = crate::perf_flags::entry_binds_compute();
+                        if mesh || compute {
+                            start_entry_binds(mesh, compute);
                         }
                     }
                     cold_smooth_summary_line("hold_end");
@@ -8350,11 +8439,14 @@ fn wait(p: &Arc<Pending>, frame: u64) {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
         let allow_here = !p.can_compile_drop() || super::blobs::warm_map_hit(&p.key);
-        if !p.computes() && allow_here && claim(p) {
+        let (started, look) = (Instant::now(), WaitLook::begin());
+        let here = !p.computes() && allow_here && claim(p);
+        if here {
             make_here(p);
         } else {
             until_made(p, left);
         }
+        look.say(p, frame, started.elapsed(), here, "in the frame's budget");
     });
 }
 
@@ -8439,9 +8531,10 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let _zone = xiaohu_tracy::zone!("pipeline: budgeted worker wait");
     let _hitch_wait = super::hitch_detail::enter_draw_wait();
     waiting_for(p);
-    let started = Instant::now();
+    let (started, look) = (Instant::now(), WaitLook::begin());
     until_made(p, left);
     let elapsed = started.elapsed();
+    look.say(p, frame, elapsed, false, "for a worker, in the frame's budget");
     let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -10413,6 +10506,8 @@ pub(super) fn is_pipeline_worker() -> bool {
 static MESH_WARM_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 static MESH_WARM_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static FIRST_MESH_BIND_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
+/// Filled only with `XIAOHU_HITCH_EXPLAIN`: compute pipelines and those with a vertex shader.
+static FIRST_OTHER_BIND_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 static FIRST_MESH_DRAW_STATS: crate::latency::LatencyStats = crate::latency::LatencyStats::new();
 static WORKER_IN_PLAY_MESH: AtomicU64 = AtomicU64::new(0);
 static TITLE_IN_PLAY_MESH: AtomicU64 = AtomicU64::new(0);
@@ -10719,10 +10814,20 @@ fn run_early_mesh_warm_at_hold_end() {
 /// 300 in its own first 0.2 s: 80 to 106 ms of the recording threads in its
 /// first frame, which took 53 to 84. A world
 /// loaded later, with them bound, comes in frames of 16 to 30 ms.
-fn start_entry_binds() {
-    EARLY_MESH_WARM_DONE.call_once(|| {
+///
+/// `mesh`: those mesh pipelines. `compute`: the compute pipelines worlds
+/// dispatch (`XIAOHU_ENTRY_BINDS_COMPUTE`, [`warm_entry_computes`]), behind them.
+fn start_entry_binds(mesh: bool, compute: bool) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let drop_all = || {
+            if mesh {
+                drop_early_mesh_candidates();
+            }
+            release_early_mesh_candidates(take_entry_computes());
+        };
         if ENTRY_BINDS_STOP.load(Ordering::Acquire) {
-            drop_early_mesh_candidates();
+            drop_all();
             return;
         }
         ENTRY_BINDS_RUNNING.store(true, Ordering::Release);
@@ -10734,13 +10839,135 @@ fn start_entry_binds() {
             xiaohu_core::threads::hint_background();
             // Below normal.
             set_current_thread_priority(-1);
-            warm_early_meshes(true);
+            if mesh {
+                EARLY_MESH_WARM_DONE.call_once(|| warm_early_meshes(true));
+            }
+            if compute {
+                warm_entry_computes();
+            }
         });
         if let Err(e) = spawned {
-            drop_early_mesh_candidates();
-            tracing::warn!("pipelines (XIAOHU_ENTRY_BINDS): no thread ({e}); the first world binds its mesh pipelines itself");
+            drop_all();
+            tracing::warn!("pipelines (XIAOHU_ENTRY_BINDS): no thread ({e}); the first world binds its pipelines itself");
         }
     });
+}
+
+/// With this many compute pipelines noted as dispatched, this PC has shown a
+/// world before (one dispatches some 700): its own list says enough.
+const ENTRY_COMPUTES_KNOWN: usize = 400;
+
+/// Whether the compute pipeline `key` is bound ahead: dispatched on this PC
+/// before; while this PC knows few, also one of the shipped list (which holds
+/// those of every world seen, about twice as many as one run uses).
+fn binds_compute_ahead(key: &str, here: &HashSet<String>, shipped: Option<&HashMap<String, usize>>) -> bool {
+    here.contains(key) || (here.len() < ENTRY_COMPUTES_KNOWN && shipped.is_some_and(|s| s.contains_key(key)))
+}
+
+/// Root signatures and pipelines ([`EarlyMeshCandidate`]) of compute
+/// pipelines the start made, for [`warm_entry_computes`].
+static ENTRY_COMPUTES: Mutex<Vec<EarlyMeshCandidate>> = Mutex::new(Vec::new());
+
+fn take_entry_computes() -> Vec<EarlyMeshCandidate> {
+    std::mem::take(&mut *ENTRY_COMPUTES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The start made the compute pipeline `key`: kept for [`warm_entry_computes`]
+/// if worlds dispatch it.
+fn collect_entry_compute(key: &str, host_pso: &HostPipeline) {
+    static HERE: OnceLock<HashSet<String>> = OnceLock::new();
+    let here = HERE.get_or_init(super::created::dispatched);
+    if !binds_compute_ahead(key, here, super::first_use::active().map(|m| &m.compute_ranks)) {
+        return;
+    }
+    let cand = EarlyMeshCandidate { root: host_pso.root.clone(), pso: host_pso.pso.clone() };
+    ENTRY_COMPUTES.lock().unwrap_or_else(|e| e.into_inner()).push(cand);
+}
+
+/// Binds the collected compute pipelines once, on the thread of
+/// [`start_entry_binds`], on one list that is never sent. For mesh pipelines
+/// that was measured to be enough: the first real bind took 241 us without and
+/// 16 with it, the first dispatch behind a bind under 1 us either way. The
+/// same calls, pace, limit and stops as theirs.
+fn warm_entry_computes() {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator};
+
+    let items = take_entry_computes();
+    let candidates = items.len();
+    if items.is_empty() {
+        tracing::info!(candidates, "pipelines (XIAOHU_ENTRY_BINDS_COMPUTE): no compute pipeline to bind ahead");
+        return;
+    }
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let started = Instant::now();
+    // SAFETY: a plain object creation on the live host device.
+    let allocator: windows::core::Result<ID3D12CommandAllocator> =
+        unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) };
+    let list = crate::allocators::closed_list(crate::allocators::DIRECT, &host.device);
+    let (Ok(allocator), Ok(list)) = (allocator, list) else {
+        release_early_mesh_candidates(items);
+        tracing::warn!("pipelines (XIAOHU_ENTRY_BINDS_COMPUTE): no command list; the first world binds its compute pipelines itself");
+        return;
+    };
+    let (mut bound, mut spent_ns, mut longest_ns) = (0u64, 0u64, 0u64);
+    let mut pace = EntryBindsPace::default();
+    let mut stop = EarlyMeshStop::Continue;
+    let mut failed = false;
+    for cand in &items {
+        stop = early_mesh_stop_reason(
+            true,
+            crate::draw::last_heap_pass() != 0,
+            ENTRY_BINDS_STOP.load(Ordering::Acquire),
+            spent_ns,
+            HOLD_MESH_WARM_BUDGET_NS,
+        );
+        if stop != EarlyMeshStop::Continue {
+            break;
+        }
+        let began = Instant::now();
+        // SAFETY: the list is closed and never sent, so its allocator is free
+        // for the next recording; `items` holds the objects it names until
+        // the list and the allocator are gone.
+        let ok = unsafe {
+            allocator.Reset().is_ok()
+                && list.Reset(&allocator, None).is_ok()
+                && {
+                    list.SetComputeRootSignature(&cand.root);
+                    super::host::serialize_pso_bind(windows::core::Interface::as_raw(&cand.pso) as usize, || {
+                        list.SetPipelineState(&cand.pso);
+                    });
+                    list.Dispatch(1, 1, 1);
+                    list.Close().is_ok()
+                }
+        };
+        if !ok {
+            failed = true;
+            break;
+        }
+        let ns = began.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        bound += 1;
+        spent_ns = spent_ns.saturating_add(ns);
+        longest_ns = longest_ns.max(ns);
+        if pace.rests(ns) {
+            std::thread::sleep(EntryBindsPace::REST);
+        }
+    }
+    drop(list);
+    drop(allocator);
+    release_early_mesh_candidates(items);
+    tracing::info!(
+        candidates,
+        bound,
+        stopped = ?stop,
+        failed,
+        worked_ms = spent_ns / 1_000_000,
+        mean_us = spent_ns / 1_000 / bound.max(1),
+        longest_us = longest_ns / 1_000,
+        ms = started.elapsed().as_millis() as u64,
+        "pipelines (XIAOHU_ENTRY_BINDS_COMPUTE): compute pipelines bound ahead of the first world"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10965,10 +11192,35 @@ fn warm_early_meshes(behind: bool) {
     );
 }
 
-/// Records the first real `SetPipelineState` duration on a recording thread
-/// for a worker-made in-play mesh pipeline.
-pub(crate) fn note_first_mesh_bind(ns: u64) {
-    FIRST_MESH_BIND_STATS.record_ns(ns);
+/// The host's work at the first real bind of `p` on a recording thread took
+/// `took`: a mesh pipeline made in play, any with `XIAOHU_HITCH_EXPLAIN`. One
+/// of [`LONG_WAIT`] or more is named, in few lines ([`WaitLines`]).
+pub(crate) fn note_first_bind(p: &HostPipeline, took: Duration) {
+    static LINES: Mutex<WaitLines> = Mutex::new(WaitLines::new());
+    let ns = took.as_nanos() as u64;
+    if p.mesh {
+        FIRST_MESH_BIND_STATS.record_ns(ns);
+    } else {
+        FIRST_OTHER_BIND_STATS.record_ns(ns);
+    }
+    if !long_in_play(took, holding_input()) {
+        return;
+    }
+    let says = LINES.lock().unwrap_or_else(|e| e.into_inner()).says(took, lines_clock());
+    let Some(left_out) = says else { return };
+    let kind = match (p.compute, p.mesh) {
+        (true, _) => "compute",
+        (_, true) => "mesh",
+        _ => "vertex",
+    };
+    tracing::info!(
+        ms = format_args!("{:.1}", ns as f64 / 1e6),
+        kind,
+        shaders = %p.name,
+        left_out,
+        frame = crate::frame::current(),
+        "pipeline: its first bind took the driver long"
+    );
 }
 
 /// Records the first real mesh dispatch duration (`DispatchMesh` or indirect
@@ -11062,6 +11314,7 @@ pub(crate) fn mesh_warm_summary_line(at_exit: bool) {
     let hold_err_skipped = HOLD_MESH_WARM_ERR_SKIPPED.load(Ordering::Relaxed);
     let warm = MESH_WARM_STATS.snapshot();
     let bind = FIRST_MESH_BIND_STATS.snapshot();
+    let other = FIRST_OTHER_BIND_STATS.snapshot();
     let draw = FIRST_MESH_DRAW_STATS.snapshot();
     let tag = if at_exit { "exit" } else { "periodic" };
     tracing::info!(
@@ -11082,6 +11335,9 @@ pub(crate) fn mesh_warm_summary_line(at_exit: bool) {
         first_bind_mean_us = format_args!("{:.1}", bind.mean_us),
         first_bind_p99_us = format_args!("{:.1}", bind.p99_us),
         first_bind_max_us = format_args!("{:.1}", bind.max_us),
+        other_first_bind_n = other.count,
+        other_first_bind_mean_us = format_args!("{:.1}", other.mean_us),
+        other_first_bind_max_us = format_args!("{:.1}", other.max_us),
         first_draw_n = draw.count,
         first_draw_mean_us = format_args!("{:.1}", draw.mean_us),
         first_draw_p99_us = format_args!("{:.1}", draw.p99_us),
@@ -15276,6 +15532,23 @@ mod tests {
         assert!(!long_in_play(Duration::from_secs(5), true));
     }
 
+    #[test]
+    fn long_waits_are_named_in_a_limited_number_of_lines() {
+        let short = Duration::from_millis(9);
+        let mut lines = WaitLines::new();
+        let said = (0..20).filter(|_| lines.says(short, 3).is_some()).count();
+        assert_eq!(said, WaitLines::EACH_WINDOW as usize);
+        // A wait seen by itself is never crowded out by the short ones.
+        assert_eq!(lines.says(HITCH_WAIT, 3), Some(12));
+        // The next ten seconds have lines of their own.
+        assert_eq!(lines.says(short, 10), Some(0));
+        let said = (2..2000).filter(|s| lines.says(short, s * 10).is_some()).count();
+        assert_eq!(said as u32, WaitLines::EACH_RUN - WaitLines::EACH_WINDOW - 1);
+        // The 2nd to the 16th, the 32nd and the 64th.
+        let long = (1..64).filter(|_| lines.says(HITCH_WAIT, 0).is_some()).count();
+        assert_eq!(long, 17);
+    }
+
     /// The frames a test passes to [`wait_budgeted`], held for as long as it
     /// calls it ([`budget_frames`]).
     struct BudgetFrames {
@@ -16456,6 +16729,24 @@ quad short
         assert!(pace.rests(10_000_000), "one slow bind alone");
         assert!(!pace.rests(3_999_999));
         assert!(pace.rests(1));
+    }
+
+    /// This PC's own list decides once it knows a world; until then the
+    /// shipped one counts too, if it is read at all.
+    #[test]
+    fn entry_binds_takes_the_computes_worlds_dispatch() {
+        use super::{ENTRY_COMPUTES_KNOWN, binds_compute_ahead};
+        use std::collections::{HashMap, HashSet};
+        let shipped = HashMap::from([("shipped".to_owned(), 0usize)]);
+        let few = HashSet::from(["here".to_owned()]);
+        assert!(binds_compute_ahead("here", &few, Some(&shipped)));
+        assert!(binds_compute_ahead("here", &few, None));
+        assert!(binds_compute_ahead("shipped", &few, Some(&shipped)));
+        assert!(!binds_compute_ahead("shipped", &few, None));
+        assert!(!binds_compute_ahead("neither", &few, Some(&shipped)));
+        let many: HashSet<String> = (0..ENTRY_COMPUTES_KNOWN).map(|i| i.to_string()).collect();
+        assert!(binds_compute_ahead("7", &many, Some(&shipped)));
+        assert!(!binds_compute_ahead("shipped", &many, Some(&shipped)));
     }
 
     #[test]

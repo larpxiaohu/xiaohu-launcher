@@ -1210,7 +1210,9 @@ pub(crate) unsafe fn execute_split(
         for part in split_records(at, plan) {
             list.list.SetComputeRoot32BitConstant(param, part.base, dword);
             let count = part.count_at.map(|_| buffer);
-            list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
+            crate::bind_watch::time(crate::bind_watch::Call::Indirect, || {
+                list.list.ExecuteIndirect(signature, 1, buffer, part.at, count, part.count_at.unwrap_or(0));
+            });
         }
         list.list.SetComputeRoot32BitConstant(param, 0, dword);
     }
@@ -1347,7 +1349,9 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     unsafe {
         let l = &list.list;
         l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(select_pipeline(1, &c.pso, c.single.as_ref()));
+        crate::bind_watch::time(crate::bind_watch::Call::OwnBind, || {
+            l.SetPipelineState(select_pipeline(1, &c.pso, c.single.as_ref()));
+        });
         l.SetComputeRootUnorderedAccessView(4, budget);
         l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
         l.SetComputeRootShaderResourceView(1, src_gpu);
@@ -1495,7 +1499,9 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             }
             let want_single = records == 1 && c.single.is_some();
             if bound_single != Some(want_single) {
-                l.SetPipelineState(select_pipeline(records, &c.pso, c.single.as_ref()));
+                crate::bind_watch::time(crate::bind_watch::Call::OwnBind, || {
+                    l.SetPipelineState(select_pipeline(records, &c.pso, c.single.as_ref()));
+                });
                 bound_single = Some(want_single);
             }
             l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);

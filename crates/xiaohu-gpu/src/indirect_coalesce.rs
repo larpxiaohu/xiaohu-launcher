@@ -285,14 +285,16 @@ fn flush_slow(list: &HostList) {
     // are held live through this call and on `list` until reset; `range` was
     // bounds-checked against `buffer_limit` and uses no count buffer.
     unsafe {
-        list.list.ExecuteIndirect(
-            &run.signature,
-            run.range.max_count,
-            &run.buffer,
-            run.range.host_start,
-            None,
-            0,
-        );
+        crate::bind_watch::time(crate::bind_watch::Call::Indirect, || {
+            list.list.ExecuteIndirect(
+                &run.signature,
+                run.range.max_count,
+                &run.buffer,
+                run.range.host_start,
+                None,
+                0,
+            );
+        });
     }
     record_flush_stats(run.range.draws);
 }

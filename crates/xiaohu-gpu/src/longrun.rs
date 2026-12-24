@@ -143,6 +143,7 @@ fn pools() -> Pools {
 
 /// The lines, at the memory line's pace (it calls this once it is due).
 pub(crate) fn line() {
+    crate::cardclock::start();
     let text = text(process_figures(), crate::descriptor::shader_heap_lists(), crate::poolheap::overlap_pairs());
     tracing::info!("{text}");
     tracing::info!("{}", pools_text(&pools()));

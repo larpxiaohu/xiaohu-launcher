@@ -2,15 +2,19 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod face_net;
 pub mod hooks;
 pub mod manifest;
 pub mod mips;
 pub mod prompts;
+pub mod puddle_map;
+pub mod road_ahead;
 pub mod rt_local_shadows;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;
 pub mod sun_shadow;
+pub mod water_rest;
 pub mod weather;
 
 /// Checked byte patch applied to the mapped title image before execution.

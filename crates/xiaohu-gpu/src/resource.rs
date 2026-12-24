@@ -1707,6 +1707,9 @@ pub(crate) struct HostTexture {
     promoted_rt: bool,
     /// It lies in the alias pool's heap (`crate::poolheap::pooled`).
     pooled: bool,
+    /// Where shaders read it, it is in the layout for that alone
+    /// (`crate::poolsrv`): settled before anyone sees the texture.
+    srv_exact: bool,
     /// Last frame this texture was drawn/used (for opt-in `XIAOHU_RESIDENCY_IDLE_LOW`).
     last_drawn: std::sync::atomic::AtomicU64,
     /// Whether this texture was demoted to `D3D12_RESIDENCY_PRIORITY_LOW`.
@@ -2338,6 +2341,7 @@ fn hosted_with(this: This, make: bool, track_wait: bool) -> (Option<Made>, bool)
         host.pool_span = pool_span;
         host.pool_addr = if pool_span.is_some() { at } else { 0 };
         host.promoted_rt = promoted_rt;
+        host.srv_exact = crate::poolsrv::takes(host.pooled, host.flags, layout);
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -3028,6 +3032,7 @@ impl HostTexture {
             layouts: LayoutTracker::new(layout),
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
+            srv_exact: false,
             texture,
             serial,
             allocation_bytes: bytes,
@@ -3110,6 +3115,13 @@ impl HostTexture {
     /// other members' too.
     pub(crate) fn pooled(&self) -> bool {
         self.pooled
+    }
+
+    /// Whether the title's layout for shader reads is the host's own for them,
+    /// which holds no copy's read, and not the general one (`crate::poolsrv`).
+    #[inline]
+    pub(crate) fn srv_exact(&self) -> bool {
+        self.srv_exact
     }
 
     /// The layout each of its subresources has after the lists submitted
@@ -5167,6 +5179,7 @@ pub(crate) mod copyback_tests {
             cast_viewed: false.into(),
             rest: None,
             pooled: false,
+            srv_exact: false,
             pool_span: None,
             pool_addr: 0,
             promoted_rt: false,
@@ -5194,6 +5207,7 @@ pub(crate) mod copyback_tests {
             cast_viewed: false.into(),
             rest: None,
             pooled: false,
+            srv_exact: false,
             pool_span: None,
             pool_addr: 0,
             promoted_rt: false,

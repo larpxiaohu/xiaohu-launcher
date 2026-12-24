@@ -122,8 +122,15 @@ pub(crate) struct Empty {
 /// [`Memory::Critical`] those past the kept ones whatever their age, and the
 /// kept ones once idle for [`CRITICAL_IDLE`], all together.
 /// Returns empty under [`Memory::Plenty`] (legacy rules handle that band).
+#[cfg(test)]
 pub(crate) fn due(empties: &[Empty], memory: Memory) -> Vec<usize> {
-    let kept = match memory {
+    due_in_parts(empties, memory, 1)
+}
+
+/// [`due`] where `parts` heaps take the place of one (`XIAOHU_HEAP_PARTS`): as
+/// many bytes are kept, in more heaps, and as many go in a second once idle.
+pub(crate) fn due_in_parts(empties: &[Empty], memory: Memory, parts: usize) -> Vec<usize> {
+    let kept = parts * match memory {
         Memory::Plenty => return Vec::new(),
         Memory::Short | Memory::Critical => MAX_KEPT,
         Memory::Floor => FLOOR_KEPT,
@@ -143,7 +150,7 @@ pub(crate) fn due(empties: &[Empty], memory: Memory) -> Vec<usize> {
     if !over.is_empty() {
         return over;
     }
-    ordered.last().filter(|e| e.idle >= IDLE).map(|e| e.number).into_iter().collect()
+    ordered.iter().rev().take(parts).filter(|e| e.idle >= IDLE).map(|e| e.number).collect()
 }
 
 #[cfg(test)]

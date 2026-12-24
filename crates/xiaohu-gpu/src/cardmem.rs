@@ -257,7 +257,7 @@ impl Figures {
             self.budget,
             margin_least(),
             small_card_overhead(),
-            fg_headroom_for(crate::dlssfg::generated_each()),
+            fg_headroom_for(crate::dlssfg::planned_each()),
             shared_or_commit_tight(),
             fg_headroom_in_target_override().unwrap_or_else(card12_profile),
         )
@@ -1429,7 +1429,7 @@ fn publish_last_local(figs: Option<Figures>) {
 
 /// Last sampled local card memory `(used_bytes, budget_bytes)` without locking
 /// `LOOK` or calling DXGI.
-pub(crate) fn last_used_and_budget() -> Option<(u64, u64)> {
+pub fn last_used_and_budget() -> Option<(u64, u64)> {
     let budget = LAST_LOCAL_BUDGET.load(Relaxed);
     if budget == u64::MAX {
         return None;
@@ -2382,7 +2382,7 @@ fn active_place_limit_with_pending(s: Snapshot, used_before_request: u64, pendin
             s.local,
             margin_least(),
             small_card_overhead(),
-            fg_headroom_for(crate::dlssfg::generated_each()),
+            fg_headroom_for(crate::dlssfg::planned_each()),
             shared_or_commit_tight(),
             card12_profile(),
         ),

@@ -558,6 +558,9 @@ mod tests {
                     push_fn(&mut other_patches, "settings.update", sm.update);
                     push_fn(&mut other_patches, "settings.needs_update", sm.needs_update);
                 }
+                if let Some(p) = h.title_presets {
+                    push_fn(&mut other_patches, "title_presets.boot", p.boot);
+                }
                 if let Some(cb) = h.copy_back {
                     push_fn(&mut other_patches, "copy_back.view_init", cb.view_init);
                     push_fn(&mut other_patches, "copy_back.views_setup", cb.views_setup);

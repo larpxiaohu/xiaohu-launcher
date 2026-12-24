@@ -14,3 +14,13 @@ pub const REFL_RAYS_HIGH: bool = false;
 pub const WINDOW_FILLS_SCREEN: bool = false;
 /// "Room light" (`XIAOHU_AMBIENT_ROOM_NEAR`).
 pub const AMBIENT_ROOM_NEAR: bool = false;
+/// "2x or 3x by load" (`XIAOHU_FG_AUTO`): true is by the monitor's rate.
+pub const FG_BY_LOAD: bool = false;
+/// "Steady frame rate" (`XIAOHU_LOAD_GOVERNOR`).
+pub const LOAD_GOVERNOR: bool = false;
+/// "Less detail while driving fast" (`XIAOHU_FAST_DETAIL`).
+pub const FAST_DETAIL: bool = false;
+/// "Load ahead while driving" (`XIAOHU_ROAD_AHEAD`).
+pub const ROAD_AHEAD: bool = false;
+/// "Console pace for hidden work" (`XIAOHU_CONSOLE_PACE`, `crate::console_pace`).
+pub const CONSOLE_PACE: bool = false;

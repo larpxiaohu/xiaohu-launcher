@@ -671,7 +671,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or MVFG, the layer's own (any card, up to 6x). Each works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, or MVFG, the layer's own (any card, up to 6x). Each works with either upscaler. MVFG is lighter on the card than DLSS (measured on an RTX 4070), and its picture may look different.",
         target: Target::FrameGenerator,
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0)],
         when: When::Now,

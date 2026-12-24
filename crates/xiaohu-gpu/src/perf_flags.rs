@@ -3891,6 +3891,18 @@ pub fn hybrid_workers_requested() -> bool {
     env_bool_default_off(&ON, "XIAOHU_HYBRID_WORKERS", "Intel hybrid worker placement")
 }
 
+/// Whether the card's clock, power and heat are read for the log
+/// (`crate::cardclock`; default off).
+pub(crate) fn card_clocks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_CARD_CLOCKS",
+        "VICTORY_CARD_CLOCKS",
+        "the card's clock, power and heat in the log",
+    )
+}
+
 /// Whether startup CPU topology reporting was explicitly requested.
 pub fn diag_topology() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -4336,6 +4348,21 @@ pub(crate) fn test_piece_zero() -> bool {
     })
 }
 
+/// `XIAOHU_TEST_SMALL_COPY_FILL=1` (test only, unset: off): with
+/// `XIAOHU_SMALL_COPY_PACK=1`, places of small copies are written over with ones
+/// before they are used again (`crate::smallpack::fill_used`).
+#[inline]
+pub(crate) fn test_small_copy_fill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("XIAOHU_TEST_SMALL_COPY_FILL").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!("test: used places of small copies are written over with ones (XIAOHU_TEST_SMALL_COPY_FILL)");
+        }
+        on
+    })
+}
+
 /// `XIAOHU_TEST_RT_REFUSE_TOPS=1` (test only, unset: off): in 16 of every 64
 /// frames each top-level structure build is refused, as where there is no memory
 /// for it.
@@ -4452,6 +4479,73 @@ fn heap_pass_catch_up_makes_views_for_bodies_only_when_asked() {
     assert_eq!(parse_catch_up(Some("0")), CatchUp::Off);
 }
 
+/// What a submission does about the views its lists pick by index and the
+/// frame's heap pass left null ([`heap_late_views`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LateViews {
+    Off,
+    /// Changes nothing, and counts the views that go to the card null.
+    Count,
+    /// Makes them.
+    On,
+    /// Makes them, and counts what is null all the same.
+    Verify,
+}
+
+impl LateViews {
+    pub(crate) fn makes(self) -> bool {
+        matches!(self, Self::On | Self::Verify)
+    }
+
+    pub(crate) fn counts(self) -> bool {
+        matches!(self, Self::Count | Self::Verify)
+    }
+}
+
+/// `XIAOHU_HEAP_LATE_VIEWS` (alias `VICTORY_HEAP_LATE_VIEWS`, default `0`):
+/// `1` makes the buffer views written since the frame's heap pass at the
+/// submission of lists that pick views by index (`crate::draw::before_submission`,
+/// `LateCopies`); `count` only counts, `verify` does both.
+#[inline]
+pub(crate) fn heap_late_views() -> LateViews {
+    static MODE: OnceLock<LateViews> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_HEAP_LATE_VIEWS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_HEAP_LATE_VIEWS").ok());
+        let mode = parse_late_views(raw.as_deref());
+        tracing::info!(
+            ?mode,
+            "heap pass: views written since the frame's pass are made at the submission of the lists that may pick them \
+             (XIAOHU_HEAP_LATE_VIEWS: 0 off, 1 on, count only counts, verify both)"
+        );
+        mode
+    })
+}
+
+fn parse_late_views(raw: Option<&str>) -> LateViews {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => LateViews::On,
+        Some("count") => LateViews::Count,
+        Some("verify") => LateViews::Verify,
+        _ => LateViews::Off,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_views_are_made_only_when_asked() {
+    for off in [None, Some(""), Some("0"), Some("off"), Some("perhaps")] {
+        assert_eq!(parse_late_views(off), LateViews::Off, "{off:?}");
+    }
+    assert_eq!(parse_late_views(Some(" On ")), LateViews::On);
+    assert_eq!(parse_late_views(Some("verify")), LateViews::Verify);
+    let count = parse_late_views(Some("count"));
+    assert!(count.counts() && !count.makes());
+    assert!(!LateViews::On.counts() && !LateViews::Off.counts());
+}
+
 /// `XIAOHU_TEST_FRAME_COUNT_HOLD_MS` (test only, unset: none, at most 200):
 /// the title's submit thread sleeps this long before it moves the frame
 /// count, as one that is behind does, while the next frame is recorded.
@@ -4462,6 +4556,22 @@ pub(crate) fn test_frame_count_hold() -> Option<std::time::Duration> {
         let ms = std::env::var("XIAOHU_TEST_FRAME_COUNT_HOLD_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
         (ms != 0).then(|| {
             tracing::warn!(ms, "test: the frame count is held back at every frame (XIAOHU_TEST_FRAME_COUNT_HOLD_MS)");
+            std::time::Duration::from_millis(ms)
+        })
+    })
+}
+
+/// `XIAOHU_TEST_FRESH_VIEWS_HOLD_MS` (test only, unset: none, at most 200):
+/// the title's submit thread sleeps this long before the submission that
+/// brings the first bytes of copies a heap pass has shown already, while the
+/// lists on the card may read them (`crate::draw`, `FreshViews`).
+#[inline]
+pub(crate) fn test_fresh_views_hold() -> Option<std::time::Duration> {
+    static HOLD: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *HOLD.get_or_init(|| {
+        let ms = std::env::var("XIAOHU_TEST_FRESH_VIEWS_HOLD_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "test: the first bytes of copies a heap pass shows are held back (XIAOHU_TEST_FRESH_VIEWS_HOLD_MS)");
             std::time::Duration::from_millis(ms)
         })
     })
@@ -6899,6 +7009,13 @@ pub(crate) fn entry_binds() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_ENTRY_BINDS"))
 }
 
+/// The same for the compute pipelines worlds dispatch
+/// (`XIAOHU_ENTRY_BINDS_COMPUTE`, default OFF; `crate::pipeline`).
+pub(crate) fn entry_binds_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_ENTRY_BINDS_COMPUTE"))
+}
+
 /// Keep more than one empty upload heap while the PC has memory to spare
 /// (`XIAOHU_UPLOAD_HEAP_STOCK`, default ON; `crate::heaps`).
 pub(crate) fn upload_heap_stock() -> bool {
@@ -6907,6 +7024,13 @@ pub(crate) fn upload_heap_stock() -> bool {
         let name = "XIAOHU_UPLOAD_HEAP_STOCK";
         xiaohu_core::switch::default_on_value(name, std::env::var_os(name).as_deref())
     })
+}
+
+/// Make the card's and the upload buffers' heaps of 32 MiB, four in the place
+/// of one (`XIAOHU_HEAP_PARTS`, default OFF; `crate::heaps`).
+pub(crate) fn heap_parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_HEAP_PARTS"))
 }
 
 /// Step the streaming pressure by time, not by every frame of a loading
@@ -7356,7 +7480,9 @@ pub(crate) fn log_warm_switches() {
         tracing::info!(enabled = entry_ahead(), "XIAOHU_ENTRY_AHEAD");
         tracing::info!(level = crate::ceiling::level(), "XIAOHU_LOCK_CEILING");
         tracing::info!(enabled = entry_binds(), "XIAOHU_ENTRY_BINDS");
+        tracing::info!(enabled = entry_binds_compute(), "XIAOHU_ENTRY_BINDS_COMPUTE");
         tracing::info!(enabled = upload_heap_stock(), "XIAOHU_UPLOAD_HEAP_STOCK");
+        tracing::info!(enabled = heap_parts(), "XIAOHU_HEAP_PARTS");
         tracing::info!(enabled = recorder_fast(), "XIAOHU_RECORDER_FAST");
         recorder_fast_check();
         tracing::info!(enabled = copy_pre_send(), "XIAOHU_COPY_PRE_SEND");
@@ -9189,6 +9315,7 @@ pub fn resolve_non_nvidia_hardening(vendor_id: u32, is_software: bool) -> (bool,
 #[inline(always)]
 pub fn indirect_separate_count() -> bool {
     INDIRECT_SEPARATE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+        || crate::roomy_card::on(crate::roomy_card::Item::SeparateCount)
 }
 
 /// Whether barrier elision preserves every transition whose target state feeds
@@ -9414,6 +9541,7 @@ fn entry_binds_collects_the_usual_number_unless_the_other_switch_names_one() {
     assert_eq!(early_mesh_cap_of(128, true), 128);
     assert_eq!(early_mesh_cap_of(128, false), 128);
     assert!(!entry_binds(), "off by default");
+    assert!(!entry_binds_compute(), "off by default");
 }
 
 #[cfg(test)]

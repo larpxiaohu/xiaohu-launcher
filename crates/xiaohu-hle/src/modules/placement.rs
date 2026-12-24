@@ -1415,6 +1415,363 @@ fn spawn_runtime_compile_watcher(sets: &'static [u32]) {
     }
 }
 
+/// Where `XIAOHU_DRIVER_BG` / `VICTORY_DRIVER_BG` puts the D3D runtime's
+/// "D3D Background Thread N" threads (made by the D3D12 runtime for the GPU
+/// driver's background shader work; on NVIDIA they run the driver's shader
+/// compiler at idle priority even while no new pipeline is made).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriverBg {
+    /// Left as the runtime made them (default).
+    Off,
+    /// A quarter of the cores (whole ones, the highest, at least one), so that a
+    /// long job of the title does not share its core with them; on Intel hybrids
+    /// the compute-tile E-cores.
+    Quarter,
+    /// The highest logical processor of the process's processors.
+    LastCpu,
+    /// Every logical processor of the core that holds the highest one.
+    LastCore,
+    /// Intel hybrid: the compute-tile E-cores (never SoC LP-E cores);
+    /// elsewhere as [`DriverBg::LastCore`].
+    ECores,
+    /// The given group-0 processors (within the process's).
+    Mask(u64),
+    /// No placement; idle thread priority only.
+    Idle,
+}
+
+const DRIVER_BG_WORDS: &str = "off, quarter, last-cpu, last-core, ecores, idle, or a hex mask such as 0x80";
+
+/// Parses `XIAOHU_DRIVER_BG`; `Err` holds a value that is none of the words.
+fn parse_driver_bg(raw: Option<&str>) -> Result<DriverBg, String> {
+    let Some(said) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DriverBg::Off);
+    };
+    let lower = said.to_ascii_lowercase();
+    let word = match lower.as_str() {
+        "off" | "0" | "false" | "no" => Some(DriverBg::Off),
+        "quarter" => Some(DriverBg::Quarter),
+        "last-cpu" | "lastcpu" | "last_cpu" => Some(DriverBg::LastCpu),
+        "last-core" | "lastcore" | "last_core" => Some(DriverBg::LastCore),
+        "ecores" | "e-cores" | "ecore" | "e_cores" => Some(DriverBg::ECores),
+        "idle" => Some(DriverBg::Idle),
+        _ => None,
+    };
+    if let Some(word) = word {
+        return Ok(word);
+    }
+    let digits = lower.strip_prefix("0x").unwrap_or(&lower);
+    match u64::from_str_radix(digits, 16) {
+        Ok(0) => Ok(DriverBg::Off),
+        Ok(mask) => Ok(DriverBg::Mask(mask)),
+        Err(_) => Err(said.to_owned()),
+    }
+}
+
+fn driver_bg() -> DriverBg {
+    static MODE: OnceLock<DriverBg> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_DRIVER_BG")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("VICTORY_DRIVER_BG").ok());
+        parse_driver_bg(raw.as_deref()).unwrap_or_else(|value| {
+            tracing::warn!("XIAOHU_DRIVER_BG: {value:?} is none of {DRIVER_BG_WORDS}; read as off");
+            DriverBg::Off
+        })
+    })
+}
+
+/// The group-0 logical processors the driver's background threads are bound
+/// to under `wanted`, inside `allowed` (the process's processors), given the
+/// host's CPU sets. `None`: leave their masks alone (off, idle, a mask with no
+/// processor of the process's, or nothing narrower than `allowed`). Never
+/// returns an empty mask, so the threads always keep a processor.
+fn driver_bg_mask(wanted: DriverBg, allowed: u64, cpus: &[CpuSetEntry]) -> Option<u64> {
+    if allowed == 0 {
+        return None;
+    }
+    let last_cpu = 1u64 << (63 - allowed.leading_zeros());
+    let last_core = || {
+        let top = 63 - allowed.leading_zeros();
+        let group0 = || cpus.iter().filter(|c| c.group == 0 && u32::from(c.logical_processor) < 64);
+        let Some(core) = group0()
+            .find(|c| u32::from(c.logical_processor) == top)
+            .map(|c| c.core_index)
+        else {
+            return last_cpu;
+        };
+        let mask = group0()
+            .filter(|c| c.core_index == core)
+            .fold(0u64, |m, c| m | (1u64 << c.logical_processor))
+            & allowed;
+        if mask == 0 { last_cpu } else { mask }
+    };
+    let e_cores = || {
+        let topo = classify_topology(cpus);
+        if topo.is_hybrid {
+            lp_mask(&topo.e_core_lps) as u64 & allowed
+        } else {
+            0
+        }
+    };
+    let quarter = || {
+        let mut by_core: BTreeMap<u8, u64> = BTreeMap::new();
+        for c in cpus.iter().filter(|c| c.group == 0 && c.logical_processor < 64) {
+            *by_core.entry(c.core_index).or_default() |= (1u64 << c.logical_processor) & allowed;
+        }
+        let mut cores: Vec<u64> = by_core.into_values().filter(|&m| m != 0).collect();
+        // The core with the highest processor first.
+        cores.sort_unstable_by(|a, b| b.cmp(a));
+        let mask = cores.iter().take((cores.len() / 4).max(1)).fold(0u64, |m, &core| m | core);
+        if mask == 0 { last_cpu } else { mask }
+    };
+    let mask = match wanted {
+        DriverBg::Off | DriverBg::Idle => return None,
+        DriverBg::Quarter => match e_cores() {
+            0 => quarter(),
+            e => e,
+        },
+        DriverBg::LastCpu => last_cpu,
+        DriverBg::LastCore => last_core(),
+        DriverBg::ECores => match e_cores() {
+            0 => last_core(),
+            e => e,
+        },
+        DriverBg::Mask(m) => m & allowed,
+    };
+    (mask != 0 && mask != allowed).then_some(mask)
+}
+
+/// Whether a thread description is one of the D3D runtime's background
+/// threads ("D3D Background Thread 0", ...).
+fn is_driver_bg_thread_name(name: &str) -> bool {
+    const PREFIX: &str = "d3d background thread";
+    let name = name.trim();
+    name.len() >= PREFIX.len()
+        && name.is_char_boundary(PREFIX.len())
+        && name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+}
+
+/// `THREAD_BASIC_INFORMATION` (ntddk): only the affinity is read.
+#[repr(C)]
+#[allow(dead_code)]
+struct ThreadBasicInfo {
+    exit_status: i32,
+    teb: *const c_void,
+    client_id: [usize; 2],
+    affinity: usize,
+    priority: i32,
+    base_priority: i32,
+}
+
+/// A thread's current affinity mask.
+fn thread_affinity(thread: *mut c_void) -> Option<usize> {
+    const THREAD_BASIC_INFORMATION: u32 = 0;
+    let query = nt_query_information_thread_fn()?;
+    let mut info = ThreadBasicInfo {
+        exit_status: 0,
+        teb: std::ptr::null(),
+        client_id: [0; 2],
+        affinity: 0,
+        priority: 0,
+        base_priority: 0,
+    };
+    let status = query(
+        thread,
+        THREAD_BASIC_INFORMATION,
+        (&raw mut info).cast(),
+        size_of::<ThreadBasicInfo>() as u32,
+        std::ptr::null_mut(),
+    );
+    (status >= 0).then_some(info.affinity)
+}
+
+/// The driver-background watcher's state between passes.
+#[derive(Default)]
+struct DriverBgWatch {
+    /// Matched threads: id -> open handle (held, so the id is not reused).
+    matched: BTreeMap<u32, usize>,
+    /// Threads with another name, or unnamed after a few passes.
+    ignored: BTreeSet<u32>,
+    /// Unnamed threads: passes seen so far (the runtime may name a thread
+    /// just after it starts).
+    unnamed: BTreeMap<u32, u8>,
+    /// What the last info line said: (threads, mask).
+    said: Option<(usize, Option<u64>)>,
+    /// Re-binds since the last info line (a process-affinity change resets
+    /// every thread's mask).
+    rebound: usize,
+    failed_once: bool,
+}
+
+/// One pass: finds new "D3D Background Thread" threads of this process and
+/// gives each matched thread `target` (and idle priority under `idle`),
+/// touching only threads whose mask differs.
+fn driver_bg_pass(watch: &mut DriverBgWatch, self_tid: u32, target: Option<u64>, idle: bool) {
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SET_INFORMATION: u32 = 0x0020;
+    const THREAD_QUERY_INFORMATION: u32 = 0x0040;
+    const THREAD_PRIORITY_IDLE: i32 = -15;
+    const UNNAMED_PASSES: u8 = 3;
+
+    let (Some(snap_fn), Some(first_fn), Some(next_fn), Some(open_fn), Some(close_fn), Some(prio_fn)) = (
+        create_toolhelp32_snapshot_fn(),
+        thread32_first_fn(),
+        thread32_next_fn(),
+        open_thread_fn(),
+        close_handle_fn(),
+        get_thread_priority_fn(),
+    ) else {
+        return;
+    };
+    let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
+    let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
+    if snapshot.is_null() || snapshot == (-1isize) as *mut c_void {
+        return;
+    }
+    let mut entry = RawThreadEntry32 {
+        dw_size: size_of::<RawThreadEntry32>() as u32,
+        ..Default::default()
+    };
+    let mut live = BTreeSet::new();
+    let mut more = first_fn(snapshot, &mut entry) != 0;
+    while more {
+        let tid = entry.th32_thread_id;
+        if entry.th32_owner_process_id == own_pid
+            && tid != self_tid
+            && live.insert(tid)
+            && !watch.matched.contains_key(&tid)
+            && !watch.ignored.contains(&tid)
+            && !is_protected_tid(tid)
+        {
+            let thread = open_fn(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, 0, tid);
+            if thread.is_null() {
+                watch.ignored.insert(tid);
+            } else {
+                match thread_description(thread).filter(|d| !d.trim().is_empty()) {
+                    Some(name) if is_driver_bg_thread_name(&name) => {
+                        watch.unnamed.remove(&tid);
+                        // Kept open while the thread lives.
+                        watch.matched.insert(tid, thread as usize);
+                    }
+                    Some(_) => {
+                        watch.unnamed.remove(&tid);
+                        watch.ignored.insert(tid);
+                        close_fn(thread);
+                    }
+                    None => {
+                        let seen = watch.unnamed.entry(tid).or_insert(0);
+                        *seen += 1;
+                        if *seen >= UNNAMED_PASSES {
+                            watch.unnamed.remove(&tid);
+                            watch.ignored.insert(tid);
+                        }
+                        close_fn(thread);
+                    }
+                }
+            }
+        }
+        entry.dw_size = size_of::<RawThreadEntry32>() as u32;
+        more = next_fn(snapshot, &mut entry) != 0;
+    }
+    close_fn(snapshot);
+
+    // Exited threads: their handles closed, their ids forgotten.
+    watch.matched.retain(|tid, handle| {
+        let keep = live.contains(tid);
+        if !keep {
+            close_fn(*handle as *mut c_void);
+        }
+        keep
+    });
+    watch.ignored.retain(|tid| live.contains(tid));
+    watch.unnamed.retain(|tid, _| live.contains(tid));
+
+    let set_affinity =
+        host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let set_priority = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let mut rebound = 0usize;
+    let mut failed = 0usize;
+    for &handle in watch.matched.values() {
+        let thread = handle as *mut c_void;
+        if let Some(mask) = target {
+            let mask = mask as usize;
+            if thread_affinity(thread) != Some(mask) {
+                if set_affinity(thread, mask) == 0 {
+                    failed += 1;
+                } else {
+                    rebound += 1;
+                }
+            }
+        }
+        if idle && prio_fn(thread) != THREAD_PRIORITY_IDLE && set_priority(thread, THREAD_PRIORITY_IDLE) == 0 {
+            failed += 1;
+        }
+    }
+    if failed > 0 && !watch.failed_once {
+        watch.failed_once = true;
+        tracing::warn!(
+            failed,
+            error = %std::io::Error::last_os_error(),
+            "thread placement: the host refused to place a D3D background thread (XIAOHU_DRIVER_BG)"
+        );
+    }
+    watch.rebound += rebound;
+    let now = (watch.matched.len(), target);
+    if now.0 > 0 && (target.is_some() || idle) && watch.said != Some(now) {
+        tracing::info!(
+            mode = ?driver_bg(),
+            threads = now.0,
+            mask = %target.map_or_else(|| "unchanged".to_owned(), |m| format!("{m:#x}")),
+            processors = %target.map_or_else(String::new, listed),
+            idle_priority = idle,
+            rebound = watch.rebound,
+            "thread placement: D3D background threads placed (XIAOHU_DRIVER_BG)"
+        );
+        watch.said = Some(now);
+        watch.rebound = 0;
+    }
+}
+
+/// Starts the `xiaohu-driver-bg` thread when `XIAOHU_DRIVER_BG` asks for a
+/// placement: every 3 s (the runtime makes these threads lazily, and a
+/// process-affinity change resets every thread's mask) it finds the D3D
+/// runtime's background threads and places them. No per-frame work.
+fn spawn_driver_bg_watcher(wanted: DriverBg) {
+    if wanted == DriverBg::Off {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("xiaohu-driver-bg".to_owned())
+        .spawn(move || {
+            let cpus = query_system_cpu_sets();
+            let self_tid = current_thread_id();
+            let mut watch = DriverBgWatch::default();
+            let mut last_target: Option<Option<u64>> = None;
+            loop {
+                let allowed = process_affinity_mask().unwrap_or(0) as u64;
+                let target = driver_bg_mask(wanted, allowed, &cpus);
+                if last_target != Some(target) {
+                    last_target = Some(target);
+                    if target.is_none() && wanted != DriverBg::Idle {
+                        tracing::info!(
+                            mode = ?wanted,
+                            processors = listed(allowed),
+                            "thread placement: XIAOHU_DRIVER_BG has nothing narrower than the process's processors; \
+                             D3D background threads left as they are"
+                        );
+                    }
+                }
+                driver_bg_pass(&mut watch, self_tid, target, wanted == DriverBg::Idle);
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "thread placement: failed to spawn xiaohu-driver-bg watcher");
+    }
+}
+
 /// Pure Xbox title `SetThreadGroupAffinity` mask remapper for hybrid CPUs.
 ///
 /// The Xbox Series X title pins threads to console processors `0..13` (`0x3FFF`):
@@ -2186,6 +2543,162 @@ pub fn fast_core_count() -> Option<usize> {
     })
 }
 
+/// Fast physical cores and hardware threads usable by this process within one
+/// shared last-level (L3) cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastL3Domain {
+    /// Physical cores of the fastest efficiency class inside one shared L3 cache
+    /// that have at least one logical processor allowed to this process.
+    pub cores: usize,
+    /// Hardware threads on those fast cores inside that same shared L3 cache
+    /// that are allowed to this process.
+    pub threads: usize,
+}
+
+/// Pure calculation of fast physical cores and hardware threads available to
+/// this process within one shared last-level (L3) cache.
+///
+/// Returns `None` whenever the topology is incomplete, inconsistent, or lacks
+/// L3 cache data covering all fast cores, so callers stay OFF when unsure.
+pub fn fast_l3_domain(
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    system: u64,
+    allowed: u64,
+    bound: Option<u64>,
+) -> Option<FastL3Domain> {
+    if system == 0 || cores.is_empty() || caches.is_empty() {
+        return None;
+    }
+    if allowed == 0 || allowed & !system != 0 {
+        return None;
+    }
+    let mut seen = 0u64;
+    let mut fastest = 0u8;
+    for &(class, mask) in cores {
+        if mask == 0 || seen & mask != 0 {
+            return None;
+        }
+        seen |= mask;
+        fastest = fastest.max(class);
+    }
+    if seen != system {
+        return None;
+    }
+    let fast = cores
+        .iter()
+        .filter(|&&(class, _)| class == fastest)
+        .fold(0u64, |all, &(_, mask)| all | mask);
+    if fast == 0 {
+        return None;
+    }
+
+    let mut domains: Vec<(u64, u64)> = Vec::with_capacity(caches.len());
+    for &(size, mask) in caches {
+        if size == 0 || mask == 0 || mask & !system != 0 {
+            return None;
+        }
+        domains.push((size, mask));
+    }
+    domains.sort_unstable();
+    domains.dedup();
+    let mut l3_union = 0u64;
+    for &(_, mask) in &domains {
+        if mask & l3_union != 0 {
+            return None;
+        }
+        l3_union |= mask;
+    }
+    if fast & !l3_union != 0 {
+        return None;
+    }
+    for &(class, core_mask) in cores {
+        if class == fastest && !domains.iter().any(|&(_, l3_mask)| core_mask & l3_mask == core_mask)
+        {
+            return None;
+        }
+    }
+
+    let effective = bound.map_or(allowed, |b| allowed & b);
+    let usable = fast & effective;
+    let mut best = FastL3Domain { cores: 0, threads: 0 };
+    let mut best_key = (0usize, 0usize, 0u64);
+    for &(size, l3_mask) in &domains {
+        let in_l3 = usable & l3_mask;
+        if in_l3 == 0 {
+            continue;
+        }
+        let phys = cores
+            .iter()
+            .filter(|&&(class, cm)| class == fastest && cm & in_l3 != 0)
+            .count();
+        let threads = in_l3.count_ones() as usize;
+        let key = (threads, phys, size);
+        if key > best_key {
+            best_key = key;
+            best = FastL3Domain { cores: phys, threads };
+        }
+    }
+    Some(best)
+}
+
+fn fast_l3_domain_from_raw_cache(
+    cores: &[(u8, u64)],
+    entries: Option<Vec<Vec<u8>>>,
+    system: u64,
+    allowed: u64,
+    bound: Option<u64>,
+) -> Option<FastL3Domain> {
+    let entries = entries?;
+    let mut caches = Vec::new();
+    for entry in entries {
+        // Level, size, type and group count precede the first GROUP_AFFINITY.
+        if entry.len() < 56 || entry[8] > 3 {
+            return None;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 || !single_group_cache(&entry) {
+                return None;
+            }
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    fast_l3_domain(cores, &caches, system, allowed, bound)
+}
+
+/// Whether hybrid placement may put the title's recording-worker pool on efficiency cores.
+pub fn recording_workers_on_slow_cores() -> bool {
+    mode() == Mode::Hybrid
+        && topology().is_hybrid
+        && title_affinity_mode() == TitleAffinityMode::Remap
+        && recorders_may_use_e_cores(hybrid_pools_policy())
+}
+
+/// [`HybridPoolsPolicy::Legacy`] puts the pool there, [`HybridPoolsPolicy::Wide`] lets
+/// Windows do so. The other two keep it on the fast cores while it fits.
+fn recorders_may_use_e_cores(policy: HybridPoolsPolicy) -> bool {
+    matches!(policy, HybridPoolsPolicy::Legacy | HybridPoolsPolicy::Wide)
+}
+
+/// Fast physical cores and hardware threads available to this process within
+/// one shared last-level (L3) cache. Returns `None` when topology, affinity,
+/// or cache data is incomplete, multi-group, or inconsistent.
+pub fn fast_shared_l3_domain() -> Option<FastL3Domain> {
+    static DOMAIN: OnceLock<Option<FastL3Domain>> = OnceLock::new();
+    *DOMAIN.get_or_init(|| {
+        let (allowed, system) = process_affinity_masks()?;
+        let cores = classed_cores().ok()?;
+        let bound = bound_to().map(|m| m as u64);
+        fast_l3_domain_from_raw_cache(
+            &cores,
+            described(CACHE),
+            system as u64,
+            allowed as u64,
+            bound,
+        )
+    })
+}
+
 /// What `XIAOHU_CORES` / `VICTORY_CORES` / `VICTORY_HYBRID_PCORE` /
 /// `VICTORY_TITLE_UNPACK_AFFINITY` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2532,6 +3045,10 @@ pub fn start() {
         }
         if let Some(sets) = offload_sets {
             spawn_runtime_compile_watcher(sets);
+        }
+        // Where these threads are steered already (above), `quarter` adds nothing.
+        if driver_bg() != DriverBg::Quarter || offload_sets.is_none() {
+            spawn_driver_bg_watcher(driver_bg());
         }
     });
     if m == Mode::Hybrid && topo.is_hybrid {
@@ -4508,6 +5025,106 @@ mod tests {
         assert!(!should_offload_runtime_thread(None, Some("nvwgf2umx.dll"), i32::MAX));
         assert!(!should_offload_runtime_thread(None, Some("kernel32.dll"), 0));
     }
+
+    #[test]
+    fn driver_bg_switch_words_and_masks_parse() {
+        assert_eq!(parse_driver_bg(None), Ok(DriverBg::Off));
+        assert_eq!(parse_driver_bg(Some(" ")), Ok(DriverBg::Off));
+        assert_eq!(parse_driver_bg(Some("off")), Ok(DriverBg::Off));
+        assert_eq!(parse_driver_bg(Some("0")), Ok(DriverBg::Off));
+        assert_eq!(parse_driver_bg(Some("0x0")), Ok(DriverBg::Off));
+        assert_eq!(parse_driver_bg(Some("Last-CPU ")), Ok(DriverBg::LastCpu));
+        assert_eq!(parse_driver_bg(Some("last-core")), Ok(DriverBg::LastCore));
+        assert_eq!(parse_driver_bg(Some(" Quarter")), Ok(DriverBg::Quarter));
+        assert_eq!(parse_driver_bg(Some("ecores")), Ok(DriverBg::ECores));
+        assert_eq!(parse_driver_bg(Some("E-Cores")), Ok(DriverBg::ECores));
+        assert_eq!(parse_driver_bg(Some("idle")), Ok(DriverBg::Idle));
+        assert_eq!(parse_driver_bg(Some("0x80")), Ok(DriverBg::Mask(0x80)));
+        assert_eq!(parse_driver_bg(Some("C0")), Ok(DriverBg::Mask(0xC0)));
+        assert!(parse_driver_bg(Some("fast")).is_err());
+        assert!(parse_driver_bg(Some("0x1_0000_0000_0000_0000")).is_err());
+    }
+
+    #[test]
+    fn driver_bg_mask_on_a_limited_ryzen_9800x3d() {
+        let cpus = synthetic_ryzen_9800x3d();
+        // The bench: the process limited to 4 cores / 8 logical processors.
+        let allowed = 0xFF;
+        assert_eq!(driver_bg_mask(DriverBg::Off, allowed, &cpus), None);
+        assert_eq!(driver_bg_mask(DriverBg::Idle, allowed, &cpus), None);
+        assert_eq!(driver_bg_mask(DriverBg::LastCpu, allowed, &cpus), Some(0x80));
+        assert_eq!(driver_bg_mask(DriverBg::LastCore, allowed, &cpus), Some(0xC0));
+        // A quarter: one core of four, two of eight, never less than one.
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, allowed, &cpus), Some(0xC0));
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, 0xFFFF, &cpus), Some(0xF000));
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, 0xF, &cpus), Some(0xC));
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, 0x3, &cpus), None);
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, allowed, &[]), Some(0x80));
+        // Not hybrid: ecores is the last core.
+        assert_eq!(driver_bg_mask(DriverBg::ECores, allowed, &cpus), Some(0xC0));
+        assert_eq!(driver_bg_mask(DriverBg::Mask(0x80), allowed, &cpus), Some(0x80));
+        // Outside the process's processors: clipped, or left alone when nothing is left.
+        assert_eq!(driver_bg_mask(DriverBg::Mask(0x180), allowed, &cpus), Some(0x80));
+        assert_eq!(driver_bg_mask(DriverBg::Mask(0xFF00), allowed, &cpus), None);
+        // The whole machine.
+        assert_eq!(driver_bg_mask(DriverBg::LastCore, 0xFFFF, &cpus), Some(0xC000));
+        // Only one sibling of the last core is the process's.
+        assert_eq!(driver_bg_mask(DriverBg::LastCore, 0x7F, &cpus), Some(0x40));
+    }
+
+    #[test]
+    fn driver_bg_mask_never_empties_or_spans_a_tiny_process() {
+        let cpus = synthetic_ryzen_9800x3d();
+        assert_eq!(driver_bg_mask(DriverBg::LastCpu, 0, &cpus), None);
+        // One processor: nothing narrower exists.
+        assert_eq!(driver_bg_mask(DriverBg::LastCpu, 0x1, &cpus), None);
+        assert_eq!(driver_bg_mask(DriverBg::LastCore, 0x1, &cpus), None);
+        // One core (two siblings): last-core is all of it, last-cpu one sibling.
+        assert_eq!(driver_bg_mask(DriverBg::LastCore, 0x3, &cpus), None);
+        assert_eq!(driver_bg_mask(DriverBg::LastCpu, 0x3, &cpus), Some(0x2));
+        // A mask equal to the process's changes nothing.
+        assert_eq!(driver_bg_mask(DriverBg::Mask(0xFF), 0xFF, &cpus), None);
+        // No CPU-set data: last-core falls back to the last processor.
+        assert_eq!(driver_bg_mask(DriverBg::LastCore, 0xFF, &[]), Some(0x80));
+        assert_eq!(driver_bg_mask(DriverBg::ECores, 0xFF, &[]), Some(0x80));
+        for allowed in 1..=0xFFu64 {
+            for wanted in [DriverBg::LastCpu, DriverBg::LastCore, DriverBg::ECores, DriverBg::Mask(0xA5)] {
+                if let Some(mask) = driver_bg_mask(wanted, allowed, &cpus) {
+                    assert!(mask != 0 && mask & !allowed == 0 && mask != allowed, "{wanted:?} {allowed:#x} {mask:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn driver_bg_mask_ecores_on_intel_hybrid() {
+        // i7-13700K: P-core LPs 0..15, E-cores 16..23.
+        let cpus = synthetic_i7_13700k();
+        assert_eq!(driver_bg_mask(DriverBg::ECores, 0xFF_FFFF, &cpus), Some(0xFF_0000));
+        // Only some E-cores are the process's.
+        assert_eq!(driver_bg_mask(DriverBg::ECores, 0x30_FFFF, &cpus), Some(0x30_0000));
+        // No E-core is the process's: the last P-core instead.
+        assert_eq!(driver_bg_mask(DriverBg::ECores, 0xFFFF, &cpus), Some(0xC000));
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, 0xFF_FFFF, &cpus), Some(0xFF_0000));
+        assert_eq!(driver_bg_mask(DriverBg::Quarter, 0xFFFF, &cpus), Some(0xF000));
+        // Core Ultra 9 185H: compute-tile E-cores, never the SoC LP-E cores.
+        let ultra = synthetic_ultra_9_185h_3tier();
+        let topo = classify_topology(&ultra);
+        let all = lp_mask(&topo.p_core_lps) as u64 | lp_mask(&topo.e_core_lps) as u64 | lp_mask(&topo.lpe_core_lps) as u64;
+        let e = driver_bg_mask(DriverBg::ECores, all, &ultra).unwrap();
+        assert_eq!(e, lp_mask(&topo.e_core_lps) as u64);
+        assert_eq!(e & lp_mask(&topo.lpe_core_lps) as u64, 0);
+    }
+
+    #[test]
+    fn driver_bg_thread_names() {
+        assert!(is_driver_bg_thread_name("D3D Background Thread 0"));
+        assert!(is_driver_bg_thread_name("d3d background thread 12"));
+        assert!(!is_driver_bg_thread_name("D3D12 Shader Compiler"));
+        assert!(!is_driver_bg_thread_name("D3D Backgr"));
+        assert!(!is_driver_bg_thread_name("xiaohu-driver-bg"));
+        assert!(!is_driver_bg_thread_name("ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄ"));
+    }
 }
 
 #[cfg(test)]
@@ -4553,6 +5170,35 @@ mod symmetric_l3_tests {
             );
             assert_eq!(fast, Some(expected));
         }
+
+        // Of the hybrid policies, only two let recording threads onto efficiency cores.
+        for (policy, slow) in [
+            (super::HybridPoolsPolicy::Legacy, true),
+            (super::HybridPoolsPolicy::Wide, true),
+            (super::HybridPoolsPolicy::PcoreFirst, false),
+            (super::HybridPoolsPolicy::Soft, false),
+        ] {
+            assert_eq!(super::recorders_may_use_e_cores(policy), slow, "{policy:?}");
+        }
+
+        // Single-L3 domain parser rejects missing, truncated, or multi-group cache entries.
+        let single_l3 = |entries, allowed, bound| {
+            super::fast_l3_domain_from_raw_cache(&cores, entries, system, allowed, bound)
+        };
+        assert_eq!(single_l3(None, system, None), None);
+        assert_eq!(single_l3(Some(vec![]), system, None), None);
+        assert_eq!(single_l3(Some(vec![vec![0; 55]]), system, None), None);
+        let mut multi_group = cache(system);
+        multi_group[38..40].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(single_l3(Some(vec![multi_group]), system, None), None);
+        assert_eq!(
+            single_l3(Some(vec![cache(system)]), FIRST, None),
+            Some(super::FastL3Domain { cores: 8, threads: 16 })
+        );
+        assert_eq!(
+            single_l3(Some(vec![cache(system)]), 0x5555, None),
+            Some(super::FastL3Domain { cores: 8, threads: 8 })
+        );
     }
 
     #[test]

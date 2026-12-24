@@ -22,7 +22,12 @@ const TOTAL_BIAS_MAX: f32 = 15.99;
 /// immediate sampler word 2 bits 14-19, s1.4) is applied.
 ///
 /// Controlled by `XIAOHU_SAMPLER_SEC_BIAS` (alias `VICTORY_SAMPLER_SEC_BIAS`):
-/// - `off` (default): secondary bias is dropped (exact previous behaviour).
+/// - `off` (default): a heap sampler takes its whole secondary bias, an
+///   immediate sampler none.
+/// - `floor`: as `off`, but while DLSS answers, a filtered heap sampler's
+///   negative secondary bias is limited to `log2(render_w / output_w)`. The
+///   title writes one mip less than that, which a view's own scale tempers on
+///   the console and nothing does here. No shader depends on it.
 /// - `title`: adds `clamp(secondary, -2.0, 31/16)` to the primary LOD bias,
 ///   clamping the total to `[-16.0, 15.99]`.
 /// - `upscaler`: as `title`, except a negative secondary bias is limited to
@@ -31,24 +36,32 @@ const TOTAL_BIAS_MAX: f32 = 15.99;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SecBiasMode {
     Off,
+    Floor,
     Title,
     Upscaler,
 }
 
 impl SecBiasMode {
+    /// Whether immediate samplers, which are part of the pipelines, take their secondary bias.
+    const fn on_immediate(self) -> bool {
+        matches!(self, Self::Title | Self::Upscaler)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
+            Self::Floor => "floor",
             Self::Title => "title",
             Self::Upscaler => "upscaler",
         }
     }
 
-    /// Canonical disk shader-cache / readiness-key token (`None` when off so
-    /// the default keeps existing cache keys unchanged).
+    /// Canonical disk shader-cache / readiness-key token (`None` when off, so
+    /// the default keeps existing cache keys unchanged, and for `floor`, which
+    /// no shader depends on).
     pub const fn cache_key(self) -> Option<&'static str> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Floor => None,
             Self::Title => Some("title"),
             Self::Upscaler => Some("upscaler"),
         }
@@ -83,6 +96,8 @@ fn parse_sec_bias_mode_checked<'a>(
         || word.eq_ignore_ascii_case("no")
     {
         (SecBiasMode::Off, None)
+    } else if word.eq_ignore_ascii_case("floor") {
+        (SecBiasMode::Floor, None)
     } else if word.eq_ignore_ascii_case("title") {
         (SecBiasMode::Title, None)
     } else if word.eq_ignore_ascii_case("upscaler") {
@@ -112,7 +127,7 @@ pub fn sec_bias_mode() -> SecBiasMode {
             tracing::warn!(
                 var,
                 value = raw,
-                "unrecognized secondary sampler bias mode; expected off, title, or upscaler; leaving off"
+                "unrecognized secondary sampler bias mode; expected off, floor, title, or upscaler; leaving off"
             );
         }
         tracing::info!(
@@ -255,14 +270,14 @@ pub(crate) fn upscaler_bias_floor_from_ratio(ratio: f32) -> f32 {
 
 /// Combines primary and secondary sampler LOD bias according to `mode`.
 ///
-/// Under `SecBiasMode::Off`, returns `primary` untouched (exact legacy value).
+/// Where the mode leaves immediate samplers alone, returns `primary` untouched.
 pub(crate) fn combine_bias(
     primary: f32,
     secondary: f32,
     mode: SecBiasMode,
     upscaler_floor: f32,
 ) -> f32 {
-    if mode == SecBiasMode::Off {
+    if !mode.on_immediate() {
         return primary;
     }
     let sec = if secondary.is_finite() {
@@ -283,6 +298,34 @@ pub(crate) fn combine_bias(
     };
     let base = if primary.is_finite() { primary } else { 0.0 };
     (base + sec).clamp(TOTAL_BIAS_MIN, TOTAL_BIAS_MAX)
+}
+
+/// `words[12]` of a console sampler description, a negative one limited to
+/// `floor` where the sampler filters between mips: not one that compares, takes
+/// a minimum or maximum, reads points only, or stays on one mip.
+fn floored_secondary(words: &[u32; 27], floor: f32) -> f32 {
+    let f = |i: usize| f32::from_bits(words[i]);
+    let secondary = f(12);
+    const LESS: u32 = 2;
+    const GREATER_EQUAL: u32 = 7;
+    let plain = !matches!(words[5], 1 | 2) && !(LESS..=GREATER_EQUAL).contains(&words[16]);
+    let filtered = words[1] != 0 || words[2] != 0;
+    let min_lod = finite_lod(f(9), 0.0);
+    let mipped = words[3] != 0 && min_lod < finite_lod(f(10), min_lod);
+    if plain && filtered && mipped && secondary.is_finite() && secondary < 0.0 && !floor.is_nan() {
+        secondary.max(floor.min(0.0))
+    } else {
+        secondary
+    }
+}
+
+/// The limit [`SecBiasMode::Floor`] sets now: none unless DLSS answers.
+fn dlss_bias_floor() -> f32 {
+    if crate::dlss::on() && crate::dlss::upscaler() == crate::dlss::DLSS {
+        upscaler_bias_floor_from_ratio(crate::dlss::active_render_ratio())
+    } else {
+        f32::NEG_INFINITY
+    }
 }
 
 /// The fields both forms share.
@@ -494,10 +537,10 @@ fn border_component(value: f32) -> f32 {
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
     note_console(words);
     let mode = sec_bias_mode();
-    let upscaler_floor = if mode == SecBiasMode::Upscaler {
-        upscaler_bias_floor_from_ratio(crate::dlss::active_render_ratio())
-    } else {
-        0.0
+    let upscaler_floor = match mode {
+        SecBiasMode::Upscaler => upscaler_bias_floor_from_ratio(crate::dlss::active_render_ratio()),
+        SecBiasMode::Floor => dlss_bias_floor(),
+        SecBiasMode::Off | SecBiasMode::Title => 0.0,
     };
     let mut desc = console_with_mode_and_sanitize(
         words,
@@ -548,6 +591,7 @@ pub(crate) fn console_with_mode_and_sanitize(
                 raw_sec
             }
         }
+        SecBiasMode::Floor => floored_secondary(words, upscaler_floor),
         SecBiasMode::Off | SecBiasMode::Title => f(12),
     };
     let fields = Fields {
@@ -596,7 +640,7 @@ pub(crate) fn effective_static_samplers<'a>(
     let mode = sec_bias_mode();
     let force_aniso_16 = aniso_16();
     if static_samplers.is_empty()
-        || (!force_aniso_16 && (!sanitize || mode == SecBiasMode::Off || raw_words.is_empty()))
+        || (!force_aniso_16 && (!sanitize || !mode.on_immediate() || raw_words.is_empty()))
     {
         return (Cow::Borrowed(static_samplers), false);
     }
@@ -668,7 +712,7 @@ pub(crate) fn apply_static_samplers_with_options<'a>(
         return (Cow::Borrowed(static_samplers), false);
     }
     let any_sec = sanitize
-        && mode != SecBiasMode::Off
+        && mode.on_immediate()
         && !raw_words.is_empty()
         && static_samplers
             .iter()
@@ -693,7 +737,7 @@ pub(crate) fn apply_static_samplers_with_options<'a>(
                     SecBiasMode::Upscaler => {
                         combine_bias(immediate_primary_bias(w[2]), sec, mode, upscaler_floor)
                     }
-                    SecBiasMode::Off => unreachable!(),
+                    SecBiasMode::Off | SecBiasMode::Floor => unreachable!(),
                 };
             }
         }
@@ -912,6 +956,8 @@ mod bias_note_tests {
         assert_eq!(bad, Some(("VICTORY_SAMPLER_SEC_BIAS", "bogus")));
         // Cache key tokens.
         assert_eq!(SecBiasMode::Off.cache_key(), None);
+        assert_eq!(parse_sec_bias_mode_str(Some(" Floor "), None), SecBiasMode::Floor);
+        assert_eq!(SecBiasMode::Floor.cache_key(), None, "no shader depends on it");
         assert_eq!(SecBiasMode::Title.cache_key(), Some("title"));
         assert_eq!(SecBiasMode::Upscaler.cache_key(), Some("upscaler"));
     }
@@ -978,6 +1024,53 @@ mod bias_note_tests {
         assert_eq!(combine_bias(15.0, 1.9375, SecBiasMode::Title, 0.0), 15.99);
         assert_eq!(combine_bias(0.25, f32::NAN, SecBiasMode::Title, 0.0), 0.25);
         assert_eq!(combine_bias(0.25, -2.0, SecBiasMode::Upscaler, f32::NAN), 0.25);
+    }
+
+    #[test]
+    fn floor_limits_only_filtered_mipped_heap_samplers() {
+        // The title's own words at 1120 of 1920 pixels: log2(1120 / 1920) - 1.
+        let mut words = [0u32; 27];
+        (words[1], words[2], words[3]) = (3, 3, 2);
+        words[10] = 13.0f32.to_bits();
+        words[12] = 0xbfe3_88a6;
+        words[13] = 8;
+        let whole = f32::from_bits(words[12]);
+        let floor = upscaler_bias_floor(1120, 1920);
+        assert!((floor - 1.0 - whole).abs() < 1e-5, "one mip apart: {floor} {whole}");
+        let bias = |words: &[u32; 27], floor| {
+            console_with_mode(words, SecBiasMode::Floor, floor, true).MipLODBias
+        };
+
+        assert_eq!(console_with_mode(&words, SecBiasMode::Off, floor, true).MipLODBias, whole);
+        assert_eq!(bias(&words, floor), floor);
+        assert_eq!(bias(&words, 0.0), 0.0, "DLAA");
+        // Without DLSS nothing is limited.
+        assert_eq!(bias(&words, f32::NEG_INFINITY), whole);
+        assert_eq!(bias(&words, f32::NAN), whole);
+        // The material's own bias stays, and so does a milder or a positive one.
+        let mut own = words;
+        own[11] = (-0.25f32).to_bits();
+        assert_eq!(bias(&own, floor), floor - 0.25);
+        for mild in [-0.5f32, 0.75] {
+            let mut other = words;
+            other[12] = mild.to_bits();
+            assert_eq!(bias(&other, floor), mild);
+        }
+        // Points only, no mips, a comparison, a minimum, one mip: as they were.
+        let points = [(1, 0), (2, 0)];
+        for change in [&points[..], &[(3, 0)], &[(16, 4)], &[(5, 1)], &[(5, 2)], &[(10, 0)]] {
+            let mut other = words;
+            for &(at, word) in change {
+                other[at] = word;
+            }
+            assert_eq!(bias(&other, floor), whole, "{change:?}");
+        }
+        // Immediate samplers, which are part of the pipelines, are left alone.
+        let raw = [[0, 0, (0x20 << 14) | 0x80, 0]];
+        let base = [StaticSampler::from_words(raw[0])];
+        let (same, used) = apply_static_samplers_sec_bias(&base, &raw, SecBiasMode::Floor, floor);
+        assert!(matches!(same, Cow::Borrowed(_)) && !used);
+        assert_eq!(combine_bias(0.5, -2.0, SecBiasMode::Floor, floor), 0.5);
     }
 
     #[test]

@@ -3631,6 +3631,22 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// How many kept textures (shown by no handle, taken by no open change) lie
+/// in each heap of streamed textures, by the heap's name: for
+/// `crate::texheap::review_cold_heaps`.
+pub(crate) fn kept_by_heap() -> HashMap<u64, u64> {
+    with_mips(|m| {
+        let mut heaps: HashMap<u64, u64> = HashMap::new();
+        for name in m.store.kept.values() {
+            let heap = m.store.by_name.get(name).filter(|s| s.users == 0).and_then(|s| s.hosted.placement()).map(|p| p.heap());
+            if let Some(heap) = heap.filter(|&h| h != 0) {
+                *heaps.entry(heap).or_insert(0) += 1;
+            }
+        }
+        heaps
+    })
+}
+
 /// Proactively evicts cold kept textures (oldest first) until `kept_bytes <= target_bytes`
 /// or `max_evict` textures have been evicted (called by `vram_governor` under
 /// memory pressure). Drops the evicted [`Hosted`] textures OUTSIDE `MIPS`.

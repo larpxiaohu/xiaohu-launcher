@@ -92,6 +92,42 @@ pub(crate) fn index_user(name: &str) -> IndexUser {
     }
 }
 
+/// Where a program finds the first views it picks by index, for the programs
+/// where the processor can read it too (read in their code). Which views a
+/// culling program picks after these stands in records the card writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnViews {
+    /// The index is a root constant: this word of this root parameter.
+    RootWord { root: usize, word: usize },
+    /// Two indices, `at` bytes into the constant buffer whose view stands
+    /// `entry` bytes into the table at this root parameter: the mesh, and the
+    /// table of the bone numbers ([`IndexUser::Body`]).
+    Constants { root: usize, entry: u64, at: u64 },
+}
+
+/// The [`OwnViews`] of a program, by its name.
+pub(crate) fn own_views(name: &str) -> Option<OwnViews> {
+    if name.starts_with("CS_BatchCullMeshlets") || name.starts_with("CS_BatchCullPreSkinnedMeshlets") {
+        Some(OwnViews::RootWord { root: 1, word: 1 })
+    } else if name.starts_with("CS_PedStandardSkinning_") {
+        Some(OwnViews::Constants { root: 1, entry: 0x100, at: 0x40 })
+    } else if name.starts_with("CS_PosOnlyLodSkinning") {
+        Some(OwnViews::Constants { root: 1, entry: 0x40, at: 0x40 })
+    } else {
+        None
+    }
+}
+
+/// A view a list picks by index, as a bind of [`own_views`]' programs told it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnView {
+    /// This slot of the view heap.
+    Slot(u32),
+    /// The two slots named by the words at this title address, read at the
+    /// submission: the title may write them after the bind.
+    At(u64),
+}
+
 /// Only compute and pixel shaders in the original console container participate.
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
@@ -179,6 +215,19 @@ mod tests {
         // Vehicles and foliage are skinned too, in nearly every list.
         for name in ["MSR_VS_TransformSkinD_NoDeform", "MSNC_VS_LinearDepthSkin", "CS_RayMiss"] {
             assert_eq!(index_user(name), IndexUser::Other, "{name}");
+        }
+    }
+
+    #[test]
+    fn knows_where_the_programs_whose_first_views_can_be_read_name_them() {
+        let word = Some(OwnViews::RootWord { root: 1, word: 1 });
+        assert_eq!(own_views("CS_BatchCullMeshlets_Prev_445ed429"), word);
+        assert_eq!(own_views("CS_BatchCullPreSkinnedMeshlets_b589f3cd"), word);
+        assert_eq!(own_views("CS_PedStandardSkinning_12"), Some(OwnViews::Constants { root: 1, entry: 0x100, at: 0x40 }));
+        assert_eq!(own_views("CS_PosOnlyLodSkinningSecmo"), Some(OwnViews::Constants { root: 1, entry: 0x40, at: 0x40 }));
+        // Their indices stand in buffers.
+        for name in ["CS_BatchCullBatchCSMeshlets", "CS_Tree_BatchCull", "CSComputeSkinningPed", "CS_BatchCullInitArgs"] {
+            assert_eq!(own_views(name), None, "{name}");
         }
     }
 

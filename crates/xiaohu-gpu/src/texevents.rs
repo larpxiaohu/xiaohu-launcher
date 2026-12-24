@@ -3525,6 +3525,141 @@ pub(crate) fn skip_same_line(frames: f64) {
     }
 }
 
+/// `XIAOHU_VIDEO_HELD_PICTURE=1` (or `VICTORY_VIDEO_HELD_PICTURE=1`, default OFF): the title states a movie's planes
+/// written at every frame of its own, also while the movie waits for its next picture (`tex_bink_decode_frame` passes the
+/// decode where Bink says wait, and writes the planes back all the same). With this on such a repeat is left out: the
+/// movie's picture number, the set, the textures and their last writer are as at the last upload. No byte is read.
+fn held_pictures_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_VIDEO_HELD_PICTURE", "VICTORY_VIDEO_HELD_PICTURE");
+        if on {
+            tracing::info!("texture events: a movie's picture still shown is not sent again (XIAOHU_VIDEO_HELD_PICTURE)");
+        }
+        on
+    })
+}
+
+/// A picture still shown goes up again after this many statements left out: whatever the rule does not see is on the
+/// screen for a moment only, and a movie that stands still costs a sixteenth.
+const HELD_STATEMENTS: u32 = 15;
+
+/// A plane of a movie's picture: its address, the host copies there, and the address's count of events ([`Filled`]
+/// `events`) with its upload.
+struct HeldPlane<T> {
+    address: u64,
+    hosts: Vec<std::sync::Weak<T>>,
+    events: u64,
+}
+
+/// The picture of a player that went up last.
+struct HeldPicture<T> {
+    /// The movie, and the number of its picture.
+    movie: (usize, u32),
+    set: u32,
+    planes: Vec<HeldPlane<T>>,
+    /// Statements of it left out since.
+    again: u32,
+}
+
+impl<T> HeldPicture<T> {
+    /// Whether the host copies hold picture `movie` in set `set` already: the same planes in the same copies, and no
+    /// other event at their addresses since.
+    fn holds(&self, movie: (usize, u32), set: u32, now: &[HeldPlane<T>]) -> bool {
+        self.movie == movie
+            && self.set == set
+            && self.again < HELD_STATEMENTS
+            && self.planes.len() == now.len()
+            && self.planes.iter().zip(now).all(|(kept, now)| {
+                kept.address == now.address
+                    && kept.events == now.events
+                    && kept.hosts.len() == now.hosts.len()
+                    && kept.hosts.iter().zip(&now.hosts).all(|(a, b)| a.ptr_eq(b))
+            })
+    }
+}
+
+/// By player. A leaf lock.
+static HELD_PICTURES: Mutex<BTreeMap<usize, HeldPicture<crate::resource::HostTexture>>> = Mutex::new(BTreeMap::new());
+/// Statements looked at with [`held_pictures_on`], and of them those left out.
+static HELD_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The planes at `addresses` as they are now; none where one of them has no texture, a texture with no host copy or one
+/// whose contents may have been replaced by something else than an event (as in [`look_again`]).
+fn planes_now(addresses: &[u64]) -> Option<Vec<HeldPlane<crate::resource::HostTexture>>> {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    let mut planes = Vec::with_capacity(addresses.len());
+    for &address in addresses {
+        let found = crate::resource::textures_at(address);
+        if found.is_empty() {
+            return None;
+        }
+        let mut hosts = Vec::with_capacity(found.len());
+        for t in &found {
+            let host = t.host.as_ref()?;
+            if !host.fed() || host.pooled() || host.flags() & TARGET_DEPTH_UNORDERED != 0 {
+                return None;
+            }
+            hosts.push(Arc::downgrade(host));
+        }
+        let events = with_objects(|o| {
+            o.filled.get(&address).filter(|p| p.told && matches!(p.fill, Fill::Video { .. })).map(|p| p.events)
+        })?;
+        planes.push(HeldPlane { address, hosts, events });
+    }
+    Some(planes)
+}
+
+/// Whether this statement of `player` repeats the picture that went up last; else what was kept of it is let go.
+fn picture_still_held(player: usize, movie: (usize, u32), set: u32, addresses: &[u64]) -> bool {
+    HELD_COUNTS[0].fetch_add(1, Relaxed);
+    let now = planes_now(addresses);
+    let mut held = HELD_PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(now) = now
+        && let Some(kept) = held.get_mut(&player)
+        && kept.holds(movie, set, &now)
+    {
+        kept.again += 1;
+        HELD_COUNTS[1].fetch_add(1, Relaxed);
+        return true;
+    }
+    held.remove(&player);
+    false
+}
+
+/// The events so far at `addresses`.
+fn events_at(addresses: &[u64]) -> Vec<u64> {
+    with_objects(|o| addresses.iter().map(|a| o.filled.get(a).map_or(0, |p| p.events)).collect())
+}
+
+/// Keeps the picture just sent whole, `before` being [`events_at`] ahead of it: not where another writer's event came
+/// beside it.
+fn keep_picture(player: usize, movie: (usize, u32), set: u32, addresses: &[u64], before: &[u64]) {
+    let Some(planes) = planes_now(addresses) else { return };
+    if !planes.iter().zip(before).all(|(p, &before)| p.events == before + 1) {
+        return;
+    }
+    let mut held = HELD_PICTURES.lock().unwrap_or_else(|e| e.into_inner());
+    if held.len() >= MAX_VIDEO_SETS {
+        held.clear();
+    }
+    held.insert(player, HeldPicture { movie, set, planes, again: 0 });
+}
+
+/// With the frame line, while [`held_pictures_on`].
+pub(crate) fn held_pictures_line(frames: f64) {
+    if !held_pictures_on() {
+        return;
+    }
+    let [stated, left] = HELD_COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames.max(1.0));
+    if stated > 0.0 {
+        tracing::info!(
+            "movie pictures stated written per frame (XIAOHU_VIDEO_HELD_PICTURE): {stated:.2}, not sent again as still \
+             shown {left:.2}"
+        );
+    }
+}
+
 /// `XIAOHU_TEX_ARENA_ON_CARD=1` (or `VICTORY_TEX_ARENA_ON_CARD=1`, default OFF): the texture events' upload arenas lie in
 /// card memory the CPU maps, in a ring of at most [`CARD_ARENAS_MOST`], where the graphics queue copies out of them
 /// without the bus. Only on a card whose budget is 10 GB or more, and only within the budget for what may be placed
@@ -3532,7 +3667,8 @@ pub(crate) fn skip_same_line(frames: f64) {
 fn arena_on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either("XIAOHU_TEX_ARENA_ON_CARD", "VICTORY_TEX_ARENA_ON_CARD");
+        let on = xiaohu_core::switch::on_either("XIAOHU_TEX_ARENA_ON_CARD", "VICTORY_TEX_ARENA_ON_CARD")
+            || crate::roomy_card::on(crate::roomy_card::Item::TexArena);
         if on {
             tracing::info!("texture events: upload arenas in card-mapped memory (XIAOHU_TEX_ARENA_ON_CARD)");
         }
@@ -3577,6 +3713,7 @@ fn card_arena(host: &crate::host::Host) -> Option<Arena> {
     let mut ring = CARD_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     if ring.len() < CARD_ARENAS_MOST {
         ring.push((buffer, data as usize));
+        tracing::info!(arenas = ring.len(), "texture events: an upload arena of 16 MB made on the card (XIAOHU_TEX_ARENA_ON_CARD)");
     }
     Some(arena)
 }
@@ -7294,7 +7431,16 @@ fn stated(address: u64, fill: Fill, from: u32) {
 /// that has a host copy (the title's own object, and the textures placed
 /// views of its memory show); the copies go ahead of the next submission's
 /// lists ([`take_objects`]). No event is skipped as a repeat.
-pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
+///
+/// `movie`: the player's movie and the number of its picture, for
+/// `XIAOHU_VIDEO_HELD_PICTURE` ([`held_pictures_on`]).
+pub fn video_written(
+    windows: crate::streamed::Windows,
+    player: usize,
+    set: u32,
+    movie: Option<(usize, u32)>,
+    planes: &[(u32, usize)],
+) {
     let _zone = xiaohu_tracy::zone!("texture events: video planes written back");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -7302,16 +7448,31 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     if with_objects(|o| o.record_video_set(player, set)) {
         add(VIDEO_SAME_SET, 1);
     }
+    let watched = movie.filter(|_| held_pictures_on() && !planes.is_empty() && !check_on()).map(|movie| {
+        let addresses: Vec<u64> = planes.iter().map(|&(_, at)| windows.bound(at) as u64).collect();
+        (movie, addresses)
+    });
+    if let Some((movie, addresses)) = &watched
+        && picture_still_held(player, *movie, set, addresses)
+    {
+        return;
+    }
+    let before = watched.as_ref().map(|(_, addresses)| events_at(addresses));
+    let mut whole = true;
     for &(plane, at) in planes {
         let address = windows.bound(at) as u64;
-        video_plane(address, at, plane, set);
+        whole &= video_plane(address, at, plane, set);
+    }
+    if let (true, Some((movie, addresses)), Some(before)) = (whole, &watched, &before) {
+        keep_picture(player, *movie, set, addresses, before);
     }
     #[cfg(feature = "diagnostics")]
     add(VIDEO_US, began.elapsed().as_micros() as u64);
 }
 
 /// One plane of [`video_written`], at window-B `address` (window-A `at`).
-fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
+/// Whether every texture there took it.
+fn video_plane(address: u64, at: usize, plane: u32, set: u32) -> bool {
     let found = crate::resource::textures_at(address);
     if found.is_empty() {
         add(VIDEO_NO_TEXTURE, 1);
@@ -7326,11 +7487,14 @@ fn video_plane(address: u64, at: usize, plane: u32, set: u32) {
                 "texture events: a video plane written back with no texture the title fills at its address"
             );
         }
-        return;
+        return false;
     }
-    if feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0) > 0 {
+    let textures = found.len();
+    let uploaded = feed(address, found, Fill::Video { plane, set }, &VIDEO_COUNTS, 0);
+    if uploaded > 0 {
         add(VIDEO_PLANES, 1);
     }
+    uploaded == textures
 }
 
 /// Whether `resource`'s host copy gets its contents at the title's events
@@ -10722,6 +10886,27 @@ mod make_ahead_tests {
         assert!(!fill.holds(&other, &[], 3));
         let gone = super::KeptFill { hosts: vec![std::sync::Weak::new()], ..fill };
         assert!(!gone.holds(&[7; 64], &[], 3), "it went into a copy that is not there now");
+    }
+
+    #[test]
+    fn a_movies_picture_is_left_out_only_while_nothing_of_it_moved() {
+        let (y, c, other) = (std::sync::Arc::new(1u32), std::sync::Arc::new(2u32), std::sync::Arc::new(1u32));
+        let planes = |first: &std::sync::Arc<u32>, events: u64| {
+            vec![
+                super::HeldPlane { address: 0x1000, hosts: vec![std::sync::Arc::downgrade(first)], events },
+                super::HeldPlane { address: 0x9000, hosts: vec![std::sync::Arc::downgrade(&c)], events: 4 },
+            ]
+        };
+        let mut held = super::HeldPicture { movie: (0x50, 7), set: 1, planes: planes(&y, 3), again: 0 };
+        assert!(held.holds((0x50, 7), 1, &planes(&y, 3)));
+        assert!(!held.holds((0x50, 8), 1, &planes(&y, 3)), "the next picture");
+        assert!(!held.holds((0x60, 7), 1, &planes(&y, 3)), "another movie");
+        assert!(!held.holds((0x50, 7), 0, &planes(&y, 3)), "decoded again into the other set");
+        assert!(!held.holds((0x50, 7), 1, &planes(&y, 4)), "another writer's event since");
+        assert!(!held.holds((0x50, 7), 1, &planes(&other, 3)), "a host copy made since");
+        assert!(!held.holds((0x50, 7), 1, &planes(&y, 3)[..1]), "a plane fewer");
+        held.again = super::HELD_STATEMENTS;
+        assert!(!held.holds((0x50, 7), 1, &planes(&y, 3)), "sent again once in a while");
     }
 
     #[test]

@@ -4673,11 +4673,13 @@ fn reread_for_zlib_retry(request: &Request) -> Result<(Vec<u8>, bool), HRESULT> 
     match read_file_no_buffering(state, request.offset, size) {
         Ok(bytes) => Ok((bytes, true)),
         Err(direct_err) => {
-            tracing::debug!(
+            // Said, as the drive's own error may be the reason the stream was
+            // bad: the request itself fails with the stream's error only.
+            tracing::warn!(
                 offset = request.offset,
                 source_size = request.source_size,
                 hr = format_args!("{:#010x}", direct_err as u32),
-                "dstorage: unbuffered zlib retry unavailable; falling back to buffered reread"
+                "dstorage: a compressed read that failed could not be read again past the file cache; reading it again through it"
             );
             validate_file_range(state, request.offset, request.source_size)?;
             let mut bytes = Vec::new();
@@ -4691,40 +4693,124 @@ fn reread_for_zlib_retry(request: &Request) -> Result<(Vec<u8>, bool), HRESULT> 
     }
 }
 
-/// Attempts zlib recovery on a failed file-backed inflate when
-/// `XIAOHU_STREAM_FAST=1`. Runs `try_inflate` on freshly re-read bytes (first
-/// via `FILE_FLAG_NO_BUFFERING`, falling back to a fresh buffered read),
-/// leaving full RFC 1950 checksum/size/trailer validation in `try_inflate`.
-fn retry_zlib_file_inflate(
+/// Keeps the original zlib failure if the retry fails too.
+fn keep_first_inflate_error(
+    first: HRESULT,
+    retry: Result<usize, HRESULT>,
+) -> Result<usize, HRESULT> {
+    retry.map_err(|_| first)
+}
+
+/// Retries a failed zlib inflate into a private buffer, re-reading a file
+/// source past Windows' file cache first.
+///
+/// The title stops at a failed request, so a stream that does not inflate is
+/// read once more past Windows' file cache (falling back to a fresh buffered
+/// read when direct I/O is unavailable) and inflated into private memory:
+/// `out` may belong to the title, and the stream was good if another thread
+/// wrote there meanwhile. The second try has to fill `out_len`, as the title's
+/// chunks do; behind a shorter one would lie what the failed try wrote.
+#[cold]
+fn retry_zlib_inflate_into_bytes(
     request: &Request,
     file: Option<&store::FileId>,
+    source: &[u8],
+    out_len: usize,
     first_err: HRESULT,
-    mut try_inflate: impl FnMut(&[u8]) -> Result<usize, HRESULT>,
-) -> Result<usize, HRESULT> {
-    if !stream_fast_enabled() || request.options & MEMORY_SOURCE != 0 || first_err != INVALID_DATA {
+) -> Result<Vec<u8>, HRESULT> {
+    let is_file = request.options & MEMORY_SOURCE == 0;
+    let (again, direct_io) = if is_file && !source.is_empty() {
+        match reread_for_zlib_retry(request) {
+            Ok((fresh, direct)) => (Some(fresh), direct),
+            Err(hr) => {
+                tracing::warn!(
+                    offset = request.offset,
+                    source_size = request.source_size,
+                    hr = format_args!("{:#010x}", hr as u32),
+                    file = ?file.map(|f| file_name(f.path())),
+                    "dstorage: a compressed read that failed could not be read again; check the drive"
+                );
+                (None, false)
+            }
+        }
+    } else {
+        (None, false)
+    };
+    let mut beside = Vec::new();
+    if beside.try_reserve_exact(out_len).is_err() {
+        if stream_fast_enabled() && is_file {
+            xiaohu_gpu::note_stream_fast_zlib_direct_retry(false);
+        }
         return Err(first_err);
     }
-    let Ok((fresh, direct_io)) = reread_for_zlib_retry(request) else {
-        xiaohu_gpu::note_stream_fast_zlib_direct_retry(false);
-        return Err(first_err);
-    };
-    match try_inflate(&fresh) {
-        Ok(n) => {
-            xiaohu_gpu::note_stream_fast_zlib_direct_retry(true);
+    beside.resize(out_len, 0);
+    let retry_source = again.as_deref().unwrap_or(source);
+    match keep_first_inflate_error(first_err, inflate(retry_source, &mut beside)) {
+        Ok(n) if n == out_len => {
+            if stream_fast_enabled() && again.is_some() {
+                xiaohu_gpu::note_stream_fast_zlib_direct_retry(true);
+            }
             tracing::warn!(
                 offset = request.offset,
                 source_size = request.source_size,
                 destination_size = request.destination_size,
                 direct_io,
+                bytes_changed = again.as_deref().is_some_and(|fresh| fresh != source),
                 file = ?file.map(|f| file_name(f.path())),
-                "dstorage: recovered failed zlib read via unbuffered/fresh retry"
+                "dstorage: a compressed read that failed was good at the second try; if this repeats, check the PC's memory and drive"
             );
-            Ok(n)
+            Ok(beside)
         }
-        Err(err) => {
-            xiaohu_gpu::note_stream_fast_zlib_direct_retry(false);
-            Err(err)
+        Ok(_) | Err(_) => {
+            if stream_fast_enabled() && is_file {
+                xiaohu_gpu::note_stream_fast_zlib_direct_retry(false);
+            }
+            Err(first_err)
         }
+    }
+}
+
+/// [`inflate`] of `source` for `request`, with a second try past Windows' file
+/// cache into a private buffer before failing.
+fn inflate_source(
+    request: &Request,
+    file: Option<&store::FileId>,
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<usize, HRESULT> {
+    let hr = match inflate(source, out) {
+        Ok(n) => return Ok(n),
+        Err(hr) => hr,
+    };
+    match retry_zlib_inflate_into_bytes(request, file, source, out.len(), hr) {
+        Ok(beside) => {
+            out.copy_from_slice(&beside);
+            Ok(beside.len())
+        }
+        Err(hr) => Err(fail(request, file, hr, "zlib")),
+    }
+}
+
+/// [`inflate_uninit`] of `source` for `request`, with the same second-try
+/// recovery as [`inflate_source`].
+fn inflate_source_uninit(
+    request: &Request,
+    file: Option<&store::FileId>,
+    source: &[u8],
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<usize, HRESULT> {
+    let hr = match inflate_uninit(source, out) {
+        Ok(n) => return Ok(n),
+        Err(hr) => hr,
+    };
+    match retry_zlib_inflate_into_bytes(request, file, source, out.len(), hr) {
+        Ok(beside) => {
+            for (dst, &byte) in out.iter_mut().zip(&beside) {
+                dst.write(byte);
+            }
+            Ok(beside.len())
+        }
+        Err(hr) => Err(fail(request, file, hr, "zlib")),
     }
 }
 
@@ -4744,27 +4830,20 @@ fn unpacked_source(
             if inflate_fast_enabled() {
                 let mut packed = ScratchBuf::take_uninit(ScratchSlot::Packed, needed)
                     .map_err(|_| fail(request, file, E_OUTOFMEMORY, "allocating packed scratch"))?;
-                let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
-                    .or_else(|hr| {
-                        retry_zlib_file_inflate(request, file, hr, |fresh| {
-                            inflate_uninit(fresh, packed.spare_capacity_mut(needed))
-                        })
-                    })
-                    .map_err(|hr| fail(request, file, hr, "zlib"))?;
-                // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
+                let n = inflate_source_uninit(
+                    request,
+                    file,
+                    &source,
+                    packed.spare_capacity_mut(needed),
+                )?;
+                // SAFETY: `inflate_source_uninit` wrote exactly `n <= needed` initialized bytes.
                 unsafe { packed.assume_init(n) };
                 drop(source);
                 return Ok(SourceBytes::Scratch(packed));
             }
             let mut packed = ScratchBuf::take(ScratchSlot::Packed, needed)
                 .map_err(|_| fail(request, file, E_OUTOFMEMORY, "allocating packed scratch"))?;
-            let n = inflate(&source, packed.as_mut_slice())
-                .or_else(|hr| {
-                    retry_zlib_file_inflate(request, file, hr, |fresh| {
-                        inflate(fresh, packed.as_mut_slice())
-                    })
-                })
-                .map_err(|hr| fail(request, file, hr, "zlib"))?;
+            let n = inflate_source(request, file, &source, packed.as_mut_slice())?;
             packed.truncate(n);
             drop(source);
             return Ok(SourceBytes::Scratch(packed));
@@ -4772,23 +4851,20 @@ fn unpacked_source(
         if inflate_fast_enabled() {
             let mut packed = buffer_pool::PooledBuf::try_take_uninit(needed)
                 .map_err(|hr| fail(request, file, hr, "allocating packed scratch"))?;
-            let n = inflate_uninit(&source, packed.spare_capacity_mut(needed))
-                .or_else(|hr| {
-                    retry_zlib_file_inflate(request, file, hr, |fresh| {
-                        inflate_uninit(fresh, packed.spare_capacity_mut(needed))
-                    })
-                })
-                .map_err(|hr| fail(request, file, hr, "zlib"))?;
-            // SAFETY: `inflate_uninit` wrote exactly `n <= needed` initialized bytes.
+            let n = inflate_source_uninit(
+                request,
+                file,
+                &source,
+                packed.spare_capacity_mut(needed),
+            )?;
+            // SAFETY: `inflate_source_uninit` wrote exactly `n <= needed` initialized bytes.
             unsafe { packed.assume_init(n) };
             drop(source);
             return Ok(SourceBytes::Pooled(packed));
         }
         let mut packed = buffer_pool::PooledBuf::try_take(needed)
             .map_err(|hr| fail(request, file, hr, "allocating packed scratch"))?;
-        let n = inflate(&source, &mut packed)
-            .or_else(|hr| retry_zlib_file_inflate(request, file, hr, |fresh| inflate(fresh, &mut packed)))
-            .map_err(|hr| fail(request, file, hr, "zlib"))?;
+        let n = inflate_source(request, file, &source, &mut packed)?;
         packed.truncate(n);
         drop(source);
         return Ok(SourceBytes::Pooled(packed));
@@ -4846,9 +4922,7 @@ fn unpack(
                 .map(|()| out.len())
                 .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string()))
         }
-        None => inflate(source, out)
-            .or_else(|hr| retry_zlib_file_inflate(request, file, hr, |fresh| inflate(fresh, out)))
-            .map_err(|hr| fail(request, file, hr, "zlib")),
+        None => inflate_source(request, file, source, out),
     }
 }
 
@@ -8775,6 +8849,117 @@ mod failure_tests {
     }
 
     #[test]
+    fn a_failed_retry_keeps_the_first_zlib_error() {
+        assert_eq!(
+            keep_first_inflate_error(E_OUTOFMEMORY, Err(INVALID_DATA)),
+            Err(E_OUTOFMEMORY)
+        );
+        assert_eq!(keep_first_inflate_error(E_OUTOFMEMORY, Ok(12)), Ok(12));
+    }
+
+    /// A source spoiled on its way in is read from the file again and inflates
+    /// even in the default configuration (`XIAOHU_STREAM_FAST` off).
+    /// The stream crosses a sector's end, and ends the file.
+    #[test]
+    fn a_spoiled_read_is_read_again_from_the_file() {
+        const OFFSET: usize = 4096 * 3 - 7;
+        let _off = queue_tests::with_stream_fast(false);
+        let mut content = vec![0xEE; OFFSET];
+        content.extend_from_slice(HELLO);
+        let (file, at) = file_at(&content, "world.rpf");
+        // SAFETY: valid test `File`.
+        let state = &unsafe { &*file.cast::<Instance<File>>() }.state;
+        let hello = b"hello world ".repeat(20);
+        let mut out = vec![0u8; hello.len()];
+        let r = read_request(
+            file.cast_const(),
+            ZLIB,
+            OFFSET as u64,
+            HELLO.len() as u32,
+            out.as_mut_ptr().cast(),
+            hello.len() as u32,
+        );
+        assert_eq!(
+            read_file_no_buffering(state, OFFSET as u64, HELLO.len())
+                .ok()
+                .as_deref(),
+            Some(HELLO)
+        );
+        assert_eq!(
+            read_file_no_buffering(state, OFFSET as u64, HELLO.len() + 1),
+            Err(END_OF_FILE),
+            "past the file's end"
+        );
+        let mut spoiled = HELLO.to_vec();
+        spoiled[9] ^= 0x10;
+        let mut into = vec![0u8; hello.len()];
+        let lines = Lines::default();
+        let result = tracing::subscriber::with_default(lines.clone(), || {
+            inflate_source(&r, file_id(&r), &spoiled, &mut into)
+        });
+        assert_eq!(result, Ok(hello.len()));
+        assert_eq!(into, hello);
+        assert_eq!(lines.events().len(), 1);
+        assert_eq!(lines.field(0, "bytes_changed").as_deref(), Some("true"));
+        // The same for the stage before BCPack, into memory not written yet.
+        let mut packed: Vec<u8> = Vec::with_capacity(hello.len());
+        let n = inflate_source_uninit(
+            &r,
+            file_id(&r),
+            &spoiled,
+            &mut packed.spare_capacity_mut()[..hello.len()],
+        );
+        assert_eq!(n, Ok(hello.len()));
+        // SAFETY: `n` bytes were written.
+        unsafe { packed.set_len(hello.len()) };
+        assert_eq!(packed, hello);
+        // Good again but short of the buffer: the failed try may have written past its end.
+        let mut longer = vec![0xAA; hello.len() + 16];
+        assert_eq!(
+            inflate_source(&r, file_id(&r), HELLO, &mut longer),
+            Ok(hello.len()),
+            "short at the first try"
+        );
+        assert_eq!(longer[hello.len()..], [0xAA; 16]);
+        assert_eq!(
+            inflate_source(&r, file_id(&r), &spoiled, &mut longer),
+            Err(INVALID_DATA)
+        );
+        // A second read the file refuses is said with its own error, and the
+        // request still fails with the stream's.
+        let lines = Lines::default();
+        let past = Request {
+            offset: OFFSET as u64 + 1,
+            ..r
+        };
+        let result = tracing::subscriber::with_default(lines.clone(), || {
+            inflate_source(&past, file_id(&past), &spoiled, &mut into)
+        });
+        assert_eq!(result, Err(INVALID_DATA));
+        let refused = format!("{:#010x}", END_OF_FILE as u32);
+        let events = lines.events();
+        assert_eq!(events.len(), 3, "both reads and the request: {events:?}");
+        assert_eq!(lines.field(0, "hr"), Some(refused.clone()));
+        assert_eq!(lines.field(1, "hr"), Some(refused));
+        assert_eq!(
+            lines.field(2, "hr"),
+            Some(format!("{:#010x}", INVALID_DATA as u32))
+        );
+        // Memory has no file to read again: it fails as before.
+        let memory = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source: spoiled.as_ptr().cast(),
+            ..r
+        };
+        assert_eq!(
+            inflate_source(&memory, None, &spoiled, &mut into),
+            Err(INVALID_DATA)
+        );
+        release::<File>(file.cast());
+        let _ = std::fs::remove_file(at);
+    }
+
+    #[test]
     fn a_failed_inflate_names_the_file_and_its_size_without_directories() {
         let (file, at) = file_at(&[0u8; 4096], r"C:\Users\alice\games\anim.rpf");
         let mut out = [0u8; 64];
@@ -9096,7 +9281,7 @@ mod failure_tests {
         );
 
         // Simulate a corrupted initial buffered read passed into `unpack` (zlib
-        // single-stage): `retry_zlib_file_inflate` must re-read via
+        // single-stage): `retry_zlib_inflate_into_bytes` must re-read via
         // `FILE_FLAG_NO_BUFFERING` and inflate cleanly to `plain`.
         let mut bad_source = compressed.clone();
         let mid = bad_source.len() / 2;
@@ -9115,14 +9300,15 @@ mod failure_tests {
         assert_eq!(n, plain.len());
         assert_eq!(out, plain);
 
-        // With `XIAOHU_STREAM_FAST` off, the same corrupted buffer fails closed.
+        // With `XIAOHU_STREAM_FAST` off (the default), the unbuffered retry
+        // still recovers a corrupted buffered read from disk.
         {
             let _off = queue_tests::with_stream_fast(false);
             let mut out_off = vec![0u8; plain.len()];
-            assert_eq!(
-                unpack(&req, 0, None, None, None, &bad_source, &mut out_off, None),
-                Err(INVALID_DATA)
-            );
+            let n_off = unpack(&req, 0, None, None, None, &bad_source, &mut out_off, None)
+                .expect("zlib retry recovers even when XIAOHU_STREAM_FAST is off");
+            assert_eq!(n_off, plain.len());
+            assert_eq!(out_off, plain);
         }
 
         // Genuinely corrupt bytes on disk still fail with INVALID_DATA even with retry on.

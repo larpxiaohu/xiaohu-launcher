@@ -109,6 +109,7 @@ pub(crate) fn rt_fast_trace() -> bool {
 #[inline]
 pub(crate) fn rt_tlas_fast_build() -> bool {
     RT_TLAS_FAST_BUILD.get().copied().unwrap_or(false)
+        || crate::roomy_card::on(crate::roomy_card::Item::RtTopFastBuild)
 }
 
 /// Cumulative counters for `XIAOHU_RT_TLAS_FAST_BUILD` (relaxed; zero writes when off).

@@ -1296,7 +1296,8 @@ static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
     [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
 static FIRST_BIND_SERIALIZED: AtomicU64 = AtomicU64::new(0);
 static FIRST_BIND_CONTENDED: AtomicU64 = AtomicU64::new(0);
-/// True while the background `XIAOHU_ENTRY_BINDS` thread is active so its
+/// True while the background thread of `XIAOHU_ENTRY_BINDS` and
+/// `XIAOHU_ENTRY_BINDS_COMPUTE` is active so its
 /// dummy first `SetPipelineState` calls cannot race a title recording thread
 /// on the same PSO, without leaving first-bind locking on during steady play.
 static ENTRY_BINDS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1361,7 +1362,10 @@ fn first_bind_lock_enabled() -> bool {
 fn bind_lock_mode() -> BindLockMode {
     static MODE: OnceLock<BindLockMode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        bind_lock_mode_of(first_bind_lock_enabled(), crate::perf_flags::entry_binds())
+        bind_lock_mode_of(
+            first_bind_lock_enabled(),
+            crate::perf_flags::entry_binds() || crate::perf_flags::entry_binds_compute(),
+        )
     })
 }
 
@@ -1527,7 +1531,8 @@ pub(crate) struct HostPipeline {
     /// mark only when `XIAOHU_CARD_TIMES=full`.
     pub(crate) card_program: std::sync::OnceLock<Option<crate::cardzones::ProgramTag>>,
     /// Telemetry: true for mesh pipelines made by a background worker during play
-    /// until their first real `SetPipelineState` on a recording thread.
+    /// until their first real `SetPipelineState` on a recording thread. With
+    /// `XIAOHU_HITCH_EXPLAIN` for pipelines of every kind, whenever made.
     pub(crate) first_mesh_bind_pending: std::sync::atomic::AtomicBool,
     /// Telemetry: true for mesh pipelines made by a background worker during play
     /// until their first real mesh dispatch (`DispatchMesh` / indirect mesh) on a
@@ -1538,6 +1543,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute_spec: Option<Arc<super::spec::ComputeSpec>>,
     /// 1-based ID in `crate::devloss` for lock-free last-16 bind tracking.
     pub(crate) bind_id: u32,
+    /// When it was made and how often bound, for the hitch explainer.
+    pub(crate) watch: crate::bind_watch::Mark,
 }
 
 fn register_devloss_pipeline(stages: &[Stage], compute: bool, mesh: bool) -> u32 {
@@ -1667,6 +1674,7 @@ impl HostPipeline {
             first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
             compute_spec: None,
             bind_id,
+            watch: crate::bind_watch::Mark::new(),
         }
     }
 }
@@ -2885,6 +2893,7 @@ impl HostPipeline {
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                     compute_spec,
                     bind_id,
+                    watch: crate::bind_watch::Mark::new(),
                 }),
                 true,
                 None,
@@ -3011,6 +3020,7 @@ impl HostPipeline {
                     first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                     compute_spec: None,
                     bind_id,
+                    watch: crate::bind_watch::Mark::new(),
                 }),
                 true,
                 None,
@@ -3237,6 +3247,7 @@ impl HostPipeline {
                 first_mesh_draw_pending: std::sync::atomic::AtomicBool::new(false),
                 compute_spec: None,
                 bind_id,
+                watch: crate::bind_watch::Mark::new(),
                 state_info: Some(StateSummary {
                     depth: g.depth,
                     rasterizer: g.rasterizer,

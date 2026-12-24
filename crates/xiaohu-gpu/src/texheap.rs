@@ -73,7 +73,8 @@ unsafe extern "C" {
     fn xiaohu_d3d12ma_set_keep_empty(heaps: *mut c_void, keep: i32);
     fn xiaohu_d3d12ma_set_fit(heaps: *mut c_void, fit: i32);
     fn xiaohu_d3d12ma_pregrow(heaps: *mut c_void, pool_index: i32, grew: *mut i32) -> HRESULT;
-    fn xiaohu_d3d12ma_demote_cold_heaps(heaps: *mut c_void, cold_ms: u64, out: *mut *mut c_void, cap: u32) -> u32;
+    fn xiaohu_d3d12ma_tracked(heaps: *mut c_void, rows: *mut [u64; 3], cap: u32) -> u32;
+    fn xiaohu_d3d12ma_mark(heaps: *mut c_void, heap: u64, most_live: u64, cold_ms: u64, raise: i32) -> i32;
     fn xiaohu_d3d12ma_restore_demoted_heaps(heaps: *mut c_void, out: *mut *mut c_void, cap: u32) -> u32;
     fn xiaohu_d3d12ma_location(texture: *mut c_void, heap: *mut u64, bytes: *mut u64) -> *mut c_void;
     fn xiaohu_d3d12ma_leaving(piece: *mut c_void) -> i32;
@@ -817,33 +818,90 @@ pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
     ])
 }
 
-/// Demotes up to `max_heaps` cold non-target streamed-texture D3D12MA heaps
-/// (idle for at least `cold_ms`) to WDDM `Priority::Low` so VidMm trims cold
-/// streamed textures before render targets, depth, or card buffer heaps.
-/// Never touches target pools (`pools[1]`).
-pub(crate) fn demote_cold_heaps(device: &ID3D12Device, cold_ms: u64, max_heaps: usize) -> usize {
-    let Some(allocator) = ALLOCATOR.get() else {
-        return 0;
+/// A heap of streamed textures: its name, the textures alive in it, and
+/// whether it is at low priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tracked {
+    heap: u64,
+    live: u64,
+    demoted: bool,
+}
+
+/// Of `heaps`, those with nothing in them but kept textures no handle of the
+/// title's shows (`unused`: how many by heap), to put at low priority, and
+/// those at low priority in which something is shown again, to raise. A
+/// texture that is not known to be unused counts as shown: one of another
+/// kind, one just made, one dropped that the card is not done with.
+fn cold_and_shown(
+    heaps: &[Tracked],
+    unused: &std::collections::HashMap<u64, u64>,
+) -> (Vec<Tracked>, Vec<Tracked>) {
+    let all_unused = |h: &&Tracked| h.live > 0 && unused.get(&h.heap).is_some_and(|&n| n >= h.live);
+    (
+        heaps.iter().filter(|h| !h.demoted && all_unused(h)).copied().collect(),
+        heaps.iter().filter(|h| h.demoted && !all_unused(h)).copied().collect(),
+    )
+}
+
+/// Puts up to `max_heaps` heaps of streamed textures at WDDM `Priority::Low`
+/// that hold kept textures only, none shown and none placed for `cold_ms`
+/// (`None`: no new one), so that Windows moves those out first; and raises
+/// again those in which a texture is shown since ([`cold_and_shown`]). Never
+/// touches the targets' heaps. How many were lowered and raised.
+///
+/// The heaps are read before the unused textures: a texture placed in between
+/// is seen by [`xiaohu_d3d12ma_mark`], which asks for `cold_ms` again. That one
+/// sets the priority too, under its lock and at once: queued
+/// (`XIAOHU_ASYNC_PAGING`) it could come after a raise it was meant to precede.
+pub(crate) fn review_cold_heaps(cold_ms: Option<u64>, max_heaps: usize) -> (usize, usize) {
+    let Some(allocator) = ALLOCATOR.get().filter(|_| crate::residency::enabled()) else {
+        return (0, 0);
     };
-    let cap = max_heaps.min(64);
-    if cap == 0 {
-        return 0;
+    let mut rows = vec![[0u64; 3]; 512];
+    // SAFETY: `allocator.raw` is live for the process; `rows` has that many rows.
+    let count = unsafe { xiaohu_d3d12ma_tracked(allocator.raw, rows.as_mut_ptr(), rows.len() as u32) } as usize;
+    rows.truncate(count);
+    let heaps: Vec<Tracked> =
+        rows.iter().map(|&[heap, live, demoted]| Tracked { heap, live, demoted: demoted != 0 }).collect();
+    if cold_ms.is_none() && heaps.iter().all(|h| !h.demoted) {
+        return (0, 0);
     }
-    let mut raw = [std::ptr::null_mut::<c_void>(); 64];
-    // SAFETY: `allocator.raw` is live for the process; `raw` has length >= `cap`.
-    let count = unsafe {
-        xiaohu_d3d12ma_demote_cold_heaps(allocator.raw, cold_ms, raw.as_mut_ptr(), cap as u32)
-    } as usize;
-    let mut demoted = 0usize;
-    for ptr in raw.into_iter().take(count.min(cap)) {
-        if !ptr.is_null() {
-            // SAFETY: `xiaohu_d3d12ma_demote_cold_heaps` AddRef'd each returned `ID3D12Heap*`.
-            let heap = unsafe { ID3D12Heap::from_raw(ptr) };
-            crate::residency::set_heap(device, &heap, crate::residency::Priority::Low);
-            demoted += 1;
-        }
+    let (cold, shown) = cold_and_shown(&heaps, &crate::mips::kept_by_heap());
+    let mark = |h: &Tracked, cold_ms: u64, raise: bool| {
+        // SAFETY: as above; the heap is a name, looked up under the shim's lock.
+        unsafe { xiaohu_d3d12ma_mark(allocator.raw, h.heap, h.live, cold_ms, i32::from(raise)) != 0 }
+    };
+    let raised = shown.iter().filter(|h| mark(h, 0, true)).count();
+    let lowered = cold_ms.map_or(0, |ms| cold.iter().filter(|h| mark(h, ms, false)).take(max_heaps).count());
+    (lowered, raised)
+}
+
+#[cfg(test)]
+mod cold_heaps_tests {
+    use super::{Tracked, cold_and_shown};
+
+    const fn heap(heap: u64, live: u64, demoted: bool) -> Tracked {
+        Tracked { heap, live, demoted }
     }
-    demoted
+
+    #[test]
+    fn a_heap_with_one_texture_shown_is_left_alone() {
+        let heaps = [heap(1, 3, false), heap(2, 3, false), heap(3, 5, false), heap(4, 0, false)];
+        // Heap 1: all three unused. Heap 2: one of three is shown. Heap 3: none known.
+        let unused = [(1, 3), (2, 2)].into();
+        let (cold, shown) = cold_and_shown(&heaps, &unused);
+        assert_eq!(cold, vec![heap(1, 3, false)]);
+        assert!(shown.is_empty());
+    }
+
+    #[test]
+    fn a_low_heap_is_raised_once_something_in_it_is_shown_again() {
+        let heaps = [heap(1, 3, true), heap(2, 3, true), heap(3, 1, true)];
+        let unused = [(1, 3), (2, 2)].into();
+        let (cold, shown) = cold_and_shown(&heaps, &unused);
+        assert!(cold.is_empty(), "it is low already");
+        assert_eq!(shown, vec![heap(2, 3, true), heap(3, 1, true)]);
+    }
 }
 
 /// Restores previously demoted non-target streamed-texture D3D12MA heaps back
@@ -1792,6 +1850,11 @@ mod spare_tests {
     }
 
     fn device_and_allocator() -> (ID3D12Device, *mut c_void) {
+        device_and_allocator_that(false)
+    }
+
+    /// With `tracks`, as the video memory governor has the allocator made.
+    fn device_and_allocator_that(tracks: bool) -> (ID3D12Device, *mut c_void) {
         // SAFETY: plain creation on the default adapter, and the allocator
         // over that device and its adapter; the out pointers are ours and
         // outlive the calls.
@@ -1810,7 +1873,7 @@ mod spare_tests {
                 adapter.as_raw(),
                 TEST_BLOCK,
                 0,
-                0,
+                i32::from(tracks),
                 &mut allocator,
             )
             .ok()
@@ -1818,6 +1881,37 @@ mod spare_tests {
             xiaohu_d3d12ma_set_keep_empty(allocator, 1);
             (device, allocator)
         }
+    }
+
+    /// The heap outlives its last texture and its mark. (That it is at normal
+    /// priority again cannot be asked of the host: read in the shim.)
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn a_demoted_heap_that_empties_is_kept_and_starts_unmarked() {
+        let (device, allocator) = device_and_allocator_that(true);
+        let desc = texture_of_four_megabytes(D3D12_RESOURCE_FLAG_NONE);
+        let tracked = || {
+            let mut rows = [[0u64; 3]; 4];
+            // SAFETY: the allocator is live; four rows are ours.
+            let count = unsafe { xiaohu_d3d12ma_tracked(allocator, rows.as_mut_ptr(), 4) };
+            (count, rows[0])
+        };
+        // SAFETY: the allocator is live over `device`.
+        let first = unsafe { place_texture(allocator, &device, &desc) };
+        let (count, [heap, live, demoted]) = tracked();
+        assert_eq!((count, live, demoted), (1, 1, 0));
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(xiaohu_d3d12ma_mark(allocator, heap, 0, 0, 0), 0, "one more texture than was found unused");
+            assert_eq!(xiaohu_d3d12ma_mark(allocator, heap, 1, 0, 0), 1);
+        }
+        assert_eq!(tracked(), (1, [heap, 1, 1]));
+        drop(first);
+        assert_eq!(tracked().0, 0);
+        assert_eq!(heaps_and_empty(allocator), [1, 1], "the empty heap is kept");
+        // SAFETY: as above.
+        let _second = unsafe { place_texture(allocator, &device, &desc) };
+        assert_eq!(tracked(), (1, [heap, 1, 0]), "the same heap, and nothing would raise it from now on");
     }
 
     #[test]

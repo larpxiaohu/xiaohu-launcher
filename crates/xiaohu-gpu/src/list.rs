@@ -4131,10 +4131,12 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::texture::host_written(dst);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+            let behind = crate::poolsrv::there(list, &from_copy, crate::poolsrv::whole(&from_copy), None);
             // SAFETY: an open list and live textures of identical layout.
             crate::barriers::drop_covered::work(list);
             crate::barriers::dirty_stages::mark_copy(list);
             unsafe { list.list.CopyResource(to, from) };
+            crate::poolsrv::back(list, &behind);
             return;
         }
         // Host copies with differing mip bases (held levels / loaded handles):
@@ -4956,6 +4958,8 @@ pub(super) fn copy_texture_region_snapshot(
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     let mut same_host_legacy_src: Option<u32> = None;
+    // What takes a source of `crate::poolsrv`'s back behind the copy.
+    let mut behind = Vec::new();
     if src.kind == FOOTPRINT {
         let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
             return;
@@ -4978,14 +4982,23 @@ pub(super) fn copy_texture_region_snapshot(
             };
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
-            if let Some(captured) = snapshot.filter(|s| s.len() == bytes as usize) {
-                // SAFETY: `staging` is a live upload allocation of `bytes` bytes
-                // owned by `list`, disjoint from the recording-thread snapshot.
-                unsafe { std::ptr::copy_nonoverlapping(captured.as_ptr(), staging, captured.len()) };
-            } else if crate::hairtables::should_snapshot(dst.kind == FOOTPRINT, dst.resource as usize) {
-                list.fill_now(staging, data, bytes as usize);
-            } else {
-                list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
+            let snapshot = snapshot.filter(|s| s.len() == bytes as usize);
+            let how = crate::hairtables::fill(
+                snapshot.is_some(),
+                || crate::hairtables::should_snapshot(dst.kind == FOOTPRINT, dst.resource as usize),
+                || {
+                    list.has_deferred_write_to(data as u64, bytes)
+                        || crate::host::flights_write(data as usize, (data as usize).saturating_add(bytes as usize))
+                },
+            );
+            match (how, snapshot) {
+                (crate::hairtables::Fill::Snapshot, Some(captured)) => {
+                    // SAFETY: `staging` is a live upload allocation of `bytes` bytes
+                    // owned by `list`, disjoint from the recording-thread snapshot.
+                    unsafe { std::ptr::copy_nonoverlapping(captured.as_ptr(), staging, captured.len()) };
+                }
+                (crate::hairtables::Fill::Now, _) => list.fill_now(staging, data, bytes as usize),
+                _ => list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint),
             }
             (buffer, 0)
         };
@@ -5104,6 +5117,7 @@ pub(super) fn copy_texture_region_snapshot(
             uses(list, src.resource, COPY_SOURCE);
             uses(list, dst.resource, COPY_DEST);
         }
+        behind = crate::poolsrv::there(list, &src_copy, src_host_sub..src_host_sub + 1, None);
         _src_copy = src_copy;
     }
     crate::texture::host_written(dst.resource);
@@ -5173,6 +5187,7 @@ pub(super) fn copy_texture_region_snapshot(
             host_box,
         )
     };
+    crate::poolsrv::back(list, &behind);
     finish_upload.finish(list);
 }
 
@@ -5495,7 +5510,21 @@ pub(crate) fn copy_into_block(
     // transitioned by `uses` via `own_use`.
     let mut held_layout = None;
     let bracket = if copy.rest().is_none() {
-        let layout = list.layout_of_now(&copy, subresource);
+        // A texture `crate::poolsrv` takes: the layout this list says, else
+        // the submitted one where that is one it is read in. Any other (as it
+        // was made, given up, a target's) means that a list not submitted yet
+        // has it: no copy, as a barrier from a wrong layout must not be made.
+        let layout = if copy.srv_exact() {
+            use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_UNDEFINED};
+            match list.own_layout_of(&copy, subresource) {
+                Some(own) => Some(own).filter(|&l| l != LAYOUT_UNDEFINED),
+                None => copy
+                    .layout_of(subresource)
+                    .filter(|&l| l == LAYOUT_COPY_SOURCE || l == LAYOUT_DIRECT_SHADER_RESOURCE),
+            }
+        } else {
+            list.layout_of_now(&copy, subresource)
+        };
         match copy_bracket(layout) {
             CopyBracket::Invalid => return false,
             CopyBracket::Unbracketed => {
@@ -5503,6 +5532,10 @@ pub(crate) fn copy_into_block(
                 None
             }
             CopyBracket::Around(l) => {
+                if copy.srv_exact() {
+                    // Another host queue may read it meanwhile.
+                    list.note_bracket(&copy);
+                }
                 Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
             }
         }

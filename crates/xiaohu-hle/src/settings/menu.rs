@@ -235,6 +235,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("exposure"),
     Page0Item::Opt("texture_detail"),
     Page0Item::Opt("aniso_16"),
+    Page0Item::Extra("graphics_preset"),
     Page0Item::Extra("performance_preset"),
     Page0Item::Action(Action::RestoreLegacyPreset),
     Page0Item::Section("menu.section.framegen"),
@@ -242,10 +243,15 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("mfg_unlocker"),
     Page0Item::Opt("frame_generator"),
     Page0Item::Extra("even_frames"),
+    Page0Item::Extra("fg_by_load"),
     Page0Item::Opt("reflex"),
     Page0Item::Opt("antilag2"),
     Page0Item::Opt("frame_warp"),
     Page0Item::Opt("frame_rate"),
+    Page0Item::Extra("steady_fps"),
+    Page0Item::Extra("fast_detail"),
+    Page0Item::Extra("road_ahead"),
+    Page0Item::Extra("console_pace"),
     Page0Item::Extra("skip_intro"),
     Page0Item::Extra("load_tip"),
     Page0Item::Section("menu.section.display"),
@@ -2763,7 +2769,8 @@ fn extra_icon(key: &str) -> MenuIcon {
         "dlss_preset" => MenuIcon::Cube,
         "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
-        "even_frames" => MenuIcon::Wave,
+        "even_frames" | "fg_by_load" => MenuIcon::Wave,
+        "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" => MenuIcon::Bolt,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
         "display_mode" => MenuIcon::Fullscreen,
@@ -3816,7 +3823,12 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                     let ray_tracing = xiaohu_gpu::hwrt_policy::decision().enabled;
                     let about = extra_about(ex.def);
                     let generated = xiaohu_gpu::dlssfg::generated_each();
-                    match idle_note(ex.def.key, ray_tracing, frame_generation, generated) {
+                    let idle = if ex.def.key == "fg_by_load" {
+                        (!xiaohu_gpu::dlssfg::auto_possible()).then_some("status.fg_by_load_idle")
+                    } else {
+                        idle_note(ex.def.key, ray_tracing, frame_generation, generated)
+                    };
+                    match idle {
                         Some(note) => (format!("{about} {}", xiaohu_core::i18n::text(note)), false),
                         None => (about.to_owned(), false),
                     }

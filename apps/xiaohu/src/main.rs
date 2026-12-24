@@ -28,6 +28,7 @@ mod agility;
 mod amd_try;
 mod census;
 mod copyback;
+mod face_net;
 mod fgtools;
 mod header;
 mod heap_events;
@@ -55,7 +56,9 @@ mod p1_ops;
 mod pieces;
 mod preload;
 mod process_priority;
+mod puddle_map;
 mod record_room;
+mod road_ahead;
 mod run;
 mod save_import;
 mod shader;
@@ -65,6 +68,7 @@ mod sunshadow;
 #[cfg(windows)]
 mod tdr_cmd;
 mod translate;
+mod water_rest;
 mod ziplogs;
 
 use std::collections::{BTreeMap, BTreeSet};

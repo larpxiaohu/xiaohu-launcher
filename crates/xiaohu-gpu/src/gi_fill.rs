@@ -596,7 +596,8 @@ static QUICK_DESPECKLE_PASS: OnceLock<Option<Pass>> = OnceLock::new();
 pub(crate) fn quick() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST");
+        let on = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST")
+            || crate::roomy_card::on(crate::roomy_card::Item::GiFill);
         tracing::info!(on, "GI fill and speck removal with less work, the same picture (XIAOHU_GI_FILL_FAST)");
         on
     })

@@ -552,6 +552,41 @@ pub(crate) unsafe fn player_on_foot_at(base: usize) -> Option<[f64; 3]> {
     }
 }
 
+/// Whether the image is the build this file's addresses are for.
+pub(crate) fn knows_build(blake3_hex: &str) -> bool {
+    blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1)
+}
+
+/// What the title's frame says of the player (`xiaohu_gpu::moment`): in a
+/// vehicle the vehicle's place, else the player's own.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn moment_input(base: usize) -> xiaohu_gpu::moment::Input {
+    use xiaohu_gpu::moment::{Input, Ride};
+    if !in_play(base) {
+        return Input::default();
+    }
+    // SAFETY: the 1.0.2.1 image's local player and vehicle, each checked before
+    // it is read through; the place as in `player_on_foot_at`.
+    unsafe {
+        let cinematic = cinematic_camera_active_in(base).0;
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return Input::default();
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let vehicle = vehicle_ped_is_in(base, player, handle);
+        let ride = vehicle.map_or(Ride::Foot, |veh| Ride::Vehicle {
+            drives: is_driver_of(base, veh, player),
+            aircraft: classify_driver_seat(vehicle_model_type(veh)) == Seat::AircraftPilot,
+        });
+        let entity = vehicle.unwrap_or(player);
+        let place = unpack_place(((entity + ENTITY_PLACE_OFF) as *const [f32; 4]).read_unaligned());
+        Input { playing: true, cinematic, ride, place }
+    }
+}
+
 /// Where the local player sits: none on foot, out of play, or when inactive.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);

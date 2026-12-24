@@ -462,6 +462,13 @@ impl Shader {
         &self.container
     }
 
+    /// Where the program names the first views it picks by index, if that is
+    /// known. Reads the name anew: the caller keeps the answer.
+    pub(crate) fn own_views(&self) -> Option<(crate::cullfirst::IndexUser, crate::cullfirst::OwnViews)> {
+        let name = crate::cullfirst::program_name(&self.container)?;
+        Some((crate::cullfirst::index_user(name), crate::cullfirst::own_views(name)?))
+    }
+
     /// What the program is to a heap it picks buffer views from by index,
     /// found at its first such bind and said in the log for the first ones
     /// that pose bodies or cull: a kind that never appears there picks none.
@@ -1902,7 +1909,7 @@ pub(crate) mod spec;
 
 pub(crate) use make::{
     InPlaySplit, amd_leave_out_summary, host_memory_status, in_play_since_report,
-    mesh_warm_summary_line, note_first_mesh_bind,
+    mesh_warm_summary_line, note_first_bind,
     note_first_mesh_draw, pipelines_serialized, wake_workers, warm_siblings_summary_line,
 };
 
@@ -2024,6 +2031,12 @@ pub(crate) fn is_busy() -> bool {
 /// Whether the title has entered the world (`make::world_entered`).
 pub(crate) fn world_entered(presented_frames: u64) -> bool {
     make::world_entered(presented_frames)
+}
+
+/// Whether the player is in the world and the shader preparation before it is
+/// over. For parts outside this crate that must keep off while things load.
+pub fn world_reached() -> bool {
+    make::world_entered(crate::queue::presented()) && !make::warming_up()
 }
 
 /// Cumulative count of host pipelines created or loaded from cached blobs.

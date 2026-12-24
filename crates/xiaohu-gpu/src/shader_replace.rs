@@ -163,7 +163,7 @@ struct File {
     /// `local-shadow-avg/<file>` (`XIAOHU_LOCAL_SHADOW_AVG=1`, default OFF).
     local_shadow_avg: Option<Box<File>>,
     /// Optional opt-in sidecar compiled with `-DXIAOHU_ROAD_SAMPLE_GRAD=1` in
-    /// `road-sample-grad/<file>` (`XIAOHU_ROAD_SAMPLE_GRAD=1`, default OFF).
+    /// `road-sample-grad/<file>` ([`road_sample_grad_enabled`], default OFF).
     road_sample_grad: Option<Box<File>>,
     /// Optional opt-in sidecar compiled with `-DXIAOHU_LOOP_BOUNDS=1` in `loop-bounds/<file>`
     /// (`XIAOHU_REPLACE_LOOP_BOUNDS=1`, default OFF): the same program with an end for every
@@ -216,7 +216,7 @@ pub(crate) fn identity() -> [u8; 32] {
     if local_shadow_avg_enabled() {
         hash.update(b"local-shadow-avg=1");
     }
-    if xiaohu_shader::emit::road_sample_grad() {
+    if road_sample_grad_enabled() {
         hash.update(b"road-sample-grad=1");
     }
     if loop_bounds_enabled() {
@@ -305,7 +305,7 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
         subdirs.push(LOCAL_SHADOW_AVG_SUBDIR);
         subdirs.push("heap-2097152/local-shadow-avg");
     }
-    if xiaohu_shader::emit::road_sample_grad() {
+    if road_sample_grad_enabled() {
         subdirs.push(ROAD_SAMPLE_GRAD_SUBDIR);
         subdirs.push("heap-2097152/road-sample-grad");
     }
@@ -608,6 +608,24 @@ pub fn local_shadow_avg_enabled() -> bool {
             });
         parse_rt_counters_switch(raw.as_deref())
     })
+}
+
+/// Whether the road material's replacement is taken as its build with explicit gradients
+/// (`road-sample-grad/`): `XIAOHU_REPLACE_ROAD_GRAD` (alias `VICTORY_REPLACE_ROAD_GRAD`), else
+/// `XIAOHU_ROAD_SAMPLE_GRAD`. The latter changes the translator too and with it the key of
+/// every translated shader; the former only this replacement. Default OFF.
+fn road_sample_grad_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        road_sample_grad_of(
+            xiaohu_core::switch::asked_either("XIAOHU_REPLACE_ROAD_GRAD", "VICTORY_REPLACE_ROAD_GRAD"),
+            xiaohu_shader::emit::road_sample_grad(),
+        )
+    })
+}
+
+fn road_sample_grad_of(replacement: Option<bool>, translator: bool) -> bool {
+    replacement.unwrap_or(translator)
 }
 
 /// Whether the replacements that read a loop's number of turns from memory are taken as their
@@ -1417,7 +1435,7 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
         }
         return Some(avg);
     }
-    if xiaohu_shader::emit::road_sample_grad()
+    if road_sample_grad_enabled()
         && let Some(road) = base.road_sample_grad.as_deref()
     {
         static COUNT: AtomicU64 = AtomicU64::new(0);
@@ -1429,7 +1447,7 @@ fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool)
                     hash,
                     stage,
                     selected = n,
-                    "XIAOHU_ROAD_SAMPLE_GRAD=1: selected road SampleGrad replacement sidecar"
+                    "XIAOHU_REPLACE_ROAD_GRAD: selected road SampleGrad replacement sidecar"
                 );
             }
         }
@@ -4443,6 +4461,15 @@ mod env_tests {
             assert!(!f.is_rt());
             assert!(f.wide.is_some(), "{hash}.mesh must have 2M-heap wide variant");
         }
+    }
+
+    #[test]
+    fn the_road_replacement_follows_its_own_switch_before_the_translators() {
+        use super::road_sample_grad_of;
+        assert!(!road_sample_grad_of(None, false), "off by default");
+        assert!(road_sample_grad_of(Some(true), false), "without the translator's half");
+        assert!(road_sample_grad_of(None, true));
+        assert!(!road_sample_grad_of(Some(false), true));
     }
 
     #[test]

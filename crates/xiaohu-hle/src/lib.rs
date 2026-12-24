@@ -49,10 +49,13 @@ macro_rules! eprintln {
 }
 
 pub mod achievements;
+pub mod fast_detail;
 pub mod firstperson;
 pub mod fov;
 pub mod gameclock;
+pub mod title_presets;
 mod host;
+pub mod moment_feed;
 pub mod mousehook;
 #[cfg(windows)]
 pub mod mod_audio;

@@ -30,6 +30,7 @@ pub mod foxhound;
 pub(crate) mod fox_input;
 mod generic;
 pub mod mouse;
+mod pedals;
 mod drop_pause;
 mod playstation;
 mod script;

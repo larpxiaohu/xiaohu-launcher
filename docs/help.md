@@ -27,6 +27,13 @@ Press **F9** (or run **`REPORT.cmd`**). If your graphics card is near 100%, turn
 6. **Use Frame Generation (2x) if you have memory headroom.** Mode 3 turns on 2x frame generation (DLSS on RTX 40/50, FSR on AMD/Intel/RTX 20-30; up to 4x on 12 GB+ RTX 50; 8 GB cards cap at 2x). It takes a few hundred MB of card memory (350 to 700 MB in our 1080p tests) and needs Windows **Hardware-Accelerated GPU Scheduling (HAGS)** on for DLSS frame generation. Turn it off if card memory is full or you have 16 GB RAM (`PLAY_16GB.cmd`).
 7. **Intel Arc cards:** Use Series S 1080p with **XeSS** (`Get-Intel-XeSS.cmd`) or **FSR**, keep ray tracing off, set Windows power plan to **High performance**, and leave raw draw/texture distance sliders at defaults (setting them very low such as `0.25` was reported to hurt pacing on Arc B580).
 
+What to expect: 40 to 60 rendered frames a second is what our test PC makes (RTX 4070, Ryzen 7 9800X3D). In logs players sent us, an RTX 3070, RTX 3090 or RTX 5060 made about 22 to 33 in the city, without any fault. If yours is far below that, look here:
+
+- **The card's memory is over its budget.** In three logs a frame then took 7 to 22% longer. On an 8 GB card use Series S at 1080p, and take `XIAOHU_STREAM_BUDGET` out of `victory-settings.txt` if you raised it above 2500.
+- **16 GB of RAM.** One player's PC (Ryzen 5 5500, RTX 5060) took a sixth less time for a frame with 24 GB than with 16 GB.
+- **Laptops, or a card that seems held back:** plug it in, choose the maker's performance mode, and turn off WhisperMode, Battery Boost and any maximum frame rate in the NVIDIA app. To see how fast an NVIDIA card really runs, add the line `XIAOHU_CARD_CLOCKS=1` to `victory-settings.txt`, play ten minutes and run `REPORT.cmd`.
+- **Exactly 30:** that is the game's own frame-rate cap. Choose another one in **F1**.
+
 ---
 
 ## The first start takes long

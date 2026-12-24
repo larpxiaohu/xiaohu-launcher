@@ -2547,8 +2547,8 @@ static RT_SHADOW_PRODUCT_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
 /// (`xiaohu_gpu::reflex`), a change of upscaler not yet taken asks for the
-/// title's frame reset (`xiaohu_gpu::dlss` `render_frame_begins`), then
-/// the function, which posts the item the submit thread runs.
+/// title's frame reset (`xiaohu_gpu::dlss` `render_frame_begins`), the
+/// frame is counted (`xiaohu_gpu::turns`), then the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
@@ -2558,6 +2558,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     xiaohu_hle::reflex::frame_posted(token);
     xiaohu_hle::xell::frame_posted(token);
     xiaohu_hle::dlss::render_frame_begins();
+    xiaohu_gpu::turns::frame_begins();
     if RT_SHADOW_PRODUCT_INSTALLED.load(Ordering::Relaxed) {
         xiaohu_game::rt_local_shadows::on_render_frame_begin();
     }
@@ -4086,6 +4087,55 @@ pub fn settings(blake3_hex: &str, base: usize) {
     xiaohu_hle::settings::hooked(m, live);
 }
 
+/// The boot's taking of the console's graphics preset, as it was.
+static PRESET_BOOT: AtomicUsize = AtomicUsize::new(0);
+/// The title's `load(manager, key, settings)`, called and never changed.
+static PRESET_LOAD: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the boot's `take(manager, settings)`: the title takes its own
+/// preset, then `xiaohu_hle::title_presets` logs the others or puts the one
+/// asked for in its place. The block is applied after this returns, where the
+/// layer's settings go over it ([`settings_applied`]).
+extern "system" fn preset_taken(manager: usize, settings: usize) -> u64 {
+    // SAFETY: the function as it was, with its own arguments.
+    let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(PRESET_BOOT.load(Ordering::Acquire)) };
+    // SAFETY: the title's function, stored before the detour was placed.
+    let load: xiaohu_hle::title_presets::Load = unsafe { std::mem::transmute(PRESET_LOAD.load(Ordering::Acquire)) };
+    // SAFETY: the title's settings manager and the block its boot fills on
+    // this thread, 0x6F8 bytes; `load` is the title's own for them.
+    unsafe { xiaohu_hle::title_presets::booting(manager, settings, || original(manager, settings), load) }
+}
+
+/// Detours the boot's choice of a graphics preset in the image at `base`, if
+/// `XIAOHU_PRESET_DUMP` or `XIAOHU_PRESET_KEY` asks for it and it is a build
+/// we have it for. Without them no byte of the title changes. Call before the
+/// title runs.
+pub fn title_presets(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "the title takes its own preset";
+    if !xiaohu_hle::title_presets::wanted() {
+        return;
+    }
+    let Some(p) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.title_presets) else {
+        tracing::warn!("title presets: no hook for this build: {WITHOUT}");
+        return;
+    };
+    let load = base + p.load.rva;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    if unsafe { std::slice::from_raw_parts(load as *const u8, p.load.entry.len()) } != p.load.entry {
+        tracing::warn!("title presets: title+{:#x} is not the code the table names: {WITHOUT}", p.load.rva);
+        return;
+    }
+    PRESET_LOAD.store(load, Ordering::Release);
+    let f = &p.boot;
+    // SAFETY: the table is for this exact image, mapped at `base`, and no title code runs yet.
+    match unsafe {
+        xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, preset_taken as *const () as usize, &PRESET_BOOT)
+    } {
+        Ok(()) => tracing::debug!("hook: the boot's graphics preset at title+{:#x}", f.rva),
+        Err(e) => tracing::warn!("title presets: title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
+    }
+}
+
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`
 /// option asked for, in the image at `base`, if it is a build we have them
 /// for (`xiaohu_game::hooks::LodScale`). The title's LOD start-up stores 1.0
@@ -4105,6 +4155,8 @@ pub fn lod_scale(blake3_hex: &str, base: usize) {
         return;
     };
     xiaohu_hle::settings::lod_scale_at(base + r.scale);
+    // Less detail while driving fast (`XIAOHU_FAST_DETAIL`, off): the same value, every frame.
+    xiaohu_hle::fast_detail::install(base + r.scale, base + r.small_cull, xiaohu_hle::settings::live());
     if xiaohu_hle::settings::live() {
         return;
     }
@@ -4134,6 +4186,7 @@ mod lod_scale_tests {
             .expect("the build's entry");
         assert_eq!(r.scale, 0x0a15_e200);
         assert_eq!(r.metres, 0x06b5_20b0);
+        assert_eq!(r.small_cull, 0x0684_984c);
     }
 }
 
@@ -4433,7 +4486,7 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
 /// `tex_bink_writeback_frame_planes` as it was, and where its player's
 /// fields are (`xiaohu_game::hooks::VideoPlanes`).
 static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
-static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static VIDEO_FIELDS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 
 /// In place of `tex_bink_writeback_frame_planes(player)`: the function
 /// itself (it only writes cache lines back), then, as it decides, the
@@ -4449,8 +4502,19 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
     let result = original(player, b, c, d);
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
-    let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
-        std::array::from_fn(field);
+    let [
+        no_textures_at,
+        state_at,
+        playing,
+        set_at,
+        sets_at,
+        set_stride,
+        plane_stride,
+        sets,
+        planes,
+        movie_at,
+        movie_frame_at,
+    ] = std::array::from_fn(field);
     let p = player as *const u8;
     if p.is_null() {
         return result;
@@ -4472,6 +4536,21 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         xiaohu_hle::texevents::video_skipped(VideoSkip::SetIndex);
         return result;
     }
+    // Which picture it is matters to `XIAOHU_VIDEO_HELD_PICTURE` alone: not read without it.
+    static HELD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = *HELD.get_or_init(|| {
+        xiaohu_core::switch::on_either("XIAOHU_VIDEO_HELD_PICTURE", "VICTORY_VIDEO_HELD_PICTURE")
+    });
+    let movie = if asked {
+        // SAFETY: as above; the title read this number of the movie right ahead
+        // of the call this stands in for.
+        unsafe {
+            let movie = p.add(movie_at).cast::<usize>().read_unaligned();
+            (movie != 0).then(|| (movie, (movie as *const u8).add(movie_frame_at).cast::<u32>().read_unaligned()))
+        }
+    } else {
+        None
+    };
     if xiaohu_hle::texevents::texevents_fast() && planes <= 8 {
         let mut present = [(0u32, 0usize); 8];
         let mut n = 0usize;
@@ -4486,7 +4565,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
                 n += 1;
             }
         }
-        xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, &present[..n]);
+        xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, movie, &present[..n]);
     } else {
         let mut present = Vec::with_capacity(planes);
         for plane in 0..planes {
@@ -4499,7 +4578,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
                 present.push((plane as u32, buffer as usize));
             }
         }
-        xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
+        xiaohu_hle::texevents::video_written(pager_windows(), player as usize, set, movie, &present);
     }
     result
 }
@@ -4533,6 +4612,8 @@ pub fn video_planes(blake3_hex: &str, base: usize) {
         v.plane_stride,
         v.sets as usize,
         v.planes as usize,
+        v.movie_at,
+        v.movie_frame_at,
     ];
     for (slot, value) in VIDEO_FIELDS.iter().zip(fields) {
         slot.store(value, Ordering::Relaxed);

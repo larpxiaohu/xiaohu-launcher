@@ -576,6 +576,45 @@ fn held_at(given: i32, max: Option<i32>) -> i32 {
     }
 }
 
+/// `XIAOHU_TITLE_PRIORITY_MIN` (off): no thread of the title below this. The
+/// title's streaming and other background threads ask for `IDLE`, `LOWEST` or
+/// `BELOW_NORMAL` and get `BELOW_NORMAL` ([`title_priority`]): on the console
+/// they fill what the frame leaves over. On a PC whose processors other
+/// programs hold at normal priority nothing is left over, and such a thread
+/// stands for as long as the others work, with any lock it holds. At `0` it
+/// takes turns with them.
+fn parse_priority_min(value: Option<&str>) -> Option<i32> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty())?;
+    value.parse::<i32>().ok().map(|n| n.clamp(-2, 0))
+}
+
+fn priority_min() -> Option<i32> {
+    static MIN: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let min = parse_priority_min(std::env::var("XIAOHU_TITLE_PRIORITY_MIN").ok().as_deref());
+        if let Some(n) = min {
+            tracing::info!(n, "title thread priorities: none below this (XIAOHU_TITLE_PRIORITY_MIN)");
+        }
+        min
+    })
+}
+
+/// Holds `given`, already under the cap `max`, at `min` at least. The cap wins
+/// where the two cross.
+fn lifted_to(given: i32, min: Option<i32>, max: Option<i32>) -> i32 {
+    match min {
+        Some(min) => given.max(max.map_or(min, |max| min.min(max))),
+        None => given,
+    }
+}
+
+/// Whether the call asks for Windows' background mode, or its end, while no
+/// title thread may stand below normal. The mode is priority 4 whatever the
+/// process has, so it goes unheard.
+fn background_mode_unheard(asked: i32, min: Option<i32>) -> bool {
+    min == Some(0) && matches!(asked, THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END)
+}
+
 fn keep_priority_boost() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -605,7 +644,7 @@ pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable_boo
     host::set_process_priority_boost(process, effective)
 }
 
-/// [`title_priority`] and [`priority_max`].
+/// [`title_priority`], [`priority_max`] and [`priority_min`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| {
@@ -614,8 +653,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
             .is_some_and(|v| v == "0")
     });
     let base = if as_set { priority } else { title_priority(priority) };
-    let max = priority_max();
-    let given = held_at(base, max);
+    let (min, max) = (priority_min(), priority_max());
+    if background_mode_unheard(priority, min) {
+        return 1;
+    }
+    let given = lifted_to(held_at(base, max), min, max);
     if max.is_some() && (-16..=47).contains(&priority) {
         static ASKED_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bit = 1u64 << (priority + 16) as u32;
@@ -1196,6 +1238,30 @@ mod tests {
             assert_eq!(give_locale(&name, at, units), 0);
             assert_eq!(error(), ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn a_floor_lifts_background_threads_and_nothing_else() {
+        assert_eq!([None, Some(""), Some("off"), Some("x")].map(parse_priority_min), [None; 4]);
+        assert_eq!(parse_priority_min(Some(" 0 ")), Some(0));
+        assert_eq!(parse_priority_min(Some("-1")), Some(-1));
+        assert_eq!(parse_priority_min(Some("-15")), Some(-2));
+        assert_eq!(parse_priority_min(Some("2")), Some(0), "it never puts a thread above normal");
+
+        let given = |asked, min| lifted_to(held_at(title_priority(asked), Some(0)), min, Some(0));
+        for asked in [-15, -2, -1, 0, 1, 2, 15] {
+            assert_eq!(given(asked, None), held_at(title_priority(asked), Some(0)), "off: as before");
+        }
+        assert_eq!([-15, -2, -1, 0, 2].map(|asked| given(asked, Some(0))), [0; 5]);
+        assert_eq!(given(15, Some(0)), 15, "TIME_CRITICAL audio is kept");
+        assert_eq!(lifted_to(-2, Some(0), Some(-1)), -1, "the cap wins");
+        assert_eq!(lifted_to(2, Some(0), None), 2, "without a cap the title's high ones stay");
+
+        assert!(!background_mode_unheard(THREAD_MODE_BACKGROUND_BEGIN, None));
+        assert!(!background_mode_unheard(THREAD_MODE_BACKGROUND_BEGIN, Some(-1)));
+        assert!(background_mode_unheard(THREAD_MODE_BACKGROUND_BEGIN, Some(0)));
+        assert!(background_mode_unheard(THREAD_MODE_BACKGROUND_END, Some(0)));
+        assert!(!background_mode_unheard(-15, Some(0)));
     }
 
     #[test]

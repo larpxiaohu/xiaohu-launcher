@@ -348,7 +348,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let alias_layout = (crate::perf_flags::scoped_barriers() && to_copy.rest().is_none())
         .then(|| list.layout_of_now(&to_copy, 0))
         .flatten();
+    // A source in the layout for shader reads alone goes to the copy's and
+    // back, part by part: from the layout this list's own barriers left the
+    // part in, else from the one it is read in (`crate::poolsrv`).
+    let behind = crate::poolsrv::there(list, &from_copy, 0..through.parts.len() as u32, crate::poolsrv::read_in(false));
     record_alias_copy(list, &through, from, to, alias_layout);
+    crate::poolsrv::back(list, &behind);
     if epoch_on {
         list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     }

@@ -253,6 +253,14 @@ pub(crate) fn note(list: u64, rays: Rays) {
 
 pub(crate) fn noted(list: u64) -> Rays {
     let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if noted.as_ref().is_some_and(|(of, _)| *of != list) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "calmer reflections: the title's resolve and the end of its chain are on different lists, so the pass does without the surfaces' roughness (said once)"
+            );
+        });
+    }
     noted.filter(|(of, _)| *of == list).map(|(_, rays)| rays).unwrap_or_default()
 }
 

@@ -581,6 +581,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hooks::title_presets(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
@@ -591,11 +592,19 @@ pub fn run(
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::fov::install(&hash, image.base()) };
+    // XIAOHU_LOAD_GOVERNOR: before what gives it the moment and what it governs.
+    xiaohu_gpu::load_governor::init();
+    // What the title knows of the player, for the switches that ask how fast and how hard the moment is.
+    // SAFETY: the mapped title image.
+    unsafe { xiaohu_hle::moment_feed::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     let _sun_shadow_status =
         crate::hooks::sun_shadow_rate(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rt_shadow_product(&hash, image.base(), image.info().size_of_image as usize);
+    crate::face_net::install(&hash, image.base());
+    crate::road_ahead::install(&hash, image.base());
+    crate::puddle_map::install(&hash, image.base());
     #[cfg(windows)]
     let _mod_image = crate::mod_api::attach(&hash, image.base(), image.info().size_of_image as usize, _tick_ready);
     // Game time against wall time (`XIAOHU_GAME_CLOCK_LOG` opt-in, `XIAOHU_REAL_GAME_TIME` default on).
@@ -610,6 +619,8 @@ pub fn run(
     // build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // After it: both take the same function, and this one then leaves it alone.
+    crate::water_rest::install(&hash, image.base());
     // Live Cascade 0 sun shadow sharpness (F1 / XIAOHU_SHADOW_SHARPNESS), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::sunshadow::install(image.base(), image.info().size_of_image as usize) };

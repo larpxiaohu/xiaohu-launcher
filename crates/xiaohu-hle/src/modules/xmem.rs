@@ -2265,7 +2265,7 @@ fn can_join_left(physical: &Physical, base: usize, len: usize, slice: &Slice) ->
         .filter(|&(&at, view)| {
             view.ready
                 && at.checked_add(view.len) == Some(base)
-                && view.len.checked_add(len).is_some_and(|total| total <= VIEW_MOST)
+                && view.len.checked_add(len).is_some_and(|total| total <= view_most())
                 && Arc::ptr_eq(&view.slice.section, &slice.section)
                 && view.slice.index.checked_add(view.len / PAGE) == Some(slice.index)
         })
@@ -2279,7 +2279,7 @@ fn can_join_right(physical: &Physical, base: usize, len: usize, slice: &Slice) -
         .get(&end)
         .filter(|view| {
             view.ready
-                && view.len.checked_add(len).is_some_and(|total| total <= VIEW_MOST)
+                && view.len.checked_add(len).is_some_and(|total| total <= view_most())
                 && Arc::ptr_eq(&view.slice.section, &slice.section)
                 && slice.index.checked_add(len / PAGE) == Some(view.slice.index)
         })
@@ -2291,6 +2291,51 @@ fn can_join_right(physical: &Physical, base: usize, len: usize, slice: &Slice) -
 /// and for every page of it the title changes, and for that moment none of
 /// it is mapped.
 const VIEW_MOST: usize = 64 * PAGE;
+
+/// `XIAOHU_XMEM_VIEW_KB` as bytes: whole pages from one page (no joining)
+/// to [`VIEW_MOST`], which is also what unset and unreadable values give.
+fn view_most_of(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(VIEW_MOST, |kb| (kb.saturating_mul(1024) / PAGE * PAGE).clamp(PAGE, VIEW_MOST))
+}
+
+/// The most a view grows to by joining, for this run. The title fills its
+/// page pool 64 KiB at a time, under a lock of its own that other workers
+/// spin on: every page that joins a long view takes all of it away and maps
+/// it again, and each page of it the title uses then faults once more.
+/// `XIAOHU_XMEM_VIEW_KB=64` maps every page alone.
+fn view_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("XIAOHU_XMEM_VIEW_KB")
+            .or_else(|_| std::env::var("VICTORY_XMEM_VIEW_KB"))
+            .ok();
+        let most = view_most_of(raw.as_deref());
+        if most != VIEW_MOST {
+            tracing::info!(
+                kb = most / 1024,
+                "xmem: views of title memory are joined up to this size (XIAOHU_XMEM_VIEW_KB)"
+            );
+        }
+        most
+    })
+}
+
+#[cfg(test)]
+mod view_most_tests {
+    use super::{PAGE, VIEW_MOST, view_most_of};
+
+    #[test]
+    fn view_size_is_whole_pages_between_one_page_and_the_longest() {
+        assert_eq!(view_most_of(None), VIEW_MOST);
+        assert_eq!(view_most_of(Some("x")), VIEW_MOST);
+        assert_eq!(view_most_of(Some("0")), PAGE);
+        assert_eq!(view_most_of(Some("64")), PAGE);
+        assert_eq!(view_most_of(Some(" 256 ")), 4 * PAGE);
+        assert_eq!(view_most_of(Some("300")), 4 * PAGE);
+        assert_eq!(view_most_of(Some("999999999")), VIEW_MOST);
+    }
+}
 
 /// [`map`], after joining the view to its neighbours: where the view that
 /// ends at `base` shows the places just before `slice`'s in the same
@@ -2449,12 +2494,12 @@ fn joins(physical: &Physical, from: usize, to: usize) -> (usize, usize) {
     let mut reach = (from, to);
     if let Some((&at, view)) = physical.views.range(..from).next_back()
         && at + view.len == from
-        && view.len < VIEW_MOST
+        && view.len < view_most()
     {
         reach.0 = at;
     }
     if let Some(view) = physical.views.get(&to)
-        && view.len < VIEW_MOST
+        && view.len < view_most()
     {
         reach.1 = to + view.len;
     }

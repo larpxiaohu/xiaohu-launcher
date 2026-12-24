@@ -877,10 +877,12 @@ pub fn resolve_settings_updates(
             || k == "XIAOHU_SIMULATE_CORES"
             || k == "XIAOHU_TEST_HEAP_PASS_STALL_MS"
             || k == "XIAOHU_TEST_FRAME_COUNT_HOLD_MS"
+            || k == "XIAOHU_TEST_FRESH_VIEWS_HOLD_MS"
             || k == "XIAOHU_TEST_FEED_HANDOVER_STALL_MS"
             || k == "XIAOHU_TEST_STALE_PAGES"
             || k == "XIAOHU_TEST_UPLOAD_REFUSE"
             || k == "XIAOHU_TEST_PIECE_ZERO"
+            || k == "XIAOHU_TEST_SMALL_COPY_FILL"
             || k == "XIAOHU_TEST_SUBMIT_STALL_MS"
             || k == "XIAOHU_TEST_RT_REFUSE_TOPS"
         {
@@ -976,6 +978,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_AMD_COMPARE_SPLIT", "XIAOHU_AMD_COMPARE_SPLIT"),
         ("VICTORY_AMD_LEAVE_OUT", "XIAOHU_AMD_LEAVE_OUT"),
         ("VICTORY_INTEL_NO_BACKGROUND_WORK", "XIAOHU_INTEL_NO_BACKGROUND_WORK"),
+        ("VICTORY_DRIVER_BG", "XIAOHU_DRIVER_BG"),
         ("VICTORY_INTEL_IGC_LOCK", "XIAOHU_INTEL_IGC_LOCK"),
         ("VICTORY_INTEL_MAX_CS_DXIL_KB", "XIAOHU_INTEL_MAX_CS_DXIL_KB"),
         ("VICTORY_INTEL_SINGLE_SUBMIT", "XIAOHU_INTEL_SINGLE_SUBMIT"),
@@ -1022,6 +1025,11 @@ pub fn resolve_settings_updates(
         ("VICTORY_WEATHER", "XIAOHU_WEATHER"),
         ("VICTORY_SKIP_INTRO", "XIAOHU_SKIP_INTRO"),
         ("VICTORY_LOAD_TIP", "XIAOHU_LOAD_TIP"),
+        ("VICTORY_FG_AUTO", "XIAOHU_FG_AUTO"),
+        ("VICTORY_LOAD_GOVERNOR", "XIAOHU_LOAD_GOVERNOR"),
+        ("VICTORY_FAST_DETAIL", "XIAOHU_FAST_DETAIL"),
+        ("VICTORY_ROAD_AHEAD", "XIAOHU_ROAD_AHEAD"),
+        ("VICTORY_BIND_SCOUT", "XIAOHU_BIND_SCOUT"),
         ("VICTORY_DRED_AFTER_HANG", "XIAOHU_DRED_AFTER_HANG"),
         ("VICTORY_INDIRECT_CPU_GATE", "XIAOHU_INDIRECT_CPU_GATE"),
         ("VICTORY_INDIRECT_BATCH_CLAMP", "XIAOHU_INDIRECT_BATCH_CLAMP"),
@@ -2584,6 +2592,7 @@ mod pipeline_dir_tests {
             ("XIAOHU_SIMULATE_RAM_MB".to_owned(), "16259".to_owned()),
             ("XIAOHU_SIMULATE_CORES".to_owned(), "6+4".to_owned()),
             ("XIAOHU_TEST_STALE_PAGES".to_owned(), "1".to_owned()),
+            ("XIAOHU_TEST_FRESH_VIEWS_HOLD_MS".to_owned(), "8".to_owned()),
             ("XIAOHU_UPLOAD_HEAP_KEEP".to_owned(), "0".to_owned()),
         ];
         let updates = resolve_settings_updates(&BTreeMap::new(), &entries);
@@ -2593,6 +2602,7 @@ mod pipeline_dir_tests {
         assert_eq!(updates.get("XIAOHU_SIMULATE_RAM_MB"), None);
         assert_eq!(updates.get("XIAOHU_SIMULATE_CORES"), None);
         assert_eq!(updates.get("XIAOHU_TEST_STALE_PAGES"), None);
+        assert_eq!(updates.get("XIAOHU_TEST_FRESH_VIEWS_HOLD_MS"), None);
         assert_eq!(updates.get("XIAOHU_UPLOAD_HEAP_KEEP").map(String::as_str), Some("0"));
     }
 

@@ -2040,11 +2040,16 @@ fn install_gap() {
 pub struct Remapping {
     _held: Span,
     since: std::time::Instant,
+    /// How long it waited for reads in place, and the bytes it changes.
+    waited: std::time::Duration,
+    len: usize,
 }
 
 impl Drop for Remapping {
     fn drop(&mut self) {
-        REMAPS[2].fetch_add(self.since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let under_way = self.since.elapsed();
+        REMAPS[2].fetch_add(under_way.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::hitch_maps::note(self.waited, under_way, self.len);
         CHANGING.set(CHANGING.get().saturating_sub(1));
     }
 }
@@ -2091,11 +2096,14 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         drop(s);
         held
     };
+    let waited = started.elapsed();
     REMAPS[0].fetch_add(1, Relaxed);
-    REMAPS[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+    REMAPS[1].fetch_add(waited.as_micros() as u64, Relaxed);
     Remapping {
         _held: held,
         since: std::time::Instant::now(),
+        waited,
+        len,
     }
 }
 

@@ -117,9 +117,32 @@ pub(super) struct ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 4] = ["steady_shadows", "reflection_rays", "room_light", "even_frames"];
+pub(super) const SWITCH_ROWS: [&str; 9] = [
+    "steady_shadows",
+    "reflection_rays",
+    "room_light",
+    "even_frames",
+    "fg_by_load",
+    "steady_fps",
+    "fast_detail",
+    "road_ahead",
+    "console_pace",
+];
 
 pub(super) const EXTRAS: &[ExtraDef] = &[
+    ExtraDef {
+        key: "graphics_preset",
+        victory_var: "XIAOHU_PRESET_KEY",
+        xiaohu_var: Some("VICTORY_PRESET_KEY"),
+        label_key: "setting.graphics_preset.label",
+        label_fallback: "Graphics preset",
+        about_key: "setting.graphics_preset.about",
+        about_fallback: "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count. Takes effect after a restart.",
+        choices: &[("series_s", "", "Series S"), ("low", "0x7c3f7b63", "low")],
+        default_idx: 0,
+        live: false,
+        is_toggle: false,
+    },
     ExtraDef {
         key: "performance_preset",
         victory_var: "XIAOHU_PERFORMANCE_PRESET",
@@ -234,6 +257,71 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::FG_EVEN_SHOW as usize,
         live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "fg_by_load",
+        victory_var: "XIAOHU_FG_AUTO",
+        xiaohu_var: Some("VICTORY_FG_AUTO"),
+        label_key: "setting.fg_by_load.label",
+        label_fallback: "2x or 3x by load",
+        about_key: "setting.fg_by_load.about",
+        about_fallback: "Frame generation runs at 2x, and at 3x while the game's own frame rate stays low, so that the picture stays near your monitor's rate. At 3x the picture reacts a little later, and more of what you see is generated. Needs frame generation at 2x or 3x, with MVFG as the generator or a card that offers 3x by itself. Not tested much yet. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::FG_BY_LOAD as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "steady_fps",
+        victory_var: "XIAOHU_LOAD_GOVERNOR",
+        xiaohu_var: Some("VICTORY_LOAD_GOVERNOR"),
+        label_key: "setting.steady_fps.label",
+        label_fallback: "Steady frame rate",
+        about_key: "setting.steady_fps.about",
+        about_fallback: "When the graphics card falls behind, this gives up what is hardest to see, step by step: first, faces, light, water out of view and puddles are worked out less often, then objects get simpler nearer to you while you move. It all comes back when there is room. It aims for your frame-rate cap (60 at most), or for 45 fps without one. No help when the processor is the limit. The gain is not measured yet. Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::LOAD_GOVERNOR as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "fast_detail",
+        victory_var: "XIAOHU_FAST_DETAIL",
+        xiaohu_var: Some("VICTORY_FAST_DETAIL"),
+        label_key: "setting.fast_detail.label",
+        label_fallback: "Less detail while driving fast",
+        about_key: "setting.fast_detail.about",
+        about_fallback: "From 40 km/h on, buildings and objects turn simple closer to you, most of all at 120 km/h, where 70 % of the detail distance is left. You may see them change ahead of the car. Slow down and full detail is back within about 3 seconds; on foot, while aiming and in cutscenes it is always full. Needs an upscaler. The gain is not measured on a drive yet. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::FAST_DETAIL as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "road_ahead",
+        victory_var: "XIAOHU_ROAD_AHEAD",
+        xiaohu_var: Some("VICTORY_ROAD_AHEAD"),
+        label_key: "setting.road_ahead.label",
+        label_fallback: "Load ahead while driving",
+        about_key: "setting.road_ahead.about",
+        about_fallback: "The game asks for buildings and objects around you and does not look at your speed. On also asks for those where you will be in about 3 seconds, from 36 km/h on, so that they can be there sooner. Needs 700 MB of free graphics memory or more, and loads more at once. If things ahead of you flicker or stand there twice, turn it off. What it gains is not measured yet. Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::ROAD_AHEAD as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "console_pace",
+        victory_var: "XIAOHU_CONSOLE_PACE",
+        xiaohu_var: Some("VICTORY_CONSOLE_PACE"),
+        label_key: "setting.console_pace.label",
+        label_fallback: "Console pace for hidden work",
+        about_key: "setting.console_pace.about",
+        about_fallback: "The console shows 30 frames a second, and the game does some work once a frame that hardly shows. On does it 30 times a second at any frame rate: the fine shape of faces, the upkeep of stored light (with ray tracing) and water that is out of view; the puddle map rests while it would come out the same. Faces and changing light can follow a moment later. The gain is not measured yet. Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::CONSOLE_PACE as usize,
+        live: false,
         is_toggle: true,
     },
     ExtraDef {
@@ -504,6 +592,7 @@ pub(super) fn extra_choice_label_key(disp: &str) -> Option<&'static str> {
         "short" => Some("menu.choice.short"),
         "normal" => Some("menu.choice.normal"),
         "more" => Some("menu.choice.more"),
+        "low" => Some("menu.choice.low"),
         "Automatic (full picture)" => Some("look.display.automatic"),
         "Window" => Some("look.display.windowed"),
         "Full screen" => Some("look.display.borderless"),
@@ -775,7 +864,16 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
             _ => None,
         };
     }
+    if def.key == "graphics_preset" {
+        // Another preset's key, set by hand, is neither of the two.
+        return match t.to_ascii_lowercase().as_str() {
+            "" | "default" | "series_s" | "series s" => Some(0),
+            _ => (crate::title_presets::parse_key(t) == Some(crate::title_presets::LOW)).then_some(1),
+        };
+    }
     if SWITCH_ROWS.contains(&def.key) {
+        // A number three of them take in place of "on".
+        let number = |least: f64, most: f64| t.parse::<f64>().is_ok_and(|n| (least..=most).contains(&n));
         // The words the switches take, and `2` of the one that has it: it counts
         // as on, and stays 2 until the row is changed (`xiaohu_gpu::gi_fresh`).
         return match t.to_ascii_lowercase().as_str() {
@@ -783,6 +881,11 @@ fn parse_extra(def: &ExtraDef, raw: &str) -> Option<usize> {
             "0" | "off" | "false" | "no" => Some(0),
             "1" | "on" | "true" | "yes" => Some(1),
             "2" | "strong" if def.key == "steady_shadows" => Some(1),
+            "2" if def.key == "fast_detail" => Some(1),
+            "auto" | "monitor" if def.key == "fg_by_load" => Some(1),
+            _ if def.key == "fg_by_load" && number(40.0, 1000.0) => Some(1),
+            _ if def.key == "steady_fps" && number(20.0, 144.0) => Some(1),
+            _ if def.key == "road_ahead" && number(2.0, 4.0) => Some(1),
             word => def.choices.iter().position(|c| c.0 == word),
         };
     }
@@ -832,9 +935,10 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
 }
 
 /// Whether the row's value is handed on at the start. "Even frames" that nobody has chosen is not: its default is
-/// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator.
+/// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator. Nor are the
+/// two whose switches know their default themselves: a value the row does not understand is left to them.
 fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
-    (def.live || def.key == "dlss_preset") && !(def.key == "even_frames" && source == Source::Default)
+    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "fast_detail") && source == Source::Default)
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -858,6 +962,8 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "perf_panel" => xiaohu_gpu::overlay::perf::set_stats_open(idx != 0),
         "even_frames" => xiaohu_gpu::dlssfg::ask_even_show(idx != 0),
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
+        "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
+        "fast_detail" => crate::fast_detail::ask(idx != 0),
         _ => {}
     }
 }
@@ -1345,19 +1451,24 @@ impl Opt {
     }
 
     fn number(&self, v: f64) -> String {
-        if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
-            return c.text.to_owned();
-        }
-        if let Some(text) = self.def.title_only_choice(v) {
-            return text.to_owned();
-        }
-        if let Target::OutputSize { .. } = self.def.target {
-            let (w, h) = size_of(v);
-            return format!("{w}x{h}");
-        }
-        let t = format!("{v:.3}");
-        t.trim_end_matches('0').trim_end_matches('.').to_owned()
+        value_text(self.def, v)
     }
+}
+
+/// The text of value `v` of an option: its choice's word, else the number.
+pub(crate) fn value_text(def: &Setting, v: f64) -> String {
+    if let Some(c) = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
+        return c.text.to_owned();
+    }
+    if let Some(text) = def.title_only_choice(v) {
+        return text.to_owned();
+    }
+    if let Target::OutputSize { .. } = def.target {
+        let (w, h) = size_of(v);
+        return format!("{w}x{h}");
+    }
+    let t = format!("{v:.3}");
+    t.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Quiet window before handing over `When::Reset` block changes while the
@@ -1493,6 +1604,9 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// The title's value to put back once the load governor gives all detail back
+/// ([`lod_governed`]), as the bits of a f32; 0: none.
+static LOD_OWN: AtomicU32 = AtomicU32::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -2994,6 +3108,30 @@ fn lod_hold(want: u32, at: usize) -> Option<u32> {
     Some(was)
 }
 
+/// The world LOD value to hold while the load governor
+/// (`xiaohu_gpu::load_governor`) leaves only `part` of it, and the value to
+/// put back behind that (0: nothing to put back). `asked` is what the option
+/// wants (0: nothing), `own` what was kept so far, `now` what the title has:
+/// all but `part` the bits of a f32.
+///
+/// The title's own value is 1 on both consoles; with an option asked for, that
+/// is what stands behind it should the option be taken back meanwhile.
+fn lod_governed(asked: u32, part: f32, own: u32, now: u32) -> (u32, u32) {
+    if part >= 1.0 {
+        return (if asked != 0 { asked } else { own }, 0);
+    }
+    if asked != 0 {
+        return ((f32::from_bits(asked) * part).to_bits(), 1.0f32.to_bits());
+    }
+    let own = if own != 0 { own } else { now };
+    let value = f32::from_bits(own);
+    // The title has not started it, or has let it go.
+    if !value.is_finite() || value <= 0.0 {
+        return (0, 0);
+    }
+    ((value * part).to_bits(), own)
+}
+
 /// Whether a correction may be said: sixteen lines a run, then silence.
 fn lod_say(said: &AtomicU8) -> bool {
     let n = said.load(Ordering::Relaxed);
@@ -3015,11 +3153,34 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// the next frame; from a thread's loop when that condition is not watched
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
-    let want = LOD_WANT.load(Ordering::Relaxed);
-    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+    let mut want = LOD_WANT.load(Ordering::Relaxed);
+    if crate::fast_detail::on() {
+        // Turned on while the load governor held a part of the title's own value: that one goes back
+        // first, or the part would be taken for the usual.
+        let own = LOD_OWN.swap(0, Ordering::Relaxed);
+        if own != 0 {
+            lod_hold(own, LOD_SCALE_AT.load(Ordering::Relaxed));
+        }
+        // The same value, by the speed of the moment and the load governor's
+        // part: only one may write it.
+        crate::fast_detail::frame((want != 0).then(|| f32::from_bits(want)));
+        return;
+    }
+    let at = LOD_SCALE_AT.load(Ordering::Relaxed);
+    let part = xiaohu_gpu::load_governor::detail();
+    let own = LOD_OWN.load(Ordering::Relaxed);
+    if at != 0 && (part < 1.0 || own != 0) {
+        // SAFETY: the global the table names ([`lod_hold`]): a f32.
+        let now = unsafe { (at as *const u32).read_volatile() };
+        let (governed, kept) = lod_governed(want, part, own, now);
+        want = governed;
+        LOD_OWN.store(kept, Ordering::Relaxed);
+    }
+    let Some(was) = lod_hold(want, at) else {
         return;
     };
-    if lod_say(&LOD_SAID) {
+    // What the load governor writes is in its own log line.
+    if part >= 1.0 && own == 0 && lod_say(&LOD_SAID) {
         tracing::info!(
             "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
             f32::from_bits(want),
@@ -3121,7 +3282,12 @@ unsafe fn write(block: *mut u8, at: usize, kind: Kind, v: f64) {
     }
 }
 
-unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+/// The value of `target` in a settings block; `None` for an option of the
+/// layer's own, which has no field there.
+///
+/// # Safety
+/// `block` must be [`BLOCK_SIZE`] readable bytes.
+pub(crate) unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     // SAFETY: the caller's block; the offsets lie inside it (the table).
     unsafe {
         match target {
@@ -3443,7 +3609,10 @@ fn waits_for_start(def: &Setting) -> bool {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    crate::moment_feed::frame();
     lod_scale_once();
+    // SAFETY: the caller's: the title's settings manager, started.
+    unsafe { crate::title_presets::once(manager) };
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -4754,7 +4923,7 @@ mod tests {
     use super::{
         EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, TEST_STATE_LOCK,
         alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
-        env, env_values, env_with, file, get, legacy_ui_size, lod_hold, lod_say, lod_want_value,
+        env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_value,
         menu, parse, put, reflection_rays_raise, render_scale, scaled_draw_value, state,
     };
 
@@ -5006,6 +5175,28 @@ mod tests {
     /// The hold writes only when the title's value differs from what was
     /// asked for: a correction says its line once, an equal value and a run
     /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_load_governors_part_of_the_lod_comes_off_and_goes_back_whole() {
+        let bits = |v: f32| v.to_bits();
+        // Off and untouched: only what the option asks for.
+        assert_eq!(lod_governed(0, 1.0, 0, bits(1.0)), (0, 0));
+        assert_eq!(lod_governed(bits(1.5), 1.0, 0, bits(1.0)), (bits(1.5), 0));
+        // The title's own value: kept at the first step, never taken from our
+        // own writing, and put back once.
+        let (want, own) = lod_governed(0, 0.5, 0, bits(1.0));
+        assert_eq!((want, own), (bits(0.5), bits(1.0)));
+        assert_eq!(lod_governed(0, 0.25, own, want), (bits(0.25), bits(1.0)));
+        assert_eq!(lod_governed(0, 1.0, own, bits(0.25)), (bits(1.0), 0));
+        // With an option asked for, and that taken back while it is governed.
+        let (want, own) = lod_governed(bits(2.0), 0.5, 0, bits(2.0));
+        assert_eq!((want, own), (bits(1.0), bits(1.0)));
+        assert_eq!(lod_governed(0, 0.5, own, want), (bits(0.5), bits(1.0)));
+        assert_eq!(lod_governed(bits(2.0), 1.0, own, bits(1.0)), (bits(2.0), 0));
+        // A title that has not started its LOD is left alone.
+        assert_eq!(lod_governed(0, 0.5, 0, 0), (0, 0));
+        assert_eq!(lod_governed(0, 0.5, 0, bits(f32::NAN)), (0, 0));
+    }
+
     #[test]
     fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
         let mut cell = 1.0f32.to_bits();
@@ -6344,11 +6535,38 @@ mod hdr_settings_tests {
                 assert_eq!(parse_extra(def, unset), Some(def.default_idx), "{key} {unset:?}");
             }
             assert_eq!(parse_extra(def, "7"), None, "{key}");
-            assert_eq!(parse_extra(def, "2"), (key == "steady_shadows").then_some(1), "{key}");
+            let two = matches!(key, "steady_shadows" | "fast_detail" | "road_ahead");
+            assert_eq!(parse_extra(def, "2"), two.then_some(1), "{key}");
+        }
+        for (key, numbers, not) in [
+            ("fg_by_load", ["40", "125", "1000"], "39"),
+            ("steady_fps", ["20", "50", "144"], "145"),
+            ("road_ahead", ["2", "2.5", "4"], "4.5"),
+        ] {
+            for number in numbers {
+                assert_eq!(parse_extra(def(key), number), Some(1), "{key} {number}");
+            }
+            assert_eq!(parse_extra(def(key), not), None, "{key} {not}");
         }
         assert_eq!(parse_extra(def("reflection_rays"), "more"), Some(1));
         assert_eq!(parse_extra(def("reflection_rays"), "Normal"), Some(0));
         assert_eq!(parse_extra(def("room_light"), "more"), None);
+    }
+
+    #[test]
+    fn the_graphics_preset_row_writes_the_key_its_switch_takes() {
+        let row = def("graphics_preset");
+        assert_eq!(row.choices[0].1, "", "the console's own: nothing set");
+        assert_eq!(crate::title_presets::parse_key(row.choices[1].1), Some(crate::title_presets::LOW));
+        for own in ["", "default", "series_s"] {
+            assert_eq!(parse_extra(row, own), Some(0), "{own:?}");
+        }
+        for low in ["low", "Low", "0x7c3f7b63", " 7C3F7B63 "] {
+            assert_eq!(parse_extra(row, low), Some(1), "{low}");
+        }
+        for other in ["0xcafebabe", "high"] {
+            assert_eq!(parse_extra(row, other), None, "{other}");
+        }
     }
 
     #[test]
@@ -6358,6 +6576,10 @@ mod hdr_settings_tests {
         assert!(!super::applied_at_start(even, super::Source::Default));
         for source in [super::Source::SettingsIni, super::Source::VictorySettings, super::Source::EnvOrLauncher] {
             assert!(super::applied_at_start(even, source), "{source:?}");
+        }
+        for key in ["fg_by_load", "fast_detail"] {
+            assert!(!super::applied_at_start(row(key), super::Source::Default), "{key}");
+            assert!(super::applied_at_start(row(key), super::Source::VictorySettings), "{key}");
         }
         assert!(super::applied_at_start(row("steady_shadows"), super::Source::Default));
         assert!(!super::applied_at_start(row("room_light"), super::Source::SettingsIni));

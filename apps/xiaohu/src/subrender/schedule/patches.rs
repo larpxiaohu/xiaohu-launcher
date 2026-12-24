@@ -59,6 +59,19 @@ const MIRROR_CODE: [(usize, &[u8]); 3] = [
     ),
 ];
 
+/// The title's release of a phase record, the one function the scheduler detours.
+const FREE_PHASE: usize = 0x04EA_5B20;
+/// Its first instructions: three pushes, `sub rsp, 0x20`, `mov rax, gs:[0x58]`.
+pub(super) const FREE_PHASE_CODE: [u8; 16] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00,
+];
+
+/// Whether that function still begins as in the retail image. Like
+/// [`foreign_call`], asked before anything is written.
+pub(super) fn free_phase_matches<'a>(read: impl FnOnce(usize, usize) -> &'a [u8]) -> bool {
+    read(FREE_PHASE, FREE_PHASE_CODE.len()) == FREE_PHASE_CODE.as_slice()
+}
+
 /// Returns whether the mapped caller and both helpers match the retail ABI.
 pub(super) fn mirror_matches<'a>(mut read: impl FnMut(usize, usize) -> &'a [u8]) -> bool {
     MIRROR_CODE
@@ -147,7 +160,7 @@ pub(in crate::subrender) fn place(
 ) -> Result<(), String> {
     detour(
         "phase release",
-        0x04EA_5B20,
+        FREE_PHASE,
         free_phase as *const () as usize,
         &FREE,
     )?;

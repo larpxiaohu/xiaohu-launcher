@@ -137,9 +137,44 @@ pub(crate) fn should_snapshot(dst_is_footprint: bool, resource: usize) -> bool {
     hit
 }
 
+/// When the bytes of a footprint copy are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fill {
+    /// Those kept when the title made the call.
+    Snapshot,
+    /// Title memory, now.
+    Now,
+    /// Title memory, when the list is submitted (every other copy).
+    AtSubmission,
+}
+
+/// `kept`: the call's bytes were kept as it was made. `tracked`: the copy goes
+/// into a hair colour table. `written`: a step before it on its list, or a
+/// submission still on the card, may write the source; its bytes are then not
+/// there yet, and what was kept is what the title had there before.
+pub(crate) fn fill(kept: bool, tracked: impl FnOnce() -> bool, written: impl FnOnce() -> bool) -> Fill {
+    if !(kept || tracked()) || written() {
+        Fill::AtSubmission
+    } else if kept {
+        Fill::Snapshot
+    } else {
+        Fill::Now
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_still_to_be_written_is_read_at_submission() {
+        assert_eq!(fill(true, || unreachable!(), || false), Fill::Snapshot);
+        assert_eq!(fill(false, || true, || false), Fill::Now);
+        assert_eq!(fill(true, || unreachable!(), || true), Fill::AtSubmission);
+        assert_eq!(fill(false, || true, || true), Fill::AtSubmission);
+        // Any other copy asks nothing about its source.
+        assert_eq!(fill(false, || false, || unreachable!()), Fill::AtSubmission);
+    }
 
     #[test]
     fn resolves_all_eight_hair_hashes_only() {

@@ -31,6 +31,17 @@ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f
 // {6D3F9F2C-A405-4C1D-B7E2-4F801C3BAD55}
 static const GUID TRACKED_PIECE_IID = { 0x6d3f9f2c, 0xa405, 0x4c1d, { 0xb7, 0xe2, 0x4f, 0x80, 0x1c, 0x3b, 0xad, 0x55 } };
 
+// The priority of a heap of streamed textures. Set while `trackedLock` is held, so that the heap's mark
+// and its priority change together whichever threads place, release and review.
+static void set_priority(ID3D12Heap* heap, D3D12_RESIDENCY_PRIORITY priority) {
+    ID3D12Device1* device1 = nullptr;
+    if (SUCCEEDED(heap->GetDevice(IID_PPV_ARGS(&device1)))) {
+        ID3D12Pageable* pageable = heap;
+        device1->SetResidencyPriority(1, &pageable, &priority);
+        device1->Release();
+    }
+}
+
 struct TrackedHeap {
     UINT64 liveCount;
     UINT64 lastUseMs;
@@ -90,6 +101,9 @@ public:
                 if (it->second.liveCount > 1) {
                     it->second.liveCount -= 1;
                 } else {
+                    // The allocator keeps empty heaps for the next textures, and this mark goes: a
+                    // demoted one would hold those at low priority with nobody left to raise it.
+                    if (it->second.demoted) set_priority(heap, D3D12_RESIDENCY_PRIORITY_NORMAL);
                     heaps->tracked.erase(it);
                 }
             }
@@ -401,25 +415,46 @@ extern "C" HRESULT xiaohu_d3d12ma_pregrow(Heaps* heaps, int pool_index, int* gre
     return hr;
 }
 
-// Collects up to `cap` AddRef'd cold non-target streamed-texture heaps (idle for
-// at least `coldMs` and not yet demoted) and marks them demoted. Caller must
-// Release each returned ID3D12Heap*.
-extern "C" UINT32 xiaohu_d3d12ma_demote_cold_heaps(Heaps* heaps, UINT64 coldMs, ID3D12Heap** out, UINT32 cap) {
-    if (!heaps || !heaps->trackStreamedHeaps || !out || cap == 0) return 0;
-    const UINT64 nowMs = GetTickCount64();
+// The heaps of streamed textures that are no targets, `rows` of three words each: the heap (a name
+// to compare, not a reference), the textures alive in it, and whether it is demoted. Returns how many
+// there are; no more than `cap` are written.
+extern "C" UINT32 xiaohu_d3d12ma_tracked(Heaps* heaps, UINT64* rows, UINT32 cap) {
+    if (!heaps || !heaps->trackStreamedHeaps || (!rows && cap != 0)) return 0;
     UINT32 count = 0;
+    AcquireSRWLockShared(&heaps->trackedLock);
+    for (const auto& kv : heaps->tracked) {
+        if (count < cap) {
+            rows[3 * count] = reinterpret_cast<UINT64>(kv.first);
+            rows[3 * count + 1] = kv.second.liveCount;
+            rows[3 * count + 2] = kv.second.demoted ? 1 : 0;
+        }
+        ++count;
+    }
+    ReleaseSRWLockShared(&heaps->trackedLock);
+    return count;
+}
+
+// Demotes the heap named `heap` to low priority, if it still has at most `mostLive` textures (the
+// caller found that many unused) and none was placed in it for `coldMs`. With `raise`, brings a demoted
+// one back to normal, whatever it holds. Whether it did.
+extern "C" BOOL xiaohu_d3d12ma_mark(Heaps* heaps, UINT64 heap, UINT64 mostLive, UINT64 coldMs, BOOL raise) {
+    if (!heaps || !heaps->trackStreamedHeaps) return FALSE;
+    const UINT64 nowMs = GetTickCount64();
+    BOOL done = FALSE;
     AcquireSRWLockExclusive(&heaps->trackedLock);
-    for (auto& kv : heaps->tracked) {
-        if (count >= cap) break;
-        TrackedHeap& info = kv.second;
-        if (info.liveCount > 0 && !info.demoted && nowMs >= info.lastUseMs && (nowMs - info.lastUseMs) >= coldMs) {
-            info.demoted = true;
-            kv.first->AddRef();
-            out[count++] = kv.first;
+    auto it = heaps->tracked.find(reinterpret_cast<ID3D12Heap*>(heap));
+    if (it != heaps->tracked.end()) {
+        TrackedHeap& info = it->second;
+        const bool cold = info.liveCount <= mostLive && nowMs >= info.lastUseMs && nowMs - info.lastUseMs >= coldMs;
+        if (raise ? info.demoted : (!info.demoted && cold)) {
+            info.demoted = !raise;
+            // A heap found here has a texture alive in it, which holds it.
+            set_priority(it->first, raise ? D3D12_RESIDENCY_PRIORITY_NORMAL : D3D12_RESIDENCY_PRIORITY_LOW);
+            done = TRUE;
         }
     }
     ReleaseSRWLockExclusive(&heaps->trackedLock);
-    return count;
+    return done;
 }
 
 // Collects up to `cap` AddRef'd previously-demoted non-target streamed-texture

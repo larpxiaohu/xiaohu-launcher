@@ -131,11 +131,22 @@ pub extern "system" fn create(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // Every answer but success leaves null in the caller's slot, never what
+    // stood there before.
+    let clear = || {
+        if !out.is_null() {
+            // SAFETY: a slot that is not null has room for a pointer.
+            unsafe { out.write(std::ptr::null()) };
+        }
+    };
     if parameters.is_null() || iid.is_null() {
+        clear();
         return E_INVALIDARG;
     }
     // SAFETY: checked non-null; the title passes its parameters and an id.
-    let (version, iid) = unsafe { (parameters.read(), &*iid) };
+    let (version, iid) = unsafe { (parameters.read(), iid.read()) };
+    let iid = &iid;
+    clear();
     tracing::info!(version = format_args!("{version:#x}"), "device: D3D12.X device made");
     if version != CHECKED_VERSION {
         tracing::warn!(
@@ -760,6 +771,34 @@ pub fn host_device_removed_reason(
     // SAFETY: plain COM query on a live D3D12 device.
     let hr = unsafe { device.GetDeviceRemovedReason() };
     hr.err().map(|e| e.code())
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    /// What `create` answers and what it leaves in a slot that held something.
+    fn asked(parameters: *const u32, iid: *const Iid) -> (HRESULT, bool) {
+        let mut out: This = std::ptr::dangling::<u64>().cast();
+        let answer = create(std::ptr::null(), parameters, iid, &mut out);
+        (answer, out.is_null())
+    }
+
+    #[test]
+    fn a_refused_device_leaves_null_in_the_callers_slot() {
+        let version = CHECKED_VERSION;
+        let unknown = guid(0xdead_beef, 0, 0, [0; 8]);
+        assert_eq!(asked(std::ptr::null(), &IID), (E_INVALIDARG, true));
+        assert_eq!(asked(&version, std::ptr::null()), (E_INVALIDARG, true));
+        assert_eq!(asked(&version, &unknown), (E_NOINTERFACE, true));
+    }
+
+    #[test]
+    fn asking_with_no_slot_only_says_whether_it_would_work() {
+        let version = CHECKED_VERSION;
+        assert_eq!(create(std::ptr::null(), &version, &IID, std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create(std::ptr::null(), std::ptr::null(), &IID, std::ptr::null_mut()), E_INVALIDARG);
+    }
 }
 
 #[cfg(test)]

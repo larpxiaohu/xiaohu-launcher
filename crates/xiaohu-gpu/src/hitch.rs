@@ -64,6 +64,73 @@ pub(crate) enum AllocKind {
 }
 
 const ALLOC_KINDS: usize = AllocKind::BufCommitOwned as usize + 1;
+
+impl AllocKind {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::TexHeap => "texture in a heap",
+            Self::HeapGrow => "heap",
+            Self::BufPlace => "placed buffer",
+            Self::TexObj => "texture",
+            Self::BufCommitShared => "shared buffer",
+            Self::BufCommitCardMap => "card-mapped buffer",
+            Self::BufCommitUav => "written buffer",
+            Self::BufCommitOwned => "own buffer",
+        }
+    }
+}
+
+/// The memory call that is told of with the frames it began and ended in.
+const SLOW_MEMORY_CALL: Duration = Duration::from_millis(2);
+/// How many are told of in a run.
+const SLOW_MEMORY_CALLS_TOLD: u64 = 4096;
+
+/// One memory call, for [`SLOW_MEMORY_CALL`]: when it began, and in which frame.
+#[derive(Clone, Copy)]
+struct CallBegan {
+    at: Instant,
+    frame: u64,
+}
+
+impl CallBegan {
+    fn now(at: Instant) -> Self {
+        Self { at, frame: crate::frame::current() }
+    }
+
+    /// Outside the window's lock.
+    fn ended(self, what: &'static str, now: Instant) {
+        static TOLD: AtomicU64 = AtomicU64::new(0);
+        let took = now.saturating_duration_since(self.at);
+        if took < SLOW_MEMORY_CALL || TOLD.fetch_add(1, Ordering::Relaxed) >= SLOW_MEMORY_CALLS_TOLD {
+            return;
+        }
+        tracing::info!(
+            what,
+            us = took.as_micros() as u64,
+            background = in_bg_alloc(),
+            from_frame = self.frame,
+            frame = crate::frame::current(),
+            "hitch explainer: a memory call took long"
+        );
+    }
+}
+
+/// Memory given back, on the thread that does it: kept across the release.
+pub(crate) struct Giving(CallBegan);
+
+impl Drop for Giving {
+    fn drop(&mut self) {
+        self.0.ended("release", Instant::now());
+    }
+}
+
+/// Keep the returned guard across the release of host objects.
+#[inline]
+#[must_use]
+pub(crate) fn giving() -> Option<Giving> {
+    ENABLED.load(Ordering::Relaxed).then(|| Giving(CallBegan::now(Instant::now())))
+}
+
 pub(crate) fn init() {
     static FLAG: OnceLock<bool> = OnceLock::new();
     let on = crate::perf_flags::env_bool_default_off(
@@ -134,6 +201,16 @@ pub(crate) enum PagingSub {
 const PAGING_SUBS: usize = PagingSub::BudgetBg as usize + 1;
 
 impl PagingSub {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Decommit | Self::DecommitBg => "decommit",
+            Self::Priority | Self::PriorityBg => "residency priority",
+            Self::Tiles => "tile mappings",
+            Self::Budget | Self::BudgetBg => "budget question",
+        }
+    }
+
     #[inline]
     const fn counts_in_paging_api(self) -> bool {
         !matches!(self, Self::Budget | Self::BudgetBg)
@@ -154,11 +231,11 @@ impl PagingSub {
         let sub = &mut window.paging_subs[self as usize];
         sub.advance(now);
         sub.active += 1;
-        Some(PagingGuard(self))
+        Some(PagingGuard(self, CallBegan::now(now)))
     }
 }
 
-pub(crate) struct PagingGuard(PagingSub);
+pub(crate) struct PagingGuard(PagingSub, CallBegan);
 
 impl Drop for PagingGuard {
     fn drop(&mut self) {
@@ -172,6 +249,8 @@ impl Drop for PagingGuard {
         let sub = &mut window.paging_subs[self.0 as usize];
         sub.advance(now);
         sub.active -= 1;
+        drop(window);
+        self.1.ended(self.0.name(), now);
     }
 }
 
@@ -391,6 +470,7 @@ impl Drop for Guard {
 pub(crate) struct AllocGuard {
     kind: AllocKind,
     lane: usize,
+    began: CallBegan,
 }
 
 impl Drop for AllocGuard {
@@ -406,6 +486,8 @@ impl Drop for AllocGuard {
         let lane = &mut window.alloc_lanes[self.lane];
         lane.advance(now);
         lane.active -= 1;
+        drop(window);
+        self.began.ended(self.kind.name(), now);
     }
 }
 
@@ -429,7 +511,7 @@ pub(crate) fn alloc(kind: AllocKind) -> Option<AllocGuard> {
     let l = &mut window.alloc_lanes[lane];
     l.advance(now);
     l.active += 1;
-    Some(AllocGuard { kind, lane })
+    Some(AllocGuard { kind, lane, began: CallBegan::now(now) })
 }
 
 /// Records the requested size and UAV flag of a synchronous committed
@@ -710,6 +792,7 @@ pub(crate) fn present(frame: u64) {
                 draw_wait_us = detail.draw_wait_us,
                 translate_us = detail.translate_us,
                 first_mesh_bind_us = detail.first_mesh_bind_us,
+                first_other_bind_us = detail.first_other_bind_us,
                 "hitch explainer: pipeline breakdown"
             );
         }
@@ -717,6 +800,8 @@ pub(crate) fn present(frame: u64) {
     crate::hitch_more::present(frame, now, hitch_len);
     crate::hitch_subphase::present(frame, now, hitch_len);
     crate::hitch_waits::present(frame, now, hitch_len);
+    crate::hitch_maps::present(frame, hitch_len);
+    crate::bind_watch::present(frame, hitch_len);
 }
 
 #[cfg(test)]

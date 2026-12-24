@@ -1509,6 +1509,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
+    "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
@@ -1609,6 +1610,18 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "graphics_preset", "page": "xiaohu", "section": "visual",
+      "section_label_key": "menu.section.visual", "section_label_fallback": "VISUAL / UPSCALING",
+      "label_key": "setting.graphics_preset.label", "label_fallback": "Graphics preset",
+      "about_key": "setting.graphics_preset.about", "about_fallback": "Which of the game's own presets it starts with. Series S is the one of the console, as before (or Series X's, if you start as that). Low is a lighter one: simpler light, grass, fog and distance, for about 4 % more fps (measured on an RTX 4070). Settings you chose yourself still count. Takes effect after a restart.",
+      "key": "XIAOHU_PRESET_KEY", "read_keys": ["XIAOHU_PRESET_KEY", "VICTORY_PRESET_KEY"],
+      "kind": "choice", "default": "series_s", "restart_needed": true,
+      "values": [
+        {"id": "series_s", "value": "", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Series S", "aliases": ["", "series_s", "Series S", "default"], "writes": [{"key": "XIAOHU_PRESET_KEY", "value": ""}]},
+        {"id": "low", "value": "0x7c3f7b63", "label_key": "menu.choice.low", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Low", "aliases": ["0x7c3f7b63", "low", "7c3f7b63"], "writes": [{"key": "XIAOHU_PRESET_KEY", "value": "0x7c3f7b63"}]}
+      ]
+    },
+    {
       "id": "frame_generation", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.frame_generation.label", "label_fallback": "Frame Generation",
@@ -1662,6 +1675,18 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "fg_by_load", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.fg_by_load.label", "label_fallback": "2x or 3x by load",
+      "about_key": "setting.fg_by_load.about", "about_fallback": "Frame generation runs at 2x, and at 3x while the game's own frame rate stays low, so that the picture stays near your monitor's rate. At 3x the picture reacts a little later, and more of what you see is generated. Needs frame generation at 2x or 3x, with MVFG as the generator or a card that offers 3x by itself. Not tested much yet. Changes at once.",
+      "key": "XIAOHU_FG_AUTO", "read_keys": ["XIAOHU_FG_AUTO", "VICTORY_FG_AUTO"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_FG_AUTO", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes", "auto", "monitor"], "writes": [{"key": "XIAOHU_FG_AUTO", "value": "1"}]}
+      ]
+    },
+    {
       "id": "reflex", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.reflex.label", "label_fallback": "NVIDIA Reflex",
@@ -1699,6 +1724,54 @@ function Get-SelfTestSchemaFixture {
         {"id": "30", "value": "30", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "30", "aliases": ["30"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "30"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "60", "value": "60", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "60", "aliases": ["60"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "60"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "uncapped", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
+      ]
+    },
+    {
+      "id": "steady_fps", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.steady_fps.label", "label_fallback": "Steady frame rate",
+      "about_key": "setting.steady_fps.about", "about_fallback": "When the graphics card falls behind, this gives up what is hardest to see, step by step: first, faces, light, water out of view and puddles are worked out less often, then objects get simpler nearer to you while you move. It all comes back when there is room. It aims for your frame-rate cap (60 at most), or for 45 fps without one. No help when the processor is the limit. The gain is not measured yet. Takes effect after a restart.",
+      "key": "XIAOHU_LOAD_GOVERNOR", "read_keys": ["XIAOHU_LOAD_GOVERNOR", "VICTORY_LOAD_GOVERNOR"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_LOAD_GOVERNOR", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_LOAD_GOVERNOR", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "fast_detail", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.fast_detail.label", "label_fallback": "Less detail while driving fast",
+      "about_key": "setting.fast_detail.about", "about_fallback": "From 40 km/h on, buildings and objects turn simple closer to you, most of all at 120 km/h, where 70 % of the detail distance is left. You may see them change ahead of the car. Slow down and full detail is back within about 3 seconds; on foot, while aiming and in cutscenes it is always full. Needs an upscaler. The gain is not measured on a drive yet. Changes at once.",
+      "key": "XIAOHU_FAST_DETAIL", "read_keys": ["XIAOHU_FAST_DETAIL", "VICTORY_FAST_DETAIL"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_FAST_DETAIL", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes", "2"], "writes": [{"key": "XIAOHU_FAST_DETAIL", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "road_ahead", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.road_ahead.label", "label_fallback": "Load ahead while driving",
+      "about_key": "setting.road_ahead.about", "about_fallback": "The game asks for buildings and objects around you and does not look at your speed. On also asks for those where you will be in about 3 seconds, from 36 km/h on, so that they can be there sooner. Needs 700 MB of free graphics memory or more, and loads more at once. If things ahead of you flicker or stand there twice, turn it off. What it gains is not measured yet. Takes effect after a restart.",
+      "key": "XIAOHU_ROAD_AHEAD", "read_keys": ["XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_ROAD_AHEAD", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes", "2", "2.5", "3", "3.5", "4"], "writes": [{"key": "XIAOHU_ROAD_AHEAD", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "console_pace", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.console_pace.label", "label_fallback": "Console pace for hidden work",
+      "about_key": "setting.console_pace.about", "about_fallback": "The console shows 30 frames a second, and the game does some work once a frame that hardly shows. On does it 30 times a second at any frame rate: the fine shape of faces, the upkeep of stored light (with ray tracing) and water that is out of view; the puddle map rests while it would come out the same. Faces and changing light can follow a moment later. The gain is not measured yet. Takes effect after a restart.",
+      "key": "XIAOHU_CONSOLE_PACE", "read_keys": ["XIAOHU_CONSOLE_PACE", "VICTORY_CONSOLE_PACE"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_CONSOLE_PACE", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_CONSOLE_PACE", "value": "1"}]}
       ]
     },
     {
@@ -3481,6 +3554,8 @@ function Invoke-SelfTestHeadless {
         $modelRtx40 = New-F1SettingsModel $schema $emptyEntries $locEn @{} 'NVIDIA GeForce RTX 4070'
         $rtx40FgIds = @($modelRtx40.ItemsById['frame_generation'].Choices | ForEach-Object { $_.Id })
         & $check ($modelRtx40.ItemsById.ContainsKey('mfg_unlocker') -and ($rtx40FgIds -contains '3x') -and ($rtx40FgIds -contains '4x')) 'RTX 40 F1 model exposes mfg_unlocker and 3x/4x frame_generation choices'
+        $rtx40Gen = $modelRtx40.ItemsById['frame_generator']
+        & $check ((@($rtx40Gen.Choices | ForEach-Object { $_.Id }) -contains 'mvfg') -and -not $rtx40Gen.RestartNeeded -and $rtx40Gen.About.Contains('MVFG is lighter on the card than DLSS') -and $modelRtx40.ItemsById.ContainsKey('fg_by_load')) 'RTX 40 F1 model offers MVFG, says it is lighter and may look different, and has 2x or 3x by load'
         $winLabels = @($model0.ItemsById['display_mode'].Choices | ForEach-Object { $_.Label }) -join ' | '
         & $check ($model0.ItemsById['display_mode'].Label -eq 'Window mode' -and $winLabels -ceq 'Automatic (full picture) | Window | Full screen') "display_mode uses locales\en.json labels ($winLabels)"
         # Window mode: no line = nobody has chosen; the empty line of older versions = a window gone back to; each choice has its word.
@@ -3622,7 +3697,12 @@ function Invoke-SelfTestHeadless {
                 @('steady_shadows', 'XIAOHU_GI_FRESH', 'VICTORY_GI_FRESH', 'off', 'on', $false, 'Steadier shadows on moving things'),
                 @('reflection_rays', 'XIAOHU_REFL_RAYS_HIGH', 'VICTORY_REFL_RAYS_HIGH', 'normal', 'more', $true, 'Reflection rays'),
                 @('room_light', 'XIAOHU_AMBIENT_ROOM_NEAR', 'VICTORY_AMBIENT_ROOM_NEAR', 'off', 'on', $true, 'Room light (experimental)'),
-                @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'))) {
+                @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'),
+                @('fg_by_load', 'XIAOHU_FG_AUTO', 'VICTORY_FG_AUTO', 'off', 'on', $false, '2x or 3x by load'),
+                @('steady_fps', 'XIAOHU_LOAD_GOVERNOR', 'VICTORY_LOAD_GOVERNOR', 'off', 'on', $true, 'Steady frame rate'),
+                @('fast_detail', 'XIAOHU_FAST_DETAIL', 'VICTORY_FAST_DETAIL', 'off', 'on', $false, 'Less detail while driving fast'),
+                @('road_ahead', 'XIAOHU_ROAD_AHEAD', 'VICTORY_ROAD_AHEAD', 'off', 'on', $true, 'Load ahead while driving'),
+                @('console_pace', 'XIAOHU_CONSOLE_PACE', 'VICTORY_CONSOLE_PACE', 'off', 'on', $true, 'Console pace for hidden work'))) {
             $swId, $swVar, $swAlias, $swOff, $swOn, $swRestart, $swLabel, $swStart = $sw
             if (-not $swStart) { $swStart = $swOff }
             [IO.File]::WriteAllText($spIntro, "", (New-Object Text.UTF8Encoding($false)))
@@ -3645,6 +3725,28 @@ function Invoke-SelfTestHeadless {
                 $swMsgs = (Read-LocaleCatalog $repo $swTag).Messages
                 & $check ($swMsgs["setting.$swId.about"] -and $swMsgs["setting.$swId.about"] -cne $locEn.Messages["setting.$swId.about"]) "$swId is translated ($swTag)"
             }
+        }
+        # Graphics preset: Low writes the preset's key, Series S (the default) the empty line; a key typed by hand is read.
+        [IO.File]::WriteAllText($spIntro, "", (New-Object Text.UTF8Encoding($false)))
+        $gpEntries = Read-SettingsFile $spIntro
+        $mGp = New-F1SettingsModel $schema $gpEntries $locEn @{}
+        $gpItem = $mGp.ItemsById['graphics_preset']
+        $gpLabels = @($gpItem.Choices | ForEach-Object { $_.Label }) -join ' | '
+        & $check ($gpItem.CurrentId -eq 'series_s' -and $gpItem.RestartNeeded -and $gpItem.Label -eq 'Graphics preset' -and $gpLabels -ceq 'Series S | Low') "graphics_preset: default series_s, restart_needed=true, choices $gpLabels"
+        Apply-F1SettingToEntries $gpItem.Spec 'low' $gpEntries $mGp.Header
+        Write-SettingsFile $spIntro $gpEntries
+        $mGpLow = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_KEY=0x7c3f7b63') -and $mGpLow.ItemsById['graphics_preset'].CurrentId -eq 'low') 'graphics_preset=low writes XIAOHU_PRESET_KEY=0x7c3f7b63 and reads back'
+        Apply-F1SettingToEntries $mGpLow.ItemsById['graphics_preset'].Spec 'series_s' $gpEntries $mGpLow.Header
+        Write-SettingsFile $spIntro $gpEntries
+        $mGpOwn = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ((@(([IO.File]::ReadAllText($spIntro)) -split "`r`n") -ccontains 'XIAOHU_PRESET_KEY=') -and $mGpOwn.ItemsById['graphics_preset'].CurrentId -eq 'series_s') 'graphics_preset=series_s round-trips via empty XIAOHU_PRESET_KEY='
+        [IO.File]::WriteAllText($spIntro, "VICTORY_PRESET_KEY=7c3f7b63`r`n", (New-Object Text.UTF8Encoding($false)))
+        $mGpHand = New-F1SettingsModel $schema (Read-SettingsFile $spIntro) $locEn @{}
+        & $check ($mGpHand.ItemsById['graphics_preset'].CurrentId -eq 'low') 'VICTORY_PRESET_KEY=7c3f7b63 typed by hand shows as low'
+        foreach ($gpTag in @('de', 'es', 'fr', 'it', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW')) {
+            $gpMsgs = (Read-LocaleCatalog $repo $gpTag).Messages
+            & $check ($gpMsgs['setting.graphics_preset.about'] -and $gpMsgs['setting.graphics_preset.about'] -cne $locEn.Messages['setting.graphics_preset.about'] -and $gpMsgs['setting.frame_generator.about'].Contains('RTX 4070')) "graphics_preset and the MVFG sentence are translated ($gpTag)"
         }
         # A setting without a row any more: its saved line stays in the file through another change.
         [IO.File]::WriteAllText($spIntro, "XIAOHU_SETTING_GRASS_LOD=2`r`n", (New-Object Text.UTF8Encoding($false)))

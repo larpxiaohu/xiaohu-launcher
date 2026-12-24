@@ -618,6 +618,11 @@ pub struct VideoPlanes {
     pub state_at: usize,
     pub playing: u8,
     pub set_at: usize,
+    /// Offset in the player of its movie (Bink's `HBINK`), and in that of
+    /// the number of the picture decoded last (`FrameNum`), as
+    /// `tex_bink_decode_frame` reads both ahead of its call of `writeback`.
+    pub movie_at: usize,
+    pub movie_frame_at: usize,
     pub sets_at: usize,
     pub set_stride: usize,
     pub plane_stride: usize,
@@ -702,6 +707,21 @@ pub struct MipCounts {
     pub motion: usize,
 }
 
+/// The graphics presets in the title's own data (`xiaohu_hle`
+/// `title_presets`): where the boot takes the console's.
+#[derive(Debug, Clone, Copy)]
+pub struct TitlePresets {
+    /// `boot(manager, settings)`: writes the console's key into the block
+    /// (+0x6f0: 0xdeadbeef on Series S, 0xbeefbabe on Series X) and ends in
+    /// a jump to `load`. Its one caller applies the block afterwards
+    /// ([`SettingsManager::apply`]).
+    pub boot: Function,
+    /// `load(manager, key, settings) -> bool`: looks the key up in the
+    /// manager's table and writes that preset's fields into the block; false,
+    /// and nothing written, for a key the table does not hold.
+    pub load: Function,
+}
+
 /// The title's settings manager, through which the layer's settings
 /// (`crate::settings`) reach it: at every apply of a settings block, and
 /// for a change made while the game runs, by the route the title's own
@@ -756,6 +776,10 @@ pub struct LodScale {
     pub scale: usize,
     /// Offset in the image of the distance made of it (a f32).
     pub metres: usize,
+    /// Offset in the image of the size under which small objects are not
+    /// drawn (a f32, `small_cull_threshold`): the settings' apply writes it
+    /// (+0x2243651), and each view takes it anew when it is made for a frame.
+    pub small_cull: usize,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1360,6 +1384,7 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    pub title_presets: Option<TitlePresets>,
     /// The title's world LOD scale and the metres global beside it, which
     /// the layer's `lod_scale` option holds (`apps/xiaohu` `hooks.rs`
     /// `lod_scale`).
@@ -1939,10 +1964,21 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    title_presets: Some(TitlePresets {
+        // push rsi, rdi; sub rsp, 28h.
+        boot: Function { rva: 0x5B5_6BC0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 48h (compared and
+        // called, never changed).
+        load: Function {
+            rva: 0x1D7_04F0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48],
+            rip_relative: &[],
+        },
+    }),
     // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
     // +0x5c7c855) and the metres global it is made into. The latter is
     // never clobbered: the hold does not write it.
-    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0, small_cull: 0x0684_984C }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -2038,6 +2074,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         state_at: 452,
         playing: 9,
         set_at: 108,
+        // tex_bink_decode_frame @0x1402EF326: mov rax, [player+50h]; mov eax, [rax+10h].
+        movie_at: 0x50,
+        movie_frame_at: 0x10,
         sets_at: 112,
         set_stride: 80,
         plane_stride: 16,

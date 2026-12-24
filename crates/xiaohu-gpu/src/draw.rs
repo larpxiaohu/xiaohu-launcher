@@ -5661,6 +5661,9 @@ struct Picks<T = crate::shadow::Shadow> {
     by_watch: crate::host::FastMap<WatchKey, WatchSlots>,
     /// Backing changes blocked by an earlier list, distinct from title writes.
     retry: Vec<u32>,
+    /// Slots written or freed that a submission left to the next pass
+    /// ([`late_slots`]).
+    left: Vec<u32>,
     /// Lazy sorted interval index over `by_watch`'s keys; invalidated only
     /// when a key is inserted into or removed from `by_watch` (or kept across
     /// small deltas when `XIAOHU_HEAP_PASS_INC_WATCH` is active).
@@ -5767,6 +5770,7 @@ impl<T> Picks<T> {
             by_entry: Default::default(),
             by_watch: Default::default(),
             retry: Vec::new(),
+            left: Vec::new(),
             watch_index: None,
             chunked_watch_index: None,
             watch_added: Vec::new(),
@@ -7298,6 +7302,266 @@ fn heap_pass_settle(
     met
 }
 
+/// The copies that views made at submissions read
+/// (`XIAOHU_HEAP_LATE_VIEWS`), until a pass takes them over.
+///
+/// A submission cannot tell whose the waiting views are: it makes those of
+/// lists to come as well, and their memory may not be written yet. Such a
+/// view is live from then on, and the frame's later lists would read through
+/// it what lay there before, where a null view gave them zeros: records of a
+/// culling program out of old bytes are a hung card. So every later submission
+/// that picks views by index asks these copies' refresh again. It then goes up
+/// ahead of its own lists, also when the submission that made the view is
+/// held back.
+///
+/// Until a submission relies on a pass begun after the last making: that pass
+/// has the views among its own, and its refresh goes up with this submission
+/// or went with an earlier one (`crate::host::heap_pass_order`).
+struct LateCopies<T = crate::shadow::Shadow> {
+    /// The newest pass that had been begun when the last view was made.
+    until: u64,
+    copies: Vec<(std::sync::Arc<T>, u64, u64)>,
+}
+
+static LATE_COPIES: Mutex<LateCopies> = Mutex::new(LateCopies::new());
+
+impl<T> LateCopies<T> {
+    const fn new() -> Self {
+        Self { until: 0, copies: Vec::new() }
+    }
+
+    /// A submission whose lists rely on the pass stamped `need` and that made
+    /// views reading `fresh` (their refresh asked), with `claimed` the newest
+    /// pass begun, read after the making: asks the refresh of the copies of
+    /// the views made before.
+    fn submission(
+        &mut self,
+        need: u64,
+        claimed: u64,
+        fresh: Vec<(std::sync::Arc<T>, u64, u64)>,
+        mut ask: impl FnMut(&std::sync::Arc<T>, u64, u64),
+    ) {
+        if need > self.until {
+            self.copies.clear();
+        }
+        for (copy, from, to) in &self.copies {
+            ask(copy, *from, *to);
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        self.until = self.until.max(claimed);
+        for (copy, from, to) in fresh {
+            let known = self.copies.iter_mut().find(|(c, a, b)| std::sync::Arc::ptr_eq(c, &copy) && *a <= to && from <= *b);
+            match known {
+                Some((_, a, b)) => (*a, *b) = ((*a).min(from), (*b).max(to)),
+                None => self.copies.push((copy, from, to)),
+            }
+        }
+    }
+}
+
+/// The time in which a heap pass has shown copies whose first bytes are not on
+/// the card.
+///
+/// A pass writes its slots at once, on a recording thread, and the card reads a
+/// slot picked by index when it runs a list. So a slot that was null when an
+/// earlier list was submitted is live for it if the card has not got there yet.
+/// Most copies hold their bytes by then. That of a buffer object used for the
+/// first time does not: they go up with the next submission, on the copy queue,
+/// and nothing orders them against the lists already sent. In between it reads
+/// as zeros, or as the copy that lay there before.
+struct FreshViews {
+    /// When the first such copy was shown (`crate::host::now_us`), 0: none.
+    since: AtomicU64,
+}
+
+static FRESH_VIEWS: FreshViews = FreshViews { since: AtomicU64::new(0) };
+/// Passes that showed such copies while submissions were in the air, the
+/// copies, those placed where another was before.
+static FRESH_SHOWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+impl FreshViews {
+    /// A pass has shown `copies` of them at `now`, with `flying` submissions
+    /// not finished: whether an earlier list may meet them.
+    fn shown(&self, copies: u64, flying: u64, now: u64) -> bool {
+        if copies == 0 || flying == 0 {
+            return false;
+        }
+        // (An earlier pass's wait still: the older time stands.)
+        let _ = self.since.compare_exchange(0, now.max(1), Ordering::AcqRel, Ordering::Relaxed);
+        true
+    }
+
+    /// A submission, which brings their bytes, begins: whether any wait.
+    fn waiting(&self) -> bool {
+        self.since.load(Ordering::Acquire) != 0
+    }
+
+    /// ... at `now`: how long they were shown without.
+    fn sent(&self, now: u64) -> Option<u64> {
+        let since = self.since.swap(0, Ordering::AcqRel);
+        (since != 0).then(|| now.saturating_sub(since))
+    }
+}
+
+/// A pass has made its slots. `before`: `crate::shadow::first_uploads` before
+/// it did. (A copy another thread used first in that time counts too.)
+fn fresh_views_shown(before: [u64; 2]) {
+    let now = crate::shadow::first_uploads();
+    let copies = now[0].saturating_sub(before[0]);
+    if copies == 0 {
+        return;
+    }
+    let (started, finished) = crate::host::submissions();
+    if FRESH_VIEWS.shown(copies, started.saturating_sub(finished), crate::host::now_us()) {
+        for (total, n) in FRESH_SHOWN.iter().zip([1, copies, now[1].saturating_sub(before[1])]) {
+            total.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The title submits: the bytes of the copies in [`FRESH_VIEWS`] go up with
+/// it. One load where there are none.
+fn fresh_views_sent() {
+    if !FRESH_VIEWS.waiting() {
+        return;
+    }
+    if let Some(hold) = crate::perf_flags::test_fresh_views_hold() {
+        std::thread::sleep(hold);
+    }
+    let Some(us) = FRESH_VIEWS.sent(crate::host::now_us()) else { return };
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let total_us = TOTAL_US.fetch_add(us, Ordering::Relaxed) + us;
+    let longest_us = LONGEST_US.fetch_max(us, Ordering::Relaxed).max(us);
+    if times.is_power_of_two() {
+        let (started, finished) = crate::host::submissions();
+        let [passes, copies, reused] = FRESH_SHOWN.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(
+            times, passes, copies, reused, us, total_us, longest_us,
+            flying = started.saturating_sub(finished),
+            frame = crate::frame::current(),
+            "heap pass: buffer objects used for the first time were shown while earlier lists were on the card, and their \
+             bytes go up only now (reused: placed where another copy was; whether those lists pick them is not known)"
+        );
+    }
+}
+
+/// Whether the title can write the memory of `copy` for a later list with the
+/// layer hearing of it only when that list is submitted ([`LateCopies`]). The
+/// layer's own card buffers get their bytes by the title's events (the feed,
+/// the pieces, a lock's close). A buffer object's too, but under a write lock
+/// still open the bytes have no event yet: a submission that uses it takes
+/// them as they are (`HostList::note_open_use`).
+fn late_bytes(copy: &crate::shadow::Shadow) -> bool {
+    !copy.only_held() || copy.uploaded()
+}
+
+/// Asks on `list` the bytes `[from, to)` of a copy of [`late_bytes`] once
+/// more. Nothing to ask of a buffer object with no write lock open: they went
+/// up at its close. Whether it asked.
+fn ask_late_again(copy: &std::sync::Arc<crate::shadow::Shadow>, list: &HostList, from: u64, to: u64) -> bool {
+    if copy.only_held() && !copy.has_open_upload_lock() {
+        return false;
+    }
+    copy.refresh(list, from, to - from, Ask::sized(Who::HeapViews, to - from));
+    true
+}
+
+/// Of the slots `named` since the last pass, those a submission may make: the
+/// null ones. A slot that shows something may be in use by a list on the card,
+/// whatever the title did to it since (a free, the same record again): it goes
+/// into `left`, for the next pass to look at as it would have. A slot held for
+/// lists in flight is named again when its hold ends.
+fn late_slots(named: Vec<u32>, held: impl Fn(u32) -> bool, live: impl Fn(u32) -> bool, left: &mut Vec<u32>) -> Vec<u32> {
+    let mut make = Vec::with_capacity(named.len());
+    for index in named {
+        if held(index) {
+            continue;
+        }
+        if live(index) { left.push(index) } else { make.push(index) }
+    }
+    make
+}
+
+/// Counts of `XIAOHU_HEAP_LATE_VIEWS` ([`late_views_line`]): submissions that
+/// pick views by index, those that found views waiting, makings, slots made,
+/// their microseconds, copies asked again, KB of those copied whole, their
+/// microseconds, views looked at, null ones of bodies, null ones of culling.
+static LATE_VIEWS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// The longest a submission spent on it, microseconds.
+static LATE_LONGEST: AtomicU64 = AtomicU64::new(0);
+/// The passes since the start and their microseconds, to set against it.
+static LATE_PASSES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Adds a submission's counts to [`LATE_VIEWS`] and says them all now and
+/// then.
+fn late_views_line(mode: crate::perf_flags::LateViews, now: [u64; 11], frame: u64) {
+    for (total, n) in LATE_VIEWS.iter().zip(now) {
+        total.fetch_add(n, Ordering::Relaxed);
+    }
+    let [submissions, waiting, makings, slots, us, again, again_kb, again_us, looked, null_body, null_cull] =
+        LATE_VIEWS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    LATE_LONGEST.fetch_max(now[4] + now[7], Ordering::Relaxed);
+    static NULL: AtomicU64 = AtomicU64::new(0);
+    if mode.makes() && now[9] + now[10] != 0 && NULL.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(body = now[9], cull = now[10], frame, "heap pass: late views: null at their submission all the same");
+    }
+    if submissions == 1 || submissions.is_multiple_of(2048) {
+        tracing::info!(
+            ?mode, submissions, waiting, makings, slots, us, again, again_kb, again_us,
+            longest_us = LATE_LONGEST.load(Ordering::Relaxed),
+            passes = LATE_PASSES[0].load(Ordering::Relaxed),
+            passes_us = LATE_PASSES[1].load(Ordering::Relaxed),
+            looked, null_body, null_cull, frame,
+            "heap pass: late views, since the start (null_body, null_cull: views that programs of these lists pick \
+             themselves, null at the submission)"
+        );
+    }
+}
+
+/// Of the views the programs of `lists` pick by index, as far as they are
+/// known ([`HostList::own_views`]): how many, and how many are null though the
+/// title has written them, of bodies and of culling. Behind the wait for the
+/// pass.
+fn null_own_views(lists: &[&HostList]) -> [u64; 3] {
+    use crate::cullfirst::{IndexUser, OwnView};
+    let mut met = [0; 3];
+    for list in lists {
+        let at = list.view_heap();
+        if at == 0 {
+            continue;
+        }
+        // SAFETY: as in `before_submission`.
+        let heap = unsafe { &*(at as *const crate::descriptor::Heap) };
+        let Some(host) = heap.host() else { continue };
+        for (user, view) in list.own_views() {
+            let mut look = |index: u32| {
+                let Some(handle) = heap.handle(index) else { return };
+                met[0] += 1;
+                if host.written_and_null(index, handle) {
+                    met[if user == IndexUser::Body { 1 } else { 2 }] += 1;
+                }
+            };
+            match view {
+                OwnView::Slot(index) => look(index),
+                OwnView::At(address) => {
+                    let mut words = [0u8; 8];
+                    if crate::host::read_title(address as *const u8, &mut words) {
+                        for word in words.chunks_exact(4) {
+                            look(u32::from_le_bytes([word[0], word[1], word[2], word[3]]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    met
+}
+
 /// The title submits `lists`: before any lock of the layer is taken, sees to
 /// it that the buffer views written for them are made ([`heap_pass_settle`])
 /// and waits for the heap pass they rely on ([`wait_for_heap_pass`]).
@@ -7316,6 +7580,7 @@ pub(crate) fn before_submission(lists: &[This]) {
     static CULL: AtomicU64 = AtomicU64::new(0);
     // Makings, their slots and their microseconds.
     static MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    fresh_views_sent();
     let hosts: Vec<&HostList> = lists.iter().flat_map(|&l| crate::list::host_lists_of(l)).collect();
     if hosts.iter().all(|h| h.heap_pass_needed() == 0) {
         return;
@@ -7324,7 +7589,11 @@ pub(crate) fn before_submission(lists: &[This]) {
     // a heap until the lists that use it have run.
     let heap_of = |at: usize| (at != 0).then(|| unsafe { &*(at as *const crate::descriptor::Heap) });
     let host_of = |list: &HostList| heap_of(list.view_heap()).and_then(|heap| heap.host());
-    let mode = crate::perf_flags::heap_pass_catch_up();
+    let late = crate::perf_flags::heap_late_views();
+    // (`LateCopies` counts on the pass's refresh going with a submission.)
+    let makes = late.makes() && crate::host::heap_pass_at_submit();
+    let mode = if makes { crate::perf_flags::CatchUp::All } else { crate::perf_flags::heap_pass_catch_up() };
+    let mut fresh = Vec::new();
     let mut slots = 0;
     let at = Submission {
         now: crate::frame::current().saturating_add(1),
@@ -7340,7 +7609,7 @@ pub(crate) fn before_submission(lists: &[This]) {
                 && let Some(heap) = heap_of(heap)
                 && let Some(host) = heap.host()
             {
-                slots += make_written_views(hosts[0], heap, host);
+                slots += make_written_views(hosts[0], heap, host, makes.then_some(&mut fresh));
             }
         }
     });
@@ -7391,7 +7660,36 @@ pub(crate) fn before_submission(lists: &[This]) {
              ones; XIAOHU_HEAP_PASS_CATCH_UP=2 makes them)"
         );
     }
-    wait_for_heap_pass(|| hosts.iter().map(|h| h.heap_pass_needed()).max().unwrap_or(0));
+    let need = || hosts.iter().map(|h| h.heap_pass_needed()).max().unwrap_or(0);
+    let mut again = [0; 3];
+    if makes {
+        let started = std::time::Instant::now();
+        let mut whole = 0;
+        let claimed = HEAP_PASS_CLAIMED.load(Ordering::SeqCst);
+        LATE_COPIES.lock().unwrap_or_else(|e| e.into_inner()).submission(need(), claimed, fresh, |copy, from, to| {
+            if ask_late_again(copy, hosts[0], from, to) {
+                again[0] += 1;
+                if copy.unwatched() {
+                    whole += to - from;
+                }
+            }
+        });
+        again[1] = whole >> 10;
+        again[2] = started.elapsed().as_micros() as u64;
+    }
+    wait_for_heap_pass(need);
+    if late != crate::perf_flags::LateViews::Off {
+        let waited = met.since || met.unclaimed || met.body || met.cull;
+        let [looked, null_body, null_cull] = if late.counts() { null_own_views(&hosts) } else { [0; 3] };
+        let (makings, us) = if met.made { (1, us) } else { (0, 0) };
+        late_views_line(
+            late,
+            [
+                1, u64::from(waited), makings, slots as u64, us, again[0], again[1], again[2], looked, null_body, null_cull,
+            ],
+            at.now - 1,
+        );
+    }
 }
 
 /// Makes the slots of `host` the title wrote since its last pass, as a pass
@@ -7400,7 +7698,15 @@ pub(crate) fn before_submission(lists: &[This]) {
 ///
 /// Changes of memory and releases stay with the next pass, which looks for
 /// them from where the last one ended.
-fn make_written_views(first: &HostList, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap) -> usize {
+///
+/// With `late` only null slots are made ([`late_slots`]), and the copies they
+/// read are added to it ([`LateCopies`]).
+fn make_written_views(
+    first: &HostList,
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    mut late: Option<&mut Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+) -> usize {
     let _hitch = crate::hitch::Kind::HeapPass.enter();
     let _zone = xiaohu_tracy::zone!("heap_pass: written views at a submission");
     let preresolve = crate::perf_flags::heap_pass_preresolve();
@@ -7423,6 +7729,9 @@ fn make_written_views(first: &HostList, heap: &crate::descriptor::Heap, host: &c
     }
     slots.sort_unstable();
     slots.dedup();
+    if late.is_some() {
+        slots = late_slots(slots, |index| host.buffer_slot_held(index), |index| host.slot_live(index), &mut picks.left);
+    }
     #[cfg(feature = "diagnostics")]
     picks.rewritten.named(&slots);
     let buffers = host.pass_at_submission();
@@ -7452,6 +7761,11 @@ fn make_written_views(first: &HostList, heap: &crate::descriptor::Heap, host: &c
     drop(waiting);
     for (_, (shadow, from, to)) in fresh {
         shadow.refresh(first, from, to - from, Ask::sized(Who::HeapViews, to - from));
+        if let Some(late) = late.as_deref_mut()
+            && late_bytes(&shadow)
+        {
+            late.push((shadow, from, to));
+        }
     }
     HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
     slots.len()
@@ -12054,14 +12368,16 @@ impl State {
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                // Each emitted view occupies the next slot in this thread's RTV heap.
-                rtvs.len() > 1 && rtvs.len() <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize
-                    && crate::perf_flags::opt_target_heap_ranges(),
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
+            crate::bind_watch::time(crate::bind_watch::Call::Targets, || {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    // Each emitted view occupies the next slot in this thread's RTV heap.
+                    rtvs.len() > 1 && rtvs.len() <= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize
+                        && crate::perf_flags::opt_target_heap_ranges(),
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            })
         };
         self.scratch.rtvs = rtvs;
     }
@@ -13264,20 +13580,31 @@ impl State {
             crate::devloss::record_bind(self.list_type, p.bind_id, draw_kind);
             {
                 let _z = xiaohu_tracy::zone_fine!("bind: host SetPipelineState");
-                let first_mesh_bind = p.mesh
+                let on_compute = matches!(self.list_type, crate::devloss::ListType::Compute);
+                // (Of other pipelines only the hitch explainer asks.)
+                let first_bind = (p.mesh || crate::hitch::enabled())
                     && p.first_mesh_bind_pending.load(Ordering::Relaxed)
                     && p.first_mesh_bind_pending.swap(false, Ordering::Relaxed);
-                if first_mesh_bind {
-                    let _hitch = crate::hitch::Kind::Pipeline.enter();
-                    let _hitch_detail = crate::pipeline::hitch_detail::enter_first_mesh_bind();
+                if first_bind {
+                    let hitch = crate::hitch::Kind::Pipeline.enter();
+                    let hitch_detail = crate::pipeline::hitch_detail::enter_first_bind(p.mesh);
                     let t0 = std::time::Instant::now();
                     // SAFETY: an open list and a live pipeline.
-                    p.first_bind.run(pso_raw, || unsafe { list.list.SetPipelineState(pso) });
-                    crate::pipeline::note_first_mesh_bind(t0.elapsed().as_nanos() as u64);
+                    crate::bind_watch::bind(p, pso_raw, list.id(), self.targets_key, on_compute, || {
+                        p.first_bind.run(pso_raw, || unsafe { list.list.SetPipelineState(pso) });
+                    });
+                    let took = t0.elapsed();
+                    drop((hitch_detail, hitch));
+                    crate::pipeline::note_first_bind(p, took);
                 } else {
                     // SAFETY: an open list and a live pipeline.
-                    p.first_bind.run(pso_raw, || unsafe { list.list.SetPipelineState(pso) });
+                    crate::bind_watch::bind(p, pso_raw, list.id(), self.targets_key, on_compute, || {
+                        p.first_bind.run(pso_raw, || unsafe { list.list.SetPipelineState(pso) });
+                    });
                 }
+            }
+            if p.mesh {
+                crate::bind_scout::bound(&p.watch.scouted, pso);
             }
             self.host_pipeline = pso_raw;
             if p.mesh {
@@ -13404,6 +13731,35 @@ impl State {
         }
     }
 
+    /// Notes on `list` the views a dispatch of `p` picks by index, where the
+    /// processor can tell (`XIAOHU_HEAP_LATE_VIEWS=count` or `verify`).
+    fn note_own_views(&self, list: &HostList, p: &HostPipeline) {
+        use crate::cullfirst::{IndexUser, OwnView, OwnViews};
+        thread_local! {
+            static KNOWN: std::cell::RefCell<crate::host::FastMap<u64, Option<(IndexUser, OwnViews)>>> = Default::default();
+        }
+        for stage in &p.stages {
+            let shader = &stage.shader;
+            let known = KNOWN.with_borrow_mut(|known| *known.entry(shader.hash_u64).or_insert_with(|| shader.own_views()));
+            match known {
+                Some((user, OwnViews::RootWord { root, word })) => {
+                    if let Some(&index) = self.compute.get(root).and_then(|root| root.words().get(word)) {
+                        list.note_own_view(user, OwnView::Slot(index));
+                    }
+                }
+                Some((user, OwnViews::Constants { root, entry, at })) => {
+                    if let Some(&Root::Table(table)) = self.compute.get(root)
+                        && let Some(View::Constant(address, _)) = crate::descriptor::view(table + entry)
+                        && address != 0
+                    {
+                        list.note_own_view(user, OwnView::At(address + at));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     pub(crate) fn bind<const CAMERA: bool>(
         &mut self,
         list: &HostList,
@@ -13413,6 +13769,9 @@ impl State {
     ) -> bool {
         let _zone = xiaohu_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         self.on_bind_stat();
+        if compute && crate::perf_flags::heap_late_views().counts() {
+            self.note_own_views(list, p);
+        }
         let setup_mode = crate::perf_flags::bind_setup_fast();
         let table_plan_mode = crate::perf_flags::bind_table_plan();
         let camera = if CAMERA { camera_override::begin(p) } else { None };
@@ -13522,11 +13881,13 @@ impl State {
                     let _z = xiaohu_tracy::zone_fine!("bind: host SetRootSignature");
                     // SAFETY: an open list and a live root signature.
                     unsafe {
-                        if compute {
-                            l.SetComputeRootSignature(&p.root);
-                        } else {
-                            l.SetGraphicsRootSignature(&p.root);
-                        }
+                        crate::bind_watch::time(crate::bind_watch::Call::Root, || {
+                            if compute {
+                                l.SetComputeRootSignature(&p.root);
+                            } else {
+                                l.SetGraphicsRootSignature(&p.root);
+                            }
+                        });
                     }
                 });
                 self.stat(
@@ -15470,6 +15831,7 @@ impl State {
         LAST_HEAP_PASS_FRAME.fetch_max(frame.max(crate::frame::current()), Ordering::Release);
         REARM_WRITES_SINCE_PASS.store(0, Ordering::Relaxed);
         let locked_us = measure_phases.then(|| started.elapsed().as_micros() as u64);
+        let first_uploads = crate::shadow::first_uploads();
         #[allow(unused_mut)]
         let (seq, ended, mut slots, written_slots, why, all_why, all, sources, preresolve_leftover, preresolve_deferred) = {
             let _z = xiaohu_tracy::zone!("heap_pass: gather slots");
@@ -15499,6 +15861,13 @@ impl State {
                 (slots, written, sources)
             };
             let gathered = slots.len();
+            if !picks.left.is_empty() {
+                let left = std::mem::take(&mut picks.left);
+                slots.extend_from_slice(&left);
+                written_slots.extend(left);
+                written_slots.sort_unstable();
+                written_slots.dedup();
+            }
             let written = slots.len();
             slots.append(&mut picks.retry);
             let mut why = [0u64; 5];
@@ -15991,6 +16360,7 @@ impl State {
         // HEAP_PICKS independently of that work.
         drop(kept);
         drop(_waiting);
+        fresh_views_shown(first_uploads);
         _full_zone.text(format_args!("slots={} copies={} workers={}", slots.len(), span_count, workers));
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -16027,6 +16397,10 @@ impl State {
         HEAP_PASS_DONE.tell();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(span_count as u64, Ordering::Relaxed);
+        if crate::perf_flags::heap_late_views() != crate::perf_flags::LateViews::Off {
+            LATE_PASSES[0].fetch_add(1, Ordering::Relaxed);
+            LATE_PASSES[1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
         let pass_num = HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         if mid_frame {
@@ -16387,6 +16761,13 @@ impl State {
         if p.static_meta.hair_resolve {
             self.note_hair_tables();
         }
+        if crate::host::depth_copy_direct()
+            && p.stages.first().is_some_and(|s| crate::host::is_depth_copy(&s.shader.hash))
+            && self.depth_copied(list, p, [x, y, z], threads)
+        {
+            list.draw_counts.dispatched();
+            return;
+        }
         if !self.bind::<CAMERA>(list, p, true, crate::devloss::DrawKind::Dispatch) {
             list.draw_counts.dropped();
             return;
@@ -16445,12 +16826,16 @@ impl State {
                 // and dword are the pipeline's.
                 unsafe {
                     self.sent.dispatch_parts(list, param, dword, x.div_ceil(crate::indirect::PART), |_, base| {
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                        crate::bind_watch::time(crate::bind_watch::Call::Dispatch, || {
+                            list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                        });
                     });
                 }
             }
             // SAFETY: an open list with everything set.
-            None => unsafe { list.list.Dispatch(x, y, z) },
+            None => crate::bind_watch::time(crate::bind_watch::Call::Dispatch, || unsafe {
+                list.list.Dispatch(x, y, z);
+            }),
         }
         order_compute_output(list, p);
         if let Some(tok) = replay_token {
@@ -16950,6 +17335,25 @@ impl State {
             return false;
         };
         crate::gi_fresh::after(list, &desc, &Views { diffuse, glow, seen, far, depth, surface })
+    }
+
+    /// In place of the title's copy of a whole lamp shadow map by a compute
+    /// program (`crate::host::is_depth_copy`), whose table 0 holds the map
+    /// read and, 8 dwords on, the map written: a copy on the card
+    /// (`HostList::depth_copied`). False if the program has to run.
+    fn depth_copied(&self, list: &HostList, p: &HostPipeline, asked: [u32; 3], threads: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(true).first() else {
+            return false;
+        };
+        let shown = |offset: u64| -> Option<View> {
+            let raw = crate::descriptor::view(table + offset * 4)?;
+            Some(crate::descriptor::host::placed_texture(&raw).unwrap_or(raw))
+        };
+        let (Some(View::Shader(source, _)), Some(View::Unordered(dest, ..))) = (shown(0), shown(8)) else {
+            return false;
+        };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        list.depth_copied(source as This, dest as This, groups)
     }
 
     /// The view at `(slot, offset)` of the compute tables as the title bound
@@ -18445,12 +18849,16 @@ impl State {
                         let t0 = std::time::Instant::now();
                         // SAFETY: an open list with everything set; D3D12 caps mesh
                         // thread groups per dimension at 65,535.
-                        unsafe { l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1) };
+                        crate::bind_watch::time(crate::bind_watch::Call::Mesh, || unsafe {
+                            l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1);
+                        });
                         crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
                     } else {
                         // SAFETY: an open list with everything set; D3D12 caps mesh
                         // thread groups per dimension at 65,535.
-                        unsafe { l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1) };
+                        crate::bind_watch::time(crate::bind_watch::Call::Mesh, || unsafe {
+                            l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1);
+                        });
                     }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
@@ -18474,6 +18882,23 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Lowers the budget of the bound light cache schedule to what is due in
+    /// a frame of this length ([`crate::cache_turns`]). Some(slot, place) if
+    /// it did: the title's own is to be put back behind the dispatch.
+    fn fewer_turns(&mut self, hz: u32) -> Option<(u32, u32)> {
+        let Some((slot, at)) = crate::cache_turns::budget_at(self.compute.iter().map(Root::words)) else {
+            once!("light caches: the title's budget is not where it is looked for; it stays as it is");
+            return None;
+        };
+        let cells = crate::cache_turns::budget(hz);
+        if cells >= crate::cache_turns::BUDGET {
+            return None;
+        }
+        once!(cells, slot, at, "light caches: fewer cells by turns in a frame (first time)");
+        self.set_constants(true, slot, &[cells], at);
+        Some((slot, at))
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -21882,8 +22307,9 @@ impl State {
             crate::barriers::drop_covered::work(list);
             crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
             unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
+                crate::bind_watch::time(crate::bind_watch::Call::Draw, || {
+                    list.list.DrawInstanced(count, instances, from, first_instance);
+                })
             };
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -22093,8 +22519,9 @@ impl State {
             crate::barriers::drop_covered::work(list);
             crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
             unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                crate::bind_watch::time(crate::bind_watch::Call::Draw, || {
+                    list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance);
+                })
             };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -22250,6 +22677,14 @@ impl State {
             crate::pipeline::ResolvedPipeline::Ready(p) if kind != DISPATCH && self.masked_out_with(&p) => {
                 (Err(DrawSkip::Masked), IndirectOutcome::Ran)
             }
+            // A check of the light caches that is not due: nothing to record.
+            crate::pipeline::ResolvedPipeline::Ready(p)
+                if kind == DISPATCH
+                    && (max, count) == (1, None)
+                    && p.stages.first().is_some_and(|s| crate::light_check::left_out(&s.shader.hash)) =>
+            {
+                (Err(DrawSkip::Masked), IndirectOutcome::Ran)
+            }
             crate::pipeline::ResolvedPipeline::Ready(p) => {
                 if kind == DISPATCH
                     && crate::refl_calm::puts_back()
@@ -22261,7 +22696,20 @@ impl State {
                     self.host_roots[1] = 0;
                     self.sent.begin(true);
                 }
-                match self.execute_indirect_resolved::<CAMERA>(list, (kind, stride, max), arguments, count, sig_cell, &p) {
+                // The title's budget of light cache cells, for this one dispatch.
+                let turns = if kind == DISPATCH
+                    && let Some(hz) = crate::cache_turns::hz()
+                    && p.stages.first().is_some_and(|s| crate::cache_turns::is_schedule(&s.shader.hash))
+                {
+                    self.fewer_turns(hz)
+                } else {
+                    None
+                };
+                let ran = self.execute_indirect_resolved::<CAMERA>(list, (kind, stride, max), arguments, count, sig_cell, &p);
+                if let Some((slot, at)) = turns {
+                    self.set_constants(true, slot, &[crate::cache_turns::BUDGET], at);
+                }
+                match ran {
                     IndirectOutcome::Ran => {
                         if kind == DISPATCH
                             && p.stages.first().is_some_and(|s| crate::gi_fill::is_gather(&s.shader.hash))
@@ -22822,14 +23270,16 @@ impl State {
                             crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
                             self.sent.forget(true, base.0);
                         } else {
-                            list.list.ExecuteIndirect(
-                                sig_ref,
-                                max,
-                                bounded_ref,
-                                at,
-                                counter_buf,
-                                counter_offset,
-                            )
+                            crate::bind_watch::time(crate::bind_watch::Call::Indirect, || {
+                                list.list.ExecuteIndirect(
+                                    sig_ref,
+                                    max,
+                                    bounded_ref,
+                                    at,
+                                    counter_buf,
+                                    counter_offset,
+                                )
+                            })
                         }
                     };
                 }
@@ -23076,14 +23526,16 @@ impl State {
                     crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
                     self.sent.forget(true, base.0);
                 } else {
-                    list.list.ExecuteIndirect(
-                        sig_ref,
-                        max,
-                        bounded_ref,
-                        at,
-                        counter.as_ref().map(|(s, _, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at, _)| s.offset(*at)),
-                    )
+                    crate::bind_watch::time(crate::bind_watch::Call::Indirect, || {
+                        list.list.ExecuteIndirect(
+                            sig_ref,
+                            max,
+                            bounded_ref,
+                            at,
+                            counter.as_ref().map(|(s, _, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at, _)| s.offset(*at)),
+                        )
+                    })
                 }
             };
             if let Some(t0) = first_mesh_t0 {
@@ -23380,14 +23832,16 @@ impl State {
                     crate::indirect::execute_split(list, signature, (&bounded, at), *base, *plan);
                     self.sent.forget(true, base.0);
                 } else {
-                    list.list.ExecuteIndirect(
-                        &signature,
-                        max,
-                        &bounded,
-                        at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
+                    crate::bind_watch::time(crate::bind_watch::Call::Indirect, || {
+                        list.list.ExecuteIndirect(
+                            &signature,
+                            max,
+                            &bounded,
+                            at,
+                            counter.as_ref().map(|(s, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        )
+                    })
                 }
             };
             if let Some(t0) = first_mesh_t0 {
@@ -29009,7 +29463,8 @@ mod picks_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        HeapPass, HeapPassDone, Mutex, Picked, Picks, Settled, Submission, heap_pass_relied_on, heap_pass_settle,
+        FreshViews, HeapPass, HeapPassDone, LateCopies, Mutex, Picked, Picks, Settled, Submission, ask_late_again,
+        heap_pass_relied_on, heap_pass_settle, late_bytes, late_slots,
     };
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
@@ -29530,6 +29985,104 @@ mod picks_tests {
         let mode = crate::perf_flags::CatchUp::Bodies;
         let at = Submission { now: 11, claimed: &claimed, completed: &completed, mode };
         assert_eq!(heap_pass_settle(&[&list], &at, |_| false, || panic!("nothing is waiting")), Settled::default());
+    }
+
+    /// The order that makes a late view dangerous: the submission of list A
+    /// makes the views waiting, one of list B among them. Then the title
+    /// writes the memory of B's view and submits B, which finds nothing
+    /// waiting. Without the second ask B reads what lay there before.
+    #[test]
+    fn a_view_made_for_an_earlier_submission_has_its_bytes_brought_again_for_a_later_one() {
+        use std::cell::Cell;
+        let b_view = Arc::new(7u32);
+        let (memory, card) = (Cell::new("old"), Cell::new("none"));
+        let mut late = LateCopies::new();
+        // A's submission, frame 10 (stamp 11): makes B's view, refreshed now.
+        card.set(memory.get());
+        late.submission(11, 11, vec![(b_view.clone(), 0, 64)], |_, _, _| panic!("nothing was made before"));
+        memory.set("B's");
+        assert_eq!(card.get(), "old", "what B would read through a live view");
+        let mut asked = Vec::new();
+        late.submission(11, 11, Vec::new(), |copy, from, to| {
+            asked.push((**copy, from, to));
+            card.set(memory.get());
+        });
+        assert_eq!((card.get(), asked), ("B's", vec![(7, 0, 64)]));
+    }
+
+    #[test]
+    fn a_late_view_is_the_passes_own_once_a_submission_relies_on_a_pass_begun_after_it() {
+        let copy = Arc::new(1u32);
+        let mut late = LateCopies::new();
+        // Made for a list of frame 10 while frame 11's pass was begun: whether
+        // that pass has it is not known.
+        late.submission(11, 12, vec![(copy.clone(), 0, 16)], |_, _, _| ());
+        let mut asks = |need| {
+            let mut n = 0;
+            late.submission(need, 13, Vec::new(), |_, _, _| n += 1);
+            n
+        };
+        assert_eq!(asks(11), 1, "another list of the same frame");
+        assert_eq!(asks(12), 1, "the pass begun before the making");
+        assert_eq!(asks(13), 0, "a pass begun after it");
+        assert_eq!(asks(13), 0);
+        assert_eq!(Arc::strong_count(&copy), 1, "and the copy is let go");
+    }
+
+    #[test]
+    fn late_views_of_one_copy_that_touch_are_asked_once() {
+        let (a, b) = (Arc::new(1u32), Arc::new(1u32));
+        let mut late = LateCopies::new();
+        late.submission(5, 5, vec![(a.clone(), 0, 16), (b.clone(), 0, 16)], |_, _, _| ());
+        late.submission(5, 5, vec![(a.clone(), 16, 32), (a.clone(), 64, 80)], |_, _, _| ());
+        let mut asked = Vec::new();
+        late.submission(5, 5, Vec::new(), |copy, from, to| asked.push((Arc::ptr_eq(copy, &a), from, to)));
+        assert_eq!(asked, [(true, 0, 32), (false, 0, 16), (true, 64, 80)]);
+    }
+
+    /// The title fills a buffer object under a write lock it keeps open past
+    /// the submission of list B, whose view of it was made for list A before.
+    /// No close has sent the bytes: B's submission has to take them.
+    #[test]
+    fn a_late_view_of_an_object_under_an_open_write_lock_brings_its_bytes_again() {
+        let object = crate::bufobj::Object::new(0x1000, 0x100, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        let copy = crate::shadow::Shadow::test_uploaded(object.clone());
+        assert!(copy.only_held() && late_bytes(&copy));
+        let (b, _log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!ask_late_again(&copy, &b, 0x1000, 0x1100), "closed: the bytes went up at the close");
+        assert!(b.take_open_uses().is_empty());
+        crate::bufobj::lock_opened(&object);
+        assert!(ask_late_again(&copy, &b, 0x1000, 0x1100));
+        let used = b.take_open_uses();
+        assert!(used.len() == 1 && Arc::ptr_eq(&used[0], &object));
+    }
+
+    #[test]
+    fn copies_shown_ahead_of_their_bytes_are_timed_until_the_next_submission() {
+        let fresh = FreshViews { since: AtomicU64::new(0) };
+        // No first use, or nothing on the card that could read it.
+        assert!(!fresh.shown(0, 3, 100) && !fresh.shown(2, 0, 100));
+        assert!(!fresh.waiting());
+        assert_eq!(fresh.sent(150), None);
+        // Two passes before one submission: from the first on, and once.
+        assert!(fresh.shown(2, 3, 200) && fresh.shown(1, 3, 240));
+        assert!(fresh.waiting());
+        assert_eq!(fresh.sent(1200), Some(1000));
+        assert_eq!(fresh.sent(1300), None);
+        // Shown at the clock's first moment.
+        assert!(fresh.shown(1, 1, 0) && fresh.waiting());
+    }
+
+    /// A list on the card may read slot 2 (live) and slot 3 (freed by the
+    /// title, held until that list has run).
+    #[test]
+    fn a_submission_never_touches_a_slot_that_shows_something_or_is_held() {
+        let mut left = vec![9];
+        let make = late_slots(vec![1, 2, 3, 4], |slot| slot == 3, |slot| slot >= 2 && slot != 4, &mut left);
+        assert_eq!(make, [1, 4]);
+        // The live one is not forgotten: the next pass looks at it. The held
+        // one is named again when its hold ends.
+        assert_eq!(left, [9, 2]);
     }
 
     #[test]

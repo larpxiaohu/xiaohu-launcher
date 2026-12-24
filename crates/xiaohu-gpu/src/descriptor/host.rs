@@ -3043,6 +3043,24 @@ impl HostHeap {
         self.changed.lock().unwrap_or_else(|e| e.into_inner()).slots.contains(&index)
     }
 
+    /// Whether title slot `index` shows something now: a list on the card may
+    /// be reading it.
+    pub(crate) fn slot_live(&self, index: u32) -> bool {
+        self.made.get(index as usize).is_some_and(|made| made.load(Acquire) != 0)
+    }
+
+    /// Whether title slot `index` is null because nobody has made it yet,
+    /// though the record at its `handle` names a buffer view of some memory.
+    /// (Not one made for which no copy was found: no making helps it.)
+    pub(crate) fn written_and_null(&self, index: u32, handle: u64) -> bool {
+        if index >= self.count || self.slot_live(index) {
+            return false;
+        }
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        view.as_ref().and_then(buffer_watch).is_some_and(|watch| watch.read.0 != 0)
+    }
+
     /// The key of the record title slot `index` was last made from (0: null,
     /// or left for later) and that of the record at its `handle` now (0: it
     /// names no view), for the sweep of `crate::draw`'s heap pass.

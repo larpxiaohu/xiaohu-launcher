@@ -7,6 +7,7 @@
 //! - `draw_wait_us`: title thread waiting for a pipeline in `wait_for`/`wait`/`wait_lasting`/`wait_budgeted`
 //! - `translate_us`: cold shader translation (`pipeline::timed` on `OnceLock` miss)
 //! - `first_mesh_bind_us`: first real `SetPipelineState` of a mesh pipeline on a recording thread
+//! - `first_other_bind_us`: the same of a compute pipeline or one with a vertex shader
 //!
 //! Inactive when `XIAOHU_HITCH_EXPLAIN` is off (single relaxed atomic check).
 use std::sync::Mutex;
@@ -22,9 +23,10 @@ enum SubKind {
     DrawWait = 3,
     Translate = 4,
     FirstMeshBind = 5,
+    FirstOtherBind = 6,
 }
 
-const SUB_KINDS: usize = SubKind::FirstMeshBind as usize + 1;
+const SUB_KINDS: usize = SubKind::FirstOtherBind as usize + 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Breakdown {
@@ -34,6 +36,7 @@ pub(crate) struct Breakdown {
     pub(crate) draw_wait_us: u64,
     pub(crate) translate_us: u64,
     pub(crate) first_mesh_bind_us: u64,
+    pub(crate) first_other_bind_us: u64,
 }
 
 impl Breakdown {
@@ -44,7 +47,8 @@ impl Breakdown {
             | self.cold_compile_us
             | self.draw_wait_us
             | self.translate_us
-            | self.first_mesh_bind_us)
+            | self.first_mesh_bind_us
+            | self.first_other_bind_us)
             != 0
     }
 }
@@ -84,6 +88,7 @@ impl DetailWindow {
             draw_wait_us: us[SubKind::DrawWait as usize],
             translate_us: us[SubKind::Translate as usize],
             first_mesh_bind_us: us[SubKind::FirstMeshBind as usize],
+            first_other_bind_us: us[SubKind::FirstOtherBind as usize],
         }
     }
 }
@@ -150,8 +155,8 @@ pub(crate) fn enter_translate() -> Option<SubGuard> {
 }
 
 #[inline]
-pub(crate) fn enter_first_mesh_bind() -> Option<SubGuard> {
-    enter_pair(SubKind::FirstMeshBind, None)
+pub(crate) fn enter_first_bind(mesh: bool) -> Option<SubGuard> {
+    enter_pair(if mesh { SubKind::FirstMeshBind } else { SubKind::FirstOtherBind }, None)
 }
 
 pub(crate) fn finish(now: Instant) -> Breakdown {
@@ -212,14 +217,18 @@ mod tests {
 
         w.enter(SubKind::FirstMeshBind, at(12));
         w.leave(SubKind::FirstMeshBind, at(29));
+        w.enter(SubKind::FirstOtherBind, at(30));
+        w.leave(SubKind::FirstOtherBind, at(34));
         let b1 = w.finish(at(50));
         assert_eq!(b1.first_mesh_bind_us, 17_000);
+        assert_eq!(b1.first_other_bind_us, 4_000);
         assert_eq!(b1.worker_pso_us, 0);
         assert_eq!(b1.frame_pso_us, 0);
         assert!(b1.any_nonzero());
 
         let b2 = w.finish(at(80));
         assert_eq!(b2.first_mesh_bind_us, 0);
+        assert_eq!(b2.first_other_bind_us, 0);
         assert!(!b2.any_nonzero());
     }
 }

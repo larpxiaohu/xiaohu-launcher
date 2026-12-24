@@ -269,7 +269,7 @@ pub fn configure_rt_fast_barriers() {
 
 #[inline]
 fn rt_fast_barriers() -> bool {
-    RT_FAST_BARRIERS.get() == Some(&true)
+    RT_FAST_BARRIERS.get() == Some(&true) || crate::roomy_card::on(crate::roomy_card::Item::RtBarriers)
 }
 
 /// Cumulative counters for `XIAOHU_RT_FAST_BARRIERS` (relaxed; zero writes when off).

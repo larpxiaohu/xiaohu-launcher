@@ -11,8 +11,10 @@
 //! - **`Tight`** (approaching local budget or shared GPU spill while local usage
 //!   is elevated, still under budget): sheds only lossless/unused memory — empty
 //!   placed-buffer spare heaps, spare on-card scratch chunks, cold already-streamed-out
-//!   kept-mip cache entries, and demotes cold non-target streamed-texture D3D12MA
-//!   heaps to WDDM `Priority::Low`. Never lowers the title's stream budget while
+//!   kept-mip cache entries, and demotes streamed-texture D3D12MA heaps that hold
+//!   nothing but kept textures no handle shows to WDDM `Priority::Low` (a heap with
+//!   one texture the title shows is left alone, and raised again within a second of
+//!   showing one). Never lowers the title's stream budget while
 //!   usage is under budget, and never touches render targets, depth-stencil
 //!   surfaces, the alias pool, frame-generation surfaces, or ray-tracing
 //!   structures.
@@ -96,7 +98,8 @@ pub(crate) struct Action {
     pub(crate) trim_spare_scratch: bool,
     /// Early eviction of cold kept-mip cache entries: `(target_kept_bytes, max_count)`.
     pub(crate) evict_cold_kept: Option<(u64, usize)>,
-    /// Demote non-target streamed-texture D3D12MA heaps idle for at least `ms`.
+    /// Demote streamed-texture D3D12MA heaps that hold kept (unshown) textures
+    /// only and took none for at least `ms`.
     pub(crate) demote_cold_texture_heaps_ms: Option<u64>,
     /// Restore previously demoted streamed-texture D3D12MA heaps to `Normal`.
     pub(crate) restore_texture_heaps: bool,
@@ -153,8 +156,8 @@ const TIGHT_KEPT_CAP: u64 = 64 * MIB;
 const TIGHT_EVICT_MAX: usize = 32;
 const OVER_EVICT_MAX: usize = 64;
 
-/// Idle durations (ms) before a non-target streamed-texture D3D12MA heap is
-/// considered cold and eligible for `Priority::Low` demotion.
+/// How long (ms) no texture may have been placed in a heap of kept textures
+/// only before it is eligible for `Priority::Low` demotion.
 const TIGHT_COLD_HEAP_MS: u64 = 10_000;
 const OVER_COLD_HEAP_MS: u64 = 5_000;
 /// Maximum cold streamed-texture heaps demoted per 1 Hz tick.
@@ -531,15 +534,20 @@ pub(crate) fn tick() {
     }
 
     if let Some(host) = crate::host::host_if_initialized() {
-        if let Some(cold_ms) = action.demote_cold_texture_heaps_ms {
-            let demoted = crate::texheap::demote_cold_heaps(&host.device, cold_ms, DEMOTE_HEAPS_MAX);
-            if demoted > 0 {
+        // Every second out of `Normal`: a heap at low priority in which a
+        // texture is shown again does not wait for the pressure to end.
+        if action.state != PressureState::Normal {
+            let cold_ms = action.demote_cold_texture_heaps_ms;
+            let (demoted, raised) = crate::texheap::review_cold_heaps(cold_ms, DEMOTE_HEAPS_MAX);
+            if demoted > 0 || raised > 0 {
                 STAT_HEAPS_DEMOTED.fetch_add(demoted as u64, Ordering::Relaxed);
+                STAT_HEAPS_RESTORED.fetch_add(raised as u64, Ordering::Relaxed);
                 tracing::debug!(
                     demoted,
-                    cold_ms,
+                    raised,
+                    cold_ms = ?cold_ms,
                     state = action.state.label(),
-                    "vram governor: demoted cold streamed-texture heaps to Priority::Low"
+                    "vram governor: heaps of kept textures only put at Priority::Low, heaps with a texture shown again raised"
                 );
             }
         }

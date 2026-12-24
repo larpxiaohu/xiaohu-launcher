@@ -3428,6 +3428,20 @@ fn store() -> &'static Mutex<LiveStore> {
         POOL_CONTROLS.store(pool_controls, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         set_smooth_steering_ms(smooth_steering_ms);
+        let smooth_throttle_ms = custom
+            .get("smooth_throttle")
+            .and_then(|v| super::pedals::parse(v))
+            .or_else(|| {
+                if custom.contains_key("smooth_throttle") {
+                    None
+                } else {
+                    std::env::var("XIAOHU_SMOOTH_THROTTLE")
+                        .or_else(|_| std::env::var("VICTORY_SMOOTH_THROTTLE"))
+                        .ok()
+                        .and_then(|v| super::pedals::parse(&v))
+                }
+            });
+        super::pedals::set(smooth_throttle_ms);
 
         let profile = match startup_preset {
             Some(p) => p,
@@ -3439,13 +3453,19 @@ fn store() -> &'static Mutex<LiveStore> {
             base_sens,
             victory_sens_override,
         );
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
+        if lmb_melee
+            || ads_sens != 1.0
+            || !bindings.walk_vks.is_empty()
+            || smooth_steering_ms.is_some()
+            || smooth_throttle_ms.is_some()
+        {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
                 smooth_steering_ms,
+                smooth_throttle_ms,
                 "mouse & keyboard extras active"
             );
         }
@@ -4731,6 +4751,7 @@ pub(super) fn clear_motion() {
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RADIO_WHEEL_LATCH.store(RadioLatchState::Idle as u8, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+    super::pedals::let_go();
     crate::mousehook::clear_motion();
     super::fox_input::clear_motion();
     if let Ok(mut f) = LOOK_FILTER.lock() {
@@ -7950,6 +7971,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
         );
     }
+
+    // (The F11 keys set the levels themselves.)
+    let pedals = driving && !wheel_open && !map_open && !ANALOG_TRIGGERS.load(Ordering::Relaxed);
+    [left_trigger, right_trigger] =
+        super::pedals::poll([left_trigger, right_trigger], pedals, super::now);
 
     let map = crate::mapmouse::pad();
     for (pressed, bit) in [
@@ -12329,6 +12355,24 @@ mod tests {
         assert_eq!(parse_smooth_steering_ms("900"), Some(MAX_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("-5"), None);
         assert_eq!(parse_smooth_steering_ms("garbage"), None);
+    }
+
+    #[test]
+    fn smooth_throttle_in_the_controls_file_changes_no_preset_and_no_key() {
+        for p in [Profile::Classic, Profile::Suggested, Profile::Modern] {
+            let without = preset_entries(p);
+            let base = build_bindings(&without, false, 1.0, None).0;
+            for val in ["0", "1", "400"] {
+                let mut with = without.clone();
+                with.insert("smooth_throttle".to_owned(), val.to_owned());
+                assert_eq!(infer_profile(&with, false), p, "{p:?} smooth_throttle={val}");
+                assert_eq!(
+                    build_bindings(&with, false, 1.0, None).0,
+                    base,
+                    "{p:?} bindings with smooth_throttle={val}"
+                );
+            }
+        }
     }
 
     #[test]

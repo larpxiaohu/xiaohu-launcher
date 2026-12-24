@@ -105,6 +105,11 @@ float4 texel(Corner c) : SV_Target {
         }
         col = float4(0.0, 0.0, 0.0, a);
     }
+    // flags & 4: an empty texel of a blended plane leaves the target as it is
+    // (0 + 1 * target), so it is not blended (XIAOHU_FG_INTERFACE_ONCE).
+    if ((flags & 4u) != 0u && !any(col)) {
+        discard;
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         // The UI stores premultiplied RGB. Convert the straight colour,
@@ -707,7 +712,7 @@ pub(crate) fn record<'a>(
         let bind = !bound || !crate::perf_flags::env_bool_default_off(
             &REUSE, "XIAOHU_PLANE_HEAP_REUSE", "reuse the descriptor heap across present planes",
         );
-        bound |= record_plane(host, list, back, size, format, plane, view, blend, bind);
+        bound |= record_plane(host, list, back, size, format, plane, view, blend, bind, None);
     }
 }
 
@@ -721,7 +726,60 @@ pub(crate) fn record_one(
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
-    record_plane(host, list, back, size, format, plane, viewed, blend, true)
+    record_plane(host, list, back, size, format, plane, viewed, blend, true, None)
+}
+
+/// The size of the part of a window of `window` that a present's planes cover,
+/// where they can be drawn into a texture of that size first and laid over the
+/// window from it texel for texel: the picture's place in a monitor-sized
+/// window (whole texels, [`picture_viewport`]), else the whole window. `None`:
+/// letterboxed to the window's shape, whose place need not be whole texels and
+/// follows a window as it is dragged.
+pub(crate) fn laid_area(window: [u32; 2]) -> Option<[u32; 2]> {
+    area_for(
+        window,
+        picture_viewport(window).map(|v| [v.Width as u32, v.Height as u32]),
+        aspect_viewport(window).is_some(),
+        xiaohu_core::NATIVE_OUTPUT.get().copied(),
+    )
+}
+
+/// [`laid_area`] of a `picture` placed in the window, if it is. (In a window
+/// of the native output's size the interface is mapped to the window's shape,
+/// [`maps_interface`]: with a place of its own in it, it would be twice.)
+fn area_for(
+    window: [u32; 2],
+    picture: Option<[u32; 2]>,
+    letterboxed: bool,
+    native: Option<(u32, u32)>,
+) -> Option<[u32; 2]> {
+    match picture {
+        Some(picture) => (native != Some((window[0], window[1]))).then_some(picture),
+        None => (!letterboxed).then_some(window),
+    }
+}
+
+/// Whether a plane can be blended into a target of `format` now: its pipeline
+/// is there (made here the first time).
+pub(crate) fn can_blend(host: &crate::host::Host, format: DXGI_FORMAT) -> bool {
+    pass(&host.device).is_some_and(|pass| pass.pipeline(&host.device, format, true).is_some())
+}
+
+/// Blends `plane` into `target`, a texture of the [`laid_area`] of a window of
+/// `window` (`size`) and not the window's buffer: over all of it, mapped as in
+/// that window.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_area(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    window: [u32; 2],
+) -> bool {
+    record_plane(host, list, target, size, format, plane, viewed, true, true, Some(window))
 }
 
 fn record_plane(
@@ -734,6 +792,7 @@ fn record_plane(
     viewed: DXGI_FORMAT,
     blend: bool,
     bind_heap: bool,
+    area_of: Option<[u32; 2]>,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -763,14 +822,18 @@ fn record_plane(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
+        let mut flags: u32 = if hdr && blend {
             2
         } else if hdr {
             1
         } else {
             0
         };
-        let window_viewport = present_viewport(size);
+        if blend && crate::dlssfg::interface_once() {
+            flags |= 4;
+        }
+        let window_viewport = if area_of.is_some() { None } else { present_viewport(size) };
+        let mapped = area_of.unwrap_or(size);
         let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -784,11 +847,11 @@ fn record_plane(
             blend,
             false,
             xiaohu_core::NATIVE_OUTPUT.get().copied(),
-            size,
+            mapped,
             stretch_requested(),
         ) {
             let source = plane.GetDesc();
-            scales = interface_scales(size, [source.Width, u64::from(source.Height)]);
+            scales = interface_scales(mapped, [source.Width, u64::from(source.Height)]);
         }
         let constants: [u32; ROOT_CONSTANTS] = [
             exposure_mul.to_bits(),
@@ -981,6 +1044,36 @@ mod tests {
         for size in [[1280, 800], [1920, 1200], [2560, 1600]] {
             let (_, rect) = screen_rect(size);
             assert!(near(rect, [0.0, 0.05, 1.0, 0.9]), "{size:?}: rect={rect:?}");
+        }
+    }
+
+    #[test]
+    fn planes_are_drawn_ahead_at_the_size_of_their_place_in_the_window() {
+        let window = [3440, 1440];
+        // The picture in the middle of a wider monitor: its own size.
+        assert_eq!(area_for(window, Some([2560, 1440]), false, Some((1920, 1080))), Some([2560, 1440]));
+        assert_eq!(area_for(window, Some([2560, 1440]), false, None), Some([2560, 1440]));
+        // A picture that fills the window.
+        assert_eq!(area_for([1920, 1080], None, false, Some((1920, 1080))), Some([1920, 1080]));
+        // Mapped to a window of the native output's size, or letterboxed.
+        assert_eq!(area_for(window, Some([2560, 1440]), false, Some((3440, 1440))), None);
+        assert_eq!(area_for(window, None, true, None), None);
+        // Drawn ahead at the whole native output, the picture of the interface
+        // is not mapped a second time.
+        for size in [[1920, 1080], [1366, 768], [1920, 1200], [3440, 1440], [2560, 1440]] {
+            assert_eq!(interface_scales(size, [u64::from(size[0]), u64::from(size[1])]), [0.0; 2], "{size:?}");
+        }
+        // The places a picture can have in a monitor are of whole texels.
+        for placed in [
+            centred_viewport_for(window, [2560, 1440]),
+            centred_viewport_for([1920, 1200], [1920, 1080]),
+            fitted_viewport_for(window, [1920, 1080]),
+            fitted_viewport_for([1366, 1024], [1920, 1080]),
+        ] {
+            let v = placed.unwrap();
+            for edge in [v.TopLeftX, v.TopLeftY, v.Width, v.Height] {
+                assert_eq!(edge.fract(), 0.0);
+            }
         }
     }
 

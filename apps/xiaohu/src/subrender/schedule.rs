@@ -38,6 +38,39 @@ static A1_SYNC_WAITS: AtomicU64 = AtomicU64::new(0);
 /// one bad frame instead of leaving the game frozen.
 const ORDER_WAIT_CAP: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A waiting part looks up this often although nobody woke it.
+const NAP: std::time::Duration = std::time::Duration::from_millis(250);
+/// The most one nap counts against a cap, see [`Patience`].
+const NAP_COUNTED: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How long a part has waited, for the caps. Windows' clock goes on while the PC
+/// sleeps, and while this process is suspended. A part caught waiting by that
+/// would find its cap long gone and record beside the part it waits for, which had
+/// no time to go on either. So a nap that took far too long counts as a short one.
+#[derive(Default)]
+struct Patience {
+    started: Option<std::time::Instant>,
+    last: Option<std::time::Instant>,
+    spent: std::time::Duration,
+}
+
+impl Patience {
+    /// How long to sleep next, or `None` once `cap` is used up.
+    fn nap(
+        &mut self,
+        now: std::time::Instant,
+        cap: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        if let Some(last) = self.last.replace(now) {
+            self.spent += now.saturating_duration_since(last).min(NAP_COUNTED);
+        } else {
+            self.started = Some(now);
+        }
+        let left = cap.saturating_sub(self.spent);
+        (!left.is_zero()).then(|| left.min(NAP))
+    }
+}
+
 /// Where a split part waits for an earlier one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
@@ -214,8 +247,71 @@ fn lighting_a1_sync_enabled() -> bool {
     })
 }
 
-fn enabled(value: Option<&OsStr>) -> bool {
-    xiaohu_core::switch::word_in(SWITCH, value, &["1", "0", "off", "false", "no"]) == Some("1")
+/// Whether [`unsuited`] decides when `XIAOHU_REA_SCHED` is not set. Off until the
+/// runs in the game say yes; `XIAOHU_REA_SCHED=auto` asks the rule already.
+const BY_ITSELF: bool = false;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    On,
+    Off,
+    /// [`unsuited`] decides.
+    Rule,
+}
+
+/// What the switch says. `by_itself` stands for a missing or unknown value.
+fn choice(value: Option<&OsStr>, by_itself: bool) -> Choice {
+    match xiaohu_core::switch::word_in(
+        SWITCH,
+        value,
+        &["1", "on", "true", "yes", "auto", "0", "off", "false", "no"],
+    ) {
+        Some("1" | "on" | "true" | "yes") => Choice::On,
+        Some("auto") => Choice::Rule,
+        Some(_) => Choice::Off,
+        None if by_itself => Choice::Rule,
+        None => Choice::Off,
+    }
+}
+
+/// What the automatic rule looks at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Machine {
+    /// Recording threads the title gets.
+    pub workers: usize,
+    /// The title's own asynchronous compute lists are recorded too.
+    pub async_compute: bool,
+    /// Fast physical cores and hardware threads available to this process within
+    /// one shared last-level (L3) cache, `None` when Windows did not provide
+    /// complete single-group core and L3 cache information.
+    pub fast_l3: Option<xiaohu_hle::modules::placement::FastL3Domain>,
+    /// Whether hybrid placement remaps recording workers onto efficiency cores.
+    pub workers_on_slow_cores: bool,
+}
+
+/// Why the scheduler stays off by itself, or `None` to turn it on. The limits are
+/// the machine it was measured on: 8 recording threads, async compute off, and at
+/// least 8 fast physical cores with 16 hardware threads available to this process
+/// within one shared last-level cache. Stays off whenever unsure.
+fn unsuited(m: Machine) -> Option<&'static str> {
+    if m.workers < 8 {
+        Some("fewer than 8 recording threads")
+    } else if m.async_compute {
+        Some("the title's async compute is on")
+    } else if m.workers_on_slow_cores {
+        Some("recording threads are placed on efficiency cores")
+    } else {
+        match m.fast_l3 {
+            None => Some("processor core and shared L3 cache topology is incomplete or unknown"),
+            Some(d) if d.cores < 8 => {
+                Some("fewer than 8 fast processor cores within one shared L3 cache")
+            }
+            Some(d) if d.threads < 16 => {
+                Some("fewer than 16 hardware threads on fast cores within one shared L3 cache")
+            }
+            Some(_) => None,
+        }
+    }
 }
 
 fn parse_mirror_handoff(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
@@ -248,11 +344,32 @@ fn supported(hash: &str, run: usize) -> bool {
         && run == 0x043C_38A0
 }
 
-pub(super) fn requested(hash: &str, run: usize, base: usize) -> bool {
-    if !supported(hash, run) || !enabled(std::env::var_os(SWITCH).as_deref()) {
+pub(super) fn requested(hash: &str, run: usize, base: usize, machine: impl FnOnce() -> Machine) -> bool {
+    if !supported(hash, run) {
         return false;
     }
+    match choice(std::env::var_os(SWITCH).as_deref(), BY_ITSELF) {
+        Choice::Off => return false,
+        Choice::On => {}
+        Choice::Rule => {
+            let machine = machine();
+            if let Some(why) = unsuited(machine) {
+                tracing::info!(?machine, "recording threads: split recording stays off: {why} (XIAOHU_REA_SCHED=1 turns it on)");
+                return false;
+            }
+        }
+    }
     // Check before planning any detours. The scheduler cannot undo a partial install.
+    if !patches::free_phase_matches(|rva, len| {
+        // SAFETY: recording_threads supplies the mapped retail image selected above,
+        // before any hook is installed. The range is in its code section.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) }
+    }) {
+        tracing::warn!(
+            "recording threads: the phase release was changed by something else, continuing without the scheduler"
+        );
+        return false;
+    }
     if mirror_weight_handoff_enabled()
         && !patches::mirror_matches(|rva, len| {
             // SAFETY: recording_threads supplies the mapped retail image selected above,
@@ -1025,18 +1142,16 @@ impl Active {
         ready: impl Fn(&Frame) -> bool,
         consume: impl FnOnce(&mut Frame) -> Option<T>,
     ) -> Option<T> {
-        let mut started = None;
+        let mut patience = Patience::default();
         let mut capped = false;
         let mut s = state();
         while self.generation == s.generation && !ready(&s.frame) {
-            let started = *started.get_or_insert_with(std::time::Instant::now);
-            let left = cap.saturating_sub(started.elapsed());
-            if left.is_zero() {
+            let Some(nap) = patience.nap(std::time::Instant::now(), cap) else {
                 capped = true;
                 break;
-            }
+            };
             s = READY
-                .wait_timeout(s, left)
+                .wait_timeout(s, nap)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -1046,7 +1161,7 @@ impl Active {
             None
         };
         drop(s);
-        if let Some(started) = started {
+        if let Some(started) = patience.started {
             WAITS.record(gate, started.elapsed());
         }
         if capped {
@@ -1076,32 +1191,29 @@ impl Active {
         });
         let mut timed_out_unclaimed = false;
         let mut timed_out_claimed = false;
-        let mut started = None;
+        let mut patience = Patience::default();
         let mut s = state();
         while self.generation == s.generation && !s.frame.a1_done {
-            let now = std::time::Instant::now();
-            let start = *started.get_or_insert(now);
-            let until = start
-                + if s.frame.a1_claimed {
-                    claimed_cap
-                } else {
-                    unclaimed_cap
-                };
-            if now >= until {
+            let cap = if s.frame.a1_claimed {
+                claimed_cap
+            } else {
+                unclaimed_cap
+            };
+            let Some(nap) = patience.nap(std::time::Instant::now(), cap) else {
                 if s.frame.a1_claimed {
                     timed_out_claimed = true;
                 } else {
                     timed_out_unclaimed = true;
                 }
                 break;
-            }
+            };
             s = READY
-                .wait_timeout(s, until - now)
+                .wait_timeout(s, nap)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
         drop(s);
-        if let Some(started) = started {
+        if let Some(started) = patience.started {
             WAITS.record(Gate::CStart, started.elapsed());
         }
         if timed_out_claimed || timed_out_unclaimed {

@@ -556,6 +556,9 @@ fn build_extra_spec(
         if def.key == "hdr_paper_white" && ini_val == "default" {
             push_unique_str(&mut aliases, "150");
         }
+        if def.key == "graphics_preset" {
+            push_unique_str(&mut aliases, if ini_val == "low" { "7c3f7b63" } else { "default" });
+        }
         if def.key == "skip_intro" {
             match ini_val {
                 "auto" => push_unique_str(&mut aliases, "default"),
@@ -610,6 +613,18 @@ fn build_extra_spec(
                 }
             } else if matches!(ini_val, "on" | "more") {
                 for a in ["1", "on", "true", "yes"] {
+                    push_unique_str(&mut aliases, a);
+                }
+            }
+            if def.key == "fast_detail" && ini_val == "on" {
+                push_unique_str(&mut aliases, "2");
+            }
+            if def.key == "fg_by_load" && ini_val == "on" {
+                push_unique_str(&mut aliases, "auto");
+                push_unique_str(&mut aliases, "monitor");
+            }
+            if def.key == "road_ahead" && ini_val == "on" {
+                for a in ["2", "2.5", "3", "3.5", "4"] {
                     push_unique_str(&mut aliases, a);
                 }
             }
@@ -1448,6 +1463,11 @@ mod tests {
             ("reflection_rays", "XIAOHU_REFL_RAYS_HIGH", "VICTORY_REFL_RAYS_HIGH", "visual", false, defaults::REFL_RAYS_HIGH),
             ("room_light", "XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR", "visual", false, defaults::AMBIENT_ROOM_NEAR),
             ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
+            ("fg_by_load", "XIAOHU_FG_AUTO", "VICTORY_FG_AUTO", "framegen", true, defaults::FG_BY_LOAD),
+            ("steady_fps", "XIAOHU_LOAD_GOVERNOR", "VICTORY_LOAD_GOVERNOR", "framegen", false, defaults::LOAD_GOVERNOR),
+            ("fast_detail", "XIAOHU_FAST_DETAIL", "VICTORY_FAST_DETAIL", "framegen", true, defaults::FAST_DETAIL),
+            ("road_ahead", "XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD", "framegen", false, defaults::ROAD_AHEAD),
+            ("console_pace", "XIAOHU_CONSOLE_PACE", "VICTORY_CONSOLE_PACE", "framegen", false, defaults::CONSOLE_PACE),
         ] {
             assert!(SWITCH_ROWS.contains(&id), "{id}");
             let s = &schema.settings[at(id)];
@@ -1480,6 +1500,29 @@ mod tests {
         for id in UNREAD {
             assert!(!json.contains(&format!("\"id\": \"{id}\"")), "{id} has no row in the launcher");
         }
+    }
+
+    #[test]
+    fn graphics_preset_exports_before_the_performance_preset_restart_only() {
+        let schema = build_schema();
+        let at = schema.settings.iter().position(|s| s.id == "graphics_preset").expect("graphics_preset in the schema");
+        let row = &schema.settings[at];
+        assert_eq!(schema.settings[at + 1].id, "performance_preset");
+        assert_eq!((row.page, row.section.as_deref()), ("xiaohu", Some("visual")));
+        assert_eq!((row.kind, row.default_id.as_str(), row.restart_needed), ("choice", "series_s", true));
+        assert_eq!(row.read_keys, vec!["XIAOHU_PRESET_KEY", "VICTORY_PRESET_KEY"]);
+        let values: Vec<_> = row.values.iter().map(|v| (v.id.as_str(), v.value.as_str())).collect();
+        assert_eq!(values, [("series_s", ""), ("low", "0x7c3f7b63")]);
+        assert!(row.about_fallback.contains("Takes effect after a restart."));
+    }
+
+    #[test]
+    fn mvfg_can_be_chosen_and_says_what_it_is() {
+        let schema = build_schema();
+        let row = schema.settings.iter().find(|s| s.id == "frame_generator" && s.page == "xiaohu").expect("frame_generator");
+        assert!(row.values.iter().any(|v| v.id == "mvfg"));
+        assert!(row.about_fallback.contains("MVFG is lighter on the card than DLSS"));
+        assert!(!row.restart_needed);
     }
 
     #[test]

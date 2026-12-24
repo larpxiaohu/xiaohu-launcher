@@ -987,7 +987,7 @@ function Update-HostMemSnapshot($Run, [string]$Text, [regex]$HostMemRe) {
 # gathered in $Run.News ($null: not one such line). Only numbers and fixed words are kept: no text of the log gets from
 # here into the report.
 $script:newsTargets = @{ 'victory_hle::modules::wasapi' = $true }
-foreach ($n in 'long_frames', 'screenpath', 'picturewatch', 'upload_reserve', 'pager', 'loadwatch', 'device', 'host', 'draw', 'descriptor::host', 'descriptor::stage') {
+foreach ($n in 'cardclock', 'reflex', 'long_frames', 'screenpath', 'picturewatch', 'upload_reserve', 'pager', 'loadwatch', 'device', 'host', 'draw', 'descriptor::host', 'descriptor::stage') {
     $script:newsTargets["victory_gpu::$n"] = $true
 }
 
@@ -1023,6 +1023,52 @@ function Get-ScreenReason([string]$Text) {
     if ($Text.StartsWith('this screen hangs on another')) { return 'other card' }
     if ($Text.StartsWith('its presents wait')) { return 'waits' }
     return 'unknown'
+}
+
+# The five-second lines of the world side by side: how long a frame took, how much was drawn, and who was waited for.
+function Read-SpeedLook($Run, [string]$Msg) {
+    if ($Msg.IndexOf(' draws/frame') -ge 0) {
+        if ($Msg -match '([\d.]+) ms/frame \(([\d.]+)(?: ms)? preparing.*?(\d+) draws/frame.*?the card about (\d+)% busy' -and [int]$Matches[3] -ge 1000) {
+            $Run.SpeedLooks.Add(@{ Ms = [double]::Parse($Matches[1], $inv); Prep = [double]::Parse($Matches[2], $inv); Draws = [int]$Matches[3]; Busy = [int]$Matches[4]; Sleep = -1.0; Over = $null })
+            $Run.SpeedLookOpen = $true
+        } else { $Run.SpeedLookOpen = $false }
+    } elseif ($Run.SpeedLookOpen -and $Msg -match "card memory, the system's count: the card's own in use (\d+) MB of a budget of (\d+) MB" -and [int]$Matches[2] -gt 0) {
+        $Run.SpeedLooks[$Run.SpeedLooks.Count - 1].Over = [int]$Matches[1] -gt [int]$Matches[2]
+    }
+}
+
+# Who limits the frame rate in this run, or $null with fewer than three looks. Cost: how many times longer a frame took
+# while the card's memory was over its budget, against looks of the same run with about as much drawn (0: cannot be said).
+function Get-SpeedFact($Run) {
+    $looks = @($Run.SpeedLooks | Where-Object { $_.Ms -gt 0 -and $_.Ms -lt 1000 })
+    if ($looks.Count -lt 3) { return $null }
+    $ms = Get-Median ([double[]]@($looks | ForEach-Object { $_.Ms }))
+    $sleeps = [double[]]@($looks | Where-Object { $_.Sleep -ge 0 } | ForEach-Object { $_.Sleep })
+    $known = @($looks | Where-Object { $null -ne $_.Over })
+    $over = @($known | Where-Object { $_.Over })
+    $sum = 0.0; $n = 0
+    foreach ($band in ($known | Group-Object { [int][math]::Floor($_.Draws / 1500.0) })) {
+        $in = @($band.Group | Where-Object { $_.Over }); $out = @($band.Group | Where-Object { -not $_.Over })
+        if ($in.Count -lt 3 -or $out.Count -lt 3) { continue }
+        $sum += $in.Count * (Get-Median ([double[]]@($in | ForEach-Object { $_.Ms }))) / (Get-Median ([double[]]@($out | ForEach-Object { $_.Ms }))); $n += $in.Count
+    }
+    $free = @($looks | Where-Object { $_.Busy -lt 85 }).Count / [double]$looks.Count
+    $cap = 0.0
+    if ($Run.InEffectMode -and "$($Run.InEffectMode['fps_cap'])" -match '^(title default|[\d.]+)') {
+        $cap = if ($Matches[1] -ne 'title default') { [double]::Parse($Matches[1], $inv) }
+            elseif ($Run.InEffectTitleDefaults -and "$($Run.InEffectTitleDefaults['fps_cap'])" -match '^[\d.]+$') { [double]::Parse($Matches[0], $inv) } else { 0.0 }
+    }
+    $fps = 1000.0 / $ms
+    $slept = if ($sleeps.Count) { Get-Median $sleeps } else { -1.0 }
+    $atCap = $cap -gt 0 -and $fps -ge $cap * 0.95
+    return @{
+        Fps = $fps; Ms = $ms; Looks = $looks.Count; Cap = $cap; AtCap = [bool]$atCap
+        Draws = [int](Get-Median ([double[]]@($looks | ForEach-Object { $_.Draws }))); Prep = Get-Median ([double[]]@($looks | ForEach-Object { $_.Prep }))
+        Busy = [int](Get-Median ([double[]]@($looks | ForEach-Object { $_.Busy }))); Free = $free; Sleep = $slept
+        OverShare = if ($known.Count) { $over.Count / [double]$known.Count } else { 0.0 }; Cost = if ($n -ge 5) { $sum / $n } else { 0.0 }
+        # The driver lets the game sleep before a frame when the card is behind: no such sleep, and a card with time left.
+        Processor = [bool](-not $atCap -and $fps -lt 40.0 -and $free -ge 0.5 -and $slept -lt 1.0)
+    }
 }
 
 # One log line of a target in $newsTargets.
@@ -1094,7 +1140,23 @@ function Read-NewsLine($Run, [string]$Target, [string]$Msg, $At) {
                 $w.Without = [math]::Max($w.Without, [int64]$Matches[1])
             }
         }
+        'victory_gpu::reflex' {
+            if ($Run.SpeedLooks.Count -and $Msg -match 'Reflex: \d+ sleeps before a game tick since the last line, ([\d.]+) ms on average') {
+                $Run.SpeedLooks[$Run.SpeedLooks.Count - 1].Sleep = & $num $Matches[1]
+            }
+        }
+        'victory_gpu::cardclock' {
+            if ($Msg -notmatch '^card clock: (\d+) looks: (\d+) of (\d+) MHz in the middle, lowest \d+; power (\d+|\?) of (\d+|\?) W allowed; (\d+|\?) C at most; state P(\d+|\?); held back by power (\d+), heat (\d+), the power supply (\d+), set clocks (\d+), nothing to do (\d+); link generation (\d+|\?) x(\d+|\?)$') { return }
+            if (-not $Run.World) { return }
+            if (-not $Run.CardClock) { $Run.CardClock = @{ Looks = 0; Mhz = (New-Object System.Collections.Generic.List[double]); Max = 0; Watts = '?'; Limit = '?'; Heat = -1; Power = 0; Hot = 0; Supply = 0; Set = 0; Idle = 0; Link = '' } }
+            $c = $Run.CardClock
+            $c.Looks += [int]$Matches[1]; $c.Mhz.Add([double]$Matches[2]); $c.Max = [math]::Max($c.Max, [int]$Matches[3])
+            $c.Watts = $Matches[4]; $c.Limit = $Matches[5]; if ($Matches[6] -ne '?') { $c.Heat = [math]::Max($c.Heat, [int]$Matches[6]) }
+            $c.Power += [int]$Matches[8]; $c.Hot += [int]$Matches[9]; $c.Supply += [int]$Matches[10]; $c.Set += [int]$Matches[11]; $c.Idle += [int]$Matches[12]
+            $c.Link = "generation $($Matches[13]) x$($Matches[14])"
+        }
         'victory_gpu::host' {
+            Read-SpeedLook $Run $Msg
             # After a reset every request fails (0x887A....): that is no lack of memory.
             if ($Msg.StartsWith('host buffers: no upload buffer (') -and -not $Run.DeviceRemoved -and $Msg -notmatch '(?i)887A00' -and $Msg -match '\btimes=(\d+)') {
                 $times = [int64]$Matches[1]
@@ -1231,7 +1293,9 @@ function Read-RunLog([string]$Path) {
         ModsOff = $false; ModsLoaded = (New-Object Collections.Generic.List[string]); ModsFailed = (New-Object Collections.Generic.List[object])
         IntelSerialized = $false
         # What versions from 3.4.8 on say (Read-NewsLine), and the lines of it that older ones write too
-        News = $null; LoadSecs = 0.0; LoadDrive = ''; LoadDrivePct = 0; ViewHighest = [int64]0; ViewLimit = [int64]0; ViewsPast = [int64]0; ViewsRefused = [int64]0; ViewsStagedFull = $false }
+        News = $null; LoadSecs = 0.0; LoadDrive = ''; LoadDrivePct = 0; ViewHighest = [int64]0; ViewLimit = [int64]0; ViewsPast = [int64]0; ViewsRefused = [int64]0; ViewsStagedFull = $false
+        # Every five-second look at the world (Read-SpeedLook), and what the driver says of the card's clock (cardclock.rs)
+        SpeedLooks = (New-Object System.Collections.Generic.List[object]); SpeedLookOpen = $false; CardClock = $null }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
     # v2.3 host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being made) and <k> indirect"
@@ -3289,7 +3353,7 @@ function Format-WeatherLine($Run) {
 }
 
 # Public report vocabulary. Copied logs can contain personal text even in key names.
-$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance)$'
+$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance|0x7c3f7b63)$'
 $reportSwitchNames = 'VICTORY_ADAPTER VICTORY_DLSS VICTORY_DLSS_MODE VICTORY_FLICKER_TRACE VICTORY_FPS_CAP
 VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAME_INTERVAL_MS VICTORY_FRAME_INTERVAL_US
 VICTORY_FRAME_RATE VICTORY_FSR_FRAMEGEN VICTORY_GAME_DIR VICTORY_HOME VICTORY_HW_RT VICTORY_LOG
@@ -3303,7 +3367,8 @@ XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LI
 XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_TRY XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
 XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
 XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
-XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH
+XIAOHU_CONSOLE_PACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD
+XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH
 XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
 XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
 XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
@@ -3314,6 +3379,7 @@ XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_T
 XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VSYNC' -split '\s+'
 $reportSettingNames = 'aniso_16 display_mode dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
 even_frames steady_shadows reflection_rays room_light
+graphics_preset fg_by_load steady_fps fast_detail road_ahead console_pace
 performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise vignette
 alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
 decoration_texture_shift deepsurface_quality desired_fps directional_screen_space_shadow_quality
@@ -3735,7 +3801,7 @@ $script:sendReport = 'You need not change anything for this: send us this report
 
 # What the log proves, as findings for the player: Rank (higher first), Key (one thing to do; findings that share it are
 # told together), What, Do. A number or a line of the log stands behind each; what only may be is said so.
-function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]$SysCardReset = $false, $Link = $null) {
+function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]$SysCardReset = $false, $Link = $null, [bool]$BarOff = $false) {
     $found = New-Object System.Collections.Generic.List[object]
     $add = { param([double]$Rank, [string]$Key, [string]$What, [string]$Do) $found.Add([pscustomobject]@{ Rank = $Rank; Key = $Key; What = $What; Do = $Do }) }
     $times = { param($n) if ([int64]$n -eq 1) { 'once' } else { "$(([int64]$n).ToString('N0', $inv)) times" } }
@@ -3743,6 +3809,7 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
     $minutes = Get-WorldMinutes $Run
     $other = Get-OtherCommitFact $Run
     $card = Get-CardMemoryFact $Run $CardMB
+    $speed = Get-SpeedFact $Run
 
     # Memory of the PC. Refused memory is the worst: it can also draw wrong or hang the card.
     $refused = [math]::Max([int64]$w.Refused, [int64]$w.Paid + [int64]$w.Without)
@@ -3794,26 +3861,68 @@ function Get-PlayerFindings($Run, [int]$CardMB = 0, $ShaderBuild = $null, [bool]
     }
     if ($card.Over) {
         $much = "$(if ([int]$Run.VramPeakMB -gt 0 -and $card.MinBudgetMB -gt 0) { " (up to $(Format-CommitSize $Run.VramPeakMB) used, down to $(Format-CommitSize $card.MinBudgetMB) allowed by Windows)" })"
+        $cost = if ($speed -and $speed.Cost -ge 1.08) { " A frame took $([int][math]::Round(100.0 * ($speed.Cost - 1.0)))% longer then than at other times of this run with as much to draw." } else { '' }
+        $asked = if ($Run.InEffectMemory -and "$($Run.InEffectMemory['stream_budget'])" -match '^(\d+) MB \(environment') { [int]$Matches[1] } else { 0 }
         if ($card.Shrunk) {
-            & $add 72 'close' "The graphics card's memory was full$much. The card has $(Format-CommitSize $card.SizeMB): Windows gives the game less when other programs use the card too." $script:closePrograms
+            & $add 72 'close' "The graphics card's memory was full$much. The card has $(Format-CommitSize $card.SizeMB): Windows gives the game less when other programs use the card too.$cost" $script:closePrograms
+        } elseif ($asked -gt 2500 -and $card.SizeMB -gt 0 -and $card.SizeMB -lt 8704) {
+            # (What the 8 GB profile sets by itself is 2,500 MB.)
+            & $add 72 'stream budget' "The graphics card's memory was full$much.$cost Your settings give streamed textures $asked MB of it, more than this card has room for." 'Take the line XIAOHU_STREAM_BUDGET out of victory-settings.txt.'
         } else {
             $step = Get-LighterStep $Run 'memory'
-            & $add 72 $step.Key "The graphics card's memory was full$much." $step.Do
+            & $add 72 $step.Key "The graphics card's memory was full$much.$cost" $step.Do
         }
+    }
+
+    # A card that runs far below its own speed looks busy too.
+    $clock = $Run.CardClock
+    $back = $null
+    if ($clock -and $clock.Max -gt 0 -and $clock.Looks -ge 6) {
+        $mhz = Get-Median $clock.Mhz
+        $why = @(@{ N = $clock.Hot; Say = "it was too hot (up to $($clock.Heat) C)"; Do = 'Clean its fans and give it air; on a laptop, choose the fastest fan mode of its maker.' },
+            @{ N = $clock.Power; Say = "of its power limit ($($clock.Limit) W)"; Do = 'On a laptop, plug it in and choose the performance mode of its maker; take back any power limit set for the card.' },
+            @{ N = $clock.Supply; Say = 'its power supply held it back'; Do = 'Check the power cables of the card, or the charger of the laptop.' }) | Sort-Object { $_.N } -Descending | Select-Object -First 1
+        if ($mhz -le $clock.Max * 0.55 -and $why.N * 2 -ge $clock.Looks) { $back = $why }
+        if ($back) { & $add 75 'card clock' "The graphics card ran at only $([int]$mhz) of its $($clock.Max) MHz, because $($back.Say)." $back.Do }
     }
 
     # The card's speed: a full card is good as long as the game runs well.
     $fps = Get-Median $(if ($Run.Fps -and $Run.Fps.Count -gt 0) { $Run.Fps } else { $Run.HostFps })
     $busyShare = if ([int]$Run.CardBusyWorldCount -ge 3) { [double]$Run.CardBusy100Count / [double]$Run.CardBusyWorldCount } else { 0.0 }
     $slowCard = $busyShare -ge 0.3 -and $null -ne $fps -and $fps -lt 40.0
+    # Many a card reads 96 to 99% when it is the one waited for; the driver's sleep before a frame says the same.
+    $cardSets = -not $slowCard -and $speed -and -not $speed.AtCap -and -not $speed.Processor -and $speed.Fps -lt 40.0 -and ($speed.Busy -ge 95 -or $speed.Sleep -ge 5.0)
+    if ($back) { $slowCard = $false; $cardSets = $false }
     $cardLong = $long -and (& $some $long.Card)
-    if ($slowCard -or $cardLong) {
+    if ($slowCard -or $cardSets -or $cardLong) {
         $step = Get-LighterStep $Run 'speed'
         $say = @()
         if ($cardLong) { $say += "The game waited for the graphics card $(& $ofLong $long.Card)." }
         if ($slowCard) { $say += "The graphics card was fully busy in $([int][math]::Round(100.0 * $busyShare))% of the time, at $($fps.ToString('0', $inv)) rendered frames a second. It cannot do more with these settings." }
+        elseif ($cardSets) { $say += "The graphics card sets the pace: the game waited for it at $($speed.Fps.ToString('0', $inv)) rendered frames a second." }
         & $add $(if ($cardLong) { 60 + 20.0 * $long.Card / $long.N } else { 60 }) $step.Key ($say -join ' ') $step.Do
         if ($cardLong) { $named = $true }
+    }
+
+    # The processor's side. (No word that a lighter setting cannot help: on the one such PC we have logs of, a faster
+    # upscaler still made a frame 12% shorter; ray tracing off made none.)
+    if ($speed -and $speed.Processor -and -not $slowCard -and -not $back) {
+        $say = "Your processor and memory hold the game up more than the graphics card: the card had time left in $([int][math]::Round(100.0 * $speed.Free))% of the looks, at $($speed.Fps.ToString('0', $inv)) rendered frames a second."
+        if ([int64]$Run.LogRamMB -gt 0 -and [int64]$Run.LogRamMB -lt 17408) { $say += ' This PC has 16 GB of RAM: on one like it, a frame took a sixth less time with 24 GB.' }
+        $scale = if ($Run.InEffectMode -and "$($Run.InEffectMode['render'])" -match '\(scale (0\.\d+|1\.0+)\)') { [double]::Parse($Matches[1], $inv) } else { 0.0 }
+        if ($Run.FgOn -and $scale -gt 0.55) { & $add 62 'upscaler' $say 'Choose a faster upscaler setting in the F1 menu, Performance for instance.' }
+        elseif ($Run.FgOn) { & $add 62 'close' $say $script:closePrograms }
+        else { & $add 62 'fg on' $say 'Turn frame generation (2x) on in the F1 menu: it shows more pictures without more work for the processor.' }
+    }
+    if ($speed -and $speed.AtCap -and $speed.Cap -le 30.5) {
+        & $add 40 'cap' "The game kept to its frame-rate cap of $($speed.Cap.ToString('0', $inv)), its own standard." 'For more, choose another frame-rate cap in the F1 menu.'
+    }
+    # Very slow, and the log cannot tell a card with too much to do from one that is held back.
+    if ($speed -and $speed.Fps -lt 20.0 -and -not $speed.Processor -and -not $clock -and "$($Run.HostCard)" -notmatch 'AMD|Radeon|Intel|Arc') {
+        & $add 59 'clock' "At $($speed.Fps.ToString('0', $inv)) rendered frames a second one thing matters that this log does not say: how fast the graphics card really ran." 'Add the line XIAOHU_CARD_CLOCKS=1 to victory-settings.txt, play ten minutes and send us the new report.'
+    }
+    if ($BarOff -and $speed -and $speed.Fps -lt 40.0) {
+        & $add 44 'bar' 'Resizable BAR is off. That cost 6% of the frame rate in our test, and more where much is drawn.' 'Turn on Resizable BAR (also called Above 4G Decoding or Smart Access Memory) in the BIOS of your PC.'
     }
 
     # Shaders, where they were built in play (behind a loading screen they disturb nobody).
@@ -3908,6 +4017,13 @@ function Format-NewsNumbers($Run, $Link = $null) {
     $w = if ($Run.News) { $Run.News } else { Get-RunNews @{ News = $null } }
     $f1 = { param($v) ([double]$v).ToString('0.0', $inv) }
     $out = New-Object System.Collections.Generic.List[string]
+    $s = Get-SpeedFact $Run
+    if ($s) {
+        $who = if ($s.AtCap) { "at the cap of $(& $f1 $s.Cap)" } elseif ($s.Processor) { 'the processor side limits' } elseif ($s.Sleep -ge 1.0 -or $s.Busy -ge 95) { 'the card limits' } else { 'no clear limit' }
+        $out.Add("  speed: $who; $(& $f1 $s.Ms) ms at $($s.Draws) draws ($($s.Looks) looks); preparing $(& $f1 $s.Prep) ms; card $($s.Busy)% busy, under 85% in $([int][math]::Round(100.0 * $s.Free))%$(if ($s.Sleep -ge 0) { "; Reflex slept $(& $f1 $s.Sleep) ms a frame" }); over the card's budget in $([int][math]::Round(100.0 * $s.OverShare))%$(if ($s.Cost -gt 0) { ", frames $($s.Cost.ToString('0.00', $inv))x as long then" })")
+    }
+    $c = $Run.CardClock
+    if ($c) { $out.Add("  card clock: $([int](Get-Median $c.Mhz)) of $($c.Max) MHz; $($c.Watts) of $($c.Limit) W; $($c.Heat) C at most; of $($c.Looks) looks held by power $($c.Power), heat $($c.Hot), supply $($c.Supply), set clocks $($c.Set), idle $($c.Idle); link $($c.Link)") }
     if ($w.Long) {
         $l = $w.Long
         $out.Add("  long frames: $($l.N) in $(& $f1 (Get-WorldMinutes $Run)) min, $($l.Ms) ms lost: others $($l.Others) ($($l.OthersMs)), card $($l.Card) ($($l.CardMs)), made $($l.Made) ($($l.MadeMs)), unnamed $($l.Unnamed) ($($l.UnnamedMs))")
@@ -4715,8 +4831,9 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         if ($hintsLine) { & $say "Verdict hints: $hintsLine" }
     } catch { }
     try {
+        $barOff = "$($run.HostCard)" -match 'RTX [345]0\d0' -and (Format-Bar1Tail $run.Bar1Note $run.Bar1CvvRefused $winDesc) -like '*turn on Resizable BAR*'
         $plainCauses = if (Test-NewsLog $run) {
-            @(Format-PlayerFindings (Get-PlayerFindings $run $cardMemMB $sbDataForCauses $sysCardReset $cardLink)) + @(Format-NewsNumbers $run $cardLink)
+            @(Format-PlayerFindings (Get-PlayerFindings $run $cardMemMB $sbDataForCauses $sysCardReset $cardLink $barOff)) + @(Format-NewsNumbers $run $cardLink)
         } else { @(Get-PlainCauses $run $cardMemMB $sbDataForCauses $sysCardReset) }
         if ($plainCauses.Count -gt 0 -and $out.Count -ge 1) {
             $out.InsertRange(1, [string[]]$plainCauses)
@@ -6378,7 +6495,7 @@ function Invoke-SelfTest {
                 (& $nwRow 1 "INFO xiaohu_gpu::device: Xiaohu host device: created on high-performance adapter adapter=Test Card vendor=0x10de device=0x2786 own_memory_mb=12010"),
                 (& $nwRow 2 "INFO victory::in_effect: in effect: ray_tracing: asked=$Rt; in_effect=$Rt"))
             foreach ($s in 10, 200, 400, 610) {
-                $all += (& $nwRow $s "INFO xiaohu_gpu::host: $Fps fps, 16.1 ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about $Busy% busy")
+                $all += (& $nwRow $s "INFO xiaohu_gpu::host: $Fps fps, $((1000.0 / [double]::Parse($Fps, $inv)).ToString('0.0', $inv)) ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about $Busy% busy")
             }
             [IO.File]::WriteAllLines($p, @($all | Select-Object -First 7) + @($Rows) + @($all | Select-Object -Last 1), (New-Object Text.UTF8Encoding($false)))
             return $p
@@ -6398,6 +6515,15 @@ function Invoke-SelfTest {
         $nwLoad = { param([string]$drive, [int]$pct) & $nwRow 12 "INFO xiaohu_gpu::loadwatch: loading: 33.5 s (33.5 s without a world on the screen, 0.5 s held by the title for its streaming; 10519 frames, the longest 913 ms); 80620 storage reads, 2164 MB of the files ($drive), 4732 MB unpacked; of 12 readers 2.5 busy on average ($pct% of that waiting for the drive), all of them for 6.3 s, 0 reads by spare ones" }
         $nwCommit = & $nwRow 100 'INFO xiaohu_gpu::shadow: memory: process 5000 MB private and resident; process commit 12000 MB; system commit 40000 of 65536 MB'
         $nwBudget = { param([int]$used, [int]$allowed) foreach ($s in 100, 105, 110) { & $nwRow $s "INFO xiaohu_gpu::host:   card memory, the system's count: the card's own in use $used MB of a budget of $allowed MB, the PC's shared with the card in use 300 MB of 15000 MB" } }
+        # Reflex's line belongs to the look before it.
+        $nwSleep = { param([double]$ms) foreach ($s in 401, 402, 403, 404) {
+                & $nwRow $s "INFO xiaohu_gpu::host: 24.0 fps, 41.7 ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 4500 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 60% busy"
+                & $nwRow $s "INFO xiaohu_gpu::reflex:   Reflex: 111 sleeps before a game tick since the last line, $($ms.ToString('0.0', $inv)) ms on average, the longest 48.9 ms" } }
+        # Twelve looks at the same place, every other one over the budget and a quarter slower.
+        $nwSwing = { foreach ($i in 0..11) {
+                $o = $i % 2
+                & $nwRow (100 + 5 * $i) "INFO xiaohu_gpu::host: $(if ($o) { '40.0 fps, 25.0' } else { '50.0 fps, 20.0' }) ms/frame (3.0 ms preparing: copies 0.1 ms 0.1 MB; 5.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 6100 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 100% busy"
+                & $nwRow (100 + 5 * $i) "INFO xiaohu_gpu::host:   card memory, the system's count: the card's own in use $(if ($o) { 11400 } else { 11000 }) MB of a budget of 11242 MB, the PC's shared with the card in use 300 MB of 15000 MB" } }
         $nwLowRam = @((& $nwRow 100 'INFO xiaohu_gpu::host: times between presents over 75 frames: shortest 0.7 ms, median 45.4, 95th percentile 224.1, 99th 387.8, longest 568.3; change from one to the next: median 16.2 ms, 95th percentile 186.1, largest 553.2'),
             (& $nwRow 100 'INFO xiaohu_gpu::heaps:   heaps made on a frame thread: +3 (384 MB) in 349.3 ms, the longest 255.1 ms (card=1 upload=2 readback=0 shared=0 gpu_upload=0); free memory 900 MB; empty upload heaps kept 1 (128 MB), 0 released late so far'))
         $nwPaid = & $nwRow 150 'WARN xiaohu_gpu::upload_reserve: upload memory refused: a submission''s bytes went up through the reserve before its lists (XIAOHU_UPLOAD_RESERVE) times=64 bytes=81920 rounds=1 us=900 total_mb=120 longest_us=191000'
@@ -6421,7 +6547,16 @@ function Invoke-SelfTest {
             @{ Name = 'shaders in play'; Rows = @(& $nwRow 100 'INFO xiaohu_gpu::host:   pipelines since the last line: in play: 0 from their blob (0.0 ms), 9 compiled (810.0 ms)'); Want = @('1. The game was still building shaders while you played.*Prepare shaders*') }
             @{ Name = 'the card in long frames'; Rows = @(& $nwLong @(0, 12, 0, 3)); Want = @('1. The game waited for the graphics card in 12 of 15 long frames*upscaler setting*') }
             @{ Name = 'a slow card'; Rows = @(); Fps = '24.0'; Rt = 'yes'; Want = @('1. The graphics card was fully busy in 100% of the time, at 24 rendered frames a second.*Turn ray tracing off*') }
-            @{ Name = 'a slow processor'; Rows = @(); Fps = '24.0'; Busy = 60; Want = @() }
+            @{ Name = 'a slow processor'; Rows = @(); Fps = '24.0'; Busy = 60; Want = @('1. Your processor and memory hold the game up more*in 100% of the looks, at 24 rendered*. Turn frame generation (2x) on*')
+                Numbers = @("  speed: the processor side limits; 41.7 ms at 4500 draws (4 looks); preparing 3.0 ms; card 60% busy, under 85% in 100%; over the card's budget in 0%") }
+            @{ Name = 'a card that is waited for'; Rows = @(& $nwSleep 12.5); Fps = '24.0'; Busy = 60; Want = @('1. The graphics card sets the pace*at 24 rendered*') }
+            @{ Name = 'a cap of 30'; Rows = @((& $nwRow 3 'INFO victory::in_effect: in effect: mode: console=Series S (launcher); fps_cap=title default (default)'), (& $nwRow 3 'INFO xiaohu_hle::settings: in effect: title_defaults: fps_cap=30; sync_interval=2; output=1920x1080')); Fps = '30.0'; Busy = 60; Want = @('1. The game kept to its frame-rate cap of 30*another frame-rate cap*') }
+            @{ Name = 'very slow, clock not known'; Rows = @(); Fps = '13.0'; Busy = 97; Want = @('1. The graphics card sets the pace*at 13 rendered*faster upscaler*', '2. At 13 rendered frames a second*XIAOHU_CARD_CLOCKS=1*') }
+            @{ Name = 'a card held back'; Rows = @(& $nwRow 300 'INFO xiaohu_gpu::cardclock: card clock: 6 looks: 905 of 3105 MHz in the middle, lowest 870; power 59 of 60 W allowed; 75 C at most; state P0; held back by power 3, heat 1, the power supply 1, set clocks 0, nothing to do 1; link generation 4 x8'); Fps = '13.0'; Busy = 97
+                Want = @('1. The graphics card ran at only 905 of its 3105 MHz, because of its power limit (60 W).*performance mode*'); Numbers = @('  card clock: 905 of 3105 MHz; 59 of 60 W; 75 C at most; of 6 looks held by power 3, heat 1, supply 1, set clocks 0, idle 1; link generation 4 x8') }
+            @{ Name = 'a card at its power limit and fast'; Rows = @(& $nwRow 300 'INFO xiaohu_gpu::cardclock: card clock: 6 looks: 2610 of 3105 MHz in the middle, lowest 2550; power 199 of 200 W allowed; 64 C at most; state P2; held back by power 6, heat 0, the power supply 0, set clocks 0, nothing to do 0; link generation 4 x16'); Want = @() }
+            @{ Name = 'no resizable bar'; Rows = @(); Fps = '30.0'; Busy = 97; Bar = $true; Want = @('1. The graphics card sets the pace*at 30 rendered*', '2. Resizable BAR is off.*BIOS*') }
+            @{ Name = 'over the budget, slower then'; Rows = @(& $nwSwing); Want = @("1. The graphics card's memory was full*A frame took 25% longer then than at other times of this run*smaller output size*") }
             @{ Name = 'our own long frames'; Rows = @(& $nwLong @(0, 0, 2, 40) @(5.0, 1.5, 8.7, 1.3) '0.0' '0.0' '9.0'); Want = @('1. The game had 42 long frames*nothing on your PC explains most of them. Many textures were loaded during them. You need not change anything*') }
             @{ Name = 'refused memory'; Rows = @($nwPaid); Want = @('1. Windows refused the game memory 64 times*page file*'); Numbers = @('  upload memory: refused 0x; through the reserve 64x (120 MB, longest 191.0 ms); sent without 0x') }
             @{ Name = 'refused memory, others hold much'; Rows = @((& $nwNoBuffer 150 'Not enough memory resources are available to complete this operation. (0x8007000E)'), $nwCommit); Want = @('1. Windows refused the game memory 256 times*Other programs held about 27.3 GB of memory. Close other programs*') }
@@ -6460,7 +6595,7 @@ function Invoke-SelfTest {
             $rows = @($c.Rows | ForEach-Object { $_ })
             $fps = if ($c.Fps) { $c.Fps } else { '62.0' }; $busy = if ($c.Busy) { $c.Busy } else { 100 }; $rt = if ($c.Rt) { $c.Rt } else { 'no' }
             $run = Read-RunLog (& $nwWrite ($c.Name -replace '\W', '-') $rows '3.4.8' $fps $busy $rt)
-            $got = @(Format-PlayerFindings (Get-PlayerFindings $run 0 $null $false $c.Link) | Select-Object -Skip 1)
+            $got = @(Format-PlayerFindings (Get-PlayerFindings $run 0 $null $false $c.Link ([bool]$c.Bar)) | Select-Object -Skip 1)
             $right = $got.Count -eq @($c.Want).Count
             for ($i = 0; $right -and $i -lt $got.Count; $i++) { if ($got[$i] -notlike $c.Want[$i]) { $right = $false } }
             if (-not $right) { $nwBad++; Write-Host ("what the log proves, $($c.Name): " + $(if ($got.Count) { $got -join ' | ' } else { 'no finding' })) }

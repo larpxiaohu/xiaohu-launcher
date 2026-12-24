@@ -1105,8 +1105,14 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         };
         resolve_asked(most, None, auto_enabled, fast_cores).unwrap_or(BUILT)
     };
-    let scheduled = schedule::requested(blake3_hex, s.run_phases, base);
     let async_compute = xiaohu_core::switch::asked("XIAOHU_ASYNC_COMPUTE");
+    let scheduled = schedule::requested(blake3_hex, s.run_phases, base, || schedule::Machine {
+        workers: threads,
+        async_compute: async_compute != Some(false)
+            && (threads == BUILT || crate::subrender_async::asked()),
+        fast_l3: xiaohu_hle::modules::placement::fast_shared_l3_domain(),
+        workers_on_slow_cores: xiaohu_hle::modules::placement::recording_workers_on_slow_cores(),
+    });
     let plan = Plan::new(threads, scheduled, async_compute);
     // A missing TLS index or failed expansion leaves the built-in runner intact. Only apply the
     // explicit async override, without installing callbacks or publishing LIVE.

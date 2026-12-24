@@ -862,6 +862,118 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// What may use a thing let go of now: every submission begun by now, those
+/// still on their way to their number ([`enter_submit_guard`]) included. A token
+/// of [`REGISTERING`], not a submission's number, for [`reuse_finished`].
+///
+/// The numbers cannot say it: the last one started and as many more as are on
+/// their way is too few, as a submission that enters later may get its number
+/// first, and one on its way now then has a higher one.
+pub(crate) fn reuse_stamp() -> u64 {
+    REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK
+}
+
+/// Every submission begun by a [`reuse_stamp`] up to this one has finished on
+/// the card. Of the time of the calls: a stamp is reached at the second call
+/// after its submissions got their numbers, at the latest.
+pub(crate) fn reuse_finished() -> u64 {
+    static CLOCK: Mutex<ReuseClock> = Mutex::new(ReuseClock::new());
+    let (settled, started) = {
+        // A submission gets its number and gives up its token in one section
+        // of this lock: those settled have numbers up to `started`.
+        let window = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        (window.retired_contiguous, STARTED.load(Ordering::SeqCst))
+    };
+    CLOCK.lock().unwrap_or_else(|e| e.into_inner()).at(settled, started, FINISHED.load(Ordering::SeqCst))
+}
+
+/// Turns finished numbers into finished tokens ([`reuse_finished`]).
+struct ReuseClock {
+    /// The submissions of all tokens up to the first have numbers up to the
+    /// second; no more entries than submissions in the air.
+    steps: std::collections::VecDeque<(u64, u64)>,
+    done: u64,
+}
+
+impl ReuseClock {
+    const fn new() -> Self {
+        Self { steps: std::collections::VecDeque::new(), done: 0 }
+    }
+
+    /// The last token whose submissions, and all before, have finished:
+    /// `settled` and `started` read together, `finished` after them.
+    fn at(&mut self, settled: u64, started: u64, finished: u64) -> u64 {
+        if self.steps.back().map_or(self.done, |s| s.0) < settled {
+            self.steps.push_back((settled, started));
+        }
+        while let Some(&(token, number)) = self.steps.front()
+            && number <= finished
+        {
+            self.done = token;
+            self.steps.pop_front();
+        }
+        self.done
+    }
+}
+
+#[cfg(test)]
+mod reuse_stamp_tests {
+    use super::*;
+
+    /// Two submissions are on their way when a thing is let go; a third enters
+    /// after it and gets the first number. The thing is free behind the second
+    /// of the two, not behind as many numbers as were on their way.
+    #[test]
+    fn a_later_submission_that_overtakes_does_not_free_a_place_early() {
+        let _state = execute_own_retirement_tests::StateGuard::enter(30, 30);
+        let (first, second) = (enter_submit_guard(), enter_submit_guard());
+        let stamp = reuse_stamp();
+        let mut clock = ReuseClock::new();
+        let mut done = |finished: u64| {
+            let settled = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).retired_contiguous;
+            clock.at(settled, STARTED.load(Ordering::SeqCst), finished) >= stamp
+        };
+        assert!(!done(30));
+        let overtaking = enter_submit_guard();
+        assert_eq!(overtaking.advance_started(), 31);
+        assert!(!done(31));
+        assert_eq!(first.advance_started(), 32);
+        assert!(!done(32), "the second was begun before the thing was let go, and has no number yet");
+        assert_eq!(second.advance_started(), 33);
+        assert!(!done(32), "the second is on the card");
+        assert!(done(33));
+    }
+
+    #[test]
+    fn a_submission_that_gives_up_holds_nothing_back() {
+        let _state = execute_own_retirement_tests::StateGuard::enter(7, 7);
+        let given_up = enter_submit_guard();
+        let stamp = reuse_stamp();
+        let settled = || SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner()).retired_contiguous;
+        let mut clock = ReuseClock::new();
+        assert!(clock.at(settled(), 7, 7) < stamp);
+        drop(given_up);
+        assert!(clock.at(settled(), 7, 7) >= stamp);
+    }
+
+    #[test]
+    fn the_clock_keeps_one_step_a_submission_and_never_goes_back() {
+        let mut clock = ReuseClock::new();
+        // Asked often while nothing finishes.
+        for _ in 0..100 {
+            assert_eq!(clock.at(3, 13, 10), 0);
+            assert_eq!(clock.at(4, 14, 10), 0);
+        }
+        assert_eq!(clock.steps.len(), 2);
+        assert_eq!(clock.at(4, 14, 13), 3);
+        // An older look of another thread's.
+        assert_eq!(clock.at(3, 13, 13), 3);
+        assert_eq!(clock.at(4, 14, 14), 4);
+        assert_eq!(clock.at(4, 14, 14), 4);
+        assert!(clock.steps.is_empty());
+    }
+}
+
 /// A list of ours sent ahead of a submission, open, and the lease of the
 /// allocator it records from (`crate::allocators`).
 type Small = (crate::allocators::Lease, ID3D12GraphicsCommandList);
@@ -2213,6 +2325,7 @@ fn run_host_maint_step(step: u8, now: u64) {
         2 => {
             crate::shadow::let_go_idle();
             crate::ownedslab::trim_idle();
+            crate::smallpack::trim();
         }
         3 => crate::shadow::trim_uploads(finished(), now),
         4 => {
@@ -2423,6 +2536,7 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     crate::ownedslab::trim_idle();
+    crate::smallpack::trim();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -2837,6 +2951,7 @@ impl DropGrave {
                             let _zone = xiaohu_tracy::zone!("drop: paced bury", "1");
                             {
                                 let _raised = crate::ceiling::raise();
+                                let _giving = crate::hitch::giving();
                                 drop(item);
                             }
                             let left = worker_pending
@@ -2858,6 +2973,7 @@ impl DropGrave {
                             while let Some(item) = iter.next() {
                                 {
                                     let _raised = crate::ceiling::raise();
+                                    let _giving = crate::hitch::giving();
                                     drop(item);
                                 }
                                 let left = worker_pending
@@ -5924,6 +6040,11 @@ pub(crate) fn host() -> Option<&'static Host> {
                     "XIAOHU_TWIN_WHOLE_RANGE",
                     "copy complete depth-twin ranges in one command",
                 );
+                crate::perf_flags::env_bool_default_off(
+                    &DEPTH_COPY_DIRECT,
+                    "XIAOHU_DEPTH_COPY_DIRECT",
+                    "the title's whole copies of lamp shadow maps card to card, without their twins",
+                );
                 check_shader_caps(&host.device);
                 warn_ray_queries(&host.device);
                 crate::drivercache::start();
@@ -7150,6 +7271,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         crate::perf_flags::resolve_non_nvidia_hardening(vendor_id, is_software);
+        crate::roomy_card::resolve(vendor_id, is_software, adapter.as_ref());
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
@@ -7867,6 +7989,11 @@ pub(crate) struct HostList {
     twin_sync: Mutex<TwinSyncTracker>,
     /// Lock-free count of tracked synced pairs in `twin_sync` (0 when empty or switch off).
     twin_sync_count: std::sync::atomic::AtomicU8,
+    /// Depth textures in the title's unordered access whose twin lacks what
+    /// the texture holds ([`HostList::twin_behind`]).
+    depth_behind: Mutex<Vec<Behind>>,
+    /// Lock-free count of `behind` (0 with `XIAOHU_DEPTH_COPY_DIRECT` off).
+    behind_count: std::sync::atomic::AtomicU8,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -7886,8 +8013,11 @@ pub(crate) struct HostList {
     /// `crate::descriptor::Heap`), 0 for none since its reset.
     view_heap: std::sync::atomic::AtomicUsize,
     /// Which kinds of program (`crate::cullfirst::IndexUser`, one bit each)
-    /// pick them, since its reset.
+    /// pick them, since its reset; [`OWN_VIEWS`]: `own_views` holds some.
     index_users: std::sync::atomic::AtomicU8,
+    /// The views its programs pick by index, where the processor can tell
+    /// (`XIAOHU_HEAP_LATE_VIEWS=count` or `verify`).
+    own_views: Mutex<Vec<(crate::cullfirst::IndexUser, crate::cullfirst::OwnView)>>,
     /// Number of times the rest pipeline replaced a mesh pipeline on this list
     /// since its last reset ([`crate::mesh_rest`]): a draw state that saw a
     /// different count re-binds its pipeline, graphics root signature, and root
@@ -9504,6 +9634,177 @@ mod plane_pass_slot_pool_tests {
         bury(71);
         assert_eq!(pool.available(), PLANE_VIEWS as usize);
         assert!(overflow_dropped.load(Ordering::SeqCst));
+    }
+}
+
+/// `XIAOHU_DEPTH_COPY_DIRECT` (off): the title keeps the lamps' shadow maps of
+/// what stands still, and copies each into the map of the frame with a compute
+/// program (`CS_DepthCopy`) before it draws what moves. The console lets that
+/// program write a depth texture; here it writes the texture's twin, with a
+/// copy of the whole map into the twin before it and one back after it. On,
+/// the still map is copied into the depth texture itself, and the program and
+/// both copies are left out.
+static DEPTH_COPY_DIRECT: OnceLock<bool> = OnceLock::new();
+
+#[inline]
+pub(crate) fn depth_copy_direct() -> bool {
+    DEPTH_COPY_DIRECT.get() == Some(&true)
+}
+
+/// `CS_DepthCopy`: groups of 16 x 16 threads, each of which gathers a square
+/// of 2 x 2 texels and stores the four where they were, with no condition and
+/// no read of what it writes to.
+#[inline]
+pub(crate) fn is_depth_copy(hash: &str) -> bool {
+    hash == "ec982aaadc623a49"
+}
+
+/// Whether `groups` of [`is_depth_copy`] write every texel of `dest`, a depth
+/// texture of one subresource, with that texel of `source`.
+fn depth_copy_covers(groups: [u32; 3], source: &D3D12_RESOURCE_DESC, dest: &D3D12_RESOURCE_DESC) -> bool {
+    // R32_TYPELESS, D32_FLOAT, R16_TYPELESS, D16_UNORM: no stencil plane.
+    const DEPTHS: [i32; 4] = [39, 40, 53, 55];
+    // Texels a group covers in each direction.
+    const GROUP: u64 = 32;
+    let single = |d: &D3D12_RESOURCE_DESC| {
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.DepthOrArraySize == 1
+            && d.MipLevels == 1
+            && d.SampleDesc.Count == 1
+    };
+    single(source)
+        && single(dest)
+        && (source.Width, source.Height) == (dest.Width, dest.Height)
+        && source.Format == dest.Format
+        && DEPTHS.contains(&dest.Format.0)
+        && groups[2] == 1
+        && u64::from(groups[0]) * GROUP >= dest.Width
+        && u64::from(groups[1]) * GROUP >= u64::from(dest.Height)
+}
+
+/// The depth textures [`is_depth_copy`] filled whole, by their serial, each
+/// with the number of its next copies the program makes itself: a list that
+/// closes ahead of the title's barrier out of unordered access must give the
+/// twin what the copy wrote, which costs what the copy saved.
+#[derive(Debug, Default)]
+struct DepthCopies(Vec<(u64, u8)>);
+
+impl DepthCopies {
+    const CAP: usize = 64;
+    const WAIT: u8 = 32;
+
+    fn known(&self, serial: u64) -> bool {
+        self.0.iter().any(|&(s, _)| s == serial)
+    }
+
+    /// Whether the next copy into the texture goes card to card.
+    fn straight(&mut self, serial: u64) -> bool {
+        let Some(at) = self.0.iter().position(|&(s, _)| s == serial) else {
+            if self.0.len() >= Self::CAP {
+                self.0.remove(0);
+            }
+            self.0.push((serial, 0));
+            return true;
+        };
+        let wait = &mut self.0[at].1;
+        let straight = *wait == 0;
+        *wait = wait.saturating_sub(1);
+        straight
+    }
+
+    /// A list closed with the twin still to be filled.
+    fn filled_late(&mut self, serial: u64) {
+        if let Some(at) = self.0.iter().position(|&(s, _)| s == serial) {
+            self.0[at].1 = Self::WAIT;
+        }
+    }
+}
+
+/// Whether a depth texture whose twin is behind can still be copied into it:
+/// `stated`, the host layout this list's own barriers left it in (None: none
+/// of them names it), is that of the title's unordered access.
+fn twin_fillable(stated: Option<u32>) -> bool {
+    matches!(stated, None | Some(crate::barriers::LAYOUT_COMMON))
+}
+
+static DEPTH_COPIES: Mutex<DepthCopies> = Mutex::new(DepthCopies(Vec::new()));
+/// Copies made card to card, by the program, and twins filled at a close.
+static DEPTH_COPIED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A depth texture whose twin lacks what the texture holds
+/// ([`HostList::twin_behind`]).
+struct Behind {
+    depth: std::sync::Arc<crate::resource::HostTexture>,
+    twin: std::sync::Arc<crate::resource::Twin>,
+    /// This list copied into the texture since the title's last barrier on it.
+    copied: bool,
+}
+
+#[cfg(test)]
+mod depth_copy_tests {
+    use super::*;
+
+    fn map(size: u32, format: i32) -> D3D12_RESOURCE_DESC {
+        let mut d = D3D12_RESOURCE_DESC::default();
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = u64::from(size);
+        d.Height = size;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.SampleDesc.Count = 1;
+        d.Format.0 = format;
+        d
+    }
+
+    #[test]
+    fn covers_only_whole_maps_of_one_kind() {
+        let lamp = map(1536, 53);
+        assert!(depth_copy_covers([48, 48, 1], &lamp, &lamp));
+        assert!(depth_copy_covers([24, 24, 1], &map(768, 53), &map(768, 53)));
+        assert!(!depth_copy_covers([47, 48, 1], &lamp, &lamp));
+        assert!(!depth_copy_covers([48, 24, 1], &lamp, &lamp));
+        assert!(!depth_copy_covers([48, 48, 0], &lamp, &lamp));
+        assert!(!depth_copy_covers([48, 48, 1], &map(768, 53), &lamp));
+        assert!(!depth_copy_covers([48, 48, 1], &map(1536, 55), &lamp));
+        // A stencil plane has a twin of its own.
+        assert!(!depth_copy_covers([48, 48, 1], &map(1536, 44), &map(1536, 44)));
+        let mut mips = map(1536, 53);
+        mips.MipLevels = 2;
+        assert!(!depth_copy_covers([48, 48, 1], &mips, &mips));
+        let mut slices = map(1536, 53);
+        slices.DepthOrArraySize = 2;
+        assert!(!depth_copy_covers([48, 48, 1], &slices, &slices));
+        assert!(is_depth_copy("ec982aaadc623a49") && !is_depth_copy("ec982aaadc623a48"));
+    }
+
+    #[test]
+    fn a_map_given_up_is_not_copied_into_its_twin() {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_UNDEFINED};
+        // Unordered access, entered in this list or in one before it.
+        assert!(twin_fillable(None) && twin_fillable(Some(LAYOUT_COMMON)));
+        // Given up, or taken from the undefined layout into another.
+        assert!(!twin_fillable(Some(LAYOUT_UNDEFINED)));
+        assert!(!twin_fillable(Some(LAYOUT_GENERIC_READ)));
+    }
+
+    #[test]
+    fn a_twin_filled_late_gives_the_program_a_while() {
+        let mut copies = DepthCopies::default();
+        assert!(!copies.known(7));
+        assert!(copies.straight(7) && copies.straight(7));
+        assert!(copies.known(7));
+        copies.filled_late(7);
+        for _ in 0..DepthCopies::WAIT {
+            assert!(!copies.straight(7));
+        }
+        assert!(copies.straight(7));
+        // Another texture has its own count; one not known has none.
+        copies.filled_late(8);
+        assert!(!copies.known(8) && copies.straight(8));
+        for serial in 100..100 + DepthCopies::CAP as u64 {
+            assert!(copies.straight(serial));
+        }
+        assert!(copies.0.len() == DepthCopies::CAP && !copies.known(7));
     }
 }
 
@@ -11796,6 +12097,10 @@ enum Step {
 // [`heap_pass_order`] counts such submissions in every build, and with
 // `XIAOHU_HEAP_PASS_AT_SUBMIT` (default on, `=0` turns it off) hands the pass's refresh to the first
 // submission that holds a list relying on the pass, whichever list made it.
+
+/// The bit of a list's `index_users` that says its `own_views` hold some
+/// (above those of `crate::cullfirst::IndexUser`).
+const OWN_VIEWS: u8 = 0x80;
 
 /// The copies a heap pass refreshes (`crate::draw`'s `heap_buffers`), as
 /// that pass asked for them on its list: the batched hold
@@ -16718,12 +17023,15 @@ impl Host {
                 twins: Mutex::default(),
                 twin_sync: Mutex::default(),
                 twin_sync_count: std::sync::atomic::AtomicU8::new(0),
+                depth_behind: Mutex::default(),
+                behind_count: std::sync::atomic::AtomicU8::new(0),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 mesh_bound: std::sync::atomic::AtomicBool::new(false),
                 heap_pass_at: std::sync::atomic::AtomicU64::new(0),
                 heap_pass_made: std::sync::atomic::AtomicU64::new(0),
                 view_heap: std::sync::atomic::AtomicUsize::new(0),
                 index_users: std::sync::atomic::AtomicU8::new(0),
+                own_views: Mutex::default(),
                 rests: std::sync::atomic::AtomicU64::new(0),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -22444,6 +22752,7 @@ impl Host {
         // (`crate::heapfeed`): merged into a single copy-queue batch so one
         // submission issues at most one copy list per non-overlapping run.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        crate::smallpack::fill_used(self, this_submission);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission, deferred_readback, copy_pre_sent, feed_ahead);
         } else {
@@ -23534,6 +23843,7 @@ impl HostList {
         // The fills held for the close (`crate::fillclose`), on the thread
         // that closes the list.
         self.deferred().at_close.run(true);
+        self.behind_out();
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -23786,6 +24096,9 @@ impl HostList {
         self.heap_pass_at.store(0, Ordering::Relaxed);
         self.heap_pass_made.store(0, Ordering::Relaxed);
         self.view_heap.store(0, Ordering::Relaxed);
+        if self.index_users.load(Ordering::Relaxed) & OWN_VIEWS != 0 {
+            self.own_views.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.index_users.store(0, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
         if !clear_fast || mask & CLEAR_TWINS != 0 {
@@ -23797,6 +24110,9 @@ impl HostList {
         }
         if self.twin_sync_count.swap(0, Ordering::Relaxed) != 0 {
             self.twin_sync.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.behind_count.swap(0, Ordering::Relaxed) != 0 {
+            self.depth_behind.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.pass_state.store(false, Ordering::Relaxed);
         self.mesh_bound.store(false, Ordering::Relaxed);
@@ -24138,6 +24454,9 @@ impl HostList {
         terminal: bool,
         mut repairs: Option<(usize, &mut Vec<(usize, crate::barriers::Texture)>)>,
     ) {
+        if copy.srv_exact() && crate::poolsrv::check() {
+            crate::poolsrv::stated(self.id(), copy, barrier);
+        }
         let key = std::sync::Arc::as_ptr(copy) as usize;
         let anew = barrier.layout[0] == crate::barriers::LAYOUT_UNDEFINED;
         let n = named.entry(key).or_insert_with(|| Named { anew, ..Named::of(copy) });
@@ -24366,6 +24685,9 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        if crate::poolsrv::check() {
+            crate::poolsrv::submitted(self.id());
+        }
         let mask = if hostlist_clear_fast() { self.clear_mask.load(Ordering::Relaxed) } else { u8::MAX };
         if mask & CLEAR_ENTRIES != 0 {
             let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -24573,8 +24895,138 @@ impl HostList {
     /// The list's commands name the twin of a depth texture (a view of it,
     /// a copy): held until the list is reset, whatever the title releases.
     pub(crate) fn holds_twin(&self, twin: &std::sync::Arc<crate::resource::Twin>) {
+        if let Some(behind) = self.behind_taken(twin) {
+            self.fill_twin(&behind);
+        }
         self.mark_clear(CLEAR_TWINS);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).entry(std::sync::Arc::as_ptr(twin) as usize).or_insert_with(|| twin.clone());
+    }
+
+    /// From here the twin of `depth`, a texture of one subresource without a
+    /// stencil plane that the title has in unordered access, lacks what the
+    /// texture holds. It is given it before the first command that names the
+    /// twin ([`HostList::holds_twin`]) and before the list closes; the
+    /// title's barrier out of unordered access then has nothing to copy back.
+    fn twin_behind(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        copied: bool,
+    ) {
+        let mut behind = self.depth_behind.lock().unwrap_or_else(|e| e.into_inner());
+        behind.push(Behind { depth: depth.clone(), twin: twin.clone(), copied });
+        self.behind_count.store(behind.len().min(255) as u8, Ordering::Relaxed);
+    }
+
+    /// Takes the twin off the list of those that lack what their texture holds.
+    #[inline]
+    fn behind_taken(&self, twin: &std::sync::Arc<crate::resource::Twin>) -> Option<Behind> {
+        if self.behind_count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let mut behind = self.depth_behind.lock().unwrap_or_else(|e| e.into_inner());
+        let at = behind.iter().position(|b| std::sync::Arc::ptr_eq(&b.twin, twin))?;
+        let taken = behind.swap_remove(at);
+        self.behind_count.store(behind.len().min(255) as u8, Ordering::Relaxed);
+        Some(taken)
+    }
+
+    /// Gives a twin what its depth texture holds, late. Not where a barrier
+    /// of the title's from or to the undefined layout took the texture out of
+    /// unordered access: [`HostList::twin_out`] is not called for one, the
+    /// contents are given up, and the copy would state a layout the texture
+    /// is no longer in.
+    fn fill_twin(&self, behind: &Behind) {
+        if !twin_fillable(self.own_layout_of(&behind.depth, 0)) {
+            return;
+        }
+        if behind.copied {
+            self.leave_mesh();
+            crate::barriers::record_textures(&self.list, &[crate::barriers::depth_copied(&behind.depth)]);
+        }
+        if self.twin_copy(&behind.depth, &behind.twin, crate::barriers::WHOLE, true) {
+            crate::barriers::drop_covered::work(self);
+            crate::barriers::dirty_stages::mark_copy(self);
+        }
+    }
+
+    /// Before the close: the lists after this one find every twin with what
+    /// its depth texture holds.
+    fn behind_out(&self) {
+        if self.behind_count.swap(0, Ordering::Relaxed) == 0 {
+            return;
+        }
+        let behind = std::mem::take(&mut *self.depth_behind.lock().unwrap_or_else(|e| e.into_inner()));
+        for b in &behind {
+            if b.copied {
+                DEPTH_COPIED[2].fetch_add(1, Ordering::Relaxed);
+                DEPTH_COPIES.lock().unwrap_or_else(|e| e.into_inner()).filled_late(b.depth.serial);
+            }
+            self.fill_twin(b);
+        }
+    }
+
+    /// In place of a dispatch of [`is_depth_copy`] with `groups` that copies
+    /// the title's texture `source` into `dest`: the copy recorded into the
+    /// depth texture itself. False, with nothing recorded, where the program
+    /// has to run.
+    pub(crate) fn depth_copied(
+        &self,
+        source: crate::object::This,
+        dest: crate::object::This,
+        groups: [u32; 3],
+    ) -> bool {
+        use crate::barriers::{LAYOUT_COMMON, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ};
+        const UNORDERED_ACCESS: u32 = 0x8;
+        if self.compute || self.compute_list {
+            return false;
+        }
+        let Some((from, _)) = crate::resource::host_side(source) else { return false };
+        let Some((to, Some(twin))) = crate::resource::host_side(dest) else { return false };
+        // SAFETY: two live textures.
+        let (from_desc, to_desc) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
+        if std::sync::Arc::ptr_eq(&from, &to)
+            // (The bind of the program brings such a source up to date.)
+            || from.rest().is_some()
+            || crate::resource::alias_of(source).is_some()
+            || twin.through.is_some()
+            || twin.plane.is_some()
+            || !depth_copy_covers(groups, &from_desc, &to_desc)
+        {
+            return false;
+        }
+        let straight = DEPTH_COPIES.lock().unwrap_or_else(|e| e.into_inner()).straight(to.serial)
+            && matches!(self.layout_now(&from), Some(LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ))
+            && self.layout_now(&to) == Some(LAYOUT_COMMON);
+        let made = DEPTH_COPIED[usize::from(!straight)].fetch_add(1, Ordering::Relaxed);
+        if straight && matches!(made, 0 | 2_000 | 20_000) {
+            tracing::info!(
+                straight = made + 1,
+                by_the_program = DEPTH_COPIED[1].load(Ordering::Relaxed),
+                twins_filled_at_a_close = DEPTH_COPIED[2].load(Ordering::Relaxed),
+                width = to_desc.Width,
+                "lamp shadow maps: copied card to card, without their twins (XIAOHU_DEPTH_COPY_DIRECT)"
+            );
+        }
+        // Either way every texel is written: what the twin lacks is not needed.
+        let _ = self.behind_taken(&twin);
+        if !straight {
+            return false;
+        }
+        crate::barriers::flush(self);
+        self.uses(source, &from, self.shader_read_state());
+        self.uses(dest, &to, UNORDERED_ACCESS);
+        self.leave_mesh();
+        crate::cardzones::own(self, "layer: lamp shadow maps copied");
+        // SAFETY: an open list and two live textures of one description, the
+        // source in a layout that holds copies out of it, the other in the
+        // common one (`crate::barriers`: a depth texture in the title's
+        // unordered access), as for the copies out of its twin.
+        unsafe { self.list.CopyResource(&to.texture, &from.texture) };
+        crate::barriers::drop_covered::work(self);
+        crate::barriers::dirty_stages::mark_copy(self);
+        self.twin_behind(&to, &twin, true);
+        true
     }
 
     /// Records the copy of the subresources `sub` of depth texture `depth`
@@ -24700,6 +25152,20 @@ impl HostList {
             self.holds_twin(twin);
             return;
         }
+        if depth_copy_direct() {
+            let copied = self.behind_taken(twin).is_some_and(|b| b.copied);
+            // A map the title fills whole each time: what it holds is copied
+            // only if something else asks for it.
+            if !(self.compute || self.compute_list)
+                && depth.shape() == [1, 1, 1]
+                && twin.through.is_none()
+                && twin.plane.is_none()
+                && DEPTH_COPIES.lock().unwrap_or_else(|e| e.into_inner()).known(depth.serial)
+            {
+                self.twin_behind(depth, twin, copied);
+                return;
+            }
+        }
         self.twin_on_compute();
         if self.twin_copy(depth, twin, sub, true) {
             crate::barriers::drop_covered::work(self);
@@ -24732,6 +25198,10 @@ impl HostList {
         let twin_ptr = std::sync::Arc::as_ptr(twin) as usize;
         if crate::perf_flags::full_view_clear() && self.is_twin_synced(depth_ptr, twin_ptr, sub) {
             self.holds_twin(twin);
+            return;
+        }
+        if self.behind_taken(twin).is_some() {
+            // Nothing wrote the twin; the depth texture holds all there is.
             return;
         }
         self.twin_on_compute();
@@ -26569,6 +27039,20 @@ impl HostList {
     /// Whether [`HostList::note_index_user`] was told of `user`.
     pub(crate) fn has_index_user(&self, user: crate::cullfirst::IndexUser) -> bool {
         self.index_users.load(Ordering::Relaxed) & user as u8 != 0
+    }
+
+    /// A program of kind `user` on this list picks `view` by index.
+    pub(crate) fn note_own_view(&self, user: crate::cullfirst::IndexUser, view: crate::cullfirst::OwnView) {
+        self.index_users.fetch_or(OWN_VIEWS, Ordering::Relaxed);
+        self.own_views.lock().unwrap_or_else(|e| e.into_inner()).push((user, view));
+    }
+
+    /// What [`HostList::note_own_view`] was told since the reset.
+    pub(crate) fn own_views(&self) -> Vec<(crate::cullfirst::IndexUser, crate::cullfirst::OwnView)> {
+        if self.index_users.load(Ordering::Relaxed) & OWN_VIEWS == 0 {
+            return Vec::new();
+        }
+        self.own_views.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The list made the frame's heap pass stamped `stamp`, and relies on
@@ -30960,6 +31444,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::line(frames);
             let busy = card_clock_line(frames, ms);
+            crate::moment::note_card_share(busy);
             if crate::reflex::feed::enabled() {
                 crate::reflex::feed::meter(busy, ms, draws, frames);
             }
@@ -31209,6 +31694,7 @@ impl Meter {
                 crate::list::staged_texture_copy_line();
                 crate::cardzones::report();
                 crate::texevents::skip_same_line(line_frames);
+                crate::texevents::held_pictures_line(line_frames);
                 crate::shadow::memory_line();
                 crate::shadow::tls_summary_line();
                 crate::descriptor::fill_line();
@@ -43431,12 +43917,15 @@ pub(crate) mod pix_test_support {
             twins: Mutex::default(),
             twin_sync: Mutex::default(),
             twin_sync_count: std::sync::atomic::AtomicU8::new(0),
+            depth_behind: Mutex::default(),
+            behind_count: std::sync::atomic::AtomicU8::new(0),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             mesh_bound: std::sync::atomic::AtomicBool::new(false),
             heap_pass_at: std::sync::atomic::AtomicU64::new(0),
             heap_pass_made: std::sync::atomic::AtomicU64::new(0),
             view_heap: std::sync::atomic::AtomicUsize::new(0),
             index_users: std::sync::atomic::AtomicU8::new(0),
+            own_views: Mutex::default(),
             rests: std::sync::atomic::AtomicU64::new(0),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),

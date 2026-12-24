@@ -153,6 +153,9 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// The bytes of `buffer` where it is packed with other small copies
+    /// (`crate::smallpack`); 0 for one on 64 KiB ([`Shadow::host_bytes`]).
+    packed: u32,
     /// Placed in a reused (non-fresh) pooled card heap block: bytes beyond
     /// `len` up to the 64 KiB host buffer width (and the whole buffer on
     /// staging OOM) must be zeroed on the copy queue on first upload.
@@ -2492,18 +2495,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.host_bytes(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.host_bytes(), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.host_bytes(), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2795,6 +2798,9 @@ fn retained_bytes(shadow: &Shadow) -> u64 {
     if shadow.window && !shadow.owned {
         return shadow.len;
     }
+    if shadow.packed != 0 {
+        return shadow.host_bytes();
+    }
     shadow.len.checked_next_multiple_of(1 << 16).unwrap_or(u64::MAX)
 }
 
@@ -2950,6 +2956,7 @@ fn emit_memory_line(with_memdiag: bool) {
         numbered[5] >> 20,
     );
     crate::longrun::line();
+    crate::smallpack::line();
     if with_memdiag {
         crate::memdiag::log_after_memory_line(proc_mem);
     }
@@ -3035,12 +3042,24 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
+    /// The bytes of the host buffer of a copy in the card's memory: the
+    /// copy's on 64 KiB, or what it was packed with (`crate::smallpack`).
+    fn host_bytes(&self) -> u64 {
+        if self.packed != 0 { u64::from(self.packed) } else { self.len.next_multiple_of(1 << 16) }
+    }
+
+    /// The bytes the copy's first upload has to zero ([`first_zero_range_in`]).
+    fn first_zero_range(&self, uploaded: bool) -> (u64, u64) {
+        first_zero_range_in(self.len, self.host_bytes(), self.needs_zero, uploaded)
+    }
+
     /// Bytes from a title address to the end of the host buffer: a copy in
     /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// [`Shadow::uploaded_copy`]) or with 4 KiB to spare
+    /// (`crate::smallpack`), so a view the host wants on 256 bytes has room
+    /// past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.host_bytes() } else { self.len };
         (self.start + width).saturating_sub(address)
     }
 
@@ -3318,6 +3337,7 @@ impl Shadow {
             aliased_pool: false,
             held: Default::default(),
             slab: None,
+            packed: 0,
             needs_zero: false,
             upload_ready: AtomicBool::new(false),
         }
@@ -3375,6 +3395,19 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let exclusive = pooled.is_none();
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        // Of a buffer the GPU writes, with `XIAOHU_SMALL_COPY_PACK`: beside
+        // others on 512 bytes, in a place never used before, so zeroed too.
+        let mut packed = 0u32;
+        let pooled = pooled.or_else(|| {
+            if !taken {
+                return None;
+            }
+            let small = crate::smallpack::taken(len)?;
+            packed = small.width as u32;
+            Some(small.buffer)
+        });
+        let size = if packed != 0 { u64::from(packed) } else { size };
         let pooled = pooled.or_else(|| {
             if crate::copyheaps::wants(size) {
                 return None;
@@ -3400,7 +3433,8 @@ impl Shadow {
         shadow.owned = true;
         shadow.aliased_pool = !exclusive;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.packed = packed;
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -3428,9 +3462,10 @@ impl Shadow {
         self.aliased_pool
     }
 
-    /// Whether this copy occupies a never-reused slab range.
+    /// Whether this copy occupies a never-reused slab range, a packed one of
+    /// `crate::smallpack`'s included (a buffer object's is used again).
     pub(crate) fn in_slab(&self) -> bool {
-        self.slab.is_some()
+        self.slab.is_some() || (self.packed != 0 && self.uploaded.is_none())
     }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
@@ -3450,6 +3485,20 @@ impl Shadow {
     #[cfg(test)]
     pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
         Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
+    }
+
+    /// The copy of a buffer object, without a device.
+    #[cfg(test)]
+    pub(crate) fn test_uploaded(object: Arc<crate::bufobj::Object>) -> Arc<Shadow> {
+        let (start, len) = (object.start as u64, object.len as u64);
+        let mut copy = Shadow::new(crate::host::pix_test_support::mock_resource(), std::ptr::null_mut(), 0, start, len);
+        *copy.watched.get_mut() = NOT_WATCHED;
+        copy.owned = true;
+        copy.uploaded = Some(object);
+        // (Its drop takes these back.)
+        UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+        UPLOADED_LIVE[1].fetch_add(len.next_multiple_of(1 << 16), Ordering::Relaxed);
+        Arc::new(copy)
     }
 
     /// Give an isolated descriptor test a registered copy with real alias grids.
@@ -3625,11 +3674,18 @@ impl Shadow {
         // exposed tail [len, size) (or all of [0, size) on staging OOM) on the
         // copy queue via `Host::zero_card_buffer` before any shader reads them.
         let zero_on = crate::perf_flags::opt_pooled_copy_zero();
+        // With `XIAOHU_SMALL_COPY_PACK`: beside others on 512 bytes. A place
+        // used before is zeroed whatever `XIAOHU_POOLED_COPY_ZERO` says.
+        let small = crate::smallpack::uploaded(len).filter(|small| small.fresh || host.zero_card_buffer().is_some());
+        let packed = small.as_ref().map_or(0, |small| small.width as u32);
+        let size = if packed != 0 { u64::from(packed) } else { size };
         let make_unpooled = || {
             crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size))
                 .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))
         };
-        let (buffer, needs_zero) = if crate::perf_flags::opt_uploaded_copy_pooled() {
+        let (buffer, needs_zero) = if let Some(small) = small {
+            (small.buffer, !small.fresh)
+        } else if crate::perf_flags::opt_uploaded_copy_pooled() {
             match crate::heaps::buffer_tracked(
                 &host.device,
                 crate::heaps::Kind::Card,
@@ -3658,6 +3714,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.packed = packed;
         shadow.needs_zero = needs_zero;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -7022,7 +7079,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                 {
                     let copy_len = shadow.len;
                     let (zero_at, zero_len) = if matches!(why, Upload::First) {
-                        first_zero_range_for(copy_len, shadow.needs_zero, true)
+                        shadow.first_zero_range(true)
                     } else {
                         (0, 0)
                     };
@@ -7258,11 +7315,19 @@ pub(crate) fn pay_owed() -> bool {
 ///   (`(0, 0)` if `len` is already 64 KiB-aligned).
 /// - When `needs_zero && !uploaded` (staging OOM): the entire exposed buffer
 ///   `[0, host_width)`.
+#[cfg(test)]
 pub(crate) fn first_zero_range_for(len: u64, needs_zero: bool, uploaded: bool) -> (u64, u64) {
+    first_zero_range_in(len, len.next_multiple_of(1 << 16), needs_zero, uploaded)
+}
+
+/// As [`first_zero_range_for`], of a copy whose host buffer has `host_width`
+/// bytes: a packed one's (`crate::smallpack`) are not on 64 KiB, and past them
+/// lies another copy.
+fn first_zero_range_in(len: u64, host_width: u64, needs_zero: bool, uploaded: bool) -> (u64, u64) {
     if !needs_zero {
         return (0, 0);
     }
-    let host_width = len.next_multiple_of(1 << 16).max(1);
+    let host_width = host_width.max(1);
     if uploaded {
         let tail = host_width.saturating_sub(len);
         if tail > 0 { (len, tail) } else { (0, 0) }
@@ -7282,7 +7347,7 @@ fn owned_upload_held(
 ) {
     let copy_len = shadow.len;
     let (zero_at, zero_len) = if matches!(why, Upload::First) {
-        first_zero_range_for(copy_len, shadow.needs_zero, true)
+        shadow.first_zero_range(true)
     } else {
         (0, 0)
     };
@@ -7352,7 +7417,7 @@ fn owned_upload_held(
 /// Queues a card-side full zero-fill when staging memory could not be
 /// allocated for a reused pooled copy's first upload.
 fn owned_zero_held(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>) {
-    let (zero_at, zero_len) = first_zero_range_for(shadow.len, shadow.needs_zero, false);
+    let (zero_at, zero_len) = shadow.first_zero_range(false);
     if zero_len > 0 {
         sends.finish_ranges();
         if crate::perf_flags::vec_presize_fast() && sends.sends.capacity() == 0 {
@@ -8565,6 +8630,10 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
             entry.shadow = Some(copy.clone());
             map.sync_aug_shadow(&key, Some(copy.clone()));
             drop(map);
+            if copy.uploaded.is_some() {
+                FIRST_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+                FIRST_UPLOADS[1].fetch_add(u64::from(copy.needs_zero), Ordering::Relaxed);
+            }
             match sends {
                 FirstSend::Upload(sends, piece) => owned_upload_held(sends, piece, &copy, Upload::First),
                 FirstSend::ZeroOnly(sends) => owned_zero_held(sends, &copy),
@@ -8578,6 +8647,16 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
             return Some(copy);
         }
     }
+}
+
+/// Copies of buffer objects stored for their first use, and those of them
+/// placed where another copy was before: until their first upload has run they
+/// hold zeros, or that copy's bytes.
+static FIRST_UPLOADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The counts of [`FIRST_UPLOADS`] now.
+pub(crate) fn first_uploads() -> [u64; 2] {
+    FIRST_UPLOADS.each_ref().map(|n| n.load(Ordering::Relaxed))
 }
 
 /// A copy [`lookup`] made and did not store, let go with no lock of the
@@ -10351,6 +10430,10 @@ mod grid_start_tests {
         // Fresh heap block, committed buffer, or XIAOHU_POOLED_COPY_ZERO=0: no zero copy needed.
         assert_eq!(first_zero_range_for(12, false, true), (0, 0));
         assert_eq!(first_zero_range_for(12, false, false), (0, 0));
+        // Packed: to the end of its own buffer and no further.
+        assert_eq!(super::first_zero_range_in(1000, 5120, true, true), (1000, 4120));
+        assert_eq!(super::first_zero_range_in(1000, 5120, true, false), (0, 5120));
+        assert_eq!(super::first_zero_range_in(1000, 5120, false, true), (0, 0));
     }
 
     #[test]

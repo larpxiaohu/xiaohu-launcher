@@ -940,7 +940,8 @@ fn texture(
     let l = &list.list;
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
-    let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+    let exact = crate::poolsrv::there(list, tex, 0..1, crate::barriers::used_in(tex, state));
+    let moved = if tex.srv_exact() { None } else { crate::barriers::read_first(&tex.texture, state, depth_stencil) };
     // SAFETY: an open list; live resources; the destination range is the
     // copy's own (`alloc`), the box inside the subresource.
     unsafe {
@@ -963,6 +964,7 @@ fn texture(
             crate::barriers::record_textures(l, std::slice::from_ref(back));
         }
     }
+    crate::poolsrv::back(list, &exact);
     add(at::COPIES, 1);
     add(at::COPY_BYTES, len);
     copy.outcome = Outcome::Copied(dest);
