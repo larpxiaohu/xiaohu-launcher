@@ -7,6 +7,9 @@ SDK fetchers, automatic 8 GB VRAM / 16 GB RAM profiles, and full backwards
 compatibility with existing `%LOCALAPPDATA%\victory\data` saves,
 `victory-settings.txt` and `VICTORY_*` / `XIAOHU_*` environment switches.
 
+**Xiaohu is a fork of VIctory** and is licensed under the GPL v3. Everyone whose
+code and ideas it builds on is named in [`CREDITS.md`](CREDITS.md).
+
 **This repository contains no game files, code, assets, or proprietary SDK DLLs.**
 You must supply your own unpacked copy of the game. This project is not
 affiliated with or endorsed by the game's developer or publisher.

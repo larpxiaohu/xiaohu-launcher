@@ -116,13 +116,17 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Opt-in priority for the shared alias heap containing placed render targets.
+/// Whether the heaps of the title's shared pool of render targets get the
+/// priority of committed ones (`XIAOHU_RESIDENCY_ALIAS_POOL`, default on). At
+/// `NORMAL` they were what Windows threw out of a card that was over its
+/// memory, to bring them back in the same frame: 3 frames a second where the
+/// raised priority gives 33 to 42 (5 GB of the card held by another program).
 pub(crate) fn alias_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("XIAOHU_RESIDENCY_ALIAS_POOL")
-            .or_else(|_| std::env::var("VICTORY_RESIDENCY_ALIAS_POOL"))
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        let value = std::env::var_os("XIAOHU_RESIDENCY_ALIAS_POOL")
+            .or_else(|| std::env::var_os("VICTORY_RESIDENCY_ALIAS_POOL"));
+        flag_on(value.as_deref())
     })
 }
 
