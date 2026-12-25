@@ -1,5 +1,5 @@
 @echo off
-rem Xiaohu: sets the NVIDIA driver shader heap for victory.exe / xiaohu.exe to 2048 MiB
+rem Xiaohu: sets the NVIDIA driver shader heap for victory.exe / xiaohu.exe to 2048 MiB (1024 on 6 GB cards)
 rem (prevents 0x887A0005 / -2005270523 Device Lost crashes caused by the driver's 512 MiB default).
 rem Prompts for Administrator permission (UAC) once, applies the driver profile, and verifies it. ASCII only.
 setlocal

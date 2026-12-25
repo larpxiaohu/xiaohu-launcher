@@ -454,6 +454,27 @@ fn poll_interval_for(fast: bool) -> Duration {
     if fast { FAST_POLL } else { POLL }
 }
 
+/// How often the rumble thread looks while no pad is connected on a PC with
+/// few cores: nobody can feel a motor then ([`set_rumble`] drops what the title
+/// asks for), and a pad that comes gets its stop within this time.
+const NO_PAD_POLL: Duration = Duration::from_millis(100);
+
+/// The rumble thread's sleep between two looks (`few`: `XIAOHU_FEW_CORES_QUIET`
+/// on a PC with few cores; `pads`: the connected ones, a bit each).
+fn rumble_interval(few: bool, pads: u8) -> Duration {
+    if few && pads == 0 { NO_PAD_POLL } else { POLL }
+}
+
+#[cfg(test)]
+#[test]
+fn the_rumble_thread_rests_only_without_a_pad_and_only_on_a_pc_with_few_cores() {
+    for pads in [0b0000, 0b0001, 0b1000] {
+        assert_eq!(rumble_interval(false, pads), POLL, "{pads:#b}");
+    }
+    assert_eq!(rumble_interval(true, 0b0000), NO_PAD_POLL);
+    assert_eq!([rumble_interval(true, 0b0001), rumble_interval(true, 0b1000)], [POLL; 2]);
+}
+
 /// Whether the title sees one pad that is always connected (`FALLBACK`),
 /// merging every host pad and M&K/keyboard input via max-abs [`merged`]
 /// (default ON; `XIAOHU_ONE_PAD=0` / `VICTORY_ONE_PAD=0` exposes each host
@@ -497,13 +518,54 @@ struct PadState {
     right_y: f32,
 }
 
+/// A trigger or stick axis past this may be in use ([`PadState::pressed`]).
+const AXIS_OFF_REST: f32 = 0.25;
+/// An axis past this is held there by a hand. Worn sticks rest short of it.
+const AXIS_HELD: f32 = 0.5;
+/// An axis between the two is in use while it moves. Its rest has this much
+/// play either way and is pulled along past it, which is movement: noise back
+/// and forth in twice this stops counting, and a slow push counts at each step.
+const AXIS_MOVE: f32 = 0.05;
+
 impl PadState {
     /// Whether anything on the pad is pressed or held off its rest.
     fn pressed(&self) -> bool {
-        self.buttons != 0
-            || [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
-                .iter()
-                .any(|v| v.abs() > 0.25)
+        self.buttons != 0 || self.axes().iter().any(|v| v.abs() > AXIS_OFF_REST)
+    }
+
+    /// Triggers and stick axes in one [`PadState`].
+    const AXES: usize = 6;
+
+    fn axes(&self) -> [f32; Self::AXES] {
+        [self.left_trigger, self.right_trigger, self.left_x, self.left_y, self.right_x, self.right_y]
+    }
+}
+
+/// Per slot, the rest of each axis ([`AXIS_MOVE`]); `None` before the pad's
+/// first reading.
+#[derive(Default)]
+struct PadRests([Option<[f32; PadState::AXES]>; PADS]);
+
+impl PadRests {
+    /// Whether a hand is on the pad, to be asked once per reading. A button
+    /// down counts, and an axis that is held or moves; one that rests off
+    /// centre does not, or a worn stick would keep the keyboard and mouse out
+    /// for good. The first reading of a pad is its rest.
+    fn in_hand(&mut self, slot: usize, pad: &PadState) -> bool {
+        let axes = pad.axes();
+        let rest = self.0[slot].get_or_insert(axes);
+        let mut used = pad.buttons != 0;
+        for (rest, axis) in rest.iter_mut().zip(axes) {
+            let pulled = rest.clamp(axis - AXIS_MOVE, axis + AXIS_MOVE);
+            let moved = pulled != *rest;
+            *rest = pulled;
+            used |= axis.abs() > AXIS_HELD || (moved && axis.abs() > AXIS_OFF_REST);
+        }
+        used
+    }
+
+    fn gone(&mut self, slot: usize) {
+        self.0[slot] = None;
     }
 }
 
@@ -634,6 +696,12 @@ struct Packets {
     /// Per slot, what was down when last read: XInput's button bits, and
     /// above them the two triggers past half way.
     down: [u32; PADS],
+    /// Where each host slot's sticks and triggers rest.
+    rests: PadRests,
+    /// With `XIAOHU_PAD_FOCUS_ONLY`: what was held while another window was in front.
+    /// (The poll has its own for the pads as the title gets them: those have the
+    /// script's presses in them, which are no use of a host pad.)
+    front_only: front_only::FrontOnly,
 }
 
 impl Packets {
@@ -672,8 +740,12 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        let used = pad.pressed() && !front_only::away();
-        if used {
+        let in_hand = if front_only::on() {
+            self.in_hand_in_front(slot, pad, host::focused())
+        } else {
+            self.rests.in_hand(slot, pad)
+        };
+        if in_hand {
             note_input(if playstation {
                 LastInput::PlayStationPad
             } else {
@@ -684,15 +756,144 @@ impl Packets {
                 xiaohu_game::prompts::note_pad_input(playstation);
             }
         }
-        if used && !HOST_PAD_USED.load(Ordering::Relaxed) {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
+        if in_hand && !HOST_PAD_USED.swap(true, Ordering::Relaxed) {
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
     }
 
+    /// [`PadRests::in_hand`] with `XIAOHU_PAD_FOCUS_ONLY`: what is done on a pad behind
+    /// another window (not in `front`) is no use of it, not for the button prompts, the
+    /// mouse or the vibration, nor is what was held there until it is let go, as it is no
+    /// press for the title either ([`front_only::FrontOnly`]).
+    fn in_hand_in_front(&mut self, slot: usize, pad: &PadState, front: bool) -> bool {
+        let mut seen = *pad;
+        self.front_only.one(slot, &mut seen, front);
+        // (Where a stick rests is followed there too, or it would count as moved after.)
+        self.rests.in_hand(slot, if front { &seen } else { pad }) && front
+    }
+
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
+        self.front_only.gone(slot);
         self.packet[slot] = None;
+        self.rests.gone(slot);
+    }
+}
+
+#[cfg(test)]
+mod pad_rest_tests {
+    use super::*;
+
+    fn in_hand(rests: &mut PadRests, pad: PadState) -> bool {
+        rests.in_hand(0, &pad)
+    }
+
+    /// The stick of a worn pad, and its noise, for ten seconds of polls.
+    #[test]
+    fn a_stick_that_rests_off_centre_is_not_in_use() {
+        let mut rests = PadRests::default();
+        let worn = PadState { left_x: -0.28, right_y: 0.44, left_trigger: 0.3, ..Default::default() };
+        assert!(worn.pressed(), "by its position alone it is pressed for good");
+        for poll in 0..1250_u16 {
+            let noise = f32::from(poll % 5) * 0.01 - 0.02;
+            let pad = PadState { left_x: worn.left_x + noise, right_y: worn.right_y - noise, ..worn };
+            assert!(!in_hand(&mut rests, pad), "poll {poll}");
+        }
+        // Another axis moving below the limit does not make the worn one count.
+        assert!(!in_hand(&mut rests, PadState { left_y: 0.2, ..worn }));
+        // A hand moves the same stick, and it falls back to where it rests.
+        assert!(in_hand(&mut rests, PadState { right_y: 0.9, ..worn }));
+        assert!(in_hand(&mut rests, worn), "the way back is movement");
+        assert!(!in_hand(&mut rests, worn));
+    }
+
+    /// Noise wider than the play one way is taken for a move once, not at every poll.
+    #[test]
+    fn a_worn_stick_that_jitters_between_two_values_is_not_in_use() {
+        for (low, high) in [(0.41, 0.47), (0.36, 0.45), (-0.47, -0.41)] {
+            let mut rests = PadRests::default();
+            let used = (0..1250_u16)
+                .filter(|poll| {
+                    let left_x = if poll % 2 == 0 { low } else { high };
+                    in_hand(&mut rests, PadState { left_x, ..Default::default() })
+                })
+                .count();
+            assert!(used <= 1, "{low} to {high}: in use at {used} polls");
+            // A hand is still noticed from there.
+            assert!(in_hand(&mut rests, PadState { left_x: 0.8, ..Default::default() }));
+        }
+    }
+
+    #[test]
+    fn a_deliberate_push_is_in_use_until_the_release() {
+        let mut rests = PadRests::default();
+        let stick = |left_y: f32| PadState { left_y, ..Default::default() };
+        assert!(!in_hand(&mut rests, stick(0.0)));
+        // One percent of the way a poll: each step is less than the noise limit.
+        let first = (1..=100_u8).find(|&step| in_hand(&mut rests, stick(f32::from(step) / 100.0)));
+        let first = f32::from(first.expect("a slow push counts")) / 100.0;
+        assert!(first <= AXIS_OFF_REST + 2.0 * AXIS_MOVE, "{first}");
+        // Held still past half way it stays in use, either way.
+        for value in [0.6, 1.0, -0.6, -1.0] {
+            for _ in 0..200 {
+                assert!(in_hand(&mut rests, stick(value)), "{value}");
+            }
+        }
+        assert!(!in_hand(&mut rests, stick(0.0)), "let go");
+        assert!(!in_hand(&mut rests, stick(0.02)));
+    }
+
+    #[test]
+    fn triggers_and_buttons_are_in_use_while_down() {
+        let mut rests = PadRests::default();
+        let idle = PadState::default();
+        assert!(!in_hand(&mut rests, idle));
+        for down in [
+            PadState { left_trigger: 1.0, ..idle },
+            PadState { right_trigger: 0.55, ..idle },
+            PadState { buttons: A, ..idle },
+            // Beside a stick that rests off centre too.
+            PadState { buttons: B, right_x: 0.3, ..idle },
+        ] {
+            for _ in 0..200 {
+                assert!(in_hand(&mut rests, down), "{down:?}");
+            }
+            assert!(!in_hand(&mut rests, idle), "let go of {down:?}");
+        }
+        // A light pull counts as it is made.
+        assert!(in_hand(&mut rests, PadState { right_trigger: 0.35, ..idle }));
+    }
+
+    /// A pad already in use at its first reading counts; one that only rests off
+    /// centre does not, also after another pad was in its slot.
+    #[test]
+    fn the_first_reading_of_a_pad_is_its_rest() {
+        let mut rests = PadRests::default();
+        let worn = PadState { right_x: 0.4, ..Default::default() };
+        assert!(!in_hand(&mut rests, worn));
+        rests.gone(0);
+        assert!(!in_hand(&mut rests, PadState { right_x: -0.4, ..worn }));
+        rests.gone(0);
+        assert!(in_hand(&mut rests, PadState { left_y: 1.0, ..worn }));
+        assert!(!rests.in_hand(1, &worn), "each slot has its own");
+    }
+
+    /// A worn stick must not steal the active input device (and with it the
+    /// prompts and mouse priority) from the keyboard and mouse at every poll.
+    #[test]
+    fn a_worn_stick_does_not_steal_last_input_from_keyboard_and_mouse() {
+        let _guard = mouse::test_lock();
+        note_input(LastInput::KeyboardMouse);
+        let mut packets = Packets::default();
+        for poll in 0..100_u32 {
+            let noise = f32::from((poll % 5) as u8) * 0.01 - 0.02;
+            let worn = PadState { left_x: 0.4 + noise, ..Default::default() };
+            packets.read(0, poll, 0, &worn);
+            assert_eq!(last_input(), Some(LastInput::KeyboardMouse), "poll {poll}");
+        }
+        let pushed = PadState { left_x: 0.9, ..Default::default() };
+        packets.read(0, 100, 0, &pushed);
+        assert_eq!(last_input(), Some(LastInput::Pad));
     }
 }
 
@@ -1577,8 +1778,17 @@ impl Hub {
         });
         std::thread::spawn(move || {
             xiaohu_tracy::thread_name("gameinput: rumble");
+            let few = xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Quiet).is_some();
+            let mut told = false;
             loop {
-                std::thread::sleep(POLL);
+                let interval = rumble_interval(few, hub.connected_pads.load(Ordering::Relaxed));
+                if interval == NO_PAD_POLL && !told {
+                    told = true;
+                    tracing::info!(
+                        "input: no pad, the rumble thread looks ten times a second (XIAOHU_FEW_CORES_QUIET; said once)"
+                    );
+                }
+                std::thread::sleep(interval);
                 hub.rumble_look();
             }
         });
@@ -3432,10 +3642,13 @@ mod host {
                 let mut keys = lock(&self.0);
                 let keys = keys.get_or_insert(NO_KEYS);
                 let sides = &mut keys[usize::from(vk)];
-                if lparam & (1 << 24) != 0 {
-                    sides.extended = down;
-                } else {
-                    sides.plain = down;
+                let side = if lparam & (1 << 24) != 0 { &mut sides.extended } else { &mut sides.plain };
+                // Alt+Enter is the window's and its press never comes here. With Alt let go
+                // first, the Enter still held goes on repeating without Alt: no press of the
+                // title's either, until it is up again.
+                let repeat = down && lparam & (1 << 30) != 0;
+                if !(repeat && u16::from(vk) == VK_RETURN && !*side) {
+                    *side = down;
                 }
             }
         }
@@ -3728,6 +3941,36 @@ mod host {
                 message(wm::WM_KEYDOWN, 0);
                 message(wm::WM_KILLFOCUS, 0);
                 single(fallback);
+            }
+        }
+
+        #[test]
+        fn enter_held_on_after_alt_enter_is_no_press() {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+            const REPEAT: isize = 1 << 30;
+            for (side, scan) in [(0, 0x1C), (1 << 24, 0xE01C)] {
+                let keyboard = SharedKeys::new();
+                let message = |msg, flags| keyboard.message(msg, usize::from(VK_RETURN), side | flags);
+                let held = || {
+                    let keys = keyboard.key_states(std::iter::once(VK_RETURN as u8));
+                    keys.iter().map(|key| key.scan_code).collect::<Vec<_>>()
+                };
+                message(wm::WM_SETFOCUS, 0);
+                // The window took Alt+Enter; then Alt goes up and Enter stays down.
+                for _ in 0..3 {
+                    message(wm::WM_KEYDOWN, REPEAT);
+                    assert!(held().is_empty(), "{scan:#x}");
+                }
+                message(wm::WM_KEYUP, REPEAT);
+                assert!(held().is_empty(), "{scan:#x}");
+                // Pressed anew it is the title's, however long it is held.
+                message(wm::WM_KEYDOWN, 0);
+                assert_eq!(held(), [scan]);
+                message(wm::WM_KEYDOWN, REPEAT);
+                assert_eq!(held(), [scan]);
+                message(wm::WM_KEYUP, REPEAT);
+                assert!(held().is_empty(), "{scan:#x}");
             }
         }
     }
@@ -4534,6 +4777,31 @@ mod connection_tests {
         let last = last_input();
         front_only::tests::ON.set(None);
         assert_eq!(last, Some(LastInput::KeyboardMouse));
+    }
+
+    /// The A that closed the other window, still down as the game comes back.
+    #[test]
+    fn a_pad_held_as_the_window_comes_back_is_used_once_it_was_let_go() {
+        let mut packets = Packets::default();
+        let mut used = |pad: PadState, front: bool| packets.in_hand_in_front(0, &pad, front);
+        let worn = PadState { left_x: 0.4, ..Default::default() };
+        let held = PadState { buttons: A, right_trigger: 1.0, ..worn };
+        assert!(!used(worn, true));
+        assert!(used(held, true));
+        assert!(!used(held, false), "behind another window");
+        for _ in 0..3 {
+            assert!(!used(held, true), "held since then");
+        }
+        // Another button is a press; what was held is one once it was let go.
+        assert!(used(PadState { buttons: A | B, ..held }, true));
+        assert!(!used(held, true));
+        assert!(!used(worn, true));
+        assert!(used(PadState { buttons: A, ..worn }, true));
+        assert!(used(PadState { right_trigger: 1.0, ..worn }, true));
+        // A pad that comes to the slot has nothing held.
+        assert!(!used(held, false));
+        packets.gone(0);
+        assert!(packets.in_hand_in_front(0, &held, true));
     }
 
     #[test]

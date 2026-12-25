@@ -9,7 +9,7 @@
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
 //! objects' uploads, `crate::shadow`; the fed heap, `crate::heapfeed`): the
-//! arenas are written only under it.
+//! arenas are cut from only under it.
 //!
 //! The lock protects the arenas; the host's call that makes upload memory is
 //! made with no lock held, since the submitting thread waits for the users'
@@ -23,7 +23,10 @@
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
-//! copy holds later bytes whichever threads make them.
+//! copy holds later bytes whichever threads make them. Or the copy is queued
+//! there and the bytes are read with the lock let go, under a slot of an
+//! [`InFlightTable`] taken in that section: whoever takes the copy, or cuts a
+//! piece for the same bytes, waits for the slot first.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex};
@@ -749,6 +752,13 @@ impl Want {
     fn bytes(&self) -> u64 {
         if self.own { self.len } else { arena_bytes_for(self.card_32mb) }
     }
+
+    /// The heap it is asked from. `on_card`: whether this card's memory takes
+    /// staging arenas at all (`perf_flags::decide_card_staging`); where not, the
+    /// arenas of 32 MiB lie in the PC's memory, as those a full card refuses.
+    fn target(&self, on_card: bool, on_wine: bool, staging_host: bool) -> UploadTarget {
+        choose_upload_target(self.card_32mb && on_card, on_wine, staging_host)
+    }
 }
 
 /// Concrete host heap chosen for a staging allocation.
@@ -765,10 +775,10 @@ pub(crate) enum UploadTarget {
     SystemL0,
 }
 
-const fn choose_upload_target(card_32mb: bool, on_wine: bool, staging_host: bool) -> UploadTarget {
+const fn choose_upload_target(card_mapped: bool, on_wine: bool, staging_host: bool) -> UploadTarget {
     if on_wine && staging_host {
         UploadTarget::SystemL0
-    } else if card_32mb {
+    } else if card_mapped {
         UploadTarget::CardMapped
     } else {
         UploadTarget::Upload
@@ -867,8 +877,8 @@ pub(crate) fn take_placement_counts() -> [u64; PLACES] {
     drain_placements(&PLACEMENTS)
 }
 
-/// Allocates CPU-written (write-combined), GPU-read staging memory when
-/// `XIAOHU_CARD_STAGING_32MB` is enabled.
+/// Allocates CPU-written (write-combined), GPU-read staging memory where it may
+/// lie on the card (`XIAOHU_CARD_STAGING_32MB`, `perf_flags::decide_card_staging`).
 ///
 /// While local card memory stays within the placeable budget
 /// (`reserve_budget()` returns `Some(token)`, i.e. `cardmem::reserve_place`),
@@ -917,7 +927,8 @@ impl Want {
         let host = host()?;
         let bytes = self.bytes();
         let on_wine = crate::host::on_wine();
-        let target = choose_upload_target(self.card_32mb, on_wine, on_wine && staging_host_on());
+        let on_card = crate::perf_flags::card_staging_on_card();
+        let target = self.target(on_card, on_wine, on_wine && staging_host_on());
         let (buffer, data) = match target {
             UploadTarget::CardMapped => {
                 let slot = std::cell::RefCell::new(None);
@@ -1297,6 +1308,25 @@ mod tests {
         };
         assert!(own_edge.own, "16 MiB + 1 must allocate its own buffer");
         assert_eq!(own_edge.bytes(), ARENA_PIECE_MOST_CARD_32MB + 1);
+    }
+
+    /// A card under 10 GB with `auto`: arenas as large as ever, in the PC's memory.
+    #[test]
+    fn a_small_card_gets_its_arenas_in_the_pcs_memory() {
+        let mut staging = Staging::new("test upload", |_, _| {});
+        for (vram, target) in [(6_144, UploadTarget::Upload), (8_192, UploadTarget::Upload), (12_288, UploadTarget::CardMapped)] {
+            let (on_card, _) = crate::perf_flags::decide_card_staging(None, Some(vram));
+            for len in [1 << 10, ARENA_PIECE_MOST_CARD_32MB, ARENA_PIECE_MOST_CARD_32MB + 1] {
+                let Err(want) = staging.cut_with_mode(len, true) else {
+                    panic!("no arena yet");
+                };
+                assert_eq!(want.target(on_card, false, false), target, "{vram} MiB, {len} bytes");
+            }
+            let Err(want) = staging.cut_with_mode(1 << 10, true) else {
+                panic!("no arena yet");
+            };
+            assert_eq!(want.bytes(), ARENA_CARD_32MB, "{vram} MiB");
+        }
     }
 
     #[test]

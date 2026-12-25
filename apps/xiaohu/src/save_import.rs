@@ -456,15 +456,9 @@ pub fn import_save(
     let user = target_user();
     let scid = target_scid(&title_id);
     // Held until the import is in place: a game that starts now waits for it.
-    let _in_use = match save_share::import_beside_no_game(data_dir) {
-        Ok(Some(held)) => Some(held),
-        Ok(None) => return Err(ImportError::GameRunning),
-        // A drive that knows no locks; the launcher looks for the game itself.
-        Err(e) => {
-            tracing::warn!(error = %e, "import-save: cannot tell whether the game is running");
-            None
-        }
-    };
+    let _in_use = save_share::import_beside_no_game(data_dir)
+        .map_err(|e| ImportError::Failed(format!("could not lock the saves for import: {e}")))?
+        .ok_or(ImportError::GameRunning)?;
 
     match discovered {
         Source::Containers(from) => {
@@ -1316,6 +1310,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_unusable_save_lock_stops_both_import_paths_and_not_the_game() {
+        let home = TempDir::new("no-save-lock");
+        let (data, ours) = home_with_saves(&home);
+        let pending = data.join(DEFAULT_TITLE_ID).join("import-pending/saves/waiting");
+        write_file(&pending, "staged");
+        let shared = home.path().join("shared");
+        make_container(&shared, SLOT_0, 1, "their slot");
+        let lock = data.join(".saves-in-use");
+        std::fs::create_dir(&lock).unwrap();
+        assert!(matches!(save_share::play_with_saves(&data, std::time::Duration::ZERO), Ok(None)));
+        assert!(matches!(import_save(&data, DEFAULT_TITLE_ID, &shared), Err(ImportError::Failed(_))));
+        let entries = entries_of("", SLOT_0, 1, "their slot");
+        assert!(matches!(import_zip(&home, &data, &entries), Err(ImportError::Failed(_))));
+        assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+        assert_eq!(read_file(&pending), "staged");
+        std::fs::remove_dir(lock).unwrap();
+        assert!(save_share::play_with_saves(&data, std::time::Duration::ZERO).unwrap().is_some());
     }
 
     #[test]

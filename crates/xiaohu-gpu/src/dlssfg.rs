@@ -1187,6 +1187,8 @@ pub fn status() -> String {
     }
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         xiaohu_core::i18n::format("status.fg_next_present", &[&generator.name()])
+    } else if let Some([free, need]) = crate::fgroom::waiting() {
+        xiaohu_core::i18n::format("status.fg_waits_vram", &[&generator.name(), &free, &need])
     } else {
         match generator {
             Generator::Dlss => xiaohu_core::i18n::format("status.fg_dlss_active", &[&count, &(count + 1)]),
@@ -1314,6 +1316,23 @@ pub(crate) fn planned_each() -> u32 {
     match generated_each() {
         0 => 0,
         each => each.max(AUTO_PLANNED.load(Relaxed)),
+    }
+}
+
+/// The generator card memory is set aside for on NVIDIA cards of 6 and 8 GB, and
+/// for how many frames to each of the title's: as [`planned_each`] says, and what is
+/// asked of Streamline while it is there (`crate::slfg::planned_each`), which
+/// generates by itself and is not in [`GENERATED_EACH`].
+pub(crate) fn reserved_each() -> (Generator, u32) {
+    reserved_for(running(), planned_each(), crate::slfg::planned_each())
+}
+
+/// [`reserved_each`] of the generator that runs and its frames, and of the frames
+/// asked of Streamline (0: it is not there).
+fn reserved_for(running: Option<Generator>, planned: u32, streamline: u32) -> (Generator, u32) {
+    match (running, planned) {
+        (Some(generator), 1..) => (generator, planned),
+        _ => (Generator::Dlss, planned.max(streamline)),
     }
 }
 
@@ -3742,6 +3761,8 @@ struct Pictures {
     band_frame: AtomicU64,
     /// When the game tick of the title's picture began, for the present trace.
     tick_qpc: AtomicI64,
+    /// The title's fade in `over` ([`crate::planes::Fade`]), as bits.
+    fade: AtomicU32,
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
@@ -4363,6 +4384,20 @@ impl IntervalFilter {
         self.est_us = ((clamped + 3 * self.est_us + 2) / 4).clamp(Self::MIN_US, Self::MAX_US);
         Duration::from_micros(self.est_us)
     }
+
+    /// The title presents at `now`, the time before in `last`: how long the frame took and
+    /// the filtered time between frames. `None`, and nothing learnt, for the first one and
+    /// where a wait of ours for a minimized window lies in it (`waited`): taken in, its 33 ms
+    /// were forgotten over some eleven frames of play, whose pictures were shown late.
+    fn title_present(
+        &mut self,
+        last: &mut Option<Instant>,
+        now: Instant,
+        waited: bool,
+    ) -> Option<(Duration, Duration)> {
+        let step = now.saturating_duration_since(last.replace(now)?);
+        (!waited).then(|| (step, self.push(step)))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4498,6 +4533,8 @@ struct Presenting {
     /// to the feature.
     anew: bool,
     dlss_history: DlssHistory,
+    /// What the generators were given here, each kind once ([`first_of_its_kind`]).
+    given: Vec<Given>,
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
@@ -4508,6 +4545,8 @@ struct Presenting {
     vram_low_streak: u32,
     /// Present counter for periodic steady-state VRAM headroom sampling.
     vram_sample_tick: u32,
+    /// The card's memory for it on cards of less than 8.5 GB.
+    room: crate::fgroom::Room,
     /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`XIAOHU_FG_MIDPOINT_PACER`).
     mid: Midframe,
     /// Closed-loop shown-frame pacer for single-queue 2x FG (`XIAOHU_FG_EVEN_SHOW`).
@@ -7277,12 +7316,14 @@ impl Presenting {
             earlier: None,
             anew: true,
             dlss_history: DlssHistory::default(),
+            given: Vec::new(),
             step: Duration::from_micros(33_333),
             failures: 0,
             last_success: None,
             vram_paused: false,
             vram_low_streak: 0,
             vram_sample_tick: 0,
+            room: crate::fgroom::Room::default(),
             mid: Midframe::new(),
             even_show: EvenShowPacer::new(),
             fsr_kept_due: None,
@@ -7507,6 +7548,7 @@ impl Presenting {
                         host, list, &back, size, format,
                         (!whole).then_some((show_res, show_fmt)),
                         pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)),
+                        crate::planes::Fade::from_bits(pictures.fade.load(Relaxed)),
                     );
                 }
                 if let Some(w) = warped.take() {
@@ -7833,6 +7875,7 @@ impl Presenting {
             reflex_frame: AtomicU64::new(0),
             band_frame: AtomicU64::new(0),
             tick_qpc: AtomicI64::new(0),
+            fade: AtomicU32::new(crate::planes::Fade::NONE.to_bits()),
             kept,
             generated,
             over,
@@ -7992,6 +8035,60 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
 /// are kept for the pictures they were for, as other ones may be made.
 fn refused_at_any_size(result: u32) -> bool {
     matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
+}
+
+/// What a generator was given for a frame, apart from the pictures themselves:
+/// what a report of a smeared interface or of wrong motion needs first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Given {
+    generator: Generator,
+    /// MVFG's finer form.
+    finer: bool,
+    generated: u32,
+    picture: (u32, u32, i32),
+    render: [u32; 2],
+    vectors: [u32; 2],
+    vectors_scale: [f32; 2],
+    /// The planes laid over the generated pictures, the interface's own among them.
+    planes_over: usize,
+    /// Whether there was a picture without the interface, and whether the generator got it.
+    without_interface: [bool; 2],
+}
+
+/// The most kinds of [`Given`] said: a size that changes with every frame ends there.
+const GIVEN_MOST: usize = 16;
+
+/// Whether `given` is to be said: each kind once, the first [`GIVEN_MOST`].
+fn first_of_its_kind(said: &mut Vec<Given>, given: Given) -> bool {
+    let new = said.len() < GIVEN_MOST && !said.contains(&given);
+    if new {
+        said.push(given);
+    }
+    new
+}
+
+#[cfg(test)]
+#[test]
+fn what_a_generator_is_given_is_said_once_for_each_kind() {
+    let given = Given {
+        generator: Generator::Mvfg,
+        finer: true,
+        generated: 2,
+        picture: (1920, 1080, 87),
+        render: [1120, 624],
+        vectors: [1120, 624],
+        vectors_scale: [1.0, 1.0],
+        planes_over: 0,
+        without_interface: [true, false],
+    };
+    let mut said = Vec::new();
+    assert!(first_of_its_kind(&mut said, given));
+    assert!(!first_of_its_kind(&mut said, given));
+    // The later frame that does get the picture without the interface is a kind of its own, and going back adds no line.
+    assert!(first_of_its_kind(&mut said, Given { without_interface: [true, true], ..given }));
+    assert!(!first_of_its_kind(&mut said, given));
+    let more = (0..100).filter(|&n| first_of_its_kind(&mut said, Given { render: [n, n], ..given })).count();
+    assert_eq!(more, GIVEN_MOST - 2);
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -8568,6 +8665,8 @@ fn switch_on<const MODS: bool>(
             p.refused = None;
             p.vram_paused = false;
             p.vram_low_streak = 0;
+            // Chosen anew by the player: no rest is waited for.
+            p.room = crate::fgroom::Room::default();
             disable_midframe();
             p.mid.reset_for_mode_switch();
             p.even_show.reset();
@@ -8662,6 +8761,7 @@ pub(crate) fn present<const MODS: bool>(
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
     over: &[Over],
+    fade: crate::planes::Fade,
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -8814,15 +8914,16 @@ pub(crate) fn present<const MODS: bool>(
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
-    if let Some(last) = p.last.replace(now) {
-        p.step = now.duration_since(last);
+    // Hitch-clamped EWMA keeps `p.interval` smooth across isolated hitches
+    // and bimodal alternating frames without snapping in a limit cycle.
+    if let Some((step, interval)) =
+        p.interval_filter.title_present(&mut p.last, now, crate::minimised::slowed())
+    {
+        (p.step, p.interval) = (step, interval);
         #[cfg(feature = "diagnostics")]
         if p.step <= Duration::from_millis(100) {
             p.long_interval_reported = false;
         }
-        // Hitch-clamped EWMA keeps `p.interval` smooth across isolated hitches
-        // and bimodal alternating frames without snapping in a limit cycle.
-        p.interval = p.interval_filter.push(p.step);
     }
     let inputs = held(&SUBMITTED).take();
     if plain {
@@ -8916,10 +9017,44 @@ pub(crate) fn present<const MODS: bool>(
     } else {
         None
     };
+    // Cards of less than 8.5 GB: whether it may make what it needs, and keep it
+    // (`crate::fgroom`). The guard below is the one until 3.6.
+    let by_room = fg_vram_headroom_bytes(generator) > 0 && crate::fgroom::on();
+    if by_room {
+        let fits = p.feature.as_ref().is_some_and(|f| f.made_for == wanted);
+        let say = p.room.look(
+            (generator, size),
+            (planned, crate::host::swap_format_bytes_per_pixel(format)),
+            fg_vram_headroom_bytes(generator),
+            (fits, holds_memory(&p.feature, &p.pictures_pool)),
+            || host.video_memory().map(|[budget, usage, _, _]| [budget, usage]),
+        );
+        let mut drain = false;
+        if say == crate::fgroom::Say::GiveBack {
+            let safe = crate::ffx::safe_switch();
+            let (feature, pictures) =
+                give_back(&mut p.feature, &mut p.pictures_pool, |f| safe && matches!(f.of, Of::Fsr(_)));
+            drain = p.feature.is_some();
+            if let Some(old) = feature {
+                p.retire(Box::new(old));
+            }
+            for old in pictures {
+                p.retire(Box::new(old));
+            }
+        }
+        if say != crate::fgroom::Say::Go {
+            let shown = step_aside::<MODS>(presenting, host, swap_chain, &VRAM_GUARDED);
+            if drain {
+                // The wait for the card is outside both locks.
+                let _ = before_fsr_switch();
+            }
+            return shown;
+        }
+    }
     // Opt-in / <8.5 GiB FG VRAM headroom guard (`VICTORY_FG_VRAM_HEADROOM_MB` > 0):
     // checks DXGI local VRAM before allocating new FG textures / features, and
     // debounces steady-state pressure (3 consecutive samples < 64 MiB free).
-    let headroom_bytes = fg_vram_headroom_bytes(generator);
+    let headroom_bytes = if by_room { 0 } else { fg_vram_headroom_bytes(generator) };
     if headroom_bytes > 0 {
         let needs_feature = p.feature.as_ref().is_none_or(|f| !f.made_for.serves(wanted));
         let over_key: Vec<_> =
@@ -8971,6 +9106,9 @@ pub(crate) fn present<const MODS: bool>(
         // refused feature has. (Counted as failures of the generator, eight
         // frames of it turned frame generation off for the run.)
         p.refused = Some((wanted, Instant::now()));
+        if by_room {
+            p.room.refused();
+        }
         if let Some(times) = crate::dlss::log_repeat("dlssfg: no textures for the generated frames") {
             tracing::warn!(
                 times,
@@ -8985,6 +9123,7 @@ pub(crate) fn present<const MODS: bool>(
     pictures.title_frame.store(title_frame, Relaxed);
     crate::brain_marks::presented(title_frame, inputs.begun);
     pictures.tick_qpc.store(reflex.tick_qpc(), Relaxed);
+    pictures.fade.store(fade.to_bits(), Relaxed);
     let cut = p.earlier.filter(|_| !p.anew && !inputs.reset).and_then(|earlier| cut_between(&earlier, &view));
     if let Some(jump) = cut {
         note_unflagged_cut(title_frame, jump);
@@ -9053,8 +9192,8 @@ pub(crate) fn present<const MODS: bool>(
         p.long_interval_reported = true;
     }
     // The colour without the interface is only wanted where the interface is no
-    // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    // plane of the present, and by a generator that reads it ([`crate::hudless`]).
+    let hudless = hudless.filter(|_| over.is_empty() && crate::hudless::read_by(generator));
     // Title's main rendering lists have been submitted; mark end of frame
     // rendering for Anti-Lag 2 before dispatching frame generation or presents
     // (matches `ffx_antilag2_dx12.h` and AMD's Cauldron2 sample).
@@ -9066,6 +9205,8 @@ pub(crate) fn present<const MODS: bool>(
     let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
     let mut tables_taken = 0u32;
     let mut tables_full = false;
+    // Whether a generator got the picture without the interface; None if none was given a frame.
+    let mut got_bare = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -9099,7 +9240,7 @@ pub(crate) fn present<const MODS: bool>(
                 if let Some(area) = drawn {
                     list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                     list.ClearRenderTargetView(host.rtv(0, Some(ours), None), &[0.0; 4], None);
-                    crate::planes::record_area(host, list, ours, area, *viewed, &plane.0.texture, plane.1, window);
+                    crate::planes::record_area(host, list, ours, area, *viewed, &plane.0.texture, plane.1, window, fade);
                     static SAID: Once = Once::new();
                     SAID.call_once(|| {
                         tracing::info!(
@@ -9161,6 +9302,7 @@ pub(crate) fn present<const MODS: bool>(
                             count: each,
                             hudless: hudless.as_ref(),
                         };
+                        got_bare = Some(evaluation.hudless.is_some());
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
@@ -9193,6 +9335,7 @@ pub(crate) fn present<const MODS: bool>(
                             forward,
                             hudless: hudless.as_ref(),
                         };
+                        got_bare = Some(frame.hudless.is_some());
                         failure = context.generate(list, &frame).err();
                     }
                     Of::Mvfg(context) => {
@@ -9224,6 +9367,7 @@ pub(crate) fn present<const MODS: bool>(
                                 fine: finer,
                                 with_interface: bare.map(|_| &pictures.kept),
                             };
+                            got_bare = Some(bare.is_some());
                             match context.generate(list, &frame) {
                                 Ok(old) => replaced_history = old,
                                 Err(why) => failure = Some(why),
@@ -9255,6 +9399,34 @@ pub(crate) fn present<const MODS: bool>(
         // The end of the frame's own work, whichever generator made the
         // pictures and however they are shown.
         crate::reflex::hold::sent(&p.fence, sent);
+        if let Some(got_bare) = got_bare {
+            let given = Given {
+                generator,
+                finer,
+                generated: each,
+                picture,
+                render: inputs.render,
+                vectors: inputs.vectors_size,
+                vectors_scale: inputs.vectors_scale,
+                planes_over: over.len(),
+                without_interface: [hudless.is_some(), got_bare],
+            };
+            if first_of_its_kind(&mut p.given, given) {
+                tracing::info!(
+                    finer,
+                    generated = each,
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    render = format_args!("{}x{}", given.render[0], given.render[1]),
+                    motion_vectors = format_args!("{}x{}", given.vectors[0], given.vectors[1]),
+                    motion_scale = format_args!("{} {}", given.vectors_scale[0], given.vectors_scale[1]),
+                    planes_over = given.planes_over,
+                    without_interface_there = given.without_interface[0],
+                    without_interface_given = given.without_interface[1],
+                    "{} frame generation: what it is given (each kind said once, {GIVEN_MOST} at most)",
+                    generator.name()
+                );
+            }
+        }
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -9280,7 +9452,12 @@ pub(crate) fn present<const MODS: bool>(
                 p.retire(Box::new(old));
             }
         }
-        Some(None) => p.refused = Some((wanted, Instant::now())),
+        Some(None) => {
+            p.refused = Some((wanted, Instant::now()));
+            if by_room {
+                p.room.refused();
+            }
+        }
         None => {}
     }
     if !ran {
@@ -9724,6 +9901,43 @@ fn should_release_fsr_feature_before_make(
     existing_matches: bool,
 ) -> bool {
     safe_switch && existing_is_fsr && !existing_matches
+}
+
+/// Whether frame generation holds card memory it could give back: a feature,
+/// or pictures left when making the feature failed.
+fn holds_memory<F, P>(feature: &Option<F>, pictures: &[P]) -> bool {
+    feature.is_some() || !pictures.is_empty()
+}
+
+/// Takes what goes back to the card ([`crate::fgroom`]): the pictures and the
+/// feature, each to be kept until the lists that name it have run. A feature
+/// that `drains` stays where it is: FSR's context may only end with the card
+/// at rest, on the thread that makes the next one ([`before_fsr_switch`]).
+/// Retired like the others, the pacer could end it, or the next one be made
+/// beside it.
+fn give_back<F, P>(
+    feature: &mut Option<F>,
+    pictures: &mut Vec<P>,
+    drains: impl FnOnce(&F) -> bool,
+) -> (Option<F>, Vec<P>) {
+    let stays = feature.as_ref().is_some_and(drains);
+    (if stays { None } else { feature.take() }, std::mem::take(pictures))
+}
+
+#[cfg(test)]
+#[test]
+fn fsrs_context_is_not_given_back_before_the_card_is_at_rest() {
+    // FSR's with the safe switch on: only the pictures go with the lists.
+    let (mut feature, mut pictures) = (Some("fsr"), vec![1, 2]);
+    assert_eq!(give_back(&mut feature, &mut pictures, |f| *f == "fsr"), (None, vec![1, 2]));
+    assert_eq!((feature, pictures.len()), (Some("fsr"), 0));
+    assert!(holds_memory(&feature, &pictures), "a drain that timed out is tried again");
+    // Any other goes with the lists that name it.
+    let (mut feature, mut pictures) = (Some("dlss"), vec![1]);
+    assert_eq!(give_back(&mut feature, &mut pictures, |f| *f == "fsr"), (Some("dlss"), vec![1]));
+    assert!(!holds_memory(&feature, &pictures));
+    // Pictures made, and then the feature could not be.
+    assert!(holds_memory(&None::<&str>, &[1]));
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -11084,6 +11298,28 @@ mod tests {
         assert_eq!(streak, 0);
     }
 
+    /// Play at 120 fps, a minute minimized at our 30, play again: the pictures of the first
+    /// frames are timed for 8 ms and not for 33.
+    #[test]
+    fn a_minimized_windows_frames_do_not_change_the_time_between_pictures() {
+        let ms = Duration::from_millis;
+        let (mut filter, mut last, mut now) = (IntervalFilter::new(), None, Instant::now());
+        let mut play = |frames: u32, step: u64, waited: bool| {
+            let mut seen = Vec::new();
+            for _ in 0..frames {
+                now += ms(step);
+                seen.extend(filter.title_present(&mut last, now, waited));
+            }
+            seen
+        };
+        assert_eq!(play(100, 8, false).last(), Some(&(ms(8), ms(8))));
+        // The last of them is the present that finds the window back.
+        assert!(play(1_801, 33, true).is_empty());
+        let after = play(12, 8, false);
+        assert_eq!(after.len(), 12, "from the first whole frame on");
+        assert!(after.iter().all(|&frame| frame == (ms(8), ms(8))), "{after:?}");
+    }
+
     #[test]
     fn interval_ewma_filter_clamps_hitches_and_bimodal_sawtooth() {
         let mut f = IntervalFilter::new();
@@ -11433,6 +11669,21 @@ fn a_generator_between_off_and_on_is_not_taken_for_streamline_s() {
     assert_eq!(live_name_of(0, None, || false), None);
 }
 
+#[cfg(test)]
+#[test]
+fn card_memory_is_set_aside_for_the_generator_that_runs_or_for_streamlines() {
+    for generator in Generator::ALL {
+        for each in [1, 2] {
+            assert_eq!(reserved_for(Some(generator), each, 0), (generator, each));
+        }
+    }
+    // Streamline generates without one of ours running.
+    assert_eq!(reserved_for(None, 0, 1), (Generator::Dlss, 1));
+    // Off, or asked for where nothing generates.
+    assert_eq!(reserved_for(None, 0, 0).1, 0);
+    assert_eq!(reserved_for(Some(Generator::Fsr), 0, 0).1, 0);
+}
+
 /// The copies and both optional outputs survive together until the
 /// present queue has finished reading the frame.
 pub(crate) struct StreamlineKeep {
@@ -11512,6 +11763,49 @@ fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Opti
     (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
 }
 
+/// Where Streamline's history stands at a frame: its camera, whether the
+/// history starts anew, and how far the camera went if it cut to another place
+/// and the title did not say so.
+struct StreamlineHistory {
+    camera: Option<StreamlineCamera>,
+    reset: bool,
+    unflagged: Option<(f64, f64)>,
+}
+
+/// [`streamline_camera`], and what [`present`] does for the layer's own
+/// generators: a cut the title did not flag (`flagged`) is found
+/// ([`cut_between`]), and starts the history anew if `cut_resets`.
+fn streamline_history(
+    previous: Option<Option<View>>,
+    now: Option<View>,
+    flagged: bool,
+    cut_resets: bool,
+) -> StreamlineHistory {
+    let (camera, anew) = streamline_camera(previous, now);
+    let reset = flagged || anew;
+    let unflagged = camera
+        .filter(|_| !reset)
+        .and_then(|camera| cut_between(camera.earlier.as_ref()?, &camera.view));
+    StreamlineHistory {
+        camera,
+        reset: reset || (unflagged.is_some() && cut_resets),
+        unflagged,
+    }
+}
+
+/// `XIAOHU_SL_CUT_CAMERA` (on unless `0`): where Streamline's history starts anew,
+/// it is given identities for the transforms between this frame's clip space and
+/// the one's before, not those across the cut.
+fn streamline_cut_camera() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_SL_CUT_CAMERA",
+        "VICTORY_SL_CUT_CAMERA",
+        "Streamline: no camera transform across a cut",
+    )
+}
+
 /// The camera part of Streamline's constants: the projection and its
 /// inverse, the two clip-to-clip transforms, the camera in the world, and
 /// near, far, field of view and aspect.
@@ -11538,8 +11832,14 @@ impl StreamlineCameraConstants {
     /// with these, and with identities here every moving camera made what
     /// stands still on screen (a driven car) flicker (#3838). Without a
     /// camera, or without an earlier one: the dispatch's projection and
-    /// identities.
-    fn of(camera: Option<&StreamlineCamera>, projection: &StreamlineProjection) -> Self {
+    /// identities. Identities too where the history starts `anew` (a cut, a new
+    /// size): the earlier frame's camera stood in another shot, and `evaluate`
+    /// gives NGX the same.
+    fn of(
+        camera: Option<&StreamlineCamera>,
+        projection: &StreamlineProjection,
+        anew: bool,
+    ) -> Self {
         let fallback = Self {
             to_clip: projection.to_clip,
             from_clip: projection.from_clip,
@@ -11554,11 +11854,19 @@ impl StreamlineCameraConstants {
         let Some(camera) = camera else { return fallback };
         let view = &camera.view;
         let earlier = camera.earlier.as_ref().unwrap_or(view);
+        let (clip_to_prev_clip, prev_clip_to_clip) = if anew {
+            (IDENTITY, IDENTITY)
+        } else {
+            (
+                single(&view.clip_to_clip_of(earlier)),
+                single(&earlier.clip_to_clip_of(view)),
+            )
+        };
         let with_camera = Self {
             to_clip: single(&view.to_clip),
             from_clip: single(&view.from_clip),
-            clip_to_prev_clip: single(&view.clip_to_clip_of(earlier)),
-            prev_clip_to_clip: single(&earlier.clip_to_clip_of(view)),
+            clip_to_prev_clip,
+            prev_clip_to_clip,
             axes: view.axes(),
             near: view.near,
             far: view.far,
@@ -11954,7 +12262,12 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         }
     };
     let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
-    let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+    let previous = held(&SL_EARLIER).replace(view);
+    let history = streamline_history(previous, view, inputs.reset, cut_reset_enabled());
+    if let Some(jump) = history.unflagged {
+        note_unflagged_cut(crate::queue::presented(), jump);
+        crate::turns::cut();
+    }
     TITLE_FRAMES.fetch_add(1, Relaxed);
     // `inputs.slot` stays reserved in `COPIES.presenting` until after the
     // present (`finish_streamline_present`).
@@ -11964,10 +12277,10 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
-        camera,
+        camera: history.camera,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || anew,
+        reset: history.reset,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(StreamlineKeep {
@@ -12015,7 +12328,8 @@ fn streamline_constants(
 ) -> crate::slfg::abi::Constants {
     use crate::slfg::abi;
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
-    let camera = StreamlineCameraConstants::of(camera_views, projection);
+    let camera =
+        StreamlineCameraConstants::of(camera_views, projection, reset && streamline_cut_camera());
     let [right, up, forward, at] = camera.axes;
     abi::Constants {
         base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -12052,8 +12366,8 @@ fn streamline_constants(
 #[cfg(test)]
 mod streamline_camera_tests {
     use super::{
-        Camera, IDENTITY, StreamlineCameraConstants, StreamlineProjection, View, streamline_camera,
-        streamline_constants,
+        Camera, IDENTITY, StreamlineCamera, StreamlineCameraConstants, StreamlineProjection, View,
+        streamline_camera, streamline_constants, streamline_history,
     };
 
     const NEAR: f32 = 0.2;
@@ -12099,7 +12413,7 @@ mod streamline_camera_tests {
         let (earlier, now) = (view([10.0, 2.0, 5.0], 0.10), view([10.6, 2.0, 4.1], 0.14));
         let (camera, anew) = streamline_camera(Some(Some(earlier)), Some(now));
         assert!(!anew);
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection(), false);
         assert_ne!(constants.clip_to_prev_clip, IDENTITY);
         let point = [12.0, 3.0, -20.0];
         let (was, is) = (seen(&earlier, point), seen(&now, point));
@@ -12120,12 +12434,73 @@ mod streamline_camera_tests {
         assert_eq!((constants.near, constants.far), (NEAR, FAR));
     }
 
+    /// The constants as they are sent, for a camera in another shot than the
+    /// frame before: the frame's own camera stays, nothing joins it to the other.
+    #[test]
+    fn a_history_that_starts_anew_gives_streamline_no_transform_across_the_cut() {
+        let camera = StreamlineCamera {
+            view: view([400.0, 2.0, 5.0], 1.6),
+            earlier: Some(view([10.0, 2.0, 5.0], 0.1)),
+        };
+        let sent = |reset| {
+            let (jitter, scale) = ([0.0; 2], [-1280.0, -720.0]);
+            let projection = projection();
+            streamline_constants(
+                Some(&camera),
+                &projection,
+                jitter,
+                scale,
+                [1280, 720],
+                true,
+                reset,
+                false,
+            )
+        };
+        let (joined, cut) = (sent(false), sent(true));
+        assert_ne!(joined.clip_to_prev_clip, IDENTITY);
+        assert_ne!(joined.prev_clip_to_clip, IDENTITY);
+        assert_eq!(cut.clip_to_prev_clip, IDENTITY);
+        assert_eq!(cut.prev_clip_to_clip, IDENTITY);
+        assert_eq!(cut.camera_pos, [400.0, 2.0, 5.0]);
+        assert_eq!(cut.camera_fwd, joined.camera_fwd);
+        assert_eq!(cut.camera_view_to_clip, joined.camera_view_to_clip);
+    }
+
+    #[test]
+    fn streamline_finds_a_cut_the_title_did_not_flag() {
+        let shot = view([10.0, 2.0, 5.0], 0.1);
+        let turned = view([10.0, 2.0, 5.0], 0.1 + std::f32::consts::FRAC_PI_2);
+        let far = view([60.0, 2.0, 5.0], 0.1);
+        for (now, metres, degrees) in [(turned, 0.0, 90.0), (far, 50.0, 0.0)] {
+            // Found and said either way; the history goes on unless asked.
+            for cut_resets in [false, true] {
+                let seen = streamline_history(Some(Some(shot)), Some(now), false, cut_resets);
+                let jump = seen.unflagged.expect("a cut");
+                assert!(
+                    (jump.0 - metres).abs() < 0.01 && (jump.1 - degrees).abs() < 0.1,
+                    "{jump:?}"
+                );
+                assert_eq!(seen.reset, cut_resets);
+                assert!(seen.camera.is_some_and(|camera| camera.earlier.is_some()));
+            }
+            // The title said so itself: nothing to find.
+            let flagged = streamline_history(Some(Some(shot)), Some(now), true, false);
+            assert!(flagged.reset && flagged.unflagged.is_none());
+        }
+        // A camera that moves is no cut, and the first frame has none before it.
+        let moved = view([10.6, 2.0, 4.1], 0.14);
+        let on = streamline_history(Some(Some(shot)), Some(moved), false, true);
+        assert!(!on.reset && on.unflagged.is_none());
+        let first = streamline_history(None, Some(shot), false, true);
+        assert!(first.reset && first.unflagged.is_none());
+    }
+
     #[test]
     fn a_camera_at_rest_gives_streamline_identities() {
         let now = view([1.0, 2.0, 3.0], 0.5);
         let (camera, anew) = streamline_camera(Some(Some(now)), Some(now));
         assert!(!anew);
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection(), false);
         for (row, identity) in constants.clip_to_prev_clip.iter().zip(IDENTITY) {
             for (got, want) in row.iter().zip(identity) {
                 assert!((got - want).abs() < 1e-4, "{:?}", constants.clip_to_prev_clip);
@@ -12163,7 +12538,7 @@ mod streamline_camera_tests {
         // The first frame after none: no earlier camera, identities, anew.
         let (camera, anew) = streamline_camera(None, Some(now));
         assert!(anew && camera.is_some_and(|c| c.earlier.is_none()));
-        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection());
+        let constants = StreamlineCameraConstants::of(camera.as_ref(), &projection(), false);
         assert_eq!(constants.clip_to_prev_clip, IDENTITY);
         assert_eq!(constants.prev_clip_to_clip, IDENTITY);
         // The camera comes, and goes.
@@ -12179,7 +12554,7 @@ mod streamline_camera_tests {
     #[test]
     fn streamline_without_a_camera_gets_the_dispatch_projection_and_identities() {
         let projection = projection();
-        let constants = StreamlineCameraConstants::of(None, &projection);
+        let constants = StreamlineCameraConstants::of(None, &projection, false);
         assert_eq!(constants.clip_to_prev_clip, IDENTITY);
         assert_eq!(constants.prev_clip_to_clip, IDENTITY);
         assert_eq!(constants.to_clip, projection.to_clip);
@@ -13763,6 +14138,23 @@ struct MinFpsGuard {
 }
 
 impl MinFpsGuard {
+    /// [`Self::observe`], but where a wait of ours for a minimized window lies in the frame
+    /// (`waited`) the rate is ours: the measuring starts anew behind it, and the generation
+    /// stays paused or not as it was.
+    fn present(
+        &mut self,
+        now: Instant,
+        min_fps: f32,
+        fg_requested: bool,
+        waited: bool,
+    ) -> (bool, Option<MinFpsTransition>) {
+        if waited && fg_requested {
+            *self = Self { last: Some(now), paused: self.paused, ..Self::default() };
+            return (false, None);
+        }
+        self.observe(now, min_fps, fg_requested)
+    }
+
     /// Updates the guard with one real title present at `now`. Returns
     /// `(state_changed, optional_log_transition)`.
     fn observe(&mut self, now: Instant, min_fps: f32, fg_requested: bool) -> (bool, Option<MinFpsTransition>) {
@@ -13852,7 +14244,7 @@ pub(crate) fn observe_min_fps_present(fg_requested: bool) -> bool {
     let now = Instant::now();
     let (changed, paused_now, transition) = {
         let mut guard = held(&MIN_FPS_GUARD);
-        let (changed, transition) = guard.observe(now, min_fps, fg_requested);
+        let (changed, transition) = guard.present(now, min_fps, fg_requested, crate::minimised::slowed());
         (changed, guard.paused, transition)
     };
     if changed {
@@ -13954,6 +14346,33 @@ mod min_fps_tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], MinFpsTransition::Resumed { .. }));
         assert!(!guard.paused);
+    }
+
+    /// 38 fps with a floor of 35, then minimized for a minute: our 30 fps are no low rate.
+    #[test]
+    fn min_fps_leaves_out_the_frames_of_a_minimized_window() {
+        let (min_fps, mut t) = (35.0, Instant::now());
+        let play = |guard: &mut MinFpsGuard, t: &mut Instant, frames: u32, ms: u64, waited: bool| {
+            (0..frames).any(|_| {
+                *t += Duration::from_millis(ms);
+                guard.present(*t, min_fps, true, waited).0
+            })
+        };
+        let mut guard = MinFpsGuard::default();
+        assert!(!play(&mut guard, &mut t, 200, 26, false));
+        // The last of them is the present that finds the window back.
+        assert!(!play(&mut guard, &mut t, 1_800, 33, true), "generation is not turned off");
+        assert!(!guard.paused);
+        assert!(!play(&mut guard, &mut t, 1, 26, false));
+        assert!(guard.ema_secs.is_some_and(|s| (s - 0.026).abs() < 1e-6), "{:?}", guard.ema_secs);
+        assert!(!play(&mut guard, &mut t, 400, 26, false));
+        // A low rate of the game's own still counts, and a pause outlasts the window's rest.
+        assert!(play(&mut guard, &mut t, 300, 45, false));
+        assert!(guard.paused);
+        assert!(!play(&mut guard, &mut t, 1_800, 33, true));
+        assert!(guard.paused);
+        // Turned off in the menu meanwhile: as ever.
+        assert_eq!(guard.present(t, min_fps, false, true), (true, None));
     }
 
     #[test]

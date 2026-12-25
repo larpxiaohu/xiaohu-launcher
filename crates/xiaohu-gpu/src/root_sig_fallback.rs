@@ -9,7 +9,8 @@
 //!
 //! [`create_root_signature_or_text`] tries `device.CreateRootSignature(0, bytecode)`
 //! first (leaving native Windows untouched), and on failure parses the shader's
-//! `#define RS "..."` or `[RootSignature("...")]` text into a
+//! `#define RS "..."` (or the macro its first `[RootSignature(NAME)]` names) or
+//! `[RootSignature("...")]` text, static samplers included, into a
 //! `D3D12_VERSIONED_ROOT_SIGNATURE_DESC` (falling back to v1.0 if needed) and
 //! serializes it explicitly.
 //!
@@ -70,7 +71,7 @@ pub(crate) fn create_root_signature_or_text(
     let Some(rs_text) = extract_rs_text(hlsl_source) else {
         tracing::warn!(
             error = %first_err,
-            "root signature text fallback: no #define RS or [RootSignature(\"...\")] found in HLSL source"
+            "root signature text fallback: no root signature text found in HLSL source"
         );
         return Err(first_err);
     };
@@ -92,6 +93,7 @@ pub(crate) fn create_root_signature_or_text(
         Ok(root) => {
             tracing::info!(
                 params = parsed.params.len(),
+                static_samplers = parsed.samplers.len(),
                 "root signature text fallback: built root signature from HLSL text"
             );
             Ok(root)
@@ -107,10 +109,22 @@ pub(crate) fn create_root_signature_or_text(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ParsedRootSig {
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
     params: Vec<ParsedParam>,
+    samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
+}
+
+impl ParsedRootSig {
+    /// The static samplers as a description takes them: null where there are none.
+    fn sampler_pointer(&self) -> *const D3D12_STATIC_SAMPLER_DESC {
+        if self.samplers.is_empty() {
+            std::ptr::null()
+        } else {
+            self.samplers.as_ptr()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,10 +158,30 @@ struct ParsedRange {
     offset_in_descriptors: u32,
 }
 
+fn blob_bytes(blob: Option<ID3DBlob>) -> windows::core::Result<Vec<u8>> {
+    let blob = blob.ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: the blob's own bytes, copied while it lives.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    Ok(bytes.to_vec())
+}
+
 fn serialize_and_create(
     device: &ID3D12Device,
     parsed: &ParsedRootSig,
 ) -> windows::core::Result<ID3D12RootSignature> {
+    let create = |bytes: Vec<u8>| -> windows::core::Result<ID3D12RootSignature> {
+        // SAFETY: a live device and the bytes of a serialized root signature.
+        unsafe { device.CreateRootSignature(0, &bytes) }
+    };
+    // Version 1.0 if 1.1's serialization or creation is rejected.
+    serialize_1_1(parsed)
+        .and_then(create)
+        .or_else(|_| serialize_1_0(parsed).and_then(create))
+}
+
+fn serialize_1_1(parsed: &ParsedRootSig) -> windows::core::Result<Vec<u8>> {
     let table_ranges_1_1: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = parsed
         .params
         .iter()
@@ -235,30 +269,22 @@ fn serialize_and_create(
                 } else {
                     params_1_1.as_ptr()
                 },
-                NumStaticSamplers: 0,
-                pStaticSamplers: std::ptr::null(),
+                NumStaticSamplers: parsed.samplers.len() as u32,
+                pStaticSamplers: parsed.sampler_pointer(),
                 Flags: parsed.flags,
             },
         },
     };
 
-    // SAFETY: `desc_1_1` points at `params_1_1` and `table_ranges_1_1`, which
-    // remain live through `D3D12SerializeVersionedRootSignature`; the blob is
-    // consumed before it is dropped.
-    let v1_1_res: windows::core::Result<ID3D12RootSignature> = unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        let mut error: Option<ID3DBlob> = None;
-        D3D12SerializeVersionedRootSignature(&desc_1_1, &mut blob, Some(&mut error))?;
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature(0, bytes)
-    };
-    if v1_1_res.is_ok() {
-        return v1_1_res;
-    }
+    let mut blob: Option<ID3DBlob> = None;
+    let mut error: Option<ID3DBlob> = None;
+    // SAFETY: `desc_1_1` points at `params_1_1`, `table_ranges_1_1` and `parsed`'s
+    // samplers, which live through the call; the out pointers are ours.
+    unsafe { D3D12SerializeVersionedRootSignature(&desc_1_1, &mut blob, Some(&mut error))? };
+    blob_bytes(blob)
+}
 
-    // Fallback to v1.0 serialization if v1.1 serialization or creation is rejected.
+fn serialize_1_0(parsed: &ParsedRootSig) -> windows::core::Result<Vec<u8>> {
     let table_ranges_1_0: Vec<Vec<D3D12_DESCRIPTOR_RANGE>> = parsed
         .params
         .iter()
@@ -341,34 +367,40 @@ fn serialize_and_create(
         } else {
             params_1_0.as_ptr()
         },
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
+        NumStaticSamplers: parsed.samplers.len() as u32,
+        pStaticSamplers: parsed.sampler_pointer(),
         Flags: parsed.flags,
     };
 
-    // SAFETY: `desc_1_0` points at live `params_1_0` and `table_ranges_1_0`,
-    // and the serialized blob is consumed before drop.
+    let mut blob: Option<ID3DBlob> = None;
+    // SAFETY: `desc_1_0` points at `params_1_0`, `table_ranges_1_0` and `parsed`'s
+    // samplers, which live through the call; the out pointer is ours.
     unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        D3D12SerializeRootSignature(&desc_1_0, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature(0, bytes)
-    }
+        D3D12SerializeRootSignature(&desc_1_0, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?
+    };
+    blob_bytes(blob)
 }
 
-/// Extracts the HLSL root-signature text from either `#define RS "..."` (with
-/// optional adjacent string literals or `\` line continuations) or an inline
+/// Extracts the HLSL root-signature text from `#define RS "..."` (with optional
+/// adjacent string literals or `\` line continuations), from the macro of another
+/// name the first `[RootSignature(NAME)]` asks for, or from an inline
 /// `[RootSignature("...")]` attribute.
 fn extract_rs_text(hlsl: &str) -> Option<String> {
-    if let Some(text) = extract_define_rs(hlsl) {
-        return Some(text);
-    }
-    extract_inline_attr(hlsl)
+    extract_define(hlsl, "RS")
+        .or_else(|| extract_define(hlsl, macro_named(hlsl)?))
+        .or_else(|| extract_inline_attr(hlsl))
 }
 
-fn extract_define_rs(hlsl: &str) -> Option<String> {
+/// The macro the first `[RootSignature(NAME)]` names; none where it holds the text itself.
+fn macro_named(hlsl: &str) -> Option<&str> {
+    let (_, rest) = hlsl.split_once("[RootSignature(")?;
+    let (name, _) = rest.split_once(')')?;
+    let name = name.trim();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    (!name.is_empty() && name.bytes().all(word)).then_some(name)
+}
+
+fn extract_define(hlsl: &str, name: &str) -> Option<String> {
     let lines: Vec<&str> = hlsl.lines().collect();
     for (idx, raw) in lines.iter().enumerate() {
         let trimmed = raw.trim_start();
@@ -387,7 +419,7 @@ fn extract_define_rs(hlsl: &str) -> Option<String> {
             continue;
         }
         let after_define = after_define.trim_start();
-        let Some(after_rs) = after_define.strip_prefix("RS") else {
+        let Some(after_rs) = after_define.strip_prefix(name) else {
             continue;
         };
         if !after_rs
@@ -786,9 +818,122 @@ fn parse_descriptor_table(args: &str) -> Result<ParsedParam, String> {
     Ok(ParsedParam::Table { ranges, visibility })
 }
 
+fn parse_filter(val: &str) -> Result<D3D12_FILTER, String> {
+    Ok(match val.trim() {
+        "FILTER_MIN_MAG_MIP_POINT" => D3D12_FILTER_MIN_MAG_MIP_POINT,
+        "FILTER_MIN_MAG_POINT_MIP_LINEAR" => D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR,
+        "FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT" => D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT,
+        "FILTER_MIN_POINT_MAG_MIP_LINEAR" => D3D12_FILTER_MIN_POINT_MAG_MIP_LINEAR,
+        "FILTER_MIN_LINEAR_MAG_MIP_POINT" => D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT,
+        "FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR" => D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR,
+        "FILTER_MIN_MAG_LINEAR_MIP_POINT" => D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+        "FILTER_MIN_MAG_MIP_LINEAR" => D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        "FILTER_ANISOTROPIC" => D3D12_FILTER_ANISOTROPIC,
+        "FILTER_COMPARISON_MIN_MAG_MIP_POINT" => D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT,
+        "FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT" => {
+            D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT
+        }
+        "FILTER_COMPARISON_MIN_MAG_MIP_LINEAR" => D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
+        "FILTER_COMPARISON_ANISOTROPIC" => D3D12_FILTER_COMPARISON_ANISOTROPIC,
+        other => return Err(format!("unknown sampler filter `{other}`")),
+    })
+}
+
+fn parse_address(val: &str) -> Result<D3D12_TEXTURE_ADDRESS_MODE, String> {
+    Ok(match val.trim() {
+        "TEXTURE_ADDRESS_WRAP" => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        "TEXTURE_ADDRESS_MIRROR" => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        "TEXTURE_ADDRESS_CLAMP" => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        "TEXTURE_ADDRESS_BORDER" => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        "TEXTURE_ADDRESS_MIRROR_ONCE" => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        other => return Err(format!("unknown texture address mode `{other}`")),
+    })
+}
+
+fn parse_comparison(val: &str) -> Result<D3D12_COMPARISON_FUNC, String> {
+    Ok(match val.trim() {
+        "COMPARISON_NEVER" => D3D12_COMPARISON_FUNC_NEVER,
+        "COMPARISON_LESS" => D3D12_COMPARISON_FUNC_LESS,
+        "COMPARISON_EQUAL" => D3D12_COMPARISON_FUNC_EQUAL,
+        "COMPARISON_LESS_EQUAL" => D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        "COMPARISON_GREATER" => D3D12_COMPARISON_FUNC_GREATER,
+        "COMPARISON_NOT_EQUAL" => D3D12_COMPARISON_FUNC_NOT_EQUAL,
+        "COMPARISON_GREATER_EQUAL" => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        "COMPARISON_ALWAYS" => D3D12_COMPARISON_FUNC_ALWAYS,
+        other => return Err(format!("unknown sampler comparison `{other}`")),
+    })
+}
+
+fn parse_border(val: &str) -> Result<D3D12_STATIC_BORDER_COLOR, String> {
+    Ok(match val.trim() {
+        "STATIC_BORDER_COLOR_TRANSPARENT_BLACK" => D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+        "STATIC_BORDER_COLOR_OPAQUE_BLACK" => D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+        "STATIC_BORDER_COLOR_OPAQUE_WHITE" => D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+        other => return Err(format!("unknown sampler border colour `{other}`")),
+    })
+}
+
+fn parse_f32_field(val: &str, name: &str) -> Result<f32, String> {
+    let v = val.trim();
+    v.strip_suffix(['f', 'F'])
+        .unwrap_or(v)
+        .parse::<f32>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| format!("invalid number for `{name}`: `{v}`"))
+}
+
+/// `StaticSampler(s0, ...)`: what is left out has the value HLSL's grammar gives it.
+fn parse_static_sampler(args: &str) -> Result<D3D12_STATIC_SAMPLER_DESC, String> {
+    let mut sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_ANISOTROPIC,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 16,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE,
+        MinLOD: 0.0,
+        MaxLOD: D3D12_FLOAT32_MAX,
+        ShaderRegister: 0,
+        RegisterSpace: 0,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let mut named = false;
+    for part in split_top_level(args)? {
+        let Some((k, v)) = part.split_once('=') else {
+            sampler.ShaderRegister = parse_register(part, 's')?;
+            named = true;
+            continue;
+        };
+        match k.trim() {
+            "filter" => sampler.Filter = parse_filter(v)?,
+            "addressU" => sampler.AddressU = parse_address(v)?,
+            "addressV" => sampler.AddressV = parse_address(v)?,
+            "addressW" => sampler.AddressW = parse_address(v)?,
+            "mipLODBias" => sampler.MipLODBias = parse_f32_field(v, "mipLODBias")?,
+            "maxAnisotropy" => sampler.MaxAnisotropy = parse_u32_field(v, "maxAnisotropy")?,
+            "comparisonFunc" => sampler.ComparisonFunc = parse_comparison(v)?,
+            "borderColor" => sampler.BorderColor = parse_border(v)?,
+            "minLOD" => sampler.MinLOD = parse_f32_field(v, "minLOD")?,
+            "maxLOD" => sampler.MaxLOD = parse_f32_field(v, "maxLOD")?,
+            "space" => sampler.RegisterSpace = parse_u32_field(v, "space")?,
+            "visibility" => sampler.ShaderVisibility = parse_visibility(v)?,
+            other => return Err(format!("unknown StaticSampler key `{other}`")),
+        }
+    }
+    if named {
+        Ok(sampler)
+    } else {
+        Err("StaticSampler missing register `s<N>`".to_owned())
+    }
+}
+
 fn parse_root_signature_text(text: &str) -> Result<ParsedRootSig, String> {
     let mut flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
     let mut params = Vec::new();
+    let mut samplers = Vec::new();
     for clause in split_top_level(text)? {
         let (kind, args) = split_call(clause)?;
         match kind {
@@ -810,10 +955,126 @@ fn parse_root_signature_text(text: &str) -> Result<ParsedRootSig, String> {
                 args,
             )?),
             "DescriptorTable" => params.push(parse_descriptor_table(args)?),
+            "StaticSampler" => samplers.push(parse_static_sampler(args)?),
             other => return Err(format!("unsupported root signature clause `{other}`")),
         }
     }
-    Ok(ParsedRootSig { flags, params })
+    Ok(ParsedRootSig {
+        flags,
+        params,
+        samplers,
+    })
+}
+
+/// For the tests of the passes that make their root signature here: asserts that
+/// what this file makes of `hlsl`'s text is, field by field, what Microsoft's
+/// compiler wrote into `code`, the same shader compiled.
+#[cfg(test)]
+pub(crate) fn assert_as_compiled(code: &[u8], hlsl: &str) {
+    use windows::Win32::Graphics::Direct3D::Fxc::{D3D_BLOB_ROOT_SIGNATURE, D3DGetBlobPart};
+
+    let text = extract_rs_text(hlsl).expect("the root signature's text is found");
+    let parsed = parse_root_signature_text(&text).expect("the root signature's text is read");
+    // SAFETY: the shader's bytes and their length.
+    let part =
+        unsafe { D3DGetBlobPart(code.as_ptr().cast(), code.len(), D3D_BLOB_ROOT_SIGNATURE, 0) }
+            .expect("the compiler wrote a root signature");
+    let (version, compiled) =
+        read_back(&blob_bytes(Some(part)).expect("the root signature's bytes"));
+    let newer = serialize_1_1(&parsed).expect("serializes as version 1.1");
+    let older = serialize_1_0(&parsed).expect("serializes as version 1.0");
+    // Read as 1.1, one written as 1.0 has 1.0's flags: compared with the like.
+    let ours = if version == D3D_ROOT_SIGNATURE_VERSION_1_0 {
+        &older
+    } else {
+        &newer
+    };
+    assert_eq!(read_back(ours).1, compiled, "{text}");
+    for form in [&older, &newer] {
+        assert_eq!(read_back(form).1.samplers, compiled.samplers, "{text}");
+    }
+}
+
+/// A serialized root signature as this file describes one, and the version it was written as.
+#[cfg(test)]
+fn read_back(bytes: &[u8]) -> (D3D_ROOT_SIGNATURE_VERSION, ParsedRootSig) {
+    use windows::core::Interface;
+
+    /// The `n` things at `p`, which may be null where there are none.
+    fn all<T: Copy>(p: *const T, n: u32) -> Vec<T> {
+        if n == 0 {
+            return Vec::new();
+        }
+        // SAFETY: the reader's own array of `n`, copied while the reader lives.
+        unsafe { std::slice::from_raw_parts(p, n as usize) }.to_vec()
+    }
+
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: the bytes and their length; the out pointer is ours.
+    let made = unsafe {
+        D3D12CreateVersionedRootSignatureDeserializer(
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &ID3D12VersionedRootSignatureDeserializer::IID,
+            &mut raw,
+        )
+    };
+    made.expect("a serialized root signature");
+    // SAFETY: the interface asked for, with the reference the call gave it.
+    let reader = unsafe { ID3D12VersionedRootSignatureDeserializer::from_raw(raw) };
+    // SAFETY: the descriptions live as long as `reader`; version 1.1 is asked for, so that arm of
+    // the union is the one filled, and each parameter's is by its type.
+    unsafe {
+        let version = (*reader.GetUnconvertedRootSignatureDesc()).Version;
+        let desc = reader
+            .GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1)
+            .expect("read as version 1.1");
+        let desc = (*desc).Anonymous.Desc_1_1;
+        let params = all(desc.pParameters, desc.NumParameters)
+            .into_iter()
+            .map(|p| match p.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => ParsedParam::Constants {
+                    shader_register: p.Anonymous.Constants.ShaderRegister,
+                    register_space: p.Anonymous.Constants.RegisterSpace,
+                    num_32bit_values: p.Anonymous.Constants.Num32BitValues,
+                    visibility: p.ShaderVisibility,
+                },
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let table = p.Anonymous.DescriptorTable;
+                    ParsedParam::Table {
+                        ranges: all(table.pDescriptorRanges, table.NumDescriptorRanges)
+                            .into_iter()
+                            .map(|r| ParsedRange {
+                                range_type: r.RangeType,
+                                num_descriptors: r.NumDescriptors,
+                                base_shader_register: r.BaseShaderRegister,
+                                register_space: r.RegisterSpace,
+                                flags: r.Flags,
+                                offset_in_descriptors: r.OffsetInDescriptorsFromTableStart,
+                            })
+                            .collect(),
+                        visibility: p.ShaderVisibility,
+                    }
+                }
+                param_type => ParsedParam::Descriptor {
+                    param_type,
+                    shader_register: p.Anonymous.Descriptor.ShaderRegister,
+                    register_space: p.Anonymous.Descriptor.RegisterSpace,
+                    flags: p.Anonymous.Descriptor.Flags,
+                    visibility: p.ShaderVisibility,
+                },
+            })
+            .collect();
+        let samplers = all(desc.pStaticSamplers, desc.NumStaticSamplers);
+        (
+            version,
+            ParsedRootSig {
+                flags: desc.Flags,
+                params,
+                samplers,
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -992,5 +1253,62 @@ float4 vs(uint id : SV_VertexID) : SV_Position { return float4(2, 2, 2, 1); }
 
         assert!(parse_root_signature_text("UnknownClause(foo)").is_err());
         assert!(parse_root_signature_text("RootConstants(b0").is_err());
+    }
+
+    /// A sampler that says all, one that says nothing, and a macro with a name of its
+    /// own, each against what Microsoft's compiler makes of the same text.
+    #[test]
+    fn a_static_sampler_is_described_as_the_compiler_writes_it() {
+        const BODY: &str = r#"
+Texture2D<float4> t : register(t0);
+SamplerState s : register(s3, space1);
+RWTexture2D<float4> u : register(u0);
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { u[id.xy] = t.SampleLevel(s, float2(id.xy), 0); }
+"#;
+        let little = "StaticSampler(s3, space=1)";
+        let much = "StaticSampler(s3, filter=FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, \
+                    addressU=TEXTURE_ADDRESS_MIRROR, addressV=TEXTURE_ADDRESS_BORDER, \
+                    addressW=TEXTURE_ADDRESS_CLAMP, mipLODBias=-0.5f, maxAnisotropy=4, \
+                    comparisonFunc=COMPARISON_GREATER, borderColor=STATIC_BORDER_COLOR_OPAQUE_BLACK, \
+                    minLOD=1.0, maxLOD=7.5f, space=1, visibility=SHADER_VISIBILITY_ALL)";
+        for (name, sampler) in [("RS", little), ("OTHER_RS", much)] {
+            let source = format!(
+                "#define {name} \"DescriptorTable(SRV(t0), UAV(u0)), {sampler}\"\n{}",
+                BODY.replace(
+                    "[numthreads",
+                    &format!("[RootSignature({name})]\n[numthreads")
+                )
+            );
+            let code = crate::host::compile(
+                &source,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+            )
+            .expect("compiles");
+            assert_as_compiled(&code, &source);
+        }
+        for wrong in [
+            "",
+            "filter=FILTER_ANISOTROPIC",
+            "t0",
+            "s0, filter=LINEAR",
+            "s0, minLOD=x",
+            "s0, colour=1",
+        ] {
+            assert!(parse_static_sampler(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn the_macro_an_attribute_names_is_the_one_read() {
+        let source = "#define OTHER \"CBV(b0)\"\n#define MY_RS \"UAV(u1)\"\n[RootSignature(MY_RS)]\nvoid main() {}";
+        assert_eq!(extract_rs_text(source).as_deref(), Some("UAV(u1)"));
+        assert_eq!(macro_named("[RootSignature(\"CBV(b0)\")]"), None);
+        assert_eq!(macro_named("[RootSignature(\"\")]"), None);
+        assert_eq!(
+            extract_rs_text("[RootSignature(GONE)] void main() {}"),
+            None
+        );
     }
 }

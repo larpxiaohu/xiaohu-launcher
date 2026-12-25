@@ -273,6 +273,35 @@ fn frame_limit_interval_us(fps: Option<u32>, fg_generated_each: u32) -> u32 {
     (1_000_000u64 * mult / u64::from(fps)) as u32
 }
 
+/// The limit `fps` as it goes to the driver, with `generated` frames of the layer's own
+/// to each of the title's. Through Streamline (`shown`: the frames DLSS-G last said it
+/// showed for one of the title's, 1 in a menu or a load) only where it is asked for:
+/// NVIDIA does not say which frames its limit counts there, and if it is the shown
+/// ones, this makes 30 of 60.
+fn limit_us(fps: Option<u32>, generated: u32, shown: Option<u32>, through_streamline: impl FnOnce() -> bool) -> u32 {
+    let generated = match shown {
+        None => generated,
+        Some(shown) => {
+            if fps.is_none() || !through_streamline() {
+                return 0;
+            }
+            shown.saturating_sub(1)
+        }
+    };
+    frame_limit_interval_us(fps, generated)
+}
+
+/// `XIAOHU_SL_REFLEX_FPS` (alias `VICTORY_SL_REFLEX_FPS`), off by default. Asked only
+/// where a limit was set.
+pub(crate) fn limits_through_streamline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_SL_REFLEX_FPS", "VICTORY_SL_REFLEX_FPS").unwrap_or(false);
+        tracing::info!(on, "Reflex: XIAOHU_REFLEX_FPS counts through Streamline only with XIAOHU_SL_REFLEX_FPS=1");
+        on
+    })
+}
+
 /// The mode asked for; at least on while Streamline generates frames,
 /// which needs Reflex.
 fn wanted_now() -> u8 {
@@ -298,7 +327,8 @@ fn wanted_effective() -> (u8, u32) {
     let interval_us = if mode == Mode::Off as u8 || mode == MARKERS_ONLY {
         0
     } else {
-        frame_limit_interval_us(env_fps_limit(), crate::dlssfg::generated_each())
+        let shown = crate::slfg::reflex_ready().then(crate::slfg::shown_per_frame);
+        limit_us(env_fps_limit(), crate::dlssfg::generated_each(), shown, limits_through_streamline)
     };
     (mode, interval_us)
 }
@@ -435,7 +465,7 @@ fn give() {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+                crate::slfg::reflex_set(u32::from(on) + u32::from(boost), interval_us)
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
@@ -2833,6 +2863,20 @@ mod tests {
         assert_eq!(frame_limit_interval_us(Some(60), 0), 16_666);
         assert_eq!(frame_limit_interval_us(Some(60), 1), 33_333);
         assert_eq!(frame_limit_interval_us(Some(60), 5), 100_000);
+    }
+
+    #[test]
+    fn the_frame_limit_goes_through_streamline_only_where_asked_for() {
+        // Our own generators: 60 shown at 2x is one of the title's each 33.3 ms.
+        assert_eq!(limit_us(Some(60), 1, None, || panic!("the switch is Streamline's")), 33_333);
+        // Streamline: none unless asked for, whatever is shown.
+        for shown in [1, 2, 4] {
+            assert_eq!(limit_us(Some(60), 0, Some(shown), || false), 0);
+        }
+        // Asked for: by what is shown now. A menu, a load, a refused generator: 60, not 30 or 15.
+        assert_eq!(limit_us(Some(60), 0, Some(2), || true), 33_333);
+        assert_eq!(limit_us(Some(60), 0, Some(1), || true), 16_666);
+        assert_eq!(limit_us(None, 0, Some(2), || panic!("no limit was set")), 0);
     }
 
     #[test]

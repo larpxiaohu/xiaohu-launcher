@@ -139,7 +139,7 @@ impl Program {
 
 /// What the card counted for one draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Counts {
+pub(crate) struct Counts {
     /// Vertices read and vertex shaders run.
     vertices: u64,
     /// Amplification shaders run.
@@ -159,7 +159,7 @@ struct Counts {
 impl Counts {
     /// From the words of the pipeline's statistics (either form) and the
     /// samples.
-    fn read(words: &[u64], samples: u64) -> Self {
+    pub(crate) fn read(words: &[u64], samples: u64) -> Self {
         let word = |i: usize| words.get(i).copied().unwrap_or(0);
         Self {
             vertices: word(0).max(word(2)),
@@ -169,6 +169,21 @@ impl Counts {
             clipped: word(6),
             pixels: word(7),
             samples,
+        }
+    }
+
+    /// Its arguments held nothing: no shader ran.
+    fn nothing(&self) -> bool {
+        self.vertices + self.tasks + self.meshes + self.made == 0
+    }
+
+    /// About how many mesh groups ran, by the triangles they made (a group makes
+    /// 128, those of no size among them); 0 only if none did.
+    pub(crate) fn groups(&self) -> u32 {
+        if self.nothing() {
+            0
+        } else {
+            self.made.div_ceil(128).clamp(1, u64::from(u32::MAX)) as u32
         }
     }
 }
@@ -200,7 +215,7 @@ struct Draw {
 impl Draw {
     fn end(&self) -> End {
         let c = &self.counts;
-        if c.vertices + c.tasks + c.meshes + c.made == 0 {
+        if c.nothing() {
             End::Empty
         } else if c.samples != 0 {
             End::Seen
@@ -231,13 +246,13 @@ static SPARE: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
 
 /// The form of the pipeline's statistics this card gives.
 #[derive(Clone, Copy)]
-struct Form {
-    heap: D3D12_QUERY_HEAP_TYPE,
-    query: D3D12_QUERY_TYPE,
-    words: usize,
+pub(crate) struct Form {
+    pub(crate) heap: D3D12_QUERY_HEAP_TYPE,
+    pub(crate) query: D3D12_QUERY_TYPE,
+    pub(crate) words: usize,
 }
 
-fn form() -> Form {
+pub(crate) fn form() -> Form {
     static FORM: OnceLock<Form> = OnceLock::new();
     *FORM.get_or_init(|| {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS9::default();
@@ -1056,6 +1071,22 @@ mod tests {
             size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>()
         );
         assert!((WORDS + 1) * CHUNK * 8 <= 64 << 10);
+    }
+
+    #[test]
+    fn groups_are_none_only_where_nothing_ran() {
+        let groups = |meshes, made| {
+            Counts {
+                meshes,
+                made,
+                ..Default::default()
+            }
+            .groups()
+        };
+        assert_eq!(
+            [groups(0, 0), groups(5, 0), groups(5, 640), groups(640, 641)],
+            [0, 1, 5, 6]
+        );
     }
 
     #[test]

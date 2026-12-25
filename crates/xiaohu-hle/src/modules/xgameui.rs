@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::Arc;
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
@@ -63,23 +64,30 @@ extern "system" fn text_entry_async(
     let [title, description, default] = [title, description, default].map(|t| text(t).unwrap_or_default());
     tracing::info!(max_length, "text entry: the title asks for a text, a window for it opens");
     tracing::debug!(title, description, "text entry: asked");
-    xasync::pending_with(block, (&raw const TEXT).cast(), move || {
-        let typing = super::gameinput::text_entry::Window::open();
-        let typed = dialog::ask(&title, &description, &default, max_length);
-        drop(typing);
-        match typed {
-            Some(typed) => {
-                tracing::debug!(length = typed.chars().count(), "text entry: done");
-                let mut bytes = limit(&typed, max_length).into_bytes();
-                bytes.push(0);
-                Ok(bytes)
+    let cancel = Arc::new(dialog::CancelState::default());
+    let worker_cancel = Arc::clone(&cancel);
+    xasync::pending_with(
+        block,
+        (&raw const TEXT).cast(),
+        move || {
+            let typing = super::gameinput::text_entry::Window::open();
+            let typed = dialog::ask(&title, &description, &default, max_length, worker_cancel);
+            drop(typing);
+            match typed {
+                Some(typed) => {
+                    tracing::debug!(length = typed.chars().count(), "text entry: done");
+                    let mut bytes = limit(&typed, max_length).into_bytes();
+                    bytes.push(0);
+                    Ok(bytes)
+                }
+                None => {
+                    tracing::debug!("text entry: cancelled");
+                    Err(E_ABORT)
+                }
             }
-            None => {
-                tracing::debug!("text entry: cancelled");
-                Err(E_ABORT)
-            }
-        }
-    })
+        },
+        move || cancel.cancel(),
+    )
 }
 /// A pad's answer to the open text window: its OK (`accept`) or its Cancel.
 /// Nothing where no window is open.
@@ -123,7 +131,8 @@ fn limit(typed: &str, max: u32) -> String {
 }
 
 mod dialog {
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -148,16 +157,51 @@ mod dialog {
             && unsafe { wm::PostMessageW(dialog as HWND, wm::WM_COMMAND, button as WPARAM, 0) } != 0
     }
 
+    /// Coordinates async cancellation with the dialog's owning thread.
+    #[derive(Default)]
+    pub(super) struct CancelState {
+        cancelled: AtomicBool,
+        hwnd: AtomicIsize,
+    }
+
+    impl CancelState {
+        /// Requests cancellation, closing an open dialog or preventing it from appearing.
+        pub(super) fn cancel(&self) {
+            // This side stores `cancelled` and then loads `hwnd`; WM_INITDIALOG stores `hwnd` and
+            // then loads `cancelled`. Only SeqCst on all four keeps both from missing the other:
+            // Release and Acquire let a later load go before the store.
+            self.cancelled.store(true, Ordering::SeqCst);
+            let hwnd = self.hwnd.load(Ordering::SeqCst);
+            if hwnd != 0 {
+                // SAFETY: HWND is published by this dialog's WM_INITDIALOG;
+                // PostMessageW only queues WM_CLOSE and the OS validates it.
+                unsafe { wm::PostMessageW(hwnd as HWND, wm::WM_CLOSE, 0, 0) };
+            }
+        }
+
+        /// Returns whether cancellation was requested before dialog initialization.
+        pub(super) fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
+    }
+
     /// The dialog's state, behind its user data while it runs.
     pub(super) struct Entry {
         max: u32,
         typed: Option<String>,
+        cancel: Arc<CancelState>,
     }
 
     /// The description, an edit box with the default text, OK and Cancel,
     /// from an in-memory template (dialog units, the system font); Enter
     /// accepts, Esc cancels; `None` if dismissed.
-    pub(super) fn ask(title: &str, description: &str, default: &str, max: u32) -> Option<String> {
+    pub(super) fn ask(
+        title: &str,
+        description: &str,
+        default: &str,
+        max: u32,
+        cancel_state: Arc<CancelState>,
+    ) -> Option<String> {
         let mut t: Vec<u16> = Vec::new();
         fn dword(t: &mut Vec<u16>, v: u32) {
             t.extend([v as u16, (v >> 16) as u16]);
@@ -197,7 +241,11 @@ mod dialog {
             .chunks(2)
             .map(|c| u32::from(c[0]) | u32::from(c.get(1).copied().unwrap_or(0)) << 16)
             .collect();
-        let mut entry = Entry { max, typed: None };
+        let mut entry = Entry {
+            max,
+            typed: None,
+            cancel: cancel_state,
+        };
         // SAFETY: a complete template and our dialog procedure; `entry`
         // outlives the modal dialog.
         unsafe {
@@ -242,6 +290,12 @@ mod dialog {
                     OPEN.store(dialog as isize, Ordering::Release);
                     if let Some(ptr) = entry_ptr(lparam) {
                         let entry = &*ptr;
+                        // Stored before `cancelled` is read, both SeqCst: see `CancelState::cancel`.
+                        entry.cancel.hwnd.store(dialog as isize, Ordering::SeqCst);
+                        if entry.cancel.is_cancelled() {
+                            wm::EndDialog(dialog, 0);
+                            return 0;
+                        }
                         if !edit.is_null() {
                             wm::SendMessageW(edit, EM_LIMITTEXT, entry.max as WPARAM, 0);
                             wm::SendMessageW(edit, EM_SETSEL, 0, -1);
@@ -249,6 +303,18 @@ mod dialog {
                         }
                     }
                     0 // focus set here
+                }
+                wm::WM_CLOSE => {
+                    wm::EndDialog(dialog, 0);
+                    1
+                }
+                wm::WM_NCDESTROY => {
+                    if let Some(ptr) = entry_ptr(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA)) {
+                        // Release clears the HWND before destruction completes; cancel() reads it with SeqCst.
+                        let entry = &*ptr;
+                        entry.cancel.hwnd.store(0, Ordering::Release);
+                    }
+                    0
                 }
                 wm::WM_COMMAND => {
                     match (wparam & 0xffff) as i32 {
@@ -306,8 +372,16 @@ static VTABLE: Methods<20> = Methods([
 
 #[cfg(test)]
 mod tests {
-    use super::dialog::{decode_dialog_text, entry_ptr, text_buffer_len};
+    use super::dialog::{CancelState, decode_dialog_text, entry_ptr, text_buffer_len};
     use super::limit;
+
+    #[test]
+    fn cancel_state_records_cancellation_before_dialog_init() {
+        let state = CancelState::default();
+        assert!(!state.is_cancelled());
+        state.cancel();
+        assert!(state.is_cancelled());
+    }
 
     #[test]
     fn a_press_without_a_window_goes_nowhere() {

@@ -16,6 +16,8 @@
 //!         stick <l|r> <x> <y>     -1 to 1, up positive; held until the
 //!                                 next; 0 0 hands it back to the host
 //!         trigger <l|r> <v>       0 to 1; 0 hands it back to the host
+//!         unplug                  the script's pad is gone from here on, and
+//!                                 its later steps with it
 //! ```
 //!
 //! Buttons: A, B, X, Y, MENU, VIEW, UP, DOWN, LEFT, RIGHT, LEFT_SHOULDER,
@@ -75,6 +77,7 @@ enum What {
     /// Left (0) or right (1), x, y.
     Stick(usize, f32, f32),
     Trigger(usize, f32),
+    Unplug,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,6 +102,7 @@ impl fmt::Display for What {
             What::Up(b) => write!(f, "up {}", button_name(b)),
             What::Stick(s, x, y) => write!(f, "stick {} {x} {y}", side_name(s)),
             What::Trigger(s, v) => write!(f, "trigger {} {v}", side_name(s)),
+            What::Unplug => write!(f, "unplug"),
         }
     }
 }
@@ -176,7 +180,8 @@ fn what(words: &[&str]) -> Result<What, String> {
         ["up", b] => What::Up(button(b)?),
         ["stick", s, x, y] => What::Stick(side(s)?, level(x, -1.0)?, level(y, -1.0)?),
         ["trigger", s, v] => What::Trigger(side(s)?, level(v, 0.0)?),
-        _ => return Err("not a step (press, down, up, stick, trigger)".into()),
+        ["unplug"] => What::Unplug,
+        _ => return Err("not a step (press, down, up, stick, trigger, unplug)".into()),
     })
 }
 
@@ -252,12 +257,17 @@ struct Scripted {
     triggers: [Option<f32>; 2],
     /// Whether the end of the hold has been logged for the `i` steps.
     input_told: bool,
+    /// The script took its pad away ([`What::Unplug`]).
+    unplugged: bool,
 }
 
 impl Scripted {
     /// Brings the script up to now: releases first, so a press made in this
     /// poll is seen down by at least one reading.
     fn advance(&mut self) {
+        if self.unplugged {
+            return;
+        }
         let now = Instant::now();
         let buttons = &mut self.buttons;
         self.releases.retain(|&(at, bit)| {
@@ -322,6 +332,12 @@ impl Scripted {
                 }
                 What::Stick(s, x, y) => self.sticks[s] = (x != 0.0 || y != 0.0).then_some((x, y)),
                 What::Trigger(s, v) => self.triggers[s] = (v != 0.0).then_some(v),
+                What::Unplug => {
+                    tracing::info!(frame, "input script: its pad is unplugged");
+                    self.unplugged = true;
+                    self.pending.clear();
+                    return;
+                }
             }
         }
     }
@@ -351,6 +367,9 @@ impl Source for Scripted {
             return host;
         }
         self.advance();
+        if self.unplugged {
+            return host;
+        }
         Some(self.over(host.unwrap_or_default()))
     }
     fn owners(&self) -> [u64; super::PADS] {
@@ -441,6 +460,7 @@ pub(super) fn wrap(host: Box<dyn Source>) -> Box<dyn Source> {
                 sticks: [None; 2],
                 triggers: [None; 2],
                 input_told: false,
+                unplugged: false,
             })
         }
         Err((line, e)) => {
@@ -478,7 +498,19 @@ mod tests {
             sticks: [None; 2],
             triggers: [None; 2],
             input_told: false,
+            unplugged: false,
         }
+    }
+
+    #[test]
+    fn an_unplugged_pad_is_gone_with_all_the_script_held_and_would_still_do() {
+        let mut s = scripted("0s down A\n0s stick l 0 1\n");
+        assert!(s.pad(0).is_some_and(|p| p.buttons & A != 0));
+        let mut s = scripted("0s down A\n0s unplug\n0s down B\n9999s press X\n");
+        assert!(s.pad(0).is_none());
+        assert!(s.pad(0).is_none(), "and stays so");
+        assert!(s.pending.is_empty());
+        assert!(parse("1s unplug now").is_err());
     }
 
     #[test]

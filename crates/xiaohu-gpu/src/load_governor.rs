@@ -297,6 +297,17 @@ struct State {
     said: Said,
 }
 
+/// The frame as the rule sees it. Nothing where our wait for a minimized window lies in
+/// it (`waited`): the card is at rest then, and what was taken from the picture would come
+/// back in a scene that is too much for it.
+fn look_at(moment: Option<crate::moment::Moment>, target_ms: f32, waited: bool) -> Option<Look> {
+    moment.filter(|m| !waited && m.playing && !m.jumped && m.card_ms > 0.0).map(|m| Look {
+        card_ms: m.card_ms,
+        target_ms,
+        moves: !m.cinematic && !m.zoomed && (m.speed >= MOVES_SPEED || m.turn >= MOVES_TURN),
+    })
+}
+
 /// One frame of the title, behind `crate::moment::sample`, on its thread.
 pub fn frame() {
     let Some(fps) = asked() else { return };
@@ -323,11 +334,7 @@ pub fn frame() {
     let dt = at.duration_since(std::mem::replace(&mut state.last, at)).as_secs_f32().min(0.1);
     let target = target_ms(fps, crate::frame::asked_fps());
     let own_way = crate::guard::own_way_in_tick();
-    let look = crate::moment::now().filter(|m| !own_way && m.playing && !m.jumped && m.card_ms > 0.0).map(|m| Look {
-        card_ms: m.card_ms,
-        target_ms: target,
-        moves: !m.cinematic && !m.zoomed && (m.speed >= MOVES_SPEED || m.turn >= MOVES_TURN),
-    });
+    let look = look_at(crate::moment::now(), target, own_way || crate::minimised::slowed());
     let step = state.governor.step(look, dt);
     let level = state.governor.level;
     if step != 0 {
@@ -454,6 +461,18 @@ mod tests {
         assert!(steps.iter().all(|s| s.1 == -1));
         assert!(steps.windows(2).all(|w| w[1].0 - w[0].0 >= ROOM_SECONDS - 2.0 * DT));
         assert_eq!(g.level, 0);
+    }
+
+    #[test]
+    fn a_minimized_window_leaves_the_level_where_it_is() {
+        let light = crate::moment::Moment { playing: true, card_ms: 9.0, speed: 10.0, ..Default::default() };
+        let mut g = Governor::new();
+        run(&mut g, 30.0, |_| look(30.0, true));
+        let level = g.level;
+        assert!(run(&mut g, 60.0, |_| look_at(Some(light), TARGET, true)).is_empty());
+        assert_eq!(g.level, level);
+        // The same frames in play: there is room.
+        assert!(!run(&mut g, 60.0, |_| look_at(Some(light), TARGET, false)).is_empty());
     }
 
     #[test]

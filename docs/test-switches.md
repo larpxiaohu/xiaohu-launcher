@@ -20,6 +20,10 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   long sessions.
 - `XIAOHU_PRESSURE_STEP_TIME=1`: near textures come back to full detail sooner after a loading screen. 8 GB cards on
   which walls, roads and clothes look blurred for a minute or more after a load.
+- `XIAOHU_CARD_STAGING_32MB=auto`: 128 to 160 MB more of the card for textures; the fps say whether the way over the slot
+  costs more. Cards with 6 or 8 GB, those in a PCIe 3 slot or of a laptop first of all.
+- `XIAOHU_FG_COME_BACK=1`: frame generation goes on longer on a full card, gives its memory back, and comes back by
+  itself. Cards with 6 or 8 GB on which frame generation stops and stays off.
 
 ## Hitches (short freezes) while textures stream in
 - `XIAOHU_LOADED_TEX_AHEAD=1`: textures that finished loading are fully created on the loading thread before the
@@ -30,6 +34,13 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   Anyone with hitches when driving fast, with video memory to spare.
 - `XIAOHU_STREAM_RING_WAIT=1`: the game rests for half a millisecond where it asks again and again whether a read has
   ended. PCs with 4 to 6 cores or a slow drive.
+- `XIAOHU_DSTORAGE_JOIN_PACKED=1`: packed textures that lie close together are read in one piece. The game on a hard
+  disk first of all; SATA SSDs and PCs with few readers, when textures come late on a fast drive.
+- `XIAOHU_MIP_TEX_WAIT=1`: a texture the card has no room for as it is read is asked for again for a third of a
+  second instead of staying coarse. Cards with 6 or 8 GB.
+- `XIAOHU_PRESSURE_NEW_SPELL=1`: near textures come back sooner after the card's memory was short. Cards with 6 or 8 GB.
+- `XIAOHU_DSTORAGE_CACHE_HDD=read` or `=0`: with the cache folder on a hard disk, nothing is written to the cache of
+  unpacked textures while playing, or it is not used at all. Please say which of the two, and none, streams best.
 - `XIAOHU_PAGER_WARM_SMALL=1`: keeps up to 128 MB of memory ready for the streaming world. PCs with 16 GB of RAM.
 - `XIAOHU_TRIM_BUDGET_ON_DEMAND=1`: skips a video-memory query while trimming textures when nothing needs trimming.
   Anyone with small regular hitches; very small CPU saving otherwise.
@@ -104,11 +115,14 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
 - `XIAOHU_THIN_LISTS`: the title's command lists are recorded on threads of ours and replayed in order. Off by default
   at every processor count: in the city (10-11k draws a frame) our threads fall behind (a bench of an on-from-12-processors
   default: +10.9 % fps but six hitch windows against one). `=1` turns it on. The log's start line says which and why.
-- `XIAOHU_THIN_LISTS=lighting` (test, not measured yet): only the lists of the lighting, which the frame waits for,
-  with 5 threads from 16 processors on and 2 below. The log line `deferred lists` must show `recordings` above 0.
-- `XIAOHU_THIN_SELF=1` (test, default off; only with the above on): while our threads are behind, the game's own
-  recording thread translates its list itself, as without the switch. Meant for PCs with few processors.
-- `XIAOHU_THIN_BIND=1` (test, default off): apply frame-thread placement and request above-normal Windows
-  priority for thin translators. Placement follows the configured frame-core policy.
+- `XIAOHU_THIN_LISTS=lighting` (test): only the lists of the lighting, which the frame waits for, with 5 threads
+  from 16 processors on, 3 from 12, else 1. The log line `deferred lists` must show `recordings` above 0.
+- `XIAOHU_THIN_SELF` (test; only with the above on): while our threads are behind, the game's own recording thread
+  translates its list itself, as without the switch. Unset: on with `lighting` below 12 processors.
+- `XIAOHU_THIN_BIND` (test): apply frame-thread placement and request above-normal Windows priority for thin
+  translators. Placement follows the configured frame-core policy. Unset: on with `lighting`.
+- `XIAOHU_THIN_CHECK=1` (test, default off): counts what a late translation could have read too late. The line
+  `deferred lists check` must say `stale=0` at the end of the run; it names what it does not look at. With `XIAOHU_TEST_THIN_STALL_MS=4` in the process
+  environment our threads begin late on purpose.
 - `XIAOHU_THIN_LOAD=1` (test, default off): prefer half the pool (rounded up) for isolated lists. Reserve
   workers take queued recordings when those outnumber the sleeping regular workers. All workers start with the pool.

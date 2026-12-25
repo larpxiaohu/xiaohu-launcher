@@ -965,6 +965,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("byteviews.rs", include_str!("../byteviews.rs")),
     ("descriptor.rs", include_str!("../descriptor.rs")),
     ("descriptor/host.rs", include_str!("../descriptor/host.rs")),
+    ("descriptor/host/poolslots.rs", include_str!("../descriptor/host/poolslots.rs")),
     ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
     ("draw.rs", include_str!("../draw.rs")),
@@ -1053,6 +1054,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("byteviews.rs", "views made at bind time"),
     ("descriptor.rs", "descriptor heaps at run time; the view heap limit is keyed by value (settings_digest)"),
     ("descriptor/host.rs", "heap regions at run time; `probe_view_limit` is keyed by value (settings_digest)"),
+    ("descriptor/host/poolslots.rs", "which slots show a pool, kept at run time"),
     ("descriptor/host/stripes.rs", "heap striping at run time"),
     ("descriptor/stage.rs", "stage tables filled at bind time"),
     ("draw.rs", "draw recording; quad/rect variants are chosen by keyed state"),
@@ -1234,6 +1236,8 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_REPLACE_AMD_SET",
     "XIAOHU_INTEL_RAY_BINS",
     "VICTORY_INTEL_RAY_BINS",
+    "XIAOHU_AMD_WHOLE_TILES",
+    "VICTORY_AMD_WHOLE_TILES",
     "XIAOHU_DEPTH_ONLY_PIXELS",
     "VICTORY_DEPTH_ONLY_PIXELS",
     "XIAOHU_ROOT_CONSTANTS_FIRST",
@@ -1244,6 +1248,8 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_MESH_CONSERVATIVE",
     "XIAOHU_INTEL_SHARED_ROOTS",
     "VICTORY_INTEL_SHARED_ROOTS",
+    "XIAOHU_STATIC_SCRATCH_SRV",
+    "VICTORY_STATIC_SCRATCH_SRV",
 ];
 
 /// AMD root-signature layout switches (`pipeline/host.rs`: `constants_first`,
@@ -1270,6 +1276,14 @@ pub(super) fn affects_warm_manifest(name: &str) -> bool {
         || WARM_MANIFEST_ENV_VARS.contains(&key.as_str())
 }
 
+/// `XIAOHU_STATIC_SCRATCH_SRV` is in every root signature with a scratch table, so in the names
+/// of its pipelines. Mixed in only where it is on: the fingerprint without it stays as it was.
+fn mix_static_scratch(h: &mut blake3::Hasher, on: bool) {
+    if on {
+        h.update(b"static_scratch_srv=1");
+    }
+}
+
 pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     // Initialize the host device first so vendor/capability flags and
     // evaluated descriptor tables (`depth16_as_32`, `target_format`,
@@ -1294,6 +1308,7 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     if crate::depth_pixel::on() {
         h.update(b"depth_only_pixels=1");
     }
+    mix_static_scratch(&mut h, super::host::static_scratch_srv());
     h.update(&xiaohu_shader::emit::wave_lane_count_min().to_le_bytes());
     let pix = crate::pix::capturing()
         || WINDOWS_IDENTITY
@@ -1556,6 +1571,22 @@ impl Drop for Call {
             slot.state.store(CALL_IDLE, Release);
         });
     }
+}
+
+/// The thread `owner` is parked for good inside the driver's compiler
+/// (`make::amd_guard`): none of its guards ever drops, so what they stand for ends
+/// here. Whoever waits for its creation is refused ([`abandon_flights_of`]), and it is
+/// not taken for one still running, by `pipeline::is_busy`, the progress line or a
+/// crash record.
+pub(super) fn thread_parked(owner: u32) {
+    abandon_flights_of(owner);
+    for slot in CALL_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if slot.thread.load(Relaxed) == owner {
+            slot.state.store(CALL_IDLE, Release);
+        }
+    }
+    xiaohu_core::pipeline_in_flight::IN_FLIGHT.clear_owner(owner);
+    xiaohu_core::host_call::HOST_CALLS.clear_thread(owner);
 }
 
 /// For the report when the host device is removed: the pipeline creations
@@ -2560,7 +2591,8 @@ pub(crate) fn is_warming() -> bool {
 
 /// Runs `make` under an explicit warming / blob-only mode and reports whether
 /// `pipeline_inner` passed the pipeline over on disk, aborted on a blob-only
-/// miss without compiling, or loaded it from a cached blob.
+/// miss without compiling, or loaded it from a cached blob. The mode ends with `make`
+/// also when that panics: a worker outlives it (`make::catch_make`).
 pub(crate) fn run_with_mode<T>(
     warming: bool,
     skip_compute: bool,
@@ -2568,7 +2600,13 @@ pub(crate) fn run_with_mode<T>(
     quiet_pass: bool,
     make: impl FnOnce() -> T,
 ) -> (T, BlobMakeOutcome) {
-    let prev = WARMING.replace(WarmMode {
+    struct Back(WarmMode);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            WARMING.set(self.0);
+        }
+    }
+    let _back = Back(WARMING.replace(WarmMode {
         active: warming,
         skip_compute,
         passed: false,
@@ -2576,9 +2614,9 @@ pub(crate) fn run_with_mode<T>(
         quiet_pass,
         blob_missed: false,
         from_blob: false,
-    });
+    }));
     let made = make();
-    let done = WARMING.replace(prev);
+    let done = WARMING.get();
     (
         made,
         BlobMakeOutcome {
@@ -3084,6 +3122,23 @@ fn pipeline_inner<T>(
     persist: impl FnOnce(&T, [u8; 16], bool),
 ) -> windows::core::Result<T> {
     pipeline_inner_with_ir(key_opt, kind, 0, read_entry, create, persist)
+}
+
+/// For tests: makes a graphics pipeline whose entry is damaged. `compiled` counts the
+/// times the compiler would be called.
+#[cfg(test)]
+pub(super) fn make_of_damaged(compiled: &std::cell::Cell<u32>) {
+    let _ = pipeline_inner(
+        None,
+        "graphics",
+        || Found::Damaged,
+        |blob| {
+            assert!(blob.is_none(), "a damaged blob is not given to the driver");
+            compiled.set(compiled.get() + 1);
+            Ok(())
+        },
+        |_, _, _| (),
+    );
 }
 
 fn pipeline_inner_with_ir<T>(
@@ -4582,6 +4637,32 @@ pub(super) mod tests {
         }
     }
 
+    /// The switch changes the names of nearly all pipelines: a list of ready ones made without
+    /// it must not pass for one made with it.
+    #[test]
+    fn the_static_scratch_switch_is_part_of_the_warm_manifest() {
+        for key in ["XIAOHU_STATIC_SCRATCH_SRV", "VICTORY_STATIC_SCRATCH_SRV"] {
+            assert!(affects_warm_manifest(key), "{key}");
+        }
+        let with = |on: Option<bool>| {
+            let mut h = blake3::Hasher::new();
+            h.update(b"what else there is");
+            if let Some(on) = on {
+                mix_static_scratch(&mut h, on);
+            }
+            *h.finalize().as_bytes()
+        };
+        assert_eq!(with(Some(false)), with(None), "off, the fingerprint stays as it was");
+        assert_ne!(with(Some(true)), with(None));
+        let src = include_str!("blobs.rs");
+        let fp_body = src
+            .split_once("fn warm_map_fingerprint()")
+            .and_then(|(_, rest)| rest.split_once("static WARM_MAP"))
+            .map(|(body, _)| body)
+            .expect("warm_map_fingerprint body");
+        assert!(fp_body.contains("mix_static_scratch(&mut h, super::host::static_scratch_srv())"));
+    }
+
     #[test]
     fn retired_float_switches_preserve_the_warm_manifest() {
         for key in [
@@ -5101,6 +5182,47 @@ pub(super) mod tests {
         assert!(std::fs::metadata(&old_path).unwrap().modified().unwrap() > old_before);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panic_ends_the_blob_only_mode() {
+        let caught = std::panic::catch_unwind(|| {
+            run_with_mode(true, true, true, true, || -> u32 { panic!("a translation that fails (test)") })
+        });
+        assert!(caught.is_err());
+        assert!(!is_warming());
+        // The next pipeline of this thread is compiled, not refused for its missing blob.
+        let made = pipeline_inner(Some(key_for(0x5503)), "compute", || Found::Absent, |_| Ok(7u32), |_, _, _| {});
+        assert_eq!(made.unwrap(), 7);
+    }
+
+    #[test]
+    fn a_parked_worker_leaves_nothing_running() {
+        use xiaohu_core::host_call::{HOST_CALLS, HostCall};
+        use xiaohu_core::pipeline_in_flight::{IN_FLIGHT, Kind};
+        let (said, parked) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let me = crate::host::thread_id();
+            // Never dropped, as those of a thread parked in the driver.
+            std::mem::forget(xiaohu_core::host_call::enter(HostCall::CreatePipelineState));
+            std::mem::forget(IN_FLIGHT.enter(me, Kind::Pipeline, &[], 1));
+            std::mem::forget(call(CALL_MAKE, &key_for(0x5504)));
+            said.send(me).unwrap();
+            let _ = gone.recv();
+        });
+        let owner = parked.recv().unwrap();
+        let shown = || {
+            let mut n = 0;
+            IN_FLIGHT.for_each_active(|e| n += usize::from(e.thread_id == owner));
+            n += HOST_CALLS.snapshot(None).iter().filter(|c| c.0 == owner).count();
+            n + usize::from(removal_note().contains(&format!("on thread {owner}")))
+        };
+        assert_eq!(shown(), 3);
+        thread_parked(owner);
+        assert_eq!(shown(), 0);
+        drop(go);
+        worker.join().unwrap();
     }
 
     #[test]

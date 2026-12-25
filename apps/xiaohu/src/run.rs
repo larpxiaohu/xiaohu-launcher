@@ -625,6 +625,8 @@ pub fn run(
         layer_value("load_tip")
     };
     crate::script_natives::install(&hash, image.base(), ini_load_tip.as_deref());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::test_drive::install(&hash, image.base()) };
     crate::hooks::render_phases_create(&hash, image.base());
     xiaohu_gpu::pipeline::start_listed_early();
     let _tick_ready = crate::hooks::reflex(&hash, image.base());
@@ -712,6 +714,8 @@ pub fn run(
         // SAFETY: this is the image loaded from the plan's input, before title execution.
         unsafe { plan.install(&image) };
     }
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
     // Opt-in NVIDIA Reflex Frame Warp startup switch (default off; XIAOHU_FRAME_WARP / VICTORY_FRAME_WARP).
     let _ = xiaohu_gpu::framewarp::init();
@@ -916,9 +920,7 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
 /// `VICTORY_PAUSE_SETTINGS=0`) leaves the title's pause menu and its script-event
 /// dispatcher untouched.
 fn pause_settings_wanted() -> bool {
-    let off = std::env::var("XIAOHU_PAUSE_SETTINGS")
-        .or_else(|_| std::env::var("VICTORY_PAUSE_SETTINGS"))
-        .is_ok_and(|v| v.trim() == "0");
+    let off = xiaohu_core::switch::asked_either("XIAOHU_PAUSE_SETTINGS", "VICTORY_PAUSE_SETTINGS") == Some(false);
     if off {
         tracing::info!("XIAOHU_PAUSE_SETTINGS=0: no settings row in the pause menu");
     }
@@ -1715,10 +1717,7 @@ impl Drop for QuietTitleWatchdog {
 }
 
 fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWatchdog> {
-    if !std::env::var("XIAOHU_TITLE_WATCHDOG")
-        .or_else(|_| std::env::var("VICTORY_TITLE_WATCHDOG"))
-        .is_ok_and(|v| v.trim() == "0")
-    {
+    if xiaohu_core::switch::asked_either("XIAOHU_TITLE_WATCHDOG", "VICTORY_TITLE_WATCHDOG") != Some(false) {
         return None;
     }
     let Some(flag) = xiaohu_loader::watchdog_quit_flag(base, hash) else {
@@ -2129,7 +2128,7 @@ fn parse_auto_save_backup_name(name: &str) -> Option<(&str, &str, u32)> {
         return None;
     }
     let date = &rest[0..8];
-    let time = &rest[9..15];
+    let time = rest.get(9..15)?;
     if !date.bytes().all(|b| b.is_ascii_digit()) || !time.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -2971,6 +2970,7 @@ mod save_backup_tests {
             "saves-manual",
             "saves-20261212",
             "saves-20261212-12000",
+            "saves-20261225-12345é",
             "saves-20261212-120000-0",
             "saves-20261212-120000-01",
             "saves-20261212-120000-keep",
@@ -3002,15 +3002,17 @@ mod save_backup_tests {
             None
         );
 
-        // Populate saves + storage, a manual zip, and user-named folders that
-        // sort before our timestamps and must NEVER be pruned.
+        // User-named folders must be kept wherever they sort.
         std::fs::create_dir_all(data.join("saves").join("slot0")).unwrap();
         std::fs::write(data.join("saves").join("slot0").join("data.bin"), b"save-bytes").unwrap();
         std::fs::create_dir_all(data.join("storage")).unwrap();
         std::fs::write(data.join("storage").join("state.bin"), b"storage-bytes").unwrap();
         std::fs::create_dir_all(&backups).unwrap();
         std::fs::write(backups.join("saves-backup-manual.zip"), b"zip").unwrap();
-        for user_dir in ["saves-000-favorite", "saves-100pct", "saves-20261212-120000-keep", "my-saves"] {
+        for user_dir in [
+            "saves-000-favorite", "saves-100pct", "saves-20261212-120000-keep",
+            "saves-20261225-12345é", "my-saves",
+        ] {
             std::fs::create_dir_all(backups.join(user_dir)).unwrap();
             std::fs::write(backups.join(user_dir).join("keep.txt"), b"user").unwrap();
         }
@@ -3049,6 +3051,7 @@ mod save_backup_tests {
                 "saves-20261212-120004",
                 "saves-20261212-120005",
                 "saves-20261212-120006",
+                "saves-20261225-12345é",
             ]
         );
         assert!(backups.join("saves-backup-manual.zip").is_file());

@@ -862,6 +862,75 @@ mod tests {
         assert!(checked_gfx + checked_cs > 0);
     }
 
+    /// The shipped list itself: every recipe has one key, whatever the card makes of 16-bit depth.
+    /// Before, the key held the format the card is given, and on a card that makes such depth 32
+    /// bits wide 1,662 of the 6,785 common pipelines had a name no list knows.
+    #[test]
+    fn the_shipped_common_list_finds_its_16_bit_depth_pipelines_on_every_card() {
+        use super::super::make::Described;
+
+        let common: HashSet<&str> = include_str!("../../../../shaders/common-pipelines.txt")
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.len() == 32 && l.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        let table = decode_recipes(BUILTIN_ARCHIVE_RECIPES, "builtin").expect("the shipped recipes");
+        let texts: Vec<[Described; 3]> = table
+            .states
+            .iter()
+            .map(|raw| {
+                let mut kept = created::decode_graphics_state(raw);
+                kept.make_depth16(false);
+                assert_eq!(kept.key_str(), kept.describe_str());
+                assert_eq!(kept.earlier_key_str(), None);
+                let mut wide = created::decode_graphics_state(raw);
+                wide.make_depth16(true);
+                [kept.key_str(), wide.key_str(), wide.describe_str()].map(|t| Described::new(t.to_owned()))
+            })
+            .collect();
+
+        let (mut found, mut lost_before) = (HashSet::new(), HashSet::new());
+        for (idx, recipe) in table.recipes.iter().enumerate() {
+            let Some(state) = recipe.state_idx else { continue };
+            let item = table.listed(idx).expect("valid listed item");
+            let [kept, wide, given] = &texts[state as usize];
+            let key = item.key_with(Ok(kept));
+            assert_eq!(item.key_with(Ok(wide)), key, "recipe {idx}");
+            if common.contains(key.as_str()) {
+                if item.key_with(Ok(given)) != key {
+                    lost_before.insert(key.clone());
+                }
+                found.insert(key);
+            }
+        }
+        assert!(found.len() > 5_000, "{} of {} common keys", found.len(), common.len());
+        assert!(lost_before.len() > 1_500, "{} with 16-bit depth", lost_before.len());
+    }
+
+    /// The lists a card of that kind wrote itself before hold the other key.
+    #[test]
+    fn a_recipe_with_16_bit_depth_still_answers_to_its_earlier_key() {
+        let table = decode_recipes(BUILTIN_ARCHIVE_RECIPES, "builtin").expect("the shipped recipes");
+        let (item, raw) = (0..table.recipes.len())
+            .find_map(|idx| {
+                let raw = &table.states[table.recipes[idx].state_idx? as usize];
+                let mut g = created::decode_graphics_state(raw);
+                g.make_depth16(true);
+                g.earlier_key_str()?;
+                Some((table.listed(idx)?, raw))
+            })
+            .expect("a recipe with 16-bit depth");
+        let mut kept = created::decode_graphics_state(raw);
+        kept.make_depth16(false);
+        let mut wide = created::decode_graphics_state(raw);
+        wide.make_depth16(true);
+        assert_eq!(item.earlier_key(Some(&kept)), None);
+        assert_eq!(item.earlier_key(None), None);
+        let earlier = item.earlier_key(Some(&wide)).expect("another key before");
+        assert_eq!(earlier, item.key_with(Err(wide.describe_str())));
+        assert_ne!(earlier, item.key_with(Err(kept.key_str())));
+    }
+
     #[test]
     fn export_archive_recipes_matches_created_pipeline_keys_exactly() {
         let dir = std::env::temp_dir().join(format!(

@@ -18,7 +18,7 @@
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -48,6 +48,40 @@ const TABLES: u32 = 96;
 pub(crate) fn tables_for(outputs: usize, bare: bool) -> u32 {
     let generated = (outputs as u32).min(MOST);
     if bare { generated + outputs as u32 } else { generated }
+}
+
+/// Whether the title's picture without its interface (`crate::hudless`) is wanted
+/// for MVFG. The finer form ([`fine_asked`]) reads it. The plain one is given the
+/// title's own picture by [`crate::dlssfg`], and a copy of the whole picture each
+/// frame, with up to four textures of its size, is made for nobody: with
+/// `XIAOHU_MVFG_HUDLESS=0` it is not. No run has shown that yet, so by default it
+/// is, as before. The capture, the barriers and the memory follow what is said
+/// here. It is asked before every draw, so what is asked while the title runs
+/// counts too.
+pub(crate) fn reads_bare() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    bare_by(fine_asked(), || {
+        crate::perf_flags::env_bool_with_alias(
+            &ON,
+            "XIAOHU_MVFG_HUDLESS",
+            "VICTORY_MVFG_HUDLESS",
+            "MVFG: the title's picture without its interface is made, though only the finer form reads it",
+        )
+    })
+}
+
+/// [`reads_bare`] by the form asked for and the switch: never the finer form without it.
+fn bare_by(fine: bool, switch: impl FnOnce() -> bool) -> bool {
+    fine || switch()
+}
+
+#[cfg(test)]
+#[test]
+fn the_finer_form_always_has_the_picture_it_reads() {
+    assert!(bare_by(true, || false));
+    assert!(bare_by(true, || true));
+    assert!(bare_by(false, || true), "the plain form, as 3.6 has it");
+    assert!(!bare_by(false, || false), "nobody reads it");
 }
 
 /// What one presented frame generates with, by the tables free in the ring:
@@ -250,6 +284,35 @@ const UP: usize = 5;
 const RESOLVE: usize = 6;
 const SCALE_DEPTH: usize = 7;
 const PASSES: usize = 8;
+/// In place of three of [`DOWN`], and of [`UP`] and [`RESOLVE`] ([`Fewer`]).
+const DOWN3: usize = 8;
+const RESOLVE_FILL: usize = 9;
+
+/// The levels one dispatch of [`DOWN3`] writes.
+const DOWN_STEP: usize = 3;
+const _: () = assert!(LEVELS.is_multiple_of(DOWN_STEP));
+
+/// The passes of one generated frame in order, each with its level: 16, or 6
+/// with [`Fewer`].
+fn frame_passes(fewer: bool) -> impl Iterator<Item = (usize, usize)> {
+    let first = [(CLEAR, 0), (KEYS, 0), (SCATTER, 0)];
+    let step = if fewer { DOWN_STEP } else { 1 };
+    let down = (0..LEVELS).step_by(step).map(move |l| (if fewer { DOWN3 } else { DOWN }, l));
+    let up = (0..if fewer { 0 } else { LEVELS }).rev().map(|l| (UP, l));
+    first.into_iter().chain(down).chain(up).chain([(if fewer { RESOLVE_FILL } else { RESOLVE }, 0)])
+}
+
+/// The threads of a pass: one to each cell of the coarsest level it writes,
+/// or to each pixel.
+fn threads_of(pass: usize, level: usize, render: [u32; 2], picture: [u32; 2]) -> [u32; 2] {
+    match pass {
+        DOWN => level_size(render, level + 1),
+        DOWN3 => level_size(render, level + DOWN_STEP),
+        UP => level_size(render, level),
+        RESOLVE | RESOLVE_FILL => picture,
+        _ => render,
+    }
+}
 
 // DISPLAY_RESOLUTION_MV changes only the motion grid. MVFG loads depth and motion at the same
 // integer coordinates, so map depth to that grid once, before both generation and the history copy.
@@ -480,22 +543,81 @@ pub(crate) fn fine_ready() -> bool {
     if !fine_asked() {
         return false;
     }
-    if let Some(made) = FINE.get() {
+    static ONCE: Once = Once::new();
+    made_or_begun(&FINE, &ONCE, "xiaohu-mvfg-fine", Fine::new)
+}
+
+/// Whether `slot` is made. Where nothing has begun to, `make` does on a thread
+/// `name`, once, and until then this is false. (Asked for at the start, it is
+/// made with the plain form.)
+fn made_or_begun<T: Send + Sync>(
+    slot: &'static OnceLock<Option<T>>,
+    once: &Once,
+    name: &'static str,
+    make: fn(&ID3D12Device, &ID3D12RootSignature) -> Option<T>,
+) -> bool {
+    if let Some(made) = slot.get() {
         return made.is_some();
     }
-    // (Asked for at the start, it is made with the plain form.)
     let Some(Ok(_)) = SHARED.get() else { return false };
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let spawned = std::thread::Builder::new().name("xiaohu-mvfg-fine".into()).spawn(|| {
+    once.call_once(|| {
+        let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
             let (Some(host), Some(Ok(shared))) = (crate::host::host(), SHARED.get()) else { return };
-            FINE.get_or_init(|| Fine::new(&host.device, &shared.root));
+            slot.get_or_init(|| make(&host.device, &shared.root));
         });
         if let Err(error) = spawned {
-            tracing::warn!(%error, "MVFG frame generation: no thread to make the finer form; the plain one stays");
+            tracing::warn!(%error, "MVFG frame generation: no thread {name}; its passes stay as they are");
         }
     });
     false
+}
+
+/// A generated frame in 6 passes instead of 16, the same picture
+/// (`mvfg.hlsl`, passes 8 and 9): three levels of the pyramid are built in one
+/// dispatch, and the resolve looks a hole's motion up in the levels, so the
+/// six passes that carried it down are not needed.
+struct Fewer {
+    down: ID3D12PipelineState,
+    /// Of the plain form and of the finer one ([`Fine`]).
+    resolve: [ID3D12PipelineState; 2],
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Fewer {}
+// SAFETY: as above.
+unsafe impl Sync for Fewer {}
+
+/// As [`FINE`].
+static FEWER: OnceLock<Option<Fewer>> = OnceLock::new();
+static ASKED_FEWER: AtomicU8 = AtomicU8::new(AUTO);
+
+/// 6 passes or 16, from the next frame on that finds them made
+/// (`crate::frameplan`).
+pub(crate) fn ask_fewer(on: bool) {
+    ASKED_FEWER.store(u8::from(on), Relaxed);
+}
+
+/// `XIAOHU_MVFG_FEWER_PASSES=1` (or `VICTORY_MVFG_FEWER_PASSES=1`; off by
+/// default until a run shows what it saves), unless asked otherwise since.
+fn fewer_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    chosen(ASKED_FEWER.load(Relaxed), || {
+        crate::perf_flags::env_bool_default_off_with_alias(
+            &ON,
+            "XIAOHU_MVFG_FEWER_PASSES",
+            "VICTORY_MVFG_FEWER_PASSES",
+            "MVFG makes a generated frame in 6 passes instead of 16",
+        )
+    })
+}
+
+/// The passes of [`Fewer`] for the next frame, if they are asked for and made.
+fn fewer_ready() -> Option<&'static Fewer> {
+    static ONCE: Once = Once::new();
+    if !fewer_asked() || !made_or_begun(&FEWER, &ONCE, "xiaohu-mvfg-fewer", Fewer::new) {
+        return None;
+    }
+    FEWER.get().and_then(Option::as_ref)
 }
 
 /// The root signatures, the pipelines and the heap, made once for the run.
@@ -589,6 +711,30 @@ impl Fine {
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: the finer form is made (XIAOHU_MVFG_FINE)");
         Some(Fine(passes))
+    }
+}
+
+impl Fewer {
+    /// None, said in the log, if a pass cannot be made: the 16 stay.
+    fn new(device: &ID3D12Device, root: &ID3D12RootSignature) -> Option<Fewer> {
+        let started = std::time::Instant::now();
+        let pass = |pass, fine| make_pass(device, root, &source_of(pass, false, fine), pass);
+        let made = pass(DOWN3, false).and_then(|down| {
+            Ok(Fewer { down, resolve: [pass(RESOLVE_FILL, false)?, pass(RESOLVE_FILL, true)?] })
+        });
+        match made {
+            Ok(made) => {
+                tracing::info!(
+                    ms = started.elapsed().as_millis() as u64,
+                    "MVFG frame generation: 6 passes a generated frame are made (XIAOHU_MVFG_FEWER_PASSES)"
+                );
+                Some(made)
+            }
+            Err(why) => {
+                tracing::warn!("MVFG frame generation: 16 passes a generated frame stay, {why}");
+                None
+            }
+        }
     }
 }
 
@@ -715,6 +861,9 @@ impl Shared {
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
         if fine_asked() {
             FINE.get_or_init(|| Fine::new(device, &root));
+        }
+        if fewer_asked() {
+            FEWER.get_or_init(|| Fewer::new(device, &root));
         }
         // SAFETY: plain queries of a live heap and device.
         unsafe {
@@ -1286,6 +1435,7 @@ impl Context {
         };
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let fine = if f.fine { FINE.get().and_then(Option::as_ref) } else { None };
+        let fewer = fewer_ready();
         // Only the finer form puts the interface back.
         let bare = f.with_interface.is_some();
         if bare && fine.is_none() {
@@ -1420,8 +1570,12 @@ impl Context {
             let mut last_table = None;
             let mut dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
                 if !reuse_bindings || last_pass != Some(pass) {
-                    let finer = fine.and_then(|fine| fine.0[pass].as_ref());
-                    list.SetPipelineState(finer.unwrap_or(&shared.pipelines[pass]));
+                    let pipeline = match (pass, fewer) {
+                        (DOWN3, Some(fewer)) => &fewer.down,
+                        (RESOLVE_FILL, Some(fewer)) => &fewer.resolve[usize::from(fine.is_some())],
+                        _ => fine.and_then(|fine| fine.0[pass].as_ref()).unwrap_or(&shared.pipelines[pass]),
+                    };
+                    list.SetPipelineState(pipeline);
                     last_pass = Some(pass);
                 }
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
@@ -1457,21 +1611,14 @@ impl Context {
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
-                if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
-                        c.level = l as u32;
-                        dispatch(DOWN, table, &c, level_size(f.render, l + 1));
-                    }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, level_size(f.render, l));
-                    }
-                    c.level = 0;
+                if show_b {
+                    dispatch(RESOLVE, table, &c, f.size);
+                    continue;
                 }
-                dispatch(RESOLVE, table, &c, f.size);
+                for (pass, level) in frame_passes(fewer.is_some()) {
+                    c.level = level as u32;
+                    dispatch(pass, table, &c, threads_of(pass, level, f.render, f.size));
+                }
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource, region: Option<D3D12_BOX>| {
@@ -1550,6 +1697,72 @@ mod tests {
                 }
             }
         }
+        // Those of the six.
+        assert!(!compile(DOWN3, false, false).is_empty());
+        for fine in [false, true] {
+            assert_ne!(compile(RESOLVE_FILL, false, fine), compile(RESOLVE, false, fine), "it reads the levels, fine {fine}");
+        }
+    }
+
+    #[test]
+    fn six_passes_do_the_work_of_the_sixteen() {
+        let old: Vec<_> = frame_passes(false).collect();
+        assert_eq!(old.len(), 16);
+        assert_eq!(old[..3], [(CLEAR, 0), (KEYS, 0), (SCATTER, 0)]);
+        assert_eq!(old[3..9], [0, 1, 2, 3, 4, 5].map(|l| (DOWN, l)));
+        assert_eq!(old[9..15], [5, 4, 3, 2, 1, 0].map(|l| (UP, l)));
+        assert_eq!(old[15], (RESOLVE, 0));
+        let new: Vec<_> = frame_passes(true).collect();
+        assert_eq!(new, [(CLEAR, 0), (KEYS, 0), (SCATTER, 0), (DOWN3, 0), (DOWN3, 3), (RESOLVE_FILL, 0)]);
+    }
+
+    /// A thread of the pass writes the 4x4, 2x2 and 1 cells above its place: with every size's rounding,
+    /// the threads reach each cell the sixteen passes write.
+    #[test]
+    fn three_levels_at_once_reach_every_cell() {
+        for render in [[1120, 624], [1083, 601], [1, 1], [65, 9], [1920, 1080]] {
+            for (pass, level) in frame_passes(true).filter(|&(pass, _)| pass == DOWN3) {
+                let threads = threads_of(pass, level, render, [0, 0]);
+                for step in 1..=DOWN_STEP {
+                    let cells = level_size(render, level + step);
+                    assert_eq!(cells, threads_of(DOWN, level + step - 1, render, [0, 0]));
+                    let shift = DOWN_STEP - step;
+                    assert_eq!(cells.map(|n| ((n - 1) >> shift) + 1), threads, "{render:?}, level {}", level + step);
+                }
+            }
+        }
+        assert_eq!(threads_of(RESOLVE_FILL, 0, [1120, 624], [1920, 1080]), [1920, 1080]);
+        assert_eq!(threads_of(KEYS, 0, [1120, 624], [1920, 1080]), [1120, 624]);
+    }
+
+    /// The level a hole's motion comes from: carried down level by level, or looked up in the finest that has any.
+    #[test]
+    fn a_holes_motion_is_the_one_carried_down() {
+        let render = [83, 41];
+        // Which cells have motion of their own, thinner on finer levels; none at all in some places.
+        let own = |l: usize, [x, y]: [u32; 2]| (x * 7 + y * 13 + l as u32 * 5).is_multiple_of(17 - 2 * l as u32);
+        let mut carried: Vec<Vec<Option<usize>>> = Vec::new();
+        for l in (0..=LEVELS).rev() {
+            let [w, h] = level_size(render, l);
+            let coarser = level_size(render, l + 1);
+            let row = |y| (0..w).map(move |x| (x, y));
+            let cells = (0..h).flat_map(row).map(|(x, y)| {
+                let from = || carried.last().and_then(|above| above[((y / 2) * coarser[0] + x / 2) as usize]);
+                if own(l, [x, y]) { Some(l) } else { from() }
+            });
+            let cells = cells.collect();
+            carried.push(cells);
+        }
+        let filled = carried.last().unwrap();
+        let mut holes = 0;
+        for y in 0..render[1] {
+            for x in 0..render[0] {
+                let looked_up = (0..=LEVELS).find(|&l| own(l, [x >> l, y >> l]));
+                assert_eq!(looked_up, filled[(y * render[0] + x) as usize], "{x}, {y}");
+                holes += usize::from(looked_up != Some(0));
+            }
+        }
+        assert!(holes > 1000);
     }
 
     #[test]

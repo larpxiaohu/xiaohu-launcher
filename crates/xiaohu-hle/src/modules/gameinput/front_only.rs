@@ -29,12 +29,6 @@ pub(super) fn on() -> bool {
     })
 }
 
-/// Whether the pads rest now: what is pressed on them is then no use of them
-/// either, not for the button prompts, the mouse or the vibration.
-pub(super) fn away() -> bool {
-    on() && !super::host::focused()
-}
-
 /// A trigger let go: below this.
 const TRIGGER_REST: f32 = 0.25;
 
@@ -53,31 +47,40 @@ struct Held {
 impl FrontOnly {
     /// One poll's pads, with the title's window in `front` or not.
     pub(super) fn poll(&mut self, pads: &mut [Option<PadState>; PADS], front: bool) {
-        for (held, pad) in self.0.iter_mut().zip(pads) {
-            let Some(pad) = pad else {
-                *held = Held::default();
-                continue;
-            };
-            if !front {
-                *held = Held {
-                    buttons: pad.buttons,
-                    triggers: [pad.left_trigger, pad.right_trigger]
-                        .map(|pull| pull >= TRIGGER_REST),
-                };
-                *pad = PadState::default();
-                continue;
+        for (slot, pad) in pads.iter_mut().enumerate() {
+            match pad {
+                Some(pad) => self.one(slot, pad, front),
+                None => self.gone(slot),
             }
-            held.buttons &= pad.buttons;
-            pad.buttons &= !held.buttons;
-            for (held, pull) in held
-                .triggers
-                .iter_mut()
-                .zip([&mut pad.left_trigger, &mut pad.right_trigger])
-            {
-                *held &= *pull >= TRIGGER_REST;
-                if *held {
-                    *pull = 0.0;
-                }
+        }
+    }
+
+    /// `slot` is empty.
+    pub(super) fn gone(&mut self, slot: usize) {
+        self.0[slot] = Held::default();
+    }
+
+    /// [`Self::poll`] for the pad in `slot`.
+    pub(super) fn one(&mut self, slot: usize, pad: &mut PadState, front: bool) {
+        let held = &mut self.0[slot];
+        if !front {
+            *held = Held {
+                buttons: pad.buttons,
+                triggers: [pad.left_trigger, pad.right_trigger].map(|pull| pull >= TRIGGER_REST),
+            };
+            *pad = PadState::default();
+            return;
+        }
+        held.buttons &= pad.buttons;
+        pad.buttons &= !held.buttons;
+        for (held, pull) in held
+            .triggers
+            .iter_mut()
+            .zip([&mut pad.left_trigger, &mut pad.right_trigger])
+        {
+            *held &= *pull >= TRIGGER_REST;
+            if *held {
+                *pull = 0.0;
             }
         }
     }

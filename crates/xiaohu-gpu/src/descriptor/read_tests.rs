@@ -100,6 +100,34 @@ fn desc_read_yield_bounds_yields_to_four_within_spin_budget() {
     });
 }
 
+/// Runs `read` on a thread that stops at every copy it takes of a record, before
+/// it knows whether the copy stands; `look` runs meanwhile, until it says `false`.
+pub(super) fn watched_read<T: Send>(read: impl FnOnce() -> T + Send, mut look: impl FnMut() -> bool) -> T {
+    std::thread::scope(|scope| {
+        let (steps, events) = channel();
+        let reader = scope.spawn(move || {
+            STEPS.set(Some(steps));
+            let got = read();
+            // Ends the loop below.
+            STEPS.set(None);
+            got
+        });
+        let last = {
+            // (Gone behind this block: the reader stops at nothing more.)
+            let events = events;
+            loop {
+                match events.recv_timeout(Duration::from_secs(10)) {
+                    Ok((Step::Copied, resume)) if !look() => break Some(resume),
+                    Ok((_, resume)) => drop(resume),
+                    Err(_) => break None,
+                }
+            }
+        };
+        drop(last);
+        reader.join().expect("reader completed")
+    })
+}
+
 /// Start with a partial record, then replace each copied snapshot before validation.
 pub(super) fn read_across_writes<T: Send>(
     first: [u32; 8],

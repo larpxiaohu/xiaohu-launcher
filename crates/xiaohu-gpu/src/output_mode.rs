@@ -79,6 +79,12 @@ fn fit_monitor() -> bool {
     })
 }
 
+/// The size in pixels of the monitor the title's window is on, the primary one before there is a
+/// window; `None` where it is not known.
+pub fn screen_pixels() -> Option<(u32, u32)> {
+    crate::host::monitor_pixels()
+}
+
 pub(crate) fn for_planes(scene: Size, overlays: impl Iterator<Item = Size>) -> Size {
     let selected = SELECTED.get().copied();
     let monitor = if fit_monitor() { crate::host::monitor_pixels() } else { None };

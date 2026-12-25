@@ -177,6 +177,7 @@ pub fn manifest_sources() -> &'static [&'static str] {
             include_str!("emit/by_hash/counted_views.rs"),
             include_str!("emit/by_hash/defrag_scan.rs"),
             include_str!("emit/by_hash/exchanged_adds.rs"),
+            include_str!("emit/by_hash/fenced_meetings.rs"),
             include_str!("emit/by_hash/fog_tile_bounds.rs"),
             include_str!("emit/by_hash/half_wave_lds.rs"),
             include_str!("emit/by_hash/idle_lds_reads.rs"),

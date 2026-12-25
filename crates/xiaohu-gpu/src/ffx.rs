@@ -413,6 +413,31 @@ pub fn pick_provider<'a>(offered: &'a [(u64, String)], max_major: Option<u32>) -
     }
 }
 
+/// The providers of `offered` of major version `cap` at most, newest first.
+pub(crate) fn within(offered: &[(u64, String)], cap: u32) -> Vec<(u64, &str)> {
+    let mut fit: Vec<((u32, u32, u32), u64, &str)> = offered
+        .iter()
+        .filter(|(id, _)| *id != 0)
+        .filter_map(|(id, name)| Some((parse_semver(name)?, *id, name.as_str())))
+        .filter(|(version, _, _)| version.0 <= cap)
+        .collect();
+    fit.sort_by(|a, b| b.0.cmp(&a.0));
+    fit.into_iter().map(|(_, id, name)| (id, name)).collect()
+}
+
+/// `XIAOHU_FSR_KEEP_TO_VERSION` (on): where FSR 4 is ruled out (asked for 3.1,
+/// or a picture FSR 4 generates no frames for), a refused provider is followed
+/// by the older ones alone, not by the loader's default, which is FSR 4.
+pub(crate) fn keep_to_version() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_FSR_KEEP_TO_VERSION",
+        "VICTORY_FSR_KEEP_TO_VERSION",
+        "FSR never falls to a version that was ruled out",
+    )
+}
+
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
@@ -662,6 +687,23 @@ mod tests {
         assert_eq!(pick_provider(&offered[4..], None), Some((5, "2.3.4")));
         assert_eq!(pick_provider(&offered[4..], Some(3)), Some((5, "2.3.4")));
         assert_eq!(pick_provider(&[], None), None);
+    }
+
+    #[test]
+    fn providers_within_a_version_come_newest_first() {
+        let offered = [
+            (1, "2.3.4".to_owned()),
+            (2, "4.1.2".to_owned()),
+            (3, "3.1.6".to_owned()),
+            (0, "3.1.7".to_owned()),
+            (4, "3.1.10".to_owned()),
+            (5, "?".to_owned()),
+        ];
+        assert_eq!(within(&offered, 3), [(4, "3.1.10"), (3, "3.1.6"), (1, "2.3.4")]);
+        assert_eq!(within(&offered, 4)[0], (2, "4.1.2"));
+        assert!(within(&offered[1..2], 3).is_empty());
+        // The first is the one picked.
+        assert_eq!(within(&offered, 3).first().copied(), pick_provider(&offered, Some(3)));
     }
 
     #[test]

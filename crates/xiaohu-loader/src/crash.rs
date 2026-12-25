@@ -51,6 +51,10 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
                 report.push_str(&format!("\n{backtrace}"));
                 stderr.push_str(&format!("\n{backtrace}"));
             }
+            if ends_the_program(&stderr) {
+                // Ours, not the driver's: no pipeline is to blame for it.
+                xiaohu_core::pipeline_in_flight::crashed(current_thread_id(), "");
+            }
             // Keep the crash report even when stderr is full or closed.
             append_to_log(&report);
             // A panic in a function the title calls cannot unwind: `abort`
@@ -60,6 +64,21 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             write_stderr_best_effort(&stderr);
         }));
     }
+}
+
+/// Whether the panic that `said` this is the one after which the process ends: it
+/// came to a function that cannot unwind (Rust then calls the hook a second time,
+/// with these words of its own, and stops the program past every handler of ours).
+/// Any other is caught, or ends its thread, and play goes on: told as a crash, it
+/// took the names of the driver's compiles under way out of their file, and one
+/// that then ended the run was not found again at the next start.
+fn ends_the_program(said: &str) -> bool {
+    [
+        "panic in a function that cannot unwind",
+        "panic in a destructor during cleanup",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
 }
 
 fn write_best_effort(writer: &mut impl std::io::Write, text: &str) {
@@ -596,6 +615,10 @@ pub fn unhandled_reported() -> bool {
 /// if one is set up, is written without the exception's details.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     UNHANDLED.store(true, std::sync::atomic::Ordering::Release);
+    // SAFETY: null, or valid as the caller says; the record is read, not kept.
+    let at = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) }.map_or(0, |r| r.ExceptionAddress as usize);
+    let module = module_handle_and_offset(at).map_or_else(String::new, |(_, name, _)| name);
+    xiaohu_core::pipeline_in_flight::crashed(current_thread_id(), &module);
     xiaohu_core::logging::flush_on_termination();
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
@@ -1615,6 +1638,42 @@ mod handler_record_tests {
             unsafe { handler(&mut pointers) },
             EXCEPTION_CONTINUE_SEARCH
         );
+    }
+
+    #[test]
+    fn a_caught_panic_is_not_told_as_a_crash() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        const CHILD: &str = "TEST_XIAOHU_CAUGHT_PANIC";
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        fn tell(_: u32, _: &str) {
+            TOLD.fetch_add(1, Ordering::Relaxed);
+        }
+        // The hook is the whole process's: in one of its own.
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+        let log = std::env::temp_dir().join(format!("xiaohu-caught-{}.txt", std::process::id()));
+        log_crashes_to(log.clone());
+        xiaohu_core::pipeline_in_flight::on_crash(tell);
+        assert!(std::panic::catch_unwind(|| panic!("(a test's own panic)")).is_err());
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        assert!(said.contains("a test's own panic"), "it is in the crash log: {said:?}");
+        assert_eq!(TOLD.load(Ordering::Relaxed), 0);
+        // What Rust says as it ends the program for one that cannot unwind.
+        assert!(ends_the_program("thread 'x' panicked at a.rs:1:1:\npanic in a function that cannot unwind"));
+        assert!(!ends_the_program("thread 'x' panicked at a.rs:1:1:\nindex out of bounds"));
     }
 
     #[test]

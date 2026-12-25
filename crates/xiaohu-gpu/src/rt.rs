@@ -1934,8 +1934,92 @@ fn live() -> Arc<Live> {
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    let old = kept.replace((at, live.clone()));
+    // The one before may be the last to hold ranges: they go back with no lock held.
+    drop(kept);
+    drop(old);
     live
+}
+
+/// Title frames the kept [`Live`] may be out of date with no top level built from a new one
+/// before it is let go ([`StaleWatch`]). A list is submitted within the frames in flight (three
+/// at most), so every list recorded when the last top level was built has been sent by then.
+const STALE_FRAMES: u64 = 8;
+
+/// The kept [`Live`], once found out of date: the count of [`BOTTOMS`] it was made at, and the
+/// frame of the first look that found it so.
+#[derive(Default)]
+struct StaleWatch(Option<(u64, u64)>);
+
+impl StaleWatch {
+    /// A look in `frame` at a table made at `made_at` (`None`: none is kept) while the count is
+    /// `now`: whether it has been out of date for [`STALE_FRAMES`]. In play it never is: the next
+    /// top-level build, a frame later, makes another.
+    fn over(&mut self, made_at: Option<u64>, now: u64, frame: u64) -> bool {
+        let Some(at) = made_at.filter(|&at| at != now) else {
+            self.0 = None;
+            return false;
+        };
+        match self.0 {
+            Some((seen, since)) if seen == at => frame.saturating_sub(since) >= STALE_FRAMES,
+            _ => {
+                self.0 = Some((at, frame));
+                false
+            }
+        }
+    }
+}
+
+static STALE: Mutex<StaleWatch> = Mutex::new(StaleWatch(None));
+
+/// The kept [`Live`] taken out of [`LIVE`], if it has been out of date long enough
+/// ([`StaleWatch`]). A table being made on another thread is not waited for.
+fn take_stale(frame: u64) -> Option<Arc<Live>> {
+    let mut kept = match LIVE.try_lock() {
+        Ok(kept) => kept,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let made_at = kept.as_ref().map(|(at, _)| *at);
+    let now = BOTTOMS.load(Ordering::Relaxed);
+    let over = STALE.lock().unwrap_or_else(|e| e.into_inner()).over(made_at, now, frame);
+    if over { kept.take().map(|(_, live)| live) } else { None }
+}
+
+/// Once a title frame (`crate::frame`). The kept [`Live`] holds the memory of every bottom level
+/// that stood when it was made, and only the next top-level build put another in its place: from
+/// the end of a world (a save loaded, the menu) until the next world has its first instances, the
+/// slabs, chunks and copies of the old one stayed on the card beside the new one's
+/// (`XIAOHU_RT_DROP_STALE`).
+///
+/// The table is no list's protection: a list that builds or binds a top level holds the [`Holds`]
+/// it was built with itself until its reset, and the top level's record does. What a list
+/// recorded before a build and run behind it could trace is held by that record, and goes by
+/// [`crate::host::retire`] with it; the table goes the same way, [`STALE_FRAMES`] later.
+pub(crate) fn stale_tick(frame: u64) {
+    if made().is_none() || !crate::perf_flags::rt_drop_stale() {
+        return;
+    }
+    let Some(live) = take_stale(frame) else { return };
+    static LET_GO: AtomicU64 = AtomicU64::new(0);
+    let times = LET_GO.fetch_add(1, Ordering::Relaxed) + 1;
+    if times <= 32 || times.is_power_of_two() {
+        let prebuilt: u64 = live.holds.leases.iter().map(|l| l.len).sum();
+        let copies: u64 = live.ranges.iter().map(|r| r.len).sum();
+        // (one other holder at least: a top level that still stands, or a list not reset yet)
+        let elsewhere = Arc::strong_count(&live.holds) > 1;
+        tracing::info!(
+            times,
+            structures = live.table.len() / 2,
+            prebuilt_mb = prebuilt >> 20,
+            positions_mb = copies >> 20,
+            title_ranges = live.holds.spans.len(),
+            held_elsewhere = elsewhere,
+            card_used_mb = crate::cardmem::figures().map_or(0, |f| f.used >> 20),
+            "host ray tracing: the structures of a world that has ended are let go (XIAOHU_RT_DROP_STALE)"
+        );
+    }
+    crate::host::retire(live);
 }
 
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
@@ -2168,6 +2252,22 @@ struct SlabPool<R> {
     peak_slab_bytes: u64,
 }
 
+/// What a [`Lease`] is asked for.
+#[derive(Clone, Copy)]
+struct SlabAsk {
+    size: u64,
+    title: bool,
+    compacted: bool,
+    /// [`SlabPool`]'s two ways.
+    segregate: bool,
+    /// The regular slab size ([`active_slab_size`]).
+    regular: u64,
+}
+
+/// A range taken: its slab, its offset there and its length, whether the slab is its own, the
+/// slab's buffer and the range's card address.
+type SlabRange<R> = (u64, u64, u64, bool, R, u64);
+
 impl<R: Clone> SlabPool<R> {
     const fn new() -> Self {
         Self {
@@ -2181,19 +2281,15 @@ impl<R: Clone> SlabPool<R> {
         }
     }
 
-    fn take_with(
-        &mut self,
-        size: u64,
-        title: bool,
-        compacted: bool,
-        segregate: bool,
-        regular: u64,
-        make: impl FnOnce(u64, bool, bool) -> Option<(R, u64)>,
-    ) -> Option<(u64, u64, u64, bool, R, u64)> {
-        let (len, whole, own) = slab_layout(size, regular);
-        let found = if own {
-            None
-        } else if segregate {
+    /// A range of a shared slab that stands; `None` where none has room, and for a structure
+    /// that gets a slab of its own.
+    fn take_room(&mut self, ask: SlabAsk) -> Option<SlabRange<R>> {
+        let (len, _, own) = slab_layout(ask.size, ask.regular);
+        if own {
+            return None;
+        }
+        let compacted = ask.compacted;
+        let (id, at) = if ask.segregate {
             let best = self
                 .by_id
                 .iter()
@@ -2202,27 +2298,33 @@ impl<R: Clone> SlabPool<R> {
                 })
                 .max_by_key(|(_, b)| b.used)
                 .map(|(&id, _)| id);
-            best.and_then(|id| self.by_id.get_mut(&id)?.free.take(len).map(|at| (id, at)))
+            best.and_then(|id| self.by_id.get_mut(&id)?.free.take(len).map(|at| (id, at)))?
         } else {
             self.by_id
                 .iter_mut()
-                .find_map(|(&id, b)| (!b.own).then(|| b.free.take(len).map(|at| (id, at))).flatten())
+                .find_map(|(&id, b)| (!b.own).then(|| b.free.take(len).map(|at| (id, at))).flatten())?
         };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let (resource, gpu) = make(whole, own, compacted)?;
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = self.next;
-                self.next += 1;
-                self.by_id.insert(id, SlabEntry { resource, gpu, len: whole, free, own, compacted, used: 0 });
-                self.slab_bytes += whole;
-                self.peak_slab_bytes = self.peak_slab_bytes.max(self.slab_bytes);
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
-            }
-        };
+        self.lease(id, at, len, ask.title)
+    }
+
+    /// Takes in a slab made for `ask` (its buffer of [`slab_layout`]'s length and its card
+    /// address), and its first range.
+    fn add(&mut self, ask: SlabAsk, (resource, gpu): (R, u64)) -> Option<SlabRange<R>> {
+        let (len, whole, own) = slab_layout(ask.size, ask.regular);
+        let mut free = Runs::new(whole);
+        let at = free.take(len)?;
+        let id = self.next;
+        self.next += 1;
+        let compacted = ask.compacted;
+        self.by_id.insert(id, SlabEntry { resource, gpu, len: whole, free, own, compacted, used: 0 });
+        self.slab_bytes += whole;
+        self.peak_slab_bytes = self.peak_slab_bytes.max(self.slab_bytes);
+        C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+        self.lease(id, at, len, ask.title)
+    }
+
+    /// Counts the range at `at` of slab `id`, taken from its free ones, as leased.
+    fn lease(&mut self, id: u64, at: u64, len: u64, title: bool) -> Option<SlabRange<R>> {
         let b = self.by_id.get_mut(&id)?;
         b.used += len;
         let (resource, gpu, is_own) = (b.resource.clone(), b.gpu + at, b.own);
@@ -2291,8 +2393,47 @@ type Slabs = SlabPool<ID3D12Resource>;
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slabs {}
+// SAFETY: numbers alone. The line above takes the automatic mark from every other kind.
+#[cfg(test)]
+unsafe impl Send for SlabPool<u64> {}
 
 static SLABS: Mutex<Slabs> = Mutex::new(SlabPool::new());
+
+/// Held while a shared slab is made, so that those that find no room meanwhile wait for that one
+/// and do not each make another. Taken with no lock of this module held, and only here
+/// ([`take_slab_range`]); [`SLABS`] is taken under it.
+static SLAB_MAKING: Mutex<()> = Mutex::new(());
+
+/// A range of a slab of `slabs`: where none has room, of one that `make` gives (its length and
+/// class) with `slabs` let go. Windows may take milliseconds for its memory, and every range that
+/// goes back meanwhile needs `slabs` ([`Lease`]'s drop, on the title's threads and on the one
+/// that ends submissions).
+fn take_slab_range<R: Clone>(
+    slabs: &Mutex<SlabPool<R>>,
+    making: &Mutex<()>,
+    ask: SlabAsk,
+    make: impl FnOnce(u64, bool) -> Option<(R, u64)>,
+) -> Option<SlabRange<R>> {
+    let room = || slabs.lock().unwrap_or_else(|e| e.into_inner()).take_room(ask);
+    let (_, whole, own) = slab_layout(ask.size, ask.regular);
+    let _one = if own {
+        None
+    } else {
+        let there = room();
+        if there.is_some() {
+            return there;
+        }
+        let one = making.lock().unwrap_or_else(|e| e.into_inner());
+        // (One made while this thread waited has room.)
+        let there = room();
+        if there.is_some() {
+            return there;
+        }
+        Some(one)
+    };
+    let made = make(whole, ask.compacted)?;
+    slabs.lock().unwrap_or_else(|e| e.into_inner()).add(ask, made)
+}
 
 fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
     SLABS.lock().unwrap_or_else(|e| e.into_inner())
@@ -2340,15 +2481,12 @@ impl Lease {
     /// prebuilt) and `compacted` (compacted slab vs staging slab).
     fn take_classed(size: u64, title: bool, compacted: bool) -> Option<Lease> {
         let compact_on = rt_compact();
-        let regular = active_slab_size(compact_on);
-        let mut s = slabs();
-        let (slab, at, len, own, resource, gpu) = s.take_with(
-            size,
-            title,
-            compacted,
-            compact_on,
-            regular,
-            |whole, _own, is_compacted| {
+        let ask = SlabAsk { size, title, compacted, segregate: compact_on, regular: active_slab_size(compact_on) };
+        let (slab, at, len, own, resource, gpu) = take_slab_range(
+            &SLABS,
+            &SLAB_MAKING,
+            ask,
+            |whole, is_compacted| {
                 let what = if is_compacted {
                     "ray tracing compacted structures"
                 } else {
@@ -2479,9 +2617,9 @@ pub(crate) fn compact_status_line() {
 //
 // Lock order: the title's arena lock (taken inside its size and owns entries, `crate::bvh`)
 // is never taken while a lock of this module is held; [`BLOCKS`] is taken alone, or before
-// [`MAP`]'s ([`range_at`] lets it go first; [`freed`] takes them one after the other); the
-// slabs' lock ([`SLABS`]) is held while a structure buffer is made, which takes no other lock
-// of this module. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
+// [`MAP`]'s ([`range_at`] lets it go first; [`freed`] takes them one after the other); no
+// lock of this module but [`SLAB_MAKING`] is held while a slab's buffer is made, and that one is
+// taken with none held. A structure dropped under [`MAP`]'s lock gives its range back ([`SLABS`], the
 // positions' pool): those are taken after [`MAP`]'s there and never before it. The reserved
 // buffers' lock (`crate::sparse`) comes after every lock of this module: a span is taken or
 // dropped under any of them or none (a record, a range, what a top level holds or a heap slot
@@ -3530,6 +3668,8 @@ struct Job {
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
+    /// Where its entries in [`COPIES`] end; they start where the job's before it end.
+    copies_end: usize,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -3742,6 +3882,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             }
             job.placed_bytes = need;
             job.scratch = Some(scratch);
+            job.copies_end = copies_asked();
             jobs.push(job);
         } else {
             refuse_build(&mut jobs, dest, clear_destination);
@@ -3936,6 +4077,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
+            job.copies_end = copies_asked();
             jobs.push(job);
         } else {
             refuse_build(&mut jobs, dest, clear_destination);
@@ -4525,7 +4667,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     } else {
         None
     };
-    let done = crate::list::with_recording(list as crate::object::This, |l| {
+    let done = crate::list::with_recording(list as crate::object::This, 4, |l| {
         let mut guard = map();
         let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
@@ -4927,6 +5069,10 @@ thread_local! {
     /// list the jobs are recorded on.
     static COPIES: std::cell::RefCell<Vec<(Arc<crate::shadow::Shadow>, u64, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn copies_asked() -> usize {
+    COPIES.with(|c| c.borrow().len())
 }
 
 /// The component bytes of a vertex format the host builds from (tier 1.1), `None` for
@@ -5521,52 +5667,112 @@ impl RunBarrierHandoff {
     }
 }
 
+/// The dispatches [`record_jobs`] makes for `job`, at most: its decodes and the copy of its
+/// positions, one a geometry ([`write_copies`]), or its instance pass.
+fn dispatches_of(job: &Job) -> usize {
+    if job.top {
+        usize::from(job.instances.is_some())
+    } else {
+        job.decodes.len() + job.positions.len() + job.geometries.len()
+    }
+}
+
+/// The compacted sizes [`record_jobs`] asks of the card for `job`, at most.
+fn sizes_of(job: &Job) -> usize {
+    job.posts.len()
+}
+
+/// The first of `jobs` to record at once, of `most` units together (`crate::list::build_units`)
+/// or one job of more, and their units.
+fn build_part(jobs: &[Job], most: u32) -> (usize, u32) {
+    let mut units = 0u32;
+    for (i, job) in jobs.iter().enumerate() {
+        let mut more = if job.refused { 0 } else { crate::list::build_units(dispatches_of(job), sizes_of(job)) };
+        if i == 0 || jobs[i - 1].top != job.top {
+            more = more.saturating_add(crate::list::BUILD_RUN_UNITS);
+        }
+        let next = units.saturating_add(more);
+        if i > 0 && next > most {
+            return (i, units);
+        }
+        units = next;
+    }
+    (jobs.len(), units)
+}
+
+/// Where the entries of `part`'s jobs end in the batch's `all` copies, those before it ending at
+/// `from`. (The entries of a refused job go with the next one's, or with the last part's.)
+fn part_copies(part: &[Job], last: bool, from: usize, all: usize) -> usize {
+    if last { all } else { part.iter().map(|j| j.copies_end).max().unwrap_or(0).max(from) }
+}
+
 /// Records each run on the host list of the title's list `list`: the decodes and
 /// instance passes, then the builds and the compacted sizes.
+///
+/// Where the title's lists are cut (`XIAOHU_LIST_CUT`), a batch of more than a list should take at
+/// once is recorded in parts ([`build_part`]), as if the title had made a call for each. That
+/// keeps the batch's order. [`record_jobs`] starts its builds with a barrier for the unordered
+/// access writes before them and ends with one for its own (and any deferred BLAS-to-TLAS handoff
+/// is flushed before the part ends), so a part's builds find the structures of the parts before
+/// finished, and may use their scratch again. A part publishes its structures before the next is
+/// planned, as a run does. No barrier is begun in one part and ended in another. Each part's list
+/// asks for, and holds, the copies its own jobs read. A single build is never divided.
 fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
         return;
     }
     let Some(ready) = made() else { return };
-    let done = crate::list::with_recording(list as crate::object::This, |l| {
-        for (copy, at, len) in &copies {
-            copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
-        }
-        l.leave_mesh();
-        let mut passes = false;
-        let mut rebuild_budget = 0u64;
-        let mut batch_scratch = 0u64;
-        let mut handoff = RunBarrierHandoff::default();
-        let mut runs: Vec<&mut [Job]> = build_runs(&mut jobs).collect();
-        for idx in 0..runs.len() {
-            let next_is_top = runs
-                .get(idx + 1)
-                .and_then(|next| next.first())
-                .is_some_and(|j| j.top);
-            let run_is_top = runs[idx].first().is_some_and(|j| j.top);
-            if !run_is_top {
-                handoff.flush_if_pending(l);
+    let most = crate::list::builds_most();
+    let mut rebuild_budget = 0u64;
+    let mut batch_scratch = 0u64;
+    let mut copies_from = 0;
+    let mut rest = jobs.as_mut_slice();
+    while !rest.is_empty() {
+        let (n, units) = build_part(rest, most);
+        let (part, later) = std::mem::take(&mut rest).split_at_mut(n);
+        let copies_to = part_copies(part, later.is_empty(), copies_from, copies.len());
+        let done = crate::list::with_recording(list as crate::object::This, units, |l| {
+            for (copy, at, len) in &copies[copies_from..copies_to] {
+                copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
             }
-            passes |= record_jobs(
-                ready,
-                l,
-                runs[idx],
-                rehydrate,
-                &mut rebuild_budget,
-                &mut batch_scratch,
-                next_is_top,
-                &mut handoff,
-            );
+            l.leave_mesh();
+            let mut passes = false;
+            let mut handoff = RunBarrierHandoff::default();
+            let mut runs: Vec<&mut [Job]> = build_runs(part).collect();
+            for idx in 0..runs.len() {
+                let next_is_top = runs
+                    .get(idx + 1)
+                    .and_then(|next| next.first())
+                    .is_some_and(|j| j.top);
+                let run_is_top = runs[idx].first().is_some_and(|j| j.top);
+                if !run_is_top {
+                    handoff.flush_if_pending(l);
+                }
+                passes |= record_jobs(
+                    ready,
+                    l,
+                    runs[idx],
+                    rehydrate,
+                    &mut rebuild_budget,
+                    &mut batch_scratch,
+                    next_is_top,
+                    &mut handoff,
+                );
+            }
+            handoff.flush_if_pending(l);
+            passes
+        });
+        if done.is_none() {
+            C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+            clear_refusals(part);
+            clear_refusals(later);
+            return;
         }
-        handoff.flush_if_pending(l);
-        SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
-        passes
-    });
-    if done.is_none() {
-        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
-        clear_refusals(&jobs);
+        copies_from = copies_to;
+        rest = later;
     }
+    SCRATCH_MOST.fetch_max(batch_scratch, Ordering::Relaxed);
 }
 
 /// No list to record the preceding builds on. The refused destinations still end.
@@ -5655,6 +5861,7 @@ mod indexed_table_tests {
 /// Decode the job's packed indices into the bound pass's output and install the addresses it wrote.
 fn record_indices(
     l: &HostList,
+    apart: &mut crate::overlap::OwnPass<'_>,
     job: &mut Job,
     output: &mut (u64, u64),
     keep: Option<&ID3D12Resource>,
@@ -5667,7 +5874,7 @@ fn record_indices(
             l.list.SetComputeRootShaderResourceView(1, source);
             l.list.SetComputeRootUnorderedAccessView(2, to);
             l.note_own("layer: ray-tracing index decode before a build (compute)");
-            l.list.Dispatch(constants[0].div_ceil(2).div_ceil(64), 1, 1);
+            apart.dispatch(constants[0].div_ceil(2).div_ceil(64));
         }
         C[C_DECODED].fetch_add(1, Ordering::Relaxed);
     })
@@ -5923,6 +6130,9 @@ fn record_jobs(
         ready.decode.bind(l);
         passes = true;
     }
+    // Index and position decodes each write a slice of their own (`at` only grows), behind the
+    // one barrier of `pass_wait` and ahead of [`finish_decodes`]'s.
+    let mut apart = crate::overlap::OwnPass::new(l, || true);
     for job in jobs.iter_mut() {
         if let Some(cache) = &job.cached {
             l.keep(&cache.resource);
@@ -5933,7 +6143,7 @@ fn record_jobs(
         }
         let keep = kept_out.as_ref().filter(|_| keeps(job));
         if let Some(output) = if keep.is_some() { own.as_mut() } else { call.as_mut() } {
-            job.kept = record_indices(l, job, output, keep);
+            job.kept = record_indices(l, &mut apart, job, output, keep);
         }
     }
     if let Some((base, at)) = call.as_mut() {
@@ -5952,7 +6162,7 @@ fn record_jobs(
                     l.list.SetComputeRootShaderResourceView(1, source);
                     l.list.SetComputeRootUnorderedAccessView(2, *base + *at);
                     l.note_own("layer: ray-tracing position decode before a build (compute)");
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                    apart.dispatch(vertices.div_ceil(64).max(1));
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = *base + *at;
                 }
                 *at += (u64::from(vertices) * 12).next_multiple_of(256);
@@ -5961,6 +6171,7 @@ fn record_jobs(
             }
         }
     }
+    drop(apart);
     written.extend(kept_out);
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
@@ -6253,7 +6464,9 @@ fn record_jobs(
                         ready.decode.bind(l);
                         // SAFETY: out is a live UAV buffer sized for every decode in this job.
                         let mut output = (unsafe { out.GetGPUVirtualAddress() }, 0);
-                        job.kept = record_indices(l, job, &mut output, Some(&out));
+                        let mut apart = crate::overlap::OwnPass::new(l, || true);
+                        job.kept = record_indices(l, &mut apart, job, &mut output, Some(&out));
+                        drop(apart);
                         let barrier = transition(
                             &out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         );
@@ -6478,6 +6691,7 @@ fn record_jobs(
         }
         (scratch, committed)
     };
+    last_position_writes(&mut writes, |range| range.at);
     for (desc, k, _) in &descs {
         let job = &mut jobs[*k];
         let updating = desc.Inputs.Flags.0 as u32 & 0x20 != 0;
@@ -6593,7 +6807,7 @@ fn record_jobs(
         write_copies(&ready.copies, l, jobs, &writes);
         passes = true;
         if rt_order_position_copies_enabled() {
-            record_build_overlap_barrier_with_mode(rt_mode, l);
+            record_position_copies_barrier(rt_mode, l);
             let ordered = RT_ORDER_POS_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             if !RT_ORDER_POS_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!(
@@ -6853,6 +7067,20 @@ fn drop_unallocated_scratch<T, W>(
     cpu_sizes.retain(|(k, _, _)| failed.binary_search(k).is_err());
 }
 
+/// Of the position copies to write (job, range) those of one place `at` are written by one
+/// dispatch each with no order between them, so only the last is: a call that builds a structure
+/// and then updates it, or builds it twice, has both in the structure's own range, and nothing
+/// reads the first (a query traces the structure as the last build left it).
+fn last_position_writes<W>(writes: &mut Vec<(usize, W)>, at: impl Fn(&W) -> u64) {
+    if writes.len() < 2 {
+        return;
+    }
+    let mut seen = crate::host::FastSet::with_capacity_and_hasher(writes.len(), Default::default());
+    let last: Vec<bool> = writes.iter().rev().map(|(_, w)| seen.insert(at(w))).collect();
+    let mut last = last.into_iter().rev();
+    writes.retain(|_| last.next().unwrap_or(true));
+}
+
 /// Opt-in RT build diagnostics and stability controls (all default OFF, with
 /// `VICTORY_*` aliases).
 static RT_SERIAL_BUILDS: OnceLock<bool> = OnceLock::new();
@@ -6896,14 +7124,32 @@ fn parse_rt_max_batch(raw: Option<&str>) -> Option<usize> {
     text.parse::<usize>().ok().filter(|&n| n >= 1)
 }
 
+/// What an RX 6000 (RDNA 2) builds side by side under Windows with `XIAOHU_RT_MAX_BATCH=auto`:
+/// such cards are reported to hang with more. The other makers' cards and AMD's other
+/// generations have no such limit then.
+const RDNA2_MAX_BATCH: usize = 4;
+
+/// The limit from what is asked (`raw`: a number, `0` for none, `auto` for [`RDNA2_MAX_BATCH`]
+/// on a card of that kind). None where nothing is: no such card has run with it yet.
+fn rt_max_batch_for(raw: Option<&str>, rdna2: bool) -> Option<usize> {
+    if raw.is_some_and(|asked| asked.trim().eq_ignore_ascii_case("auto")) {
+        return rdna2.then_some(RDNA2_MAX_BATCH);
+    }
+    parse_rt_max_batch(raw)
+}
+
+/// First asked when structures are built, long after the device's maker is known.
 fn rt_max_batch() -> Option<usize> {
     *RT_MAX_BATCH.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_RT_MAX_BATCH")
-            .or_else(|_| std::env::var("VICTORY_RT_MAX_BATCH"))
-            .ok();
-        let cap = parse_rt_max_batch(raw.as_deref());
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let raw = said("XIAOHU_RT_MAX_BATCH").or_else(|| said("VICTORY_RT_MAX_BATCH"));
+        let cap = rt_max_batch_for(raw.as_deref(), crate::amdgen::is_windows_rdna2());
         if let Some(n) = cap {
-            tracing::info!(max_batch = n, "rt: concurrent AS build batch cap enabled (XIAOHU_RT_MAX_BATCH)");
+            tracing::info!(
+                max_batch = n,
+                by_card = raw.as_deref().is_some_and(|asked| asked.trim().eq_ignore_ascii_case("auto")),
+                "rt: concurrent AS build batch cap enabled (XIAOHU_RT_MAX_BATCH; 0 takes it off)"
+            );
         }
         cap
     })
@@ -7216,9 +7462,26 @@ fn copy_view(address: u64) -> (u64, u32) {
     (address & !15, (address & 15) as u32)
 }
 
+/// Whether no range of the pool is written twice in a call: ranges alive do not meet, so two
+/// are one only at the same place (a structure built twice in the call has its own again).
+fn ranges_apart(at: impl Iterator<Item = u64>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    at.into_iter().all(|at| seen.insert(at))
+}
+
+#[cfg(test)]
+#[test]
+fn a_range_written_twice_is_not_apart() {
+    assert!(ranges_apart([].into_iter()));
+    assert!(ranges_apart([0, 256, 512].into_iter()));
+    assert!(!ranges_apart([0, 256, 0].into_iter()));
+}
+
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
-/// decoded indices and positions in place of the console's formats).
+/// decoded indices and positions in place of the console's formats). A geometry's dispatch
+/// writes its own entry (the last one the end too) and its own triangles of the range, so all
+/// of them may overlap unless a range is written twice ([`ranges_apart`]).
 fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
     static RT_COPY_NAME: std::sync::OnceLock<std::sync::Arc<str>> = std::sync::OnceLock::new();
     l.used_pipeline(RT_COPY_NAME.get_or_init(|| std::sync::Arc::from("[layer: position copies]")));
@@ -7226,6 +7489,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     crate::barriers::dirty_stages::mark_compute(l);
     crate::cardzones::own(l, "layer: position copies for the builds");
     copies.triangles.bind(l);
+    let mut apart = crate::overlap::OwnPass::new(l, || ranges_apart(writes.iter().map(|(_, r)| r.at)));
     for (k, range) in writes {
         let job = &jobs[*k];
         let geometries = job.geometries.len() as u32;
@@ -7273,7 +7537,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 l.list.SetComputeRootShaderResourceView(3, tf);
                 l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
                 l.note_own("layer: ray-tracing positions copied into the pool (compute)");
-                l.list.Dispatch(groups, 1, 1);
+                apart.dispatch(groups);
             }
             first += triangles;
         }
@@ -7868,6 +8132,17 @@ fn record_build_overlap_barrier_with_mode(mode: RtBarrierMode, l: &HostList) {
             crate::barriers::rt_build_overlap(l);
             FB_OVERLAP_NARROW.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Orders the position copies recorded last, compute dispatches, before the builds that follow
+/// (`XIAOHU_RT_ORDER_POSITION_COPIES`). The wait between two builds does it but in
+/// [`RtBarrierMode::Fast`], where that one waits for builds alone.
+fn record_position_copies_barrier(mode: RtBarrierMode, l: &HostList) {
+    if mode == RtBarrierMode::Fast {
+        crate::barriers::rt_before(l);
+    } else {
+        record_build_overlap_barrier_with_mode(mode, l);
     }
 }
 
@@ -10512,6 +10787,73 @@ mod heap_slot_tests {
 }
 
 #[cfg(test)]
+mod stale_live_tests {
+    use super::*;
+
+    #[test]
+    fn a_table_is_over_only_after_frames_out_of_date_with_no_other_made() {
+        let mut watch = StaleWatch::default();
+        assert!(!watch.over(None, 5, 1), "none kept");
+        // In play: bottom levels change in every frame, and so does the table.
+        for frame in 0..100 {
+            assert!(!watch.over(Some(frame), frame + 1, frame));
+        }
+        // Up to date again: the count of frames begins anew.
+        assert!(!watch.over(Some(200), 201, 100));
+        assert!(!watch.over(Some(201), 201, 104));
+        assert!(!watch.over(Some(201), 202, 105));
+        for frame in 106..105 + STALE_FRAMES {
+            assert!(!watch.over(Some(201), 203, frame));
+        }
+        assert!(watch.over(Some(201), 203, 105 + STALE_FRAMES));
+    }
+
+    /// The world ends and nothing builds a top level: the table, the last to hold its bottom
+    /// levels, is handed out to be let go.
+    #[test]
+    fn the_table_of_a_world_that_ended_is_taken_out() {
+        const DEST: u64 = 0x0000_7E57_0100_0000;
+        let bottom = Structure {
+            resource: crate::resource::copyback_tests::resource_interface(),
+            gpu: DEST,
+            size: 256,
+            lease: None,
+            span: None,
+            top: false,
+            updatable: false,
+            build_flags: Default::default(),
+            geom_sig: Default::default(),
+            holds: None,
+            range: None,
+            ranges: None,
+            compactable: false,
+            generation: next_generation(),
+            ready: Default::default(),
+            title_build_frame: None,
+            auto_compacted: false,
+            compacted: None,
+            updated: None,
+            indices: None,
+        };
+        drop(put(map().get_or_insert_with(BTreeMap::new), DEST, bottom));
+        let made = Arc::downgrade(&live());
+        assert!(made.upgrade().is_some_and(|l| l.table.chunks(2).any(|e| e == [DEST, DEST])));
+        end_at(DEST);
+        for frame in 1000..1000 + STALE_FRAMES {
+            assert!(take_stale(frame).is_none(), "frame {frame}");
+        }
+        let taken = take_stale(1000 + STALE_FRAMES).expect("out of date for long enough");
+        assert!(std::ptr::eq(Arc::as_ptr(&taken), made.as_ptr()));
+        assert_eq!(Arc::strong_count(&taken), 1, "nothing of the layer keeps it");
+        drop(taken);
+        assert!(made.upgrade().is_none());
+        assert!(take_stale(1001 + STALE_FRAMES).is_none());
+        // The next top level makes one of what stands now.
+        assert!(!live().table.chunks(2).any(|e| e[0] == DEST));
+    }
+}
+
+#[cfg(test)]
 mod live_parts_tests {
     use super::live_parts;
 
@@ -11128,6 +11470,74 @@ mod live_parts_tests {
         assert_eq!(tables, [vec![0x20000, 0x90000], vec![0x10000, 0x10000, 0x20000, 0x90000]]);
     }
 
+    /// `jobs` as [`super::record`] divides them: each part's jobs, units and copies.
+    fn parts_of(
+        jobs: &[super::Job],
+        most: u32,
+        copies: usize,
+    ) -> Vec<(std::ops::Range<usize>, u32, std::ops::Range<usize>)> {
+        let (mut at, mut from, mut parts) = (0, 0, Vec::new());
+        while at < jobs.len() {
+            let (n, units) = super::build_part(&jobs[at..], most);
+            let to = super::part_copies(&jobs[at..at + n], at + n == jobs.len(), from, copies);
+            parts.push((at..at + n, units, from..to));
+            (at, from) = (at + n, to);
+        }
+        parts
+    }
+
+    /// The most builds a title call is read for (`built`, `rehydrated`).
+    #[test]
+    fn a_batch_of_the_most_builds_is_recorded_in_parts_that_each_fit_a_list() {
+        const BUILDS: usize = 4096;
+        let (limit, _, most) = crate::list::TEST_LIMITS;
+        // Two copies a job: its input's and its scratch's.
+        let packed = |i: usize| super::Job { copies_end: 2 * (i + 1), ..packed_job(&[1]) };
+        let top = |i: usize| super::Job { copies_end: 2 * (i + 1), ..top_job() };
+        let bottoms: Vec<_> = (0..BUILDS).map(packed).collect();
+        let mixed: Vec<_> = (0..BUILDS).map(|i| if i % 2 == 0 { packed(i) } else { top(i) }).collect();
+        for jobs in [bottoms, mixed] {
+            let parts = parts_of(&jobs, most, 2 * BUILDS);
+            // Every job once, in order, with the copies it reads.
+            assert!(parts.iter().zip(&parts[1..]).all(|(a, b)| a.0.end == b.0.start && a.2.end == b.2.start));
+            assert_eq!((parts[0].0.start, parts.last().unwrap().0.end), (0, BUILDS));
+            for (range, units, copies) in &parts {
+                assert_eq!(*copies, 2 * range.start..2 * range.end);
+                // The work itself: 4 a build and a dispatch, 16 a run.
+                let part = &jobs[range.clone()];
+                let runs = 1 + part.windows(2).filter(|w| w[0].top != w[1].top).count();
+                let work: usize = part.iter().map(|j| 4 + 4 * super::dispatches_of(j)).sum();
+                assert_eq!(*units as usize, 16 * runs + work);
+                assert!(*units <= most);
+            }
+            // Also behind a list that has room for no more.
+            let lists = crate::list::lists_of(limit - 1, parts.iter().map(|p| p.1));
+            assert!(lists.iter().all(|&units| units < limit), "{lists:?}");
+            // Where lists are not cut: one part, as before.
+            let whole = parts_of(&jobs, u32::MAX, 2 * BUILDS);
+            assert_eq!(whole.len(), 1);
+            assert_eq!((whole[0].0.clone(), whole[0].2.clone()), (0..BUILDS, 0..2 * BUILDS));
+        }
+    }
+
+    #[test]
+    fn a_build_over_a_parts_units_is_alone_and_charged_in_full() {
+        let (_, _, most) = crate::list::TEST_LIMITS;
+        let large = packed_job(&[1; 100]);
+        let units = 16 + 4 + 4 * 200;
+        let jobs = [packed_job(&[1]), large, super::Job::refusal(0x10000), packed_job(&[1])];
+        let parts = parts_of(&jobs, most, 5);
+        assert_eq!(
+            parts.iter().map(|p| (p.0.clone(), p.1)).collect::<Vec<_>>(),
+            [(0..1, 28), (1..2, units), (2..4, 28)]
+        );
+        // The copies a refused job had asked for are still brought up to date.
+        assert_eq!(parts.last().unwrap().2.end, 5);
+        // The title's ask for a compacted size counts one unit.
+        let asks = super::Job { posts: vec![0x50000], ..packed_job(&[1]) };
+        assert_eq!(super::build_part(&[asks], most), (1, 29));
+    }
+
     pub(super) fn packed_job(counts: &[u32]) -> super::Job {
         let mut job = compacted_job();
         job.count = counts.len() as u32;
@@ -11344,6 +11754,19 @@ mod live_parts_tests {
         );
         assert!(failed.is_empty());
         assert_eq!(published, [1]);
+    }
+
+    #[test]
+    fn of_the_position_copies_of_one_place_only_the_last_is_written() {
+        use super::last_position_writes;
+        let mut writes = vec![(0usize, 0x100u64), (1, 0x200), (2, 0x100), (4, 0x300), (5, 0x100)];
+        last_position_writes(&mut writes, |&at| at);
+        assert_eq!(writes, [(1, 0x200), (4, 0x300), (5, 0x100)]);
+        last_position_writes(&mut writes, |&at| at);
+        assert_eq!(writes, [(1, 0x200), (4, 0x300), (5, 0x100)]);
+        let mut one = vec![(3usize, 0x100u64)];
+        last_position_writes(&mut one, |&at| at);
+        assert_eq!(one, [(3, 0x100)]);
     }
 
     #[test]
@@ -12047,6 +12470,31 @@ mod rt_barrier_mode_tests {
         assert!(matches!(ops[3], MockListPixOp::Global(_)));
         assert_ne!(ops[3], ops[1]);
         assert_eq!(ops[4], MockListPixOp::Close);
+    }
+
+    /// The builds wait for the position copies ahead of them in every mode.
+    #[test]
+    fn position_copies_are_ordered_before_the_builds_in_every_mode() {
+        use super::{RtBarrierMode, record_position_copies_barrier};
+        use crate::barriers::{SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, rt_build_overlap_global};
+        for mode in [RtBarrierMode::Legacy, RtBarrierMode::Deferred, RtBarrierMode::Fast] {
+            let (list, log) = mock_host_list();
+            record_position_copies_barrier(mode, &list);
+            list.close();
+            log.assert_no_failures();
+            let ops = log.ops.lock().unwrap();
+            assert_eq!(ops.len(), 2, "{mode:?}: {ops:?}");
+            match &ops[0] {
+                // Of every unordered write, before every other.
+                MockListPixOp::UavBarrier(0) => assert_eq!(mode, RtBarrierMode::Legacy),
+                MockListPixOp::Global(g) => {
+                    let builds = rt_build_overlap_global().sync[1];
+                    assert_ne!(g.sync[0] & (SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING), 0, "{mode:?}");
+                    assert_eq!(g.sync[1] & builds, builds, "{mode:?}");
+                }
+                other => panic!("{mode:?}: {other:?}"),
+            }
+        }
     }
 
     /// A [`super::PassWait`] that a decode pass of the call has already used.
@@ -13264,6 +13712,65 @@ mod instance_sanitize_tests {
 mod prebuilt_compaction_tests {
     use super::*;
 
+    fn ask(size: u64, title: bool, compacted: bool, segregate: bool, regular: u64) -> SlabAsk {
+        SlabAsk { size, title, compacted, segregate, regular }
+    }
+
+    /// While a slab's memory is made, ranges go back and are taken where there is room, and what
+    /// finds none waits for that slab.
+    #[test]
+    fn a_slab_is_made_with_the_slabs_let_go_and_once_for_all_that_wait() {
+        let pool: Mutex<SlabPool<u64>> = Mutex::new(SlabPool::new());
+        let making = Mutex::new(());
+        let made = AtomicU64::new(0);
+        let make = |_whole: u64, _compacted: bool| {
+            let n = made.fetch_add(1, Ordering::Relaxed) + 1;
+            Some((n, n << 32))
+        };
+        let small = ask(1 << 20, false, false, false, SLAB);
+        let first = take_slab_range(&pool, &making, small, make).unwrap();
+        // One of a slab of its own: nothing is held at all.
+        let big = take_slab_range(&pool, &making, ask(3 << 20, false, false, false, SLAB), |whole, compacted| {
+            assert!(pool.try_lock().is_ok() && making.try_lock().is_ok());
+            make(whole, compacted)
+        })
+        .unwrap();
+        assert!(big.3);
+        // The first slab has room for three more.
+        for _ in 0..3 {
+            let next = take_slab_range(&pool, &making, small, |_, _| unreachable!()).unwrap();
+            assert_eq!(next.0, first.0);
+        }
+        // Full: another is made, and a range of the first goes back and is taken meanwhile.
+        let second = std::thread::scope(|s| {
+            take_slab_range(&pool, &making, small, |whole, compacted| {
+                assert!(making.try_lock().is_err());
+                assert!(pool.try_lock().expect("let go").give(first.0, first.1, first.2, false).is_none());
+                let again = s.spawn(|| take_slab_range(&pool, &making, small, |_, _| unreachable!())).join();
+                assert_eq!(again.unwrap().unwrap().0, first.0);
+                make(whole, compacted)
+            })
+            .unwrap()
+        });
+        assert_ne!(second.0, first.0);
+        // Four threads find no room but in one new slab.
+        let many = ask(2 << 20, false, false, false, SLAB);
+        let fresh: Mutex<SlabPool<u64>> = Mutex::new(SlabPool::new());
+        let before = made.load(Ordering::Relaxed);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| take_slab_range(&fresh, &making, many, make).expect("made or waited for"));
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed) - before, 2, "two ranges of 2 MiB a slab");
+        let now = pool.lock().unwrap().snapshot();
+        assert_eq!((now.leases, now.slab_count, now.own_slabs), (6, 3, 1));
+        // No memory: nothing is counted, and the next one asks again.
+        let none = ask(3 << 20, false, false, false, SLAB);
+        assert!(take_slab_range(&pool, &making, none, |_, _| None).is_none());
+        assert_eq!(pool.lock().unwrap().snapshot(), now);
+    }
+
     #[test]
     fn slab_layout_and_active_size_for_off_and_on() {
         assert_eq!(active_slab_size(false), 4 << 20);
@@ -13282,10 +13789,11 @@ mod prebuilt_compaction_tests {
 
     #[test]
     fn segregated_2mib_slabs_drain_staging_without_compacted_pinning() {
-        let mut pool: SlabPool<u64> = SlabPool::new();
+        let pool: Mutex<SlabPool<u64>> = Mutex::new(SlabPool::new());
+        let making = Mutex::new(());
         let mut next_res = 1u64;
         let mut next_gpu = 0x1_0000_0000u64;
-        let mut alloc = |whole: u64, _own: bool, _compacted: bool| {
+        let mut alloc = |whole: u64, _compacted: bool| {
             let id = next_res;
             let gpu = next_gpu;
             next_res += 1;
@@ -13294,26 +13802,26 @@ mod prebuilt_compaction_tests {
         };
 
         // Fill two 2 MiB staging slabs with 4 x 768 KiB leases (2 per 2 MiB slab).
-        let s0 = pool.take_with(768 << 10, false, false, true, SLAB_COMPACT, &mut alloc).unwrap();
-        let s1 = pool.take_with(768 << 10, false, false, true, SLAB_COMPACT, &mut alloc).unwrap();
-        let s2 = pool.take_with(768 << 10, true, false, true, SLAB_COMPACT, &mut alloc).unwrap();
-        let s3 = pool.take_with(768 << 10, false, false, true, SLAB_COMPACT, &mut alloc).unwrap();
+        let s0 = take_slab_range(&pool, &making, ask(768 << 10, false, false, true, SLAB_COMPACT), &mut alloc).unwrap();
+        let s1 = take_slab_range(&pool, &making, ask(768 << 10, false, false, true, SLAB_COMPACT), &mut alloc).unwrap();
+        let s2 = take_slab_range(&pool, &making, ask(768 << 10, true, false, true, SLAB_COMPACT), &mut alloc).unwrap();
+        let s3 = take_slab_range(&pool, &making, ask(768 << 10, false, false, true, SLAB_COMPACT), &mut alloc).unwrap();
         assert_eq!(s0.0, s1.0, "first two staging leases pack into slab 0");
         assert_eq!(s2.0, s3.0, "next two staging leases pack into slab 1");
         assert_ne!(s0.0, s2.0);
 
         // Allocate compacted replacements into segregated 2 MiB compacted slabs.
-        let c0 = pool.take_with(384 << 10, false, true, true, SLAB_COMPACT, &mut alloc).unwrap();
-        let c1 = pool.take_with(384 << 10, false, true, true, SLAB_COMPACT, &mut alloc).unwrap();
-        let c2 = pool.take_with(384 << 10, true, true, true, SLAB_COMPACT, &mut alloc).unwrap();
-        let c3 = pool.take_with(384 << 10, false, true, true, SLAB_COMPACT, &mut alloc).unwrap();
+        let c0 = take_slab_range(&pool, &making, ask(384 << 10, false, true, true, SLAB_COMPACT), &mut alloc).unwrap();
+        let c1 = take_slab_range(&pool, &making, ask(384 << 10, false, true, true, SLAB_COMPACT), &mut alloc).unwrap();
+        let c2 = take_slab_range(&pool, &making, ask(384 << 10, true, true, true, SLAB_COMPACT), &mut alloc).unwrap();
+        let c3 = take_slab_range(&pool, &making, ask(384 << 10, false, true, true, SLAB_COMPACT), &mut alloc).unwrap();
         assert_ne!(c0.0, s0.0, "compacted leases must never land in staging slabs");
         assert_ne!(c0.0, s2.0, "compacted leases must never land in staging slabs");
         assert_eq!(c0.0, c1.0);
         assert_eq!(c0.0, c2.0);
         assert_eq!(c0.0, c3.0, "all four 384 KiB compacted leases fit in one 2 MiB compacted slab");
 
-        let mid = pool.snapshot();
+        let mid = pool.lock().unwrap().snapshot();
         assert_eq!(mid.slab_count, 3);
         assert_eq!(mid.staging_slab_bytes, 4 << 20);
         assert_eq!(mid.compacted_slab_bytes, 2 << 20);
@@ -13322,12 +13830,12 @@ mod prebuilt_compaction_tests {
 
         // Free all staging leases: both staging slabs must empty and return their backing
         // while the compacted slab remains untouched.
-        assert!(pool.give(s0.0, s0.1, s0.2, false).is_none());
-        assert!(pool.give(s1.0, s1.1, s1.2, false).is_some());
-        assert!(pool.give(s2.0, s2.1, s2.2, true).is_none());
-        assert!(pool.give(s3.0, s3.1, s3.2, false).is_some());
+        assert!(pool.lock().unwrap().give(s0.0, s0.1, s0.2, false).is_none());
+        assert!(pool.lock().unwrap().give(s1.0, s1.1, s1.2, false).is_some());
+        assert!(pool.lock().unwrap().give(s2.0, s2.1, s2.2, true).is_none());
+        assert!(pool.lock().unwrap().give(s3.0, s3.1, s3.2, false).is_some());
 
-        let after = pool.snapshot();
+        let after = pool.lock().unwrap().snapshot();
         assert_eq!(after.slab_count, 1);
         assert_eq!(after.staging_slab_bytes, 0);
         assert_eq!(after.compacted_slab_bytes, 2 << 20);
@@ -13337,34 +13845,35 @@ mod prebuilt_compaction_tests {
 
         // Fullest-first packing: open a second compacted slab, free one hole in slab 2, and
         // verify a new compacted lease refills the fuller slab rather than fragmenting both.
-        let c4 = pool.take_with(768 << 10, false, true, true, SLAB_COMPACT, &mut alloc).unwrap();
+        let c4 = take_slab_range(&pool, &making, ask(768 << 10, false, true, true, SLAB_COMPACT), &mut alloc).unwrap();
         assert_ne!(c4.0, c0.0);
-        assert!(pool.give(c1.0, c1.1, c1.2, false).is_none());
-        let c5 = pool.take_with(256 << 10, false, true, true, SLAB_COMPACT, &mut alloc).unwrap();
+        assert!(pool.lock().unwrap().give(c1.0, c1.1, c1.2, false).is_none());
+        let c5 = take_slab_range(&pool, &making, ask(256 << 10, false, true, true, SLAB_COMPACT), &mut alloc).unwrap();
         assert_eq!(c5.0, c0.0, "fullest-first should refill the busier compacted slab");
 
         // Dedicated > 1 MiB slab must not accept smaller siblings.
-        let big = pool.take_with(1536 << 10, false, true, true, SLAB_COMPACT, &mut alloc).unwrap();
+        let big = take_slab_range(&pool, &making, ask(1536 << 10, false, true, true, SLAB_COMPACT), &mut alloc).unwrap();
         assert!(big.3, "1.5 MiB lease should get a dedicated slab under 2 MiB regular slabs");
-        assert_eq!(pool.snapshot().own_slabs, 1);
-        assert!(pool.give(big.0, big.1, big.2, false).is_some());
-        assert_eq!(pool.snapshot().own_slabs, 0);
+        assert_eq!(pool.lock().unwrap().snapshot().own_slabs, 1);
+        assert!(pool.lock().unwrap().give(big.0, big.1, big.2, false).is_some());
+        assert_eq!(pool.lock().unwrap().snapshot().own_slabs, 0);
     }
 
     #[test]
     fn unsegregated_legacy_4mib_slabs_keep_first_fit_behavior() {
-        let mut pool: SlabPool<u64> = SlabPool::new();
+        let pool: Mutex<SlabPool<u64>> = Mutex::new(SlabPool::new());
+        let making = Mutex::new(());
         let mut next_res = 1u64;
-        let mut alloc = |_whole: u64, _own: bool, _compacted: bool| {
+        let mut alloc = |_whole: u64, _compacted: bool| {
             let id = next_res;
             next_res += 1;
             Some((id, id << 24))
         };
 
-        let a = pool.take_with(1 << 20, false, false, false, SLAB, &mut alloc).unwrap();
-        let b = pool.take_with(1 << 20, false, true, false, SLAB, &mut alloc).unwrap();
+        let a = take_slab_range(&pool, &making, ask(1 << 20, false, false, false, SLAB), &mut alloc).unwrap();
+        let b = take_slab_range(&pool, &making, ask(1 << 20, false, true, false, SLAB), &mut alloc).unwrap();
         assert_eq!(a.0, b.0, "legacy unsegregated mode packs into the same 4 MiB slab");
-        assert_eq!(pool.snapshot().slab_bytes, 4 << 20);
+        assert_eq!(pool.lock().unwrap().snapshot().slab_bytes, 4 << 20);
     }
 
     #[test]
@@ -13513,6 +14022,17 @@ mod prebuilt_compaction_tests {
         assert_eq!(parse_rt_max_batch(Some("0")), None);
         assert_eq!(parse_rt_max_batch(Some("abc")), None);
         assert_eq!(parse_rt_max_batch(Some(" 4 ")), Some(4));
+
+        // The card decides only where nothing is asked.
+        assert_eq!(rt_max_batch_for(None, false), None, "NVIDIA, Intel, AMD's other generations");
+        assert_eq!(rt_max_batch_for(None, true), None, "no RX 6000 has run with it yet");
+        assert_eq!(rt_max_batch_for(Some(" "), true), None);
+        assert_eq!(rt_max_batch_for(Some(" Auto "), true), Some(4), "RX 6000");
+        assert_eq!(rt_max_batch_for(Some("auto"), false), None);
+        assert_eq!(rt_max_batch_for(Some("0"), true), None);
+        for rdna2 in [false, true] {
+            assert_eq!(rt_max_batch_for(Some("8"), rdna2), Some(8));
+        }
 
         assert_eq!(effective_rt_batch_limit(false, None), None);
         assert_eq!(effective_rt_batch_limit(false, Some(4)), Some(4));

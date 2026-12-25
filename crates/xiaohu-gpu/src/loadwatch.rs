@@ -326,6 +326,8 @@ struct Watch {
     open: Option<Open>,
     /// The last present showed the world (and the one before it).
     world: bool,
+    /// Our wait for a minimized window lies in the frame that ends now.
+    waited: bool,
     /// Always-on lightweight hitch log (>100 ms in world, <=1/5 s, <=200/session).
     hitch: crate::hitch_light::HitchLight,
 }
@@ -340,6 +342,7 @@ impl Watch {
             quiet: None,
             open: Some(Open::at(true, 0, Counts::NONE)),
             world: false,
+            waited: false,
             hitch: crate::hitch_light::HitchLight::new(),
         }
     }
@@ -373,7 +376,7 @@ impl Watch {
         let world_shown = self.pass > 0 && !was_dark && dark.is_none();
         self.world = world_shown;
         let hitch = snap.and_then(|s| {
-            self.hitch.step(frame, now_us, took, world_shown, held, s, take_landing_max_ns)
+            self.hitch.step(frame, now_us, took, world_shown && !self.waited, held, s, take_landing_max_ns)
         });
         let mut told = None;
         if let Some(q) = dark.filter(|_| !was_dark) {
@@ -393,7 +396,11 @@ impl Watch {
                 open.dark_us += took;
             }
             open.resumed = (dark.is_none() && !held).then_some((now_us, counts));
-        } else if let Some(open) = &mut self.open {
+        } else if pass > 0
+            && let Some(open) = &mut self.open
+        {
+            // (Before the first pass there was no world to be back: the first presents
+            // of a run, too few to be dark, would end its first stretch otherwise.)
             // (A hold has no last frame that says so: it ended at the
             // present before.)
             let (at, then) = *open.resumed.get_or_insert((last_us, before));
@@ -416,6 +423,19 @@ impl Watch {
         (self.last_us, self.before, self.pass) = (now_us, counts, pass);
         let boost = dark.is_some_and(|q| now_us.saturating_sub(q.since_us) >= BOOST_US);
         (told.filter(|s| s.us >= TELL_US), boost, hitch)
+    }
+
+    /// After [`Self::present`]: a frame of play, whose length says something.
+    fn judged(&self, held: bool) -> bool {
+        self.world && !held && !self.waited
+    }
+
+    /// After [`Self::present`]: nothing loads. A world is on the screen and the title does
+    /// not hold the game for its streaming, or there is none (a menu, the map) and nothing
+    /// was read since the present before (`reads`) nor is a pipeline to be made (`making`).
+    /// Never before the first world.
+    fn settled(&self, held: bool, reads: u64, making: impl FnOnce() -> bool) -> bool {
+        !held && self.open.as_ref().is_none_or(|open| !open.first && reads == 0 && !making())
     }
 }
 
@@ -512,6 +532,15 @@ pub(crate) fn is_dark() -> bool {
     DARK.load(Relaxed)
 }
 
+/// Whether nothing loaded at the last present ([`Watch::settled`]).
+static SETTLED: AtomicBool = AtomicBool::new(false);
+
+/// As of the title's last present: no loading, so nothing hangs on how fast it presents.
+/// (Kept for `crate::minimised` alone, and only while that is on.)
+pub(crate) fn settled() -> bool {
+    SETTLED.load(Relaxed)
+}
+
 /// The title presented a frame (`crate::queue`, on its own thread).
 pub(crate) fn presented(frame: u64) {
     crate::guard::note_present();
@@ -524,6 +553,7 @@ pub(crate) fn presented(frame: u64) {
         let took = now.saturating_sub(w.last_us);
         let ran = counts.since(w.before);
         let storage = crate::long_frames::Storage { reads: ran.reads, busy_us: ran.busy_ns / 1_000 };
+        w.waited = crate::minimised::slowed();
         let snap = w.hitch.active().then(crate::hitch_light::Snap::now);
         let (told, dark, hitch) = w.present(
             frame,
@@ -534,7 +564,10 @@ pub(crate) fn presented(frame: u64) {
             snap,
             crate::mips::take_landing_frame_max_ns,
         );
-        (told, dark, hitch, took, w.world && !held, storage)
+        if crate::minimised::on() {
+            SETTLED.store(w.settled(held, ran.reads, || crate::pipeline::waiting_now() != 0), Relaxed);
+        }
+        (told, dark, hitch, took, w.judged(held), storage)
     };
     crate::long_frames::presented(frame, now, on_the_hosts_clock(now), took, world, storage);
     DARK.store(dark && pass > 0, Relaxed);
@@ -649,6 +682,21 @@ mod tests {
         assert_eq!((told[0].us, told[0].dark_us), (4220 * MS, 4040 * MS));
     }
 
+    /// The first presents of a run come long after the clock began and far apart.
+    #[test]
+    fn a_slow_start_is_one_stretch_until_the_first_world() {
+        let mut r = Run { watch: Watch::new(), at: 0, frame: 0, hitches: Vec::new() };
+        let mut told = r.play(1, 4000, false, false, mb(0)).0;
+        told.extend(r.play(2, 700, false, false, mb(0)).0);
+        told.extend(r.play(500, 20, false, false, mb(50)).0);
+        assert!(told.is_empty());
+        let (told, _) = r.play(60, 20, true, false, mb(100));
+        assert_eq!(told.len(), 1);
+        assert!(told[0].first && told[0].a_load());
+        assert_eq!(told[0].us, 15_420 * MS);
+        assert!(told[0].text(12, None).starts_with("loading: the first world after 15.4 s ("));
+    }
+
     /// Lists recorded beside the presents: a present may see no new pass.
     #[test]
     fn uneven_passes_in_play_are_not_dark() {
@@ -737,6 +785,35 @@ mod tests {
         ] {
             assert!(t.contains(part), "{part:?} in {t:?}");
         }
+    }
+
+    /// `XIAOHU_MINIMISED_FPS=10`: a frame of 100 ms and more is what was asked for.
+    #[test]
+    fn a_minimized_windows_frames_are_no_hitches_and_not_judged() {
+        let mut r = Run::in_the_world();
+        r.watch.waited = true;
+        r.play(200, 110, true, false, mb(100));
+        assert!(r.hitches.is_empty() && !r.watch.judged(false));
+        assert!(r.watch.settled(false, 0, || false), "and it goes on resting");
+        r.watch.waited = false;
+        r.play(1, 110, true, false, mb(100));
+        assert_eq!(r.hitches.len(), 1);
+        assert!(r.watch.judged(false) && !r.watch.judged(true));
+    }
+
+    #[test]
+    fn nothing_loads_in_a_world_and_in_a_quiet_menu_after_the_first() {
+        let mut r = Run { watch: Watch::new(), at: 0, frame: 0, hitches: Vec::new() };
+        let quiet = || false;
+        r.play(10, 250, false, false, mb(0));
+        assert!(!r.watch.settled(false, 0, quiet), "the start");
+        r.play(100, 20, true, false, mb(10));
+        assert!(r.watch.settled(false, 5, || panic!("a world streams and makes pipelines")));
+        assert!(!r.watch.settled(true, 0, quiet), "held for its streaming");
+        r.play(100, 20, false, false, mb(10));
+        assert!(r.watch.settled(false, 0, quiet), "the map");
+        assert!(!r.watch.settled(false, 1, quiet), "a save loads");
+        assert!(!r.watch.settled(false, 0, || true), "pipelines are made for the next world");
     }
 
     #[test]

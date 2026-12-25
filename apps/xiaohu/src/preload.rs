@@ -362,23 +362,60 @@ fn install_ctrl_c_handler(flag: Arc<AtomicBool>) {
 /// normalized shader switches.
 pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
     let settings = settings_file.map(|p| read_settings_kv(p, std::env::vars().collect()));
-    // Without a file it is this start that is asked about, and ray tracing chosen in `settings.ini`
+    // Without a file it is this start that is asked about, and what was chosen in `settings.ini`
     // alone is in no variable: `run` has already taken it into its decision.
-    let ini = settings.is_none().then(xiaohu_hle::hwrt_policy::decision).and_then(|d| {
-        (d.source == xiaohu_hle::hwrt_policy::HwRtSource::ExplicitIni).then_some(if d.enabled { "on" } else { "off" })
-    });
-    fingerprint_with_ini(KeyInputs::Requested(settings), ini, env!("CARGO_PKG_VERSION"))
+    let ini = if settings.is_none() {
+        let word = |on: bool| String::from(if on { "on" } else { "off" });
+        let rays = xiaohu_hle::hwrt_policy::decision();
+        IniRows {
+            ray_tracing: (rays.source == xiaohu_hle::hwrt_policy::HwRtSource::ExplicitIni).then(|| word(rays.enabled)),
+            aniso_16: Some(word(xiaohu_gpu::sampler::aniso_16_known())),
+        }
+    } else {
+        IniRows::default()
+    };
+    fingerprint_with_ini(KeyInputs::Requested(settings), &ini, env!("CARGO_PKG_VERSION"))
 }
 
-/// `ray_tracing` in the title's `settings.ini` as `run` takes it: nothing where `victory-settings.txt`
-/// puts the row back to its default with an empty line (`cleared`).
-fn ini_ray_tracing(game_dir: Option<&Path>, cleared: bool) -> Option<String> {
-    if cleared {
-        return None;
+/// The rows of the title's `settings.ini` that change the shaders or the pipelines, as `run` takes
+/// them. In a new folder a choice made in the F1 menu stands there alone.
+#[derive(Default)]
+struct IniRows {
+    ray_tracing: Option<String>,
+    aniso_16: Option<String>,
+}
+
+impl IniRows {
+    /// `cleared`: whether `victory-settings.txt` puts a row back to its default with an empty line
+    /// of one of these names. Such a row says nothing.
+    fn read(game_dir: Option<&Path>, cleared: impl Fn(&[&str]) -> bool) -> IniRows {
+        settings_ini(game_dir).map_or_else(IniRows::default, |ini| IniRows::of(&ini, cleared))
     }
-    let ini = settings_ini(game_dir)?;
-    let value = xiaohu_hle::settings::layer_reader(&ini);
-    xiaohu_gpu::gtx::ini_choice(value("ray_tracing"))
+
+    fn of(ini: &Path, cleared: impl Fn(&[&str]) -> bool) -> IniRows {
+        let value = xiaohu_hle::settings::layer_reader(ini);
+        let row = |key: &str, names: &[&str]| if cleared(names) { None } else { value(key) };
+        IniRows {
+            ray_tracing: xiaohu_gpu::gtx::ini_choice(row("ray_tracing", &HW_RT_KEYS)),
+            aniso_16: row("aniso_16", &ANISO_16_KEYS),
+        }
+    }
+
+    /// Hands on what a start with `settings` would run with, for all that is named by it in this
+    /// process: ray tracing to `rays`, 16x filtering to `sixteen`.
+    fn apply(&self, settings: Option<&BTreeMap<String, String>>, rays: impl FnOnce(bool), sixteen: impl FnOnce(bool)) {
+        let get = |key: &str| requested_value(settings, key);
+        rays(requested_hw_rt(get, self.ray_tracing.as_deref()));
+        sixteen(self.aniso_16(get));
+    }
+
+    /// 16x filtering of a start with these settings, as `xiaohu_gpu::sampler::aniso_16` decides it.
+    fn aniso_16(&self, get: impl Fn(&str) -> Option<String>) -> bool {
+        use xiaohu_gpu::sampler::parse_aniso_16_opt;
+        parse_aniso_16_opt(get("XIAOHU_ANISO_16").as_deref(), get("VICTORY_ANISO_16").as_deref())
+            .or_else(|| parse_aniso_16_opt(self.aniso_16.as_deref(), None))
+            .unwrap_or(false)
+    }
 }
 
 /// The title's `settings.ini` that `run` reads.
@@ -445,14 +482,17 @@ fn title_settings_ini(_game_dir: Option<&Path>) -> Option<PathBuf> {
 }
 
 const HW_RT_KEYS: [&str; 2] = ["VICTORY_HW_RT", "XIAOHU_HW_RT"];
+/// The row's own line: the one whose emptying `xiaohu_hle::settings::load` takes for "default".
+const ANISO_16_KEYS: [&str; 1] = ["XIAOHU_ANISO_16"];
 
-/// Whether `settings_file` puts ray tracing back to its default with an empty line.
-fn hw_rt_cleared_in(settings_file: &Path) -> bool {
-    let entries = xiaohu_core::config::read_settings_text(settings_file)
+/// Whether `settings_file` puts a row back to its default with an empty line of one of these names.
+fn cleared_in(settings_file: Option<&Path>) -> impl Fn(&[&str]) -> bool + use<> {
+    let entries = settings_file
+        .and_then(|path| xiaohu_core::config::read_settings_text(path).ok())
         .map(|text| xiaohu_core::config::parse_settings_file(&text))
         .unwrap_or_default();
     let cleared = xiaohu_core::config::cleared_settings_keys(&entries);
-    HW_RT_KEYS.iter().any(|key| cleared.contains(*key))
+    move |names| names.iter().any(|key| cleared.contains(*key))
 }
 
 /// The settings file a start really reads: the one named, else the one found at this program's start
@@ -491,11 +531,11 @@ fn fingerprint(inputs: KeyInputs) -> String {
 }
 
 fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
-    fingerprint_with_ini(inputs, None, pkg_version)
+    fingerprint_with_ini(inputs, &IniRows::default(), pkg_version)
 }
 
-/// `ini_ray_tracing`: the row in `settings.ini`, for the inputs that are not this process's own.
-fn fingerprint_with_ini(inputs: KeyInputs, ini_ray_tracing: Option<&str>, pkg_version: &str) -> String {
+/// `ini`: the rows in `settings.ini`, for the inputs that are not this process's own.
+fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> String {
     let file_kv = match &inputs {
         KeyInputs::Requested(settings) => settings.as_ref(),
         KeyInputs::Runtime => None,
@@ -584,7 +624,7 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini_ray_tracing: Option<&str>, pkg_ve
     // resolver so `shader-key`, `preload`, and `run` always agree.
     let hw_rt = match inputs {
         KeyInputs::Runtime => xiaohu_shader::emit::hw_rt(),
-        KeyInputs::Requested(_) => requested_hw_rt(&get, ini_ray_tracing),
+        KeyInputs::Requested(_) => requested_hw_rt(&get, ini.ray_tracing.as_deref()),
     };
     let hw_rt_val = if hw_rt { "1" } else { "0" };
     let user_zero_on = match inputs {
@@ -644,10 +684,7 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini_ray_tracing: Option<&str>, pkg_ve
 
     let aniso_16 = match inputs {
         KeyInputs::Runtime => xiaohu_gpu::sampler::aniso_16(),
-        KeyInputs::Requested(_) => xiaohu_gpu::sampler::parse_aniso_16_str(
-            get("XIAOHU_ANISO_16").as_deref(),
-            get("VICTORY_ANISO_16").as_deref(),
-        ),
+        KeyInputs::Requested(_) => ini.aniso_16(&get),
     };
     if aniso_16 {
         hasher.update(b"aniso_16=1\n");
@@ -967,7 +1004,7 @@ pub fn spawn_auto_stamp_after_warmup(pipelines_dir: PathBuf) {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let settings_file = menu_file.as_deref().and_then(|named| settings_file_in_use(Some(named)));
-    let ini = ini_ray_tracing(None, settings_file.as_deref().is_some_and(hw_rt_cleared_in));
+    let ini = IniRows::read(None, cleared_in(settings_file.as_deref()));
     // Guard against stamping an RT-ON key during an RT-OFF run (e.g. PLAY_16GB
     // overriding a saved VICTORY_HW_RT=1 in victory-settings.txt).
     let file_rt_on = settings_file
@@ -975,7 +1012,7 @@ pub fn spawn_auto_stamp_after_warmup(pipelines_dir: PathBuf) {
         .map(|path| read_settings_kv(path, BTreeMap::new()))
         .map_or_else(
             || xiaohu_hle::hwrt_policy::decision().enabled,
-            |kv| requested_hw_rt(|key| kv.get(key).cloned(), ini.as_deref()),
+            |kv| requested_hw_rt(|key| kv.get(key).cloned(), ini.ray_tracing.as_deref()),
         );
     let runtime_rt_on = xiaohu_shader::emit::hw_rt();
     if file_rt_on != runtime_rt_on {
@@ -1073,13 +1110,11 @@ pub fn run(
     );
     // Until this function returns, on every path.
     let _keep_awake = crate::keepawake::while_preparing();
-    // As `run` decides it: ray tracing chosen in the F1 menu may stand in `settings.ini` alone (a new
-    // folder), and every shader is another one with it.
-    let ini = ini_ray_tracing(
-        game_dir.as_deref(),
-        xiaohu_core::config::settings_file_cleared_any(&HW_RT_KEYS),
-    );
-    let _ = xiaohu_hle::hwrt_policy::init(ini.as_deref());
+    // As `run` decides it: ray tracing or 16x filtering chosen in the F1 menu may stand in `settings.ini`
+    // alone (a new folder), and every shader or pipeline is another one with it.
+    let ini = IniRows::read(game_dir.as_deref(), xiaohu_core::config::settings_file_cleared_any);
+    let _ = xiaohu_hle::hwrt_policy::init(ini.ray_tracing.as_deref());
+    xiaohu_gpu::sampler::ask_aniso_16(ini.aniso_16(|key| requested_value(None, key)));
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
     let pipelines_dir = pipelines_dir_in(&cache_dir, game_dir.as_deref());
@@ -1407,7 +1442,7 @@ pub fn shader_key(
 ) -> Result<()> {
     // Startup may already have loaded a different file from the one requested.
     let settings_file = settings_file_in_use(settings_file);
-    let ini = ini_ray_tracing(None, settings_file.as_deref().is_some_and(hw_rt_cleared_in));
+    let ini = IniRows::read(None, cleared_in(settings_file.as_deref()));
     let settings = settings_file.as_deref().map(|path| {
         let inherited = explicit_keys.iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
@@ -1416,11 +1451,15 @@ pub fn shader_key(
     });
     // As `run` does, before anything is keyed: what is counted in the cache below is named by whether rays are on. On
     // cards where they are on by themselves (RTX 50) no variable says so, and every shader built counted as none.
-    xiaohu_shader::emit::configure_hw_rt(requested_hw_rt(
-        |key| requested_value(settings.as_ref(), key),
-        ini.as_deref(),
-    ));
-    let hash = fingerprint_with_ini(KeyInputs::Requested(settings), ini.as_deref(), env!("CARGO_PKG_VERSION"));
+    // So is the list of warmed pipelines, by 16x filtering: asked without it, none counted as ready.
+    ini.apply(
+        settings.as_ref(),
+        |on| {
+            xiaohu_shader::emit::configure_hw_rt(on);
+        },
+        xiaohu_gpu::sampler::ask_aniso_16,
+    );
+    let hash = fingerprint_with_ini(KeyInputs::Requested(settings), &ini, env!("CARGO_PKG_VERSION"));
     println!("{hash}");
 
     if probe_cache
@@ -1609,9 +1648,10 @@ mod tests {
         let file = dir.join("settings.env");
         let key = |settings: &str, ini: Option<&str>| {
             std::fs::write(&file, settings).unwrap();
+            let ini = IniRows { ray_tracing: ini.map(str::to_owned), ..IniRows::default() };
             fingerprint_with_ini(
                 KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))),
-                ini,
+                &ini,
                 "1.0.0",
             )
         };
@@ -1623,12 +1663,60 @@ mod tests {
         assert_eq!(key("", Some("off")), off);
 
         std::fs::write(&file, "XIAOHU_HW_RT=1\nVICTORY_HW_RT=\n").unwrap();
-        assert!(hw_rt_cleared_in(&file));
+        assert!(cleared_in(Some(&file))(&HW_RT_KEYS));
         std::fs::write(&file, "VICTORY_HW_RT=\nVICTORY_HW_RT=1\n").unwrap();
-        assert!(!hw_rt_cleared_in(&file));
-        assert!(!hw_rt_cleared_in(&dir.join("none.txt")));
-        assert_eq!(ini_ray_tracing(None, true), None);
+        assert!(!cleared_in(Some(&file))(&HW_RT_KEYS));
+        assert!(!cleared_in(Some(&dir.join("none.txt")))(&HW_RT_KEYS));
+        assert!(!cleared_in(None)(&HW_RT_KEYS));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 16x filtering chosen in the F1 menu and kept in `settings.ini` alone (a version unpacked into
+    /// a new folder): the game makes its pipelines with it, so the status check and the preparation
+    /// must name them so. Else "Shaders changed" stands there after every preparation.
+    #[test]
+    fn readiness_key_takes_16x_filtering_from_settings_ini() {
+        let dir = test_dir("ini-aniso");
+        let (file, ini) = (dir.join("settings.env"), dir.join("settings.ini"));
+        let key = |settings: &str, row: &str| {
+            std::fs::write(&file, settings).unwrap();
+            std::fs::write(&ini, format!("[picture]\n{row}\n")).unwrap();
+            let rows = IniRows::of(&ini, cleared_in(Some(&file)));
+            fingerprint_with_ini(
+                KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))),
+                &rows,
+                "1.0.0",
+            )
+        };
+        let (on, off) = (key("XIAOHU_ANISO_16=1", ""), key("XIAOHU_ANISO_16=0", ""));
+        assert_ne!(on, off);
+        assert_eq!(key("", "aniso_16 = on ; sharper roads"), on);
+        for row in ["", "aniso_16 = off", "aniso_16 = default"] {
+            assert_eq!(key("", row), off, "{row}");
+        }
+        // A line goes over the row, and an empty one puts it back to its default.
+        assert_eq!(key("VICTORY_ANISO_16=0", "aniso_16 = on"), off);
+        assert_eq!(key("XIAOHU_ANISO_16=", "aniso_16 = on"), off);
+        assert_eq!(key("XIAOHU_ANISO_16=1", "aniso_16 = off"), on);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The status check counts the warmed pipelines under the names the game gives them, so it
+    /// runs with the same two choices.
+    #[test]
+    fn the_status_check_hands_both_rows_of_settings_ini_on() {
+        let row = |word: &str| Some(word.to_owned());
+        let handed = |settings: &[(&str, &str)], ini: IniRows| {
+            let kv = settings.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
+            let (mut rays, mut sixteen) = (None, None);
+            ini.apply(Some(&kv), |on| rays = Some(on), |on| sixteen = Some(on));
+            (rays, sixteen)
+        };
+        let ini = |rays: &str, sixteen: &str| IniRows { ray_tracing: row(rays), aniso_16: row(sixteen) };
+        assert_eq!(handed(&[], ini("off", "on")), (Some(false), Some(true)));
+        assert_eq!(handed(&[], ini("off", "default")), (Some(false), Some(false)));
+        assert_eq!(handed(&[("XIAOHU_ANISO_16", "0")], ini("off", "on")).1, Some(false));
+        assert_eq!(handed(&[("VICTORY_ANISO_16", "1")], IniRows::default()).1, Some(true));
     }
 
     #[test]

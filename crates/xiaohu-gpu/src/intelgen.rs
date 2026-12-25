@@ -371,17 +371,6 @@ pub(crate) fn intel_indirect_cut() -> bool {
     })
 }
 
-/// Whether `XIAOHU_LIST_CUT` counts a barrier call by its barriers, and a fresh part by the
-/// state recorded into it again, instead of 1 and 0: a call of sixty barriers takes more
-/// command memory than a call of one.
-/// Default: OFF on every card (a tester's switch).
-/// Override: `XIAOHU_INTEL_CUT_BARRIERS=0|1`.
-#[inline]
-pub(crate) fn intel_cut_barriers() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_intel_bool("XIAOHU_INTEL_CUT_BARRIERS", "VICTORY_INTEL_CUT_BARRIERS", false))
-}
-
 /// Whether placed-buffer slices returned in `heaps::put_back` wait for in-flight
 /// submissions (`HeapSlots::retire`) before reuse and release empty `ID3D12Heap`s
 /// outside `Piece::release` (`host::retire` / `host::drop_later`) instead of

@@ -1532,6 +1532,11 @@ const OP_CLEANUP: u32 = 4;
 #[derive(Default)]
 struct CallState {
     completing: bool,
+    /// [`XAsyncCancel`] is in the provider: its context must stay until it is out again, so
+    /// a completion meanwhile is only noted in `handed`, and the cancelling thread ends the
+    /// call with it.
+    cancelling: bool,
+    handed: Option<(HRESULT, usize)>,
     done: bool,
     retiring: bool,
 }
@@ -1744,8 +1749,18 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         if state.completing {
             return;
         }
+        if state.cancelling {
+            state.handed.get_or_insert((result, required_size));
+            return;
+        }
         state.completing = true;
     }
+    end_call(call, block, result, required_size);
+}
+
+/// Ends the call: cleans up, publishes and tells the title. For the one thread that has set
+/// `completing`.
+fn end_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     // Read and retain before publishing: once the status is set (or `OP_CLEANUP`
     // runs), the title may free or reuse the block and close its queue handle.
     // SAFETY: a block in flight is valid; status stays `E_PENDING` until
@@ -1871,11 +1886,24 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// and ends with its own result, as a provider may do.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if !call.cancellable || lock(&call.state).completing {
+        if !call.cancellable {
             return;
         }
+        {
+            let mut state = lock(&call.state);
+            if state.completing || state.cancelling {
+                return;
+            }
+            state.cancelling = true;
+        }
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
-        complete_call(call, block, E_ABORT, 0);
+        let (result, size) = {
+            let mut state = lock(&call.state);
+            state.cancelling = false;
+            state.completing = true;
+            state.handed.take().unwrap_or((E_ABORT, 0))
+        };
+        end_call(call, block, result, size);
     }
 }
 
@@ -1989,14 +2017,17 @@ pub fn finished_with(
     hr
 }
 
-/// Like [`finished_with`], but the result comes from `work`, run on a
-/// thread of ours; the call stays pending until it returns (a dialog, say).
+/// Like [`finished_with`], but `work` runs on a worker thread and keeps the
+/// call pending until it returns (a dialog, say). If `XAsyncCancel` reaches the
+/// provider first, `cancel` runs once on the cancelling thread and should
+/// release blocking work.
 pub fn pending_with(
     block: *mut AsyncBlock,
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+    cancel: impl FnOnce() + Send + 'static,
 ) -> HRESULT {
-    pending(block, identity, false, Box::new(work))
+    pending(block, identity, false, Box::new(work), Some(Box::new(cancel)))
 }
 
 /// Like [`pending_with`], for work that must be done whatever happens (the
@@ -2008,14 +2039,15 @@ pub fn pending_surely(
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    pending(block, identity, true, Box::new(work))
+    pending(block, identity, true, Box::new(work), None)
 }
 
 type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
+type CancelFn = Box<dyn FnOnce() + Send>;
 
 struct PendingData {
-    /// The work until it is run, then its result.
-    inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
+    /// The work until it is run, optional cancel callback, then its result.
+    inner: Mutex<(Option<WorkFn>, Option<CancelFn>, Vec<u8>)>,
     cleaned: AtomicBool,
     /// See [`pending_surely`].
     surely: bool,
@@ -2048,7 +2080,7 @@ impl PendingData {
             Err(hr) => (*hr, 0),
         };
         if let Ok(bytes) = result {
-            lock(&self.inner).1 = bytes;
+            lock(&self.inner).2 = bytes;
         }
         // `self` stays alive across `complete_with_context`, so the context
         // cannot alias a newer call at the same `block`.
@@ -2078,6 +2110,7 @@ fn pending(
     identity: *const c_void,
     surely: bool,
     work: WorkFn,
+    cancel: Option<CancelFn>,
 ) -> HRESULT {
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is an
@@ -2085,6 +2118,16 @@ fn pending(
         let data = unsafe { &*data };
         let state = data.context.cast::<PendingData>();
         match op {
+            OP_CANCEL => {
+                let cancel = {
+                    // SAFETY: provider context owns `Arc<PendingData>` until cleanup.
+                    let pending = unsafe { &*state };
+                    lock(&pending.inner).1.take()
+                };
+                if let Some(cancel) = cancel {
+                    cancel();
+                }
+            }
             OP_CLEANUP => {
                 // SAFETY: owned `Arc` reference from `pending`.
                 let arc = unsafe { Arc::from_raw(state) };
@@ -2119,7 +2162,7 @@ fn pending(
                 let inner = lock(&(*state).inner);
                 data.buffer
                     .cast::<u8>()
-                    .copy_from(inner.1.as_ptr(), inner.1.len());
+                    .copy_from(inner.2.as_ptr(), inner.2.len());
             },
             _ => {}
         }
@@ -2134,7 +2177,7 @@ fn pending(
         None
     };
     let state = Arc::new(PendingData {
-        inner: Mutex::new((Some(work), Vec::new())),
+        inner: Mutex::new((Some(work), cancel, Vec::new())),
         cleaned: AtomicBool::new(false),
         surely,
         _queue: held,
@@ -2726,6 +2769,58 @@ mod tests {
     }
 
     #[test]
+    fn a_completion_during_a_cancel_waits_with_the_cleanup() {
+        /// What the provider was asked, in order; 100: the cancel is over, the call still
+        /// pending; 101: it had ended before.
+        static ASKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        /// What another thread completes the call with while it is being cancelled.
+        static WITH: Mutex<(HRESULT, usize)> = Mutex::new((0, 0));
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            lock(&ASKED).push(op);
+            if op == OP_CANCEL {
+                // SAFETY: valid provider data.
+                let block = unsafe { (*data).block } as usize;
+                let (result, size) = *lock(&WITH);
+                std::thread::spawn(move || XAsyncComplete(block as *mut AsyncBlock, result, size))
+                    .join()
+                    .unwrap();
+                // A second cancel meanwhile asks for nothing more.
+                XAsyncCancel(block as *mut AsyncBlock);
+                let pending = status(block as *mut AsyncBlock) == E_PENDING;
+                lock(&ASKED).push(if pending { 100 } else { 101 });
+            }
+            S_OK
+        }
+        let ends = [((E_FAIL, 0), true), ((S_OK, 0), true), ((S_OK, 4), false)];
+        for ((result, size), cleaned) in ends {
+            lock(&ASKED).clear();
+            *lock(&WITH) = (result, size);
+            let mut block = Box::new(AsyncBlock {
+                queue: std::ptr::null(),
+                context: std::ptr::null_mut(),
+                callback: None,
+                internal: [0; 4],
+            });
+            let at: *mut AsyncBlock = &mut *block;
+            let id = std::ptr::null();
+            assert_eq!(XAsyncBegin(at, std::ptr::null_mut(), id, std::ptr::null(), Some(provider)), S_OK);
+            XAsyncCancel(at);
+            // The first to complete it wins, as ever.
+            assert_eq!(status(at), result);
+            let mut asked = vec![OP_BEGIN, OP_CANCEL, 100];
+            if cleaned {
+                asked.push(OP_CLEANUP);
+            } else {
+                let mut bytes = [0u8; 4];
+                let into = bytes.as_mut_ptr().cast();
+                assert_eq!(XAsyncGetResult(at, id, 4, into, std::ptr::null_mut()), S_OK);
+                asked.extend([OP_GET_RESULT, OP_CLEANUP]);
+            }
+            assert_eq!(*lock(&ASKED), asked, "completed with {result:#x}, {size} bytes");
+        }
+    }
+
+    #[test]
     fn pending_with_cancel_before_worker_finishes_does_not_uaf_or_corrupt_reused_block() {
         let q = manual_queue();
         let mut block = Box::new(AsyncBlock {
@@ -2737,29 +2832,47 @@ mod tests {
         let identity = 0x1111usize as *const c_void;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel::<()>();
 
         assert_eq!(
-            pending_with(&mut *block, identity, move || {
-                let _ = rx.recv();
-                let _ = done_tx.send(());
-                Ok(vec![1, 2, 3, 4])
-            }),
+            pending_with(
+                &mut *block,
+                identity,
+                move || {
+                    let _ = rx.recv();
+                    let _ = done_tx.send(());
+                    Ok(vec![1, 2, 3, 4])
+                },
+                move || {
+                    let _ = cancel_tx.send(());
+                },
+            ),
             S_OK
         );
         assert_eq!(XAsyncGetStatus(&mut *block, false), E_PENDING);
 
-        // Cancel while the worker is still blocked: triggers OP_CLEANUP immediately.
+        // Cancel while the worker is still blocked: triggers OP_CANCEL and OP_CLEANUP immediately.
         XAsyncCancel(&mut *block);
+        assert_eq!(
+            cancel_rx.try_recv(),
+            Ok(()),
+            "provider cancellation callback did not run"
+        );
         assert_eq!(XAsyncGetStatus(&mut *block, false), E_ABORT);
 
         // Immediately reuse the exact same AsyncBlock for a new pending call.
         let (tx2, rx2) = std::sync::mpsc::channel::<()>();
         let identity2 = 0x2222usize as *const c_void;
         assert_eq!(
-            pending_with(&mut *block, identity2, move || {
-                let _ = rx2.recv();
-                Ok(vec![9, 8])
-            }),
+            pending_with(
+                &mut *block,
+                identity2,
+                move || {
+                    let _ = rx2.recv();
+                    Ok(vec![9, 8])
+                },
+                || {},
+            ),
             S_OK
         );
 
@@ -4868,9 +4981,14 @@ mod monitor_snapshot_tests {
             callback: None,
             internal: [0; 4],
         };
-        let hr = pending_with(&mut block, std::ptr::null(), || -> Result<Vec<u8>, HRESULT> {
-            panic!("simulated pending_with worker panic");
-        });
+        let hr = pending_with(
+            &mut block,
+            std::ptr::null(),
+            || -> Result<Vec<u8>, HRESULT> {
+                panic!("simulated pending_with worker panic");
+            },
+            || {},
+        );
         assert_eq!(hr, S_OK);
         let status = XAsyncGetStatus(&mut block, true);
         assert_eq!(status, E_FAIL);

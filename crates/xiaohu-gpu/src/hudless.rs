@@ -8,7 +8,7 @@
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
-//! depth, while frame generation is on ([`wanted`]): the target is one
+//! depth, while a generator that reads it is on ([`wanted`]): the target is one
 //! the title presents ([`SHOWN`]) and the draw is the title's interface
 //! composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle, one
 //! instance). One copy a list ([`crate::host::HostList::hudless`]); a
@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::Interface;
 
+use crate::dlssfg::Generator;
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
@@ -94,15 +95,33 @@ pub(crate) fn is_off() -> bool {
     })
 }
 
+/// Whether `generator` reads the colour without the interface: the vendors' do,
+/// the layer's own says so itself ([`crate::mvfg::reads_bare`]).
+pub(crate) fn read_by(generator: Generator) -> bool {
+    match generator {
+        Generator::Dlss | Generator::Fsr => true,
+        Generator::Mvfg => crate::mvfg::reads_bare(),
+    }
+}
+
+/// Whether the layer's own frame generation, making `each` frames to one of the
+/// title's with `running`, reads the colour without the interface.
+fn read_by_running(each: u32, running: Option<Generator>) -> bool {
+    each != 0 && running.is_some_and(read_by)
+}
+
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
+/// frame generation is on (`crate::dlssfg`) with a generator that reads it
+/// ([`read_by`]) or Streamline's asks for it, and the capture has not been
 /// switched off with `XIAOHU_FG_HUDLESS=0`, `VICTORY_FG_HUDLESS=0`, or
 /// `VICTORY_FRAMEGEN_HUDLESS=0` (the escape hatch if the composite detection
 /// ever misbehaves on a machine: frame generation then works without UI
 /// exclusion).
 #[inline]
 pub(crate) fn wanted() -> bool {
-    !is_off() && (crate::dlssfg::generated_each() != 0 || crate::slfg::title_hudless_now())
+    !is_off()
+        && (read_by_running(crate::dlssfg::generated_each(), crate::dlssfg::running())
+            || crate::slfg::title_hudless_now())
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -579,8 +598,9 @@ pub(crate) fn presented(shown: &ID3D12Resource, editor_frame: Option<u64>) -> Op
     first
 }
 
-/// Releases the HUD-less capture textures once frame generation is off and
-/// no pending or submitted copies still reference them.
+/// Releases the HUD-less capture textures once nothing reads them any more
+/// (frame generation off, or a generator that does not) and no pending or
+/// submitted copies still reference them.
 pub(crate) fn reclaim_idle_textures() {
     if wanted() {
         return;
@@ -715,6 +735,27 @@ mod tests {
         assert_eq!(ids(&submitted), [5, 8]);
         assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
     }
+    /// For MVFG its own rule holds (`crate::mvfg::reads_bare`): where that says no,
+    /// nothing is copied, no texture is made and no barrier recorded for it, at any
+    /// number of generated frames.
+    #[test]
+    fn only_a_generator_that_reads_the_picture_without_the_interface_has_it_copied() {
+        for each in 1..=5 {
+            assert!(read_by_running(each, Some(Generator::Dlss)), "DLSS, {each}");
+            assert!(read_by_running(each, Some(Generator::Fsr)), "FSR, {each}");
+            assert_eq!(
+                read_by_running(each, Some(Generator::Mvfg)),
+                crate::mvfg::reads_bare(),
+                "MVFG, {each}"
+            );
+        }
+        for generator in [Generator::Dlss, Generator::Fsr, Generator::Mvfg] {
+            assert!(!read_by_running(0, Some(generator)), "{generator:?} is off");
+        }
+        assert!(!read_by_running(1, None));
+        assert_eq!(read_by(Generator::Mvfg), crate::mvfg::reads_bare());
+    }
+
     #[test]
     fn hudless_off_words_are_case_insensitive() {
         for value in [

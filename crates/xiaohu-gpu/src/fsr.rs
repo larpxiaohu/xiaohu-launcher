@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
+use crate::dlss::{History, Moves, Refusal};
 use crate::ffx::{self, Header};
 use crate::object::This;
 
@@ -353,7 +354,11 @@ fn newest_major_of(asked: &str) -> Option<u32> {
 }
 
 /// The versions to try, in order: the one picked, and behind an FSR 4 the newest FSR 3 there is.
-fn to_try(offered: &[(u64, String)], newest: Option<u32>) -> Vec<(u64, &str)> {
+/// With `keep` ([`ffx::keep_to_version`]) and a version asked for, every one up to it.
+fn to_try(offered: &[(u64, String)], newest: Option<u32>, keep: bool) -> Vec<(u64, &str)> {
+    if let Some(cap) = newest.filter(|_| keep) {
+        return ffx::within(offered, cap);
+    }
     let first = ffx::pick_provider(offered, newest);
     let older = ffx::pick_provider(offered, Some(3));
     first.into_iter().chain(older.filter(|&(id, _)| first.is_some_and(|f| f.0 != id))).collect()
@@ -510,16 +515,81 @@ impl Drop for Runtime {
     }
 }
 
-/// The FSR side of a context the title made: the runtime's, if it made one.
-pub(crate) struct Context {
-    runtime: Option<Arc<Runtime>>,
+/// What the title asked of its context ([`CreateUpscale`]), and the version of
+/// its headers: enough to make it again.
+#[derive(Clone, Copy)]
+struct Asked {
+    flags: u32,
+    version: Option<u32>,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
 }
 
+/// The FSR side of a context the title made: the runtime's, if it made one.
+pub(crate) struct Context {
+    asked: Asked,
+    /// (Its lock comes before those of the runtime's making.)
+    runtime: Mutex<Option<Arc<Runtime>>>,
+    /// The runtime refused it, how often and when ([`try_again`]).
+    refused: Mutex<Option<Refusal>>,
+    /// Those that recorded nothing included.
+    dispatches: AtomicU64,
+    history: History,
+}
+
+/// `XIAOHU_FSR_TRY_AGAIN` (on): a context AMD's runtime refused is made at a
+/// later dispatch ([`try_again`]).
+fn tries_again() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_FSR_TRY_AGAIN",
+        "VICTORY_FSR_TRY_AGAIN",
+        "an FSR upscaler that was refused is made at a later frame",
+    )
+}
+
+/// Fills an empty `slot` by `make` once the wait after the last refusal is over
+/// ([`Refusal::over`]: after a second, then twice as long each time, a few
+/// times in all). The title asks once for its context and does not look at the
+/// answer: left empty, the picture stands still under a live interface until
+/// the player changes the upscaler, for one moment without card memory.
+fn try_again<T>(
+    slot: &mut Option<T>,
+    refused: &mut Option<Refusal>,
+    now: impl Fn() -> Instant,
+    make: impl FnOnce() -> Option<T>,
+) {
+    if slot.is_some() || !refused.is_some_and(|r| r.over(now())) {
+        return;
+    }
+    *slot = make();
+    *refused = if slot.is_some() { None } else { Some(Refusal::after(*refused, now())) };
+}
+
+impl Context {
+    fn runtime(&self) -> Option<Arc<Runtime>> {
+        self.runtime.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// [`Context::runtime`] for a dispatch, made now if it was refused before.
+    fn runtime_or_again(&self) -> Option<Arc<Runtime>> {
+        let mut slot = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() && tries_again() {
+            let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+            try_again(&mut *slot, &mut *refused, Instant::now, || {
+                let made = make(&self.asked).ok()?;
+                tracing::info!("FSR: the upscaler context that was refused was made at a later try (XIAOHU_FSR_TRY_AGAIN)");
+                Some(made)
+            });
+        }
+        slot.clone()
+    }
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
-        if let Some(runtime) = self.runtime.take() {
+        if let Some(runtime) = self.runtime.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             if ffx::safe_switch() {
                 RETIRE_TRACKER.mark_owner_dropped(&runtime.retired_by_owner);
             }
@@ -580,11 +650,65 @@ fn title_version(desc: *const u8) -> Option<u32> {
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
 /// none). Returns the context and the runtime's result; a refused context
-/// has no runtime, and its dispatches record nothing.
+/// has no runtime, and its dispatches record nothing until one is made
+/// ([`Context::runtime_or_again`]).
 pub(crate) fn create(desc: *const u8) -> (Context, u32) {
-    let _zone = xiaohu_tracy::zone!("upscaler: FSR context");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
+    let asked = Asked {
+        flags: title.flags,
+        version: title_version(desc),
+        max_render: title.max_render,
+        max_upscale: title.max_upscale,
+    };
+    wait_for_retiring();
+    let (runtime, code) = match make(&asked) {
+        Ok(runtime) => (Some(runtime), ffx::OK),
+        Err(code) => (None, code),
+    };
+    let refused = runtime.is_none().then(|| Refusal::after(None, Instant::now()));
+    let context = Context {
+        asked,
+        runtime: Mutex::new(runtime),
+        refused: Mutex::new(refused),
+        dispatches: AtomicU64::new(0),
+        history: History::default(),
+    };
+    (context, code)
+}
+
+/// The contexts the title let go are destroyed before another is made
+/// ([`RETIRE_TRACKER`]).
+fn wait_for_retiring() {
+    if !ffx::safe_switch() || RETIRE_TRACKER.pending_count() == 0 {
+        return;
+    }
+    let pending_before = RETIRE_TRACKER.pending_count();
+    let _ = crate::host::drain_landed(RETIRE_WAIT_TIMEOUT);
+    let (drained, waited) = RETIRE_TRACKER.wait_all_dropped(RETIRE_WAIT_TIMEOUT);
+    let waits = SAFE_SWITCH_WAITS.fetch_add(1, Relaxed) + 1;
+    if drained {
+        tracing::info!(
+            waits,
+            pending_before,
+            waited_ms = waited.as_millis() as u64,
+            "FSR: waited for retiring upscaler context to destroy before recreate (XIAOHU_FSR_SAFE_SWITCH)"
+        );
+    } else {
+        let timeouts = SAFE_SWITCH_TIMEOUTS.fetch_add(1, Relaxed) + 1;
+        tracing::warn!(
+            waits,
+            timeouts,
+            pending = RETIRE_TRACKER.pending_count(),
+            waited_ms = waited.as_millis() as u64,
+            "FSR: timed out waiting for retiring upscaler context to destroy; continuing recreate (XIAOHU_FSR_SAFE_SWITCH)"
+        );
+    }
+}
+
+/// The runtime's context for what the title asked; Err: its answer.
+fn make(title: &Asked) -> Result<Arc<Runtime>, u32> {
+    let _zone = xiaohu_tracy::zone!("upscaler: FSR context");
     let refused = |why: &str, result: u32| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!(
@@ -592,10 +716,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             "FSR: the title's upscaler context was not made: {why}; its dispatches record nothing and the output keeps \
              what it had"
         );
-        (
-            Context { runtime: None, max_render: [0, 0], max_upscale: [0, 0] },
-            if result == ffx::OK { ffx::ERROR } else { result },
-        )
+        Err(if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api() else { return refused("no FidelityFX runtime", ffx::ERROR) };
     if ffx::backend().is_none() {
@@ -606,9 +727,12 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     } else {
         title.flags
     };
-    let version = title_version(desc);
+    let version = title.version;
     let offered = ffx::versions(ffx::CREATE_UPSCALE);
-    let picked = to_try(&offered, newest_major());
+    let keep = ffx::keep_to_version();
+    let picked = to_try(&offered, newest_major(), keep);
+    // (A version was asked for, and there are some up to it: no other.)
+    let default_too = newest_major().is_none() || !keep || picked.is_empty();
     let try_create = |override_id: Option<u64>| -> (ffx::Context, u32) {
         let Some(mut backend) = ffx::backend() else {
             return (std::ptr::null_mut(), ffx::ERROR);
@@ -643,29 +767,6 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
         (context, result)
     };
-    if ffx::safe_switch() && RETIRE_TRACKER.pending_count() > 0 {
-        let pending_before = RETIRE_TRACKER.pending_count();
-        let _ = crate::host::drain_landed(RETIRE_WAIT_TIMEOUT);
-        let (drained, waited) = RETIRE_TRACKER.wait_all_dropped(RETIRE_WAIT_TIMEOUT);
-        let waits = SAFE_SWITCH_WAITS.fetch_add(1, Relaxed) + 1;
-        if drained {
-            tracing::info!(
-                waits,
-                pending_before,
-                waited_ms = waited.as_millis() as u64,
-                "FSR: waited for retiring upscaler context to destroy before recreate (XIAOHU_FSR_SAFE_SWITCH)"
-            );
-        } else {
-            let timeouts = SAFE_SWITCH_TIMEOUTS.fetch_add(1, Relaxed) + 1;
-            tracing::warn!(
-                waits,
-                timeouts,
-                pending = RETIRE_TRACKER.pending_count(),
-                waited_ms = waited.as_millis() as u64,
-                "FSR: timed out waiting for retiring upscaler context to destroy; continuing recreate (XIAOHU_FSR_SAFE_SWITCH)"
-            );
-        }
-    }
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -675,6 +776,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     };
     memory("right before the FSR context is made");
     let (mut made, mut selected) = (None, "default");
+    let mut last = ffx::ERROR;
     for &(id, name) in &picked {
         let (ctx, res) = try_create(Some(id));
         if res == ffx::OK && !ctx.is_null() {
@@ -687,8 +789,11 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
             provider = name,
             "Xiaohu FSR: this version was refused; trying the next one, the FidelityFX loader's default last"
         );
+        last = res;
     }
-    let (mut context, result) = made.unwrap_or_else(|| try_create(None));
+    let (mut context, result) = made.unwrap_or_else(|| {
+        if default_too { try_create(None) } else { (std::ptr::null_mut(), last) }
+    });
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -719,17 +824,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         );
     }
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (
-        Context {
-            runtime: Some(Arc::new(Runtime {
-                context: Mutex::new(context),
-                retired_by_owner: AtomicBool::new(false),
-            })),
-            max_render: title.max_render,
-            max_upscale: title.max_upscale,
-        },
-        ffx::OK,
-    )
+    Ok(Arc::new(Runtime { context: Mutex::new(context), retired_by_owner: AtomicBool::new(false) }))
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -738,7 +833,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
 /// None: not passed (no runtime context, or another query), for
 /// [`crate::dlss::query`] to answer.
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
-    let runtime = ctx.runtime.as_ref()?;
+    let runtime = ctx.runtime()?;
     let api = ffx::api()?;
     // SAFETY: the title's description, its header first.
     let kind = unsafe { desc.cast::<Header>().read_unaligned() }.kind;
@@ -755,23 +850,6 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
     Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
-}
-
-/// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
-/// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
-    const MAP: [(u32, u32); 9] = [
-        (ffx::STATE_UNORDERED_ACCESS, 0x8),
-        (ffx::STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),   // pixel read
-        (1 << 4, 0x800),  // copy source
-        (1 << 5, 0x400),  // copy destination
-        (1 << 6, 0x200),  // indirect argument
-        (1 << 8, 0x4),    // render target
-        (1 << 9, 0x10),   // depth attachment
-        (1 << 0, 0),      // common
-    ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
 }
 
 fn once_failed(what: &str, result: u32) {
@@ -852,13 +930,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let _zone = xiaohu_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
+    let dispatch_id = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let Some(api) = ffx::api() else { return ffx::ERROR };
-    let Some(runtime) = ctx.runtime.clone() else {
+    let Some(runtime) = ctx.runtime_or_again() else {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
     if ffx::safe_switch()
-        && !dispatch_fits_context(title.render, title.upscale, ctx.max_render, ctx.max_upscale)
+        && !dispatch_fits_context(title.render, title.upscale, ctx.asked.max_render, ctx.asked.max_upscale)
     {
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -866,8 +945,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             tracing::warn!(
                 render = format_args!("{}x{}", title.render[0], title.render[1]),
                 upscale = format_args!("{}x{}", title.upscale[0], title.upscale[1]),
-                max_render = format_args!("{}x{}", ctx.max_render[0], ctx.max_render[1]),
-                max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
+                max_render = format_args!("{}x{}", ctx.asked.max_render[0], ctx.asked.max_render[1]),
+                max_upscale = format_args!("{}x{}", ctx.asked.max_upscale[0], ctx.asked.max_upscale[1]),
                 "FSR: skipping dispatch whose render/upscale size exceeds context bounds (said once; counted)"
             );
         }
@@ -875,46 +954,29 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     }
     let mut code = ffx::ERROR;
     let mut ran = false;
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_upscaler(title_list, |list, state| {
         ran = true;
         // Time the dispatch as its own zone in the `XIAOHU_CARD_TIMES` sums.
         crate::cardzones::own(list, "layer: upscaler (FSR)");
         let named = title.resources.map(|r| r.resource as This);
+        let stated = title.resources.map(|r| r.state);
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
         let stack = stack_slots();
         let resolve_first = resolve_order_enabled();
-        let collect_moved = |buf: &mut [(usize, u32, u32); RESOURCE_COUNT]| -> (usize, Vec<(usize, u32, u32)>) {
-            let candidates = (0..RESOURCE_COUNT)
-                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-                .filter(|&i| title.resources[i].state & needs(i) == 0)
-                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-                .filter(|&(_, from, to)| from != to);
-            if stack {
-                let mut count = 0;
-                for entry in candidates {
-                    buf[count] = entry;
-                    count += 1;
-                }
-                (count, Vec::new())
-            } else {
-                (0, candidates.collect::<Vec<_>>())
-            }
+        let order = crate::dlss::input_order();
+        let move_inputs = || {
+            let moves = Moves::of(
+                &named,
+                &stated,
+                order,
+                |t| crate::resource::host_side(t).is_some(),
+                |t| crate::resource::alias_of(t).is_some(),
+            );
+            moves.go(list, &named, order);
+            moves
         };
-        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
-        let mut heap_transitions = Vec::new();
-        let mut transition_count = 0usize;
-        if !resolve_first {
-            let (c, h) = collect_moved(&mut transitions);
-            transition_count = c;
-            heap_transitions = h;
-            let moved: &[(usize, u32, u32)] =
-                if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
-            for &(i, from, to) in moved {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-            }
-        }
+        let mut moves = if resolve_first { Moves::default() } else { move_inputs() };
         let resource = |i: usize| match i {
             OUTPUT => crate::dlss::output_resource(list, named[i]),
             _ => crate::dlss::input_resource(list, named[i]),
@@ -937,31 +999,35 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut result = None;
         if missing.is_empty() {
             if resolve_first {
-                let (c, h) = collect_moved(&mut transitions);
-                transition_count = c;
-                heap_transitions = h;
-                let moved: &[(usize, u32, u32)] =
-                    if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
-                for &(i, from, to) in moved {
-                    crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-                }
-                note_resolve_order_once(true, moved.len());
+                moves = move_inputs();
+                note_resolve_order_once(true, moves.list().len());
             }
-            let moved: &[(usize, u32, u32)] =
-                if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
             list.leave_mesh();
             crate::barriers::drop_covered::opaque(list);
             crate::barriers::dirty_stages::mark_all(list);
             let mut d = title;
-            if force_reset {
-                d.reset = 1;
+            let title_reset = title.reset != 0 || force_reset;
+            let gaps = crate::dlss::history_gap();
+            let now_us = crate::host::now_us();
+            let anew = gaps && ctx.history.needs_reset_at(dispatch_id, false, now_us);
+            if anew && !title_reset && dispatch_id > 1 {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(
+                        dispatch = dispatch_id,
+                        "FSR: history restarted, this dispatch does not follow the last one (XIAOHU_UPSCALER_HISTORY_GAP; \
+                         said 3 times at most)"
+                    );
+                }
             }
+            let reset = title_reset || anew;
+            d.reset = u8::from(reset);
+            d.jitter = crate::dlss::sanitize_jitter(d.jitter);
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
-                    Some(h) => ffx::resource(h, stated),
+                    Some(h) => ffx::resource(h, moves.stated(i, &named, &stated)),
                     None => ffx::Resource::NONE,
                 };
             }
@@ -994,7 +1060,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources (`sanitized_color` stays alive through dispatch).
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let recorded = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            ctx.history.ran_at(dispatch_id, recorded == ffx::OK, now_us);
+            result = Some((recorded, reset));
             drop(sanitized_color);
             drop(particles);
         } else {
@@ -1011,8 +1079,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        let moved: &[(usize, u32, u32)] =
-            if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
+        let moved = moves.list();
         let restore_moved = |list: &crate::host::HostList| {
             if resolve_first {
                 for &(i, from, to) in moved.iter().rev() {
@@ -1024,7 +1091,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
         };
-        let Some(result) = result else {
+        let Some((result, reset)) = result else {
             restore_moved(list);
             return;
         };
@@ -1048,7 +1115,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     upscale: title.upscale,
                     vectors_scale: title.vectors_scale,
                     jitter: title.jitter,
-                    reset: title.reset != 0 || force_reset,
+                    reset,
                     planes: title.planes,
                     fov: title.fov,
                     depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -1094,10 +1161,58 @@ mod tests {
             assert_eq!(newest_major_of(other), None, "{other}");
         }
         let offered = [(7, "4.1.2".to_owned()), (4, "3.1.6".to_owned()), (2, "2.3.4".to_owned())];
-        assert_eq!(to_try(&offered, None), [(7, "4.1.2"), (4, "3.1.6")]);
-        assert_eq!(to_try(&offered, Some(3)), [(4, "3.1.6")]);
-        assert_eq!(to_try(&offered[1..], None), [(4, "3.1.6")]);
-        assert!(to_try(&[], None).is_empty());
+        for keep in [false, true] {
+            assert_eq!(to_try(&offered, None, keep), [(7, "4.1.2"), (4, "3.1.6")]);
+            assert_eq!(to_try(&offered[1..], None, keep), [(4, "3.1.6")]);
+            assert!(to_try(&[], None, keep).is_empty());
+        }
+        assert_eq!(to_try(&offered, Some(3), false), [(4, "3.1.6")]);
+        // Asked for 3.1: the older ones behind it, and FSR 4 at no place.
+        assert_eq!(to_try(&offered, Some(3), true), [(4, "3.1.6"), (2, "2.3.4")]);
+    }
+
+    #[test]
+    fn a_refused_context_is_made_at_a_later_dispatch_and_not_at_every_one() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut slot = None;
+        let mut refused = Some(Refusal::after(None, start));
+        let mut ask = |slot: &mut Option<u32>, ms: u64, answer: Option<u32>| {
+            let mut asked = false;
+            try_again(slot, &mut refused, || at(ms), || {
+                asked = true;
+                answer
+            });
+            asked
+        };
+        // Not in the frames right behind the refusal.
+        assert!(!ask(&mut slot, 16, Some(1)));
+        // Refused again a second later: then after two.
+        assert!(ask(&mut slot, 1000, None));
+        assert!(!ask(&mut slot, 2500, Some(1)));
+        assert!(ask(&mut slot, 3000, Some(1)));
+        assert_eq!(slot, Some(1));
+        // Made: never again.
+        assert!(!ask(&mut slot, 600_000, Some(2)));
+        // A context that was never refused is not made here.
+        let mut empty: Option<u32> = None;
+        try_again(&mut empty, &mut None, Instant::now, || panic!("not refused"));
+        assert_eq!(empty, None);
+    }
+
+    #[test]
+    fn a_context_refused_every_time_is_given_up() {
+        let start = Instant::now();
+        let mut slot: Option<u32> = None;
+        let mut refused = Some(Refusal::after(None, start));
+        let mut asked = 0;
+        for second in 0..3600 {
+            try_again(&mut slot, &mut refused, || start + Duration::from_secs(second), || {
+                asked += 1;
+                None
+            });
+        }
+        assert!((2..10).contains(&asked), "{asked} tries in an hour");
     }
 
     #[test]

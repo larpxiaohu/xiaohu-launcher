@@ -376,8 +376,7 @@ impl Drop for SnapshotGuard {
 fn copy_unlocked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
-        is_one("XIAOHU_FEED_COPY_UNLOCKED") || is_one("VICTORY_FEED_COPY_UNLOCKED")
+        xiaohu_core::switch::asked_either("XIAOHU_FEED_COPY_UNLOCKED", "VICTORY_FEED_COPY_UNLOCKED").unwrap_or(false)
     })
 }
 
@@ -387,10 +386,7 @@ fn copy_unlocked() -> bool {
 pub fn heap_event_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let val = std::env::var("XIAOHU_HEAP_EVENT_BATCH")
-            .or_else(|_| std::env::var("VICTORY_HEAP_EVENT_BATCH"))
-            .ok();
-        !matches!(val.as_deref().map(str::trim), Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO"))
+        xiaohu_core::switch::asked_either("XIAOHU_HEAP_EVENT_BATCH", "VICTORY_HEAP_EVENT_BATCH").unwrap_or(true)
     })
 }
 
@@ -401,16 +397,7 @@ pub fn heap_event_batch() -> bool {
 /// `Feed` fields instead of `lock xadd` atomics under `FEED`.
 fn heapfeed_fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let val = std::env::var("XIAOHU_HEAPFEED_FAST")
-            .or_else(|_| std::env::var("VICTORY_HEAPFEED_FAST"))
-            .ok();
-        match val.as_deref().map(str::trim) {
-            Some("0") => false,
-            Some("1") => true,
-            _ => true,
-        }
-    })
+    *ON.get_or_init(|| xiaohu_core::switch::asked_either("XIAOHU_HEAPFEED_FAST", "VICTORY_HEAPFEED_FAST").unwrap_or(true))
 }
 
 /// `XIAOHU_FEED_SLOTS` (or `VICTORY_FEED_SLOTS`): zero-allocation 64-slot
@@ -423,11 +410,11 @@ fn feed_slots_threshold() -> Option<usize> {
         let val = std::env::var("XIAOHU_FEED_SLOTS")
             .or_else(|_| std::env::var("VICTORY_FEED_SLOTS"))
             .ok();
-        match val.as_deref().map(str::trim) {
-            Some("0") => None,
-            Some("1") => Some(4 * 1024),
-            Some(s) if !s.is_empty() => s.parse::<usize>().ok().filter(|&n| n >= 256),
-            _ => lanes::enabled().then_some(lanes::TLS_MAX_COPY),
+        let said = val.as_deref().map(xiaohu_core::switch::unquoted).filter(|s| !s.is_empty());
+        match said.map(|s| (xiaohu_core::switch::on_off(s), s)) {
+            Some((Some(on), _)) => on.then_some(4 * 1024),
+            Some((None, s)) => s.parse::<usize>().ok().filter(|&n| n >= 256),
+            None => lanes::enabled().then_some(lanes::TLS_MAX_COPY),
         }
     })
 }
@@ -440,16 +427,23 @@ fn feed_slots_threshold() -> Option<usize> {
 fn trim_feed_clock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let val = std::env::var("XIAOHU_TRIM_FEED_CLOCK")
-            .or_else(|_| std::env::var("VICTORY_TRIM_FEED_CLOCK"))
-            .ok();
-        match val.as_deref().map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => !cfg!(feature = "diagnostics"),
-        }
+        xiaohu_core::switch::asked_either("XIAOHU_TRIM_FEED_CLOCK", "VICTORY_TRIM_FEED_CLOCK")
+            .unwrap_or(!cfg!(feature = "diagnostics"))
     })
 }
+
+/// The switches read here, for the test that puts every switch through every
+/// word (`perf_flag_words_test.rs`).
+#[cfg(test)]
+pub(crate) const SWITCHES: [(&str, fn() -> bool); 7] = [
+    ("XIAOHU_FEED_COPY_UNLOCKED", copy_unlocked),
+    ("XIAOHU_HEAP_COPY_COMPACT", heap_copy_compact),
+    ("XIAOHU_HEAP_EVENT_BATCH", heap_event_batch),
+    ("XIAOHU_HEAPFEED_FAST", heapfeed_fast),
+    ("XIAOHU_FEED_SLOTS", || feed_slots_threshold().is_some()),
+    ("XIAOHU_TRIM_FEED_CLOCK", trim_feed_clock),
+    ("XIAOHU_FEED_TLS_LANES", lanes::enabled),
+];
 
 #[derive(Clone, Copy)]
 struct FeedConfig {
@@ -518,10 +512,12 @@ fn watch_range() -> (u64, u64) {
     if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
         return (state.start, state.end);
     }
-    (
-        RANGE[0].load(Ordering::Acquire),
-        RANGE[1].load(Ordering::Acquire),
-    )
+    // The end publishes the start. Reading them in the other order can
+    // give a lane a zero base and a real end during the first fill.
+    let end = RANGE[1].load(Ordering::Acquire);
+    #[cfg(test)]
+    moment::reached(moment::Moment::RangeEnd);
+    if end == 0 { (0, 0) } else { (RANGE[0].load(Ordering::Acquire), end) }
 }
 
 #[inline]
@@ -2043,8 +2039,31 @@ pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
 /// `crate::watch::kernel_wrote`, `crate::queue::Written`): what of it lies
 /// in the fed heap goes up to the card buffer as an announcement does, since
 /// title memory is the truth of every byte the CPU writes there.
+///
+/// Before the card buffer is made there is no range to look in, and the first
+/// fill carries the bytes. A fill under way may have read them already, before
+/// they were stored: the feed's lock is taken once, so that the fill either
+/// comes after this and reads them, or is over and its range is known. Only
+/// for a write in the title's graphics heap, which what is fed lies in and
+/// whose place is known since the title reserved it: the many writes elsewhere
+/// until then take no lock.
+///
+/// The caller may hold locks of its own, but none that is taken under the
+/// feed's.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = watch_range();
+    if len == 0 || !on() {
+        return;
+    }
+    let (mut start, mut end) = watch_range();
+    if end == 0 {
+        if !crate::regions::meets_graphics_heap(at, at.saturating_add(len)) {
+            return;
+        }
+        #[cfg(test)]
+        moment::reached(moment::Moment::LayerBeforeLock);
+        drop(feed());
+        (start, end) = watch_range();
+    }
     let (start, end) = (start as usize, end as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
@@ -3286,8 +3305,7 @@ pub(super) fn last_writers(spans: impl Iterator<Item = (u64, u64)>) -> Vec<(usiz
 fn heap_copy_compact() -> bool {
     static COMPACT: OnceLock<bool> = OnceLock::new();
     *COMPACT.get_or_init(|| {
-        let is_one = |k: &str| std::env::var_os(k).is_some_and(|v| v == "1");
-        is_one("XIAOHU_HEAP_COPY_COMPACT") || is_one("VICTORY_HEAP_COPY_COMPACT")
+        xiaohu_core::switch::asked_either("XIAOHU_HEAP_COPY_COMPACT", "VICTORY_HEAP_COPY_COMPACT").unwrap_or(false)
     })
 }
 
@@ -3397,6 +3415,37 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             && let Some(buf) = q.buffer
         {
             crate::host::retire(buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod moment {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Moment {
+        /// A write of the layer's own found no range, and takes the feed's
+        /// lock next (`super::layer_wrote`).
+        LayerBeforeLock,
+        RangeEnd,
+    }
+
+    type Then = Box<dyn FnOnce()>;
+
+    std::thread_local! {
+        static THEN: RefCell<Option<(Moment, Then)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `then` once, when this thread next comes by `at`.
+    pub(super) fn at(at: Moment, then: impl FnOnce() + 'static) {
+        THEN.set(Some((at, Box::new(then))));
+    }
+
+    pub(super) fn reached(here: Moment) {
+        let then = THEN.with_borrow_mut(|then| then.take_if(|(at, _)| *at == here));
+        if let Some((_, then)) = then {
+            then();
         }
     }
 }
@@ -4539,5 +4588,85 @@ mod tests {
                 .any(|(_, _, entry)| Arc::ptr_eq(entry, &job)),
             "SnapshotGuard must remove snapshot entry on unwind"
         );
+    }
+
+    /// Until the heap's range is known, a write of the layer's takes the feed's
+    /// lock where it meets the title's graphics heap, and nowhere else.
+    #[test]
+    fn a_write_outside_the_graphics_heap_takes_no_lock_before_the_fill() {
+        const NAME: &str = "a_write_outside_the_graphics_heap_takes_no_lock_before_the_fill";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::{cell::Cell, rc::Rc};
+            const HEAP: usize = 0x10_0000_0000;
+            const LEN: usize = 1 << 20;
+            let locks = |at: usize, len: usize| {
+                let seen = Rc::new(Cell::new(false));
+                let set = seen.clone();
+                moment::at(moment::Moment::LayerBeforeLock, move || set.set(true));
+                layer_wrote(at, len);
+                seen.get()
+            };
+            assert!(!locks(HEAP, 512), "the feed is not on");
+            hooked();
+            crate::regions::reserved(HEAP, LEN, 0x2000, 0x27, 0x2004, false);
+            for (at, len) in [(HEAP - 512, 512), (HEAP + LEN, 512), (HEAP + 512, 0)] {
+                assert!(!locks(at, len), "{at:#x}+{len:#x}");
+            }
+            for (at, len) in [(HEAP - 511, 512), (HEAP, 512), (HEAP + LEN - 1, 512)] {
+                assert!(locks(at, len), "{at:#x}+{len:#x}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_first_fill_between_range_loads_never_gives_a_lane_a_zero_base() {
+        const NAME: &str = "a_first_fill_between_range_loads_never_gives_a_lane_a_zero_base";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            const START: u64 = 0x1000_0000;
+            moment::at(moment::Moment::RangeEnd, || {
+                RANGE[0].store(START, Ordering::Release);
+                RANGE[1].store(START + 4096, Ordering::Release);
+            });
+            assert_eq!(watch_range(), (0, 0), "fall back on a missed publication");
+            assert_eq!(watch_range(), (START, START + 4096));
+        });
+    }
+
+    /// A layer write into the graphics heap during the first fill waits for
+    /// the feed lock and announces once the fill publishes the range.
+    #[test]
+    fn a_layers_write_during_first_fill_waits_for_the_feed_lock_and_announces() {
+        const NAME: &str = "a_layers_write_during_first_fill_waits_for_the_feed_lock_and_announces";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use std::sync::mpsc::channel;
+            let write_len = lanes::TLS_MAX_COPY + 64;
+            let buf = vec![0u8; write_len.max(1 << 16)];
+            let heap = buf.as_ptr() as usize;
+            let len = buf.len();
+            hooked();
+            crate::regions::reserved(heap, len, 0x2000, 0x27, 0x2004, false);
+            let before = test_dropped_counts();
+            let guard = feed();
+            let (reached_tx, reached_rx) = channel();
+            let (done_tx, done_rx) = channel();
+            let writer = std::thread::spawn(move || {
+                moment::at(moment::Moment::LayerBeforeLock, move || reached_tx.send(()).unwrap());
+                layer_wrote(heap, write_len);
+                done_tx.send(()).unwrap();
+            });
+            reached_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(
+                done_rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(),
+                "layer_wrote must wait for the in-progress first fill lock"
+            );
+            RANGE[0].store(heap as u64, Ordering::Release);
+            RANGE[1].store((heap + len) as u64, Ordering::Release);
+            drop(guard);
+            done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            writer.join().unwrap();
+            let after = test_dropped_counts();
+            assert_eq!(after.0 - before.0, 1, "write after fill published range must be announced");
+            assert_eq!(after.1 - before.1, write_len as u64);
+        });
     }
 }

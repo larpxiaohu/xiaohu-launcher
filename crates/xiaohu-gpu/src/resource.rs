@@ -2214,38 +2214,42 @@ pub(crate) enum Left {
 /// For a shader view placed at `address` with the resource description
 /// `desc` (words), in `format` (the view's): the title texture the host
 /// writes there, if the pair table casts its format to `format`
-/// (`crate::formatviews`). `Ok`: that texture and its host copy (made now
-/// if it is not: whether it is castable is known only once it is made),
-/// castable to `format`, of the shape [`alias_of`] takes: the view is a
+/// (`crate::formatviews`). `Ok`: that texture, pinned, and its host copy
+/// (made now if it is not: whether it is castable is known only once it is
+/// made), castable to `format`, of the shape [`alias_of`] takes: the view is a
 /// view of it. `Err`: why the view is left to the copy. `None`: no such
 /// pair at that address.
 pub(crate) fn cast_at(
     address: u64,
     desc: &[u32; 14],
     format: u32,
-) -> Option<Result<(This, std::sync::Arc<HostTexture>), Left>> {
+) -> Option<Result<(Pinned, std::sync::Arc<HostTexture>), Left>> {
     // SAFETY: 56 bytes in the description's layout.
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    let written = {
-        // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        let written = *targets.get(&address)? as This;
-        let w = &resource(written).desc;
-        if !crate::formatviews::pair(w.format, format) {
-            return None;
-        }
-        if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
-            return Some(Err(Left::Shape));
-        }
-        written
-    };
-    // shortcut: as for `alias_of`'s answer, the texture is used after the
-    // table's lock is let go: the title releases a texture only after the
-    // lists that name it ran, and rewrites the views placed at it.
-    match hosted(written, true) {
+    // The record may be an old one, of a slot nothing reads any more, and the
+    // texture there now another, which the title may release on another thread
+    // while its host copy is made here.
+    let written = target_at(address)?;
+    let w = &resource(written.get()).desc;
+    if !crate::formatviews::pair(w.format, format) {
+        return None;
+    }
+    if !fills(&read) || !one_texture(&read) || !same_shape(w, &read) {
+        return Some(Err(Left::Shape));
+    }
+    match hosted(written.get(), true) {
         Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy))),
         _ => Some(Err(Left::NotCastable)),
     }
+}
+
+/// The title texture the host writes at `address`, pinned. `None` too for one
+/// whose last reference is gone.
+fn target_at(address: u64) -> Option<Pinned> {
+    // Under the table's lock: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let written = *targets.get(&address)? as This;
+    object::try_add_ref(written).then(|| Pinned(written))
 }
 
 /// Whether `texture` is the host copy of the title texture the host writes
@@ -3518,6 +3522,25 @@ impl Drop for Held {
     }
 }
 
+/// As [`Held`], for a place under locks the end of a texture takes too (a view
+/// slot's making). Where the title let go of the texture meanwhile, its end
+/// is left to `xiaohu-drop`.
+pub(crate) struct Pinned(This);
+
+impl Pinned {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if !object::release_unless_last(self.0) {
+            crate::host::drop_later(Held(self.0));
+        }
+    }
+}
+
 /// Pins a live title texture by raw address if it is still registered in
 /// [`TEXTURES`] and has a non-zero reference count.
 pub(crate) fn held_texture(addr: usize) -> Option<Held> {
@@ -3528,8 +3551,12 @@ pub(crate) fn held_texture(addr: usize) -> Option<Held> {
     if !live.contains(&addr) {
         return None;
     }
-    let this = addr as This;
-    object::try_add_ref(this).then_some(Held(this))
+    pin_texture(addr as This, object::try_add_ref)
+}
+
+fn pin_texture(this: This, try_add_ref: impl FnOnce(This) -> bool) -> Option<Held> {
+    // The creator can publish its first reference just after a failed pin.
+    try_add_ref(this).then(|| Held(this))
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -3939,19 +3966,17 @@ fn hand_out_resource(
     state: u32,
     clear: *const c_void,
     casts: &[u32],
+    for_views: bool,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
+    resource.host.placed.store(for_views, std::sync::atomic::Ordering::Relaxed);
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
-        if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+        if !fills(&desc) && lies_at(resource.data() as u64, at, for_views) {
             object_changed(resource.data() as u64);
         }
     }
@@ -3962,6 +3987,24 @@ fn hand_out_resource(
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+}
+
+/// Notes `texture` as what the host writes at `address` ([`TARGETS_AT`]);
+/// whether it is that now. One made `for_views` ([`texture_at`]: a shader view
+/// placed there with a target's flags in its description), which nothing
+/// writes and which stays for the run, does not take the place of one of the
+/// title's (`XIAOHU_VIEW_KEEPS_TARGET`): no other view there would find what
+/// the title draws, and nothing brings it back.
+fn lies_at(address: u64, texture: usize, for_views: bool) -> bool {
+    let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    if for_views
+        && crate::perf_flags::view_keeps_target()
+        && targets.get(&address).is_some_and(|&there| !made_for_views(there as This))
+    {
+        return false;
+    }
+    targets.insert(address, texture);
+    true
 }
 
 /// A resource of the layer's, not yet in any table and not handed out.
@@ -4153,6 +4196,7 @@ fn committed(
         layout,
         clear,
         casts,
+        false,
         iid,
         out,
     );
@@ -4291,6 +4335,7 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         clear,
         &[],
+        this.is_null(),
         iid,
         out,
     );
@@ -4372,7 +4417,7 @@ fn at_handle(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
+    let hosted = match crate::mips::object_asked(handle, words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -4380,8 +4425,13 @@ fn at_handle(
             }
             return S_OK;
         }
-        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
-        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+        // The title is not told of a texture the host refuses, here as anywhere else ([`hosted`]).
+        crate::mips::AtHandle::Bare => None,
+        crate::mips::AtHandle::Loaded(texture, rest) => {
+            let host = std::sync::Arc::new(HostTexture::own(texture, rest).at_handle());
+            idle::register(&host);
+            Some((host, None))
+        }
     };
     const COMMON: u32 = 0;
     const DEFAULT: HeapProperties = HeapProperties {
@@ -4392,11 +4442,9 @@ fn at_handle(
         visible_nodes: 1,
     };
     let mut resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
-    let host = std::sync::Arc::new(HostTexture::own(texture, rest).at_handle());
-    idle::register(&host);
-    resource.host.made = std::sync::OnceLock::from(Some((host, None)));
+    resource.host.made = std::sync::OnceLock::from(hosted);
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
-    // (Refused, the object is dropped here, and names the handle no more.)
+    // (If handing out fails, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
@@ -4975,6 +5023,7 @@ pub(crate) extern "system" fn create_placed(
         crate::barriers::state_layout(state),
         clear,
         &[],
+        false,
         iid,
         out,
     );
@@ -7410,6 +7459,21 @@ mod host_init_tests {
     }
 
     #[test]
+    fn a_failed_pin_leaves_the_creators_new_references_alone() {
+        let object = Object::new(&RESOURCE_FUNCTIONS);
+        let this = std::ptr::from_ref(&object);
+        let pin = pin_texture(this, |p| {
+            let acquired = object::try_add_ref(p);
+            assert!(!acquired);
+            object::add_ref(p);
+            object::add_ref(p); // Keep the mock alive even on a spurious release.
+            acquired
+        });
+        assert!(pin.is_none());
+        assert_eq!(object::references(this), 2);
+    }
+
+    #[test]
     fn textures_at_pins_the_title_object_until_the_entry_drops() {
         let _alone = alone();
         let memory = vec![0u8; 1 << 16];
@@ -7433,6 +7497,90 @@ mod host_init_tests {
         drop(entry);
         assert!(!textures().contains(&key));
         assert!(!listed());
+        assert_eq!(heap_release(caller), 0);
+    }
+
+    /// The title lets go of a target while a view slot is made from it: the
+    /// target stays until the making is over, and does not end on the making
+    /// thread, which holds locks its end takes.
+    #[test]
+    fn a_target_let_go_during_a_making_outlives_it_and_ends_elsewhere() {
+        let _alone = alone();
+        let memory = vec![0u8; 1 << 16];
+        let address = memory.as_ptr() as u64;
+        let mut desc = copyable_footprints_tests::tex2d_desc(28, 64, 16, 1, 1);
+        desc.flags = 4; // unordered access
+        assert!(!fills(&desc));
+        let desc = ResourceDesc1::from_desc(desc);
+        let mut this = std::ptr::null();
+        let caller = heap();
+        let made = create_at_address(caller, address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+        assert_eq!(made, S_OK);
+        let key = this as usize;
+
+        // Nobody lets go: the pin is given back at once.
+        let pin = target_at(address).expect("the target");
+        assert_eq!((pin.get(), object::references(this)), (this, 2));
+        drop(pin);
+        assert_eq!(object::references(this), 1);
+
+        let ended_here = std::rc::Rc::new(std::cell::Cell::new(false));
+        let told = ended_here.clone();
+        crate::poolheap::ON_GONE.set(Some(Box::new(move |gone, _| told.set(told.get() || gone == key))));
+        let pin = target_at(address).expect("the target");
+        assert_eq!(resource_release(this), 1, "the pin has the last reference");
+        assert!(textures().contains(&key));
+        assert_eq!(resource(pin.get()).desc.flags, 4);
+        drop(pin);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while textures().contains(&key) && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        crate::poolheap::ON_GONE.set(None);
+        assert!(!textures().contains(&key), "it ends");
+        assert!(!ended_here.get(), "not on this thread");
+        assert!(target_at(address).is_none());
+        assert_eq!(heap_release(caller), 0);
+    }
+
+    /// A texture made for a view placed at a target's address, with a target's
+    /// flags in the view's description, leaves the target where it is found.
+    #[test]
+    fn a_texture_made_for_a_view_leaves_the_target_found() {
+        let _on = crate::perf_flags::test_switch::on("XIAOHU_VIEW_KEEPS_TARGET");
+        let _alone = alone();
+        // (Textures made for views stay for the run, and so their memory.)
+        let address = vec![0u8; 1 << 16].leak().as_ptr() as u64;
+        let mut desc = copyable_footprints_tests::tex2d_desc(28, 64, 16, 1, 1);
+        desc.flags = 4; // unordered access
+        let desc = ResourceDesc1::from_desc(desc);
+        // SAFETY: a whole description.
+        let mut words = unsafe { desc1_words(&desc) };
+        let caller = heap();
+        let create = || {
+            let mut this = std::ptr::null();
+            assert_eq!(create_at_address(caller, address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this), S_OK);
+            this
+        };
+        let found = || target_at(address).map(|pin| pin.get());
+
+        let target = create();
+        assert_eq!(found(), Some(target));
+        let seen = texture_at(address, &words).expect("a texture for the view");
+        assert!(made_for_views(seen) && seen != target);
+        assert_eq!(found(), Some(target), "the title's target is hidden");
+
+        // Another of the title's there takes its place, as before.
+        let next = create();
+        assert_eq!(found(), Some(next));
+        assert_eq!(resource_release(target), 0);
+        assert_eq!(found(), Some(next));
+        assert_eq!(resource_release(next), 0);
+        assert_eq!(found(), None);
+        // With no target of the title's there it is found itself, as before.
+        words[4] = 32;
+        let alone_there = texture_at(address, &words).expect("a texture for the view");
+        assert_eq!(found(), Some(alone_there));
         assert_eq!(heap_release(caller), 0);
     }
 
@@ -7591,5 +7739,64 @@ mod host_init_tests {
         assert!(host_copy_made(this).is_none());
         assert_eq!(resource_release(this), 0);
         assert_eq!(heap_release(heap), 0);
+    }
+}
+
+#[cfg(test)]
+mod bare_handle_tests {
+    use super::*;
+
+    /// A loaded handle of no texture, and the description of the objects asked for at it.
+    fn bare_handle() -> (u64, ResourceDesc, [u32; 14]) {
+        let words = [0u32; 14];
+        let desc = ResourceDesc {
+            dimension: 0,
+            alignment: 0,
+            width: 0,
+            height: 0,
+            depth_or_array_size: 0,
+            mip_levels: 0,
+            format: 0,
+            sample_count: 0,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let handle = crate::mips::hand_out_loaded(&crate::mips::Loaded {
+            texture: 0,
+            desc: words,
+            memory: 0,
+            size: 0,
+            row_prefix_len: 0,
+        });
+        (handle, desc, words)
+    }
+
+    #[test]
+    fn a_call_that_hands_out_no_object_leaves_the_handle_as_it_was() {
+        let (handle, desc, words) = bare_handle();
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        let refused = at_handle(handle, desc, &words, 0, std::ptr::null(), &[0xA5; 16], &mut out);
+        assert!(refused < 0 && out.is_null(), "{refused:#x}");
+        let asked = at_handle(handle, desc, &words, 0, std::ptr::null(), &RESOURCE_IIDS[0], std::ptr::null_mut());
+        assert_eq!(asked, crate::object::S_FALSE);
+        assert!(crate::mips::is_loaded(handle), "the title's field names it");
+        crate::mips::field_names(handle, false);
+        assert!(!crate::mips::is_loaded(handle), "no object was left behind to name it");
+    }
+
+    #[test]
+    fn a_loaded_handle_without_a_texture_still_gets_its_object() {
+        let (handle, desc, words) = bare_handle();
+        crate::mips::field_names(handle, true);
+        let mut out: This = std::ptr::null();
+        assert_eq!(at_handle(handle, desc, &words, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        assert!(!out.is_null());
+        assert!(host_copy(out).is_none() && !host_waits(out), "refused for good: no use tries to make it again");
+        crate::mips::field_names(handle, false);
+        assert!(crate::mips::is_loaded(handle), "the object names it");
+        assert_eq!(resource_release(out), 0);
+        assert!(!crate::mips::is_loaded(handle), "its last Release lets the handle go");
     }
 }

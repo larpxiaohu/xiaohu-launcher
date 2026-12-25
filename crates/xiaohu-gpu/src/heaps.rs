@@ -1498,12 +1498,16 @@ static POOLS: Mutex<[Pool; KIND_COUNT]> = Mutex::new([const { Pool::new() }; KIN
 /// foreground coalescing waiters (`XIAOHU_HEAP_GROW_AHEAD`) wake promptly.
 static REFILL_DONE: Condvar = Condvar::new();
 
-/// Opt-in `XIAOHU_HEAP_MAKE_COALESCE=1` (alias `VICTORY_HEAP_MAKE_COALESCE`,
-/// default OFF): coalesces concurrent foreground slow-path `CreateHeap` calls
-/// of the same kind through a per-kind wakeable [`MakerGate`] (at most 250 ms
-/// wait before one bounded fallback maker; past that, wait for a returned range
-/// or maker exit). Never blocks `alloc_bg` workers and leaves `upload_keep` and
-/// `XIAOHU_HEAP_GROW_AHEAD` policies intact.
+/// `XIAOHU_HEAP_MAKE_COALESCE` (alias `VICTORY_HEAP_MAKE_COALESCE`, default OFF
+/// for every kind until a run has shown the gain): threads that want a heap of
+/// the same kind at once wait for one that makes it ([`MakerGate`]) instead of
+/// each making its own. Never holds up the `alloc_bg` workers and leaves
+/// `upload_keep` and `XIAOHU_HEAP_GROW_AHEAD` alone.
+///
+/// Why: in twelve bursts of 4 to 12 upload heaps wanted by as many threads at
+/// once, in the first frames of a world, one came back after another, 10 to
+/// 100 ms apart, the last after 0.07 to 0.97 s, and most lay empty a few seconds
+/// later: a thread wanted a part of one.
 fn heap_make_coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1512,32 +1516,52 @@ fn heap_make_coalesce() -> bool {
             "VICTORY_HEAP_MAKE_COALESCE",
         );
         if on {
-            tracing::info!("placed buffer heaps: slow-path maker coalescing (XIAOHU_HEAP_MAKE_COALESCE): on");
+            tracing::info!(
+                "placed buffer heaps: one thread makes a heap, the others that want one wait for it \
+                 (XIAOHU_HEAP_MAKE_COALESCE): on"
+            );
         }
         on
     })
 }
 
-/// Maximum time a same-kind miss waits for an active heap maker before using
-/// one bounded fallback allocation.
-const MAKER_WAIT: Duration = Duration::from_millis(250);
-const MAX_MAKERS: usize = 2;
-
+/// The makings of heaps that others may wait for, of one kind.
+///
+/// **The rule.** A thread that finds no room takes `len` of what a making that
+/// runs will leave over, and waits for that one making only, once. If none has
+/// that much left it makes a heap itself, beside those that run, and others may
+/// wait for that. After its one wait it takes its part, or, where that is gone
+/// or the making failed, makes its own.
+///
+/// So twelve threads that want a quarter of a heap each make three. No thread
+/// waits for a turn, for a clock or for another waiter: only for a making the
+/// system had in hand before this thread's own would have been asked for.
 struct MakerState {
-    active: usize,
-    fallback_used: bool,
-    generation: u64,
+    /// Number and room not spoken for yet, the oldest first.
+    running: Vec<(u64, u64)>,
+    last_number: u64,
     #[cfg(test)]
     waiters: usize,
 }
 
-/// Per-kind coordination of slow-path heap creation. Lock order is strictly
-/// `MakerGate::state -> POOLS`; `put_back` and `refill_from_bg` drop `POOLS`
-/// before calling [`MakerGate::notify_return`].
+impl MakerState {
+    /// Speaks for `len` of the room a making will leave: that making's number.
+    fn join(&mut self, len: u64) -> Option<u64> {
+        let (number, left) = self.running.iter_mut().find(|making| making.1 >= len)?;
+        *left -= len;
+        Some(*number)
+    }
+
+    fn runs(&self, number: u64) -> bool {
+        self.running.iter().any(|making| making.0 == number)
+    }
+}
+
+/// [`MakerState`] and who waits. Lock order is strictly `MakerGate::state ->
+/// POOLS`.
 struct MakerGate {
     state: Mutex<MakerState>,
-    maker_active: AtomicBool,
-    changed: Condvar,
+    ended: Condvar,
     #[cfg(test)]
     waiters_changed: Condvar,
 }
@@ -1546,30 +1570,22 @@ impl MakerGate {
     const fn new() -> Self {
         Self {
             state: Mutex::new(MakerState {
-                active: 0,
-                fallback_used: false,
-                generation: 0,
+                running: Vec::new(),
+                last_number: 0,
                 #[cfg(test)]
                 waiters: 0,
             }),
-            maker_active: AtomicBool::new(false),
-            changed: Condvar::new(),
+            ended: Condvar::new(),
             #[cfg(test)]
             waiters_changed: Condvar::new(),
         }
     }
 
-    /// Wake slow-path callers after a returned range or pre-grown heap becomes
-    /// available. Must be called strictly outside `POOLS`.
-    fn notify_return(&self) {
-        if !self.maker_active.load(Ordering::Acquire) {
-            return;
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active > 0 {
-            state.generation = state.generation.wrapping_add(1);
-            self.changed.notify_all();
-        }
+    /// The caller, who holds `state`, makes a heap that leaves `room` for others.
+    fn begin(&self, state: &mut MakerState, room: u64) -> Making<'_> {
+        state.last_number += 1;
+        state.running.push((state.last_number, room));
+        Making { gate: self, number: state.last_number }
     }
 
     #[cfg(test)]
@@ -1581,37 +1597,56 @@ impl MakerGate {
             if remaining.is_zero() {
                 return false;
             }
-            let (next, result) = self
+            state = self
                 .waiters_changed
                 .wait_timeout(state, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            state = next;
-            if result.timed_out() && state.waiters < count {
-                return false;
-            }
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
         true
     }
 }
 
-struct MakerPermit<'a> {
+/// A making others may wait for, until this is dropped, on unwind too.
+struct Making<'a> {
     gate: &'a MakerGate,
+    number: u64,
 }
 
-impl Drop for MakerPermit<'_> {
+impl Drop for Making<'_> {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active -= 1;
-        if state.active == 0 {
-            self.gate.maker_active.store(false, Ordering::Release);
-            state.fallback_used = false;
-        }
-        state.generation = state.generation.wrapping_add(1);
-        self.gate.changed.notify_all();
+        state.running.retain(|making| making.0 != self.number);
+        drop(state);
+        self.gate.ended.notify_all();
     }
 }
 
 static MAKER_GATES: [MakerGate; KIND_COUNT] = [const { MakerGate::new() }; KIND_COUNT];
+
+/// Whether others may wait for a heap this thread makes. Not for a thread below
+/// normal priority (the texture workers): on a full processor it stands for as
+/// long as anything above it runs, and the recorders and the present with it.
+fn may_be_waited_for() -> bool {
+    crate::ceiling::priority() >= 0
+}
+
+/// `make`, for which a retry behind a shortage may have been opened
+/// ([`HeapCreation::begin`]); where it unwinds, `hand_back` hands that back.
+/// Else the kind stood in [`HeapCreation::Retrying`] for the rest of the run,
+/// no heap was made any more and every buffer was one alone.
+fn handed_back_on_unwind<R>(make: impl FnOnce() -> R, hand_back: impl FnMut()) -> R {
+    struct OnUnwind<F: FnMut()>(F);
+    impl<F: FnMut()> Drop for OnUnwind<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let on_unwind = OnUnwind(hand_back);
+    let made = make();
+    std::mem::forget(on_unwind);
+    made
+}
 
 /// Outcome of [`take_from_pool_maker`] when `XIAOHU_HEAP_MAKE_COALESCE=1`.
 enum MakerTaken<T> {
@@ -1619,101 +1654,71 @@ enum MakerTaken<T> {
     Created(T, usize, u64, bool),
 }
 
-/// Coalesces concurrent slow-path heap misses on `gate` without holding either
-/// `gate.state` or `POOLS` across `make_and_install`. Waiters recheck `POOLS`
-/// under `gate.state -> POOLS` and sleep on `gate.generation` so `put_back`
-/// wakes them immediately on returned ranges without waiting on `CreateHeap`.
+/// A part of `len` bytes by the rule of [`MakerState`], with no lock held while
+/// `make_and_install` runs or this thread waits. `room`: what a heap made here
+/// would leave for others; `None`: nobody is to wait for this thread. Behind a
+/// shortage nobody waits either: one retries, the others get none, as without
+/// the gate. Also how long the thread waited; its own making is not in it.
 fn take_from_pool_maker<T, Guard>(
     len: u64,
     to_dirty: bool,
     mut lock_pool: impl FnMut() -> Guard,
     gate: &MakerGate,
+    room: Option<u64>,
     mut on_pool_check: impl FnMut(&mut Pool<T>, bool, bool),
     make_and_install: impl FnOnce(u64) -> Option<(T, usize, u64, bool)>,
-) -> Option<MakerTaken<T>>
+) -> (Option<MakerTaken<T>>, Duration)
 where
     T: Clone,
     Guard: std::ops::DerefMut<Target = Pool<T>>,
 {
-    let deadline = Instant::now() + MAKER_WAIT;
+    let mut waited = Duration::ZERO;
+    let mut has_waited = false;
     let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-
-    loop {
+    let (attempt, making) = loop {
         let mut pool = lock_pool();
         let (existing, reclaimed) = pool.request_existing_only(len, to_dirty);
+        if existing.is_some() || reclaimed {
+            on_pool_check(&mut pool, existing.is_some(), reclaimed);
+        }
         if let Some((heap, number, at, fresh)) = existing {
-            on_pool_check(&mut pool, true, reclaimed);
-            drop(pool);
-            drop(state);
-            return Some(MakerTaken::Existing(heap, number, at, fresh));
+            return (Some(MakerTaken::Existing(heap, number, at, fresh)), waited);
         }
-        if reclaimed {
-            on_pool_check(&mut pool, false, true);
-        }
-
-        let fallback = Instant::now() >= deadline
-            && state.active > 0
-            && state.active < MAX_MAKERS
-            && !state.fallback_used;
-        if state.active == 0 || fallback {
-            if state.active == 0 {
-                gate.maker_active.store(true, Ordering::Release);
-            }
-            state.active += 1;
-            if fallback {
-                state.fallback_used = true;
-            }
-            let Some(attempt) = pool.creation.begin(Instant::now) else {
-                state.active -= 1;
-                if state.active == 0 {
-                    gate.maker_active.store(false, Ordering::Release);
-                    state.fallback_used = false;
-                }
-                state.generation = state.generation.wrapping_add(1);
-                drop(pool);
-                gate.changed.notify_all();
-                drop(state);
-                return None;
-            };
-            drop(pool);
-            drop(state);
-
-            let permit = MakerPermit { gate };
-            let created = make_and_install(attempt);
-            drop(permit);
-            return created.map(|(h, n, at, fresh)| MakerTaken::Created(h, n, at, fresh));
-        }
-
-        drop(pool);
-        let now = Instant::now();
-        let generation = state.generation;
-        #[cfg(test)]
-        {
-            state.waiters += 1;
-            gate.waiters_changed.notify_all();
-        }
-        let unchanged = |state: &mut MakerState| state.generation == generation;
-        // Before the deadline, wait at most until it so one bounded fallback
-        // maker may start. Past it, wait for the next returned range or maker
-        // exit (`MakerPermit::drop` always bumps generation, on unwind too).
-        let next = if now < deadline {
-            gate.changed
-                .wait_timeout_while(state, deadline - now, unchanged)
-                .unwrap_or_else(|e| e.into_inner())
-                .0
+        let joined = if !has_waited && matches!(pool.creation, HeapCreation::Ready(_)) {
+            state.join(len)
         } else {
-            gate.changed
-                .wait_while(state, unchanged)
-                .unwrap_or_else(|e| e.into_inner())
+            None
         };
-        #[cfg(test)]
-        let next = {
-            let mut next = next;
-            next.waiters -= 1;
-            next
+        if let Some(number) = joined {
+            drop(pool);
+            has_waited = true;
+            #[cfg(test)]
+            {
+                state.waiters += 1;
+                gate.waiters_changed.notify_all();
+            }
+            let began = Instant::now();
+            state = gate.ended.wait_while(state, |s| s.runs(number)).unwrap_or_else(|e| e.into_inner());
+            waited = began.elapsed();
+            #[cfg(test)]
+            {
+                state.waiters -= 1;
+            }
+            continue;
+        }
+        let Some(attempt) = pool.creation.begin(Instant::now) else {
+            return (None, waited);
         };
-        state = next;
-    }
+        break (attempt, room.map(|room| gate.begin(&mut state, room)));
+    };
+    drop(state);
+    let made = handed_back_on_unwind(
+        || make_and_install(attempt),
+        || lock_pool().creation.handed_back(attempt, Instant::now),
+    );
+    // The heap is in the pool, or is not coming.
+    drop(making);
+    (made.map(|(heap, number, at, fresh)| MakerTaken::Created(heap, number, at, fresh)), waited)
 }
 
 struct PoolGuard {
@@ -2394,7 +2399,10 @@ const UPLOAD_STOCK_AMPLE: usize = 8;
 const UPLOAD_STOCK_FREE_RAM: u64 = crate::alloc_bg::RAM_PREALLOC_RESERVE;
 /// Free memory from which the larger stock is held.
 const UPLOAD_STOCK_AMPLE_RAM: u64 = 8 << 30;
-/// How many of the larger stock are made while the loading screen shows.
+/// How many of the larger stock are made while the loading screen shows, and
+/// with `XIAOHU_UPLOAD_STOCK_EARLY` of the smaller one (all three): before a
+/// run's first world too, whose burst was the largest seen (4 to 12 heaps, and
+/// the first gate of [`crate::draw`] opens only behind it).
 const UPLOAD_STOCK_AT_ENTRY: usize = 4;
 
 /// How many are made then on a PC short of memory (`XIAOHU_UPLOAD_AHEAD_SHORT`):
@@ -2416,17 +2424,18 @@ fn upload_ahead_though_short(kind: Kind, free_ram: Option<u64>) -> bool {
 
 /// [`entry_target`], and [`UPLOAD_SHORT_AT_ENTRY`] upload heaps at least where
 /// `though_short` ([`upload_ahead_though_short`]).
-fn entry_target_with(kind: Kind, entry_ahead: bool, stock: usize, though_short: bool) -> usize {
-    let target = entry_target(kind, entry_ahead, stock);
+fn entry_target_with(kind: Kind, entry_ahead: bool, stock: usize, early: bool, though_short: bool) -> usize {
+    let target = entry_target(kind, entry_ahead, stock, early);
     if though_short && stock == 0 && kind == Kind::Upload { target.max(UPLOAD_SHORT_AT_ENTRY) } else { target }
 }
 
 /// How many empty heaps of `kind` are made for a world about to appear:
-/// `entry_ahead`: `XIAOHU_ENTRY_AHEAD` is on; `stock`: [`stock_now`].
-fn entry_target(kind: Kind, entry_ahead: bool, stock: usize) -> usize {
+/// `entry_ahead`: `XIAOHU_ENTRY_AHEAD` is on; `stock`: [`stock_now`]; `early`:
+/// `XIAOHU_UPLOAD_STOCK_EARLY` is on, and the smaller stock counts.
+fn entry_target(kind: Kind, entry_ahead: bool, stock: usize, early: bool) -> usize {
     let asked = if entry_ahead { ENTRY_SPARES } else { 0 };
     match kind {
-        Kind::Upload if stock >= UPLOAD_STOCK_AMPLE => asked.max(UPLOAD_STOCK_AT_ENTRY),
+        Kind::Upload if stock >= UPLOAD_STOCK_AMPLE || early => asked.max(stock.min(UPLOAD_STOCK_AT_ENTRY)),
         _ => asked,
     }
 }
@@ -2486,8 +2495,10 @@ pub(crate) fn stock_for_entry(device: &ID3D12Device) -> [usize; 2] {
     }
     let free_ram = sampled_free_ram();
     let stock = stock_now(free_ram);
+    let early = crate::perf_flags::upload_stock_early();
     [Kind::Card, Kind::Upload].map(|kind| {
-        let target = entry_target_with(kind, entry_ahead, stock, upload_ahead_though_short(kind, free_ram));
+        let though_short = upload_ahead_though_short(kind, free_ram);
+        let target = entry_target_with(kind, entry_ahead, stock, early, though_short);
         stock_kind_for_entry(device, kind, target * parts_of(kind))
     })
 }
@@ -2764,9 +2775,6 @@ fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize) -> bool {
         recovered
     };
     let installed = discard_heap.is_none();
-    if installed {
-        MAKER_GATES[kind_idx].notify_return();
-    }
     if chain_next {
         dispatch_refill(device, kind);
     }
@@ -3282,11 +3290,12 @@ fn take_inner(
         );
         let mut gate_scrub = false;
         let mut gate_refill = false;
-        let taken = take_from_pool_maker(
+        let (taken, waited) = take_from_pool_maker(
             len,
             shared_dirty_mode,
             || PoolGuard { pools: pools(), kind: kind as usize },
             &MAKER_GATES[kind as usize],
+            may_be_waited_for().then(|| heap_size_for(kind, len).saturating_sub(len)),
             |pool, found, reclaimed| {
                 if shared_dirty_mode && reclaimed && pool.has_dirty() && !pool.scrub_in_flight {
                     pool.scrub_in_flight = true;
@@ -3328,6 +3337,9 @@ fn take_inner(
             },
             create_and_install,
         );
+        if keep_upload {
+            note_waited_for_maker(waited);
+        }
         if gate_scrub {
             dispatch_shared_scrub(device);
         }
@@ -3487,16 +3499,21 @@ fn take_inner(
     // has been continuously idle for at least `SPARE_IDLE` and is disallowed
     // by `cardmem`. Lock order: `POOLS` is not held here; `cardmem::snapshot()`
     // and heap release happen strictly outside `POOLS`.
-    let skip_upload_idle = keep_upload && upload_keep_active_for(sampled_free_ram());
-    sweep_idle_before_grow(
-        &POOLS,
-        Instant::now(),
-        Some(kind),
-        skip_upload_idle,
-        current_spare_budget,
-        release_idle_heap,
-    );
-    create_and_install(attempt)
+    handed_back_on_unwind(
+        || {
+            let skip_upload_idle = keep_upload && upload_keep_active_for(sampled_free_ram());
+            sweep_idle_before_grow(
+                &POOLS,
+                Instant::now(),
+                Some(kind),
+                skip_upload_idle,
+                current_spare_budget,
+                release_idle_heap,
+            );
+            create_and_install(attempt)
+        },
+        || pools()[kind as usize].creation.handed_back(attempt, Instant::now),
+    )
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -3922,9 +3939,6 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         };
         (out, ga_out, trigger_scrub, ga_idle, ga_burst, ga_press)
     };
-    // `POOLS` was dropped at the end of the block above; never acquire
-    // `MakerGate::state` while `POOLS` is held.
-    MAKER_GATES[kind].notify_return();
     if ga_idle_rel > 0 {
         GROW_AHEAD_STATS[GA_RELEASED_IDLE].fetch_add(ga_idle_rel, Ordering::Relaxed);
     }
@@ -4258,6 +4272,31 @@ fn note_waited_create(kind: Kind, bytes: u64, us: u64) {
     WAITED_US_TOTAL.fetch_add(us, Ordering::Relaxed);
 }
 
+/// Threads that waited while another made a heap ([`heap_make_coalesce`]),
+/// whether they took a part of it or made the next themselves, since the last
+/// report: count, microseconds of the longest.
+static WAITED_FOR_MAKER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counted with the time spent making heaps, so that a long frame names its
+/// cause as before (`crate::hitch_light`, `crate::long_frames`).
+fn note_waited_for_maker(took: Duration) {
+    let us = took.as_micros().min(u64::MAX as u128) as u64;
+    // (Less: a part came back or was there after all.)
+    if us < 1_000 {
+        return;
+    }
+    WAITED_FOR_MAKER[0].fetch_add(1, Ordering::Relaxed);
+    WAITED_FOR_MAKER[1].fetch_max(us, Ordering::Relaxed);
+    WAITED_US_TOTAL.fetch_add(us, Ordering::Relaxed);
+}
+
+fn format_waited_for_maker([threads, longest_us]: [u64; 2]) -> String {
+    if threads == 0 {
+        return String::new();
+    }
+    format!("; {threads} threads waited for one being made, the longest {:.1} ms", longest_us as f64 / 1000.0)
+}
+
 /// Microseconds spent creating buffer heaps on frame threads since the start
 /// (when `XIAOHU_UPLOAD_HEAP_KEEP` is on, default on).
 pub(crate) fn waited_creates_us_total() -> u64 {
@@ -4293,16 +4332,18 @@ fn format_waited_creates_line(
 }
 
 /// One line in the 5-second report, only when `XIAOHU_UPLOAD_HEAP_KEEP` is on
-/// and such heaps were made since the last report. Lock-free and allocation-free.
+/// and such heaps were made since the last report. Lock-free.
 pub(crate) fn waited_creates_line() {
     if !crate::perf_flags::upload_heap_keep() {
         return;
     }
-    if !WAITED.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
+    // (Those that waited may be told of a report later than the heap was.)
+    if !WAITED.iter().chain(&WAITED_FOR_MAKER).any(|c| c.load(Ordering::Relaxed) != 0) {
         return;
     }
     let by_kind: [u64; KIND_COUNT] = std::array::from_fn(|k| WAITED[k].swap(0, Ordering::Relaxed));
-    if by_kind == [0; KIND_COUNT] {
+    let waited = [0, 1].map(|n| WAITED_FOR_MAKER[n].swap(0, Ordering::Relaxed));
+    if by_kind == [0; KIND_COUNT] && waited[0] == 0 {
         return;
     }
     let sums = [&WAITED_BYTES, &WAITED_US, &WAITED_MAX_US].map(|n| n.swap(0, Ordering::Relaxed));
@@ -4311,7 +4352,11 @@ pub(crate) fn waited_creates_line() {
         UPLOAD_EMPTY_BYTES.load(Ordering::Relaxed),
         KEPT_RELEASED.load(Ordering::Relaxed),
     ];
-    tracing::info!("{}", format_waited_creates_line(by_kind, sums, sampled_free_ram(), kept));
+    tracing::info!(
+        "{}{}",
+        format_waited_creates_line(by_kind, sums, sampled_free_ram(), kept),
+        format_waited_for_maker(waited)
+    );
 }
 
 /// Releases an empty grow-ahead spare heap on `xiaohu-drop` so neither the
@@ -6173,20 +6218,32 @@ mod card12_tests {
 
     #[test]
     fn the_stock_is_begun_before_the_world_with_memory_to_spare() {
-        assert_eq!(entry_target(Kind::Upload, false, UPLOAD_STOCK_AMPLE), UPLOAD_STOCK_AT_ENTRY);
-        assert_eq!(entry_target(Kind::Upload, true, UPLOAD_STOCK_AMPLE), UPLOAD_STOCK_AT_ENTRY);
-        assert_eq!(entry_target(Kind::Upload, false, UPLOAD_STOCK), 0, "less than 8 GB free");
-        assert_eq!(entry_target(Kind::Upload, false, 0), 0);
-        assert_eq!(entry_target(Kind::Upload, true, 0), ENTRY_SPARES);
-        assert_eq!(entry_target(Kind::Card, false, UPLOAD_STOCK_AMPLE), 0, "no card memory for it");
-        assert_eq!(entry_target(Kind::Card, true, UPLOAD_STOCK_AMPLE), ENTRY_SPARES);
+        for early in [false, true] {
+            assert_eq!(entry_target(Kind::Upload, false, UPLOAD_STOCK_AMPLE, early), UPLOAD_STOCK_AT_ENTRY);
+            assert_eq!(entry_target(Kind::Upload, true, UPLOAD_STOCK_AMPLE, early), UPLOAD_STOCK_AT_ENTRY);
+            assert_eq!(entry_target(Kind::Upload, false, 0, early), 0);
+            assert_eq!(entry_target(Kind::Upload, true, 0, early), ENTRY_SPARES);
+            assert_eq!(entry_target(Kind::Card, false, UPLOAD_STOCK_AMPLE, early), 0, "no card memory for it");
+            assert_eq!(entry_target(Kind::Card, true, UPLOAD_STOCK_AMPLE, early), ENTRY_SPARES);
+        }
+        assert_eq!(entry_target(Kind::Upload, false, UPLOAD_STOCK, false), 0, "less than 8 GB free");
+        assert_eq!(entry_target(Kind::Upload, false, UPLOAD_STOCK, true), UPLOAD_STOCK, "4 GB free will do");
         assert!(UPLOAD_STOCK_AT_ENTRY <= UPLOAD_STOCK_AMPLE, "they are kept");
         // Short of memory (no stock), with XIAOHU_UPLOAD_AHEAD_SHORT.
-        assert_eq!(entry_target_with(Kind::Upload, false, 0, true), UPLOAD_SHORT_AT_ENTRY);
-        assert_eq!(entry_target_with(Kind::Upload, false, 0, false), 0);
-        assert_eq!(entry_target_with(Kind::Card, false, 0, true), 0);
-        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK, true), 0, "4 GB free: as before");
-        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK_AMPLE, true), UPLOAD_STOCK_AT_ENTRY);
+        for early in [false, true] {
+            assert_eq!(entry_target_with(Kind::Upload, false, 0, early, true), UPLOAD_SHORT_AT_ENTRY);
+            assert_eq!(entry_target_with(Kind::Upload, false, 0, early, false), 0);
+            assert_eq!(entry_target_with(Kind::Card, false, 0, early, true), 0);
+        }
+        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK, false, true), 0, "4 GB free: as before");
+        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK_AMPLE, false, true), UPLOAD_STOCK_AT_ENTRY);
+    }
+
+    #[test]
+    fn what_is_made_early_is_kept_until_it_is_used() {
+        for stock in [UPLOAD_STOCK, UPLOAD_STOCK_AMPLE] {
+            assert!(entry_target(Kind::Upload, false, stock, true) <= empties_kept(Some(Kind::Upload), false, stock));
+        }
     }
 
     #[test]
@@ -7413,6 +7470,18 @@ mod shared_buf_pool_tests {
     // `Pool<u32>` holds only `Send` fields (`u32`, `HeapSlots`, `Instant`, etc.).
     unsafe impl Send for Pool<u32> {}
 
+    /// What [`take_from_pool_maker`] gave, without the time waited.
+    fn take_part<T: Clone, Guard: std::ops::DerefMut<Target = Pool<T>>>(
+        len: u64,
+        to_dirty: bool,
+        lock_pool: impl FnMut() -> Guard,
+        gate: &MakerGate,
+        on_pool_check: impl FnMut(&mut Pool<T>, bool, bool),
+        make_and_install: impl FnOnce(u64) -> Option<(T, usize, u64, bool)>,
+    ) -> Option<MakerTaken<T>> {
+        take_from_pool_maker(len, to_dirty, lock_pool, gate, Some(HEAP - len), on_pool_check, make_and_install).0
+    }
+
     fn assert_gate_unlocked(gate: &std::sync::Arc<MakerGate>, context: &str) {
         let gate = std::sync::Arc::clone(gate);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -7464,7 +7533,7 @@ mod shared_buf_pool_tests {
         let g1 = Arc::clone(&gate);
         let a1 = Arc::clone(&attempts);
         let t1 = std::thread::spawn(move || {
-            take_from_pool_maker(
+            take_part(
                 STEP,
                 false,
                 || p1.lock().unwrap_or_else(|e| e.into_inner()),
@@ -7486,7 +7555,7 @@ mod shared_buf_pool_tests {
         let g2 = Arc::clone(&gate);
         let a2 = Arc::clone(&attempts);
         let t2 = std::thread::spawn(move || {
-            take_from_pool_maker(
+            take_part(
                 STEP,
                 false,
                 || p2.lock().unwrap_or_else(|e| e.into_inner()),
@@ -7515,158 +7584,242 @@ mod shared_buf_pool_tests {
         assert_ne!(o1, o2);
     }
 
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// The first frames of a world as the logs have them: twelve recording
+    /// threads want an upload arena each before the first heap is there.
     #[test]
-    fn maker_gate_wakes_waiter_on_returned_range_while_maker_blocked() {
-        use std::sync::{Arc, mpsc};
-
-        let pool = Arc::new(Mutex::new(Pool::<u32>::new()));
-        // Install one completely full heap (all bytes taken).
-        {
-            let mut slots = HeapSlots::new(HEAP);
-            slots.cut(0, HEAP, HEAP);
-            pool.lock().unwrap().heaps.push(Some(Heap {
-                heap: 10,
-                slots,
-                empty_since: None,
-                pregrown: false,
-            }));
-        }
-        let gate = Arc::new(MakerGate::new());
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-
-        let p1 = Arc::clone(&pool);
-        let g1 = Arc::clone(&gate);
-        let maker = std::thread::spawn(move || {
-            take_from_pool_maker(
-                STEP,
-                false,
-                || p1.lock().unwrap_or_else(|e| e.into_inner()),
-                &g1,
-                |_, _, _| {},
-                |attempt| {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Some(install_test_heap(&p1, 11, STEP, attempt))
-                },
-            )
+    fn a_burst_makes_the_heaps_it_needs_and_not_one_a_thread() {
+        const THREADS: usize = 12;
+        let pool = Mutex::new(Pool::<u32>::new());
+        let gate = MakerGate::new();
+        let made = AtomicUsize::new(0);
+        let all_there = AtomicBool::new(false);
+        let parts: Vec<(u32, u64)> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        let taken = take_part(
+                            MOST,
+                            false,
+                            || pool.lock().unwrap_or_else(|e| e.into_inner()),
+                            &gate,
+                            |_, _, _| {},
+                            |attempt| {
+                                // No heap comes before every thread makes one or waits.
+                                let since = Instant::now();
+                                while !all_there.load(Ordering::Relaxed) {
+                                    let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                                    if state.waiters + state.running.len() == THREADS {
+                                        all_there.store(true, Ordering::Relaxed);
+                                    }
+                                    drop(state);
+                                    assert!(since.elapsed() < LONG, "the threads did not all come");
+                                    std::thread::yield_now();
+                                }
+                                let id = made.fetch_add(1, Ordering::Relaxed) as u32;
+                                Some(install_test_heap(&pool, id, MOST, attempt))
+                            },
+                        );
+                        match taken.expect("a part for every thread") {
+                            MakerTaken::Existing(heap, _, at, _) | MakerTaken::Created(heap, _, at, _) => (heap, at),
+                        }
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
-        started_rx.recv_timeout(Duration::from_secs(2)).expect("maker started");
+        let distinct: std::collections::BTreeSet<_> = parts.iter().collect();
+        assert_eq!(distinct.len(), THREADS, "no part twice: {parts:?}");
+        assert_eq!(made.load(Ordering::Relaxed), 3, "a heap holds four");
+        assert!(gate.state.lock().unwrap().running.is_empty());
+    }
 
-        let p2 = Arc::clone(&pool);
-        let g2 = Arc::clone(&gate);
-        let (done_tx, done_rx) = mpsc::channel();
-        let waiter = std::thread::spawn(move || {
-            let res = take_from_pool_maker(
-                STEP,
-                false,
-                || p2.lock().unwrap_or_else(|e| e.into_inner()),
-                &g2,
-                |_, _, _| {},
-                |_| unreachable!("waiter should take returned range"),
-            );
-            done_tx.send(res.map(|t| match t {
-                MakerTaken::Existing(h, n, at, _) => (h, n, at),
-                MakerTaken::Created(..) => panic!("expected Existing"),
-            })).unwrap();
+    /// Two makings run and the part a thread waited for is gone: it makes its
+    /// own at once and waits for neither the second nor a turn.
+    #[test]
+    fn a_thread_waits_for_one_making_only() {
+        use std::sync::mpsc;
+        let pool = Mutex::new(Pool::<u32>::new());
+        let gate = MakerGate::new();
+        let (began_tx, began_rx) = mpsc::channel();
+        let (end_first_tx, end_first_rx) = mpsc::channel::<()>();
+        let (end_other_tx, end_other_rx) = mpsc::channel::<()>();
+        let (told_tx, told_rx) = mpsc::channel();
+        std::thread::scope(|s| {
+            let (pool, gate) = (&pool, &gate);
+            let began = began_tx.clone();
+            s.spawn(move || {
+                take_part(HEAP / 2, false, || pool.lock().unwrap(), gate, |_, _, _| {}, |attempt| {
+                    began.send(1).unwrap();
+                    let _ = end_first_rx.recv_timeout(LONG);
+                    // (Another thread was faster: nothing of it is left.)
+                    Some(install_test_heap(pool, 1, HEAP, attempt))
+                });
+            });
+            assert_eq!(began_rx.recv_timeout(LONG), Ok(1));
+            s.spawn(move || {
+                let taken = take_part(HEAP / 2, false, || pool.lock().unwrap(), gate, |_, _, _| {}, |attempt| {
+                    Some(install_test_heap(pool, 2, HEAP / 2, attempt))
+                });
+                told_tx.send(matches!(taken, Some(MakerTaken::Created(2, ..)))).unwrap();
+            });
+            assert!(gate.wait_until_waiting(1, LONG));
+            // All the first one leaves is spoken for: a third makes beside it.
+            s.spawn(move || {
+                take_part(HEAP / 2, false, || pool.lock().unwrap(), gate, |_, _, _| {}, |attempt| {
+                    began_tx.send(3).unwrap();
+                    let _ = end_other_rx.recv_timeout(LONG);
+                    Some(install_test_heap(pool, 3, HEAP / 2, attempt))
+                });
+            });
+            let beside = began_rx.recv_timeout(LONG);
+            end_first_tx.send(()).unwrap();
+            let own = told_rx.recv_timeout(LONG / 2);
+            let _ = end_other_tx.send(());
+            assert_eq!(beside, Ok(3), "did not wait where there was no room for it");
+            assert_eq!(own, Ok(true), "made its own while the other making ran");
         });
-        assert!(gate.wait_until_waiting(1, Duration::from_secs(2)));
-
-        // Return a range to heap 0 outside gate lock, then notify outside POOLS.
-        {
-            let mut p = pool.lock().unwrap();
-            p.heaps[0].as_mut().unwrap().slots.give(0, STEP);
-        }
-        gate.notify_return();
-
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some((10, 0, 0)));
-        release_tx.send(()).unwrap();
-        maker.join().unwrap();
-        waiter.join().unwrap();
     }
 
     #[test]
-    fn maker_gate_allows_one_bounded_fallback_and_waits_third_caller() {
-        use std::sync::{Arc, mpsc};
-
-        let pool = Arc::new(Mutex::new(Pool::<u32>::new()));
-        let gate = Arc::new(MakerGate::new());
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (first_started_tx, first_started_rx) = mpsc::channel();
-        let (second_started_tx, second_started_rx) = mpsc::channel();
-        let (release_first_tx, release_first_rx) = mpsc::channel();
-        let (release_second_tx, release_second_rx) = mpsc::channel();
-        let (results_tx, results_rx) = mpsc::channel();
-
-        let p1 = Arc::clone(&pool);
-        let g1 = Arc::clone(&gate);
-        let a1 = Arc::clone(&attempts);
-        let first = std::thread::spawn(move || {
-            take_from_pool_maker(
-                STEP,
-                false,
-                || p1.lock().unwrap_or_else(|e| e.into_inner()),
-                &g1,
-                |_, _, _| {},
-                |attempt| {
-                    let id = a1.fetch_add(1, Ordering::Relaxed) as u32 + 1;
-                    first_started_tx.send(()).unwrap();
-                    release_first_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    Some(install_test_heap(&p1, id, STEP, attempt))
-                },
-            )
-            .map(|t| match t {
-                MakerTaken::Created(h, n, at, _) | MakerTaken::Existing(h, n, at, _) => (h, n, at),
-            })
-        });
-        first_started_rx.recv_timeout(Duration::from_secs(2)).expect("first maker started");
-
-        let release_second_rx = Arc::new(Mutex::new(release_second_rx));
-        let mut waiters = Vec::new();
-        for _ in 0..2 {
-            let p = Arc::clone(&pool);
-            let g = Arc::clone(&gate);
-            let a = Arc::clone(&attempts);
-            let s_tx = second_started_tx.clone();
-            let r_rx = Arc::clone(&release_second_rx);
-            let res_tx = results_tx.clone();
-            waiters.push(std::thread::spawn(move || {
-                let out = take_from_pool_maker(
-                    STEP,
-                    false,
-                    || p.lock().unwrap_or_else(|e| e.into_inner()),
-                    &g,
-                    |_, _, _| {},
-                    |attempt| {
-                        let id = a.fetch_add(1, Ordering::Relaxed) as u32 + 1;
-                        let _ = s_tx.send(());
-                        r_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
-                        Some(install_test_heap(&p, id, STEP, attempt))
-                    },
-                )
-                .map(|t| match t {
-                    MakerTaken::Created(h, n, at, _) | MakerTaken::Existing(h, n, at, _) => (h, n, at),
+    fn nobody_waits_for_a_thread_of_low_priority_nor_behind_a_shortage() {
+        use std::sync::mpsc;
+        for (creation, room) in [
+            (HeapCreation::Ready(0), None),
+            (HeapCreation::Cooling(3, Instant::now()), Some(HEAP - STEP)),
+        ] {
+            let short = room.is_some();
+            let pool = Mutex::new(Pool::<u32>::new());
+            pool.lock().unwrap().creation = creation;
+            let gate = MakerGate::new();
+            let (began_tx, began_rx) = mpsc::channel();
+            let (end_tx, end_rx) = mpsc::channel::<()>();
+            let (told_tx, told_rx) = mpsc::channel();
+            std::thread::scope(|s| {
+                let (pool, gate) = (&pool, &gate);
+                let first = s.spawn(move || {
+                    take_from_pool_maker(STEP, false, || pool.lock().unwrap(), gate, room, |_, _, _| {}, |attempt| {
+                        began_tx.send(()).unwrap();
+                        let _ = end_rx.recv_timeout(LONG);
+                        Some(install_test_heap(pool, 1, STEP, attempt))
+                    })
+                    .0
+                    .is_some()
                 });
-                res_tx.send(out).unwrap();
-            }));
+                began_rx.recv_timeout(LONG).unwrap();
+                s.spawn(move || {
+                    let taken = take_part(STEP, false, || pool.lock().unwrap(), gate, |_, _, _| {}, |attempt| {
+                        Some(install_test_heap(pool, 2, STEP, attempt))
+                    });
+                    told_tx
+                        .send(taken.map(|t| match t {
+                            MakerTaken::Created(heap, ..) | MakerTaken::Existing(heap, ..) => heap,
+                        }))
+                        .unwrap();
+                });
+                let told = told_rx.recv_timeout(LONG / 2);
+                let _ = end_tx.send(());
+                assert!(first.join().unwrap());
+                // One retries behind a shortage; the other's buffer is one alone.
+                assert_eq!(told, Ok(if short { None } else { Some(2) }));
+            });
         }
+    }
 
-        second_started_rx.recv_timeout(Duration::from_secs(2)).expect("bounded fallback started");
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        // Third caller waits past its deadline instead of failing or starting a third maker.
-        assert!(results_rx.recv_timeout(MAKER_WAIT + Duration::from_millis(50)).is_err());
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    #[test]
+    fn a_thread_below_normal_priority_is_not_waited_for() {
+        std::thread::spawn(|| {
+            assert!(may_be_waited_for());
+            crate::work_queue::set_below_normal_priority();
+            assert!(!may_be_waited_for());
+        })
+        .join()
+        .unwrap();
+    }
 
-        release_first_tx.send(()).unwrap();
-        assert_eq!(first.join().unwrap(), Some((1, 0, 0)));
-        assert_eq!(results_rx.recv_timeout(Duration::from_secs(3)).unwrap(), Some((1, 0, STEP)));
+    #[test]
+    fn a_retry_that_unwinds_can_be_opened_again() {
+        let unwinds = |f: &mut dyn FnMut()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err();
+        let pool = Mutex::new(Pool::<u32>::new());
+        let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
+        // With XIAOHU_HEAP_MAKE_COALESCE, through the gate.
+        let gate = MakerGate::new();
+        lock().creation = HeapCreation::Cooling(3, Instant::now());
+        assert!(unwinds(&mut || {
+            take_part(STEP, false, lock, &gate, |_, _, _| {}, |_| panic!("making a heap"));
+        }));
+        assert!(gate.state.lock().unwrap().running.is_empty());
+        let next = take_part(STEP, false, lock, &gate, |_, _, _| {}, |attempt| {
+            Some(install_test_heap(&pool, 5, STEP, attempt))
+        });
+        assert!(matches!(next, Some(MakerTaken::Created(5, ..))));
+        // Without it, as `take_inner` goes.
+        let mut pool = Pool::<u32>::new();
+        pool.creation = HeapCreation::Cooling(3, Instant::now());
+        let Some(HeapRequest::Grow(attempt)) = pool.request(STEP, Instant::now) else { panic!("a retry is due") };
+        let pool = Mutex::new(pool);
+        let lock = || pool.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(unwinds(&mut || {
+            handed_back_on_unwind(|| -> u32 { panic!("making a heap") }, || lock().creation.handed_back(attempt, Instant::now));
+        }));
+        assert!(matches!(lock().request(STEP, Instant::now), Some(HeapRequest::Grow(_))));
+        // One that comes back hands nothing back.
+        assert_eq!(handed_back_on_unwind(|| 7, || panic!("handed back")), 7);
+    }
 
-        release_second_tx.send(()).unwrap();
-        assert_eq!(results_rx.recv_timeout(Duration::from_secs(3)).unwrap(), Some((2, 1, 0)));
-        for w in waiters {
-            w.join().unwrap();
-        }
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+    #[test]
+    fn the_wait_of_one_that_then_makes_is_told_without_its_making() {
+        use std::sync::mpsc;
+        const HELD: Duration = Duration::from_millis(30);
+        const MAKING: Duration = Duration::from_millis(60);
+        let pool = Mutex::new(Pool::<u32>::new());
+        let gate = MakerGate::new();
+        let (began_tx, began_rx) = mpsc::channel();
+        let (end_tx, end_rx) = mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let (pool, gate) = (&pool, &gate);
+            s.spawn(move || {
+                take_part(HEAP / 2, false, || pool.lock().unwrap(), gate, |_, _, _| {}, |attempt| {
+                    began_tx.send(()).unwrap();
+                    let _ = end_rx.recv_timeout(LONG);
+                    Some(install_test_heap(pool, 1, HEAP, attempt))
+                });
+            });
+            began_rx.recv_timeout(LONG).unwrap();
+            let second = s.spawn(move || {
+                let asked = Instant::now();
+                let room = Some(HEAP / 2);
+                let lock = || pool.lock().unwrap();
+                let (taken, waited) = take_from_pool_maker(HEAP / 2, false, lock, gate, room, |_, _, _| {}, |attempt| {
+                    std::thread::sleep(MAKING);
+                    Some(install_test_heap(pool, 2, HEAP / 2, attempt))
+                });
+                (matches!(taken, Some(MakerTaken::Created(2, ..))), waited, asked.elapsed())
+            });
+            assert!(gate.wait_until_waiting(1, LONG));
+            std::thread::sleep(HELD);
+            end_tx.send(()).unwrap();
+            let (made, waited, whole) = second.join().unwrap();
+            assert!(made, "a heap of its own");
+            assert!(waited >= HELD, "{waited:?}");
+            assert!(waited + MAKING <= whole, "{waited:?} of {whole:?}");
+        });
+    }
+
+    #[test]
+    fn threads_make_their_own_heaps_unless_asked_otherwise() {
+        let asked = ["XIAOHU_HEAP_MAKE_COALESCE", "VICTORY_HEAP_MAKE_COALESCE"].iter().any(|n| std::env::var_os(n).is_some());
+        assert!(asked || !heap_make_coalesce());
+    }
+
+    #[test]
+    fn the_wait_for_a_maker_is_told_behind_the_heaps_made() {
+        assert_eq!(format_waited_for_maker([0, 0]), "");
+        assert_eq!(
+            format_waited_for_maker([9, 81_200]),
+            "; 9 threads waited for one being made, the longest 81.2 ms"
+        );
     }
 
     #[test]
@@ -7682,7 +7835,7 @@ mod shared_buf_pool_tests {
         let g1 = Arc::clone(&gate);
         let first = std::thread::spawn(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                take_from_pool_maker(
+                take_part(
                     STEP,
                     false,
                     || p1.lock().unwrap_or_else(|e| e.into_inner()),
@@ -7703,7 +7856,7 @@ mod shared_buf_pool_tests {
         let g2 = Arc::clone(&gate);
         let (res_tx, res_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let out = take_from_pool_maker(
+            let out = take_part(
                 STEP,
                 false,
                 || p2.lock().unwrap_or_else(|e| e.into_inner()),
@@ -7723,6 +7876,6 @@ mod shared_buf_pool_tests {
         assert_eq!(res_rx.recv_timeout(Duration::from_secs(2)).unwrap(), Some(7));
         waiter.join().unwrap();
         let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!((state.active, state.fallback_used), (0, false));
+        assert!(state.running.is_empty());
     }
 }

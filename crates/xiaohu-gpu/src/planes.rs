@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -41,6 +41,7 @@ cbuffer Params : register(b0) {
     uint flags;
     float bar_u_scale;
     float bar_v_scale;
+    float fade;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -63,19 +64,41 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
-float bar_edge_alpha(float2 first_uv, float2 second_uv) {
+// "faded": the title's fade over the plane (fade_alpha). What lies under it is
+// asked for a bar, not the fade itself, which makes everything near black at its
+// end; a step of 1 in 255 more or less is rounding.
+float bar_edge_alpha(float2 first_uv, float2 second_uv, float faded) {
     float4 e0 = plane.SampleLevel(stretch, first_uv, 0);
     float4 e1 = plane.SampleLevel(stretch, second_uv, 0);
     float a = min(e0.a, e1.a);
     float m = max(max(e0.r, max(e0.g, e0.b)), max(e1.r, max(e1.g, e1.b)));
-    return (a >= 0.90 && m <= 0.03) ? a : -1.0;
+    float left = 1.0 - faded;
+    float rounding = faded > 0.0 ? 1.0 / 255.0 : 0.0;
+    return (a >= faded + 0.90 * left - rounding && m <= 0.03 * left + rounding) ? a : -1.0;
+}
+// How dark the title's fade makes the picture beside the interface: one value
+// for the whole picture. The title draws a fade as one even black rectangle over
+// all of the interface, so no place in the plane is covered less than by the
+// fade: it is the least of fifteen of them. Where the interface covers all of
+// these too that says too much, and the most the title's own fader said lately
+// holds ("fade", 0 when no fade to black runs).
+float fade_alpha() {
+    float a = fade;
+    if (a > 0.0) {
+        [unroll] for (uint i = 0; i < 15; i++) {
+            float2 at = float2(float(i % 5) / 4.0, float(i / 5) / 2.0);
+            a = min(a, plane.SampleLevel(stretch, at, 0).a);
+        }
+    }
+    return a;
 }
 float4 texel(Corner c) : SV_Target {
     // bar_u_scale != 0: a 16:9 interface plane over a wider native output
     // (21:9, 32:9), drawn over the whole width with its 16:9 area in the
     // middle: past it only the rows that are opaque black at both of the
     // plane's left and right edges (a cinematic's bars) go on, so the bars
-    // span the output (issue #1266).
+    // span the output (issue #1266). A fade to black covers all of the added
+    // part alike, whatever lies at the plane's edges (fade_alpha).
     // bar_v_scale != 0: over a taller native output (16:10, 4:3), the whole
     // 16:9 plane fits the full width centred vertically so no HUD edges are
     // cropped: above and below it only the columns that are opaque black at
@@ -92,15 +115,19 @@ float4 texel(Corner c) : SV_Target {
     }
     float4 col = plane.Sample(stretch, saturate(uv));
     if (uv.x < 0.0 || uv.x > 1.0) {
-        float a = bar_edge_alpha(float2(0.0, saturate(uv.y)), float2(1.0, saturate(uv.y)));
-        if (a < 0.0) {
+        float faded = fade_alpha();
+        float bar = bar_edge_alpha(float2(0.0, saturate(uv.y)), float2(1.0, saturate(uv.y)), faded);
+        float a = max(faded, bar);
+        if (a <= 0.0) {
             discard;
         }
         col = float4(0.0, 0.0, 0.0, a);
     }
     if (uv.y < 0.0 || uv.y > 1.0) {
-        float a = bar_edge_alpha(float2(saturate(uv.x), 0.0), float2(saturate(uv.x), 1.0));
-        if (a < 0.0) {
+        float faded = fade_alpha();
+        float bar = bar_edge_alpha(float2(saturate(uv.x), 0.0), float2(saturate(uv.x), 1.0), faded);
+        float a = max(faded, bar);
+        if (a <= 0.0) {
             discard;
         }
         col = float4(0.0, 0.0, 0.0, a);
@@ -171,8 +198,9 @@ pub fn exposure_status() -> String {
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
 
-/// Number of 32-bit root constants in `cbuffer Params` (exposure, paper white, flags, u/v scales).
-const ROOT_CONSTANTS: usize = 5;
+/// Number of 32-bit root constants in `cbuffer Params` (exposure, paper white, flags, u/v scales,
+/// the title's fade).
+const ROOT_CONSTANTS: usize = 6;
 
 /// Frames to wait before retrying a failed plane pass or PSO creation (~1 s at
 /// 60 fps) so a passing OOM does not leave the screen or HUD permanently blank.
@@ -682,6 +710,103 @@ fn interface_scales(size: [u32; 2], plane: [u64; 2]) -> [f32; 2] {
     }
 }
 
+/// `XIAOHU_WIDE_FADES` (off until its run): beside a 16:9 interface in a picture of
+/// another shape, a fade to or from black covers the whole picture alike. The
+/// title draws it over its interface alone, as one rectangle whose alpha goes
+/// from 0 to 1; without this the sides stayed clear until 0.9 of it and were
+/// black in the next frame. Only while the title's own fader runs
+/// ([`watch_fade`]): no menu, wheel or scope darkens the sides.
+pub(crate) fn wide_fades() -> bool {
+    #[cfg(test)]
+    if crate::perf_flags::test_switch::asked("XIAOHU_WIDE_FADES") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_WIDE_FADES",
+        "VICTORY_WIDE_FADES",
+        "fades to black cover the picture beside the interface",
+    )
+}
+
+/// The title's record of the fade it draws (its address; 0: not known): how much
+/// it covers (`f32`, 0 to 1), its colour (`0xAARRGGBB`), and flags, one of the
+/// lowest two set while it is drawn.
+static FADE_RECORD: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells where the title keeps the fade it draws ([`FADE_RECORD`]).
+///
+/// # Safety
+/// `at` is that record in the mapped title image: 12 bytes that can be read for
+/// as long as the process runs.
+pub unsafe fn watch_fade(at: usize) {
+    FADE_RECORD.store(at, Ordering::Release);
+}
+
+/// How many presents of the title's back its fader is looked at. The record is
+/// written before the frame it belongs to is drawn: at that frame's present it
+/// may already be a later frame's, never an earlier one's.
+const FADES_KEPT: usize = 4;
+
+/// The most that a fade to black can cover in the interface of one present of
+/// the title's (0: none runs). It goes with that present's interface: every
+/// picture made of the present, generated ones too, is drawn with the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Fade(f32);
+
+impl Fade {
+    pub(crate) const NONE: Fade = Fade(0.0);
+
+    pub(crate) fn to_bits(self) -> u32 {
+        self.0.to_bits()
+    }
+
+    pub(crate) fn from_bits(bits: u32) -> Fade {
+        Fade(f32::from_bits(bits))
+    }
+
+    /// The shader's constant, where the plane is mapped with `scales`
+    /// ([`interface_scales`]).
+    fn beside(self, scales: [f32; 2]) -> f32 {
+        if scales == [0.0; 2] { 0.0 } else { self.0 }
+    }
+}
+
+/// How much of the picture the fade of a [`FADE_RECORD`] covers with black.
+fn black_cover(cover: f32, colour: u32, flags: u8) -> f32 {
+    if flags & 3 != 0 && colour & 0x00ff_ffff == 0 && cover > 0.0 {
+        cover.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// `now` after the presents before it: the most of the last [`FADES_KEPT`].
+fn fade_after(kept: &mut [f32; FADES_KEPT], now: f32) -> Fade {
+    kept.rotate_right(1);
+    kept[0] = now;
+    Fade(kept.iter().copied().fold(0.0, f32::max))
+}
+
+/// The fade at the present the title makes now. Asked once a present.
+pub(crate) fn fade_of_present() -> Fade {
+    static KEPT: Mutex<[f32; FADES_KEPT]> = Mutex::new([0.0; FADES_KEPT]);
+    let at = FADE_RECORD.load(Ordering::Acquire);
+    if at == 0 || !wide_fades() {
+        return Fade::NONE;
+    }
+    // SAFETY: `watch_fade`'s promise; the title writes the record meanwhile.
+    let now = unsafe {
+        black_cover(
+            (at as *const f32).read_volatile(),
+            ((at + 4) as *const u32).read_volatile(),
+            ((at + 8) as *const u8).read_volatile(),
+        )
+    };
+    fade_after(&mut KEPT.lock().unwrap_or_else(|e| e.into_inner()), now)
+}
+
 /// Whether the interface plane is mapped with [`interface_scales`]: a
 /// blended (interface) plane, no HUD layout of the user's, and the back
 /// buffer at the native output size xiaohu chose (`XIAOHU_RESOLUTION`), with stretch disabled.
@@ -720,6 +845,7 @@ pub(crate) fn record<'a>(
     format: DXGI_FORMAT,
     first: Option<(&'a ID3D12Resource, DXGI_FORMAT)>,
     overlays: impl Iterator<Item = (&'a ID3D12Resource, DXGI_FORMAT)>,
+    fade: Fade,
 ) {
     static REUSE: OnceLock<bool> = OnceLock::new();
     let mut bound = false;
@@ -729,7 +855,9 @@ pub(crate) fn record<'a>(
         let bind = !bound || !crate::perf_flags::env_bool_default_off(
             &REUSE, "XIAOHU_PLANE_HEAP_REUSE", "reuse the descriptor heap across present planes",
         );
-        bound |= record_plane(host, list, back, size, format, plane, view, blend, bind, None);
+        bound |= record_plane(
+            host, list, back, size, format, plane, view, blend, bind, None, fade,
+        );
     }
 }
 
@@ -742,8 +870,11 @@ pub(crate) fn record_one(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    fade: Fade,
 ) -> bool {
-    record_plane(host, list, back, size, format, plane, viewed, blend, true, None)
+    record_plane(
+        host, list, back, size, format, plane, viewed, blend, true, None, fade,
+    )
 }
 
 /// The size of the part of a window of `window` that a present's planes cover,
@@ -795,8 +926,21 @@ pub(crate) fn record_area(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     window: [u32; 2],
+    fade: Fade,
 ) -> bool {
-    record_plane(host, list, target, size, format, plane, viewed, true, true, Some(window))
+    record_plane(
+        host,
+        list,
+        target,
+        size,
+        format,
+        plane,
+        viewed,
+        true,
+        true,
+        Some(window),
+        fade,
+    )
 }
 
 fn record_plane(
@@ -810,6 +954,7 @@ fn record_plane(
     blend: bool,
     bind_heap: bool,
     area_of: Option<[u32; 2]>,
+    fade: Fade,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -876,6 +1021,7 @@ fn record_plane(
             flags,
             scales[0].to_bits(),
             scales[1].to_bits(),
+            fade.beside(scales).to_bits(),
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
@@ -1312,6 +1458,7 @@ mod tests {
         src_pixels: &[[u8; 4]],
         rt_size: [u32; 2],
         bg: [u8; 4],
+        fade: Fade,
     ) -> Vec<[u8; 4]> {
         use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -1494,6 +1641,7 @@ mod tests {
                 0u32,
                 scales[0].to_bits(),
                 scales[1].to_bits(),
+                fade.beside(scales).to_bits(),
             ];
             list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.OMSetRenderTargets(1, Some(&rtv_handle), false, None);
@@ -1601,7 +1749,8 @@ mod tests {
             set_16_10(&mut src_16_10, 48..56, y, [255, 0, 0, 255]);
         }
 
-        let out_16_10 = render_interface_plane(&device, [64, 36], &src_16_10, [64, 40], bg);
+        let out_16_10 =
+            render_interface_plane(&device, [64, 36], &src_16_10, [64, 40], bg, Fade::NONE);
         let px_16_10 = |x: usize, y: usize| out_16_10[y * 64 + x];
 
         // Band 0 uses min_a = 235/255 on both top (y=0) and bottom (y=39) strips.
@@ -1640,7 +1789,8 @@ mod tests {
             src_32_9[y * 32 + 31] = [0, 0, 0, 255];
         }
 
-        let out_32_9 = render_interface_plane(&device, [32, 18], &src_32_9, [64, 18], bg);
+        let out_32_9 =
+            render_interface_plane(&device, [32, 18], &src_32_9, [64, 18], bg, Fade::NONE);
         let px_32_9 = |x: usize, y: usize| out_32_9[y * 64 + x];
 
         for x in [4usize, 59] {
@@ -1650,6 +1800,222 @@ mod tests {
             assert_eq!(px_32_9(x, 9), bg, "32:9 band 1 ({x}, 9)");
             assert_eq!(px_32_9(x, 15), bg, "32:9 band 2 ({x}, 15)");
         }
+    }
+
+    /// One texel of the title's interface: `under` (its colour weighted by its
+    /// alpha) with the title's fade over it.
+    fn faded(under: [u8; 4], fade: u8) -> [u8; 4] {
+        let left = 255 - u32::from(fade);
+        let through = |c: u8| ((u32::from(c) * left + 127) / 255) as u8;
+        let [r, g, b, a] = under.map(through);
+        [r, g, b, a + fade]
+    }
+
+    /// The place beside a 16:9 interface in the pictures of these tests.
+    const SHAPES: [([u32; 2], [u32; 2]); 3] = [
+        ([32, 18], [43, 18]),
+        ([32, 18], [64, 18]),
+        ([64, 36], [64, 40]),
+    ];
+
+    /// An interface: the texel at a place of it, 0 to 1 across and down.
+    type Under<'a> = &'a dyn Fn(f32, f32) -> [u8; 4];
+
+    /// All that is drawn beside the interface `under`, faded by `fade` of 255,
+    /// while the title's fader says `said`; and what is drawn over its middle.
+    fn beside_and_middle(
+        device: &ID3D12Device,
+        (src, rt): ([u32; 2], [u32; 2]),
+        under: Under<'_>,
+        fade: u8,
+        said: Fade,
+    ) -> (Vec<[u8; 4]>, [u8; 4]) {
+        let at = |i: u32, n: u32| (i as f32 + 0.5) / n as f32;
+        let pixels: Vec<[u8; 4]> = (0..src[1])
+            .flat_map(|y| (0..src[0]).map(move |x| (x, y)))
+            .map(|(x, y)| faded(under(at(x, src[0]), at(y, src[1])), fade))
+            .collect();
+        let out = render_interface_plane(device, src, &pixels, rt, BEHIND, said);
+        // Whole texels that no part of the interface reaches.
+        let (dx, dy) = ((rt[0] - src[0]) / 2, (rt[1] - src[1]) / 2);
+        let added = (0..rt[1])
+            .flat_map(|y| (0..rt[0]).map(move |x| (x, y)))
+            .filter(|&(x, y)| x < dx || x >= rt[0] - dx || y < dy || y >= rt[1] - dy)
+            .map(|(x, y)| out[(y * rt[0] + x) as usize])
+            .collect();
+        (added, out[(rt[1] / 2 * rt[0] + rt[0] / 2) as usize])
+    }
+
+    /// The scene behind the interface.
+    const BEHIND: [u8; 4] = [40, 120, 200, 255];
+
+    fn nothing(_: f32, _: f32) -> [u8; 4] {
+        [0; 4]
+    }
+
+    /// The HUD while a fade runs: a map in a corner, a header over the whole
+    /// width, a light piece at the left edge, a dark one at the right.
+    fn hud(x: f32, y: f32) -> [u8; 4] {
+        match (x, y) {
+            (_, y) if y < 0.12 => [0, 0, 0, 90],
+            (x, y) if x < 0.2 && y > 0.7 => [200, 180, 40, 230],
+            (x, y) if x < 0.05 && y > 0.4 => [160, 160, 160, 160],
+            (x, y) if x > 0.95 && y > 0.6 => [0, 0, 0, 255],
+            (_, y) if y > 0.95 => [30, 60, 30, 128],
+            _ => [0; 4],
+        }
+    }
+
+    /// The title's fade over a HUD that lies at its edges: beside it one even
+    /// darkness, in every row and column that of the empty middle, from the first
+    /// step to black. No stripe, no band, no step back.
+    #[test]
+    fn a_fade_to_black_darkens_the_sides_evenly_with_the_middle() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        for shape in SHAPES {
+            let interfaces: [Under<'_>; 2] = [&nothing, &hud];
+            for under in interfaces {
+                let mut before = BEHIND[2];
+                for alpha in [0u8, 1, 13, 64, 128, 200, 228, 245] {
+                    // The fader may be some frames further, to either side.
+                    for said in [alpha, alpha.saturating_add(20), 255] {
+                        let said = Fade(f32::from(said) / 255.0);
+                        let (beside, middle) =
+                            beside_and_middle(&device, shape, under, alpha, said);
+                        assert!(
+                            beside.iter().all(|p| *p == middle),
+                            "{shape:?}, {alpha}, {said:?}"
+                        );
+                        assert!(middle[2] <= before, "{shape:?}, {alpha}: it gets darker");
+                        before = middle[2];
+                    }
+                }
+                let (beside, _) = beside_and_middle(&device, shape, under, 255, Fade(1.0));
+                assert!(
+                    beside.iter().all(|p| *p == [0, 0, 0, 255]),
+                    "{shape:?}: black"
+                );
+            }
+        }
+    }
+
+    /// Whatever else the title lays over its interface stays there: with no fade
+    /// running nothing thinner than a cinematic's bars goes on beside it.
+    #[test]
+    fn no_menu_wheel_or_scope_darkens_the_sides() {
+        let Some(device) = bare_d3d12_device() else {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        };
+        let header = |_: f32, y: f32| [0, 0, 0, if (0.1..0.9).contains(&y) { 0 } else { 150 }];
+        let strips = |x: f32, _: f32| [0, 0, 0, if (0.1..0.9).contains(&x) { 0 } else { 150 }];
+        // (Clear where one looks through it, as a scope is.)
+        let scope = |x: f32, y: f32| {
+            let r = ((x - 0.5).powi(2) + (y - 0.5).powi(2)).sqrt();
+            [0, 0, 0, ((r - 0.1).max(0.0) * 300.0) as u8]
+        };
+        let veil = |_: f32, _: f32| [0, 0, 0, 128];
+        let grey = |_: f32, _: f32| [4, 4, 4, 111];
+        let interfaces: [(&str, Under<'_>); 6] = [
+            ("header", &header),
+            ("strips", &strips),
+            ("scope", &scope),
+            ("HUD", &hud),
+            ("wheel", &veil),
+            ("grey", &grey),
+        ];
+        for shape in SHAPES {
+            for (name, under) in interfaces {
+                let (beside, _) = beside_and_middle(&device, shape, under, 0, Fade::NONE);
+                let bars = beside.iter().filter(|p| **p != BEHIND).count();
+                assert_eq!(bars, 0, "{shape:?}: {name}");
+            }
+            // A fader that runs while the interface has no fade in it.
+            for (name, under) in &interfaces[..4] {
+                let (beside, _) = beside_and_middle(&device, shape, *under, 0, Fade(0.5));
+                assert!(
+                    beside.iter().all(|p| *p == BEHIND),
+                    "{shape:?}: {name}, faded"
+                );
+            }
+            // A picture that covers all of the interface: only the fader knows.
+            let (beside, _) = beside_and_middle(
+                &device,
+                shape,
+                &|_, _| [90, 90, 90, 255],
+                64,
+                Fade(64.0 / 255.0),
+            );
+            let (thin, _) = beside_and_middle(&device, shape, &nothing, 64, Fade(64.0 / 255.0));
+            assert_eq!(beside, thin, "{shape:?}: as dark as the fade, not black");
+        }
+    }
+
+    #[test]
+    fn a_fade_belongs_to_its_present_and_is_black() {
+        // As the title keeps it: how much, the colour, the flags.
+        assert_eq!(black_cover(0.25, 0xff00_0000, 1), 0.25);
+        assert_eq!(black_cover(0.25, 0, 2), 0.25);
+        assert_eq!(black_cover(1.5, 0, 3), 1.0);
+        for (cover, colour, flags) in [
+            (0.25, 0xffff_ffff, 1),
+            (0.25, 0x0000_0001, 1),
+            (0.25, 0, 4),
+            (0.0, 0, 1),
+            (-1.0, 0, 1),
+            (f32::NAN, 0, 1),
+        ] {
+            assert_eq!(
+                black_cover(cover, colour, flags),
+                0.0,
+                "{cover} {colour:#x} {flags}"
+            );
+        }
+        // The fader is ahead of the picture by some frames: while a fade to the
+        // world ends, the thicker one of the picture still holds, and then none.
+        let mut kept = [0.0; FADES_KEPT];
+        for (now, most) in [(0.2, 0.2), (0.6, 0.6), (0.4, 0.6), (0.1, 0.6)] {
+            assert_eq!(fade_after(&mut kept, now), Fade(most));
+        }
+        assert_eq!(fade_after(&mut kept, 0.0), Fade(0.6));
+        assert_eq!(fade_after(&mut kept, 0.0), Fade(0.4));
+        assert_eq!(fade_after(&mut kept, 0.0), Fade(0.1));
+        assert_eq!(fade_after(&mut kept, 0.0), Fade::NONE);
+        // Kept with the pictures made of the present, bit for bit.
+        assert_eq!(Fade::from_bits(Fade(0.6).to_bits()), Fade(0.6));
+        // Only where the interface is smaller than the picture.
+        for (size, beside) in [
+            ([3440, 1440], 0.6),
+            ([1920, 1200], 0.6),
+            ([2560, 1440], 0.0),
+        ] {
+            assert_eq!(
+                Fade(0.6).beside(interface_scales(size, [3840, 2160])),
+                beside
+            );
+        }
+    }
+
+    /// The record is read at each present. (The only test that names one.)
+    #[test]
+    fn the_titles_fader_is_read_at_each_present() {
+        let _on = crate::perf_flags::test_switch::on("XIAOHU_WIDE_FADES");
+        assert_eq!(fade_of_present(), Fade::NONE, "none is known");
+        let record: &'static [AtomicU32; 3] = Box::leak(Box::new(
+            [0.5f32.to_bits(), 0xff00_0000, 1].map(AtomicU32::new),
+        ));
+        // SAFETY: twelve bytes that are never freed.
+        unsafe { watch_fade(record.as_ptr() as usize) };
+        assert_eq!(fade_of_present(), Fade(0.5));
+        record[0].store(0.75f32.to_bits(), Ordering::Relaxed);
+        assert_eq!(fade_of_present(), Fade(0.75));
+        record[2].store(0, Ordering::Relaxed);
+        let after: Vec<Fade> = (0..FADES_KEPT).map(|_| fade_of_present()).collect();
+        assert_eq!(after.last(), Some(&Fade::NONE));
+        FADE_RECORD.store(0, Ordering::Release);
     }
 
     #[test]

@@ -7,6 +7,9 @@
 //! (`gpu`) follows from the host device once it has chosen an adapter
 //! (`xiaohu-gpu` `host.rs`).
 //!
+//! Under Wine there is no launcher and nobody keeps the standard output: there
+//! the same lines go into the run's own log (`xiaohu-v3-*.log`) as well.
+//!
 //! Nothing here names the user or the machine: no computer or account name,
 //! no serial numbers, no addresses. A `XIAOHU_*` or `VICTORY_*` variable whose
 //! value is a path is listed by its name alone.
@@ -174,6 +177,9 @@ pub fn print_for(own: Option<&Path>, options: &str) {
     xiaohu_core::runinfo::set("xiaohu", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
     for line in lines(build_name(), commit(), own_file(own), &system, options, &env) {
         crate::outln!("{line}");
+        if system.wine.is_some() {
+            tracing::info!("{line}");
+        }
     }
 }
 

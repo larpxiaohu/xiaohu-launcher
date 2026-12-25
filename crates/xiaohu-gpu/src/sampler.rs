@@ -214,13 +214,15 @@ pub(crate) fn resolve_aniso_16() -> bool {
     aniso_16()
 }
 
+/// Whether this run filters at 16x, without fixing it ([`aniso_16`] does): what the menu's file
+/// asks for ([`ask_aniso_16`]) until the first pipeline.
+pub fn aniso_16_known() -> bool {
+    ANISO_16.get().copied().unwrap_or_else(|| ANISO_16_ASKED.load(Ordering::Acquire))
+}
+
 /// Status string for the F1 settings menu.
 pub fn aniso_16_status() -> String {
-    let active = ANISO_16
-        .get()
-        .copied()
-        .unwrap_or_else(|| ANISO_16_ASKED.load(Ordering::Acquire));
-    if active {
+    if aniso_16_known() {
         "16x active".to_owned()
     } else {
         "off (title default)".to_owned()
@@ -317,6 +319,74 @@ fn floored_secondary(words: &[u32; 27], floor: f32) -> f32 {
     } else {
         secondary
     }
+}
+
+/// Whether the title's one-tap point samplers read one texel here too
+/// (`XIAOHU_POINT_SAMPLERS`, alias `VICTORY_POINT_SAMPLERS`, default off).
+pub(crate) fn exact_points() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_POINT_SAMPLERS", "VICTORY_POINT_SAMPLERS");
+        if on {
+            tracing::info!("samplers: the title's one-tap point samplers read one texel (XIAOHU_POINT_SAMPLERS=1)");
+        }
+        on
+    })
+}
+
+/// Whether a console sampler description asks for the hardware's anisotropic
+/// point filter (code 2) with a single tap: it reads the nearest texel, as
+/// code 0 does. The title writes its plain point samplers this way (its filter
+/// 0 becomes the codes 2 and 2 with an anisotropy of 1; only a filter with the
+/// anisotropic bit gets code 3). The host's anisotropic filters (`0x54`,
+/// `0x55`) are linear in both directions whatever their anisotropy.
+fn one_tap(words: &[u32; 27]) -> bool {
+    let codes = [words[1], words[2]];
+    codes.contains(&2) && !codes.contains(&3) && words[13] <= 1
+}
+
+/// `words` with the point filter's own code where [`one_tap`] holds.
+fn with_exact_points(words: &[u32; 27]) -> [u32; 27] {
+    let mut exact = *words;
+    if one_tap(words) {
+        for code in &mut exact[1..=2] {
+            if *code == 2 {
+                *code = 0;
+            }
+        }
+    }
+    exact
+}
+
+/// Names each slot of the title's sampler heap that gets a [`one_tap`] sampler
+/// once; whether it was told now. Its shaders name the samplers of its
+/// materials by slot (64 to 84), so the line says which of their reads
+/// `XIAOHU_POINT_SAMPLERS` changes. Called where the host's slot is made: the
+/// title describes its samplers in a heap no shader sees and copies them.
+pub(crate) fn note_point_slot(words: &[u32; 27], slot: u32) -> bool {
+    use std::sync::atomic::AtomicU64;
+    // A bit for each of the 2,048 samplers a heap can have. A slot past them
+    // cannot be; it would be told each time rather than not at all.
+    static TOLD: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+    if !one_tap(words) {
+        return false;
+    }
+    let bit = 1u64 << (slot % 64);
+    let told = TOLD
+        .get(slot as usize / 64)
+        .is_some_and(|slots| slots.fetch_or(bit, Ordering::Relaxed) & bit != 0);
+    if told {
+        return false;
+    }
+    tracing::info!(
+        slot,
+        mip = words[3],
+        address = ?&words[6..=8],
+        compare = words[16],
+        one_texel = exact_points() && crate::perf_flags::sampler_sanitize(),
+        "sampler: the title reads one texel through this slot (one_texel=false: smoothed here; XIAOHU_POINT_SAMPLERS)"
+    );
+    true
 }
 
 /// The limit [`SecBiasMode::Floor`] sets now: none unless DLSS answers.
@@ -542,14 +612,52 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         SecBiasMode::Floor => dlss_bias_floor(),
         SecBiasMode::Off | SecBiasMode::Title => 0.0,
     };
-    let mut desc = console_with_mode_and_sanitize(
+    let sanitize = crate::perf_flags::sampler_sanitize();
+    let asked = Asked {
+        points: exact_points(),
+        aniso_16: aniso_16(),
+    };
+    console_asked(
         words,
         mode,
         upscaler_floor,
         aniso_point_mip,
-        crate::perf_flags::sampler_sanitize(),
-    );
-    apply_aniso_16_desc(&mut desc);
+        sanitize,
+        asked,
+    )
+}
+
+/// What a player's switches ask of the heap's samplers beside the bias.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    /// [`exact_points`].
+    points: bool,
+    /// [`aniso_16`].
+    aniso_16: bool,
+}
+
+/// Pure core of [`console`]. `XIAOHU_SAMPLER_SANITIZE=0` keeps the exact 3.3.0
+/// description, so the points stay smoothed there. 16x never reaches a
+/// [`one_tap`] sampler, smoothed or not: it is none of the title's
+/// anisotropic ones.
+fn console_asked(
+    words: &[u32; 27],
+    mode: SecBiasMode,
+    upscaler_floor: f32,
+    aniso_point_mip: bool,
+    sanitize: bool,
+    asked: Asked,
+) -> D3D12_SAMPLER_DESC {
+    let exact;
+    let read = if asked.points && sanitize {
+        exact = with_exact_points(words);
+        &exact
+    } else {
+        words
+    };
+    let mut desc =
+        console_with_mode_and_sanitize(read, mode, upscaler_floor, aniso_point_mip, sanitize);
+    apply_aniso_16_desc_with(&mut desc, asked.aniso_16 && !one_tap(words));
     desc
 }
 
@@ -1309,6 +1417,86 @@ mod tests {
         w[1] = 1; // non-anisotropic filters always use the D3D12 minimum
         w[13] = 17;
         assert_eq!(console(&w, true).MaxAnisotropy, 1);
+    }
+
+    /// The words the title's builder makes of its filter 0 (point), as read in
+    /// its code: codes 2 and 2, mip code 1, anisotropy 1, levels 0 to 12.
+    fn title_point() -> [u32; 27] {
+        let mut w = [0u32; 27];
+        (w[1], w[2], w[3], w[13], w[16]) = (2, 2, 1, 1, 1);
+        w[6..9].copy_from_slice(&[1, 1, 1]);
+        w[10] = 12.0f32.to_bits();
+        w
+    }
+
+    fn asked(w: &[u32; 27], points: bool, aniso_16: bool, sanitize: bool) -> D3D12_SAMPLER_DESC {
+        let switches = Asked { points, aniso_16 };
+        console_asked(w, SecBiasMode::Off, 0.0, true, sanitize, switches)
+    }
+
+    #[test]
+    fn the_titles_point_sampler_reads_one_texel_when_asked() {
+        let w = title_point();
+        let points = asked(&w, true, false, true);
+        assert_eq!(points.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+        assert_eq!((points.MaxAnisotropy, points.MaxLOD), (1, 12.0));
+        // Off, and in the exact 3.3.0 form, it is what it was: linear.
+        assert_eq!(asked(&w, false, false, true).Filter.0, 0x54);
+        assert_eq!(asked(&w, true, false, false).Filter.0, 0x55);
+
+        let filter = |mag, min, mip, anisotropy, mode, compare| {
+            let mut w = title_point();
+            (w[1], w[2], w[3], w[13], w[5], w[16]) = (mag, min, mip, anisotropy, mode, compare);
+            asked(&w, true, false, true).Filter.0
+        };
+        assert_eq!(filter(2, 2, 2, 1, 0, 1), 0x01, "linear between mips");
+        assert_eq!(filter(2, 1, 1, 1, 0, 1), 0x10, "linear minification alone");
+        assert_eq!(filter(2, 2, 1, 1, 0, 4), 0x80, "comparing");
+        assert_eq!(filter(2, 2, 1, 1, 2, 1), 0x180, "maximum");
+        // More taps, or the linear codes, are no point samplers.
+        assert_eq!(filter(2, 2, 1, 4, 0, 1), 0x54);
+        assert_eq!(filter(3, 3, 2, 1, 0, 1), 0x55);
+        assert_eq!(filter(2, 3, 2, 1, 0, 1), 0x55);
+        assert_eq!(filter(1, 1, 2, 1, 0, 1), 0x15);
+        assert_eq!(filter(0, 0, 1, 1, 0, 1), 0x00);
+    }
+
+    #[test]
+    fn every_slot_with_a_point_sampler_is_told_once() {
+        // Slots no other test uses (the table of what was told is the process's).
+        for slot in [66, 126, 127, 128, 191, 1024, 2047] {
+            assert!(!note_point_slot(&[0; 27], slot), "slot {slot}: no such sampler");
+            assert!(note_point_slot(&title_point(), slot), "slot {slot}");
+            assert!(!note_point_slot(&title_point(), slot), "slot {slot} again");
+        }
+    }
+
+    #[test]
+    fn sixteen_times_anisotropic_leaves_the_titles_point_samplers_alone() {
+        let w = title_point();
+        for points in [false, true] {
+            assert_eq!(
+                asked(&w, points, true, true).MaxAnisotropy,
+                1,
+                "points {points}"
+            );
+        }
+        let mut w = title_point();
+        (w[1], w[2], w[13]) = (3, 3, 4);
+        assert_eq!(asked(&w, true, true, true).MaxAnisotropy, 16);
+        assert_eq!(asked(&w, true, false, true).MaxAnisotropy, 4);
+    }
+
+    #[test]
+    fn the_bias_limit_takes_an_exact_point_sampler_for_one() {
+        let mut w = title_point();
+        w[3] = 2;
+        w[12] = (-2.0f32).to_bits();
+        let bias = |points| {
+            let switches = Asked { points, aniso_16: false };
+            console_asked(&w, SecBiasMode::Floor, -1.0, true, true, switches).MipLODBias
+        };
+        assert_eq!((bias(true), bias(false)), (-2.0, -1.0));
     }
 
     #[test]

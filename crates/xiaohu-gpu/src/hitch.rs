@@ -563,7 +563,8 @@ pub(crate) fn present(frame: u64) {
     let threshold = Duration::from_millis(THRESHOLD_MS.load(Ordering::Relaxed));
     let sample = {
         let mut window = WINDOW.lock().unwrap();
-        window.finish(now, threshold)
+        // (Not a frame that waited because the window is minimized.)
+        window.finish(now, threshold).filter(|_| !crate::minimised::slowed())
     };
     let detail = crate::pipeline::hitch_detail::finish(now);
     let hitch_len = sample.as_ref().map(|s| s.elapsed);

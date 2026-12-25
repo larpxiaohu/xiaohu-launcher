@@ -330,6 +330,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
     if crate::vehicle::knows_build(blake3_hex) {
         BASE.store(base, Ordering::Release);
+        // SAFETY: the record lies in the image's own data, which is never unmapped.
+        unsafe { xiaohu_gpu::planes::watch_fade(base + crate::vehicle::FADE_RECORD) };
     } else if guard::wanted() {
         tracing::warn!("moment: not for this build, nothing that follows speed does anything");
     }

@@ -56,10 +56,7 @@ const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
 fn convolve_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let v = std::env::var("XIAOHU_DSP_CONVOLVE")
-            .or_else(|_| std::env::var("VICTORY_DSP_CONVOLVE"))
-            .ok();
-        !matches!(v.as_deref().map(str::trim), Some("0"))
+        xiaohu_core::switch::asked_either("XIAOHU_DSP_CONVOLVE", "VICTORY_DSP_CONVOLVE").unwrap_or(true)
     })
 }
 

@@ -33,7 +33,8 @@
 //!   ([`amd_pool`], [`intel_pool`]);
 //! - makes the ones put off unasked only on AMD, under its guard
 //!   ([`may_make_unasked`]);
-//! - remembers over a crash what the compiler was at ([`crash_journal`]).
+//! - remembers over a crash what the compiler was at, unless
+//!   `XIAOHU_COMPILE_JOURNAL=0` says not to ([`crash_journal`]).
 
 use super::*;
 use crate::pipeline::{blobs, created, first_use};
@@ -313,7 +314,10 @@ pub(super) fn left_to_a_worker(p: &Arc<Pending>) -> bool {
         && was_put_off(p)
 }
 
-fn needs_a_guarded_thread(guarded: bool, workers: u64, has_blob: impl FnOnce() -> bool) -> bool {
+/// Whether a compile goes to a worker because AMD's guard is `guarded` there: not
+/// where there is none of them, and not for one that `has_blob`, which the
+/// compiler does not see.
+pub(super) fn needs_a_guarded_thread(guarded: bool, workers: u64, has_blob: impl FnOnce() -> bool) -> bool {
     guarded && workers > 0 && !has_blob()
 }
 

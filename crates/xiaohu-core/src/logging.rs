@@ -21,7 +21,9 @@
 //! (`abort`, a fast-fail in a driver). A warning is given two milliseconds to
 //! get there and never written by the thread that says it: warnings come when
 //! something is slow already, and one more write that stands would be the
-//! title's frame again. A panic, a reported crash and the process's own end
+//! title's frame again. Many are said with a lock held that the frame's
+//! threads want, so the two milliseconds are given once for each write that
+//! stands, not once for each warning. A panic, a reported crash and the process's own end
 //! drain what waits, within a limit. What a kill or a fast-fail can still take
 //! is the last lines that are no errors.
 //! `XIAOHU_ASYNC_LOG=0` keeps every write on the thread that logs;
@@ -206,6 +208,9 @@ struct Lane {
     /// The longest long write ([`LONG_WRITE`]), in milliseconds, that another
     /// thread than the lane's did itself and the log does not say yet.
     own_long_ms: AtomicU64,
+    /// The lines given ([`Lane::given`]) when a warning last waited in vain:
+    /// until they are written no other warning waits.
+    in_vain: AtomicU64,
 }
 
 struct Out {
@@ -229,6 +234,7 @@ impl Lane {
             given: AtomicU64::new(0),
             written: AtomicU64::new(0),
             own_long_ms: AtomicU64::new(0),
+            in_vain: AtomicU64::new(0),
         }
     }
 
@@ -246,8 +252,12 @@ impl Lane {
         self.give(line, warning);
         if level == tracing::Level::ERROR {
             self.write_now(ERROR_WAIT, !self.console);
-        } else if warning && !self.console {
+        } else if warning && !self.console && self.written.load(Ordering::Acquire) >= self.in_vain.load(Ordering::Relaxed) {
+            let upto = self.given.load(Ordering::Acquire);
             self.write_now(WARN_WAIT, false);
+            if self.written.load(Ordering::Acquire) < upto {
+                self.in_vain.fetch_max(upto, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1173,17 +1183,20 @@ mod tests {
         let gate = held(to);
         let (told, back) = mpsc::channel();
         std::thread::spawn(move || {
-            // The quickest of a few: the test's own thread can lose the
-            // processor for longer than the limit.
-            let quickest = (0..10).map(|_| {
-                let began = Instant::now();
-                lane.say(b"warning\n", tracing::Level::WARN);
-                began.elapsed()
-            });
-            let _ = told.send(quickest.min().unwrap());
+            let took: Vec<Duration> = (0..10)
+                .map(|_| {
+                    let began = Instant::now();
+                    lane.say(b"warning\n", tracing::Level::WARN);
+                    began.elapsed()
+                })
+                .collect();
+            let _ = told.send(took);
         });
         let took = back.recv_timeout(Duration::from_secs(20)).expect("it stood in the write");
-        assert!(took >= WARN_WAIT && took < Duration::from_millis(20), "{took:?}");
+        assert!(took[0] >= WARN_WAIT, "{took:?}");
+        // The quickest of the others: the test's own thread can lose the
+        // processor for longer than the limit.
+        assert!(took[1..].iter().min().unwrap() < &WARN_WAIT, "one wait for the write that stands: {took:?}");
         assert!(gate.is_empty());
         drop(gate);
 
@@ -1195,6 +1208,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(held(to).as_slice(), b"warning\n".repeat(10).as_slice());
+        // The write that stood has ended: the next warning is waited for.
+        let written = (0..1000).any(|_| {
+            lane.say(b"later\n", tracing::Level::WARN);
+            lane.settled()
+        });
+        assert!(written, "a warning is in the file again when the call returns");
     }
 
     #[test]

@@ -58,13 +58,8 @@ pub(crate) fn on() -> bool {
 
 /// Whether a mesh pipeline of `stages` stages with depth format `depth` gets it: one without a
 /// pixel program that has a depth target.
-fn takes(on: bool, stages: usize, depth: DXGI_FORMAT) -> bool {
+pub(crate) fn takes(on: bool, stages: usize, depth: DXGI_FORMAT) -> bool {
     on && stages == 1 && depth != DXGI_FORMAT_UNKNOWN
-}
-
-/// [`takes`] in this run.
-pub(crate) fn taken_by(stages: usize, depth: DXGI_FORMAT) -> bool {
-    takes(stages == 1 && on(), stages, depth)
 }
 
 /// A pipeline's state description, marked where it has the empty pixel program (`taken`).

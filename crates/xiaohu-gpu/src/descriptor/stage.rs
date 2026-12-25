@@ -569,11 +569,10 @@ impl Order {
     /// stamp is already below every live list's serial.
     fn retire_batch(&mut self, ended: impl IntoIterator<Item = Ended>) -> Vec<Ended> {
         let stamp = self.serial;
-        let ended = ended.into_iter().inspect(|ended| {
-            count(match ended {
-                Ended::Kept(_) => N::EndedViews,
-                Ended::Set(_) => N::EndedSets,
-            });
+        let ended = ended.into_iter().inspect(|ended| match ended {
+            Ended::Kept(_) => count(N::EndedViews),
+            Ended::Set(_) => count(N::EndedSets),
+            Ended::Freed(_) => {}
         });
         // Nothing can hold this batch back or precede it. Collecting directly
         // also lets a sweep hand its Vec through without copying the views.
@@ -604,6 +603,39 @@ impl Order {
         };
         self.ended.drain(..n).map(|(_, ended)| ended).collect()
     }
+    /// Keeps `then` until every list live now has ended, or gives it back
+    /// where none is live. What else is ready is left to the next list that
+    /// ends: the caller may hold locks its drop would take.
+    fn after_live(&mut self, then: Box<dyn FnOnce() + Send>) -> Option<Box<dyn FnOnce() + Send>> {
+        if self.live.is_empty() {
+            return Some(then);
+        }
+        self.ended.push_back((self.serial, Ended::Freed(Freed(Some(then)))));
+        None
+    }
+}
+
+/// What to do once no list live when it was let go is live still. Done at
+/// its drop, which [`Order`] makes at that time and nothing does earlier.
+struct Freed(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        if let Some(then) = self.0.take() {
+            then();
+        }
+    }
+}
+
+/// Runs `then` once every list live now has ended (its submission has run,
+/// or it was reset or dropped), here and now if none is live: for memory a
+/// list recorded but not submitted yet may name, which the submissions
+/// running do not tell of (`crate::host::retire_after_lists`).
+pub(crate) fn after_live_lists(then: Box<dyn FnOnce() + Send>) {
+    let now = crate::lockzone::lock_zone!(&ORDER, "wait: stage ORDER", "hold: stage ORDER").after_live(then);
+    if let Some(then) = now {
+        then();
+    }
 }
 
 /// What ended and waits ([`retire`]): a kept view (its staged slot and host
@@ -614,6 +646,8 @@ impl Order {
 enum Ended {
     Kept(#[allow(dead_code)] Arc<Kept>),
     Set(SetInner),
+    /// What waits with them though it is no view ([`after_live_lists`]).
+    Freed(#[allow(dead_code)] Freed),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Ended {}
@@ -686,7 +720,7 @@ fn let_go_weight(ready: &[Ended]) -> usize {
         ready
             .iter()
             .map(|e| match e {
-                Ended::Kept(_) => 1,
+                Ended::Kept(_) | Ended::Freed(_) => 1,
                 Ended::Set(inner) => 1 + inner.framed.len(),
             })
             .sum()
@@ -1459,24 +1493,44 @@ impl<K: Copy + Eq> SmallIds<K> {
 /// `BTreeSet<(u64, K)>` node allocations and rebalancing on every `insert` and
 /// `remove`, updates unchanged ranges in place in 1 hash lookup, skips empty
 /// size classes via a `u128` bitmask, serves narrow `meeting` queries directly
-/// from `near_ids` buckets, and builds a lazy sorted `Vec` only on rare wide
-/// queries (`last - first >= FEW`).
+/// from `near_ids` buckets, and orders a class by its ranges' starts only for
+/// wide queries (`last - first >= FEW`): in a set kept in order from the first
+/// one on ([`RangedFast::ordered`]), or in a `Vec` sorted again at the first
+/// one after every change of the class.
 struct RangedFast<K, T> {
     by_id: HashMap<K, (T, u64, u64), BuildHasherDefault<KeyHasher>>,
     near_ids: HashMap<(usize, u64), SmallIds<K>, BuildHasherDefault<KeyHasher>>,
     class_counts: [u32; 65],
     non_empty: u128,
+    /// Whether the classes a wide query asked for stay in order
+    /// (`XIAOHU_STAGE_RANGED_ORDERED`): a class is then sorted once a run,
+    /// not under the copies' table lock at each change of a buffer that
+    /// follows a change of the class.
+    keep_order: bool,
+    /// By class, its ids by their ranges' starts, from its first wide query
+    /// on: what [`RangedLegacy::by_start`] has. (With `keep_order`; else none.)
+    ordered: Vec<Option<BTreeSet<(u64, K)>>>,
+    /// The same without `keep_order`, as of the last wide query; `wide_dirty`:
+    /// the classes changed since.
     wide_sorted: Vec<Vec<(u64, K)>>,
     wide_dirty: u128,
 }
 
 impl<K, T> Default for RangedFast<K, T> {
     fn default() -> Self {
+        Self::new(crate::perf_flags::stage_ranged_ordered())
+    }
+}
+
+impl<K, T> RangedFast<K, T> {
+    fn new(keep_order: bool) -> Self {
         Self {
             by_id: HashMap::default(),
             near_ids: HashMap::default(),
             class_counts: [0; 65],
             non_empty: 0,
+            keep_order,
+            ordered: Vec::new(),
             wide_sorted: Vec::new(),
             wide_dirty: 0,
         }
@@ -1506,6 +1560,9 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> RangedFast<K, T> {
         self.class_counts[class] += 1;
         self.non_empty |= 1u128 << class;
         self.wide_dirty |= 1u128 << class;
+        if let Some(Some(ordered)) = self.ordered.get_mut(class) {
+            ordered.insert((from, id));
+        }
     }
 
     #[inline]
@@ -1527,6 +1584,9 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> RangedFast<K, T> {
             }
         }
         self.wide_dirty |= 1u128 << class;
+        if let Some(Some(ordered)) = self.ordered.get_mut(class) {
+            ordered.remove(&(from, id));
+        }
     }
 
     fn insert(&mut self, id: K, with: T, from: u64, to: u64) -> Option<T> {
@@ -1594,6 +1654,28 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> RangedFast<K, T> {
                                 visit(id);
                             }
                         }
+                    }
+                }
+            } else if self.keep_order {
+                searched += 1;
+                if self.ordered.len() <= class {
+                    self.ordered.resize_with(class + 1, || None);
+                }
+                let by_id = &self.by_id;
+                let ordered = self.ordered[class].get_or_insert_with(|| {
+                    by_id
+                        .iter()
+                        .filter(|(_, (_, from, to))| RangedLegacy::<K, T>::class(*from, *to) == class)
+                        .map(|(&id, &(_, from, _))| (from, id))
+                        .collect()
+                });
+                let reach = 1u64.checked_shl(class as u32).map_or(u64::MAX, |b| b - 1);
+                for (_, id) in ordered.range((start.saturating_sub(reach), K::default())..(end, K::default())) {
+                    looked += 1;
+                    if let Some((with, _, to)) = by_id.get(id)
+                        && start < *to
+                    {
+                        f(*id, with);
                     }
                 }
             } else {
@@ -2845,7 +2927,10 @@ fn publish_graphics_heap_bounds(told: u64, runs: &[(u64, u64)]) {
         hi = hi.max(end);
     }
     let seq = HEAP_BOUNDS_SEQ.load(Relaxed);
-    HEAP_BOUNDS_SEQ.store(seq.wrapping_add(1), Release);
+    // (The fence, not a `Release` store: that holds back what comes before
+    // it, and the bounds could be written ahead of the odd count.)
+    HEAP_BOUNDS_SEQ.store(seq.wrapping_add(1), Relaxed);
+    std::sync::atomic::fence(Release);
     HEAP_BOUNDS_TOLD.store(told, Relaxed);
     HEAP_BOUNDS_LO.store(lo, Relaxed);
     HEAP_BOUNDS_HI.store(hi, Relaxed);
@@ -2974,7 +3059,13 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         let stale = shared.remove(&key);
         let ranged = unranged(key);
         if let Some(stale) = stale {
-            stale.met.store(true, Release);
+            // Counted too: a list that names its slot would hear of no change
+            // of its memory any more, neither of one told before the stamp of
+            // the view made below nor, if none is made (no staging slot,
+            // refused), of any later one, this stage's own among them.
+            if !stale.met.swap(true, AcqRel) {
+                moved_now();
+            }
             retire(Ended::Kept(stale));
         }
         drop(ranged);
@@ -4904,7 +4995,7 @@ mod tests {
                     .iter()
                     .map(|e| match e {
                         Ended::Kept(k) => k.key,
-                        Ended::Set(_) => unreachable!(),
+                        Ended::Set(_) | Ended::Freed(_) => unreachable!(),
                     })
                     .collect::<Vec<_>>()
             };
@@ -4926,6 +5017,37 @@ mod tests {
             assert_eq!(keys(order.ready()), [6]);
             assert!(order.ended.is_empty());
         });
+    }
+
+    #[test]
+    fn what_is_let_go_waits_for_the_lists_live_then_only() {
+        let ran = Arc::new(AtomicU64::new(0));
+        let then = || {
+            let ran = ran.clone();
+            Box::new(move || {
+                ran.fetch_add(1, Relaxed);
+            }) as Box<dyn FnOnce() + Send>
+        };
+        let mut order = Order {
+            serial: 0,
+            live: LiveSet::new(),
+            ended: VecDeque::new(),
+        };
+        assert!(order.after_live(then()).is_some(), "nothing live: given back");
+        assert!(order.ended.is_empty());
+
+        order.serial = 1;
+        order.live.insert(1);
+        assert!(order.after_live(then()).is_none());
+        // A list made live later was recorded without it.
+        order.serial = 2;
+        order.live.insert(2);
+        assert!(order.ready().is_empty());
+        assert_eq!(ran.load(Relaxed), 0);
+        order.live.remove(&1);
+        drop(order.ready());
+        assert_eq!(ran.load(Relaxed), 1);
+        assert!(order.ended.is_empty());
     }
 
     /// cargo test --release -p xiaohu-gpu --lib stage_ready_cost -- --ignored --nocapture
@@ -5648,7 +5770,7 @@ mod tests {
         let set = FrameSet::new();
         set.add(heap, Framed {
             view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
-            range: (0, 256), stamp: 0, resolved: None, why: 0,
+            range: (0, 256), stamp: 0, resolved: None, store_ready: true, why: 0,
         }, Some(buffer.clone()));
         drop(set);
         assert!(heap.free.lock().unwrap().is_empty());
@@ -5873,6 +5995,143 @@ mod tests {
             "CPUI_BENCH stage_ranged_insert (4k table, 40k ops): legacy={legacy_ns:.1} ns/call fast={fast_ns:.1} ns/call ({:.2}x)",
             legacy_ns / fast_ns.max(0.01)
         );
+    }
+
+    /// The three indexes of ranges give the same views, the same counts and
+    /// (the two block-bucketed ones) the same order, over views that come, go
+    /// and move between changes of every size: most of them views of one
+    /// address, as those of placed textures and mip handles are.
+    #[test]
+    fn ranges_kept_in_order_answer_as_those_sorted_anew() {
+        let mut legacy = RangedLegacy::<u32, u32>::default();
+        let mut sorted = RangedFast::<u32, u32>::new(false);
+        let mut ordered = RangedFast::<u32, u32>::new(true);
+        let mut seed = 0x0DDB_1A5E_5EED_0001u64;
+        let mut next = move |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut wide = 0;
+        for step in 0..60_000u32 {
+            let id = next(3_000) as u32;
+            match next(10) {
+                0..=4 => {
+                    let from = 0x10_0000_0000 + next(1 << 14) * 4096 + next(4) * 256;
+                    let most = 1u64 << (4 + next(20));
+                    let len = if next(5) == 0 { 1 + next(most) } else { 1 };
+                    let was = legacy.insert(id, step, from, from + len);
+                    assert_eq!(was, sorted.insert(id, step, from, from + len));
+                    assert_eq!(was, ordered.insert(id, step, from, from + len));
+                }
+                5..=7 => {
+                    let was = legacy.remove(id);
+                    assert_eq!(was, sorted.remove(id));
+                    assert_eq!(was, ordered.remove(id));
+                }
+                _ => {
+                    let start = 0x10_0000_0000 + next(1 << 14) * 4096 - next(3);
+                    let most = 1u64 << next(27);
+                    let end = start + 1 + next(most);
+                    wide += u32::from(end - start > 64);
+                    let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
+                    legacy.meeting(start, end, |id, &with| a.push((id, with)));
+                    let looked = sorted.meeting(start, end, |id, &with| b.push((id, with)));
+                    assert_eq!(looked, ordered.meeting(start, end, |id, &with| c.push((id, with))), "step {step}");
+                    assert_eq!(b, c, "step {step}: [{start:#x}, {end:#x})");
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    assert_eq!(a, b, "step {step}: [{start:#x}, {end:#x})");
+                }
+            }
+        }
+        assert!(wide > 1_000, "{wide}");
+        // Each class asked for is its views' ranges, no more and no fewer.
+        assert!(ordered.ordered.iter().flatten().count() > 10);
+        for (class, there) in ordered.ordered.iter().enumerate() {
+            let Some(there) = there else { continue };
+            let of_class = |&(&id, &(_, from, to)): &(&u32, &(u32, u64, u64))| {
+                (RangedLegacy::<u32, u32>::class(from, to) == class).then_some((from, id))
+            };
+            let want: BTreeSet<(u64, u32)> = ordered.by_id.iter().filter_map(|e| of_class(&e)).collect();
+            assert_eq!(*there, want, "class {class}");
+        }
+        assert!(sorted.ordered.is_empty());
+    }
+
+    /// A view a storing stage cannot use ends out of its index: no change can
+    /// tell a list that names its slot any more, so its end is counted, also
+    /// when no other view is made for it.
+    #[test]
+    fn a_view_ended_for_a_storing_stage_is_counted() {
+        let name = "a_view_ended_for_a_storing_stage_is_counted";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            // (Of no shape known: its view cannot be made again.)
+            const KEY: u64 = (PLACED as u64) << (32 + KIND_SHIFT) | 78;
+            let (i, generation) = (KEY as u32, (KEY >> 32) as u32);
+            let range = (0xa000, 0xa100);
+            let mut live = Live::default();
+            live.begin();
+            let put = |met: bool| {
+                let mut kept = fake_kept(KEY, Some(range));
+                let k = Arc::get_mut(&mut kept).unwrap();
+                k.store_ready = false;
+                k.met = AtomicBool::new(met);
+                shard(KEY).lock().unwrap().insert(KEY, kept.clone());
+                RANGED_PLACED.lock().unwrap().get_or_insert_with(Ranged::default).insert(KEY, kept.clone(), range.0, range.1);
+                kept
+            };
+            let kept = put(false);
+            let words = moved();
+            // A stage that only reads takes it, and the list keeps the handle.
+            let Got::Staged(taken) = take_placed(i, generation, true) else { panic!("the view is there") };
+            let handle = taken.placed_handle().unwrap();
+            assert_eq!(moved(), words);
+
+            crate::draw::test_shader_stores(true);
+            assert!(matches!(take_placed(i, generation, true), Got::Gone));
+            crate::draw::test_shader_stores(false);
+            assert!(!RANGED_PLACED.lock().unwrap().as_ref().unwrap().contains_key(&KEY));
+            assert!(kept.met.load(Relaxed));
+            assert_eq!(moved(), words + 1, "the list's words must be taken again");
+            // SAFETY: `kept` outlives `live`, which is live with the same serial.
+            assert!(unsafe { resolve_placed_handle(handle, &live, false) }.is_none());
+
+            // One a change met was counted by the change.
+            let _met = put(true);
+            assert!(matches!(take_placed(i, generation, true), Got::Gone));
+            assert_eq!(moved(), words + 1);
+            live.end();
+        });
+    }
+
+    /// A look at the bounds during their writing never takes an address inside
+    /// for one outside.
+    #[test]
+    fn the_heaps_bounds_are_read_whole() {
+        crate::host::alone_in_process::alone(module_path!(), "the_heaps_bounds_are_read_whole", &[], || {
+            let told = crate::regions::told();
+            // The address lies in the bounds of these reservations, and outside
+            // those of others: read whole, neither says it is outside now.
+            let bounds = [(told, [(0x1000, 0x3000)]), (told.wrapping_add(1), [(0x8000, 0x9000)])];
+            const AT: u64 = 0x2000;
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| {
+                        while !done.load(Relaxed) {
+                            assert!(!address_outside_graphics_heap_fast(AT));
+                        }
+                    });
+                }
+                for n in 0..200_000 {
+                    let (told, runs) = &bounds[n % 2];
+                    publish_graphics_heap_bounds(*told, runs);
+                }
+                done.store(true, Relaxed);
+            });
+            publish_graphics_heap_bounds(told, &bounds[0].1);
+            assert!(address_outside_graphics_heap_fast(0x9000));
+        });
     }
 
     #[test]

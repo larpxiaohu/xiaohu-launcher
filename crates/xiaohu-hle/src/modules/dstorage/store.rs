@@ -472,6 +472,60 @@ fn enqueue_entry_with_wake(store: &Store, writing: &AtomicBool, entry: Kept, wak
     true
 }
 
+/// What the store does where its own files lie on a drive with moving heads
+/// (`XIAOHU_DSTORAGE_CACHE_HDD`, alias `VICTORY_DSTORAGE_CACHE_HDD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnSeekingDrive {
+    /// As on any other drive (`1`, unset).
+    ServesAndKeeps,
+    /// Answers with what it has and writes nothing beside the title's reads
+    /// (`read`).
+    Serves,
+    /// Neither (`0`): every packed read goes to the title's file.
+    Off,
+}
+
+fn on_seeking_drive(asked: Option<&str>, seeks: Option<bool>) -> OnSeekingDrive {
+    if seeks != Some(true) {
+        return OnSeekingDrive::ServesAndKeeps;
+    }
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("read") => OnSeekingDrive::Serves,
+        Some("0" | "off" | "false" | "no") => OnSeekingDrive::Off,
+        _ => OnSeekingDrive::ServesAndKeeps,
+    }
+}
+
+/// What the switch says: its first name, or the old one where that is empty,
+/// without the quotes `cmd` keeps.
+fn asked_of([new, old]: [Option<String>; 2]) -> Option<String> {
+    let word = |v: String| {
+        let v = v.trim();
+        v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v).trim().to_owned()
+    };
+    [new, old].into_iter().flatten().map(word).find(|v| !v.is_empty())
+}
+
+/// [`on_seeking_drive`] for the drive the folder `dir` lies on. Asked of the
+/// folder, before a file in it is opened: `0` leaves them alone.
+fn on_this_drive(dir: &Path) -> OnSeekingDrive {
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let seeks = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(SEGMENT_SHARE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .ok()
+        .and_then(|folder| super::seek_penalty(&folder));
+    let asked =
+        asked_of(["XIAOHU_DSTORAGE_CACHE_HDD", "VICTORY_DSTORAGE_CACHE_HDD"].map(|name| std::env::var(name).ok()));
+    let does = on_seeking_drive(asked.as_deref(), seeks);
+    if seeks == Some(true) {
+        tracing::info!(?does, "dstorage store: on a hard disk (XIAOHU_DSTORAGE_CACHE_HDD)");
+    }
+    does
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
@@ -494,11 +548,9 @@ pub(crate) fn open(dir: PathBuf) {
             crate::modules::placement::place_background_worker();
             let Some(store) = STORE.get() else { return };
             let _writer = WriterGuard { store, writing: &WRITING };
-            match load(store, &dir) {
-                Ok(files) => {
-                    STATE.store(READY, Release);
-                    write(store, files);
-                }
+            match start(store, &dir, on_this_drive(&dir), &STATE, &WRITING) {
+                Ok(Some(files)) => write(store, files),
+                Ok(None) => {}
                 Err(error) => {
                     STATE.store(FAILED, Release);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
@@ -511,6 +563,35 @@ pub(crate) fn open(dir: PathBuf) {
         } else {
             STATE.store(FAILED, Release);
             WRITING.store(false, Release);
+        }
+    }
+}
+
+/// Reads what is kept in `dir` as far as the store `does` anything there. The
+/// files, for the writer, where it keeps new results too.
+fn start(
+    store: &Store,
+    dir: &Path,
+    does: OnSeekingDrive,
+    state: &AtomicU8,
+    writing: &AtomicBool,
+) -> std::io::Result<Option<Files>> {
+    match does {
+        OnSeekingDrive::ServesAndKeeps => {
+            let files = load(store, dir)?;
+            state.store(READY, Release);
+            Ok(Some(files))
+        }
+        OnSeekingDrive::Serves => {
+            // Before the first answer, or results are queued that nobody writes.
+            stop_writing_with(store, writing);
+            load_with(store, dir, false)?;
+            state.store(READY, Release);
+            Ok(None)
+        }
+        OnSeekingDrive::Off => {
+            fail_open_with(store, state, writing);
+            Ok(None)
         }
     }
 }
@@ -584,13 +665,15 @@ fn remove_pair(data: &Path, index: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn open_zlib_segment(dir: &Path, id: u64, header: &[u8]) -> std::io::Result<ZlibSegment> {
+/// `keep`: to write into it; else it is only read, and one of another identity
+/// is an error.
+fn open_zlib_segment(dir: &Path, id: u64, header: &[u8], keep: bool) -> std::io::Result<ZlibSegment> {
     let (data_path, index_path) = segment_paths(dir, id);
     let open = |path: &Path| {
         OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
+            .write(keep)
+            .create(keep)
             .truncate(false)
             .share_mode(SEGMENT_SHARE)
             .open(path)
@@ -602,6 +685,9 @@ fn open_zlib_segment(dir: &Path, id: u64, header: &[u8]) -> std::io::Result<Zlib
         read_all_at(file, &mut found, 0).is_ok() && found == header
     };
     if !(ours(&data) && ours(&index)) {
+        if !keep {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         index.set_len(0)?;
         data.set_len(0)?;
         write_all_at(&data, header, 0)?;
@@ -624,13 +710,16 @@ fn restore_zlib_segment(
     id: u64,
     header: &[u8],
     map: &mut IndexMap,
+    keep: bool,
 ) -> std::io::Result<Option<ZlibSegment>> {
     let (data_path, index_path) = segment_paths(dir, id);
     if !data_path.try_exists()? || !index_path.try_exists()? {
-        remove_pair(&data_path, &index_path)?;
+        if keep {
+            remove_pair(&data_path, &index_path)?;
+        }
         return Ok(None);
     }
-    let mut seg = open_zlib_segment(dir, id, header)?;
+    let mut seg = open_zlib_segment(dir, id, header, keep)?;
     let data_len = seg.data.metadata()?.len();
     let index_len = seg.index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
@@ -674,15 +763,17 @@ fn restore_zlib_segment(
         remaining -= take;
         at += bytes as u64;
     }
-    if index_len > index_end {
+    if keep && index_len > index_end {
         seg.index.set_len(index_end)?;
     }
-    if data_len > data_end {
+    if keep && data_len > data_end {
         seg.data.set_len(data_end)?;
     }
     if data_end == HEADER {
         drop(seg);
-        remove_pair(&data_path, &index_path)?;
+        if keep {
+            remove_pair(&data_path, &index_path)?;
+        }
         return Ok(None);
     }
     seg.data_end = data_end;
@@ -820,11 +911,18 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    load_with(store, dir, true)
+}
+
+/// [`load`], or without `keep` the same reading alone: no file is made, emptied,
+/// cut or deleted. Files that are not there or of another identity are an error
+/// then: there is nothing to serve.
+fn load_with(store: &Store, dir: &Path, keep: bool) -> std::io::Result<Files> {
     let open = |name: &str| {
         OpenOptions::new()
             .read(true)
-            .write(true)
-            .create(true)
+            .write(keep)
+            .create(keep)
             .truncate(false)
             // A second process does not write the same store.
             .share_mode(FILE_SHARE_READ)
@@ -839,6 +937,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         read_all_at(file, &mut found, 0).is_ok() && found == header
     };
     if !(ours(&data) && ours(&index)) {
+        if !keep {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         let had = data.metadata()?.len();
         data.set_len(0)?;
         index.set_len(0)?;
@@ -862,7 +963,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         };
         if store.zlib_lru {
             let mut map = IndexMap::default();
-            load_zlib_segments(store, dir, &header, &mut map, &mut files.zlib)?;
+            load_zlib_segments(store, dir, &header, &mut map, &mut files.zlib, keep)?;
             ENTRIES.store(map.len() as u64, Relaxed);
             *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
             while files.zlib.used > files.zlib.cap && !files.zlib.segments.is_empty() {
@@ -913,10 +1014,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         at += bytes as u64;
     }
     let index_end = HEADER + (whole * INDEX_RECORD) as u64;
-    if index_len > index_end {
+    if keep && index_len > index_end {
         index.set_len(index_end)?;
     }
-    if data_len > data_end {
+    if keep && data_len > data_end {
         data.set_len(data_end)?;
     }
     let mut zlib = ZlibFiles {
@@ -924,13 +1025,13 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         ..ZlibFiles::default()
     };
     if store.zlib_lru {
-        load_zlib_segments(store, dir, &header, &mut map, &mut zlib)?;
+        load_zlib_segments(store, dir, &header, &mut map, &mut zlib, keep)?;
     }
     ENTRIES.store(map.len() as u64, Relaxed);
     DATA_END.store(data_end, Relaxed);
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
     if store.zlib_lru {
-        while zlib.used > zlib.cap && !zlib.segments.is_empty() {
+        while keep && zlib.used > zlib.cap && !zlib.segments.is_empty() {
             if !zlib.retire_lru(store, dir, zlib.segments.len()) {
                 break;
             }
@@ -967,6 +1068,7 @@ fn load_zlib_segments(
     header: &[u8; HEADER as usize],
     map: &mut IndexMap,
     zlib: &mut ZlibFiles,
+    keep: bool,
 ) -> std::io::Result<()> {
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(dir)? {
@@ -987,7 +1089,7 @@ fn load_zlib_segments(
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        match restore_zlib_segment(dir, id, header, map) {
+        match restore_zlib_segment(dir, id, header, map, keep) {
             Ok(Some(seg)) => {
                 seg.reader.touch(store);
                 zlib.used = zlib.used.saturating_add(seg.data_end.saturating_sub(HEADER));
@@ -1020,6 +1122,15 @@ struct IndexBatch {
     pending: Vec<(Key, Loc)>,
 }
 
+/// On a PC with few cores the writer's checksums and writes of whole entries
+/// stand back in play (`XIAOHU_FEW_CORES_QUIET`). Only these: no lock of the
+/// store is held or taken while the answer lives. The storage readers want the
+/// index's, the queue's and the pending entries', and in a load they can stand
+/// at normal priority.
+fn stand_back_in_play() -> xiaohu_core::few_cores::StoodBack {
+    xiaohu_core::few_cores::stand_back(xiaohu_gpu::pipeline::world_reached())
+}
+
 /// Writes data first. The writer publishes its index records as a group.
 fn stage_entry(
     store: &Store,
@@ -1041,6 +1152,7 @@ fn stage_entry(
     let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
         return Ok(WriteOutcome::Oversized);
     };
+    let _back = stand_back_in_play();
     let loc = Loc {
         segment: None,
         offset: files.data_end,
@@ -1166,7 +1278,7 @@ fn append_zlib_entry(
         }
         let id = files.zlib.next_id;
         files.zlib.next_id = files.zlib.next_id.saturating_add(1);
-        let seg = open_zlib_segment(dir, id, &files.header)?;
+        let seg = open_zlib_segment(dir, id, &files.header, true)?;
         seg.reader.touch(store);
         files.zlib.segments.push(seg);
         ZLIB_SEGMENTS_OPENED.fetch_add(1, Relaxed);
@@ -1179,6 +1291,7 @@ fn append_zlib_entry(
         }
     }
 
+    let back = stand_back_in_play();
     let seg = files.zlib.segments.last_mut().expect("active zlib segment");
     let loc = Loc {
         segment: Some(Arc::clone(&seg.reader)),
@@ -1222,6 +1335,7 @@ fn append_zlib_entry(
     seg.keys.push(entry.key);
     seg.reader.touch(store);
     files.zlib.used = files.zlib.used.saturating_add(record_len);
+    drop(back);
 
     let entries = {
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
@@ -1483,6 +1597,22 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
         key: Key::of(file, request),
         file,
     })
+}
+
+/// Whether the store answers `request` of `file`: then nothing of it is read
+/// from the title's file. The caller holds the scheduler's lock, so an index
+/// that is being written to is not waited for: the answer is yes, and the
+/// request goes alone as it always did.
+pub(super) fn holds(request: &Request, file: Option<&FileId>) -> bool {
+    if STATE.load(Acquire) != READY {
+        return false;
+    }
+    let (Some(store), Some(file)) = (STORE.get(), file) else { return false };
+    holds_in(store, request, file)
+}
+
+fn holds_in(store: &Store, request: &Request, file: &FileId) -> bool {
+    store.index.try_read().map_or(true, |index| index.contains_key(&Key::of(file, request)))
 }
 
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
@@ -1952,7 +2082,11 @@ mod tests {
     }
 
     fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
-        let req = Request {
+        Key::of(file, &fake_request(offset, len))
+    }
+
+    fn fake_request(offset: u64, len: u32) -> Request {
+        Request {
             options: BCPACK,
             destination: std::ptr::null_mut(),
             _page_offset: 0,
@@ -1963,8 +2097,116 @@ mod tests {
             intermediate_size: 0,
             tag: 0,
             name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn the_store_says_what_it_answers_and_never_waits_to_say_it() {
+        let dir = TempDir::new("holds");
+        let store = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&store, &dir.0).expect("load new store");
+        let (file, other) = (fake_file("test.rpf"), fake_file("other.rpf"));
+        let entry = make_entry(&file, 0x1000, vec![7; 32]);
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).expect("write");
+        assert!(holds_in(&store, &fake_request(0x1000, 32), &file));
+        assert!(!holds_in(&store, &fake_request(0x2000, 32), &file));
+        assert!(!holds_in(&store, &fake_request(0x1000, 32), &other));
+        let _writing = store.index.write().unwrap();
+        assert!(holds_in(&store, &fake_request(0x2000, 32), &file), "not joined rather than waited for");
+    }
+
+    #[test]
+    fn only_a_drive_that_seeks_changes_what_the_store_does_and_only_when_asked() {
+        use OnSeekingDrive::*;
+        for asked in [None, Some("1"), Some("read"), Some("0")] {
+            assert_eq!(on_seeking_drive(asked, Some(false)), ServesAndKeeps);
+            assert_eq!(on_seeking_drive(asked, None), ServesAndKeeps);
+        }
+        let on_a_disk = |asked| on_seeking_drive(asked, Some(true));
+        assert_eq!([None, Some(""), Some("1"), Some("on")].map(on_a_disk), [ServesAndKeeps; 4]);
+        assert_eq!(on_a_disk(Some(" Read ")), Serves);
+        assert_eq!(["0", "off", "FALSE", "no"].map(|v| on_a_disk(Some(v))), [Off; 4]);
+    }
+
+    #[test]
+    fn the_drives_switch_is_read_in_quotes_and_by_its_old_name() {
+        let asked = |new: Option<&str>, old: Option<&str>| asked_of([new, old].map(|v| v.map(str::to_owned)));
+        assert_eq!(asked(None, None), None);
+        assert_eq!(asked(Some("read"), Some("0")).as_deref(), Some("read"));
+        assert_eq!(asked(Some(" \"0\" "), None).as_deref(), Some("0"));
+        assert_eq!(asked(Some(""), Some("0")).as_deref(), Some("0"));
+        assert_eq!(asked(Some("\"\""), Some("\"read\"")).as_deref(), Some("read"));
+    }
+
+    /// The names and the lengths of the files in `dir`.
+    fn listing(dir: &Path) -> Vec<(String, u64)> {
+        let mut found: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.metadata().unwrap().len()))
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_store_told_to_leave_a_seeking_drive_alone_touches_nothing_there() {
+        let dir = TempDir::new("hdd-off");
+        let (state, writing) = (AtomicU8::new(LOADING), AtomicBool::new(true));
+        let store = Store::new(&dir.0, 64 << 20);
+        assert!(start(&store, &dir.0, OnSeekingDrive::Off, &state, &writing).unwrap().is_none());
+        assert_eq!((state.load(Acquire), writing.load(Acquire)), (FAILED, false));
+        assert!(listing(&dir.0).is_empty(), "no file made");
+
+        // One with entries: they are not read into memory.
+        let mut files = load(&store, &dir.0).expect("load new store");
+        let file = fake_file("test.rpf");
+        append_entry(&store, &mut files, &make_entry(&file, 0x1000, vec![7; 32]), &mut Vec::new()).expect("write");
+        drop(files);
+        let before = listing(&dir.0);
+        let store = Store::new(&dir.0, 64 << 20);
+        let (state, writing) = (AtomicU8::new(LOADING), AtomicBool::new(true));
+        assert!(start(&store, &dir.0, OnSeekingDrive::Off, &state, &writing).unwrap().is_none());
+        assert!(store.index.read().unwrap().is_empty());
+        assert_eq!(listing(&dir.0), before);
+    }
+
+    #[test]
+    fn a_store_that_only_serves_a_seeking_drive_reads_it_and_changes_nothing() {
+        let dir = TempDir::new("hdd-read");
+        let serve = |store: &Store| {
+            let (state, writing) = (AtomicU8::new(LOADING), AtomicBool::new(true));
+            let files = start(store, &dir.0, OnSeekingDrive::Serves, &state, &writing);
+            (files.map(|files| files.is_some()), state.load(Acquire), writing.load(Acquire))
         };
-        Key::of(file, &req)
+        let (came, _, writes) = serve(&Store::new(&dir.0, 64 << 20));
+        assert!(came.is_err() && !writes && listing(&dir.0).is_empty(), "nothing there: nothing made");
+
+        let kept = Store::new(&dir.0, 64 << 20);
+        let mut files = load(&kept, &dir.0).expect("load new store");
+        let file = fake_file("test.rpf");
+        let entry = make_entry(&file, 0x1000, vec![7; 32]);
+        append_entry(&kept, &mut files, &entry, &mut Vec::new()).expect("write");
+        // A run that was killed while it wrote.
+        write_all_at(&files.index, &[0xAB; 13], files.index_end).expect("torn index");
+        write_all_at(&files.data, &[0xCD; 77], files.data_end).expect("unindexed data");
+        drop(files);
+        READER.with(|c| c.borrow_mut().open = None);
+        let before = listing(&dir.0);
+        let store = Store::new(&dir.0, 64 << 20);
+        let (came, state, writes) = serve(&store);
+        assert_eq!((came.unwrap(), state, writes), (false, READY, false));
+        assert_eq!(listing(&dir.0), before, "not cut either");
+        let wanted = Wanted { key: entry.key, file: &file };
+        assert_eq!(wanted.get_from(&store).expect("served").bytes(), &entry.bytes);
+
+        // Made by another decoder: not served, and left for a run that keeps results.
+        READER.with(|c| c.borrow_mut().open = None);
+        let data = OpenOptions::new().write(true).open(dir.0.join("data.bin")).unwrap();
+        write_all_at(&data, &[0xEE; 4], 20).unwrap();
+        drop(data);
+        assert!(serve(&Store::new(&dir.0, 64 << 20)).0.is_err());
+        assert_eq!(listing(&dir.0), before);
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {

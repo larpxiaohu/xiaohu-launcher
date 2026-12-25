@@ -225,8 +225,9 @@ pub(super) enum Weight {
 }
 
 /// A rasterised proportional text run: tight greyscale alpha coverage mask
-/// (`width` x `height`, 0..=255) plus exact advance width (`advance`) and left
-/// overhang padding (`pad_x`) so adjacent spans join seamlessly.
+/// (`width` x `height`, 0..=255) plus its advance width (`advance`, the same
+/// number [`measure_proportional`] gives) and left overhang padding (`pad_x`)
+/// so adjacent spans join seamlessly.
 #[derive(Debug, Clone)]
 pub(super) struct TextRun {
     pub(super) width: u32,
@@ -240,6 +241,7 @@ pub(super) struct TextRun {
 
 /// Measures a proportional UI string in pixels `(advance_width, height)` at
 /// `px_height` (font cell height), with optional extra inter-character spacing.
+/// Asks the font alone: nothing is drawn and no run is kept.
 pub(super) fn measure_proportional(
     text: &str,
     px_height: u32,
@@ -250,12 +252,52 @@ pub(super) fn measure_proportional(
     if text.is_empty() || px_height == 0 {
         return (0, px_height);
     }
-    if let Some(run) = rasterize_proportional(text, px_height, weight, extra_px, traditional_cjk) {
-        return (run.advance, run.height);
+    #[cfg(windows)]
+    if let Some(size) = windows_gdi::measure_run(text, px_height, weight, extra_px, traditional_cjk) {
+        return size;
     }
+    #[cfg(not(windows))]
+    let _ = (weight, traditional_cjk);
     let cols = xiaohu_core::i18n::display_width(text) as u32;
-    let cw = ((px_height as f32 * 0.56).round() as u32).max(4);
-    (cols * (cw + extra_px.max(0) as u32), px_height)
+    (cols * column_estimate(px_height, extra_px), px_height)
+}
+
+/// The width of one display column where the font cannot be asked.
+fn column_estimate(px_height: u32, extra_px: i32) -> u32 {
+    ((px_height as f32 * 0.56).round() as u32).max(4) + extra_px.max(0) as u32
+}
+
+/// For each character of `text`, the width in pixels from the start of the
+/// text to that character's end, all from one question to the font. The font
+/// is the one the whole text is drawn in: a part of it that has no wide
+/// character left is drawn in another and may differ by a few pixels.
+pub(super) fn prefix_widths(
+    text: &str,
+    px_height: u32,
+    weight: Weight,
+    extra_px: i32,
+    traditional_cjk: bool,
+) -> Vec<u32> {
+    #[cfg(windows)]
+    if let Some(widths) = windows_gdi::prefix_widths(text, px_height, weight, extra_px, traditional_cjk) {
+        return widths;
+    }
+    #[cfg(not(windows))]
+    let _ = (weight, traditional_cjk);
+    let column = column_estimate(px_height, extra_px);
+    let mut width = 0;
+    text.chars()
+        .map(|c| {
+            width += xiaohu_core::i18n::char_width(c) as u32 * column;
+            width
+        })
+        .collect()
+}
+
+/// Whether a run of exactly this text and look was drawn and is kept.
+#[cfg(all(test, windows))]
+pub(super) fn run_is_kept(text: &str, px_height: u32, weight: Weight, extra_px: i32, traditional_cjk: bool) -> bool {
+    windows_gdi::run_is_kept(text, px_height, weight, extra_px, traditional_cjk)
 }
 
 /// Rasterises a proportional UI string using Windows GDI (`Segoe UI` /
@@ -377,6 +419,15 @@ mod windows_gdi {
         fn SetTextCharacterExtra(hdc: *mut c_void, extra: i32) -> i32;
         fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
         fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
+        fn GetTextExtentExPointW(
+            hdc: *mut c_void,
+            text: *const u16,
+            count: i32,
+            max_extent: i32,
+            fit: *mut i32,
+            ends: *mut i32,
+            size: *mut GdiSize,
+        ) -> i32;
         fn GetTextMetricsW(hdc: *mut c_void, tm: *mut TextMetricW) -> i32;
         fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
         fn GdiFlush() -> i32;
@@ -428,6 +479,152 @@ mod windows_gdi {
 
     type RunCacheKey = (String, u32, Weight, i32, bool);
 
+    fn run_cache() -> &'static Mutex<HashMap<RunCacheKey, Arc<TextRun>>> {
+        static RUN_CACHE: OnceLock<Mutex<HashMap<RunCacheKey, Arc<TextRun>>>> = OnceLock::new();
+        RUN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_is_kept(
+        text: &str,
+        px_height: u32,
+        weight: Weight,
+        extra_px: i32,
+        traditional_cjk: bool,
+    ) -> bool {
+        let key = (text.to_owned(), px_height, weight, extra_px, traditional_cjk);
+        run_cache().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+    }
+
+    /// Runs `ask` with a device context that has the font of `text` selected,
+    /// the same font [`rasterize_run`] draws it with. The fonts are kept (a
+    /// font belongs to the process, not to a thread); the context is made for
+    /// the call, as it belongs to the thread that made it.
+    fn with_font<R>(
+        text: &str,
+        px_height: u32,
+        weight: Weight,
+        extra_px: i32,
+        traditional_cjk: bool,
+        ask: impl FnOnce(*mut c_void) -> Option<R>,
+    ) -> Option<R> {
+        /// More than a menu uses at one size; another size makes others.
+        const KEPT: usize = 48;
+        /// `(face, height, weight)` and the font's handle.
+        type Fonts = Vec<((usize, i32, i32), usize)>;
+        static FONTS: Mutex<Fonts> = Mutex::new(Vec::new());
+
+        let (face, fw) = ui_face_for(text, weight, traditional_cjk);
+        let font_px = (px_height as i32).max(8);
+        let key = (face.as_ptr() as usize, font_px, fw);
+        // Held to the end: no font goes while a context has it.
+        let mut fonts = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the context is made and deleted here; the fonts are deleted
+        // under the lock, when no context has one selected; `face` is
+        // NUL-terminated and lives as long as the process.
+        unsafe {
+            let kept = fonts.iter().find(|(k, _)| *k == key).map(|&(_, font)| font);
+            let font = match kept {
+                Some(font) => font as *mut c_void,
+                None => {
+                    let font =
+                        CreateFontW(-font_px, 0, 0, 0, fw, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, face.as_ptr());
+                    if font.is_null() {
+                        return None;
+                    }
+                    if fonts.len() >= KEPT {
+                        for (_, old) in fonts.drain(..) {
+                            DeleteObject(old as *mut c_void);
+                        }
+                    }
+                    fonts.push((key, font as usize));
+                    font
+                }
+            };
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let before = SelectObject(dc, font);
+            if extra_px != 0 {
+                SetTextCharacterExtra(dc, extra_px);
+            }
+            let answer = if before.is_null() { None } else { ask(dc) };
+            SelectObject(dc, before);
+            DeleteDC(dc);
+            answer
+        }
+    }
+
+    pub(super) fn measure_run(
+        text: &str,
+        px_height: u32,
+        weight: Weight,
+        extra_px: i32,
+        traditional_cjk: bool,
+    ) -> Option<(u32, u32)> {
+        /// The menu measures the same hundred strings each time it is drawn.
+        static SIZES: OnceLock<Mutex<HashMap<RunCacheKey, (u32, u32)>>> = OnceLock::new();
+        let sizes = SIZES.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (text.to_owned(), px_height, weight, extra_px, traditional_cjk);
+        if let Some(&size) = sizes.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(size);
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let size = with_font(text, px_height, weight, extra_px, traditional_cjk, |dc| {
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            // SAFETY: a live context and as many units as said.
+            let ok = unsafe { GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut extent) };
+            (ok != 0).then(|| (extent.cx.max(0) as u32, extent.cy.max(1) as u32))
+        })?;
+        let mut sizes = sizes.lock().unwrap_or_else(|e| e.into_inner());
+        if sizes.len() >= 2048 {
+            sizes.clear();
+        }
+        sizes.insert(key, size);
+        Some(size)
+    }
+
+    pub(super) fn prefix_widths(
+        text: &str,
+        px_height: u32,
+        weight: Weight,
+        extra_px: i32,
+        traditional_cjk: bool,
+    ) -> Option<Vec<u32>> {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if units.is_empty() {
+            return Some(Vec::new());
+        }
+        let ends = with_font(text, px_height, weight, extra_px, traditional_cjk, |dc| {
+            let mut ends = vec![0i32; units.len()];
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            // SAFETY: a live context; `ends` has room for every unit. With no
+            // `fit` the greatest extent is not looked at and all are written.
+            let ok = unsafe {
+                GetTextExtentExPointW(
+                    dc,
+                    units.as_ptr(),
+                    units.len() as i32,
+                    0,
+                    std::ptr::null_mut(),
+                    ends.as_mut_ptr(),
+                    &mut extent,
+                )
+            };
+            (ok != 0).then_some(ends)
+        })?;
+        let mut unit = 0;
+        Some(
+            text.chars()
+                .map(|c| {
+                    unit += c.len_utf16();
+                    ends[unit - 1].max(0) as u32
+                })
+                .collect(),
+        )
+    }
+
     pub(super) fn rasterize_run(
         text: &str,
         px_height: u32,
@@ -438,8 +635,7 @@ mod windows_gdi {
         if text.is_empty() || px_height == 0 {
             return None;
         }
-        static RUN_CACHE: OnceLock<Mutex<HashMap<RunCacheKey, Arc<TextRun>>>> = OnceLock::new();
-        let cache = RUN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cache = run_cache();
         let key = (text.to_owned(), px_height, weight, extra_px, traditional_cjk);
         if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(Arc::clone(hit));
@@ -533,7 +729,6 @@ mod windows_gdi {
 
             let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total);
             let mut alpha = Vec::with_capacity(total);
-            let mut max_ink_x = 0u32;
             for y in 0..height {
                 let row_start = (y * width) as usize;
                 for x in 0..width {
@@ -547,15 +742,13 @@ mod windows_gdi {
                     let lifted = if lum == 0 {
                         0
                     } else {
-                        if x + 1 > max_ink_x {
-                            max_ink_x = x + 1;
-                        }
                         ((lum as f32 / 255.0).powf(0.78) * 255.0).round().clamp(0.0, 255.0) as u8
                     };
                     alpha.push(lifted);
                 }
             }
-            let advance = (extent.cx.max(0) as u32).max(max_ink_x.saturating_sub(pad_x as u32));
+            // As it is measured: a stroke may stand a pixel past it.
+            let advance = extent.cx.max(0) as u32;
 
             SelectObject(dc, old_bmp);
             DeleteObject(bmp);

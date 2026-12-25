@@ -226,6 +226,31 @@ impl AllocState {
 /// `crate::list::keep_command_memory()` is set, e.g. Intel Arc).
 const HOME_MOST: usize = 16;
 
+/// Maximum reset allocators of one kind kept in the global [`FREE`] pool when
+/// command memory is released (`!crate::list::keep_command_memory()`), matching
+/// the idle host-list cap so a startup burst does not stay resident forever.
+const SHARED_MOST: usize = 1024;
+
+/// Keeps `item` in `pool` when `keep_all` is set or `pool` holds fewer than
+/// [`SHARED_MOST`] items; otherwise returns `Some(item)` for the caller to drop
+/// outside the lock.
+fn push_global<T>(pool: &mut Vec<T>, item: T, keep_all: bool) -> Option<T> {
+    if !keep_all && pool.len() >= SHARED_MOST {
+        return Some(item);
+    }
+    pool.push(item);
+    None
+}
+
+/// Whether allocators belonging to a retired thread's [`Home`] must be
+/// forwarded to the global [`FREE`] pool instead of released: whenever command
+/// memory is kept (`XIAOHU_COMMAND_MEMORY=keep`) or `XIAOHU_INTEL_ALLOCATOR_HOMES`
+/// is active.
+#[inline]
+fn forward_to_global_on_home_end(per_list_homes: bool, keep_command_memory: bool) -> bool {
+    per_list_homes || keep_command_memory
+}
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
     state: Mutex<([Vec<T>; 3], bool)>,
@@ -426,25 +451,22 @@ fn ensure_reset_worker() {
                         }
                     }
                     let _zone = xiaohu_tracy::zone!("allocators: background reset");
+                    let keep = crate::list::keep_command_memory();
+                    let forward_home = forward_to_global_on_home_end(per_list_homes(), keep);
                     for kind in 0..3 {
                         for pooled in batches[kind].drain(..) {
                             match &pooled.target {
                                 PoolTarget::Home(weak) => {
                                     let Some(home) = weak.upgrade() else {
-                                        if per_list_homes() {
+                                        if forward_home {
                                             reset_one(&pooled);
                                             global_ready[kind].push(pooled);
                                         }
                                         continue;
                                     };
                                     reset_one(&pooled);
-                                    if let Some(excess) = home.keep(
-                                        kind,
-                                        pooled,
-                                        crate::list::keep_command_memory(),
-                                        &FREE_COUNT,
-                                    ) {
-                                        if per_list_homes() {
+                                    if let Some(excess) = home.keep(kind, pooled, keep, &FREE_COUNT) {
+                                        if forward_home {
                                             // (Its thread ended meanwhile.)
                                             global_ready[kind].push(excess);
                                         } else {
@@ -462,10 +484,21 @@ fn ensure_reset_worker() {
                         }
                     }
                     if global_ready.iter().any(|r| !r.is_empty()) {
-                        let mut free = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE");
-                        free[DIRECT].extend(global_ready[DIRECT].drain(..));
-                        free[COPY].extend(global_ready[COPY].drain(..));
-                        free[COMPUTE].extend(global_ready[COMPUTE].drain(..));
+                        let mut excess = Vec::new();
+                        {
+                            let mut free = crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE");
+                            for kind in 0..3 {
+                                for pooled in global_ready[kind].drain(..) {
+                                    if let Some(over) = push_global(&mut free[kind], pooled, keep) {
+                                        excess.push(over);
+                                    }
+                                }
+                            }
+                        }
+                        if !excess.is_empty() {
+                            COUNTS[DROPPED].fetch_add(excess.len() as u64, Relaxed);
+                            drop(excess);
+                        }
                     }
                 }
             });
@@ -480,8 +513,13 @@ fn ensure_reset_worker() {
 /// has already ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    let keep = crate::list::keep_command_memory();
     match &pooled.target {
-        PoolTarget::Home(weak) if weak.strong_count() == 0 && !per_list_homes() => return,
+        PoolTarget::Home(weak)
+            if weak.strong_count() == 0 && !forward_to_global_on_home_end(per_list_homes(), keep) =>
+        {
+            return;
+        }
         PoolTarget::DropOnFree => return,
         _ => {}
     }
@@ -620,6 +658,47 @@ mod tests {
         assert_eq!(free_count.load(Relaxed), burst);
         assert_eq!(home.drain_all(&free_count).len(), burst);
         assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_pool_caps_unless_command_memory_is_kept() {
+        use super::{SHARED_MOST, push_global};
+        let mut released = Vec::new();
+        for i in 0..SHARED_MOST {
+            assert_eq!(push_global(&mut released, i, false), None);
+        }
+        assert_eq!(push_global(&mut released, SHARED_MOST, false), Some(SHARED_MOST));
+        assert_eq!(released.len(), SHARED_MOST);
+
+        let mut kept = Vec::new();
+        for i in 0..(SHARED_MOST + 3) {
+            assert_eq!(push_global(&mut kept, i, true), None);
+        }
+        assert_eq!(kept.len(), SHARED_MOST + 3);
+    }
+
+    #[test]
+    fn retired_home_rejects_late_returns_and_forwards_when_command_memory_is_kept() {
+        use super::forward_to_global_on_home_end;
+        assert!(!forward_to_global_on_home_end(false, false));
+        assert!(forward_to_global_on_home_end(true, false));
+        assert!(forward_to_global_on_home_end(false, true));
+        assert!(forward_to_global_on_home_end(true, true));
+
+        for keep in [false, true] {
+            let count = AtomicUsize::new(0);
+            let owner = Arc::new(Home::new());
+            let weak = Arc::downgrade(&owner);
+            let returning = weak.upgrade().expect("home alive when return began");
+            assert!(owner.keep(DIRECT, 11u32, keep, &count).is_none());
+            assert_eq!(owner.drain_all(&count), [11]);
+            drop(owner);
+            // A late return after drain_all must come back as `Some` so keep mode forwards
+            // it to the global pool rather than dropping it with the retired Home.
+            assert_eq!(returning.keep(DIRECT, 12u32, keep, &count), Some(12));
+            assert_eq!(returning.pop(DIRECT, &count), None);
+            assert_eq!(count.load(Relaxed), 0);
+        }
     }
 
     #[test]
@@ -846,10 +925,21 @@ impl Drop for Taken {
     fn drop(&mut self) {
         if let Some(home) = self.home.take() {
             let free_ones = home.drain_all(&FREE_COUNT);
-            if per_list_homes() {
-                let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
-                for pooled in free_ones {
-                    free[pooled.kind].push(pooled);
+            let keep = crate::list::keep_command_memory();
+            if forward_to_global_on_home_end(per_list_homes(), keep) {
+                let mut excess = Vec::new();
+                {
+                    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                    for pooled in free_ones {
+                        let kind = pooled.kind;
+                        if let Some(over) = push_global(&mut free[kind], pooled, keep) {
+                            excess.push(over);
+                        }
+                    }
+                }
+                if !excess.is_empty() {
+                    COUNTS[DROPPED].fetch_add(excess.len() as u64, Relaxed);
+                    drop(excess);
                 }
             }
         }
@@ -899,7 +989,7 @@ fn open_with<T>(
                     None => {
                         let p = if use_affine {
                             let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
-                            take(kind, true, Some(&home), false)?
+                            take(kind, true, Some(&home), crate::list::keep_command_memory())?
                         } else {
                             take(kind, true, None, true)?
                         };
@@ -911,7 +1001,7 @@ fn open_with<T>(
             })
             .unwrap_or_else(|_| {
                 // The thread is ending: one allocator for this list alone.
-                let p = take(kind, false, None, !use_affine)?;
+                let p = take(kind, false, None, !use_affine || crate::list::keep_command_memory())?;
                 claim(&p, frame);
                 Ok(p)
             })?

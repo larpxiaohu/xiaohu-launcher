@@ -26,3 +26,5 @@ pub const ROAD_AHEAD: bool = false;
 pub const CONSOLE_PACE: bool = false;
 /// "Quicker controls (experimental)" (`XIAOHU_BRAIN`, `xiaohu_gpu::brain`).
 pub const ADAPTIVE_FRAME: bool = false;
+/// "Skip what you can't see (experimental)" (`XIAOHU_SKIP_HIDDEN`, `xiaohu_gpu::brain`).
+pub const SKIP_HIDDEN: bool = false;

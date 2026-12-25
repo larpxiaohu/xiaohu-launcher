@@ -276,20 +276,24 @@ pub(crate) fn active() -> bool {
     PUSH.load(Relaxed) != 0
 }
 
+/// The record at `slot`, whose slot the title is freeing, reads as no view
+/// from here on.
+pub(crate) fn names_no_view(slot: u64) {
+    // A write of the record, counted as the layer's writes are
+    // (`crate::descriptor::writing`).
+    let _writing = crate::descriptor::writing(slot);
+    // SAFETY: the slot's record, which the title gave up with its call of
+    // `desc_view_pool_free` and which no thread writes until the pool hands
+    // the slot out again; the push writes this word.
+    unsafe { (slot as *mut u32).write_unaligned(0) };
+}
+
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
-    // A write of the record, counted as the layer's writes are
-    // (`crate::descriptor::writing`).
-    {
-        let _writing = crate::descriptor::writing(slot);
-        // SAFETY: the slot's record, which the title gave up with this call
-        // and which no thread writes until the pool hands the slot out
-        // again; the push writes this word.
-        unsafe { (slot as *mut u32).write_unaligned(0) };
-    }
+    names_no_view(slot);
     #[cfg(feature = "diagnostics")]
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]

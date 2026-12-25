@@ -39,6 +39,22 @@ pub fn hybrid_fast_cores() -> Option<usize> {
     (n > 0).then_some(n)
 }
 
+static HYBRID_FAST_PROCESSORS: AtomicUsize = AtomicUsize::new(0);
+
+/// Record the number of logical processors the P-cores of a hybrid CPU have:
+/// two each with hyper-threading, one each without.
+pub fn set_hybrid_fast_processors(count: usize) {
+    HYBRID_FAST_PROCESSORS.store(count, Ordering::Relaxed);
+}
+
+/// Return the logical processors of the P-cores when running on a hybrid CPU,
+/// or `None` on homogeneous CPUs.
+#[inline]
+pub fn hybrid_fast_processors() -> Option<usize> {
+    let n = HYBRID_FAST_PROCESSORS.load(Ordering::Relaxed);
+    (n > 0).then_some(n)
+}
+
 /// Record that startup raised this process's priority class via
 /// `XIAOHU_PROCESS_PRIORITY` (`VICTORY_PROCESS_PRIORITY`), so child processes
 /// we spawn explicitly request `NORMAL_PRIORITY_CLASS` instead of inheriting it.

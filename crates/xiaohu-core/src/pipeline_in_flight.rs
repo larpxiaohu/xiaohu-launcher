@@ -15,6 +15,23 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
+/// Who wants to know of a crash while the driver compiles (`xiaohu-gpu`'s
+/// journal of what it compiles).
+static ON_CRASH: std::sync::OnceLock<fn(u32, &str)> = std::sync::OnceLock::new();
+
+/// `tell` is called on a crash, with the thread it is on and the file name of the
+/// module it is in. The first one stays.
+pub fn on_crash(tell: fn(u32, &str)) {
+    let _ = ON_CRASH.set(tell);
+}
+
+/// For the crash handler: something crashed that may end the run.
+pub fn crashed(thread: u32, module: &str) {
+    if let Some(tell) = ON_CRASH.get() {
+        tell(thread, module);
+    }
+}
+
 /// Fixed capacity of concurrent driver-call slots.
 ///
 /// Covers up to 32 background workers, 4 urgent workers, preload threads, and
@@ -416,6 +433,18 @@ impl<const N: usize> Table<N> {
         }
     }
 
+    /// Empties the slots of `thread_id`, which is parked for good inside the driver: its
+    /// [`Guard`]s never drop. Not for a thread that still runs.
+    pub fn clear_owner(&self, thread_id: u32) {
+        let tid = if thread_id == 0 { u32::MAX } else { thread_id };
+        for slot in &self.slots {
+            if slot.owner_tid.load(Relaxed) == tid {
+                slot.state.store(STATE_EMPTY, Release);
+                slot.owner_tid.store(0, Release);
+            }
+        }
+    }
+
     /// Increments the total count of pipelines created so far and returns the
     /// new value.
     #[inline]
@@ -648,6 +677,26 @@ mod tests {
         table.for_each_active(|e| after.push(e));
         assert!(after.is_empty());
         assert_eq!(table.overflow_count(), 0);
+    }
+
+    #[test]
+    fn a_parked_threads_slots_are_emptied_and_no_others() {
+        let table = Table::<4>::new();
+        let cs = shader(Stage::Compute, "0123456789abcdef", false);
+        // Its thread never comes back.
+        std::mem::forget(table.enter(42, Kind::Pipeline, &[cs], 1_000));
+        std::mem::forget(table.enter(42, Kind::RootSignature, &[cs], 1_000));
+        let _other = table.enter(43, Kind::Pipeline, &[cs], 1_000);
+        table.clear_owner(42);
+        let mut left = Vec::new();
+        table.for_each_active(|e| left.push(e.thread_id));
+        assert_eq!(left, [43]);
+        let mut slow = Vec::new();
+        table.take_slow(60_000_000, SLOW_THRESHOLD_US, |e, _| slow.push(e.thread_id));
+        assert_eq!(slow, [43]);
+        // The room is there again.
+        let more: Vec<_> = (50..53).map(|tid| table.enter(tid, Kind::Pipeline, &[cs], 1_000)).collect();
+        assert!(more.iter().all(Guard::has_slot));
     }
 
     #[test]

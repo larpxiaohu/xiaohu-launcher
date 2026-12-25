@@ -1406,11 +1406,11 @@ fn guide_pipeline(device: &ID3D12Device) -> Result<&'static GuidePipeline, Strin
                 windows::core::s!("cs_5_1"),
             )
             .map_err(|e| format!("guide conversion shader compile failed: {e}"))?;
-            // SAFETY: valid DXBC with embedded root signature.
-            unsafe {
-                let root: ID3D12RootSignature = device
-                    .CreateRootSignature(0, &bytecode)
+            let root =
+                crate::root_sig_fallback::create_root_signature_or_text(device, &bytecode, GUIDE_CONVERT_HLSL)
                     .map_err(|e| format!("guide root signature failed: {e}"))?;
+            // SAFETY: `root` and `bytecode` live through the call.
+            unsafe {
                 let pso: ID3D12PipelineState = device
                     .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                         pRootSignature: std::mem::transmute_copy(&root),
@@ -2075,5 +2075,6 @@ mod tests {
         )
         .expect("guide_convert HLSL must compile");
         assert!(!bc.is_empty());
+        crate::root_sig_fallback::assert_as_compiled(&bc, GUIDE_CONVERT_HLSL);
     }
 }

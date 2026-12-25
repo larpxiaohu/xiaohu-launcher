@@ -1,4 +1,4 @@
-# Xiaohu: 1-click NVIDIA 2 GB Shader Heap fix (driver setting 0x001ABC0F).
+# Xiaohu: 1-click NVIDIA shader heap fix (driver setting 0x001ABC0F): 2 GB, 1 GB on cards of 6 GB and less, or -MB.
 # Prevents 0x887A0005 (-2005270523) Device Lost crashes caused by NVIDIA's default 512 MiB shader heap.
 # Self-elevates via UAC when not running as Administrator, applies `victory.exe nv-profile --mb <MB>`,
 # and confirms the updated profile with `victory.exe nv-profile`. Windows PowerShell 5.1 compatible. ASCII only.
@@ -39,6 +39,9 @@ if ($MB -ne 1024 -and $MB -ne 2048) {
 $launchChecks = Join-Path $scripts 'launch-checks.ps1'
 if (Test-Path -LiteralPath $launchChecks -PathType Leaf) {
     try { . $launchChecks } catch { }
+}
+if (-not $PSBoundParameters.ContainsKey('MB') -and (Get-Command Resolve-NvidiaShaderHeapMB -ErrorAction SilentlyContinue)) {
+    try { $MB = Resolve-NvidiaShaderHeapMB $false $MB (Get-SelectedCard) ((Get-SimulatedVramMB) -gt 0) } catch { }
 }
 
 $victory = ''

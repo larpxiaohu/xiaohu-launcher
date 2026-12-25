@@ -69,14 +69,18 @@ unsafe impl Send for ByOffset {}
 // SAFETY: as above.
 unsafe impl Sync for ByOffset {}
 
+/// Whether `XIAOHU_BYTE_VIEWS` turns views by byte offset off, here and in
+/// `crate::descriptor::host`.
+pub(crate) fn off() -> bool {
+    std::env::var("XIAOHU_BYTE_VIEWS").is_ok_and(|v| xiaohu_core::switch::match_word(&v, &["0", "off"]).is_some())
+}
+
 /// Asked of the host device once, and said.
 fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
     static BY_OFFSET: OnceLock<Option<ByOffset>> = OnceLock::new();
     BY_OFFSET
         .get_or_init(|| {
-            if std::env::var("XIAOHU_BYTE_VIEWS").is_ok_and(|v| {
-                xiaohu_core::switch::match_word(&v, &["0", "off"]).is_some()
-            }) {
+            if off() {
                 tracing::info!(
                     "buffer views by byte offset: off (XIAOHU_BYTE_VIEWS=0), every buffer view is made by element"
                 );

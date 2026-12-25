@@ -672,16 +672,35 @@ fn loop_bounds_build(dir: &Path, base: &File, bundled: bool, refused: &mut u64) 
     }
 }
 
-/// Whether RT replacement diagnostic counters are actively loaded for this run
-/// (`XIAOHU_RT_COUNTERS=1` and at least one `rt-counters/` sidecar is available
-/// for the active descriptor-heap variant).
+/// Whether RT replacement diagnostic counters are actively loaded for this run:
+/// `XIAOHU_RT_COUNTERS=1`, and a build this card runs has them
+/// ([`counts_here`]). Asked by the reports, once the device is there; said
+/// once if the switch is on and none has.
 pub fn rt_counters_active() -> bool {
     if !rt_counters_enabled() {
         return false;
     }
-    files()
-        .values()
-        .any(|f| select_heap_variant(f).is_some_and(|v| v.rt_counters.is_some()))
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (guard, ray_bins) = (committed_guard(), ray_bins_translated());
+        let on = files().iter().any(|(&(hash, _), f)| counts_here(&format!("{:016x}", hash.0), f, guard, ray_bins));
+        if !on {
+            tracing::warn!(
+                guarded_builds = guard,
+                "XIAOHU_RT_COUNTERS=1, but no replacement this card runs has the counters (the builds for AMD and \
+                 Intel cards have none): their numbers stay 0"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the build of replacement `hash` (`file`) a card runs has the counters
+/// of `rt-counters/`, with `guard` as [`committed_guard`] and `ray_bins` as
+/// [`ray_bins_translated`] say.
+fn counts_here(hash: &str, file: &File, guard: bool, ray_bins: bool) -> bool {
+    !left_out_for_ray_bins(hash, ray_bins)
+        && host_build(hash, file, guard).and_then(select_heap_variant).is_some_and(|f| f.rt_counters.is_some())
 }
 
 /// Selected build for `191ecaed66eea3b1.compute`.
@@ -1481,10 +1500,69 @@ pub(crate) fn ray_bins_translated() -> bool {
     })
 }
 
+/// Replacements that sum up a tile over each half of it. The console's one wave of 64 lanes, a
+/// tile of 8 x 8 pixels, runs in them as two waves of 32, and the minimum, sums and tests after
+/// the ray are each half's own (`_6215`, `_6306`, `_6329`, `_6334`, `_6384` in the source): the
+/// tile's one record is made from its upper four rows, and a shadow's edge in the lower four is
+/// left out, which shows as square blocks in the ray traced shadows of lamps. A card with 64
+/// lanes runs the translation in one wave, with the same ray query, and gets the whole tile's.
+///
+/// Not here, though they too run one console wave as two: `0f9382de73901605`,
+/// `2561af9577c47289`, `b8f3f7979d6bbc50`, `be1e7049f0bd75d0`, `c44697c4f620d86e`,
+/// `ca91c1392fd098a4`, `caf96a3229145fa6`, `d5f6125b52723fc9` and `f76abe011ea678b3`, whose
+/// halves meet wherever lanes are read together, or never are. Nor `b0f711280e298008`, a group
+/// of one wave of 32: its translation has no ray query, so every ray of it would miss.
+const HALF_TILES: [&str; 1] = ["4e816e1ef600ddcf"];
+
+/// Whether the replacement `hash` is left out for its halves ([`HALF_TILES`]), with `on` as
+/// [`whole_tiles_translated`] says.
+fn left_out_for_half_tiles(hash: &str, on: bool) -> bool {
+    on && HALF_TILES.contains(&hash)
+}
+
+/// `XIAOHU_AMD_WHOLE_TILES` (alias `VICTORY_AMD_WHOLE_TILES`): the programs of [`HALF_TILES`]
+/// run as translated. `auto`: on an AMD card; `0|1` decides on any card. Off where nothing is
+/// asked: no such card has run with it yet. Asks the adapter itself, as [`ray_bins_translated`]
+/// does.
+fn whole_tiles_translated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let asked = said("XIAOHU_AMD_WHOLE_TILES").or_else(|| said("VICTORY_AMD_WHOLE_TILES"));
+        let on = whole_tiles_for(asked.as_deref(), rules_vendor);
+        if on {
+            tracing::info!(
+                programs = HALF_TILES.len(),
+                "shader replacements: those that sum up half a tile at a time are left out, their translations run \
+                 (XIAOHU_AMD_WHOLE_TILES)"
+            );
+        }
+        on
+    })
+}
+
+/// [`whole_tiles_translated`] from what is asked; with `auto` from the card's maker.
+fn whole_tiles_for(asked: Option<&str>, vendor: impl FnOnce() -> Option<u32>) -> bool {
+    let Some(asked) = asked else { return false };
+    if xiaohu_core::switch::unquoted(asked).eq_ignore_ascii_case("auto") {
+        return vendor() == Some(crate::antilag2::PCI_VENDOR_AMD);
+    }
+    xiaohu_core::switch::asked_in("XIAOHU_AMD_WHOLE_TILES", Some(asked.as_ref())).unwrap_or(false)
+}
+
+/// [`resolve_kept_file`], but none for a program whose translation gives the better picture on
+/// this card ([`HALF_TILES`]).
+fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
+    if left_out_for_half_tiles(hash, whole_tiles_translated()) {
+        return None;
+    }
+    resolve_kept_file(hash, stage, base, log_decision)
+}
+
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
 /// `XIAOHU_RT_COUNTERS` diagnostic variant and the `191ecaed66eea3b1.compute`
 /// policy, logging the decision once when `log_decision` is `true`.
-fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
+fn resolve_kept_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
     if left_out_for_ray_bins(hash, ray_bins_translated()) {
         return None;
     }
@@ -3152,29 +3230,38 @@ fn hash_files_with_resolver<'a>(
     *h.finalize().as_bytes()
 }
 
+/// Picks one of a replacement's builds by hash and stage ([`resolve_file`]).
+type Resolve = for<'a> fn(&str, &str, &'a File, bool) -> Option<&'a File>;
+
 fn hash_files_with_guard(
     map: &HashMap<(ReplacementHash, &'static str), File>,
     hw_rt: bool,
     guard: bool,
+    resolve: Resolve,
 ) -> [u8; 32] {
     hash_files_with_resolver(map, hw_rt, |hash, stage, base| {
         let base = host_build(hash, base, guard)?;
         let variant = select_heap_variant(base)?;
-        resolve_file(hash, stage, variant, false)
+        resolve(hash, stage, variant, false)
     })
 }
 
 fn hash_files(map: &HashMap<(ReplacementHash, &'static str), File>, hw_rt: bool) -> [u8; 32] {
-    hash_files_with_guard(map, hw_rt, committed_guard())
+    hash_files_with_guard(map, hw_rt, committed_guard(), resolve_file)
 }
 
 /// Deterministic 32-byte digest of all active replacement shaders for a given
 /// `hw_rt` mode and explicit committed-hit guard choice (used by offline
 /// `shader-key` before `Host::create()` has populated live vendor flags).
+///
+/// As if the programs of [`HALF_TILES`] still ran as replaced: the key says whether a player's
+/// shaders are prepared, and for these few, made anew by a worker at the next start, nobody is
+/// asked to prepare all of them again. No pipeline is found by this key; those found by
+/// [`digest`] see the difference.
 pub fn digest_for_hw_rt_with_guard(hw_rt: bool, guard: bool) -> [u8; 32] {
     let _ = open();
     crate::descriptor::host::probe_view_limit();
-    hash_files_with_guard(files(), hw_rt, guard)
+    hash_files_with_guard(files(), hw_rt, guard, resolve_kept_file)
 }
 
 /// Deterministic 32-byte digest of all active replacement shaders for a given
@@ -3511,6 +3598,31 @@ mod tests {
         }
         for hash in ["191ecaed66eea3b1", "4e816e1ef600ddcf", "002e93a6cc2aa355", "1aa247ed3653b616"] {
             assert!(!left_out_for_ray_bins(hash, true), "{hash}");
+        }
+    }
+
+    /// One program, on AMD cards alone; every other maker's card keeps what it had.
+    #[test]
+    fn half_tile_sums_are_left_out_on_amd_alone() {
+        assert!(!whole_tiles_for(None, || Some(0x1002)), "no such card has run with it yet");
+        assert!(whole_tiles_for(Some(" Auto "), || Some(0x1002)));
+        for vendor in [Some(NVIDIA_VENDOR_ID), Some(0x8086), None] {
+            assert!(!whole_tiles_for(None, || vendor), "{vendor:?}");
+            assert!(!whole_tiles_for(Some("auto"), || vendor), "{vendor:?}");
+            assert!(whole_tiles_for(Some("on"), || vendor), "{vendor:?} asked");
+        }
+        assert!(!whole_tiles_for(Some("0"), || Some(0x1002)));
+
+        assert_eq!(HALF_TILES, ["4e816e1ef600ddcf"]);
+        for hash in HALF_TILES {
+            assert!(left_out_for_half_tiles(hash, true) && !left_out_for_half_tiles(hash, false));
+            assert!(needs_committed_guard(hash) && !NVIDIA_ONLY.contains(&hash));
+            assert!(!left_out_for_ray_bins(hash, true), "Intel's rule does not name it");
+        }
+        // Its translation has no ray query: left out, every ray of it would miss.
+        assert!(!left_out_for_half_tiles("b0f711280e298008", true));
+        for sound in ["2561af9577c47289", "b8f3f7979d6bbc50", "0f9382de73901605", "caf96a3229145fa6"] {
+            assert!(!left_out_for_half_tiles(sound, true), "{sound}");
         }
     }
 
@@ -4757,6 +4869,17 @@ mod env_tests {
         let taken = super::host_build(guarded, &both, true).unwrap();
         assert!(std::ptr::eq(taken, both.intel.as_deref().unwrap()));
         assert!(taken.wide.is_none(), "guarded build without wide must not take plain wide");
+
+        // The counters are in the plain build alone: a card that takes the
+        // guarded one counts nothing, nor one that runs the translation.
+        let mut counting = file(Some(file(None, true)), true);
+        assert!(!super::counts_here(guarded, &counting, false, false));
+        counting.rt_counters = Some(Box::new(file(None, false)));
+        counting.wide.as_mut().unwrap().rt_counters = Some(Box::new(file(None, false)));
+        assert!(super::counts_here(guarded, &counting, false, false));
+        assert!(!super::counts_here(guarded, &counting, true, false));
+        assert!(super::counts_here(super::RAY_BIN_COUNTERS[0], &counting, false, false));
+        assert!(!super::counts_here(super::RAY_BIN_COUNTERS[0], &counting, false, true));
 
         let complete = file(Some(file(None, true)), true);
         let taken = super::host_build(guarded, &complete, true).unwrap();

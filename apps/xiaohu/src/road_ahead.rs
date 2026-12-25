@@ -112,15 +112,35 @@ fn ahead(base: usize, table: &RoadAhead, seconds: f32, place: [f32; 3]) -> Optio
             [0, 4, 8].map(|o| f32::from_bits((*((base + table.velocity + o) as *const AtomicU32)).load(Ordering::Relaxed))),
         )
     };
+    // Bench only: the sliding test drive moves the player without a velocity of
+    // the title's, so there it is taken from the way really gone.
+    let slid = crate::test_drive::slides().then(|| gone(place, dt));
+    let velocity = slid.unwrap_or(velocity);
     let speed = velocity[0].hypot(velocity[1]);
     // The way the player really went must agree with the title's velocity.
     let driving = moment::now().is_some_and(|m| {
         m.playing && !m.cinematic && !m.jumped && !m.aircraft && (m.speed - speed).abs() <= 5.0 + 0.3 * speed
     });
-    if kind != 0 || over != 0 || !driving {
+    if kind != 0 || over != 0 || !(driving || slid.is_some()) {
         *way = Way::new();
         return None;
     }
     let room = road::room(cardmem::last_used_and_budget(), cardmem::pressure_level());
     way.step(place, velocity, seconds, room, dt)
+}
+
+/// The velocity by the way gone since the last frame, smoothed over 0.3 s; nothing after a jump.
+fn gone(place: [f32; 3], dt: f32) -> [f32; 3] {
+    static LAST: Mutex<([f32; 3], [f32; 3])> = Mutex::new(([0.0; 3], [0.0; 3]));
+    let Ok(mut last) = LAST.lock() else { return [0.0; 3] };
+    let (before, mut v) = *last;
+    let k = (dt / 0.3).clamp(0.0, 1.0);
+    for i in 0..3 {
+        v[i] += ((place[i] - before[i]) / dt.max(0.001) - v[i]) * k;
+    }
+    if v[0].hypot(v[1]) > 80.0 {
+        v = [0.0; 3];
+    }
+    *last = (place, v);
+    v
 }

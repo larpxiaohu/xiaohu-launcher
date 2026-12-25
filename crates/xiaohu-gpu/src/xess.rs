@@ -17,11 +17,13 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::mem::{offset_of, size_of};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 use windows::core::Interface;
 
+use crate::dlss::{History, Moves};
 use crate::ffx::{self, Header};
 use crate::object::This;
 
@@ -530,8 +532,96 @@ struct Loaded {
 
 static LOADED: OnceLock<Result<Loaded, String>> = OnceLock::new();
 static PREPARED: OnceLock<Result<String, String>> = OnceLock::new();
-static RUNTIME_REFUSED: AtomicBool = AtomicBool::new(false);
+static REFUSED_RUN: RunRefusal = RunRefusal::new();
 static RUNNING_INFO: Mutex<Option<String>> = Mutex::new(None);
+
+/// `XIAOHU_XESS_TRY_AGAIN` (on): XeSS that failed for a moment is not given up
+/// for the run ([`RunRefusal`]).
+pub(crate) fn tries_again() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_XESS_TRY_AGAIN",
+        "VICTORY_XESS_TRY_AGAIN",
+        "XeSS is tried again after a failure that need not last",
+    )
+}
+
+/// Whether XeSS is out of the running. For the run where the card or its
+/// driver cannot do it at all. Where a context could not be made in one moment
+/// (a new mode's targets beside the old ones, a card without memory) or XeSS
+/// failed frame after frame, only until the player picks an upscaler or the
+/// title resets its frame for a change of its own ([`try_again`]), and not
+/// within [`REFUSED_AGAIN_US`]: the reset that puts another upscaler in its
+/// place comes at once. The title is never made to reset its frame for it, as
+/// that takes most of a second.
+struct RunRefusal {
+    now: AtomicBool,
+    lasting: AtomicBool,
+    /// Failures since it last worked, and when the last one is old enough.
+    times: AtomicU32,
+    over_us: AtomicU64,
+}
+
+const REFUSED_AGAIN_US: u64 = 10_000_000;
+/// So many failures without a picture between them, and it is for the run.
+const REFUSED_MOST: u32 = 5;
+
+impl RunRefusal {
+    const fn new() -> RunRefusal {
+        RunRefusal {
+            now: AtomicBool::new(false),
+            lasting: AtomicBool::new(false),
+            times: AtomicU32::new(0),
+            over_us: AtomicU64::new(0),
+        }
+    }
+
+    fn stands(&self) -> bool {
+        // Acquire: with the time and the kind of the refusal it tells of.
+        self.now.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn refuse(&self, lasting: bool, now_us: u64) {
+        let times = self.times.fetch_add(1, Relaxed).saturating_add(1);
+        if lasting || times >= REFUSED_MOST {
+            self.lasting.store(true, Relaxed);
+        }
+        self.over_us.store(now_us.saturating_add(REFUSED_AGAIN_US), Relaxed);
+        self.now.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn try_again(&self, now_us: u64) {
+        if self.stands() && !self.lasting.load(Relaxed) && now_us >= self.over_us.load(Relaxed) {
+            self.now.store(false, Relaxed);
+        }
+    }
+
+    /// It upscaled a picture.
+    fn works(&self) {
+        if self.times.load(Relaxed) != 0 {
+            self.times.store(0, Relaxed);
+        }
+    }
+}
+
+/// The player picked an upscaler, or the title makes its context again: XeSS,
+/// refused a while ago for a reason that need not last, is asked once more.
+pub(crate) fn try_again() {
+    REFUSED_RUN.try_again(crate::host::now_us());
+}
+
+/// XeSS has no answer that another try could change.
+fn for_good(result: XessResult) -> bool {
+    matches!(
+        result,
+        XESS_RESULT_ERROR_UNSUPPORTED_DEVICE
+            | XESS_RESULT_ERROR_UNSUPPORTED_DRIVER
+            | XESS_RESULT_ERROR_NOT_IMPLEMENTED
+            | XESS_RESULT_ERROR_UNSUPPORTED
+            | XESS_RESULT_ERROR_CANT_LOAD_LIBRARY
+    )
+}
 
 fn load_and_probe() -> &'static Result<Loaded, String> {
     LOADED.get_or_init(|| {
@@ -622,7 +712,7 @@ fn load_and_probe() -> &'static Result<Loaded, String> {
         let (xefx_version, optimal_driver) = match probe {
             Ok(v) => v,
             Err(res) => {
-                RUNTIME_REFUSED.store(true, Relaxed);
+                REFUSED_RUN.refuse(true, crate::host::now_us());
                 return Err(format!(
                     "device refused by libxess.dll ({}, SDK {})",
                     result_text(res),
@@ -706,19 +796,19 @@ pub fn prepare() -> Result<String, String> {
 
 /// True when XeSS-SR is available (library present and not refused by the device).
 pub fn ready() -> bool {
-    PREPARED.get().is_some_and(Result::is_ok) && !RUNTIME_REFUSED.load(Relaxed)
+    PREPARED.get().is_some_and(Result::is_ok) && !REFUSED_RUN.stands()
 }
 
 /// Why XeSS cannot answer in this run; `None` where it can, and before
 /// [`prepare`] was asked, when nobody knows yet.
 pub(crate) fn why_not() -> Option<String> {
-    why_not_of(PREPARED.get(), RUNTIME_REFUSED.load(Relaxed))
+    why_not_of(PREPARED.get(), REFUSED_RUN.stands())
 }
 
 fn why_not_of(prepared: Option<&Result<String, String>>, refused: bool) -> Option<String> {
     match prepared? {
         Err(why) => Some(why.clone()),
-        Ok(_) if refused => Some("libxess.dll refused the card during the run".to_owned()),
+        Ok(_) if refused => Some("libxess.dll failed on this card during the run".to_owned()),
         Ok(_) => None,
     }
 }
@@ -871,22 +961,6 @@ impl Drop for Generation {
     }
 }
 
-#[derive(Default)]
-struct History {
-    next_dispatch: AtomicU64,
-}
-
-impl History {
-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
-    }
-
-    fn evaluated(&self, dispatch: u64, ok: bool) {
-        self.next_dispatch
-            .store(if ok { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
-    }
-}
-
 type RefusedKey = ([u32; 2], u32, XessQualitySetting);
 
 /// Frames to wait before retrying a refused XeSS re-init for the same key (~5 s at 60 fps).
@@ -914,7 +988,30 @@ struct Inner {
 pub(crate) struct Context {
     inner: Mutex<Inner>,
     dispatches: AtomicU64,
+    /// Dispatches XeSS failed in a row ([`FAILED_MOST`]).
+    failed: AtomicU32,
     history: History,
+}
+
+/// So many dispatches failed in a row, about a second of them, and another
+/// upscaler takes over: none of them wrote the picture, which stands still.
+const FAILED_MOST: u32 = 60;
+
+/// Why no context was made, and whether that is for good ([`for_good`]).
+#[derive(Debug)]
+struct NotMade {
+    why: String,
+    lasting: bool,
+}
+
+impl NotMade {
+    fn call(call: &str, result: XessResult) -> NotMade {
+        NotMade { why: format!("{call} failed: {}", result_text(result)), lasting: for_good(result) }
+    }
+
+    fn other(why: String) -> NotMade {
+        NotMade { why, lasting: false }
+    }
 }
 
 static CREATED: AtomicU64 = AtomicU64::new(0);
@@ -966,19 +1063,19 @@ fn make_generation(
     output: [u32; 2],
     init_flags: u32,
     requested_quality: XessQualitySetting,
-) -> Result<Arc<Generation>, String> {
+) -> Result<Arc<Generation>, NotMade> {
     let _zone = xiaohu_tracy::zone!("upscaler: XeSS context");
-    let host = crate::host::host().ok_or_else(|| "no host D3D12 device".to_owned())?;
+    let host = crate::host::host().ok_or_else(|| NotMade::other("no host D3D12 device".to_owned()))?;
     let device_raw = host.device.as_raw() as usize;
     let api = &loaded.api;
 
     host.log_video_memory("right before the XeSS context is made");
-    let made = try_sdk(move || -> Result<(usize, XessQualitySetting, Xess2d, Xess2d, Xess2d, XessProperties), String> {
+    let made = try_sdk(move || -> Result<(usize, XessQualitySetting, Xess2d, Xess2d, Xess2d, XessProperties), NotMade> {
         let mut ctx: XessContextHandle = std::ptr::null_mut();
         // SAFETY: live process-lifetime D3D12 device and valid out-pointer.
         let res = unsafe { (api.d3d12_create_context)(device_raw as *mut c_void, &mut ctx) };
         if res != XESS_RESULT_SUCCESS || ctx.is_null() {
-            return Err(format!("xessD3D12CreateContext failed: {}", result_text(res)));
+            return Err(NotMade::call("xessD3D12CreateContext", res));
         }
         if let Some(set_log) = api.set_logging_callback {
             // SAFETY: valid XeSS context and static C log callback.
@@ -1034,7 +1131,7 @@ fn make_generation(
         if init_res != XESS_RESULT_SUCCESS {
             // SAFETY: clean up failed context immediately on the SDK thread.
             let _ = unsafe { (api.destroy_context)(ctx) };
-            return Err(format!("xessD3D12Init failed: {}", result_text(init_res)));
+            return Err(NotMade::call("xessD3D12Init", init_res));
         }
 
         static FULL_MASK_RANGE: OnceLock<bool> = OnceLock::new();
@@ -1059,7 +1156,7 @@ fn make_generation(
     host.log_video_memory("right after the XeSS context is made");
 
     let (ctx, quality, opt, min, max, props) = made
-        .map_err(|why| format!("XeSS context worker unavailable ({why})"))??;
+        .map_err(|why| NotMade::other(format!("XeSS context worker unavailable ({why})")))??;
     CREATED.fetch_add(1, Relaxed);
 
     let backend = backend_path_label(loaded.xefx_version, is_intel_gpu());
@@ -1100,7 +1197,7 @@ pub(crate) fn create(desc: *const u8) -> Option<Context> {
         Ok(l) => l,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
-            RUNTIME_REFUSED.store(true, Relaxed);
+            REFUSED_RUN.refuse(true, crate::host::now_us());
             tracing::warn!(reason = %why, "XeSS: cannot create context; falling back");
             return None;
         }
@@ -1110,7 +1207,17 @@ pub(crate) fn create(desc: *const u8) -> Option<Context> {
     // (The title's exposure and mask are not known before its first dispatch;
     // a mask of ours is.)
     let init_flags = map_init_flags(title.flags, false, crate::upscale_mask::for_xess());
-    match make_generation(loaded, title.max_render, title.max_upscale, init_flags, quality) {
+    let make = || make_generation(loaded, title.max_render, title.max_upscale, init_flags, quality);
+    let made = made_or_again(make, tries_again(), |first| {
+        tracing::warn!(
+            reason = %first.why,
+            "XeSS: a context was not made; once more, with the last one's memory let go (XIAOHU_XESS_TRY_AGAIN)"
+        );
+        // The title destroyed its last context: the lists that ran it hold it
+        // until they are taken back.
+        let _ = crate::host::drain_landed(Duration::from_secs(2));
+    });
+    match made {
         Ok(generation) => Some(Context {
             inner: Mutex::new(Inner {
                 generation,
@@ -1119,30 +1226,32 @@ pub(crate) fn create(desc: *const u8) -> Option<Context> {
                 refused: None,
             }),
             dispatches: AtomicU64::new(0),
+            failed: AtomicU32::new(0),
             history: History::default(),
         }),
-        Err(why) => {
+        Err(no) => {
             REFUSED.fetch_add(1, Relaxed);
-            RUNTIME_REFUSED.store(true, Relaxed);
-            tracing::warn!(reason = %why, "XeSS: initialization refused; falling back");
+            REFUSED_RUN.refuse(no.lasting || !tries_again(), crate::host::now_us());
+            tracing::warn!(reason = %no.why, for_good = no.lasting, "XeSS: initialization refused; falling back");
             None
         }
     }
 }
 
-fn legacy_state(state: u32) -> u32 {
-    const MAP: [(u32, u32); 9] = [
-        (ffx::STATE_UNORDERED_ACCESS, 0x8),
-        (ffx::STATE_COMPUTE_READ, 0x40),
-        (1 << 3, 0x80),
-        (1 << 4, 0x800),
-        (1 << 5, 0x400),
-        (1 << 6, 0x200),
-        (1 << 8, 0x4),
-        (1 << 9, 0x10),
-        (1 << 0, 0),
-    ];
-    MAP.iter().filter(|(bit, _)| state & bit != 0).fold(0, |s, (_, legacy)| s | legacy)
+/// `make`'s answer; where that is a failure that need not last and `again` is
+/// on, its answer to a second call behind `between`.
+fn made_or_again<T>(
+    make: impl Fn() -> Result<T, NotMade>,
+    again: bool,
+    between: impl FnOnce(&NotMade),
+) -> Result<T, NotMade> {
+    match make() {
+        Err(first) if again && !first.lasting => {
+            between(&first);
+            make()
+        }
+        answer => answer,
+    }
 }
 
 fn once_failed(result: XessResult) {
@@ -1181,11 +1290,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let mut code = ffx::ERROR;
     let mut ran = false;
 
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_upscaler(title_list, |list, state| {
         ran = true;
         crate::cardzones::own(list, "layer: upscaler (XeSS)");
         let named = title.resources.map(|r| r.resource as This);
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let stated = title.resources.map(|r| r.state);
         static STACK_SLOTS: OnceLock<bool> = OnceLock::new();
         let stack = crate::perf_flags::env_bool_default_off(&STACK_SLOTS, "XIAOHU_XESS_STACK_SLOTS", "XeSS stack slots");
 
@@ -1203,30 +1312,19 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             heap_host.as_slice()
         };
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
-        let mut transitions = [(0, 0, 0); RESOURCE_COUNT];
-        let mut heap_transitions = Vec::new();
-        let mut transition_count = 0usize;
+        let mut moves = Moves::default();
         let mut result: Option<(XessResult, Arc<Generation>, bool)> = None;
 
         if missing.is_empty() {
-            let candidates = (0..RESOURCE_COUNT)
-                .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-                .filter(|&i| title.resources[i].state & needs(i) == 0)
-                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-                .filter(|&(_, from, to)| from != to);
-            if stack {
-                for entry in candidates {
-                    transitions[transition_count] = entry;
-                    transition_count += 1;
-                }
-            } else {
-                heap_transitions = candidates.collect::<Vec<_>>();
-            }
-            let moved: &[(usize, u32, u32)] =
-                if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
-            for &(i, from, to) in moved {
-                crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-            }
+            let order = crate::dlss::input_order();
+            moves = Moves::of(
+                &named,
+                &stated,
+                order,
+                |t| crate::resource::host_side(t).is_some(),
+                |t| crate::resource::alias_of(t).is_some(),
+            );
+            moves.go(list, &named, order);
             let color = host[0].unwrap();
             let depth = host[1];
             let vectors = host[2].unwrap();
@@ -1269,11 +1367,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                         inner.refused = None;
                         reinitialized = true;
                     }
-                    Err(why) => {
+                    Err(no) => {
                         REFUSED.fetch_add(1, Relaxed);
                         inner.refused = Some((asked_key, now_frame.saturating_add(REINIT_RETRY_FRAMES).max(1)));
                         tracing::warn!(
-                            reason = %why,
+                            reason = %no.why,
                             retry_frames = REINIT_RETRY_FRAMES,
                             "XeSS: re-init refused; keeping previous context until retry"
                         );
@@ -1288,11 +1386,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             inner.last_exp_mult = Some(exp_mult);
             drop(inner);
 
-            let reset = ctx.history.needs_reset(
+            // (With the switch off no time passes: only a missed dispatch counts.)
+            let now_us = if crate::dlss::history_gap() { crate::host::now_us() } else { 0 };
+            let reset = ctx.history.needs_reset_at(
                 dispatch_id,
                 title.reset != 0
                     || force_reset
                     || (reinitialized && crate::dlss::upscaler_reset_enabled()),
+                now_us,
             );
             list.leave_mesh();
             crate::barriers::drop_covered::opaque(list);
@@ -1374,7 +1475,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 -1000
             });
             drop(sanitized_color);
-            ctx.history.evaluated(dispatch_id, res == XESS_RESULT_SUCCESS);
+            ctx.history.ran_at(dispatch_id, res == XESS_RESULT_SUCCESS, now_us);
 
             static FIRST: AtomicBool = AtomicBool::new(false);
             if !FIRST.swap(true, Relaxed) {
@@ -1407,14 +1508,11 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
         }
 
-        let moved: &[(usize, u32, u32)] =
-            if stack { &transitions[..transition_count] } else { heap_transitions.as_slice() };
-
         let Some((res, generation, reset)) = result else { return };
         state.after_foreign(list);
         list.hold(Box::new(generation));
         let restore = |output: bool| {
-            for &(i, from, to) in moved.iter().rev().filter(|m| (m.0 == OUTPUT) == output) {
+            for &(i, from, to) in moves.list().iter().rev().filter(|m| (m.0 == OUTPUT) == output) {
                 crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
             }
         };
@@ -1424,6 +1522,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
 
         if res == XESS_RESULT_SUCCESS {
             EVALUATED.fetch_add(1, Relaxed);
+            ctx.failed.store(0, Relaxed);
+            REFUSED_RUN.works();
             code = ffx::OK;
             // (Sharpening takes the output in unordered access: put back after.)
             if let Some(out) = host[OUTPUT] {
@@ -1451,6 +1551,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         } else {
             restore(true);
             once_failed(res);
+            if ctx.failed.fetch_add(1, Relaxed).saturating_add(1) == FAILED_MOST && tries_again() {
+                REFUSED_RUN.refuse(for_good(res), crate::host::now_us());
+                tracing::warn!(
+                    result = %result_text(res),
+                    "XeSS: no picture for {FAILED_MOST} frames in a row; another upscaler takes over (XIAOHU_XESS_TRY_AGAIN)"
+                );
+            }
         }
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
@@ -1479,6 +1586,64 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_making_puts_xess_aside_until_the_next_change_and_not_for_the_run() {
+        let run = RunRefusal::new();
+        assert!(!run.stands());
+        run.refuse(false, 1_000);
+        assert!(run.stands());
+        // The frame reset that puts another upscaler in its place comes at once.
+        run.try_again(1_000 + REFUSED_AGAIN_US - 1);
+        assert!(run.stands());
+        run.try_again(1_000 + REFUSED_AGAIN_US);
+        assert!(!run.stands());
+        // Failure after failure, with no picture between them: for the run.
+        for _ in 1..REFUSED_MOST {
+            assert!(!run.stands());
+            run.refuse(false, 0);
+            run.try_again(u64::MAX);
+        }
+        assert!(run.stands());
+
+        // A picture between them starts the count anew.
+        let run = RunRefusal::new();
+        for _ in 0..REFUSED_MOST * 2 {
+            run.refuse(false, 0);
+            run.try_again(u64::MAX);
+            assert!(!run.stands());
+            run.works();
+        }
+        // A card that cannot do it is not asked again.
+        run.refuse(true, 0);
+        run.works();
+        run.try_again(u64::MAX);
+        assert!(run.stands());
+    }
+
+    #[test]
+    fn a_context_without_memory_is_asked_for_twice_and_an_unsupported_one_once() {
+        let run = |again, results: [XessResult; 2]| {
+            let calls = std::cell::Cell::new(0usize);
+            let between = std::cell::Cell::new(0u32);
+            let made = made_or_again(
+                || {
+                    let result = results[calls.get()];
+                    calls.set(calls.get() + 1);
+                    if result == XESS_RESULT_SUCCESS { Ok(()) } else { Err(NotMade::call("xessD3D12Init", result)) }
+                },
+                again,
+                |_| between.set(between.get() + 1),
+            );
+            (made.map_err(|no| no.lasting), calls.get(), between.get())
+        };
+        let short = XESS_RESULT_ERROR_DEVICE_OUT_OF_MEMORY;
+        assert_eq!(run(true, [XESS_RESULT_SUCCESS, short]), (Ok(()), 1, 0));
+        assert_eq!(run(true, [short, XESS_RESULT_SUCCESS]), (Ok(()), 2, 1));
+        assert_eq!(run(true, [short, short]), (Err(false), 2, 1));
+        assert_eq!(run(false, [short, XESS_RESULT_SUCCESS]), (Err(false), 1, 0));
+        assert_eq!(run(true, [XESS_RESULT_ERROR_UNSUPPORTED_DEVICE, XESS_RESULT_SUCCESS]), (Err(true), 1, 0));
+    }
 
     #[test]
     fn a_context_made_with_a_lower_setting_is_kept() {

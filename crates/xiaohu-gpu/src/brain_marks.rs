@@ -57,6 +57,16 @@ pub fn set(begun: u64, on: bool, rest: u32) {
     MARKS[(begun % KEPT as u64) as usize].store(packed(begun, Mark { on, rest }), Relaxed);
 }
 
+/// Behind [`set`], on the same thread: draws may be left out of frame `begun`
+/// too (`crate::unseen`), so it counts as [`Mark::on`] whether or not work rests.
+pub(crate) fn set_on(begun: u64) {
+    let mark = &MARKS[(begun % KEPT as u64) as usize];
+    let word = mark.load(Relaxed);
+    if unpacked(word, begun).is_some() {
+        mark.store(word | ON, Relaxed);
+    }
+}
+
 /// What [`set`] was told of frame `begun`; nothing said: off, nobody.
 pub(crate) fn of(begun: u64) -> Mark {
     unpacked(MARKS[(begun % KEPT as u64) as usize].load(Relaxed), begun).unwrap_or_default()
@@ -77,6 +87,17 @@ pub(crate) fn begun_of(frame: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_with_draws_left_out_counts_as_on() {
+        // (Numbers no other test uses.)
+        set(7_000_050, false, 0b10);
+        set_on(7_000_050);
+        assert_eq!(of(7_000_050), Mark { on: true, rest: 0b10 });
+        // One that nobody settled stays as it is.
+        set_on(7_000_051);
+        assert_eq!(of(7_000_051), Mark::default());
+    }
 
     #[test]
     fn a_mark_is_of_its_own_frame_only() {

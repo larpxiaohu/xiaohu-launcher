@@ -62,11 +62,13 @@ mod preload;
 mod privacy;
 mod process_priority;
 mod puddle_map;
+mod instance_room;
 mod record_room;
 mod ring_wait;
 mod road_ahead;
 mod run;
 mod save_import;
+mod saved_framegen;
 mod shader;
 mod structure_room;
 mod subrender;
@@ -74,7 +76,9 @@ mod subrender_async;
 mod sunshadow;
 #[cfg(windows)]
 mod tdr_cmd;
+mod test_drive;
 mod translate;
+mod wine_start;
 mod water_rest;
 mod wind_grid;
 mod ziplogs;
@@ -631,6 +635,8 @@ pub struct HardwareSummary {
     pub card_8gb_forced: bool,
     pub card_6gb_profile: bool,
     pub applied_env: Vec<(String, String)>,
+    /// Why a saved Frame Generation starts lower than it was saved, if it does.
+    pub framegen_held: Option<String>,
 }
 
 /// Writes one line to `w`, silently ignoring I/O errors such as a closed
@@ -696,6 +702,9 @@ impl HardwareSummary {
                 .collect::<Vec<_>>()
                 .join(", ");
             outln!("safe defaults  {summary}");
+        }
+        if let Some(why) = &self.framegen_held {
+            outln!("frame gen      {why}");
         }
     }
 }
@@ -837,25 +846,6 @@ fn compute_hardware_safe_env(
                     _ => STREAM_BUDGET_8GB_MB,
                 };
                 out.push(("XIAOHU_STREAM_BUDGET".to_owned(), budget_mb.to_owned()));
-            }
-            // Cap inherited 3x-6x frame generation from victory-settings.txt down to 2x on
-            // <8.5 GB cards unless explicitly requested via process env or VICTORY_FG_NO_8GB_CAP=1.
-            let no_8gb_cap = current_env
-                .get("VICTORY_FG_NO_8GB_CAP")
-                .is_some_and(|v| v.trim() == "1")
-                || current_env
-                    .get("XIAOHU_FG_NO_8GB_CAP")
-                    .is_some_and(|v| v.trim() == "1");
-            if !no_8gb_cap
-                && !explicit_process_env.contains("XIAOHU_FRAME_GENERATION")
-                && !explicit_process_env.contains("VICTORY_FRAMEGEN_X")
-                && let Some(fg) = current_env.get("XIAOHU_FRAME_GENERATION")
-                && matches!(
-                    fg.trim().to_ascii_lowercase().as_str(),
-                    "3" | "3x" | "4" | "4x" | "5" | "5x" | "6" | "6x"
-                )
-            {
-                out.push(("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned()));
             }
         }
         VramTier::Card10Gb => {
@@ -1132,7 +1122,7 @@ unsafe fn prepare_hardware_profile(
         explicit_keys.insert("XIAOHU_STREAM_BUDGET".to_owned());
     }
 
-    let applied_env = compute_hardware_safe_env(
+    let mut applied_env = compute_hardware_safe_env(
         ram_16gb_on,
         vram_tier,
         info.vram_mb,
@@ -1140,6 +1130,16 @@ unsafe fn prepare_hardware_profile(
         &current_env,
         &explicit_keys,
     );
+    let own_mb = match info.vram_mb.unwrap_or(0) {
+        _ if no_card_8gb => 0,
+        mb if card_8gb => mb.clamp(1, 8_703),
+        mb => mb,
+    };
+    let framegen_held =
+        saved_framegen::hold_here(&current_env, &explicit_keys, info.gpu_name.as_deref(), own_mb).map(|(count, told)| {
+            applied_env.push(("XIAOHU_FRAME_GENERATION".to_owned(), count));
+            told
+        });
     for (k, v) in &applied_env {
         // SAFETY: caller guarantees single-threaded startup before threads exist.
         unsafe { std::env::set_var(k, v) };
@@ -1159,6 +1159,7 @@ unsafe fn prepare_hardware_profile(
         card_8gb_forced: card_8gb && !no_card_8gb,
         card_6gb_profile,
         applied_env,
+        framegen_held,
     }
 }
 
@@ -1305,6 +1306,7 @@ fn run_cli() -> Result<()> {
     let mut hardware_summary: Option<HardwareSummary> = None;
     let mut active_log_path: Option<PathBuf> = None;
     let mut amd_try: Option<amd_try::Applied> = None;
+    let mut wine_start: Option<wine_start::Applied> = None;
 
     match &cli.command {
         Command::Play {
@@ -1419,9 +1421,16 @@ fn run_cli() -> Result<()> {
     } else {
         None
     };
+    if let (Some(direct), Some(hardware)) = (cli.command.launch_gate_request(), &hardware_summary) {
+        // SAFETY: single-threaded startup before logging or worker threads start.
+        wine_start = unsafe { wine_start::apply(direct, &hardware.info, &settings_report) };
+    }
 
     xiaohu_core::logging::init();
     if let Some(applied) = &amd_try {
+        applied.report();
+    }
+    if let Some(applied) = &wine_start {
         applied.report();
     }
     if let Some(card) = &rays_kept_off {
@@ -1671,6 +1680,8 @@ fn run_cli() -> Result<()> {
             title_args,
             ..
         } => {
+            // The one it runs as, which the environment may name (`XIAOHU_CONSOLE`), for the header too.
+            let console = resolve_run_console(console);
             // The log's first lines: which xiaohu this is and what it runs on.
             header::print(&run_options(unimplemented, strict, execute, Some(console), stream_budget, card_budget, title_args.len()));
             // Save the real executable path, then apply the mod alias before
@@ -1713,13 +1724,12 @@ fn run_cli() -> Result<()> {
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
-            let effective_console = resolve_run_console(console);
             run::run(
                 &exe,
                 unimplemented,
                 strict,
                 execute,
-                effective_console,
+                console,
                 effective_stream_budget,
                 effective_card_budget,
                 hardware_summary.as_ref(),
@@ -2534,77 +2544,6 @@ mod tests {
                 }),
                 None,
                 "expected {disable} to disable card budget override"
-            );
-        }
-
-        // 8 GB VRAM: caps inherited 3x-6x FG down to 2x, unless explicit in process env or override set.
-        for mult in ["3x", "4x", "5x", "6x"] {
-            let mut fg_env = BTreeMap::new();
-            fg_env.insert("XIAOHU_FRAME_GENERATION".to_owned(), mult.to_owned());
-            let card8 = compute_hardware_safe_env(
-                false,
-                VramTier::Card8Gb,
-                Some(8_151),
-                16,
-                &fg_env,
-                &empty_explicit,
-            );
-            assert!(
-                card8.contains(&("XIAOHU_FRAME_GENERATION".to_owned(), "2x".to_owned())),
-                "expected 8 GB cap for {mult}"
-            );
-        }
-
-        let mut fg3_env = BTreeMap::new();
-        fg3_env.insert("XIAOHU_FRAME_GENERATION".to_owned(), "3x".to_owned());
-        let mut explicit_fg = BTreeSet::new();
-        explicit_fg.insert("XIAOHU_FRAME_GENERATION".to_owned());
-        let card8_explicit = compute_hardware_safe_env(
-            false,
-            VramTier::Card8Gb,
-            Some(8_151),
-            16,
-            &fg3_env,
-            &explicit_fg,
-        );
-        assert!(
-            !card8_explicit
-                .iter()
-                .any(|(k, _)| k == "XIAOHU_FRAME_GENERATION")
-        );
-
-        // Explicit VICTORY_FRAMEGEN_X in process env skips 8 GB cap.
-        let mut explicit_fg_x = BTreeSet::new();
-        explicit_fg_x.insert("VICTORY_FRAMEGEN_X".to_owned());
-        let card8_explicit_x = compute_hardware_safe_env(
-            false,
-            VramTier::Card8Gb,
-            Some(8_151),
-            16,
-            &fg3_env,
-            &explicit_fg_x,
-        );
-        assert!(
-            !card8_explicit_x
-                .iter()
-                .any(|(k, _)| k == "XIAOHU_FRAME_GENERATION")
-        );
-
-        // VICTORY_FG_NO_8GB_CAP=1 / XIAOHU_FG_NO_8GB_CAP=1 skips 8 GB cap.
-        for cap_key in ["VICTORY_FG_NO_8GB_CAP", "XIAOHU_FG_NO_8GB_CAP"] {
-            let mut no_cap_env = fg3_env.clone();
-            no_cap_env.insert(cap_key.to_owned(), "1".to_owned());
-            let res = compute_hardware_safe_env(
-                false,
-                VramTier::Card8Gb,
-                Some(8_151),
-                16,
-                &no_cap_env,
-                &empty_explicit,
-            );
-            assert!(
-                !res.iter().any(|(k, _)| k == "XIAOHU_FRAME_GENERATION"),
-                "expected {cap_key}=1 to skip 8 GB cap"
             );
         }
     }

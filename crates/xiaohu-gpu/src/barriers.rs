@@ -240,6 +240,7 @@ fn the_barriers_of_a_call_are_counted_over_its_groups() {
 }
 
 /// `D3D12_BARRIER_GROUP` as the title builds it.
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct Group {
     kind: u32,
@@ -261,6 +262,7 @@ struct BufferRecord {
 /// `D3D12_TEXTURE_BARRIER`, with its `D3D12_BARRIER_SUBRESOURCE_RANGE`
 /// (first mip, mips, first slice, slices, first plane, planes).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct TextureRecord {
     sync: [u32; 2],
     access: [u32; 2],
@@ -3421,7 +3423,8 @@ pub(crate) fn mixed_copy(
             && holds(layout, access)
             && let Some((src, Some(dst))) = copy_scopes(Wait::CopyBefore, false)
             && shadow.map_or_else(
-                || matches!(site, CopySite::IntoBlock),
+                // (A read-back block takes no barrier of its own.)
+                || matches!(site, CopySite::IntoBlock) && host_buffer_allows(buffer, dst),
                 |copy| copy_allows(copy, if upload { src } else { dst }),
             )
         {
@@ -5154,6 +5157,57 @@ static GLOBAL_BARRIER_SUBSUME: std::sync::LazyLock<bool> = std::sync::LazyLock::
         .or_else(|_| std::env::var("VICTORY_GLOBAL_BARRIER_SUBSUME"))
         .as_deref() == Ok("1")
 });
+
+/// [`title_groups`] for a call of more barriers than a list that is cut (`XIAOHU_LIST_CUT`) should
+/// take at once, recorded in parts of `most` barriers. `next` gives the host list to record a part
+/// of so many barriers on: a fresh one where the last is full.
+///
+/// First one full barrier. It orders and flushes at least what every global and buffer entry of
+/// the call does, so these need no barrier of their own. Then the texture entries
+/// ([`textures_in`]), whose layouts it does not change. What one call gives and calls one after
+/// another would not is that all work before it is over before any of its textures is taken into
+/// use, also in memory another of its entries lets go: the full barrier keeps that for every part.
+pub(crate) fn title_groups_in_parts<'a>(
+    count: u32,
+    groups: *const u8,
+    most: u32,
+    mut next: impl FnMut(u32) -> Option<&'a HostList>,
+) {
+    let Some(list) = next(1) else { return };
+    sync_wait(list);
+    for part in textures_in(count, groups).chunks(most.clamp(1, MOST_RECORDS) as usize) {
+        let Some(list) = next(part.len() as u32) else { return };
+        let group = Group { kind: GROUP_TEXTURE, count: part.len() as u32, records: part.as_ptr().cast() };
+        title_groups(list, 1, std::ptr::from_ref(&group).cast());
+    }
+}
+
+/// The texture entries of a title call, in its order, but first those that let a texture go (into
+/// the undefined layout) that no entry before them names: its memory may be taken into use by
+/// another entry, which must then not be recorded, and its zeros written, ahead of them.
+fn textures_in(count: u32, groups: *const u8) -> Vec<TextureRecord> {
+    if groups.is_null() || count > MOST_GROUPS {
+        return Vec::new();
+    }
+    // SAFETY: as in `read`: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let mut named = std::collections::HashSet::<usize>::new();
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for group in groups {
+        if group.kind != GROUP_TEXTURE || group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            continue;
+        }
+        // SAFETY: as in `read`: the group holds `count` texture barriers.
+        let records = unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+        for r in records {
+            let new = named.insert(r.resource);
+            let to = if new && r.layout[1] == LAYOUT_UNDEFINED { &mut first } else { &mut rest };
+            to.push(*r);
+        }
+    }
+    first.append(&mut rest);
+    first
+}
 
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> IndirectOrder {
     crate::indirect_coalesce::flush(list);
@@ -7534,6 +7588,92 @@ mod tests {
             assert_eq!(log.ops.lock().unwrap().len(), n);
             log.assert_no_failures();
         }
+    }
+
+    fn texture_record_for_parts(resource: usize, layout: [u32; 2]) -> TextureRecord {
+        TextureRecord {
+            sync: [SYNC_ALL; 2],
+            access: [ACCESS_COMMON; 2],
+            layout,
+            resource,
+            sub: WHOLE,
+            flags: 0,
+            _pad: 0,
+        }
+    }
+
+    /// Groups of the most barriers each is read for, up to the most groups.
+    #[test]
+    fn a_call_of_the_most_barriers_is_recorded_in_parts_that_each_fit_a_list() {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (limit, most, _) = crate::list::TEST_LIMITS;
+        let buffer_records = vec![
+            BufferRecord {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                resource: 0, offset: 0, size: u64::MAX,
+            };
+            MOST_RECORDS as usize
+        ];
+        // (No resource: read and refused, so that no device is needed.)
+        let texture_records = vec![texture_record_for_parts(0, [LAYOUT_COMMON; 2]); MOST_RECORDS as usize];
+        let buffers = Group { kind: GROUP_BUFFER, count: MOST_RECORDS, records: buffer_records.as_ptr().cast() };
+        let textures = Group { kind: GROUP_TEXTURE, count: MOST_RECORDS, records: texture_records.as_ptr().cast() };
+        for (groups, texture_groups) in [
+            (vec![buffers], 0),
+            (vec![textures], 1),
+            (vec![buffers, textures], 1),
+            (vec![textures; MOST_GROUPS as usize], MOST_GROUPS),
+        ] {
+            let count = groups.len() as u32;
+            let groups = groups.as_ptr().cast();
+            assert_eq!(records_in(count, groups), count * MOST_RECORDS);
+            let (list, log) = crate::host::pix_test_support::mock_host_list();
+            let mut parts = Vec::new();
+            title_groups_in_parts(count, groups, most, |units| {
+                parts.push(units);
+                Some(&list)
+            });
+            assert_eq!(parts[0], 1, "the full barrier");
+            assert_eq!(parts[1..].iter().sum::<u32>(), texture_groups * MOST_RECORDS, "each texture charged");
+            assert!(parts.iter().all(|&units| units <= most));
+            // Also behind a list that has room for no more.
+            let lists = crate::list::lists_of(limit - 1, parts);
+            assert!(lists.iter().all(|&units| units < limit), "{lists:?}");
+            list.close();
+            log.assert_no_failures();
+            assert_eq!(*log.ops.lock().unwrap(), [MockListPixOp::Global(FULL), MockListPixOp::Close]);
+        }
+    }
+
+    #[test]
+    fn a_call_in_parts_lets_textures_go_first_and_keeps_each_ones_order() {
+        const READ: u32 = LAYOUT_SHADER_RESOURCE;
+        let one = [
+            texture_record_for_parts(1, [LAYOUT_UNDEFINED, READ]),
+            texture_record_for_parts(2, [READ, LAYOUT_UNDEFINED]),
+            // Taken into use by the call and let go again: stays behind its first entry.
+            texture_record_for_parts(1, [READ, LAYOUT_UNDEFINED]),
+        ];
+        // Let go and taken into use again.
+        let two = [
+            texture_record_for_parts(3, [READ, LAYOUT_UNDEFINED]),
+            texture_record_for_parts(3, [LAYOUT_UNDEFINED, READ]),
+        ];
+        let group = |records: &[TextureRecord]| Group {
+            kind: GROUP_TEXTURE,
+            count: records.len() as u32,
+            records: records.as_ptr().cast(),
+        };
+        let unread = Group { kind: GROUP_TEXTURE, count: MOST_RECORDS + 1, records: one.as_ptr().cast() };
+        let groups = [group(&one), unread, group(&two)];
+        let order: Vec<_> = textures_in(3, groups.as_ptr().cast())
+            .iter()
+            .map(|r| (r.resource, r.layout[1] == LAYOUT_UNDEFINED))
+            .collect();
+        assert_eq!(order, [(2, true), (3, true), (1, false), (1, true), (3, false)]);
+        assert!(textures_in(1, std::ptr::null()).is_empty());
+        assert!(textures_in(MOST_GROUPS + 1, groups.as_ptr().cast()).is_empty());
     }
 
     #[test]

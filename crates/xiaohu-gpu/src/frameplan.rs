@@ -8,6 +8,7 @@
 //! of the picture inside one run (`crate::refl_record::start_picture`).
 //! What a step can set: `stabilise` (off, notch, temporal, on, strong),
 //! `fg_hold` (`crate::reflex::hold`: 0 off, 1 on, or a target in ms),
+//! `hold_rule` (old, new: how that hold answers a card that stood),
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
 //! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
 //! the same), `light` (`crate::gi_fresh`: 0 off, 1 on, 2 for longer),
@@ -15,6 +16,7 @@
 //! off: `XIAOHU_FG_EVEN_ALL` and so on, and `XIAOHU_FG_AUTO`,
 //! `crate::dlssfg::ask_live`),
 //! `mvfg` (0, 1: `crate::mvfg`'s finer form, `XIAOHU_MVFG_FINE`),
+//! `mvfg_fewer` (0, 1: its passes put together, `XIAOHU_MVFG_FEWER_PASSES`),
 //! `reflections` (record: the menu's Record Reflections,
 //! `crate::refl_record`), `record` (on, off: the pass recorder's
 //! continuous recording, `crate::passrec`) and `vis_audit` (on, off: the
@@ -107,6 +109,7 @@ fn take(what: &str, value: &str) -> bool {
             true
         }
         "fg_hold" => crate::reflex::hold::ask(value),
+        "hold_rule" => crate::reflex::hold::ask_rule(value),
         "calm" => {
             let Ok(mode @ 0..=9) = value.parse() else { return false };
             crate::refl_calm::ask_number(mode);
@@ -133,6 +136,11 @@ fn take(what: &str, value: &str) -> bool {
             crate::mvfg::ask_fine(fine != 0);
             true
         }
+        "mvfg_fewer" => {
+            let Ok(fewer @ 0..=1) = value.parse::<u8>() else { return false };
+            crate::mvfg::ask_fewer(fewer != 0);
+            true
+        }
         "reflections" => {
             let started = crate::refl_record::start();
             if let Err(why) = &started {
@@ -146,10 +154,12 @@ fn take(what: &str, value: &str) -> bool {
             true
         }
         "even_all" | "even_keep" | "even_missed" | "even_follow" | "fg_auto" => crate::dlssfg::ask_live(what, value),
-        "brain" | "rest" | "hold" | "gear" | "detail" | "three" | "block" => {
+        "brain" | "rest" | "hold" | "gear" | "detail" | "unseen" | "tight" | "three" | "block" => {
             crate::brain::ask_word(what, value)
         }
         "vis_audit" => crate::vis_audit::ask(value == "on"),
+        "unseen_check" | "unseen_where" => crate::unseen::ask_word(what, value),
+        "tight_check" | "tight_where" => crate::tight_cull::ask_word(what, value),
         "surface_cells" => {
             let Ok(cells) = value.parse() else { return false };
             crate::cache_turns::ask_surface_cells(cells)

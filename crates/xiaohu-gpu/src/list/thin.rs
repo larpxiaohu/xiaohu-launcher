@@ -37,10 +37,10 @@
 //!   waits for every recording that bound that table and is not yet
 //!   translated ([`before_view_write`]): a draw recorded before the rewrite
 //!   reads the table as it was, as when it was translated at its call.
-//! - COM objects named by pointer (pipelines, resources, heaps, query heaps,
-//!   signatures) are held (`AddRef`) from the call until the recording is
-//!   translated, so a release by the title in between cannot free one under
-//!   the translator.
+//! - COM objects named by pointer (pipelines, resources, those of targets and
+//!   cleared views too, heaps, query heaps, signatures) are held (`AddRef`)
+//!   from the call until the recording is translated, so a release by the
+//!   title in between cannot free one under the translator.
 //!
 //! What may differ (and why it does not change the picture): the moment of
 //! translation lies between the call and the submission instead of at the
@@ -83,7 +83,7 @@ const POOL_MOST: usize = 256;
 const MOST_THREADS: usize = 16;
 
 /// The recording thread translates its own list when our threads are
-/// behind (`XIAOHU_THIN_SELF=1`; default off): see [`Front::kick`].
+/// behind (`XIAOHU_THIN_SELF`; unset, as [`plan`] says): see [`Front::kick`].
 static SELF_ON: AtomicBool = AtomicBool::new(false);
 /// Translating threads started.
 static THREADS_N: AtomicUsize = AtomicUsize::new(0);
@@ -144,7 +144,8 @@ pub(super) struct Decision {
 /// default. (Earlier camera-turn runs: 12 logical processors +9 % fps, 4 no
 /// gain with more hitches.) `lighting` is the answer to that: the one thread
 /// the frame waits for is relieved, and our threads get a fraction of the
-/// lists. Not measured yet.
+/// lists. Measured on 24 Dec 2026, before [`plan`]: 7 % less a frame at 12
+/// processors with no more long frames, 3 % at 8 with more of them.
 pub(super) fn decide(asked: &str) -> Decision {
     let asked = asked.trim().to_ascii_lowercase();
     if let Some(phases) = Phases::read(&asked) {
@@ -173,11 +174,19 @@ pub(super) fn decide(asked: &str) -> Decision {
 fn decided() -> Decision {
     static DECIDED: OnceLock<Decision> = OnceLock::new();
     *DECIDED.get_or_init(|| {
-        let asked = std::env::var("XIAOHU_THIN_LISTS")
-            .or_else(|_| std::env::var("VICTORY_THIN_LISTS"))
-            .unwrap_or_default();
-        decide(&asked)
+        let said = ["XIAOHU_THIN_LISTS", "VICTORY_THIN_LISTS"].map(|name| std::env::var(name).unwrap_or_default());
+        decide(first_said(&said))
     })
+}
+
+/// The first of `values` that is not empty, without the quotes `cmd` keeps
+/// around it (`set X="1"`), as the switches with two words are read.
+fn first_said(values: &[String]) -> &str {
+    let mut said = values.iter().map(|v| {
+        let v = v.trim();
+        v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v).trim()
+    });
+    said.find(|v| !v.is_empty()).unwrap_or_default()
 }
 
 /// Only recordings begun in chosen phases are written down (set before
@@ -221,16 +230,24 @@ pub(super) fn translates_later() -> bool {
     THREADS_N.load(Ordering::Relaxed) != 0
 }
 
-fn parse_thin_flag(primary: Option<&str>, alias: Option<&str>) -> bool {
-    primary
-        .or(alias)
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+/// `XIAOHU_THIN_BIND`; `None`: nothing said, or no switch word.
+fn bind_asked() -> Option<bool> {
+    xiaohu_core::switch::asked_either("XIAOHU_THIN_BIND", "VICTORY_THIN_BIND")
 }
 
-fn thin_flag(primary: &str, alias: &str) -> bool {
-    let p = std::env::var(primary).ok();
-    let a = std::env::var(alias).ok();
-    parse_thin_flag(p.as_deref(), a.as_deref())
+/// `XIAOHU_THIN_SELF`, as [`bind_asked`].
+fn self_asked() -> Option<bool> {
+    xiaohu_core::switch::asked_either("XIAOHU_THIN_SELF", "VICTORY_THIN_SELF")
+}
+
+/// `XIAOHU_THIN_LOAD`, off by default.
+fn load_asked() -> bool {
+    xiaohu_core::switch::asked_either("XIAOHU_THIN_LOAD", "VICTORY_THIN_LOAD").unwrap_or(false)
+}
+
+/// `XIAOHU_THIN_SUBMIT_ORDER`, off by default.
+fn submit_order_asked() -> bool {
+    xiaohu_core::switch::asked_either("XIAOHU_THIN_SUBMIT_ORDER", "VICTORY_THIN_SUBMIT_ORDER").unwrap_or(false)
 }
 
 /// Buffer compute calls until their first chunk can be classified before
@@ -265,21 +282,15 @@ pub(crate) fn on() -> bool {
             tracing::warn!("perf: XIAOHU_THIN_LISTS asked for before the host device was made: off for this run");
             return false;
         }
-        let bind = thin_flag("XIAOHU_THIN_BIND", "VICTORY_THIN_BIND");
-        let load = thin_flag("XIAOHU_THIN_LOAD", "VICTORY_THIN_LOAD");
-        static ORDER: OnceLock<bool> = OnceLock::new();
-        let order_var = if std::env::var("XIAOHU_THIN_SUBMIT_ORDER").is_err()
-            && std::env::var_os("VICTORY_THIN_SUBMIT_ORDER").is_some()
-        {
-            "VICTORY_THIN_SUBMIT_ORDER"
-        } else {
-            "XIAOHU_THIN_SUBMIT_ORDER"
-        };
-        let submit_order = crate::perf_flags::env_bool_default_off(&ORDER, order_var, "thin submit order");
+        let plan = plan(processors, xiaohu_core::threads::hybrid_fast_processors(), decision.phases.is_some());
+        let bind = bind_asked().unwrap_or(plan.bind);
+        let load = load_asked();
+        let submit_order = submit_order_asked();
         let early_large = crate::perf_flags::thin_early_large();
         let tail_boost = crate::perf_flags::thin_tail_boost();
-        let requested = threads(decision.phases.is_some());
+        let requested = threads(plan.threads);
         let diag = queue_diag::start();
+        let check = check::start();
         if early_large {
             held(&READY).early_large = EarlyLarge::Scan;
         }
@@ -290,7 +301,7 @@ pub(crate) fn on() -> bool {
             return false;
         };
         SUBMIT_ORDER.store(submit_order, Ordering::Relaxed);
-        let self_translate = thin_flag("XIAOHU_THIN_SELF", "VICTORY_THIN_SELF");
+        let self_translate = self_asked().unwrap_or(plan.self_translate);
         THREADS_N.store(threads.get(), Ordering::Relaxed);
         SELF_ON.store(self_translate, Ordering::Relaxed);
         crate::frame::enable_override();
@@ -309,6 +320,7 @@ pub(crate) fn on() -> bool {
             submit_order,
             early_large,
             tail_boost,
+            check,
             "perf: deferred list translation by threads of ours (XIAOHU_THIN_LISTS)"
         );
         true
@@ -352,9 +364,8 @@ fn translate_here(rec: &Arc<Rec>) -> bool {
     false
 }
 
-/// Translating threads: `XIAOHU_THIN_THREADS` (1-16), else
-/// [`threads_for`] the logical processors the process may run on.
-fn threads(by_phase: bool) -> usize {
+/// Translating threads: `XIAOHU_THIN_THREADS` (1-16), else `planned`.
+fn threads(planned: usize) -> usize {
     if let Some(n) = std::env::var("XIAOHU_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -362,18 +373,53 @@ fn threads(by_phase: bool) -> usize {
     {
         return n.min(MOST_THREADS);
     }
-    threads_for(allowed_processors(), by_phase)
+    planned
 }
 
-/// Half the `processors`, 2 to 6. For the lists of chosen phases a third:
-/// 2 at most below 16 processors, where the title's own threads leave no
-/// room, and 5 from there on.
-fn threads_for(processors: usize, by_phase: bool) -> usize {
-    match (by_phase, processors) {
-        (false, _) => (processors / 2).clamp(2, 6),
-        (true, 16..) => (processors / 3).min(5),
-        (true, _) => (processors / 3).clamp(1, 2),
+/// How our threads translate on this PC, where no switch says otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Plan {
+    threads: usize,
+    /// `XIAOHU_THIN_BIND`: placed as the frame's threads are, one step above
+    /// normal.
+    bind: bool,
+    /// `XIAOHU_THIN_SELF`: the recording thread helps while ours are behind.
+    self_translate: bool,
+}
+
+/// `processors`: the logical ones the process may run on; `fast`: of a CPU with
+/// two kinds of cores, those of the fast ones (one or two a core), where the
+/// title's threads run and, with `bind`, ours.
+///
+/// Every list: half the processors, 2 to 6, at the priority of any thread.
+///
+/// The lists of chosen phases are few, and the frame waits for each of them:
+///
+/// - One step above normal. All of the title's threads stand at normal, and
+///   more of them are ready to run than a PC with 4 to 8 cores has processors
+///   for. A translator the system takes off its processor for one of them
+///   keeps the submission waiting that long (99th percentile at 8 processors
+///   30 ms against 25.5 without deferred lists, at normal).
+/// - Three from 12 processors on, five from 16. With two at 12 the submission
+///   still found 6 of 19 lists untranslated and spent 1.5 ms a frame on them.
+/// - Below 12 there is no idle processor to hand the work to, and the title's
+///   sound and job threads stand at normal too. One thread, so that no more
+///   than one processor is ever taken from them, as the title's recorder took
+///   one. The recorder itself goes on with its own list, as without deferred
+///   lists, while a recording waits for that thread.
+///
+/// (Read from the waits of those runs; this plan itself is not measured.)
+fn plan(processors: usize, fast: Option<usize>, by_phase: bool) -> Plan {
+    if !by_phase {
+        return Plan { threads: (processors / 2).clamp(2, 6), bind: false, self_translate: false };
     }
+    let room = fast.map_or(processors, |fast| processors.min(fast));
+    let threads = match room {
+        0..=11 => 1,
+        12..=15 => 3,
+        _ => 5,
+    };
+    Plan { threads, bind: true, self_translate: room < 12 }
 }
 
 /// Logical processors in the process's affinity mask (the bench pins runs
@@ -503,12 +549,6 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A small number for the calling thread (the address of a thread-local).
-fn me() -> usize {
-    thread_local! { static ME: u8 = const { 0 }; }
-    ME.with(|m| std::ptr::from_ref(m) as usize)
-}
-
 const IDLE: u8 = 0;
 const QUEUED: u8 = 1;
 const RUNNING: u8 = 2;
@@ -521,6 +561,8 @@ struct Reader {
     /// The frame and the title's phase the calls read so far were made in.
     frame: u64,
     scope: Option<&'static str>,
+    /// With [`check`]: the filled tables bound now, and what they held.
+    fills: Vec<[u64; 4]>,
 }
 
 /// One recording of a title list: its stream, how far it is published and
@@ -537,11 +579,13 @@ pub(super) struct Rec {
     native_decided: AtomicBool,
     #[cfg(feature = "diagnostics")]
     route: Mutex<Option<Route>>,
-    /// The list's front, for a writer that waits on itself
-    /// ([`before_view_write`]); valid while the recording is registered.
-    front: *mut Front,
     first: *mut Block,
     published: AtomicU64,
+    /// How far it is written, told at every call once it has bound a
+    /// persistent table: whoever is about to rewrite that table publishes up
+    /// to here, from any thread, without touching the front
+    /// ([`Rec::show_recorded`]).
+    recorded: AtomicU64,
     translated: AtomicU64,
     state: AtomicU8,
     reader: UnsafeCell<Reader>,
@@ -558,8 +602,6 @@ pub(super) struct Rec {
     /// Persistent tables it bound (index modulo 128).
     tables: [AtomicU64; 2],
     registered: AtomicBool,
-    /// The thread writing it ([`me`]).
-    writer: AtomicUsize,
     waiters: AtomicU32,
     lock: Mutex<()>,
     moved: Condvar,
@@ -593,6 +635,36 @@ impl Rec {
     fn is_demanded(&self) -> bool {
         self.demanded.load(Ordering::Acquire) || self.waiters.load(Ordering::Acquire) != 0
     }
+
+    /// How far any thread may have it translated: what the writer published,
+    /// and what it recorded since it bound a persistent table
+    /// ([`Rec::recorded`]), which is published here. The writer's own later
+    /// publishing never lies behind it.
+    fn show_recorded(&self) -> u64 {
+        // Acquire: the words up to there were written before the store.
+        let recorded = self.recorded.load(Ordering::Acquire);
+        self.published.fetch_max(recorded, Ordering::SeqCst).max(recorded)
+    }
+
+    /// Takes it from the translators for good: waits for the one that is at
+    /// it, and no other begins again. For the front that lets it go, once.
+    fn halt(&self) {
+        loop {
+            let state = self.state.load(Ordering::SeqCst);
+            if state != RUNNING {
+                if self.state.compare_exchange(state, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    return;
+                }
+                continue;
+            }
+            let guard = held(&self.lock);
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            if self.state.load(Ordering::SeqCst) == RUNNING {
+                let _ = self.moved.wait_timeout(guard, std::time::Duration::from_millis(1));
+            }
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 }
 
 /// What a title list keeps for its calls: the recording it writes.
@@ -619,9 +691,6 @@ pub(super) struct Front {
     /// Keep an eligible native-compute recording together until Close, bounded
     /// by [`BACKLOG`].
     classify_whole: bool,
-    /// The thread that wrote the last call ([`me`]): a list may be reset on
-    /// one thread and recorded on another.
-    writer: usize,
 }
 
 impl Front {
@@ -643,7 +712,6 @@ impl Front {
             compute: false,
             native_compute: false,
             classify_whole: false,
-            writer: 0,
         })
     }
 
@@ -661,6 +729,16 @@ impl Front {
         unsafe { com_add_ref(object) };
         self.refs.push(object as usize);
         self.last_ref = object as usize;
+    }
+
+    /// Holds the resource of a target or depth view taken at the call: the
+    /// title may let go of it before the recording is translated.
+    fn retain_view(&mut self, view: &Option<RtvRecord>) {
+        if let Some(view) = view
+            && crate::resource::is_resource(view.resource)
+        {
+            self.retain(view.resource);
+        }
     }
 
     /// Room for `n` words in the current block (keeping one for a link).
@@ -682,11 +760,6 @@ impl Front {
 
     /// Writes a call: `op`, its words, then the bytes of some things.
     fn put(&mut self, op: u16, args: &[u64], blobs: &[&[u8]]) {
-        let mine = me();
-        if mine != self.writer {
-            self.writer = mine;
-            self.rec().writer.store(mine, Ordering::SeqCst);
-        }
         if crate::frame::global_plus_one() != self.frame {
             self.frame = crate::frame::global_plus_one();
             self.raw(FRAME, &[self.frame], &[]);
@@ -704,7 +777,13 @@ impl Front {
                 self.kick();
             }
         }
+        if check::on() && self.tables != 0 && check::reads_tables(op) {
+            self.raw(CHECK_TABLES, &check::tables(self.tables, crate::tablefill::writes), &[]);
+        }
         self.raw(op, args, blobs);
+        if self.tables != 0 {
+            self.rec().recorded.store(self.written, Ordering::Release);
+        }
         if !self.classify_whole {
             if self.written - self.published >= PUBLISH_EVERY {
                 self.publish();
@@ -793,19 +872,18 @@ impl Front {
             native_decided: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             route: Mutex::new(None),
-            front: std::ptr::from_mut(self),
             first,
             published: AtomicU64::new(0),
+            recorded: AtomicU64::new(0),
             translated: AtomicU64::new(0),
             state: AtomicU8::new(IDLE),
-            reader: UnsafeCell::new(Reader { block: first, pos: 0, total: 0, frame, scope }),
+            reader: UnsafeCell::new(Reader { block: first, pos: 0, total: 0, frame, scope, fills: Vec::new() }),
             done: AtomicBool::new(false),
             demanded: AtomicBool::new(false),
             owner: AtomicU64::new(0),
             late_at_submit: AtomicBool::new(false),
             tables: [AtomicU64::new(0), AtomicU64::new(0)],
             registered: AtomicBool::new(false),
-            writer: AtomicUsize::new(me()),
             waiters: AtomicU32::new(0),
             lock: Mutex::new(()),
             moved: Condvar::new(),
@@ -825,19 +903,25 @@ impl Front {
         self.open = true;
         self.compute = compute;
         self.classify_whole = false;
-        self.writer = me();
     }
 
     /// Lets go of the recording there is (translated to its end first:
-    /// [`settle_list`]).
+    /// [`settle_list`]). Behind this no thread touches the list for it: a
+    /// translator still at it is waited for, whichever way the list came here
+    /// (two threads that release its last two references at once each find
+    /// one left and settle nothing).
     fn end(&mut self) {
         if let Some(rec) = self.rec.take() {
+            rec.halt();
             unregister(&rec);
             if self.written > rec.translated.load(Ordering::Acquire) {
-                // SAFETY: `end` runs after `settle_list` or in `Drop`; nobody else reads `rec`.
+                // SAFETY: `halt` took the reader; nobody else reads `rec`.
                 let reader = unsafe { &*rec.reader.get() };
                 drop_untranslated(reader.block, reader.pos, reader.total, self.written);
             }
+            // Another thread may wait for it still (a table it bound is about
+            // to be rewritten): there is nothing left to wait for.
+            rec.translated.fetch_max(self.written, Ordering::SeqCst);
             release_refs(std::mem::take(&mut *held(&rec.refs)));
         }
         release_refs(std::mem::take(&mut self.refs));
@@ -972,12 +1056,14 @@ fn report() {
         tail_boost_failures = tail_on.then_some(TAIL_BOOST.failures.swap(0, Ordering::Relaxed)),
         "deferred lists (XIAOHU_THIN_LISTS): waits for translation over the last 10 s"
     );
+    check::report();
 }
 
 // ---------------------------------------------------------------------------
 // Translating.
 
 mod queue_diag;
+pub(crate) mod check;
 
 /// Bounded lookahead window and size threshold for `XIAOHU_THIN_EARLY_LARGE`.
 const EARLY_LARGE_WINDOW: usize = 8;
@@ -1365,6 +1451,8 @@ fn start(n: usize, bind: bool, load: bool, diag: bool, tail_boost: bool) -> Opti
                 WORKER_SLOTS[i].register(handle, base_level);
             }
             let work = if reserve { &RESERVE_WORK } else { &WORK };
+            let stall = crate::perf_flags::test_thin_stall();
+            let mut taken = 0u32;
             loop {
                 let rec = {
                     let mut ready = held(&READY);
@@ -1386,7 +1474,18 @@ fn start(n: usize, bind: bool, load: bool, diag: bool, tail_boost: bool) -> Opti
                         }
                     }
                 };
+                // Test only. Seven times of eight the recording is left lying
+                // for whoever needs it first: the submission. The eighth time
+                // it is taken and held, as by a thread the system stops.
+                taken = taken.wrapping_add(1);
+                let hold = stall.filter(|_| taken.is_multiple_of(8));
+                if let Some(stall) = stall.filter(|_| hold.is_none()) {
+                    std::thread::sleep(stall);
+                }
                 if rec.state.compare_exchange(QUEUED, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    if let Some(stall) = hold {
+                        std::thread::sleep(stall);
+                    }
                     if diag {
                         queue_diag::BUSY.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1449,17 +1548,23 @@ fn run(rec: &Arc<Rec>) {
         let reader = unsafe { &mut *rec.reader.get() };
         crate::frame::set_override(reader.frame);
         crate::cardzones::title_records(reader.scope);
+        if check::on() {
+            check::piece(reader.frame);
+        }
         let target = rec.published.load(Ordering::Acquire);
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| translate(rec, reader, target))).is_err() {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
         }
         let total = reader.total;
         rec.translated.store(total, Ordering::SeqCst);
+        // Idle before the waiters are told: one that needs more than this
+        // finds the recording free and goes on with it, instead of sleeping
+        // until its time is up.
+        rec.state.store(IDLE, Ordering::SeqCst);
         if rec.waiters.load(Ordering::SeqCst) != 0 {
             let _g = held(&rec.lock);
             rec.moved.notify_all();
         }
-        rec.state.store(IDLE, Ordering::SeqCst);
         if rec.published.load(Ordering::SeqCst) > total
             && rec.state.compare_exchange(IDLE, RUNNING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
         {
@@ -1491,7 +1596,7 @@ fn settle_rec(rec: &Arc<Rec>, target: u64) {
         }
         let guard = held(&rec.lock);
         rec.waiters.fetch_add(1, Ordering::SeqCst);
-        if rec.translated.load(Ordering::SeqCst) < target {
+        if rec.translated.load(Ordering::SeqCst) < target && rec.state.load(Ordering::SeqCst) == RUNNING {
             let _ = rec.moved.wait_timeout(guard, std::time::Duration::from_millis(1));
         }
         rec.waiters.fetch_sub(1, Ordering::SeqCst);
@@ -1533,7 +1638,9 @@ fn settle_list_with(this: This, _rt: bool) {
     };
     #[cfg(feature = "diagnostics")]
     let mut rt_first = false;
-    let target = if front.open && rec.writer.load(Ordering::Relaxed) == me() {
+    // Whoever is here has the list to itself: it may have been handed over
+    // open, with its last calls not published and none made on this thread.
+    let target = if front.open {
         #[cfg(feature = "diagnostics")]
         {
             rt_first = _rt && front.classify_whole && front.written > 0;
@@ -1542,7 +1649,7 @@ fn settle_list_with(this: This, _rt: bool) {
         front.publish();
         front.written
     } else {
-        rec.published.load(Ordering::Acquire)
+        rec.show_recorded()
     };
     if rec.translated.load(Ordering::Acquire) < target {
         let t0 = std::time::Instant::now();
@@ -1590,12 +1697,12 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
             }
             continue;
         };
-        let target = if front.open && rec.writer.load(Ordering::Relaxed) == me() {
+        let target = if front.open {
             front.classify_whole = false;
             front.publish();
             front.written
         } else {
-            rec.published.load(Ordering::Acquire)
+            rec.show_recorded()
         };
         if rec.translated.load(Ordering::Acquire) < target {
             rec.demanded.store(true, Ordering::Release);
@@ -1608,6 +1715,9 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
     if pending.is_empty() {
         #[cfg(feature = "diagnostics")]
         count_submitted_routes(lists);
+        if check::on() {
+            check::submitted(lists);
+        }
         report();
         return;
     }
@@ -1686,6 +1796,9 @@ fn submitted_with_policy(lists: &[This], inline_late: bool) {
     add(N::SubmitUs, elapsed.as_micros() as u64);
     #[cfg(feature = "diagnostics")]
     count_submitted_routes(lists);
+    if check::on() {
+        check::submitted(lists);
+    }
     report();
 }
 
@@ -1702,9 +1815,10 @@ fn count_submitted_routes(lists: &[This]) {
 }
 
 /// Before view descriptors `[dst, dst + len)` are written by the device
-/// (`CopyDescriptorsSimple`): if they fall in persistent tables, every
-/// recording that bound one of those tables is translated up to what it
-/// recorded so far, so its draws read the tables as they were.
+/// (`CopyDescriptorsSimple`, or a view made right there): if they fall in
+/// persistent tables, every recording that bound one of those tables is
+/// translated up to what it recorded so far, so its draws read the tables as
+/// they were.
 pub(crate) fn before_view_write(dst: u64, len: u64) {
     let mask = crate::tablefill::persistent_bits(dst, len);
     if mask != 0 {
@@ -1713,29 +1827,17 @@ pub(crate) fn before_view_write(dst: u64, len: u64) {
 }
 
 /// Every recording that bound one of the persistent tables in `mask` is
-/// translated up to what it recorded so far (this thread's own, all of it).
+/// translated up to what it recorded so far, whichever thread records it.
+/// (Its front is not touched: that is its writer's, and once the recording is
+/// closed the list may be reset or freed at any moment.)
 fn wait_for_tables(mask: u128) {
-    let mine = me();
     let pending: Vec<Arc<Rec>> = held(&TABLE_RECS)
         .iter()
         .filter(|r| r.table_bits() & mask != 0 && !r.done.load(Ordering::Acquire))
         .cloned()
         .collect();
     for rec in pending {
-        let target = if rec.writer.load(Ordering::Relaxed) == mine && rec.registered.load(Ordering::Acquire) {
-            // SAFETY: this thread writes the recording: its list is alive and
-            // its front is this thread's to touch.
-            let front = unsafe { &mut *rec.front };
-            match &front.rec {
-                Some(r) if Arc::ptr_eq(r, &rec) && front.open => {
-                    front.publish();
-                    front.written
-                }
-                _ => rec.published.load(Ordering::Acquire),
-            }
-        } else {
-            rec.published.load(Ordering::Acquire)
-        };
+        let target = rec.show_recorded();
         if rec.translated.load(Ordering::Acquire) < target {
             let t0 = std::time::Instant::now();
             settle_rec(&rec, target);
@@ -1811,6 +1913,10 @@ const RESET: u16 = 48;
 /// Hair colour-table copy with CPU footprint bytes snapshotted on the recording
 /// thread (`XIAOHU_HAIR_TABLE_SNAPSHOT=1`).
 const COPY_TEXTURE_SNAPSHOT: u16 = 49;
+/// Marks of `XIAOHU_THIN_CHECK=1` before a draw and before a table's bind
+/// ([`check`]); no calls.
+const CHECK_TABLES: u16 = 50;
+const CHECK_FILL: u16 = 51;
 
 struct HairCopySnapshot(Box<[u8]>);
 
@@ -2072,7 +2178,7 @@ fn scan_blocks(mut block: *mut Block, target: u64, #[cfg(feature = "diagnostics"
         total += 1 + len as u64;
         match op {
             CLOSE if total == target => return route,
-            FRAME | SCOPE | RESET | UPLOAD | HEAPS => {}
+            FRAME | SCOPE | RESET | UPLOAD | HEAPS | CHECK_TABLES | CHECK_FILL => {}
             TABLE | CONSTANT | CONSTANTS | CBV | ROOT_VIEW if w.first().is_some_and(|v| v & 1 != 0) => {}
             BARRIER_GROUPS if compute_groups(w) => route = Route::Native,
             BARRIER => {
@@ -2387,6 +2493,8 @@ fn translate(rec: &Rec, r: &mut Reader, target: u64) {
         r.total = saved_total;
         r.frame = saved_frame;
         r.scope = saved_scope;
+        // (The first pass begins at the reset, with nothing bound.)
+        r.fills.clear();
         crate::frame::set_override(saved_frame);
         crate::cardzones::title_records(saved_scope);
         let closed = translate_dispatch(rec, r, target, true);
@@ -2423,7 +2531,8 @@ fn translate_mode<const CAMERA: bool, const DUMP: bool>(
     consume_uploads: bool,
 ) -> bool {
     let this = rec.list as This;
-    let merge_draws = merge_draws_enabled();
+    // (Each draw is looked at by itself then.)
+    let merge_draws = merge_draws_enabled() && !check::on();
     let mut closed = false;
     let merged = translate_packets::<DUMP>(
         r,
@@ -2499,6 +2608,9 @@ fn call<const CAMERA: bool, const DUMP: bool>(
     let b = |i: usize| w[i] != 0;
     let lo = |i: usize| w[i] as u32;
     let hi = |i: usize| (w[i] >> 32) as u32;
+    if !r.fills.is_empty() && check::reads_tables(op) {
+        check::fills_now(&mut r.fills, op);
+    }
     match op {
         FRAME => {
             r.frame = w[0];
@@ -2511,6 +2623,8 @@ fn call<const CAMERA: bool, const DUMP: bool>(
             });
             crate::cardzones::title_records(r.scope);
         }
+        CHECK_TABLES => check::tables_now(w),
+        CHECK_FILL => check::bind(&mut r.fills, w),
         RESET => super::reset_list(this, w[0] as This),
         CLOSE => {
             super::close(this);
@@ -2855,8 +2969,10 @@ extern "system" fn t_reset_x(this: This, allocator: This, pipeline: This, _flags
 }
 
 extern "system" fn t_release(this: This) -> u32 {
-    // The last reference frees the list: nothing may be translating it.
-    // (Other releases wait for nothing.)
+    // The last reference frees the list: what was recorded is translated
+    // first. (Other releases wait for nothing. Two that take the last two
+    // references at once both get past this: the list's end waits for the
+    // translator then, [`Front::end`].)
     if !this.is_null() && object::references(this) <= 1 {
         settle_list(this);
     }
@@ -2926,6 +3042,9 @@ fn table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
     if noted.is_none() {
         f.bound_table(handle);
+    }
+    if check::on() {
+        f.put(CHECK_FILL, &check::fill(compute, slot, handle, noted), &[]);
     }
     f.put(
         TABLE,
@@ -3020,6 +3139,10 @@ extern "system" fn t_targets(this: This, count: u32, handles: *const u64, one_ra
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
     let depth_view = crate::descriptor::dsv_record(depth);
     let views: Vec<Option<RtvRecord>> = handles.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+    f.retain_view(&depth_view);
+    for view in &views {
+        f.retain_view(view);
+    }
     f.put(TARGETS, &Targets::words(&handles, &views, depth, &depth_view), &[]);
 }
 
@@ -3177,6 +3300,7 @@ extern "system" fn t_clear_rtv(this: This, handle: u64, color: *const [f32; 4], 
         return super::clear_rtv(this, handle, color, count, rects);
     };
     let record = crate::descriptor::rtv_record(handle);
+    f.retain_view(&record);
     let rects_count = if rects.is_null() { 0 } else { count as usize };
     let header = [u64::from(record.is_some()), u64::from(!color.is_null()), u64::from(count)];
     let mut color_words = [0u64; 2];
@@ -3200,6 +3324,7 @@ extern "system" fn t_clear_dsv(
         return super::clear_dsv(this, handle, flags, depth, stencil, count, rects);
     };
     let record = crate::descriptor::dsv_record(handle);
+    f.retain_view(&record);
     let rects_count = if rects.is_null() { 0 } else { count as usize };
     let header = [
         u64::from(record.is_some()),

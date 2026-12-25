@@ -456,7 +456,11 @@ impl Context {
             }
         };
 
-        let mut handle = if let Some(pinned) = pinned.as_ref() {
+        let cap = max_major.filter(|_| ffx::keep_to_version() && !offered.is_empty());
+        let mut handle = if let Some(cap) = cap {
+            let pinned = pinned.as_ref().map(|(id, name)| (*id, name.as_str()));
+            create_fg_within(pinned, &ffx::within(&offered, cap), try_create)?
+        } else if let Some(pinned) = pinned.as_ref() {
             create_fg_context_with_fallback(Some(pinned), &offered, try_create)?
         } else if let Some((picked_id, picked_name)) = picked {
             match try_create(Some(picked_id)) {
@@ -467,16 +471,20 @@ impl Context {
                         provider = picked_name,
                         "Xiaohu FSR FG: provider override failed; retrying with FidelityFX loader default and older providers"
                     );
-                    let eligible: Vec<(u64, String)> = offered
-                        .iter()
-                        .filter(|(_, name)| {
-                            max_major.is_none_or(|cap| {
-                                ffx::parse_semver(name).is_some_and(|(maj, _, _)| maj <= cap)
+                    if ffx::keep_to_version() && ffx::parse_semver(picked_name).is_some_and(|(maj, _, _)| maj >= 4) {
+                        create_fg_after_refused_fsr4(&offered, &try_create)?
+                    } else {
+                        let eligible: Vec<(u64, String)> = offered
+                            .iter()
+                            .filter(|(_, name)| {
+                                max_major.is_none_or(|cap| {
+                                    ffx::parse_semver(name).is_some_and(|(maj, _, _)| maj <= cap)
+                                })
                             })
-                        })
-                        .cloned()
-                        .collect();
-                    create_fg_context_with_fallback(None, &eligible, try_create)?
+                            .cloned()
+                            .collect();
+                        create_fg_context_with_fallback(None, &eligible, try_create)?
+                    }
                 }
             }
         } else {
@@ -656,6 +664,44 @@ fn fallback_fg_providers(offered: &[(u64, String)]) -> Vec<(u64, String)> {
     sorted.into_iter().skip(1).collect()
 }
 
+/// Attempts context creation with `pinned` (the player's own choice), then
+/// with the providers `within` the versions that may run, in their order. Never
+/// with none named: the loader would take its newest, the one left out.
+fn create_fg_within<T>(
+    pinned: Option<(u64, &str)>,
+    within: &[(u64, &str)],
+    mut try_create: impl FnMut(Option<u64>) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last = "AMD's library offers no FSR 3 frame generation, and FSR 4 is ruled out here".to_owned();
+    let others = within.iter().copied().filter(|&(id, _)| pinned.is_none_or(|p| p.0 != id));
+    for (id, name) in pinned.into_iter().chain(others) {
+        match try_create(Some(id)) {
+            Ok(context) => return Ok(context),
+            Err(err) => {
+                tracing::warn!(
+                    provider = name,
+                    id,
+                    %err,
+                    "FSR frame generation: this version was refused; an older one is tried, if there is one \
+                     (XIAOHU_FSR_KEEP_TO_VERSION)"
+                );
+                last = err;
+            }
+        }
+    }
+    Err(last)
+}
+
+/// Attempts context creation after an FSR 4 (RX 9000 alone is offered one) was refused: with
+/// the versions before it, newest first, and only then with the loader's own choice, which is
+/// the FSR 4 just refused: a second try of it held the frame for as long as the first.
+fn create_fg_after_refused_fsr4<T>(
+    offered: &[(u64, String)],
+    try_create: impl Fn(Option<u64>) -> Result<T, String>,
+) -> Result<T, String> {
+    create_fg_within(None, &ffx::within(offered, 3), &try_create).or_else(|_| try_create(None))
+}
+
 /// Attempts context creation with either a pinned `XIAOHU_FSR_FG_VERSION` provider
 /// (retrying once unpinned on failure) or the runtime default (automatically
 /// falling back to older offered AMD FG providers on creation failure).
@@ -809,6 +855,46 @@ mod tests {
         assert_eq!(res.as_deref(), Ok("ctx-3.1.6"));
         // Default (None) failed -> tried 3.1.6 (id 20) next and succeeded.
         assert_eq!(tried, vec![None, Some(20)]);
+    }
+
+    #[test]
+    fn fsr_4_never_stands_in_for_a_refused_fsr_3() {
+        let offered = [(1, "4.0.2".to_owned()), (2, "3.1.6".to_owned()), (3, "3.1.4".to_owned())];
+        let run = |pinned, within: &[(u64, &str)], works: Option<u64>| {
+            let mut tried = Vec::new();
+            let made = create_fg_within(pinned, within, |id| {
+                tried.push(id);
+                if id == works { Ok(id) } else { Err("FidelityFX 6".to_owned()) }
+            });
+            (made.is_ok(), tried)
+        };
+        let fsr3 = ffx::within(&offered, 3);
+        assert_eq!(run(None, &fsr3, Some(2)), (true, vec![Some(2)]));
+        assert_eq!(run(None, &fsr3, Some(3)), (true, vec![Some(2), Some(3)]));
+        assert_eq!(run(None, &fsr3, Some(1)), (false, vec![Some(2), Some(3)]));
+        // The one the player named goes first, once.
+        assert_eq!(run(Some((3, "3.1.4")), &fsr3, Some(2)), (true, vec![Some(3), Some(2)]));
+        // FSR 4 alone on offer: none.
+        assert_eq!(run(None, &ffx::within(&offered[..1], 3), Some(1)), (false, Vec::new()));
+    }
+
+    #[test]
+    fn a_refused_fsr_4_is_not_asked_for_again_before_fsr_3() {
+        let offered = [(1, "4.0.2".to_owned()), (2, "3.1.6".to_owned()), (3, "3.1.4".to_owned())];
+        let run = |offered: &[(u64, String)], works: Option<Option<u64>>| {
+            let tried = std::cell::RefCell::new(Vec::new());
+            let made = create_fg_after_refused_fsr4(offered, |id| {
+                tried.borrow_mut().push(id);
+                if Some(id) == works { Ok(()) } else { Err("FidelityFX 6".to_owned()) }
+            });
+            (made.is_ok(), tried.into_inner())
+        };
+        assert_eq!(run(&offered, Some(Some(2))), (true, vec![Some(2)]));
+        assert_eq!(run(&offered, Some(Some(3))), (true, vec![Some(2), Some(3)]));
+        // The loader's own choice last: a refusal that would pass once more is not lost.
+        assert_eq!(run(&offered, Some(None)), (true, vec![Some(2), Some(3), None]));
+        assert_eq!(run(&offered, None), (false, vec![Some(2), Some(3), None]));
+        assert_eq!(run(&offered[..1], None), (false, vec![None]));
     }
 
     #[test]

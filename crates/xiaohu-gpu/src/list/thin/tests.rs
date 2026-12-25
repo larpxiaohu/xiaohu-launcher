@@ -4,13 +4,47 @@
 use super::*;
 use std::sync::atomic::AtomicU32;
 
+/// The switches of this module take every word of a switch, in quotes too, and
+/// their old name where the new one is empty: each through its shipped reader.
 #[test]
-fn thin_flags_default_off_and_prefer_xiaohu_over_victory() {
-    assert!(!parse_thin_flag(None, None));
-    assert!(parse_thin_flag(Some("1"), None));
-    assert!(parse_thin_flag(Some("yes"), Some("0")));
-    assert!(!parse_thin_flag(Some("0"), Some("1")));
-    assert!(parse_thin_flag(None, Some("true")));
+fn the_thin_switches_are_read_as_every_other_switch() {
+    const CHILD: &str = "TEST_THIN_WORDS";
+    const SWITCHES: [&str; 5] = ["THIN_BIND", "THIN_SELF", "THIN_LOAD", "THIN_SUBMIT_ORDER", "THIN_CHECK"];
+    let Ok(expect) = std::env::var(CHILD) else {
+        let test = std::thread::current().name().unwrap().to_owned();
+        for (new, old, expect) in [
+            ("1", "0", "on"),
+            (" OFF ", "1", "off"),
+            ("\"0\"", "1", "off"),
+            ("", "0", "off"),
+            ("", "yes", "on"),
+            ("\"\"", "\"1\"", "on"),
+            ("", "", "unset"),
+            ("2", "1", "unset"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            for name in SWITCHES {
+                child.env(format!("XIAOHU_{name}"), new).env(format!("VICTORY_{name}"), old);
+            }
+            let out = child.args(["--exact", &test]).env(CHILD, expect).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{new:?} and {old:?}: {said}");
+        }
+        return;
+    };
+    let on = (expect != "unset").then_some(expect == "on");
+    assert_eq!([bind_asked(), self_asked()], [on; 2]);
+    assert_eq!([load_asked(), submit_order_asked(), check::start()], [on == Some(true); 3]);
+}
+
+#[test]
+fn the_lists_asked_for_are_read_in_quotes_and_by_the_old_name() {
+    let said = |new: &str, old: &str| first_said(&[new.to_owned(), old.to_owned()]).to_owned();
+    assert_eq!(said("lighting", "1"), "lighting");
+    assert_eq!(said(" \"phases:1,11\" ", "0"), "phases:1,11");
+    assert_eq!(said("", "1"), "1");
+    assert_eq!(said("\"\"", "\"lighting\""), "lighting");
+    assert_eq!(said("", " "), "");
 }
 
 #[test]
@@ -131,7 +165,7 @@ fn merged_draw_max_rejects_overflow() {
 fn merged_draw_lookahead_stops_at_publication_and_command_boundaries() {
     let mut block = Block::new(16);
     let base = block.words;
-    let r = Reader { block: &mut *block, pos: 1, total: 8, frame: 0, scope: None };
+    let r = Reader { block: &mut *block, pos: 1, total: 8, frame: 0, scope: None, fills: Vec::new() };
     let payload = [4u64, 2, 7, 64, 0, 0];
     // SAFETY: two complete packets fit at position one, with no other writer.
     unsafe {
@@ -182,7 +216,7 @@ fn merged_draw_lookahead_preserves_order_across_publications_and_stops_at_block_
     for i in 0..slots - 2 {
         writer.raw(EXECUTE_INDIRECT, &packet(i), &[]);
     }
-    let reader = Reader { block: writer.block, pos: writer.pos, total: writer.written, frame: 0, scope: None };
+    let reader = Reader { block: writer.block, pos: writer.pos, total: writer.written, frame: 0, scope: None, fills: Vec::new() };
     writer.raw(EXECUTE_INDIRECT, &packet(slots - 2), &[]);
     writer.publish();
     let first_target = writer.rec().published.load(Ordering::Acquire);
@@ -196,7 +230,7 @@ fn merged_draw_lookahead_preserves_order_across_publications_and_stops_at_block_
         reader.following_indirect(full_target).copied().collect::<Vec<_>>(),
         [packet(slots - 2), packet(slots - 1)]
     );
-    let next = Reader { block: writer.block, pos: 0, total: full_target - 7, frame: 0, scope: None };
+    let next = Reader { block: writer.block, pos: 0, total: full_target - 7, frame: 0, scope: None, fills: Vec::new() };
     assert_eq!(next.following_indirect(full_target).copied().collect::<Vec<_>>(), [packet(slots)]);
 }
 
@@ -208,7 +242,7 @@ fn camera_dump_replays_every_indirect_packet_even_when_merging_is_enabled() {
     for (i, packet) in stream.chunks_exact_mut(INDIRECT_PACKET_WORDS).enumerate() {
         packet.copy_from_slice(&[6 << 16 | u64::from(EXECUTE_INDIRECT), 1, 1, 3, i as u64 * 20, 0, 0]);
     }
-    let mut r = Reader { block: &mut *block, pos: 0, total: 0, frame: 0, scope: None };
+    let mut r = Reader { block: &mut *block, pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() };
     let mut offsets = Vec::new();
     translate_packets::<true>(&mut r, words as u64, true, |_, _| panic!("merged during camera dump"),
         |_, op, packet| {
@@ -231,7 +265,7 @@ fn merged_draw_failed_execution_replays_each_packet_once() {
             let signature = if i < count { 1 } else { 2 };
             packet.copy_from_slice(&[6 << 16 | u64::from(EXECUTE_INDIRECT), signature, 1, 3, i as u64 * 20, 0, 0]);
         }
-        let mut r = Reader { block: &mut *block, pos: 0, total: 0, frame: 0, scope: None };
+        let mut r = Reader { block: &mut *block, pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() };
         let mut inspected = 0;
         let mut rejected = 0;
         let saved = translate_packets::<false>(&mut r, words as u64, true, |r, first| {
@@ -644,7 +678,14 @@ fn targets_keep_their_views_as_they_were_at_the_call() {
     }
     // Written by the method: the handles as `targets` reads them (one
     // range: 128 bytes apart), each view read at the call from its slot.
-    let slots: Vec<RtvRecord> = (0..3).map(|i| record(40 + i)).collect();
+    // (Views of no resource: the call holds the one a view names.)
+    let slots: Vec<RtvRecord> = (0..3)
+        .map(|i| {
+            let mut r = record(40 + i);
+            r.resource = std::ptr::null();
+            r
+        })
+        .collect();
     let mut memory = vec![0u8; 3 * 128];
     for (i, r) in slots.iter().enumerate() {
         // SAFETY: inside `memory`.
@@ -818,24 +859,309 @@ fn every_list_method_is_written_down_or_kept_on_purpose() {
     }
 }
 
+/// `list`'s open recording binds persistent table `table`, as
+/// [`Front::bound_table`] notes one (which asks the title's array for it).
+fn bind_persistent(list: &List, table: u32) {
+    let f = front(list);
+    let bit = 1u128 << table;
+    f.tables |= bit;
+    let rec = f.rec().clone();
+    let lane = usize::from(table >= 64);
+    rec.tables[lane].fetch_or((bit >> (64 * lane)) as u64, Ordering::SeqCst);
+    rec.registered.store(true, Ordering::SeqCst);
+    held(&TABLE_RECS).push(rec);
+}
+
+/// A few calls behind the bind of a persistent table, too few to be published
+/// or to wake a thread of ours: a rewrite of the table on another thread has
+/// them translated all the same.
+#[test]
+fn a_rewrite_on_another_thread_finds_the_last_calls_of_an_open_recording() {
+    let list = thin_list();
+    bind_persistent(&list, 9);
+    for _ in 0..3 {
+        t_allocate_upload(this_of(&list), 16, 16);
+    }
+    let f = front(&list);
+    assert_eq!(f.published, 0, "nothing published by the writer");
+    let written = f.written;
+    let rec = f.rec().clone();
+    std::thread::spawn(|| wait_for_tables(1u128 << 9)).join().unwrap();
+    assert_eq!(rec.translated.load(Ordering::Acquire), written);
+    assert_eq!(list.uploads.lock().unwrap().len(), 3);
+    // The writer goes on where it was.
+    t_allocate_upload(this_of(&list), 16, 16);
+    assert_eq!(t_close(this_of(&list)), S_OK);
+    submitted(&[this_of(&list)]);
+    assert_eq!(list.uploads.lock().unwrap().len(), 4);
+}
+
+/// A list reset and begun on one thread and handed over open: the next thread
+/// asks the layer to record into it, or submits it, before any call of its own.
+#[test]
+fn a_list_handed_over_open_brings_its_last_calls() {
+    for submit in [false, true] {
+        let list = thin_list();
+        t_allocate_upload(this_of(&list), 16, 16);
+        t_topology(this_of(&list), 4);
+        let (rec, written) = (front(&list).rec().clone(), front(&list).written);
+        assert_eq!(front(&list).published, 0);
+        let this = this_of(&list) as usize;
+        std::thread::spawn(move || {
+            if submit {
+                submitted_with_policy(&[this as This], false);
+            } else {
+                settle_for_rt(this as This);
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rec.translated.load(Ordering::Acquire), written, "submit: {submit}");
+        assert_eq!(list.uploads.lock().unwrap().len(), 1);
+        // And it goes on.
+        t_allocate_upload(this_of(&list), 16, 16);
+        assert_eq!(t_close(this_of(&list)), S_OK);
+        submitted(&[this_of(&list)]);
+        assert_eq!(list.uploads.lock().unwrap().len(), 2);
+    }
+}
+
+/// A thread takes `rec` as a translator does and keeps it for `ms`; what it
+/// returns is set before it lets go.
+fn held_by_a_translator(rec: &Arc<Rec>, ms: u64) -> Arc<AtomicBool> {
+    let (rec, over) = (rec.clone(), Arc::new(AtomicBool::new(false)));
+    let end = over.clone();
+    assert_eq!(rec.state.compare_exchange(IDLE, RUNNING, Ordering::SeqCst, Ordering::Relaxed), Ok(IDLE));
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        end.store(true, Ordering::SeqCst);
+        rec.state.store(IDLE, Ordering::SeqCst);
+    });
+    over
+}
+
+/// Two threads release the last two references of a list at once, a
+/// translator at it: whichever frees it waits for the translator.
+#[test]
+fn a_list_is_not_freed_under_its_translator() {
+    for _ in 0..8 {
+        let list = Box::into_raw(thin_list());
+        let this = list as usize;
+        // (A test's list begins with no reference.)
+        for _ in 0..2 {
+            object::add_ref(this as This);
+        }
+        t_allocate_upload(this as This, 16, 16);
+        // SAFETY: just made; freed by its last release below.
+        let f = front(unsafe { &*list });
+        let (rec, written) = (f.rec().clone(), f.written);
+        let over = held_by_a_translator(&rec, 20);
+        let both = Arc::new(std::sync::Barrier::new(2));
+        let releases: Vec<_> = (0..2)
+            .map(|_| {
+                let (both, over) = (both.clone(), over.clone());
+                std::thread::spawn(move || {
+                    both.wait();
+                    let left = t_release(this as This);
+                    // (Read behind the release: the list is gone if none is left.)
+                    (left, over.load(Ordering::SeqCst))
+                })
+            })
+            .collect();
+        let mut left: Vec<_> = releases.into_iter().map(|r| r.join().unwrap()).collect();
+        left.sort_unstable();
+        assert_eq!(left[0], (0, true), "the last one waited");
+        assert_eq!(left[1].0, 1);
+        // No thread of ours begins with it any more, and nobody waits for it.
+        assert_eq!(rec.state.load(Ordering::SeqCst), RUNNING);
+        settle_rec(&rec, written);
+    }
+}
+
+/// The recording is free before those who wait for it are told: held off from
+/// telling them, the translator has let go of it already.
+#[test]
+fn a_recording_is_free_before_its_waiters_are_told() {
+    let list = thin_list();
+    t_allocate_upload(this_of(&list), 16, 16);
+    let f = front(&list);
+    f.publish();
+    let (rec, written) = (f.rec().clone(), f.written);
+    let until = |what: &dyn Fn() -> bool| {
+        let began = std::time::Instant::now();
+        while !what() && began.elapsed().as_secs() < 10 {
+            std::thread::yield_now();
+        }
+        what()
+    };
+    rec.waiters.fetch_add(1, Ordering::SeqCst);
+    // Whoever tells the waiters needs this first.
+    let lock = held(&rec.lock);
+    assert_eq!(rec.state.compare_exchange(IDLE, RUNNING, Ordering::SeqCst, Ordering::Relaxed), Ok(IDLE));
+    let theirs = rec.clone();
+    let translator = std::thread::spawn(move || run(&theirs));
+    assert!(until(&|| rec.translated.load(Ordering::SeqCst) == written));
+    assert!(until(&|| rec.state.load(Ordering::SeqCst) == IDLE), "told first, free later");
+    drop(lock);
+    translator.join().unwrap();
+    rec.waiters.fetch_sub(1, Ordering::SeqCst);
+    assert_eq!(list.uploads.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_wait_ends_when_the_translator_stops_short_of_it() {
+    let list = thin_list();
+    t_allocate_upload(this_of(&list), 16, 16);
+    let f = front(&list);
+    f.publish();
+    let rec = f.rec().clone();
+    // It goes without having translated anything: the waiting thread does.
+    let over = held_by_a_translator(&rec, 5);
+    settle_rec(&rec, f.written);
+    assert!(over.load(Ordering::SeqCst));
+    assert_eq!(list.uploads.lock().unwrap().len(), 1);
+}
+
+/// With the check each draw behind a persistent table, and each bind of a
+/// table just filled, has a mark that is read again at the translation.
+#[test]
+fn the_check_marks_draws_and_fills_and_finds_a_table_filled_again() {
+    let draw = |list: &List| t_draw(this_of(list), 3, 1, 0, 0);
+    // Without it: no marks.
+    let plain = thin_list();
+    bind_persistent(&plain, 4);
+    draw(&plain);
+    assert_eq!(calls(&plain).iter().map(|c| c.0).collect::<Vec<_>>(), [DRAW]);
+
+    check::FORCE.set(true);
+    let list = thin_list();
+    draw(&list);
+    bind_persistent(&list, 4);
+    t_topology(this_of(&list), 4);
+    draw(&list);
+    // A table of two slots, filled and bound, then filled again too early.
+    let mut slots = [[1u32; 8]; 2];
+    let table = slots.as_mut_ptr();
+    let mut layout = [0u64; 4];
+    layout[1] = 2; // the slot count, at byte 8
+    crate::tablefill::replay_note(table as u64, layout.as_ptr() as u64);
+    t_graphics_table(this_of(&list), 0, table as u64);
+    // Two draws read it.
+    draw(&list);
+    draw(&list);
+    let got = calls(&list);
+    assert_eq!(
+        got.iter().map(|c| c.0).collect::<Vec<_>>(),
+        [DRAW, TOPOLOGY, CHECK_TABLES, DRAW, CHECK_FILL, TABLE, CHECK_TABLES, DRAW, CHECK_TABLES, DRAW]
+    );
+    assert_eq!(got[2].1, [4, crate::tablefill::writes(4)]);
+    assert_eq!(got[4].1[..3], [0, table as u64, 2]);
+    // The bind and both draws are translated, and only then the table is filled
+    // again: nothing but the look before the next draw can find that. (Told by
+    // what the reader keeps: the check's own tests move the count beside this.)
+    settle_list(this_of(&list));
+    let rec = front(&list).rec().clone();
+    let kept = || {
+        // SAFETY: everything is translated and nothing is queued: no thread reads.
+        let reader = unsafe { &*rec.reader.get() };
+        reader.fills.clone()
+    };
+    assert_eq!(kept(), [<[u64; 4]>::try_from(&got[4].1[..]).unwrap()]);
+    let before = check::stale_so_far(check::Stale::Fill);
+    // SAFETY: inside `slots`.
+    unsafe { (*table)[1] = 2 };
+    t_topology(this_of(&list), 5);
+    settle_list(this_of(&list));
+    assert_eq!(kept()[0][3], got[4].1[3], "no draw, no look");
+    draw(&list);
+    settle_list(this_of(&list));
+    assert_ne!(kept()[0][3], got[4].1[3], "found at the draw");
+    assert!(check::stale_so_far(check::Stale::Fill) > before);
+    assert_eq!(t_close(this_of(&list)), S_OK);
+    submitted(&[this_of(&list)]);
+    assert_eq!(check::stale_so_far(check::Stale::Unfinished), 0);
+    check::FORCE.set(false);
+}
+
+/// Every writer of a view outside the copies has the draws that read the old one
+/// translated first. (Alone: the table and the switch are the process's.)
+#[test]
+fn a_view_made_right_in_a_persistent_table_waits_for_its_draws() {
+    let name = "a_view_made_right_in_a_persistent_table_waits_for_its_draws";
+    crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+        #[repr(align(32))]
+        struct Slots([[u32; 8]; 4]);
+        let mut slots = Box::new(Slots([[0; 8]; 4]));
+        let table = std::ptr::from_mut(&mut *slots) as u64;
+        crate::tablefill::set_persistent_for_test(table, 4);
+        ACTIVE.store(true, Ordering::SeqCst);
+        let (resource, desc) = ([0u32; 14], [0u32; 16]);
+        let writers: [(&str, &dyn Fn(u64)); 2] = [
+            ("the title's writer for mip handles", &|slot| {
+                // SAFETY: both are readable; the slot is this test's.
+                unsafe { crate::mips::view(&resource, &desc, slot) }
+            }),
+            ("a constant buffer view", &|slot| crate::descriptor::create_cbv(std::ptr::null(), &[0; 4], slot)),
+        ];
+        for (who, write) in writers {
+            let list = thin_list();
+            bind_persistent(&list, 0);
+            t_allocate_upload(this_of(&list), 16, 16);
+            assert!(list.uploads.lock().unwrap().is_empty());
+            write(table + 32);
+            assert_eq!(list.uploads.lock().unwrap().len(), 1, "{who}");
+        }
+        ACTIVE.store(false, Ordering::SeqCst);
+        drop(slots);
+    });
+}
+
+#[test]
+fn a_target_and_a_cleared_view_hold_their_resource() {
+    use windows::core::Interface;
+    let texture = guest_resource(true, 1);
+    let resource: This = texture.as_raw().cast_const().cast();
+    let mut slot = [0u8; 128];
+    let at = slot.as_mut_ptr() as u64;
+    crate::descriptor::create_rtv(std::ptr::null(), resource, std::ptr::null(), at);
+    let before = object::references(resource);
+    type Call = fn(This, u64);
+    let calls: [Call; 3] = [
+        |this, at| t_targets(this, 1, &at, 0, std::ptr::null()),
+        |this, at| t_clear_rtv(this, at, std::ptr::null(), 0, std::ptr::null()),
+        |this, at| {
+            // A depth view is the same record under another tag.
+            crate::descriptor::create_dsv(std::ptr::null(), crate::descriptor::rtv_record(at).unwrap().resource, std::ptr::null(), at);
+            t_clear_dsv(this, at, 1, 1.0, 0, 0, std::ptr::null());
+        },
+    ];
+    for call in calls {
+        let list = thin_list();
+        call(this_of(&list), at);
+        assert_eq!(object::references(resource), before + 1);
+        // Closed without waking a thread of ours: held until it is translated.
+        let f = front(&list);
+        let refs = std::mem::take(&mut f.refs);
+        held(&f.rec().refs).extend(refs);
+        f.put(CLOSE, &[], &[]);
+        f.open = false;
+        f.publish();
+        assert_eq!(object::references(resource), before + 1);
+        submitted_with_policy(&[this_of(&list)], false);
+        assert_eq!(object::references(resource), before);
+    }
+}
+
 #[test]
 fn a_persistent_table_rewrite_waits_for_recordings_that_bound_it() {
     // Two recordings: one bound table 5, one table 70; neither translated.
     let (a, b) = (thin_list(), thin_list());
+    bind_persistent(&a, 5);
+    bind_persistent(&b, 70);
     for i in 0..300u32 {
         t_allocate_upload(this_of(&a), 16, 16);
         t_allocate_upload(this_of(&b), 16, 16);
         t_topology(this_of(&a), i);
-    }
-    for (list, table) in [(&a, 5u32), (&b, 70u32)] {
-        let f = front(list);
-        let bit = 1u128 << table;
-        f.tables |= bit;
-        let rec = f.rec().clone();
-        let lane = usize::from(table >= 64);
-        rec.tables[lane].fetch_or((bit >> (64 * lane)) as u64, Ordering::SeqCst);
-        rec.registered.store(true, Ordering::SeqCst);
-        held(&TABLE_RECS).push(rec);
     }
     // A rewrite of table 5 on this thread, which wrote both: all of `a`
     // (published first) is translated before it.
@@ -906,10 +1232,27 @@ fn the_switch_can_name_render_phases() {
 }
 
 #[test]
-fn fewer_threads_of_ours_translate_the_lists_of_chosen_phases() {
-    assert_eq!([4, 8, 12, 16, 24].map(|n| threads_for(n, false)), [2, 4, 6, 6, 6]);
-    assert_eq!([1, 4, 8, 12, 15, 16, 24, 32].map(|n| threads_for(n, true)), [1, 1, 2, 2, 2, 5, 5, 5]);
+fn the_threads_of_ours_go_by_the_cores_there_are() {
+    let threads = |n: usize, by_phase: bool| plan(n, None, by_phase).threads;
+    assert_eq!([4, 8, 12, 16, 24].map(|n| threads(n, false)), [2, 4, 6, 6, 6]);
+    assert_eq!([1, 4, 6, 8, 12, 15, 16, 24, 32].map(|n| threads(n, true)), [1, 1, 1, 1, 3, 3, 5, 5, 5]);
+    // Every list: at normal priority, and the recording threads do not help.
+    assert!([4, 12, 32].iter().all(|&n| {
+        let p = plan(n, None, false);
+        !p.bind && !p.self_translate
+    }));
+    // Chosen phases: above normal; the recorder helps where no processor idles.
+    assert!([4, 12, 32].iter().all(|&n| plan(n, None, true).bind));
+    assert_eq!([4, 8, 11, 12, 16].map(|n| plan(n, None, true).self_translate), [true, true, true, false, false]);
+    // Two kinds of cores: only the processors of the fast ones count. Six fast
+    // cores are 12 of them with hyper-threading and 6 without.
+    assert_eq!(plan(16, Some(12), true), plan(12, None, true));
+    assert_eq!(plan(14, Some(6), true), plan(6, None, true));
+    assert_eq!(plan(24, Some(16), true), plan(16, None, true));
+    // Never more than the process may run on.
+    assert_eq!(plan(8, Some(16), true), plan(8, None, true));
 }
+
 
 #[test]
 fn only_a_recording_begun_in_a_chosen_phase_is_written_down_and_then_to_its_close() {
@@ -1083,7 +1426,7 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
     list.host.as_ref().unwrap().uses(std::ptr::null(), &tex, 0x8);
     assert!(super::super::compute_fallback(this));
 
-    let mut r = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None };
+    let mut r = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() };
     let rec = Arc::new(Rec {
         list: this as usize,
         compute: true,
@@ -1091,19 +1434,18 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
         native_decided: AtomicBool::new(true),
         #[cfg(feature = "diagnostics")]
         route: Mutex::new(None),
-        front: std::ptr::null_mut(),
         first: std::ptr::null_mut(),
+        recorded: AtomicU64::new(0),
         published: AtomicU64::new(stream.len() as u64),
         translated: AtomicU64::new(0),
         state: AtomicU8::new(IDLE),
-        reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None }),
+        reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() }),
         done: AtomicBool::new(false),
         demanded: AtomicBool::new(false),
         owner: AtomicU64::new(0),
         late_at_submit: AtomicBool::new(false),
         tables: [AtomicU64::new(0), AtomicU64::new(0)],
         registered: AtomicBool::new(false),
-        writer: AtomicUsize::new(0),
         waiters: AtomicU32::new(0),
         lock: Mutex::new(()),
         moved: Condvar::new(),
@@ -1116,7 +1458,7 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
     // Simulate fallback cleanup and replay with consume_uploads = true.
     list.host.as_ref().unwrap().clear_compute_fallback();
     assert!(!super::super::compute_fallback(this));
-    let mut r2 = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None };
+    let mut r2 = Reader { block: &mut *b, pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() };
     let closed2 = translate_dispatch(&rec, &mut r2, stream.len() as u64, true);
     assert!(closed2);
     assert_eq!(list.uploads.lock().unwrap().len(), 1);
@@ -1127,7 +1469,7 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
     let upload2 = Box::into_raw(Box::new(Upload { block: vec![0; 32], at: 0, size: 32 }));
     let stream2 = [u64::from(UPLOAD) | (1 << 16), upload2 as u64, u64::from(CLOSE)];
     let mut b2 = stream_block(&stream2);
-    let mut r3 = Reader { block: &mut *b2, pos: 0, total: 0, frame: 0, scope: None };
+    let mut r3 = Reader { block: &mut *b2, pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() };
     let rec2 = Arc::new(Rec {
         list: clean_this as usize,
         compute: true,
@@ -1135,19 +1477,18 @@ fn compute_fallback_replays_stream_and_consumes_uploads_once() {
         native_decided: AtomicBool::new(true),
         #[cfg(feature = "diagnostics")]
         route: Mutex::new(None),
-        front: std::ptr::null_mut(),
         first: std::ptr::null_mut(),
+        recorded: AtomicU64::new(0),
         published: AtomicU64::new(stream2.len() as u64),
         translated: AtomicU64::new(0),
         state: AtomicU8::new(IDLE),
-        reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None }),
+        reader: UnsafeCell::new(Reader { block: std::ptr::null_mut(), pos: 0, total: 0, frame: 0, scope: None, fills: Vec::new() }),
         done: AtomicBool::new(false),
         demanded: AtomicBool::new(false),
         owner: AtomicU64::new(0),
         late_at_submit: AtomicBool::new(false),
         tables: [AtomicU64::new(0), AtomicU64::new(0)],
         registered: AtomicBool::new(false),
-        writer: AtomicUsize::new(0),
         waiters: AtomicU32::new(0),
         lock: Mutex::new(()),
         moved: Condvar::new(),

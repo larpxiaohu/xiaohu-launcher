@@ -186,6 +186,14 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
     let mut aliases = Vec::new();
     push_unique_str(&mut aliases, primary_val);
     push_unique_str(&mut aliases, choice_text);
+    // A value the option no longer offers, still in a player's file.
+    for (_, old, _) in xiaohu_game::settings::RETIRED_VALUES
+        .iter()
+        .filter(|&&(key, _, new)| key == def.key && new == choice_text)
+    {
+        push_unique_str(&mut aliases, old.text);
+        push_unique_str(&mut aliases, &old.value.to_string());
+    }
     match def.key {
         "upscaler" => match choice_text {
             "off" => push_unique_str(&mut aliases, "0"),
@@ -1427,6 +1435,26 @@ mod tests {
     }
 
     #[test]
+    fn the_launcher_shows_a_saved_ultra_global_illumination_as_high() {
+        let schema = build_schema();
+        let gi = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "global_illumination_quality")
+            .expect("global illumination in the schema");
+        assert!(gi.values.iter().all(|v| v.id != "ultra"));
+        for saved in ["ultra", "3"] {
+            let taken: Vec<&str> = gi
+                .values
+                .iter()
+                .filter(|v| v.aliases.iter().any(|a| a == saved))
+                .map(|v| v.id.as_str())
+                .collect();
+            assert_eq!(taken, ["high"], "{saved}");
+        }
+    }
+
+    #[test]
     fn upscaler_mode_schema_lists_native_and_ultra_quality_with_aliases() {
         let schema = build_schema();
         let mode = schema
@@ -1571,6 +1599,7 @@ mod tests {
             ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
             ("fg_by_load", "XIAOHU_FG_AUTO", "VICTORY_FG_AUTO", "framegen", true, defaults::FG_BY_LOAD),
             ("adaptive_frame", "XIAOHU_BRAIN", "VICTORY_BRAIN", "framegen", true, defaults::ADAPTIVE_FRAME),
+            ("skip_hidden", "XIAOHU_SKIP_HIDDEN", "VICTORY_SKIP_HIDDEN", "framegen", true, defaults::SKIP_HIDDEN),
             ("steady_fps", "XIAOHU_LOAD_GOVERNOR", "VICTORY_LOAD_GOVERNOR", "framegen", false, defaults::LOAD_GOVERNOR),
             ("fast_detail", "XIAOHU_FAST_DETAIL", "VICTORY_FAST_DETAIL", "framegen", true, defaults::FAST_DETAIL),
             ("road_ahead", "XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD", "framegen", false, defaults::ROAD_AHEAD),

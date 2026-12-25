@@ -83,7 +83,7 @@ pub struct InEffectInput {
 
 /// Replaces any path-like environment value (or any key whose name indicates a path
 /// or command-line argument string) with `"<path>"`. Also strips control characters
-/// and caps non-path values at 64 characters.
+/// and caps non-path values at 64 bytes, including any trailing ellipsis.
 pub fn mask_path_value(key: &str, value: &str) -> String {
     let upper_key = key.to_ascii_uppercase();
     const PATH_KEY_SUFFIXES: &[&str] = &[
@@ -102,7 +102,7 @@ pub fn mask_path_value(key: &str, value: &str) -> String {
         return "<path>".to_owned();
     }
     if trimmed.len() > 64 {
-        let mut s = trimmed[..61].to_owned();
+        let mut s = trimmed[..trimmed.floor_char_boundary(61)].to_owned();
         s.push_str("...");
         s
     } else {
@@ -658,7 +658,9 @@ pub fn log_startup(
         Console::SeriesS => "Series S".to_owned(),
         Console::SeriesX => "Series X".to_owned(),
     };
-    let console_src = if env_source_any(&["VICTORY_MENU_CONSOLE"]) != EnvSource::Default {
+    let console_src = if env_source_any(&["VICTORY_MENU_CONSOLE"]) == EnvSource::Profile {
+        "start under Wine".to_owned()
+    } else if env_source_any(&["VICTORY_MENU_CONSOLE"]) != EnvSource::Default {
         "launcher".to_owned()
     } else if std::env::args().any(|a| a == "--console" || a == "--series-s") {
         "launcher / CLI".to_owned()
@@ -1129,6 +1131,18 @@ mod tests {
         assert_eq!(mask_path_value("XIAOHU_FRAME_RATE", "uncapped"), "uncapped");
         assert_eq!(mask_path_value("XIAOHU_HW_RT", "1"), "1");
         assert_eq!(mask_path_value("VICTORY_AMBIENT", "0.45"), "0.45");
+    }
+
+    #[test]
+    fn collect_user_switches_truncates_at_a_utf8_boundary() {
+        for (value, expected) in [
+            ("界".repeat(22), "界".repeat(20) + "..."),
+            ("a".repeat(65), "a".repeat(61) + "..."),
+            ("b".repeat(64), "b".repeat(64)),
+        ] {
+            let env = [("XIAOHU_CUSTOM".to_owned(), value)];
+            assert_eq!(collect_user_switches(env, &[]), vec![("XIAOHU_CUSTOM".to_owned(), expected)]);
+        }
     }
 
     #[test]

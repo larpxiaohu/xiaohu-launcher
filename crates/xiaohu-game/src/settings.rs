@@ -271,6 +271,13 @@ const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
 /// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+/// [`QUALITY`] without `ultra`, for the global illumination. There ultra
+/// gives every reflection layer the full grid, on which the title's own
+/// programs read past the end of the rays they keep around a tile: black bars
+/// every 8 pixels. Lowered while playing it also leaves two of the title's
+/// reflection tile lists on one buffer. A saved `ultra` is read as `high`
+/// ([`RETIRED_VALUES`]).
+const QUALITY_TO_HIGH: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0)];
 const DRAW_SCALE: &[Choice] = &[
     c("20%", 0.20), c("30%", 0.30), c("40%", 0.40), c("50%", 0.50),
     c("60%", 0.60), c("70%", 0.70), c("80%", 0.80), c("90%", 0.90),
@@ -282,9 +289,11 @@ impl Setting {
     /// Text of a value this setting's field can carry in the title's own
     /// settings block even though it is not offered in [`Self::choices`].
     pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
-        if self.choices == QUALITY {
-            QUALITY_EXTRA
+        if self.choices == QUALITY || self.choices == QUALITY_TO_HIGH {
+            QUALITY
                 .iter()
+                .filter(|c| !self.choices.contains(c))
+                .chain(QUALITY_EXTRA)
                 .find(|c| (c.value - value).abs() < 1e-4)
                 .map(|c| c.text)
         } else {
@@ -373,6 +382,23 @@ pub const RENAMED_KEYS: &[(&str, &str)] = &[
 /// The current key of a renamed option's old key; none for any other key.
 pub fn renamed_key(key: &str) -> Option<&'static str> {
     RENAMED_KEYS.iter().find(|(old, _)| *old == key).map(|&(_, new)| new)
+}
+
+/// Values an option no longer offers: its current key, the value, and the
+/// choice that is read where a file or a variable still holds it.
+pub const RETIRED_VALUES: &[(&str, Choice, &str)] = &[("global_illumination_quality", c("ultra", 3.0), "high")];
+
+/// The choice that stands for `value` (a text or a number, as a file may hold
+/// either) of the option `key` where the option no longer offers it; none for
+/// any other.
+pub fn retired_value(key: &str, value: &str) -> Option<&'static str> {
+    let is = |old: &Choice| {
+        old.text.eq_ignore_ascii_case(value) || value.parse::<f64>().is_ok_and(|n| (n - old.value).abs() < 1e-4)
+    };
+    RETIRED_VALUES
+        .iter()
+        .find(|(k, old, _)| *k == key && is(old))
+        .map(|&(_, _, new)| new)
 }
 
 /// The five 16:9 output sizes present in the title's own fixed display-mode list.
@@ -927,7 +953,7 @@ pub const SETTINGS: &[Setting] = &[
     },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY_TO_HIGH, When::Reset),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
@@ -1068,6 +1094,31 @@ mod renamed_tests {
             assert_eq!(renamed_key(old), Some(new));
         }
         assert_eq!(renamed_key("texture_distance_all"), None);
+    }
+
+    #[test]
+    fn a_retired_value_is_offered_no_more_and_leads_to_a_choice() {
+        for &(key, old, new) in super::RETIRED_VALUES {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect("an option");
+            assert!(s.choices.iter().any(|c| c.text == new), "{key}: {new} is no choice");
+            assert!(!s.choices.contains(&old), "{key} still offers {}", old.text);
+            assert_eq!(super::retired_value(key, old.text), Some(new));
+        }
+        const GI: &str = "global_illumination_quality";
+        for old in ["Ultra", "3", "3.0"] {
+            assert_eq!(super::retired_value(GI, old), Some("high"), "{old}");
+        }
+        for kept in ["low", "medium", "high", "default", "2", ""] {
+            assert_eq!(super::retired_value(GI, kept), None, "{kept:?}");
+        }
+        // Ultra stays a value of every other quality.
+        assert_eq!(super::retired_value("lighting_quality", "ultra"), None);
+        let lighting = SETTINGS.iter().find(|s| s.key == "lighting_quality").unwrap();
+        assert!(lighting.choices.iter().any(|c| c.text == "ultra" && c.value == 3.0));
+        // Set by the title or by another program it is still named.
+        let gi = SETTINGS.iter().find(|s| s.key == GI).unwrap();
+        let named = [2.0, 3.0, 4.0, 5.0, 6.0].map(|v| gi.title_only_choice(v));
+        assert_eq!(named, [None, Some("ultra"), Some("custom"), Some("special"), None]);
     }
 
     #[test]

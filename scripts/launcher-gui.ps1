@@ -906,6 +906,16 @@ function Get-RecommendedMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [i
     return '3'
 }
 
+# Why that mode: the first sentence beside it on This PC. $Ram: the memory in words. (Mode 9 is for cards of AMD's too.)
+function Get-RecommendedWhy([string]$Mode, [string]$Ram) {
+    switch ($Mode) {
+        '16' { return "Windows sees $Ram of RAM. The 16 GB profile uses Series S, turns off frame generation and lowers memory caps." }
+        '7' { return 'The low-spec profile reduces texture memory use.' }
+        '9' { return 'This card has 16 GB class VRAM and the CPU has more than six physical cores.' }
+    }
+    return 'Mode 3 uses Series S 1080p with frame generation. Mode 1 offers Series X 1440p.'
+}
+
 function Test-SavedModeChoice([hashtable]$Ini) {
     # Some distributions shipped a launcher.ini with the default mode already filled in.
     ($ModeIds -contains $Ini['mode']) -and ($Ini['mode'] -ne '3' -or $Ini['mode_chosen'] -eq '1')
@@ -1472,6 +1482,10 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         ((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $GpuName)) -or
         ($GpuName -notmatch 'NVIDIA|GeForce|Quadro|TITAN|Tesla|Radeon|\bAMD\b' -and $GpuName -match '\bIntel\b|\bArc\b')
     ))
+    $isAmdGpu = [bool]($GpuName -and (Get-Command Test-AmdCard -ErrorAction SilentlyContinue) -and (Test-AmdCard $GpuName))
+    $notNvidia = $isIntelGpu -or $isAmdGpu
+    # On Intel's cards FSR makes 2x at most; a saved 3x or more starts as that only with this switch (MVFG makes it).
+    $intelKeepsMore = $isIntelGpu -and (Get-Command Test-FgSavedX -ErrorAction SilentlyContinue) -and (Test-FgSavedX $keyMap $null)
     # NVIDIA too, but with neither DLSS nor ray tracing.
     $isGtx16 = [bool]($GpuName -and (Get-Command Test-Gtx16Card -ErrorAction SilentlyContinue) -and (Test-Gtx16Card $GpuName))
 
@@ -1492,24 +1506,25 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
 
         foreach ($s in $pageSettings) {
             $sid = [string]$s.id
-            if ($isIntelGpu -and $sid -in @('reflex', 'dlss_preset', 'antilag2', 'mfg_unlocker')) { continue }
+            if ($notNvidia -and $sid -in @('reflex', 'dlss_preset', 'mfg_unlocker')) { continue }
+            if ($isIntelGpu -and $sid -eq 'antilag2') { continue }
             if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'reflection_rays')) { continue }
             $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni
             $choices = New-Object System.Collections.ArrayList
             foreach ($v in @($s.values)) {
                 $vid = [string]$v.id
                 if ($isGtx16 -and $sid -in @('upscaler', 'frame_generator', 'fg_type') -and $vid -ieq 'dlss') { continue }
-                if ($isIntelGpu) {
+                if ($notNvidia) {
                     if ($sid -eq 'upscaler' -and $vid -ieq 'dlss') { continue }
                     if ($sid -in @('frame_generator', 'fg_type') -and $vid -in @('dlss', 'vfg')) { continue }
-                    if ($sid -eq 'frame_generation' -and $vid -match '^[3-6]x$') { continue }
+                    if ($isIntelGpu -and -not $intelKeepsMore -and $sid -eq 'frame_generation' -and $vid -match '^[3-6]x$') { continue }
                 }
                 $lbl = Format-F1ChoiceLabel $msgs $v
                 if ($isIntelGpu -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
                     $lbl = $lbl -replace 'DLSS\s*/\s*(?:XeSS\s*/\s*)?FSR', 'XeSS / FSR'
-                } elseif ($isGtx16 -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
+                } elseif (($isAmdGpu -or $isGtx16) -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
                     $lbl = $lbl -replace 'DLSS\s*/\s*(?:XeSS\s*/\s*)?FSR', 'FSR'
-                } elseif (($isIntelGpu -or $isGtx16) -and $sid -in @('frame_generator', 'fg_type') -and $vid -ieq 'default') {
+                } elseif (($notNvidia -or $isGtx16) -and $sid -in @('frame_generator', 'fg_type') -and $vid -ieq 'default') {
                     $lbl = $lbl -replace 'DLSS\s*/\s*FSR', 'FSR'
                 }
                 [void]$choices.Add([pscustomobject]@{
@@ -1682,7 +1697,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_BRAIN", "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
+    "XIAOHU_BRAIN", "XIAOHU_SKIP_HIDDEN", "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
@@ -1912,6 +1927,18 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_BRAIN", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_BRAIN", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "skip_hidden", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.skip_hidden.label", "label_fallback": "Skip what you can't see (experimental)",
+      "about_key": "setting.skip_hidden.about", "about_fallback": "Leaves out pieces of the scene that are hidden behind others, before the graphics card draws them. Cutscenes, menus and photo mode run as always. Changes at once.",
+      "key": "XIAOHU_SKIP_HIDDEN", "read_keys": ["XIAOHU_SKIP_HIDDEN", "VICTORY_SKIP_HIDDEN"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_SKIP_HIDDEN", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_SKIP_HIDDEN", "value": "1"}]}
       ]
     },
     {
@@ -3782,7 +3809,7 @@ function Resolve-XiaohuExe { Join-Path $global:XiaohuNames.Box 'victory.ps1' }
 function Get-SelectedCard([string]$Named) { [pscustomobject]@{ Name = $(if ($Named) { $Named } else { $global:XiaohuNames.Card }); DedicatedMB = [int64]12282; DriverVersion = ''; IsIntegrated = $false } }
 function Get-CardOwnMB([string]$Named, [switch]$NameOnly) { if ($NameOnly) { (Get-SelectedCard $Named).Name } else { [int64]12282 } }
 function Get-LaunchReadings { @{ RamMB = [int64]$global:XiaohuNames.Ram; CommitMB = [int64]90000; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'on' } }
-function Get-CimInstance { [pscustomobject]@{ TotalPhysicalMemory = [int64]$global:XiaohuNames.Ram * 1MB; NumberOfCores = 8 } }
+function Get-CimInstance { [pscustomobject]@{ TotalPhysicalMemory = [int64]$global:XiaohuNames.Ram * 1MB; NumberOfCores = 8; CurrentRefreshRate = $global:XiaohuNames.Hz } }
 function Get-Process { }
 function Read-Host { '' }
 function Get-NvidiaDriverAdvice { }
@@ -3824,7 +3851,7 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
             Name = "rays=$(if ($rt -in '1', 'on') { 'on' } else { 'off' }) scrub=$(& $get @('XIAOHU_NAN_SCRUB'))/$(& $get @('VICTORY_NAN_SCRUB')) leave_out=$(& $get @('XIAOHU_LEAVE_OUT'))/$(& $get @('VICTORY_LEAVE_OUT')) glass=$(& $get @('XIAOHU_AMD_GLASS_PREPASS', 'VICTORY_AMD_GLASS_PREPASS')) bvh_miss=$(if ($bvh -eq '0') { '0' } else { '1' }) replace=$(& $get @('XIAOHU_SHADER_REPLACE', 'VICTORY_SHADER_REPLACE')) dxil=$(& $get @('XIAOHU_DXIL_OPT', 'VICTORY_DXIL_OPT'))"
         }
     }
-    $n4070 = 'NVIDIA GeForce RTX 4070'; $n5070 = 'NVIDIA GeForce RTX 5070'; $amd = 'AMD Radeon RX 7800 XT'; $arc = 'Intel(R) Arc(TM) B580 Graphics'; $n4050 = 'NVIDIA GeForce RTX 4050 Laptop GPU'
+    $n4070 = 'NVIDIA GeForce RTX 4070'; $n5070 = 'NVIDIA GeForce RTX 5070'; $amd = 'AMD Radeon RX 7800 XT'; $arc = 'Intel(R) Arc(TM) B580 Graphics'; $n4050 = 'NVIDIA GeForce RTX 4050 Laptop GPU'; $n1660 = 'NVIDIA GeForce GTX 1660'
     $glass = 'cad3ecfdcdcf2a7d'
     $rowsToRun = @()
     foreach ($card in $n4070, $n5070, $amd, $arc) {
@@ -3864,6 +3891,28 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
             Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; XIAOHU_UPSCALER_SCALE = '0.67'; __ARGS = '*--console series-x*' } }
         @{ Card = $n4070; Shown = $amd; Ram = 32600; What = 'the other card by its new name'; File = "XIAOHU_ADAPTER=$amd"; Env = @{ VICTORY_ADAPTER = $n4070 }; Want = "rays=off scrub=/1 leave_out=/$glass *"
             Start = @{ VICTORY_DLSS = ''; VICTORY_PC_FSR = '1' } }
+        # Frame generation saved in F1: 3x and 4x start as 2x where FSR makes it. With XIAOHU_FG_SAVED_X and the generator on
+        # automatic they come back as they were.
+        @{ Card = $amd; Ram = 32600; What = 'frame generation 3x, generator automatic, as in 3.6'; File = "VICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+        @{ Card = $n1660; Ram = 32600; What = 'frame generation 4x, generator automatic, as in 3.6'; File = 'VICTORY_MENU_FRAMEGEN=4'; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2' } }
+        @{ Card = $amd; Ram = 32600; What = 'frame generation 3x, generator automatic'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '3'; VICTORY_FSR_FRAMEGEN = '4'; VICTORY_PC_FSR = '1'; VICTORY_MENU_FRAMEGEN = '3'; VICTORY_MENU_FG_TYPE = 'auto' } }
+        @{ Card = $arc; Ram = 32600; What = 'frame generation 4x, no generator named'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=4"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '4'; VICTORY_FSR_FRAMEGEN = '1'; VICTORY_PC_FSR = '1'; VICTORY_MENU_FRAMEGEN = '4'; VICTORY_MENU_FG_TYPE = 'auto' } }
+        @{ Card = $amd; Ram = 32600; What = 'frame generation 3x, FSR by name'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=fsr"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+        @{ Card = $amd; Ram = 32600; What = 'frame generation 2x, generator automatic'; File = "VICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+        @{ Card = $arc; Ram = 32600; What = 'frame generation 3x, XIAOHU_FG_SAVED_X=0'; File = "VICTORY_MENU_FRAMEGEN=3`r`nXIAOHU_FG_SAVED_X=0"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+        @{ Card = $amd; Ram = 32600; Hz = 60; What = 'frame generation 3x, generator automatic, 60 Hz'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=3`r`nVICTORY_MENU_FG_TYPE=auto"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = ''; VICTORY_FRAMEGEN_X = '2'; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'fsr4' } }
+        @{ Card = $n1660; Ram = 32600; What = 'frame generation 4x, generator automatic'; File = "XIAOHU_FG_SAVED_X=1`r`nVICTORY_MENU_FRAMEGEN=4"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '4'; VICTORY_PC_FSR = '1'; VICTORY_MENU_FRAMEGEN = '4'; VICTORY_MENU_FG_TYPE = 'auto' } }
+        @{ Card = $n4070; Ram = 32600; What = 'frame generation 2x with DLSS'; File = "VICTORY_MENU_FRAMEGEN=2`r`nVICTORY_MENU_FG_TYPE=dlss"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; VICTORY_FSR_FRAMEGEN = ''; VICTORY_MENU_FRAMEGEN = '2'; VICTORY_MENU_FG_TYPE = 'dlss' } }
         @{ Card = $n4070; Ram = 32600; What = 'common shaders prepared, no list yet'; Choice = 'common'; NoList = $true; Want = '*'; Start = @{ XIAOHU_TWO_TIER = ''; XIAOHU_COMMON_PIPELINES = '' } }
         @{ Card = $n4070; Ram = 32600; What = 'all shaders asked for, no list yet'; Choice = 'all'; NoList = $true; Want = '*'; Start = @{ XIAOHU_TWO_TIER = '0' } }
     )
@@ -3876,7 +3925,7 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
     $run = { param([string]$Script, [hashtable]$With) $global:XiaohuNames.Seen = $null; & (Join-Path $box "scripts\$Script") @With *> $null; $global:XiaohuNames.Seen }
     try {
         foreach ($r in $rowsToRun) {
-            $global:XiaohuNames.Card = $r.Card; $global:XiaohuNames.Ram = $r.Ram
+            $global:XiaohuNames.Card = $r.Card; $global:XiaohuNames.Ram = $r.Ram; $global:XiaohuNames.Hz = $(if ($r.Hz) { $r.Hz } else { 144 })
             $dir = if ($r.Dir) { $r.Dir } else { $usual }
             foreach ($d in $local, $moved, $cache) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
             New-Item -ItemType Directory -Force $iniDir, (Join-Path $local 'Temp'), $dir | Out-Null
@@ -4355,6 +4404,22 @@ function Invoke-SelfTestHeadless {
         $intelFgTypeIds = @($modelIntel.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
         $intelFgTypeDefLabel = ($modelIntel.ItemsById['frame_generator'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
         & $check ((-not $modelIntel.ItemsById.ContainsKey('reflex')) -and (-not $modelIntel.ItemsById.ContainsKey('antilag2')) -and (-not $modelIntel.ItemsById.ContainsKey('mfg_unlocker')) -and ($intelUpIds -notcontains 'dlss') -and ($intelUpIds -contains 'fsr') -and ($intelUpIds -contains 'xess') -and ($intelUpDefLabel -eq 'Default (XeSS / FSR)') -and ($intelFgTypeIds -notcontains 'dlss') -and ($intelFgTypeIds -contains 'fsr') -and ($intelFgTypeIds -contains 'mvfg') -and ($intelFgTypeDefLabel -eq 'Default (FSR)') -and ($intelFgIds -notcontains '4x') -and ($intelFgIds -contains '2x')) 'Intel Arc F1 model hides NVIDIA Reflex, DLSS upscaler/frame_generator, 4x FG, MFG unlocker, and AMD Anti-Lag 2 while keeping XeSS/FSR and 2x'
+        # With XIAOHU_FG_SAVED_X a 3x or 4x saved in F1 is shown as what it is on every card, not as the choice the row happened to stand at.
+        $fgSavedSp = Join-Path (New-Item -ItemType Directory -Force (Join-Path $tmp 'saved-4x')).FullName 'victory-settings.txt'
+        $fgSavedEntries = Read-SettingsFile $fgSavedSp
+        Apply-F1SettingToEntries $model0.ItemsById['frame_generation'].Spec '4x' $fgSavedEntries $model0.Header
+        [void](Set-SettingEntry $fgSavedEntries 'XIAOHU_FG_SAVED_X' '1')
+        $fgSavedBad = @(foreach ($gpu in @('Intel(R) Arc(TM) B580 Graphics', 'AMD Radeon RX 7800 XT', 'NVIDIA GeForce GTX 1660 Ti', 'NVIDIA GeForce RTX 4070')) {
+                $row = (New-F1SettingsModel $schema $fgSavedEntries $locEn @{} $gpu).ItemsById['frame_generation']
+                if ($row.CurrentId -ne '4x' -or @($row.Choices | ForEach-Object { $_.Id }) -notcontains $row.CurrentId) { $gpu }
+            })
+        & $check ($fgSavedBad.Count -eq 0) "a saved 4x is among the choices of every card ($($fgSavedBad -join ', '))"
+        $modelAmd = New-F1SettingsModel $schema $entries0 $locEn @{} 'AMD Radeon RX 7800 XT'
+        $amdUpIds = @($modelAmd.ItemsById['upscaler'].Choices | ForEach-Object { $_.Id })
+        $amdUpDefLabel = ($modelAmd.ItemsById['upscaler'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
+        $amdFgTypeIds = @($modelAmd.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
+        $amdHid = @('reflex', 'dlss_preset', 'mfg_unlocker' | Where-Object { $modelAmd.ItemsById.ContainsKey($_) }).Count -eq 0
+        & $check ($amdHid -and $modelAmd.ItemsById.ContainsKey('antilag2') -and ($amdUpIds -notcontains 'dlss') -and ($amdUpIds -contains 'fsr') -and ($amdUpDefLabel -eq 'Default (FSR)') -and ($amdFgTypeIds -notcontains 'dlss') -and ($amdFgTypeIds -contains 'fsr') -and ($amdFgTypeIds -contains 'mvfg')) 'AMD F1 model hides NVIDIA Reflex, DLSS and the MFG unlocker, and keeps Radeon Anti-Lag 2'
         $modelGtx = New-F1SettingsModel $schema $entries0 $locEn @{} 'NVIDIA GeForce GTX 1660 Ti'
         $gtxUpIds = @($modelGtx.ItemsById['upscaler'].Choices | ForEach-Object { $_.Id })
         $gtxFgIds = @($modelGtx.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
@@ -4520,6 +4585,7 @@ function Invoke-SelfTestHeadless {
                 @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'),
                 @('fg_by_load', 'XIAOHU_FG_AUTO', 'VICTORY_FG_AUTO', 'off', 'on', $false, '2x or 3x by load'),
                 @('adaptive_frame', 'XIAOHU_BRAIN', 'VICTORY_BRAIN', 'off', 'on', $false, 'Quicker controls (experimental)'),
+                @('skip_hidden', 'XIAOHU_SKIP_HIDDEN', 'VICTORY_SKIP_HIDDEN', 'off', 'on', $false, 'Skip what you can''t see (experimental)'),
                 @('steady_fps', 'XIAOHU_LOAD_GOVERNOR', 'VICTORY_LOAD_GOVERNOR', 'off', 'on', $true, 'Steady frame rate'),
                 @('fast_detail', 'XIAOHU_FAST_DETAIL', 'VICTORY_FAST_DETAIL', 'off', 'on', $false, 'Less detail while driving fast'),
                 @('road_ahead', 'XIAOHU_ROAD_AHEAD', 'VICTORY_ROAD_AHEAD', 'off', 'on', $true, 'Load ahead while driving'),
@@ -4712,6 +4778,13 @@ function Invoke-SelfTestHeadless {
         & $check (($mFg6.ItemsById['frame_generation'].Hint -match '6 GB card') -and (-not $mFg12.ItemsById['frame_generation'].Hint)) 'F1 model surfaces 6 GB frame-generation hint on 6 GB card only'
         & $check ((-not (Test-Card6ProfileSwitch '0')) -and (-not (Test-Card6ProfileSwitch 'off')) -and (Test-Card6ProfileSwitch '1') -and (Test-Card6ProfileSwitch 'on')) 'Test-Card6ProfileSwitch parses opt-in values and defaults off'
         & $check ((Get-RecommendedNvidiaShaderHeapMB 6144) -eq 1024 -and (Get-RecommendedNvidiaShaderHeapMB 8192) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 12288) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 0) -eq 2048) 'Get-RecommendedNvidiaShaderHeapMB selects 1024 MiB for 6 GB cards and 2048 MiB for 8 GB+ / unknown'
+        $shCard = { param($n, $mb) [pscustomobject]@{ Name = $n; DedicatedMB = [int64]$mb } }
+        & $check ((Resolve-NvidiaShaderHeapMB $false 2048 (& $shCard 'NVIDIA GeForce RTX 3050 6GB Laptop GPU' 6144) $false) -eq 1024 -and
+            (Resolve-NvidiaShaderHeapMB $false 2048 (& $shCard 'NVIDIA GeForce RTX 4060' 8188) $false) -eq 2048 -and
+            (Resolve-NvidiaShaderHeapMB $true 2048 (& $shCard 'NVIDIA GeForce RTX 3050 6GB Laptop GPU' 6144) $false) -eq 2048 -and
+            (Resolve-NvidiaShaderHeapMB $false 2048 (& $shCard 'NVIDIA GeForce RTX 4070' 6144) $true) -eq 2048 -and
+            (Resolve-NvidiaShaderHeapMB $false 2048 (& $shCard 'AMD Radeon RX 6500 XT' 4096) $false) -eq 2048 -and
+            (Resolve-NvidiaShaderHeapMB $false 2048 $null $false) -eq 2048) 'Fix-NVIDIA-ShaderHeap.cmd started by hand sets 1024 MiB on a 6 GB card, or the size named'
         $adv6Off = Get-VramCardAdvice 6144 $true '(auto)' $false
         $adv6On = Get-VramCardAdvice 6144 $true '(auto)' $true
         $adv4 = Get-VramCardAdvice 4096 $true '(auto)' $false
@@ -4918,9 +4991,18 @@ function Invoke-SelfTestHeadless {
 
         # 8. Play commands, render scale persistence, paste validation, stray merge, reset backup, game_dir.txt.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'
+        $autoNine = Get-AutoProfileMode 32768 'AMD Radeon RX 9070 XT' 16304 8
+        & $check ($autoNine -eq '9' -and (Get-RecommendedWhy $autoNine '32 GB') -like 'This card has 16 GB*' -and (Get-RecommendedWhy '16' '15.9 GB') -like 'Windows sees 15.9 GB of RAM.*' -and (Get-RecommendedWhy '3' '32 GB') -like 'Mode 3 *') "the reason for a mode fits the card: $(Get-RecommendedWhy $autoNine '32 GB')"
         & $check ((Get-RecommendedMode 16282) -eq '16' -and (Get-RecommendedMode 20479) -eq '16' -and (Get-RecommendedMode 20480) -eq '3' -and (Get-RecommendedMode 0) -eq '3') 'physical RAM below 20 GiB recommends the 16 GB mode independently of commit'
         & $check ((Get-AutoProfileMode 32768 'GeForce GTX 1660 Ti' 0 8) -eq '7' -and (Get-AutoProfileMode 32768 'Radeon' 8192 8) -eq '7') 'GTX 16 and small dedicated memory recommend the low-spec profile'
         & $check ((Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 6) -eq '3' -and (Get-AutoProfileMode 32768 'GeForce RTX 4090' 24576 8) -eq '9' -and (Get-AutoProfileMode 16384 'GeForce RTX 4090' 24576 8) -eq '16') 'Series X 1080p recommendation respects physical core count and the RAM profile'
+        & $check ((Get-AutoProfileMode 32768 'AMD Radeon RX 9060 XT' 16191 8) -eq '9' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 9070' 16191 8) -eq '9' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 9060 XT' 8151 8) -eq '7' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 9070' 16191 6) -eq '3' -and (Get-AutoProfileMode 32768 'AMD Radeon RX 6700 XT' 12226 8) -eq '3') 'RX 9060 and 9070 with 16 GB recommend Series X 1080p as RTX cards do'
+        $fsrYes = 'AMD Radeon RX 6600', 'AMD Radeon RX 6700 XT', 'AMD Radeon RX 7800 XT', 'AMD Radeon RX 7900 GRE', 'AMD Radeon RX 9060 XT', 'AMD Radeon RX 9070', 'AMD Radeon RX 6600M', 'AMD Radeon RX 6700S', 'AMD Radeon RX 6850M XT', 'AMD Radeon RX 7600M XT', 'AMD Radeon RX 7700S', 'AMD Radeon(TM) RX 6600S', 'AMD Radeon RX 9070M XT', 'AMD Radeon PRO W6600', 'AMD Radeon PRO W7800', 'AMD Radeon AI PRO R9700', 'AMD Radeon(TM) 680M', 'AMD Radeon 660M', 'AMD Radeon 780M Graphics', 'AMD Radeon(TM) 890M Graphics', 'AMD Radeon(TM) 8060S Graphics'
+        $fsrNo = 'AMD Radeon RX 5700 XT', 'AMD Radeon RX 580', 'AMD Radeon RX Vega', 'AMD Radeon(TM) Graphics', 'AMD Radeon Pro W5700', 'AMD FirePro W7000', 'AMD FirePro W7170M', 'AMD Radeon R9 390', 'AMD Radeon HD 7660D', 'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce GTX 660M', 'NVIDIA RTX PRO 6000', 'Intel(R) Arc(TM) B580 Graphics', ''
+        $fsrWrong = @($fsrYes | Where-Object { -not (Test-AmdFsr4Card $_) }) + @($fsrNo | Where-Object { Test-AmdFsr4Card $_ })
+        & $check ($fsrWrong.Count -eq 0) "AMD cards from RX 6000 on are known by every name Windows gives them ($($fsrWrong -join '; '))"
+        $rdna4 = @($fsrYes | Where-Object { Test-AmdRdna4Card $_ }) -join '|'
+        & $check ($rdna4 -eq 'AMD Radeon RX 9060 XT|AMD Radeon RX 9070|AMD Radeon RX 9070M XT|AMD Radeon AI PRO R9700') "FSR 4 frame generation is said of RX 9000 alone ($rdna4)"
         & $check ((Get-SimulatedVramMB '6144') -eq 6144 -and (Get-SimulatedVramMB 'off') -eq 0 -and (Get-SimulatedVramMB '512') -eq 0 -and (Get-EffectiveCardMB 12288 6144) -eq 6144 -and (Get-EffectiveCardMB 6144 12288) -eq 6144 -and (Get-AutoProfileMode 32768 'NVIDIA GeForce RTX 4070' (Get-EffectiveCardMB 12288 (Get-SimulatedVramMB '6144')) 8) -eq '7') 'simulated VRAM cap lowers launcher card size and switches auto-profile to low-spec mode'
         & $check ((-not (Test-SavedModeChoice @{mode='3'})) -and (Test-SavedModeChoice @{mode='3'; mode_chosen='1'}) -and (Test-SavedModeChoice @{mode='2'})) 'a shipped mode=3 permits hardware selection and explicit choices persist'
         $modeDir = Join-Path $tmp 'mode-choice'
@@ -5249,6 +5331,55 @@ function Invoke-SelfTestHeadless {
                     (& $barRun 12010 $false $false) -eq '1536/4/2' -and (& $barRun 16376 $false $false) -eq '2048/4/2' -and (& $barRun 0 $false $false) -eq '512/4/2' -and
                     (& $barRun 16376 $false $true) -eq '0/4/2'
 
+                # --card-budget of the small cards: frame generation's room comes off once, in victory.exe, on cards of 6 to
+                # 8.5 GB; every other card, built-in graphics, and the switch off, as in 3.6.
+                $cbNames = 'XIAOHU_FG_ROOM_ONCE', 'VICTORY_FG_ROOM_ONCE'
+                $cbOld = @{}; foreach ($k in $cbNames) { $cbOld[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $null) }
+                try {
+                    $cbRow = { param([int64]$CardMB, [bool]$Once) (@('', 'dlss', 'fsr') | ForEach-Object { Get-SmallCardBudgetMB $CardMB $_ $Once }) -join '/' }
+                    $budgetBad = @(
+                        @('8 GB', '7132/7132/7132', (& $cbRow 8151 $true)),
+                        @('6 GB', '5376/5376/5376', (& $cbRow 6144 $true)),
+                        @('8 GB, as before', '7132/6620/7004', (& $cbRow 8151 $false)),
+                        @('6 GB, as before', '5376/4864/5400', (& $cbRow 6144 $false)),
+                        @('4 GB', (& $cbRow 4096 $false), (& $cbRow 4096 $true)),
+                        @('9 GB', (& $cbRow 9216 $false), (& $cbRow 9216 $true)),
+                        @('unset', 'True', (Test-FgRoomOnce @{} $false)),
+                        @('built-in graphics', 'False', (Test-FgRoomOnce @{} $true)),
+                        @('off in the settings', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = ' "Off" ' } $false)),
+                        @('its older name', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = ''; VICTORY_FG_ROOM_ONCE = '0' } $false)),
+                        @('built-in graphics, asked for', 'False', (Test-FgRoomOnce @{ XIAOHU_FG_ROOM_ONCE = '1' } $true))
+                    ) | Where-Object { "$($_[1])" -cne "$($_[2])" } | ForEach-Object { "$($_[0]): '$($_[2])' instead of '$($_[1])'" }
+                    $env:XIAOHU_FG_ROOM_ONCE = 'no'
+                    if (Test-FgRoomOnce @{} $false) { $budgetBad = @($budgetBad) + 'the environment is not read' }
+                } finally { foreach ($k in $cbNames) { [Environment]::SetEnvironmentVariable($k, $cbOld[$k]) } }
+
+                # A saved count as the PC starts with it. The same rows as the test in apps\xiaohu\src\saved_framegen.rs, but for
+                # the last ones: count, generator, FSR's path (no DLSS), MB, Hz; what comes out.
+                $timesRows = @(
+                    @(3, 'auto', $true, 16128, 144, '3/True/'), @(4, 'auto', $true, 8176, 119, '4/True/'), @(4, 'auto', $true, 6144, 144, '4/True/'),
+                    @(4, 'auto', $true, 16128, 100, '3/True/screen'), @(3, 'auto', $true, 16128, 75, '2/False/screen'), @(3, 'auto', $true, 16128, 60, '2/False/screen'),
+                    @(3, 'auto', $true, 16128, 0, '2/False/screen'), @(4, 'auto', $true, 4096, 144, '2/False/memory'), @(4, 'auto', $true, 0, 144, '4/True/'),
+                    @(2, 'auto', $true, 4096, 60, '2/False/'), @(4, 'mvfg', $true, 8176, 60, '4/False/'), @(4, 'mvfg', $false, 8151, 60, '4/False/'),
+                    @(3, 'mvfg', $true, 4096, 144, '2/False/memory'), @(3, 'fsr', $true, 16128, 144, '2/False/fsr'), @(4, 'dlss', $true, 16128, 144, '2/False/fsr'),
+                    @(3, 'auto', $false, 8151, 144, '2/False/memory'), @(3, 'dlss', $false, 8151, 144, '2/False/memory'),
+                    @(4, 'auto', $false, 12282, 60, '4/False/'), @(4, 'dlss', $false, 12282, 60, '4/False/'),
+                    @(0, 'auto', $true, 16128, 60, '0/False/'), @(3, 'dlss', $false, 8151, 144, '3/False/', $true), @(4, 'auto', $true, 4096, 144, '4/True/', $true),
+                    @(3, 'auto', $true, 16128, 144, '2/False/fsr', $false, $false), @(4, 'mvfg', $true, 8176, 144, '2/False/memory', $false, $false), @(4, 'mvfg', $false, 12282, 60, '4/False/', $false, $false)
+                )
+                $timesBad = @(foreach ($r in $timesRows) {
+                    $rowHz = $r[4]
+                    $fx = Resolve-FrameGenTimes $r[0] $r[1] $r[2] $r[3] ([bool]$r[6]) { $rowHz } $(if ($r.Count -gt 7) { $r[7] } else { $true })
+                    $got = "$($fx.Times)/$($fx.ByMvfg)/$($fx.Why)"
+                    if ($got -cne $r[5]) { "$($r[0])x $($r[1]), $(if ($r[2]) { 'no DLSS' } else { 'DLSS' }), $($r[3]) MB, $($r[4]) Hz: expected $($r[5]), got $got" }
+                })
+                $savedXBad = $timesBad + @(@(
+                    @('switch, unset', 'False', "$(Test-FgSavedX @{} @{})"),
+                    @('switch, on in the settings', 'True', "$(Test-FgSavedX @{ XIAOHU_FG_SAVED_X = ' "On" ' } @{})"),
+                    @('switch, its older name', 'True', "$(Test-FgSavedX @{ XIAOHU_FG_SAVED_X = ''; VICTORY_FG_SAVED_X = '1' } $null)"),
+                    @('switch, the settings over -More', 'False', "$(Test-FgSavedX @{ XIAOHU_FG_SAVED_X = '0' } @{ XIAOHU_FG_SAVED_X = '1' })")
+                ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" })
+
                 # What victory.exe writes is UTF-8, whatever code page the console has; that comes back afterwards.
                 $u8File = Join-Path $tmp 'pf-utf8-output.txt'
                 $u8Text = -join [char[]](0x041F, 0x0430, 0x043C, 0x044F, 0x0442, 0x044C, 0x20, 0x4E2D, 0x20, 0xFC)
@@ -5342,7 +5473,7 @@ function Invoke-SelfTestHeadless {
                     @('-More', '2', "$(Get-ChosenFrameGen $null @{} @{ VICTORY_FRAME_GENERATION = '2x' } $false)")
                 ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" }
 
-                @{ FloorBad = @($floorBad); ChosenBad = @($chosenBad); MemOk = $memOk; FgNamedOk = $fgNamedOk; XessNoteOk = $xessNoteOk; AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; WorkersBad = @($workersBad); FillOk = $fillOk; Utf8OutOk = $utf8OutOk; UpscalerBad = @($upscalerBad) }
+                @{ SavedXBad = @($savedXBad); FloorBad = @($floorBad); ChosenBad = @($chosenBad); MemOk = $memOk; BudgetBad = @($budgetBad); FgNamedOk = $fgNamedOk; XessNoteOk = $xessNoteOk; AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; WorkersBad = @($workersBad); FillOk = $fillOk; Utf8OutOk = $utf8OutOk; UpscalerBad = @($upscalerBad) }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
@@ -5354,6 +5485,8 @@ function Invoke-SelfTestHeadless {
             & $check ($pfTestRes.WorkersBad.Count -eq 0) "a worker count the player names wins over the launcher's, under each of its names$(if ($pfTestRes.WorkersBad.Count) { ': ' + ($pfTestRes.WorkersBad -join '; ') })"
             & $check ($pfTestRes.FgNamedOk) 'play-foxhound.ps1 Read-NamedFrameGen reads the frame generation a player names in the environment'
             & $check ($pfTestRes.MemOk) 'play-foxhound.ps1 memory profiles (6, 8, 10, 12, 16 GB cards, 16 GB of RAM) set only what the game reads'
+            & $check ($pfTestRes.BudgetBad.Count -eq 0) "the card budget of small cards leaves frame generation's room to the game$(if ($pfTestRes.BudgetBad.Count) { ': ' + ($pfTestRes.BudgetBad -join '; ') })"
+            & $check (@($pfTestRes.SavedXBad).Count -eq 0) "with XIAOHU_FG_SAVED_X a saved 3x or 4x stays where MVFG makes it, and FSR and small cards with DLSS are held to 2x$(if (@($pfTestRes.SavedXBad).Count) { ': ' + (@($pfTestRes.SavedXBad) -join '; ') })"
             & $check ($pfTestRes.FillOk) 'first-start values are named in XIAOHU_START_FILLED, and one the player set stays'
             & $check ($pfTestRes.AmdLeaveOk) 'play-foxhound.ps1 Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into XIAOHU_LEAVE_OUT when set and honors XIAOHU_AMD_GLASS_PREPASS=1'
             & $check (@($pfTestRes.UpscalerBad).Count -eq 0) "play-foxhound.ps1 Resolve-UpscalerSettings: Default keeps PC FSR, XeSS sticks, Off and hand-set XIAOHU_UPSCALER untouched $(@($pfTestRes.UpscalerBad) -join '; ')"
@@ -9956,13 +10089,7 @@ function Show-Readings($r, $err) {
     elseif ($r.IsIntel) {
         if ($r.HasXess) { 'Mode 3: Series S 1080p + Intel XeSS + frame gen (Recommended)' } else { 'Mode 3: Series S 1080p + AMD FSR 3.1 + frame gen (Recommended)' }
     } else { 'Mode 3: Series S 1080p + frame gen (Recommended)' }
-    $why = @(if ($script:Recommended -eq '16') {
-        "Windows sees $(Format-GB $r.RamMB) of RAM. The 16 GB profile uses Series S, turns off frame generation and lowers memory caps."
-    } elseif ($script:Recommended -eq '7') {
-        'The low-spec profile reduces texture memory use.'
-    } elseif ($script:Recommended -eq '9') {
-        'This RTX card has 16 GB class VRAM and the CPU has more than six physical cores.'
-    } else { 'Mode 3 uses Series S 1080p with frame generation. Mode 1 offers Series X 1440p.' })
+    $why = @(Get-RecommendedWhy $script:Recommended (Format-GB $r.RamMB))
     if ($r.CardMB -gt 0 -and $r.CardMB -lt $card6Limit) {
         $why += "This 6 GB card has $(Format-GB $r.CardMB) of VRAM: turn ray tracing off first, turn frame generation off, use Series S 1080p with Performance scale, step Texture Detail down 1 level if VRAM fills, and keep stream budget at 2500 MB. Use the opt-in 6 GB VRAM profile button on This PC or Settings."
     } elseif ($script:Recommended -ne '7' -and $r.CardMB -gt 0 -and $r.CardMB -lt $limit) {

@@ -337,12 +337,24 @@ impl Made {
         Ok(())
     }
 
-    /// Makes the pass with the pipeline of one mode, on a thread that records
-    /// nothing. Whether both are there; nothing is made on a device that is lost.
+    /// Makes the pass with the pipeline of one mode. Whether both are there;
+    /// nothing is made on a device that is lost.
     fn make_beside(&self, device: &ID3D12Device, hdr: bool) -> bool {
         let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
         crate::device::host_device_removed_reason(device).is_none()
             && self.pass(device).and_then(|pass| pass.pipeline(device, hdr)).is_some()
+    }
+
+    /// The pass and the pipeline of one mode for a list, whose thread makes what is
+    /// missing: after whoever is at it already, so nothing is compiled twice and
+    /// nothing is made on a device that is lost by then. No lock where both are there.
+    fn ready(&self, device: &ID3D12Device, hdr: bool) -> Option<(&Pass, &ID3D12PipelineState)> {
+        if !self.there(hdr) && !self.make_beside(device, hdr) {
+            return None;
+        }
+        let pass = self.pass.get()?.as_ref()?;
+        let pipeline = pass.pipelines[usize::from(hdr)].get()?.as_ref()?;
+        Some((pass, pipeline))
     }
 
     fn pass(&self, device: &ID3D12Device) -> Option<&Pass> {
@@ -723,8 +735,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     if !may_record(&host.device, hdr) {
         return;
     }
-    let Some(pass) = PASS.pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    let Some((pass, pipeline)) = PASS.ready(&host.device, hdr) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
     let Some(copy) = pass.copy(&host.device, &desc, hdr, false) else { return };
@@ -889,7 +900,12 @@ mod tests {
                 let (shared, made, together) = (&shared, &made, &together);
                 threads.spawn(move || {
                     together.wait();
-                    assert!(made.make_beside(shared.device(), hdr), "hdr {hdr}");
+                    // (As the game's own thread does with `XIAOHU_PASSES_ASIDE=0`, and as the one beside it does.)
+                    if hdr {
+                        assert!(made.ready(shared.device(), hdr).is_some());
+                    } else {
+                        assert!(made.make_beside(shared.device(), hdr));
+                    }
                 });
             }
         });
@@ -904,6 +920,7 @@ mod tests {
         let made = Made::new();
         for hdr in [false, true] {
             assert!(!made.make_beside(&lost, hdr));
+            assert!(made.ready(&lost, hdr).is_none());
         }
         assert!(made.prewarm(&lost).is_err());
         assert!(made.pass.get().is_none(), "nor given up: the run ends with the device");

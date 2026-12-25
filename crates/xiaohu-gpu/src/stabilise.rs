@@ -589,16 +589,21 @@ fn textures(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Optio
 }
 
 /// Frames with no pass after which the textures are let go
-/// ([`reclaim_idle`]): about four seconds at 60 frames a second.
+/// ([`reclaim_idle`]): about four seconds at 60 frames a second. A loading
+/// screen begins as many in 0.2 s, so the clock is asked as well
+/// (`crate::over_loads`).
 const IDLE_FRAMES: u64 = 240;
-/// The frame of the last pass that took the textures (0: none yet).
+/// The frame of the last pass that took the textures (0: none yet), and when
+/// it was (`crate::host::coarse_ms`).
 static LAST_PASS: AtomicU64 = AtomicU64::new(0);
+static LAST_PASS_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the textures are let go: another upscaler answers the title, or
 /// no pass took them for [`IDLE_FRAMES`] (ray reconstruction runs, neither
-/// part runs at the frames, or DLSS dispatches no more).
-fn should_reclaim_idle(upscaler: u32, last_pass: u64, now: u64) -> bool {
-    upscaler != crate::dlss::DLSS || now.saturating_sub(last_pass) > IDLE_FRAMES
+/// part runs at the frames, or DLSS dispatches no more) nor for `rest_ms`
+/// (`idle_ms`: how long none did).
+fn should_reclaim_idle(upscaler: u32, last_pass: u64, now: u64, idle_ms: u64, rest_ms: u64) -> bool {
+    upscaler != crate::dlss::DLSS || (now.saturating_sub(last_pass) > IDLE_FRAMES && idle_ms >= rest_ms)
 }
 
 /// Lets the textures go where [`should_reclaim_idle`] says so (the host's
@@ -610,7 +615,11 @@ pub(crate) fn reclaim_idle() {
     if !USED.load(Relaxed) {
         return;
     }
-    if !should_reclaim_idle(crate::dlss::upscaler(), LAST_PASS.load(Relaxed), crate::frame::current()) {
+    // (Switched off: nothing takes them again soon.)
+    let rest_ms = if mode() == Mode::Off { 0 } else { crate::over_loads::rest_ms() };
+    let idle_ms = crate::host::coarse_ms().saturating_sub(LAST_PASS_MS.load(Relaxed));
+    let (last, now) = (LAST_PASS.load(Relaxed), crate::frame::current());
+    if !should_reclaim_idle(crate::dlss::upscaler(), last, now, idle_ms, rest_ms) {
         return;
     }
     let Ok(mut history) = HISTORY.try_lock() else { return };
@@ -743,6 +752,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
     }
     let Some((textures, made)) = textures(device, size, desc.Format) else { return };
     LAST_PASS.store(crate::frame::current(), Relaxed);
+    LAST_PASS_MS.store(crate::host::coarse_ms(), Relaxed);
     let Some((slot, token)) = acquire_slot(&pass.ring) else {
         // The history is not written this frame: the next pass restarts it.
         #[cfg(feature = "diagnostics")]
@@ -978,12 +988,15 @@ pub(crate) mod tests {
     #[test]
     fn the_textures_go_when_no_pass_took_them_for_a_while() {
         let dlss = crate::dlss::DLSS;
-        assert!(!should_reclaim_idle(dlss, 1000, 1000), "a pass this frame");
-        assert!(!should_reclaim_idle(dlss, 1000, 1000 + IDLE_FRAMES), "a lone frame or a few without a pass");
-        assert!(should_reclaim_idle(dlss, 1000, 1001 + IDLE_FRAMES), "ray reconstruction, or nothing to do, for a while");
-        assert!(should_reclaim_idle(crate::dlss::FSR, 1000, 1000), "another upscaler");
-        assert!(should_reclaim_idle(0, 1000, 1000), "the title's own upscaler");
-        assert!(!should_reclaim_idle(dlss, 1000, 5), "no wrap");
+        assert!(!should_reclaim_idle(dlss, 1000, 1000, 9999, 0), "a pass this frame");
+        assert!(!should_reclaim_idle(dlss, 1000, 1000 + IDLE_FRAMES, 9999, 0), "a lone frame or a few without a pass");
+        assert!(should_reclaim_idle(dlss, 1000, 1001 + IDLE_FRAMES, 0, 0), "ray reconstruction, or nothing to do, for a while");
+        assert!(should_reclaim_idle(crate::dlss::FSR, 1000, 1000, 0, 30_000), "another upscaler");
+        assert!(should_reclaim_idle(0, 1000, 1000, 0, 30_000), "the title's own upscaler");
+        assert!(!should_reclaim_idle(dlss, 1000, 5, 9999, 0), "no wrap");
+        // A loading screen of 2.1 s at 1,400 frames a second keeps them.
+        assert!(!should_reclaim_idle(dlss, 1000, 3940, 2_100, 30_000));
+        assert!(should_reclaim_idle(dlss, 1000, 4600, 60_000, 30_000));
     }
 
     #[test]

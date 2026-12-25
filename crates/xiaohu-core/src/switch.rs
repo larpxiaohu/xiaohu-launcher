@@ -178,10 +178,7 @@ pub fn asked_either_in(
 
 /// True only for an explicit affirmative switch word. Invalid input is never logged.
 pub fn explicit_on(value: Option<&OsStr>) -> bool {
-    value.and_then(OsStr::to_str).is_some_and(|raw| {
-        let word = raw.trim();
-        ["1", "on", "true", "yes"].iter().any(|v| word.eq_ignore_ascii_case(v))
-    })
+    value.and_then(OsStr::to_str).is_some_and(|raw| on_off(unquoted_once(raw)) == Some(true))
 }
 
 /// Read a numeric switch from a value already read; `name` is only for the warning.
@@ -605,6 +602,18 @@ mod tests {
                 !super::default_on_value("XIAOHU_TEST", Some(OsStr::new(v))),
                 "{v:?} should be off"
             );
+        }
+    }
+
+    #[test]
+    fn explicit_on_takes_the_on_words_alone_quoted_or_not() {
+        let on = |v: &str| super::explicit_on(Some(OsStr::new(v)));
+        assert!(!super::explicit_on(None));
+        for v in ["1", " ON ", "true", "Yes", "\"1\"", " \"on\" "] {
+            assert!(on(v), "{v:?}");
+        }
+        for v in ["", "0", "off", "\"0\"", "\"\"", "2", "maybe", "\"1"] {
+            assert!(!on(v), "{v:?}");
         }
     }
 

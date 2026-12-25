@@ -1491,8 +1491,9 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
     TAKEN_NOW[0].fetch_add(1, Relaxed);
     TAKEN_NOW[1].fetch_add(len as u64, Relaxed);
-    OWNED.fast.publish(&owned);
+    // Before the ranges say so: who finds the buffer there asks with it.
     ANY_TAKEN.store(true, Release);
+    OWNED.fast.publish(&owned);
     true
 }
 
@@ -1527,9 +1528,10 @@ static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 
 /// How many times the title has reserved its alias pool: a reservation at
 /// addresses an earlier one had is another placement, with other pages
-/// under them.
+/// under them. Who reads the pool's ranges after this has those of this
+/// placement at least.
 pub(crate) fn pool_placements() -> u64 {
-    POOL_PLACEMENTS.load(Relaxed)
+    POOL_PLACEMENTS.load(Acquire)
 }
 
 /// The alias pool's reservation that holds `address`.
@@ -1753,6 +1755,42 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
     );
 }
 
+/// The alias pool's reservation is `[base, end)` now; whether that changes
+/// `owned`.
+fn place_pool(owned: &mut BTreeMap<usize, (usize, Owner)>, base: usize, end: usize, title_placed: bool) -> bool {
+    // One pool at a time: the title releases the whole pool before it reserves
+    // the next (a frame reset, a rebuild), so the ranges of an earlier one are
+    // free addresses by now.
+    let gone: Vec<(usize, usize)> =
+        owned.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
+    // But the same range again, and a part the title placed in it itself. Where
+    // we chose the address, a smaller pool at the start of the last one (the
+    // player lowered the resolution) is all there is of it.
+    let held = if title_placed {
+        gone.iter().any(|&(b, e)| b <= base && end <= e)
+    } else {
+        gone == [(base, end)]
+    };
+    if held {
+        return false;
+    }
+    for (b, e) in gone {
+        owned.remove(&b);
+        tracing::debug!(
+            base = format_args!("{b:#x}"),
+            len = format_args!("{:#x}", e - b),
+            "alias pool: a reservation of it was given back: the title reserved its next pool"
+        );
+    }
+    owned.insert(base, (end, Owner::Pool));
+    tracing::debug!(
+        base = format_args!("{base:#x}"),
+        len = format_args!("{:#x}", end - base),
+        "alias pool: its reservation (its memory is the GPU's)"
+    );
+    true
+}
+
 /// The owned ranges as they change with a reservation of `[base, base +
 /// len)`: added if it is the pool's, else, where we chose the address (not
 /// a part of a reservation the title placed itself), cut out of the pool's
@@ -1765,31 +1803,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     let mut owned = OWNED.write();
     let end = base.saturating_add(len);
     let mut changed = false;
-    if (kind, flags, protect) == POOL {
-        POOL_PLACEMENTS.fetch_add(1, Relaxed);
-        let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
-        if !held {
-            // One pool at a time: the title releases the whole pool before
-            // it reserves the next (a frame reset, a rebuild), so the
-            // ranges of an earlier one are free addresses by now.
-            let gone: Vec<(usize, usize)> =
-                owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
-            for (b, e) in gone {
-                owned.map.remove(&b);
-                tracing::debug!(
-                    base = format_args!("{b:#x}"),
-                    len = format_args!("{:#x}", e - b),
-                    "alias pool: a reservation of it was given back: the title reserved its next pool"
-                );
-            }
-            owned.map.insert(base, (end, Owner::Pool));
-            changed = true;
-            tracing::debug!(
-                base = format_args!("{base:#x}"),
-                len = format_args!("{len:#x}"),
-                "alias pool: its reservation (its memory is the GPU's)"
-            );
-        }
+    let pool = (kind, flags, protect) == POOL;
+    if pool {
+        changed = place_pool(&mut owned.map, base, end, title_placed);
     } else if owned.pool_count > 0 {
         let cut: Vec<(usize, usize)> =
             meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
@@ -1813,6 +1829,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if changed {
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
+    }
+    // After the ranges: who sees the new count finds them.
+    if pool {
+        POOL_PLACEMENTS.fetch_add(1, Release);
     }
 }
 
@@ -1894,7 +1914,6 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if len == 0 {
         return;
     }
-    RESERVED.fetch_add(1, Relaxed);
     own(base, len, kind, flags, protect, title_placed);
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
@@ -1915,6 +1934,9 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &table.regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &table.regions);
+    // Last: a thread that keeps what it read of these with the count, and asks
+    // again only when the count moves, must not keep the ones before.
+    RESERVED.fetch_add(1, Release);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -2146,9 +2168,10 @@ pub(crate) fn asked(from: usize, us: u64) {
 /// from [`with_flags`] is as old as.
 static RESERVED: AtomicU64 = AtomicU64::new(0);
 
-/// The count of reservations told so far.
+/// The count of reservations told so far. What is read of them after this has
+/// all of those counted.
 pub(crate) fn told() -> u64 {
-    RESERVED.load(Relaxed)
+    RESERVED.load(Acquire)
 }
 
 /// The reservations made with these XMem flags, as (base, bytes).
@@ -2179,6 +2202,12 @@ pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
         }
     }
     reached >= end
+}
+
+/// Whether the first or the last byte of `[at, end)` lies in the title's
+/// graphics heap: whether a write no longer than the heap's runs meets it.
+pub(crate) fn meets_graphics_heap(at: usize, end: usize) -> bool {
+    at < end && (in_graphics_heap(at, at + 1) || in_graphics_heap(end - 1, end))
 }
 
 /// The title's graphics heap as runs of addresses `[start, end)`, in
@@ -2603,6 +2632,69 @@ mod tests {
         let second = pool_placements();
         assert!(before < first && first < second, "{before} {first} {second}");
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
+
+    /// The player lowers the resolution: the title gives its pool back, which
+    /// nothing tells us, and the next, smaller one comes at the same address.
+    #[test]
+    fn a_smaller_pool_at_the_same_address_leaves_nothing_of_the_last_one() {
+        let (base, big, small) = (0x7110_0000_0000usize, 0x2000_0000usize, 0x1000_0000usize);
+        let mut table = BTreeMap::new();
+        let ranges = |t: &BTreeMap<usize, (usize, Owner)>| t.iter().map(|(&s, v)| (s, v.0)).collect::<Vec<_>>();
+        assert!(place_pool(&mut table, base, base + big, false));
+        assert!(!place_pool(&mut table, base, base + big, false), "the same again");
+        // A part of it the title splits off itself is still the pool's.
+        assert!(!place_pool(&mut table, base + small, base + big, true));
+        assert_eq!(ranges(&table), [(base, base + big)]);
+        assert!(place_pool(&mut table, base, base + small, false));
+        assert_eq!(ranges(&table), [(base, base + small)]);
+        // One inside the last, at another address, and a larger one.
+        assert!(place_pool(&mut table, base + 0x10_0000, base + small, false));
+        assert_eq!(ranges(&table), [(base + 0x10_0000, base + small)]);
+        assert!(place_pool(&mut table, base, base + big, false));
+        assert_eq!(ranges(&table), [(base, base + big)]);
+    }
+
+    /// A recording thread keeps the graphics heap's ranges with the count of
+    /// reservations it read before them, until that count moves.
+    #[test]
+    fn who_sees_a_reservation_counted_finds_it() {
+        let name = "who_sees_a_reservation_counted_finds_it";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], who_sees_a_reservation_counted_finds_it_body);
+    }
+
+    fn who_sees_a_reservation_counted_finds_it_body() {
+        const ROUNDS: usize = 200;
+        const LEN: usize = 1 << 16;
+        // One run of adjoining heaps, so that the fast copy holds it.
+        let base = 0x7120_0000_0000usize;
+        let done = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..ROUNDS {
+                    reserved(base + i * LEN, LEN, 0x2000, GRAPHICS_HEAP, 0x4, false);
+                    done.store(i + 1, Release);
+                }
+            });
+            let mut kept = (u64::MAX, Vec::new());
+            loop {
+                let finished = done.load(Acquire);
+                let now = told();
+                if now != kept.0 {
+                    kept = (now, graphics_heap());
+                }
+                if finished > 0 {
+                    let last = (base + (finished - 1) * LEN) as u64;
+                    assert!(
+                        kept.1.iter().any(|&(from, to)| from <= last && last < to),
+                        "{finished} heaps told, and the last is not among those kept"
+                    );
+                }
+                if finished == ROUNDS {
+                    break;
+                }
+            }
+        });
     }
 
     #[test]

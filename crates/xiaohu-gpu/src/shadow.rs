@@ -2907,6 +2907,16 @@ pub(crate) fn memory_line() {
     }
 }
 
+/// The memory lines' words for [`FIRST_WAITS`].
+fn first_waits_text([count, us, longest]: [u64; 3]) -> String {
+    format!(
+        "  first uses of buffers that waited for another buffer's upload with the table of buffers locked, \
+         since the last line: {count}, {:.1} ms in all, the longest {:.2} ms",
+        us as f64 / 1e3,
+        longest as f64 / 1e3,
+    )
+}
+
 fn emit_memory_line(with_memdiag: bool) {
     let windows = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2955,6 +2965,10 @@ fn emit_memory_line(with_memdiag: bool) {
         numbered[4],
         numbered[5] >> 20,
     );
+    let waits = FIRST_WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if waits[0] != 0 {
+        tracing::info!("{}", first_waits_text(waits));
+    }
     crate::longrun::line();
     crate::smallpack::line();
     crate::ngxmem::line();
@@ -3136,6 +3150,19 @@ impl Shadow {
         }
         let len = len.min(self.len - offset);
         list.defer_refresh(self, address as usize, len as usize, ask);
+    }
+
+    /// [`Shadow::refresh`] for a closed list that is about to run
+    /// (`HostList::refresh_rebound`). Such a hold ends with the list's next
+    /// submission, not with its reset, and the list's number stays: it is made
+    /// anew each time and never answered from [`REFRESH_CACHE`], which knows a
+    /// hold by that number.
+    pub(crate) fn refresh_for_run(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        if !self.owned {
+            self.refresh(list, address, len, ask);
+        } else if self.offset_in(address).is_some() {
+            self.owned_use(list, address, len, ask);
+        }
     }
 
     /// Whether this shadow is an uploaded buffer object with an open write lock.
@@ -3353,6 +3380,11 @@ impl Shadow {
     pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Shadow::pieces_at(buffer, gpu, start, len)
+    }
+
+    /// [`Shadow::pieces`] of a buffer whose address on the card is `gpu`.
+    pub(crate) fn pieces_at(buffer: ID3D12Resource, gpu: u64, start: u64, len: u64) -> Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
@@ -6176,10 +6208,10 @@ impl<V> PreparedMap<V> {
         }
     }
 
-    fn keys_where(&self, mut pred: impl FnMut(&V) -> bool) -> Vec<usize> {
+    fn list<T>(&self, mut of: impl FnMut(usize, &V) -> T) -> Vec<T> {
         match self {
-            Self::Std(m) => m.iter().filter_map(|(&k, v)| pred(v).then_some(k)).collect(),
-            Self::Fast(m) => m.iter().filter_map(|(&k, v)| pred(v).then_some(k)).collect(),
+            Self::Std(m) => m.iter().map(|(&k, v)| of(k, v)).collect(),
+            Self::Fast(m) => m.iter().map(|(&k, v)| of(k, v)).collect(),
         }
     }
 
@@ -6193,6 +6225,10 @@ impl<V> PreparedMap<V> {
 /// buffers until their first use in `lookup()`. Keeping them out of
 /// `Entry::shadow` guarantees exact first-use `FirstSend::Upload` semantics
 /// (title memory is still read at first bind/use, not at registration).
+///
+/// A copy holds the object it is of, so the owner here lives as long as its
+/// entry does: that it is still wanted is asked of the table ([`waits_for_copy`]),
+/// at the parking ([`park_prepared`]) and by the sweep ([`sweep_prepared`]).
 struct PreparedStore<O, S> {
     entries: PreparedMap<(std::sync::Weak<O>, S, u64)>,
     bytes: u64,
@@ -6250,20 +6286,64 @@ impl<O, S> PreparedStore<O, S> {
         Some(value)
     }
 
-    /// Evicts entries whose owner has dropped or no longer passes `keep`,
-    /// returning them so the caller can drop them unlocked.
-    fn sweep_dead(&mut self, mut keep: impl FnMut(&Arc<O>) -> bool) -> Vec<S> {
-        let dead = self.entries.keys_where(|(weak, _, _)| {
-            !weak.upgrade().is_some_and(|o| keep(&o))
-        });
-        let mut dropped = Vec::with_capacity(dead.len());
-        for k in dead {
-            if let Some((_, value, bytes)) = self.entries.remove(&k) {
-                self.bytes = self.bytes.saturating_sub(bytes);
-                dropped.push(value);
-            }
+    /// The entries' keys and owners.
+    fn parked(&self) -> Vec<(usize, std::sync::Weak<O>)> {
+        self.entries.list(|key, (weak, _, _)| (key, weak.clone()))
+    }
+
+    /// Removes the entry at `key` if it is still the one of `owner`, returning
+    /// it for unlocked drop.
+    fn forget(&mut self, key: usize, owner: &std::sync::Weak<O>) -> Option<S> {
+        if !self.entries.get(&key).is_some_and(|(weak, _, _)| weak.ptr_eq(owner)) {
+            return None;
         }
-        dropped
+        let (_, value, bytes) = self.entries.remove(&key)?;
+        self.bytes = self.bytes.saturating_sub(bytes);
+        Some(value)
+    }
+}
+
+/// Parks `copy` for `owner` until its first use; whether it stayed. `waits`:
+/// whether the owner still waits for a copy, asked once the copy is parked and
+/// with the store let go. A release takes the owner out of the table and then
+/// its copy out of the store ([`drop_prepared`]): one that `waits` does not see
+/// comes to the store after this, and one that it sees may have been there
+/// before, so the copy is taken back here.
+fn park_prepared<O, S>(
+    store: &Mutex<Option<PreparedStore<O, S>>>,
+    owner: &Arc<O>,
+    copy: S,
+    bytes: u64,
+    waits: impl FnOnce() -> bool,
+) -> bool {
+    let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
+    let key = Arc::as_ptr(owner) as usize;
+    let refused = lock()
+        .get_or_insert_with(|| PreparedStore::new(PREPARED_BUDGET_BYTES))
+        .insert(key, Arc::downgrade(owner), copy, bytes)
+        .err();
+    if refused.is_some() {
+        return false;
+    }
+    if waits() {
+        return true;
+    }
+    let gone = lock().as_mut().and_then(|store| store.remove(key, owner));
+    drop(gone);
+    false
+}
+
+/// Drops the parked copies whose owner no longer waits for one, with the store
+/// let go while `waits` is asked and while they are dropped.
+fn sweep_prepared<O, S>(store: &Mutex<Option<PreparedStore<O, S>>>, waits: impl Fn(&Arc<O>) -> bool) {
+    let lock = || store.lock().unwrap_or_else(|e| e.into_inner());
+    let parked = lock().as_ref().map(PreparedStore::parked).unwrap_or_default();
+    for (key, owner) in parked {
+        if owner.upgrade().is_some_and(|o| waits(&o)) {
+            continue;
+        }
+        let gone = lock().as_mut().and_then(|store| store.forget(key, &owner));
+        drop(gone);
     }
 }
 
@@ -6302,17 +6382,20 @@ fn drop_prepared(object: &Arc<crate::bufobj::Object>) {
     drop(dropped);
 }
 
-/// Drops any prepared `Shadow` whose `bufobj::Object` has been freed or left
-/// its uploaded class. Called periodically on the background allocation worker.
+/// Whether `object` is in its class and a title buffer of it still has no copy.
+fn waits_for_copy(object: &Arc<crate::bufobj::Object>) -> bool {
+    let start = object.start as u64;
+    object.in_class()
+        && buffers()
+            .range((start, 0)..=(start, usize::MAX))
+            .any(|(_, e)| e.shadow.is_none() && e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
+}
+
+/// Drops any prepared `Shadow` whose `bufobj::Object` was released, has its
+/// copy from elsewhere or left its uploaded class. Called periodically on the
+/// background allocation worker.
 pub(crate) fn sweep_dead_prepared() {
-    let dropped = {
-        let mut guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_mut() {
-            Some(store) => store.sweep_dead(|o| o.in_class()),
-            None => Vec::new(),
-        }
-    };
-    drop(dropped);
+    sweep_prepared(&PREPARED_UPLOADED, waits_for_copy);
 }
 
 /// Pre-allocates `Shadow::uploaded_copy` for a newly registered buffer object
@@ -6348,29 +6431,8 @@ pub(crate) fn prepare_uploaded_copy(key: (u64, usize), object: Arc<crate::bufobj
     let Some(copy) = Shadow::uploaded_copy(object.clone()) else {
         return false;
     };
-    let copy = Arc::new(copy);
-    // Re-check liveness before parking in `PREPARED_UPLOADED` so we don't retain
-    // a copy for an entry that was used or released while we allocated.
-    let still_needed = object.in_class() && {
-        let map = buffers();
-        map.get(&key).is_some_and(|e| {
-            e.shadow.is_none() && e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, &object))
-        })
-    };
-    if !still_needed {
-        drop(copy);
-        return false;
-    }
-    let rejected = {
-        let mut guard = PREPARED_UPLOADED.lock().unwrap_or_else(|e| e.into_inner());
-        let store = guard.get_or_insert_with(|| PreparedStore::new(PREPARED_BUDGET_BYTES));
-        store.insert(obj_key, Arc::downgrade(&object), copy, aligned).err()
-    };
-    if let Some(copy) = rejected {
-        drop(copy);
-        return false;
-    }
-    true
+    // The object may have been used or released while this was made.
+    park_prepared(&PREPARED_UPLOADED, &object, Arc::new(copy), aligned, || waits_for_copy(&object))
 }
 
 /// Exercise the same take and registration as a creation without title hooks.
@@ -6866,26 +6928,44 @@ fn owned_upload_fast() -> bool {
     })
 }
 
-/// `XIAOHU_OWNED_UPLOAD_SLOTS` (or `VICTORY_OWNED_UPLOAD_SLOTS`, default OFF):
-/// zero-allocation 64-slot unlocked copy table for `shadow::owned_upload`
-/// copies >= threshold (default 4 KiB when set to `1`, or explicit byte count
-/// >= 256). Releases `OWNED_SENDS` before the title-memory copy and completes
-/// with one atomic swap.
+/// Uploads of fewer bytes are copied with [`OWNED_SENDS`] held: 64 KiB take
+/// some microseconds.
+const UPLOAD_SLOT_LEAST: usize = 64 << 10;
+
+/// `XIAOHU_OWNED_UPLOAD_SLOTS` (or `VICTORY_OWNED_UPLOAD_SLOTS`, off by default):
+/// uploads of this many bytes or more read title memory with [`OWNED_SENDS`]
+/// let go, one of 64 slots ([`OWNED_IN_FLIGHT`]) standing for them meanwhile
+/// ([`owned_upload_held`]). `None`: all with the lock held.
+///
+/// Asked with neither that lock nor the table's held: the first ask reads the
+/// environment and writes to the log. It asks the other switches that are read
+/// under them, for the same reason.
 fn owned_upload_slots_threshold() -> Option<usize> {
     static THRESH: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *THRESH.get_or_init(|| {
-        let val = std::env::var("XIAOHU_OWNED_UPLOAD_SLOTS")
+        owned_upload_fast();
+        crate::perf_flags::vec_presize_fast();
+        let raw = std::env::var("XIAOHU_OWNED_UPLOAD_SLOTS")
             .or_else(|_| std::env::var("VICTORY_OWNED_UPLOAD_SLOTS"))
-            .ok()?;
-        let s = val.trim();
-        if s.is_empty() || s == "0" {
-            None
-        } else if s == "1" {
-            Some(4 * 1024)
-        } else {
-            s.parse::<usize>().ok().filter(|&n| n >= 256)
-        }
+            .ok();
+        let least = parse_upload_slots(raw.as_deref());
+        tracing::info!(
+            on = least.is_some(),
+            least_bytes = least.unwrap_or(0),
+            "buffer uploads: large ones are copied with their queue's lock let go (XIAOHU_OWNED_UPLOAD_SLOTS)"
+        );
+        least
     })
+}
+
+/// [`owned_upload_slots_threshold`]'s value: off where nothing or an off word is
+/// said, a number of bytes from 256 on as given, else [`UPLOAD_SLOT_LEAST`].
+pub(crate) fn parse_upload_slots(raw: Option<&str>) -> Option<usize> {
+    let word = raw.unwrap_or_default().trim().trim_matches('"').to_ascii_lowercase();
+    match word.as_str() {
+        "" | "0" | "off" | "false" | "no" => None,
+        number => Some(number.parse::<usize>().ok().filter(|&n| n >= 256).unwrap_or(UPLOAD_SLOT_LEAST)),
+    }
 }
 
 /// Drained owned-buffer uploads for one submission: arena upload buffers are
@@ -6980,13 +7060,14 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// `crate::safecopy::read`), and the counts' and checks' own locks. Its
 /// cost: the table's write lock, which every recording thread's
 /// find waits for, is held while this waits for an upload under way on
-/// another thread (a cut and a read of title memory), at a copy's first use
-/// only; this copy's own bytes are read with the table let go.
+/// another thread, at a copy's first use only: a cut, and the read of a small
+/// buffer (a large one is read with this lock let go, [`owned_upload_held`]).
+/// This copy's own bytes are read with the table let go.
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
 ) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::RawPiece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sends = sends_for_first_use();
     let piece = if owned_upload_fast() {
         sends.staging.cut_from_raw(len, made)?
     } else {
@@ -6997,10 +7078,31 @@ fn first_sends(
     Ok((sends, piece))
 }
 
+/// First uses that had to wait for [`OWNED_SENDS`] with the table's write lock
+/// held, since the last memory line: how many, their microseconds together,
+/// and those of the longest.
+static FIRST_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`OWNED_SENDS`] for a first use, its wait counted ([`FIRST_WAITS`]).
+fn sends_for_first_use() -> std::sync::MutexGuard<'static, Sends> {
+    match OWNED_SENDS.try_lock() {
+        Ok(sends) => return sends,
+        Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {}
+    }
+    let since = std::time::Instant::now();
+    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let us = since.elapsed().as_micros() as u64;
+    FIRST_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    FIRST_WAITS[1].fetch_add(us, Ordering::Relaxed);
+    FIRST_WAITS[2].fetch_max(us, Ordering::Relaxed);
+    sends
+}
+
 /// Acquires [`OWNED_SENDS`] under the table's write lock for a zero-only send
 /// when staging memory could not be allocated for a reused pooled copy.
 fn first_zero_sends() -> std::sync::MutexGuard<'static, Sends> {
-    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    let sends = sends_for_first_use();
     OWNED_WAITING.store(true, Ordering::Release);
     sends
 }
@@ -7010,13 +7112,15 @@ fn first_zero_sends() -> std::sync::MutexGuard<'static, Sends> {
 /// card ahead of the next submission's lists ([`owned_sends`];
 /// `Host::small_send`). The piece is cut, the bytes read and the upload
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
+/// bytes, whichever threads make them. A large one is queued before its bytes
+/// are read, with the lock let go ([`owned_upload_held`]): an upload of the
+/// same bytes waits here until they are. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)>) {
     let mut made: Option<crate::staging::Made> = None;
     let fast = owned_upload_fast();
+    let least = owned_upload_slots_threshold();
     let dirty_pack = shadow_dirty_pack();
-    let slots_thresh = owned_upload_slots_threshold();
     let from = shadow.start as usize;
     let to = from.saturating_add(shadow.len as usize);
     loop {
@@ -7082,64 +7186,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                     drop(made);
                     return;
                 }
-                if let Some(min_bytes) = slots_thresh
-                    && !cfg!(feature = "diagnostics")
-                    && shadow.readback.is_none()
-                    && shadow.len >= min_bytes as u64
-                    && from < to
-                    && let Some(_slot_guard) = OWNED_IN_FLIGHT.claim_guard(&mut sends.active_slots, from, to)
-                {
-                    let copy_len = shadow.len;
-                    let (zero_at, zero_len) = if matches!(why, Upload::First) {
-                        shadow.first_zero_range(true)
-                    } else {
-                        (0, 0)
-                    };
-                    let crate::staging::RawPiece { own: upload, offset, data, arena } = piece;
-                    sends.queue_whole(OwnedSend {
-                        at: 0,
-                        first_range: true,
-                        copy: shadow.clone(),
-                        upload,
-                        offset,
-                        len: copy_len,
-                        zero_at,
-                        zero_len,
-                        arena,
-                    });
-                    OWNED_WAITING.store(true, Ordering::Release);
-                    // Said under the lock, before the bytes are there: a close
-                    // of this copy waits for the slot before it asks, and one
-                    // that then finds no memory takes the word back after this.
-                    shadow.upload_ready.store(true, Ordering::Release);
-                    drop(sends);
-                    drop(made);
-                    // SAFETY: the upload memory's mapping, `copy_len` bytes at least.
-                    let into = unsafe { std::slice::from_raw_parts_mut(data, copy_len as usize) };
-                    if !crate::host::read_title(shadow.start as *const u8, into) {
-                        into.fill(0);
-                        // Before the slot is let go, so the next close sees it.
-                        shadow.upload_ready.store(false, Ordering::Release);
-                    }
-                    match &shadow.uploaded {
-                        Some(object) => {
-                            let sent_why = match why {
-                                Upload::First => crate::bufobj::Sent::First,
-                                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
-                            };
-                            crate::bufobj::sent(object, sent_why, into);
-                        }
-                        None => {
-                            if !matches!(why, Upload::Readback) {
-                                let i = why as usize * 2;
-                                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                                OWNED_UPLOADS[i + 1].fetch_add(copy_len, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    return;
-                }
-                owned_upload_held(sends, piece, shadow, why);
+                owned_upload_held(sends, piece, shadow, why, least);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -7351,14 +7398,33 @@ fn first_zero_range_in(len: u64, host_width: u64, needs_zero: bool, uploaded: bo
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run with a copy's address by a thread about to read its bytes with
+    /// [`OWNED_SENDS`] let go ([`owned_upload_held`]).
+    static ON_SLOT_COPY: std::cell::RefCell<Option<Box<dyn FnMut(u64)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
+///
+/// A large copy (`least`: [`owned_upload_slots_threshold`]) is queued at once, takes a
+/// slot of [`OWNED_IN_FLIGHT`] in the same section, and its bytes are read with
+/// the lock let go: a frame's closes send up some 20 MB, and a first use of any
+/// buffer waits for this lock with the table's write lock held
+/// ([`first_sends`]), every recording thread and the submission behind it.
+/// Until the slot is given back, on a panic too, the submission that took the
+/// upload waits before it uses it ([`owned_sends`]), and an upload of the same
+/// bytes before it is queued ([`owned_upload`]), so that a later upload still
+/// holds later bytes. Whoever waits for a slot holds neither this lock nor the
+/// table's; the thread that has one takes neither.
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::RawPiece,
     shadow: &Arc<Shadow>,
     why: Upload,
+    least: Option<usize>,
 ) {
     let copy_len = shadow.len;
     let (zero_at, zero_len) = if matches!(why, Upload::First) {
@@ -7369,6 +7435,57 @@ fn owned_upload_held(
     let crate::staging::RawPiece { own: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `copy_len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, copy_len as usize) };
+    let from = shadow.start as usize;
+    let to = from.saturating_add(copy_len as usize);
+    // (Not a readback object's: its bytes are the layer's snapshot, few.)
+    if let Some(least) = least
+        && !cfg!(feature = "diagnostics")
+        && shadow.readback.is_none()
+        && copy_len >= least as u64
+        && from < to
+        && let Some(_slot) = OWNED_IN_FLIGHT.claim_guard(&mut sends.active_slots, from, to)
+    {
+        sends.queue_whole(OwnedSend {
+            at: 0,
+            first_range: true,
+            copy: shadow.clone(),
+            upload,
+            offset,
+            len: copy_len,
+            zero_at,
+            zero_len,
+            arena,
+        });
+        OWNED_WAITING.store(true, Ordering::Release);
+        // Said under the lock, before the bytes are there: a close of this
+        // copy waits for the slot before it asks, and one that then finds no
+        // memory takes the word back after this.
+        shadow.upload_ready.store(true, Ordering::Release);
+        drop(sends);
+        #[cfg(test)]
+        ON_SLOT_COPY.with_borrow_mut(|probe| {
+            if let Some(probe) = probe {
+                probe(shadow.start);
+            }
+        });
+        if !crate::host::read_title(shadow.start as *const u8, into) {
+            into.fill(0);
+            // Before the slot is given back, so that the next close sees it.
+            shadow.upload_ready.store(false, Ordering::Release);
+        }
+        if let Some(object) = &shadow.uploaded {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            crate::bufobj::sent(object, why, into);
+        } else if !matches!(why, Upload::Readback) {
+            let i = why as usize * 2;
+            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(copy_len, Ordering::Relaxed);
+        }
+        return;
+    }
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -8577,6 +8694,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
+        let least = owned_upload_slots_threshold();
         // Stored under the write lock, the entry found again.
         loop {
             let mut map = buffers_mut();
@@ -8650,7 +8768,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                 FIRST_UPLOADS[1].fetch_add(u64::from(copy.needs_zero), Ordering::Relaxed);
             }
             match sends {
-                FirstSend::Upload(sends, piece) => owned_upload_held(sends, piece, &copy, Upload::First),
+                FirstSend::Upload(sends, piece) => owned_upload_held(sends, piece, &copy, Upload::First, least),
                 FirstSend::ZeroOnly(sends) => owned_zero_held(sends, &copy),
                 FirstSend::None if first => owe_upload(&copy),
                 FirstSend::None => {}
@@ -8898,9 +9016,155 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
     (address, until.max(address.saturating_add(1)) - address)
 }
 
+/// What an ask finds in the table of windows.
+enum Look<T, W, N> {
+    /// Its window, noted as used.
+    Here(Arc<T>),
+    /// None yet: which to make.
+    Make(W),
+    /// It gets none, and why.
+    No(N),
+}
+
+/// The window `look` finds in `table`, made with `make` and put in with `store`
+/// where there is none; `Err`: the ask gets none, said with no lock held.
+///
+/// With `apart` it is made with the table let go: the thread that submits
+/// sweeps the table every frame ([`let_go_idle`]), the thread that shows the
+/// picture and the memory line read it, and every recording thread that asks
+/// for a window that is there passes through it. `making` is held meanwhile, by
+/// makers alone: two that miss the same window make one. Always taken before
+/// `table`, never behind it.
+///
+/// What is made is put in under the table's lock only if `look` asks for the
+/// same one again there: a buffer taken meanwhile cuts the window (its
+/// registration takes out the windows over it under the same lock, and this
+/// one was not there to be taken out).
+fn window_from<T, W: Copy + PartialEq, N>(
+    table: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    making: &Mutex<()>,
+    apart: bool,
+    look: impl Fn(&BTreeMap<(u64, u64), Arc<T>>) -> Look<T, W, N>,
+    make: impl Fn(W) -> Option<Arc<T>>,
+    store: impl Fn(&mut BTreeMap<(u64, u64), Arc<T>>, W, &Arc<T>),
+) -> Result<Option<Arc<T>>, N> {
+    {
+        let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+        match look(&map) {
+            Look::Here(window) => return Ok(Some(window)),
+            Look::No(why) => return Err(why),
+            Look::Make(which) if !apart => {
+                let made = make(which);
+                if let Some(window) = &made {
+                    store(&mut map, which, window);
+                }
+                return Ok(made);
+            }
+            Look::Make(_) => {}
+        }
+    }
+    let _making = making.lock().unwrap_or_else(|e| e.into_inner());
+    // Declared before the table's guard below: one that is not wanted after
+    // all is dropped with the table let go.
+    let mut made: Option<(W, Arc<T>)> = None;
+    loop {
+        let which = {
+            let mut map = table.lock().unwrap_or_else(|e| e.into_inner());
+            match look(&map) {
+                Look::Here(window) => return Ok(Some(window)),
+                Look::No(why) => return Err(why),
+                Look::Make(which) => {
+                    if let Some((of, window)) = &made
+                        && *of == which
+                    {
+                        store(&mut map, which, window);
+                        return Ok(Some(window.clone()));
+                    }
+                    which
+                }
+            }
+        };
+        drop(made.take());
+        let Some(window) = make(which) else { return Ok(None) };
+        made = Some((which, window));
+    }
+}
+
+/// A window to make: its start and bytes, and whether its memory is the GPU's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowOf {
+    start: u64,
+    len: u64,
+    owned: bool,
+}
+
+/// Why an ask outside buffers gets no window.
+enum NoWindow {
+    /// It would begin in the first 64 KiB ([`NULL_PAGE`]).
+    Null,
+    /// It reaches a taken buffer: the window's start and bytes.
+    OverTaken(u64, u64),
+}
+
+/// Held by the thread that makes a window ([`window_from`]).
+static WINDOW_MAKING: Mutex<()> = Mutex::new(());
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
-    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let caller = std::panic::Location::caller();
+    let answer = window_from(
+        &LOOSE,
+        &WINDOW_MAKING,
+        crate::perf_flags::window_make_apart(),
+        |map| look_loose(map, address, end, unsized_ask, caller),
+        |which| make_loose(which, address, end),
+        |map, which, window| {
+            note_loose(window, address, end, unsized_ask);
+            map.insert((which.start, which.len), window.clone());
+            crate::descriptor::stage::changed(which.start, which.start + which.len);
+        },
+    );
+    match answer {
+        Ok(window) => window,
+        Err(NoWindow::Null) => {
+            #[cfg(feature = "diagnostics")]
+            say_null_ask(address, end - address, caller);
+            NULL_ASKS.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(NoWindow::OverTaken(start, len)) => {
+            crate::regions::window_over_taken(
+                address as usize,
+                (end - address) as usize,
+                start as usize,
+                len as usize,
+                caller,
+            );
+            None
+        }
+    }
+}
+
+/// Notes an ask of a window. Under the table's lock, with the handing out: see
+/// [`let_go_idle`].
+fn note_loose(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    crate::host::note_used(&shadow.used);
+    shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The window for an ask of `[address, end)` as the table and the buffers the
+/// GPU owns stand now ([`loose`]).
+fn look_loose(
+    map: &BTreeMap<(u64, u64), Arc<Shadow>>,
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    caller: &'static std::panic::Location<'static>,
+) -> Look<Shadow, WindowOf, NoWindow> {
     let (mut start, mut len) = window_of(address, end, WINDOW);
     let (clamped, over_taken) = crate::regions::clamp_outside_taken(
         address as usize,
@@ -8923,21 +9187,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // without a length; on Wine 0x10000 holds a thread's stack ("a copy of
     // title memory spans a guard page ... copy=0x0+0x400000 region=0x11000").
     if start < NULL_PAGE {
-        drop(map);
-        #[cfg(feature = "diagnostics")]
-        say_null_ask(address, end - address, std::panic::Location::caller());
-        NULL_ASKS.fetch_add(1, Ordering::Relaxed);
-        return None;
+        return Look::No(NoWindow::Null);
     }
-    // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        crate::host::note_used(&shadow.used);
-        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
     if let Some(shadow) = map.get(&(start, len)) {
         // Every ask is checked here as when a window is made: a buffer
         // taken since the window was made may lie in its reach (an ask
@@ -8950,23 +9201,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
                 bytes as usize,
                 start as usize,
                 len as usize,
-                std::panic::Location::caller(),
+                caller,
             );
         }
-        note(shadow);
-        return Some(shadow.clone());
+        note_loose(shadow, address, end, unsized_ask);
+        return Look::Here(shadow.clone());
     }
     // Memory the GPU owns: a window of its own in the card's memory, kept
     // for the run. Outside buffers there it shows bytes no buffer's copy
     // shares (said once: no such ask is expected, the title's pool holds
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
-        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        crate::descriptor::stage::changed(start, start + len);
-        return Some(shadow);
+        return Look::Make(WindowOf { start, len, owned: true });
     }
     // If the ask reaches a taken buffer, lookup should supply those bytes.
     // Reuse an existing guarded window if present, but never create a new
@@ -8975,15 +9221,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // `ask_reaches_taken` / increment `WINDOW_READS_TAKEN` (no stale bytes
     // are read through a window).
     if over_taken {
-        drop(map);
-        crate::regions::window_over_taken(
-            address as usize,
-            (end - address) as usize,
-            start as usize,
-            len as usize,
-            std::panic::Location::caller(),
-        );
-        return None;
+        return Look::No(NoWindow::OverTaken(start, len));
+    }
+    Look::Make(WindowOf { start, len, owned: false })
+}
+
+/// Makes a window for an ask of `[address, end)`. Host calls: a 4 MiB buffer,
+/// mapped. It reads and copies nothing of title memory.
+fn make_loose(WindowOf { start, len, owned }: WindowOf, address: u64, end: u64) -> Option<Arc<Shadow>> {
+    if owned {
+        crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
+        return Shadow::owned_copy(start, len, true).map(Arc::new);
     }
     // Mapped in the card's memory, with room (`window_mapped_most`).
     let mapped = window_mapped_for(len);
@@ -9008,11 +9256,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.mapped = is_mapped;
     shadow.skip_taken = true;
-    let shadow = Arc::new(shadow);
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    crate::descriptor::stage::changed(start, start + len);
-    Some(shadow)
+    Some(Arc::new(shadow))
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -9373,6 +9617,123 @@ mod tests {
         let groups: Vec<_> = watch_groups(&pieces).collect();
         assert_eq!(groups, [&pieces[..3], &pieces[3..4], &pieces[4..5], &pieces[5..]]);
         assert_eq!(groups[0].as_ptr(), pieces.as_ptr());
+    }
+
+    #[test]
+    fn the_upload_slots_switch_takes_words_and_bytes() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("\"0\"")] {
+            assert_eq!(parse_upload_slots(off), None, "{off:?}");
+        }
+        for on in ["1", "on", "true", "255", "much"] {
+            assert_eq!(parse_upload_slots(Some(on)), Some(UPLOAD_SLOT_LEAST), "{on:?}");
+        }
+        assert_eq!(parse_upload_slots(Some("4096")), Some(4096));
+    }
+
+    #[test]
+    fn the_line_of_waiting_first_uses_reads_as_one_sentence() {
+        assert_eq!(
+            first_waits_text([3, 4_560, 2_350]).trim_start(),
+            "first uses of buffers that waited for another buffer's upload with the table of buffers locked, since the last line: 3, 4.6 ms in all, the longest 2.35 ms"
+        );
+    }
+
+    /// The caller, who asked before it took the lock, says from how many bytes
+    /// on a copy lets it go: with none, a large one is read under it.
+    #[test]
+    fn an_upload_goes_by_the_threshold_its_caller_asked_for() {
+        use crate::host::pix_test_support::mock_resource;
+
+        let title = vec![7u8; UPLOAD_SLOT_LEAST];
+        let mut upload = vec![0u8; UPLOAD_SLOT_LEAST];
+        let copy =
+            Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, title.as_ptr() as u64, title.len() as u64));
+        ON_SLOT_COPY.set(Some(Box::new(|_| panic!("read with the lock let go"))));
+        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let piece =
+            crate::staging::RawPiece { own: Some(mock_resource()), offset: 0, data: upload.as_mut_ptr(), arena: None };
+        owned_upload_held(sends, piece, &copy, Upload::First, None);
+        ON_SLOT_COPY.set(None);
+        assert_eq!(upload, title);
+        // Not left for another test's submission.
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends.sends.retain(|send| !Arc::ptr_eq(&send.copy, &copy));
+    }
+
+    #[test]
+    fn a_first_use_that_waits_for_the_uploads_is_counted() {
+        let before = FIRST_WAITS[0].load(Ordering::Relaxed);
+        let held = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let first = std::thread::spawn(|| drop(first_zero_sends()));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(held);
+        first.join().unwrap();
+        assert!(FIRST_WAITS[0].load(Ordering::Relaxed) > before);
+        assert!(FIRST_WAITS[2].load(Ordering::Relaxed) > 0);
+    }
+
+    /// While a large buffer's bytes are read for its first use, the lock the
+    /// next first use takes under the table's is free; an upload of the same
+    /// bytes sees the read, and the submission waits until they are in.
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn a_large_first_uses_bytes_are_read_with_the_uploads_lock_free() {
+        use crate::host::pix_test_support::mock_resource;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        const LEN: usize = UPLOAD_SLOT_LEAST;
+        const WAIT: Duration = Duration::from_secs(10);
+        let title: Vec<u8> = (0..=250u8).cycle().take(LEN).collect();
+        let mut upload = vec![0u8; LEN];
+        let (from, into) = (title.as_ptr() as usize, upload.as_mut_ptr() as usize);
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, from as u64, LEN as u64));
+        let (begun, has_begun) = mpsc::channel();
+        let (go_on, may_go_on) = mpsc::channel::<()>();
+        let first = {
+            let copy = copy.clone();
+            std::thread::spawn(move || {
+                ON_SLOT_COPY.set(Some(Box::new(move |start| {
+                    begun.send(start).unwrap();
+                    may_go_on.recv_timeout(WAIT).unwrap();
+                })));
+                let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                let piece =
+                    crate::staging::RawPiece { own: Some(mock_resource()), offset: 0, data: into as *mut u8, arena: None };
+                owned_upload_held(sends, piece, &copy, Upload::First, Some(UPLOAD_SLOT_LEAST));
+                ON_SLOT_COPY.set(None);
+            })
+        };
+        assert_eq!(has_begun.recv_timeout(WAIT).unwrap(), from as u64);
+        // Another thread's first use, under the table's lock.
+        let (free, is_free) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            let same = OWNED_IN_FLIGHT.reap_and_find_overlap(&mut sends.active_slots, from + 256, from + 512);
+            let _ = free.send(same.is_some());
+        });
+        let same = is_free.recv_timeout(Duration::from_secs(5)).expect("the lock is free while the bytes are read");
+        assert!(same, "an upload of the same bytes waits for the read");
+        // The submission takes the upload, and comes back once its bytes are in.
+        let (taken, was_taken) = mpsc::channel();
+        let submission = {
+            let copy = copy.clone();
+            std::thread::spawn(move || {
+                let taken_sends = owned_sends(1);
+                let mine = taken_sends.sends.iter().filter(|send| Arc::ptr_eq(&send.copy, &copy)).count();
+                // SAFETY: `upload` outlives this thread, and its writer is done.
+                let last = unsafe { *(into as *const u8).add(LEN - 1) };
+                taken.send((mine, last)).unwrap();
+            })
+        };
+        let early = was_taken.recv_timeout(Duration::from_millis(100));
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)), "sent before its bytes were in: {early:?}");
+        go_on.send(()).unwrap();
+        assert_eq!(was_taken.recv_timeout(WAIT).unwrap(), (1, title[LEN - 1]));
+        first.join().unwrap();
+        submission.join().unwrap();
+        assert!(copy.upload_ready.load(Ordering::Acquire));
+        assert_eq!(upload, title);
     }
 
     #[test]
@@ -11594,18 +11955,168 @@ mod carded_tests {
         assert_eq!(store.take(kb, &b), (Some("copy-b".to_string()), None));
         assert_eq!(store.bytes, 0);
 
-        // Dead owners and owners failing predicate are swept cleanly.
+        // Dead owners are swept cleanly.
         assert!(store.insert(ka, Arc::downgrade(&a), "live-a".into(), 64 << 10).is_ok());
         assert!(store.insert(kc, Arc::downgrade(&c), "dead-c".into(), 64 << 10).is_ok());
         drop(c);
-        let swept = store.sweep_dead(|o| **o == 1);
-        assert_eq!(swept, vec!["dead-c".to_string()]);
+        let shared = Mutex::new(Some(store));
+        super::sweep_prepared(&shared, |o| **o == 1);
+        let mut store = shared.into_inner().unwrap().unwrap();
         assert_eq!(store.bytes, 64 << 10);
+        assert!(!store.entries.contains_key(&kc));
 
         // Remove returns the entry for unlocked drop.
         assert_eq!(store.remove(ka, &a), Some("live-a".to_string()));
         assert_eq!(store.bytes, 0);
         assert_eq!(store.remove(ka, &a), None);
+    }
+
+    type Windows = Mutex<BTreeMap<(u64, u64), Arc<u32>>>;
+
+    /// A 4 MiB buffer takes Windows a while: the sweep on the submitting thread
+    /// and the asks for windows that are there pass meanwhile, and a second ask
+    /// for the same window waits for this one.
+    #[test]
+    fn a_window_is_made_once_with_the_table_let_go() {
+        use std::sync::mpsc::channel;
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+        fn ask(table: &Windows, making: &Mutex<()>, make: impl Fn((u64, u64)) -> Option<Arc<u32>>) -> Option<Arc<u32>> {
+            let look = |map: &BTreeMap<(u64, u64), Arc<u32>>| match map.get(&(0, 4)) {
+                Some(window) => super::Look::<_, _, ()>::Here(window.clone()),
+                None => super::Look::Make((0, 4)),
+            };
+            super::window_from(table, making, true, look, make, |map, which, window| {
+                map.insert(which, window.clone());
+            })
+            .unwrap()
+        }
+        let (table, making) = (Windows::default(), Mutex::new(()));
+        let (begun, inside) = channel();
+        let (passed, through) = channel();
+        let (first, second) = thread::scope(|s| {
+            let (table, making) = (&table, &making);
+            let first = s.spawn(move || {
+                ask(table, making, |_| {
+                    begun.send(()).unwrap();
+                    through.recv_timeout(BOUND).expect("the table is held while a window is made");
+                    Some(Arc::new(7))
+                })
+            });
+            inside.recv_timeout(BOUND).expect("the making began");
+            drop(table.lock().unwrap());
+            let second = s.spawn(move || ask(table, making, |_| panic!("made twice")));
+            passed.send(()).unwrap();
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+        assert_eq!(table.lock().unwrap().len(), 1);
+    }
+
+    /// A buffer the GPU owns is taken while the window is made: its
+    /// registration found no window to take out, so the one made must not go in.
+    #[test]
+    fn a_window_cut_while_it_was_made_is_not_put_in() {
+        use std::cell::{Cell, RefCell};
+        for (apart, refuse) in [(true, false), (true, true), (false, false)] {
+            let (table, making) = (Windows::default(), Mutex::new(()));
+            let taken = Cell::new(false);
+            let made = RefCell::new(Vec::new());
+            let answer = super::window_from(
+                &table,
+                &making,
+                apart,
+                |map| {
+                    if refuse && taken.get() {
+                        return super::Look::No("taken");
+                    }
+                    let which = if taken.get() { (0, 2) } else { (0, 4) };
+                    map.get(&which).map_or(super::Look::Make(which), |window| super::Look::Here(window.clone()))
+                },
+                |which| {
+                    assert_eq!(table.try_lock().is_ok(), apart, "switched off it is made under the lock");
+                    taken.set(true);
+                    let window = Arc::new(1);
+                    made.borrow_mut().push((which, Arc::downgrade(&window)));
+                    Some(window)
+                },
+                |map, which, window| {
+                    map.insert(which, window.clone());
+                },
+            );
+            let keys: Vec<_> = table.lock().unwrap().keys().copied().collect();
+            let made = made.into_inner();
+            let alive: Vec<_> = made.iter().map(|(which, window)| (*which, window.strong_count() > 0)).collect();
+            match (apart, refuse) {
+                (true, true) => {
+                    assert_eq!(answer, Err("taken"));
+                    assert_eq!((keys, alive), (vec![], vec![((0, 4), false)]));
+                }
+                (true, false) => {
+                    assert!(answer.unwrap().is_some());
+                    assert_eq!((keys, alive), (vec![(0, 2)], vec![((0, 4), false), ((0, 2), true)]));
+                }
+                _ => assert_eq!((keys, alive), (vec![(0, 4)], vec![((0, 4), true)])),
+            }
+        }
+    }
+
+    /// A copy as it is: it holds the object it was made of.
+    struct OwnCopy(#[allow(dead_code)] Arc<u32>);
+
+    /// The title releases the object while its copy is made, or a list's first
+    /// use makes a copy of its own: nobody comes for the parked one again, and
+    /// its hold keeps the object from ever counting as gone.
+    #[test]
+    fn a_prepared_copy_nobody_waits_for_goes_though_it_holds_its_object() {
+        const BYTES: u64 = 64 << 10;
+        let store = Mutex::new(None);
+        let used = |store: &Mutex<Option<super::PreparedStore<u32, OwnCopy>>>| {
+            store.lock().unwrap().as_ref().map_or(0, |s| s.bytes)
+        };
+        let object = Arc::new(7u32);
+
+        // Released before the parking: found out at once.
+        let stayed = super::park_prepared(&store, &object, OwnCopy(object.clone()), BYTES, || {
+            assert_eq!(used(&store), BYTES, "asked once it is parked, with the store free");
+            false
+        });
+        assert!(!stayed);
+        assert_eq!((used(&store), Arc::strong_count(&object)), (0, 1));
+
+        // Parked, and the owner's need gone after that.
+        assert!(super::park_prepared(&store, &object, OwnCopy(object.clone()), BYTES, || true));
+        super::sweep_prepared(&store, |_| true);
+        assert_eq!((used(&store), Arc::strong_count(&object)), (BYTES, 2), "still waited for");
+        super::sweep_prepared(&store, |o| {
+            assert!(store.try_lock().is_ok() && **o == 7);
+            false
+        });
+        assert_eq!((used(&store), Arc::strong_count(&object)), (0, 1));
+
+        // The room is there for the next.
+        assert!(super::park_prepared(&store, &object, OwnCopy(object.clone()), BYTES, || true));
+        // A second one for the same object is not kept, nor the first lost.
+        assert!(!super::park_prepared(&store, &object, OwnCopy(object.clone()), BYTES, || true));
+        assert_eq!((used(&store), Arc::strong_count(&object)), (BYTES, 2));
+    }
+
+    #[test]
+    fn a_registered_object_waits_until_it_has_a_copy_or_its_entry_goes() {
+        let start = 0x7932_0000_0000usize;
+        let object = crate::bufobj::Object::new(start, 0x1000, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
+        assert!(!super::waits_for_copy(&object), "not registered");
+        super::register_object(object.clone());
+        assert!(super::waits_for_copy(&object));
+        let copy = super::Shadow::test_uploaded(object.clone());
+        super::buffers_mut().get_mut(&(start as u64, 0)).unwrap().shadow = Some(copy);
+        assert!(!super::waits_for_copy(&object), "a first use made one");
+        super::buffers_mut().get_mut(&(start as u64, 0)).unwrap().shadow = None;
+        assert!(super::waits_for_copy(&object));
+        super::let_go_object(&object);
+        assert!(!super::waits_for_copy(&object));
+        super::register_object(object.clone());
+        super::unregister(0, start as u64);
+        assert!(!super::waits_for_copy(&object), "its entry went before its release");
     }
 
     #[test]

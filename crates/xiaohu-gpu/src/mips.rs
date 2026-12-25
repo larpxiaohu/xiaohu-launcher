@@ -1476,12 +1476,12 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// once if there is none.
 pub fn issued(handle: u64) {
     let mut early = None;
-    let trim = with_mips(|m| {
+    let left = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             premise(kind, || format!("issued({handle:#x})"));
-            return false;
+            return Advanced::default();
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return false };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return Advanced::default() };
         match r.changes.iter_mut().rev().find(|c| !c.issued) {
             Some(c) => {
                 c.issued = true;
@@ -1493,17 +1493,15 @@ pub fn issued(handle: u64) {
             }
             None => {
                 premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open"));
-                return false;
+                return Advanced::default();
             }
         }
-        advance(&mut m.store, handle, r)
+        advance(&mut m.store, handle, r, None)
     });
     if let Some(hosted) = early {
         crate::alloc_bg::enqueue_early_texture(hosted);
     }
-    if trim {
-        trim_store();
-    }
+    settle(left);
 }
 
 /// Whether the texture of a change just asked for is made while its reads are
@@ -1600,6 +1598,9 @@ pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32
     }
     // SAFETY: the caller's descriptions.
     let (resource, desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
+    // As every device method that writes a view does ([`view_of`]'s other caller
+    // is one and has).
+    crate::list::thin_before_view_write(slot, 32);
     view_of(&resource, &desc, slot, false);
 }
 
@@ -1742,7 +1743,7 @@ pub fn landed(into: Destination, ok: bool) {
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<xiaohu_formats::texture::Layout>, u32)>;
-    let mut trim = false;
+    let mut left = Advanced::default();
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
@@ -1807,12 +1808,10 @@ pub fn landed(into: Destination, ok: bool) {
         }
         // Retire this buffer even when the change cannot publish.
         c.open -= 1;
-        trim = advance(&mut m.store, handle, r);
+        left = advance(&mut m.store, handle, r, None);
         None
     });
-    if trim {
-        trim_store();
-    }
+    settle(left);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1844,8 +1843,8 @@ pub fn landed(into: Destination, ok: bool) {
             if should_tex_ahead(crate::perf_flags::tex_ahead(), d.upload.is_some()) {
                 let _bg = crate::hitch::bg_alloc_scope();
                 let t0 = std::time::Instant::now();
-                let (_, created) = hosted.texture_making(Maker::Thread);
-                if created {
+                // The bytes are here still: the last moment to wait for memory.
+                if hosted.make_at_landing() {
                     note_landing_made(t0.elapsed().as_nanos() as u64);
                 }
             }
@@ -1875,14 +1874,14 @@ pub fn landed(into: Destination, ok: bool) {
     // holds it.
     drop(b);
     let mut unused_upload = None;
-    let trim = with_mips(|m| {
+    let left = with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else {
             unused_upload = d.upload;
-            return false;
+            return Advanced::default();
         };
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else {
             unused_upload = d.upload;
-            return false;
+            return Advanced::default();
         };
         // Queued under the handles' lock, before a completion it allows.
         if !c.read_failed
@@ -1896,13 +1895,11 @@ pub fn landed(into: Destination, ok: bool) {
             unused_upload = d.upload;
         }
         c.open -= 1;
-        advance(&mut m.store, handle, r)
+        advance(&mut m.store, handle, r, None)
     });
     // Drop any unqueued upload (and its `Arc<Hosted>`) outside `MIPS`.
     drop(unused_upload);
-    if trim {
-        trim_store();
-    }
+    settle(left);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -2353,15 +2350,84 @@ fn cpu_image_of(slices: BTreeMap<u32, Vec<u8>>, shape: &Shape) -> Option<CpuImag
     })
 }
 
-/// Resolves `r`'s changes whose reads have retired, oldest first. Returns
-/// whether any texture entered the kept cache.
-fn advance(store: &mut Store, handle: u64, r: &mut Record) -> bool {
+/// What [`advance`] leaves for when `MIPS` is let go ([`settle`]).
+#[derive(Default)]
+struct Advanced {
+    /// A texture entered the kept cache.
+    trim: bool,
+    /// The handle, and the texture its oldest change still needs made.
+    make: Option<(u64, Arc<Hosted>)>,
+}
+
+/// Resolves `r`'s changes whose reads have retired, oldest first, up to one
+/// whose texture is not made yet: that one stays the oldest, and its texture
+/// is asked for (`XIAOHU_MIP_MAKE_APART`). `tried`: the texture the caller has
+/// just had made, or refused; it is not asked for again.
+fn advance(store: &mut Store, handle: u64, r: &mut Record, tried: Option<&Arc<Hosted>>) -> Advanced {
     let mut trim = false;
-    while r.changes.front().is_some_and(|c| c.issued && c.open == 0) {
+    while let Some(c) = r.changes.front().filter(|c| c.issued && c.open == 0) {
+        let tried = c.hosted.as_ref().zip(tried).is_some_and(|(own, tried)| Arc::ptr_eq(own, tried));
+        if !tried
+            && crate::perf_flags::mip_make_apart()
+            && let Some(hosted) = needs_making(c, r.shown.as_ref().map(|(first, ..)| *first))
+        {
+            return Advanced { trim, make: Some((handle, hosted.clone())) };
+        }
         let Some(c) = r.changes.pop_front() else { break };
-        trim |= complete(store, handle, r, c);
+        trim |= complete(store, handle, r, c, tried);
     }
-    trim
+    Advanced { trim, make: None }
+}
+
+/// The texture [`complete`] would make for `c`, if it comes to that: not one
+/// of the store's, nor one made already, nor of a change that brings nothing
+/// or lacks a piece. `shown`: the first level the handle shows now.
+fn needs_making(c: &Change, shown: Option<u32>) -> Option<&Arc<Hosted>> {
+    let hosted = c.hosted.as_ref().filter(|hosted| !c.read_failed && !c.found && !hosted.settled())?;
+    let layout = c.shape.as_ref()?.layout();
+    let mips = layout.desc.mips;
+    let slices = if layout.desc.dimension == xiaohu_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let nothing_new = c.new.0 == c.new.1 && shown == Some(c.first);
+    let inherits = c.new.1 < mips;
+    (c.first < mips
+        && !nothing_new
+        && (!inherits || shown.is_some())
+        && c.done.missing(c.new.0, c.new.1.min(mips), slices) == 0)
+        .then_some(hosted)
+}
+
+/// Finishes what [`advance`] left: makes the texture its oldest change needs
+/// with `MIPS` let go, and goes on with the handle's changes.
+///
+/// The making places a resource and may make a heap of 32 to 64 MiB, or wait
+/// for a worker that does; the submission ([`submission`], [`sent`]), every
+/// view of a handle and all storage workers wait for `MIPS` meanwhile. The
+/// change stays the oldest of its record until it is resolved, so another
+/// thread that comes to it waits for the same texture (`Hosted::texture_making`
+/// makes it once), and the caller returns with it resolved as before. A handle
+/// released meanwhile has no record any more: the texture goes with `hosted`.
+fn settle(left: Advanced) {
+    settle_with(left, |hosted| {
+        if hosted.texture_making(Maker::Thread).1 {
+            MIPS_MADE_COMPLETE.fetch_add(1, Relaxed);
+        }
+    });
+}
+
+/// [`settle`] with the making given.
+fn settle_with(mut left: Advanced, mut make: impl FnMut(&Hosted)) {
+    let mut trim = left.trim;
+    while let Some((handle, hosted)) = left.make.take() {
+        make(&hosted);
+        left = with_mips(|m| match record_in(&mut m.slots, handle) {
+            Ok(r) => advance(&mut m.store, handle, r, Some(&hosted)),
+            Err(_) => Advanced::default(),
+        });
+        trim |= left.trim;
+    }
+    if trim {
+        trim_store();
+    }
 }
 
 /// Upper bound for the old/new subresource pairs copied when replacing a
@@ -2378,8 +2444,9 @@ fn copy_subresource_capacity(whole: bool, levels: usize, slices: u32) -> usize {
 /// required piece. The drain makes the slots again after those copies.
 /// The prior texture loses its handle at the exchange ([`Store::release`]).
 /// A change found in the store already has all its pieces (module comment,
-/// "Kept textures": the order).
-fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> bool {
+/// "Kept textures": the order). `tried`: its texture was made, or refused,
+/// before `MIPS` was taken ([`settle`]).
+fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change, tried: bool) -> bool {
     if c.read_failed {
         if !c.found
             && let Some(hosted) = c.hosted
@@ -2472,10 +2539,15 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) -> bool {
     }
     // The uploads may have drained already. The result of creating this
     // resource, including an allocation failure, is fixed for this change.
-    let (tex, created) = hosted.texture_making(Maker::Thread);
-    if created {
-        MIPS_MADE_COMPLETE.fetch_add(1, Relaxed);
-    }
+    let tex = if tried {
+        hosted.made()
+    } else {
+        let (tex, created) = hosted.texture_making(Maker::Thread);
+        if created {
+            MIPS_MADE_COMPLETE.fetch_add(1, Relaxed);
+        }
+        tex
+    };
     if tex.is_none() {
         store.deferred.push(hosted);
         return false;
@@ -4127,15 +4199,22 @@ pub(crate) enum AtHandle {
     /// A loaded handle: an object whose texture is this one, in this
     /// resting state (a host resource state).
     Loaded(ID3D12Resource, u32),
-    /// Refused (said).
-    Refused,
+    /// A loaded handle with no texture to show (said): an object with no host
+    /// copy, as any other texture object whose texture the host refuses.
+    Bare,
 }
 
 /// An object of description `words` in initial layout `layout` (the title's
 /// barrier layout) asked for at `handle`. At a loaded handle the object
-/// names the handle from here until [`object_gone`] (also when its texture
-/// cannot be made: then it is gone here).
+/// names the handle from here until [`object_gone`], with a texture or
+/// without ([`AtHandle::Bare`]).
 pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHandle {
+    let named = |r: &mut Record| {
+        if let Some(l) = r.loaded.as_mut() {
+            l.objects += 1;
+            l.object_epoch = l.object_epoch.wrapping_add(1);
+        }
+    };
     let hosted = with_mips(|m| {
         let r = match record(m, handle) {
             Ok(r) => r,
@@ -4166,11 +4245,12 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             premise(OTHER_DESC, || {
                 format!(
                     "a resource object asked for at loaded handle {handle:#x} (texture {texinfo:#x}) with description \
-                     {words:x?}, not the handle's {:x?}: refused",
+                     {words:x?}, not the handle's {:x?}: given one with no host copy",
                     r.key
                 )
             });
-            return Err(AtHandle::Refused);
+            named(r);
+            return Err(AtHandle::Bare);
         }
         // The title's barrier layouts that write: render target, unordered access,
         // depth write, copy and resolve destination, and the queue-specific
@@ -4185,13 +4265,15 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             });
         }
         let Some((_, _, hosted)) = r.shown.clone() else {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, which has no texture: refused"));
-            return Err(AtHandle::Refused);
+            premise(PLACE, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x}, which has no texture: given one with no host copy"
+                )
+            });
+            named(r);
+            return Err(AtHandle::Bare);
         };
-        if let Some(l) = r.loaded.as_mut() {
-            l.objects += 1;
-            l.object_epoch = l.object_epoch.wrapping_add(1);
-        }
+        named(r);
         Ok(hosted)
     });
     let hosted = match hosted {
@@ -4215,9 +4297,15 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
             AtHandle::Loaded(texture.clone(), hosted.rest().0 as u32)
         }
         None => {
-            premise(PLACE, || format!("a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: refused"));
-            object_gone(handle);
-            AtHandle::Refused
+            premise(PLACE, || {
+                format!(
+                    "a resource object asked for at loaded handle {handle:#x}, whose texture the host did not make: given \
+                     one with no host copy"
+                )
+            });
+            // Keep the object's handle reference: the caller creates a bare
+            // object with Backing::Handle(handle) whose Release calls object_gone.
+            AtHandle::Bare
         }
     }
 }
@@ -4844,7 +4932,9 @@ mod upload_image_tests {
             found_hashes: None,
             hashes: Hashes::new(),
         });
-        assert!(!advance(&mut store, HANDLE | (0xffe9 << 24) | 1, &mut r));
+        let left = advance(&mut store, HANDLE | (0xffe9 << 24) | 1, &mut r, None);
+        assert!(!left.trim);
+        assert!(left.make.is_none(), "a change that lacks a piece needs no texture");
         assert!(r.changes.is_empty());
         assert_eq!(r.shown_name, Some(name));
         assert!(Arc::ptr_eq(&r.shown.as_ref().expect("still shown").2, &old));
@@ -4852,6 +4942,121 @@ mod upload_image_tests {
         assert!(weak.upgrade().is_some());
         store.deferred.clear();
         assert!(weak.upgrade().is_none());
+    }
+
+    /// A handle whose changes have all their pieces and wait for no read, with
+    /// textures nothing has made: the title dropped levels the store has not.
+    fn handle_with_unmade(sets: &[(u32, &Arc<Hosted>)]) -> u64 {
+        let key = [3, 0, 0, 0, 256, 0, 256, 0x2_0001, 28, 1, 0, 0, 0, 0];
+        let changes = sets.iter().zip(1..).map(|(&(first, hosted), id)| {
+            let shape = crate::texevents::handle_shape(&key, first).expect("a layout");
+            let (mips, slices) = (shape.layout().desc.mips, shape.layout().slices);
+            let mut done = DonePieces::for_shape(Some(&shape), (first, mips), false);
+            done.extend((first..mips).flat_map(|level| (0..slices).map(move |slice| (level, slice))));
+            Change {
+                id,
+                first,
+                new: (first, mips),
+                shape: Some(shape),
+                hosted: Some(hosted.clone()),
+                open: 0,
+                issued: true,
+                read_failed: false,
+                done,
+                cpu_slices: BTreeMap::new(),
+                name: None,
+                found: false,
+                found_hashes: None,
+                hashes: Hashes::new(),
+            }
+        });
+        let record = Record {
+            range: Range {
+                kind: Kind::InPlace,
+                texinfo: 0,
+                class: 0,
+                desc: key,
+                first: 0,
+                size: 0,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_hashes: None,
+            changes: changes.collect(),
+            next_change: 9,
+            cpu_image: None,
+            loaded: None,
+        };
+        with_mips(|m| insert(m, record))
+    }
+
+    fn advanced(handle: u64) -> Advanced {
+        with_mips(|m| advance(&mut m.store, handle, record_in(&mut m.slots, handle).unwrap(), None))
+    }
+
+    /// While Windows makes the memory of a texture, the submission, the title's
+    /// views and the storage workers have to come by the handles' lock.
+    #[test]
+    fn a_texture_a_change_lacks_is_made_with_the_handles_lock_free() {
+        let _on = crate::perf_flags::test_switch::on("XIAOHU_MIP_MAKE_APART");
+        let (whole, tail) = (Hosted::never_made(), Hosted::never_made());
+        let handle = handle_with_unmade(&[(0, &whole), (1, &tail)]);
+        let left = advanced(handle);
+        assert_eq!(with_mips(|m| record(m, handle).unwrap().changes.len()), 2, "it stays the oldest until it is made");
+        let mut made = Vec::new();
+        settle_with(left, |hosted| {
+            let (told, free) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                drop(MIPS.lock().unwrap_or_else(|e| e.into_inner()));
+                let _ = told.send(());
+            });
+            free.recv_timeout(std::time::Duration::from_secs(30)).expect("the handles' lock is held during the making");
+            made.push(std::ptr::from_ref(hosted));
+        });
+        // Each asked for once, in order, also when the host had nothing for it.
+        assert_eq!(made, [Arc::as_ptr(&whole), Arc::as_ptr(&tail)]);
+        assert!(with_mips(|m| record(m, handle).unwrap().changes.is_empty()));
+        release(handle);
+    }
+
+    /// The title releases the handle while its texture is made: nothing is
+    /// shown at it again, and the texture goes with the making.
+    #[test]
+    fn a_handle_released_while_its_texture_is_made_lets_the_texture_go() {
+        let _on = crate::perf_flags::test_switch::on("XIAOHU_MIP_MAKE_APART");
+        let hosted = Hosted::never_made();
+        let handle = handle_with_unmade(&[(0, &hosted)]);
+        settle_with(advanced(handle), |_| release(handle));
+        assert!(with_mips(|m| record(m, handle).is_err()));
+        assert_eq!(Arc::strong_count(&hosted), 1);
+    }
+
+    #[test]
+    fn no_texture_is_made_for_a_change_that_cannot_show_it() {
+        let hosted = Hosted::never_made();
+        let handle = handle_with_unmade(&[(0, &hosted)]);
+        with_mips(|m| {
+            let r = record(m, handle).unwrap();
+            let c = &mut r.changes[0];
+            assert!(needs_making(c, None).is_some());
+            c.read_failed = true;
+            assert!(needs_making(c, None).is_none(), "a read of it failed");
+            (c.read_failed, c.found) = (false, true);
+            assert!(needs_making(c, None).is_none(), "the store has it");
+            (c.found, c.new) = (false, (0, 1));
+            assert!(needs_making(c, None).is_none(), "no texture to take its other levels from");
+            assert!(needs_making(c, Some(1)).is_some());
+            c.new = (0, 0);
+            assert!(needs_making(c, Some(0)).is_none(), "the levels it shows already");
+            c.new = (0, 2);
+            c.done = DonePieces::for_range(0..2, 1);
+            assert!(needs_making(c, None).is_none(), "a piece never landed");
+        });
+        release(handle);
     }
 
     /// Run with `cargo test -p xiaohu-gpu --lib detile_output_vector_growth_benchmark -- --ignored --nocapture`.

@@ -237,10 +237,6 @@ fn interval_override_us() -> Option<Duration> {
 
 static PREWARM_PRESENT: OnceLock<bool> = OnceLock::new();
 
-pub(crate) fn present_prewarmed() -> bool {
-    PREWARM_PRESENT.get() == Some(&true)
-}
-
 /// Resolve read-once pacing options and start the configured meter worker before title entry.
 pub fn prewarm_present() {
     if !crate::perf_flags::prewarm_enabled(
@@ -1038,7 +1034,8 @@ pub(crate) extern "system" fn wait(
     // Only intercepts successful blocking FLIP waits (`kind == FLIP`, non-poll,
     // within `limit`) and suspends/resets automatically while FG is live, or
     // while the driver's limiter keeps the rate: the two would work against
-    // each other.
+    // each other. So it does while a minimized window is slowed down, whose
+    // 30 a second it would else go on holding once the window is back.
     let native_wait = wait;
     let mut adaptive_sampled = false;
     let mut adaptive_added = Duration::ZERO;
@@ -1046,7 +1043,7 @@ pub(crate) extern "system" fn wait(
     if let Some(ref pacer_arc) = flip_pacer {
         let floor = adaptive_floor_interval(interval);
         let blocking_flip = limit >= floor && native_wait <= limit;
-        if by_driver || crate::dlssfg::is_live() {
+        if by_driver || crate::dlssfg::is_live() || crate::minimised::slowed() {
             let now = Instant::now();
             pacer_arc.lock().unwrap_or_else(|e| e.into_inner()).suspend_for_fg(now);
             ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
@@ -1147,6 +1144,7 @@ pub(crate) extern "system" fn wait(
         xiaohu_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
+        crate::rt::stale_tick(frame);
         crate::resource::idle_residency_tick(frame);
         crate::stall::start();
         crate::ramtrim::start();
@@ -1276,57 +1274,48 @@ pub mod pacing {
     use std::sync::mpsc::{SyncSender, TrySendError};
     use std::sync::{Mutex, OnceLock};
 
-    /// Default DXGI swapchain back-buffer count.
-    pub const DEFAULT_SWAP_BUFFERS: u32 = 2;
     pub const MIN_SWAP_BUFFERS: u32 = 2;
     pub const MAX_SWAP_BUFFERS: u32 = 4;
 
-    /// Bounded queue depth for the async meter worker (`VICTORY_METER_ASYNC=1` / `XIAOHU_METER_ASYNC=1`).
+    /// Bounded queue depth for the async meter worker (`VICTORY_METER_ASYNC` / `XIAOHU_METER_ASYNC`).
     const METER_QUEUE_DEPTH: usize = 16;
 
-    /// Parses swapchain buffer count (`2..=4`, default `2`).
-    pub fn parse_swap_buffers(value: Option<&str>) -> u32 {
-        match value.and_then(|v| v.trim().parse::<u32>().ok()) {
-            Some(n) => n.clamp(MIN_SWAP_BUFFERS, MAX_SWAP_BUFFERS),
-            None => DEFAULT_SWAP_BUFFERS,
-        }
+    /// Reads a swapchain buffer count (held within `2..=4`); `None` where the
+    /// text is no number.
+    pub fn parse_swap_buffers(value: &str) -> Option<u32> {
+        value.trim().parse::<u32>().ok().map(|n| n.clamp(MIN_SWAP_BUFFERS, MAX_SWAP_BUFFERS))
     }
 
-    /// Parses an opt-in `"1"` switch (OFF by default when unset or anything other than `"1"`).
-    pub fn parse_flag(value: Option<&str>) -> bool {
-        value.is_some_and(|v| v.trim() == "1")
-    }
-
-    /// Configured swapchain back-buffer count (`VICTORY_SWAP_BUFFERS` / `XIAOHU_SWAP_BUFFERS`, default `2`).
-    pub fn swap_buffers() -> u32 {
-        static COUNT: OnceLock<u32> = OnceLock::new();
+    /// The swapchain back-buffer count asked for (`XIAOHU_SWAP_BUFFERS`, else
+    /// `VICTORY_SWAP_BUFFERS`); `None` where neither names one: unset, blank,
+    /// or (said) no number.
+    pub fn swap_buffers_asked() -> Option<u32> {
+        static COUNT: OnceLock<Option<u32>> = OnceLock::new();
         *COUNT.get_or_init(|| {
-            let raw = std::env::var("XIAOHU_SWAP_BUFFERS")
-                .or_else(|_| std::env::var("VICTORY_SWAP_BUFFERS"))
-                .ok();
-            let count = parse_swap_buffers(raw.as_deref());
-            if count != DEFAULT_SWAP_BUFFERS {
-                tracing::info!(
-                    buffers = count,
+            let said = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+            let raw = said("XIAOHU_SWAP_BUFFERS").or_else(|| said("VICTORY_SWAP_BUFFERS"))?;
+            let count = parse_swap_buffers(&raw);
+            match count {
+                Some(buffers) => tracing::info!(
+                    buffers,
                     "swap chain back buffers overridden (VICTORY_SWAP_BUFFERS / XIAOHU_SWAP_BUFFERS)"
-                );
+                ),
+                None => tracing::warn!("XIAOHU_SWAP_BUFFERS: {raw:?} is not a number, the default is kept; use 2 to 4"),
             }
             count
         })
     }
 
     /// Whether periodic 1 s / 5 s `Meter::frame` telemetry/logging runs off the
-    /// present/submit thread (`VICTORY_METER_ASYNC=1` / `XIAOHU_METER_ASYNC=1`; OFF by default).
+    /// present/submit thread (`XIAOHU_METER_ASYNC` / `VICTORY_METER_ASYNC`; ON
+    /// by default).
     pub fn meter_async() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let raw = std::env::var("XIAOHU_METER_ASYNC")
-                .or_else(|_| std::env::var("VICTORY_METER_ASYNC"))
-                .ok();
-            let on = parse_flag(raw.as_deref());
-            if on {
+            let on = xiaohu_core::switch::asked_either("XIAOHU_METER_ASYNC", "VICTORY_METER_ASYNC").unwrap_or(true);
+            if !on {
                 tracing::info!(
-                    "frame meter 1s/5s telemetry and logging offloaded to xiaohu-meter worker (VICTORY_METER_ASYNC=1 / XIAOHU_METER_ASYNC=1)"
+                    "frame meter 1s/5s telemetry and logging on the present thread (VICTORY_METER_ASYNC=0 / XIAOHU_METER_ASYNC=0)"
                 );
             }
             on
@@ -1423,6 +1412,10 @@ pub mod pacing {
             ("1", Some("0"), "0"),
             ("1", None, "1"),
             ("1", Some("1"), "1"),
+            ("1", Some("on"), "1"),
+            ("1", Some("true"), "1"),
+            ("1", Some(""), "1"),
+            ("1", Some("off"), "0"),
         ] {
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "frame::pacing::prewarm_respects_meter_mode"])
@@ -2348,13 +2341,11 @@ mod tests {
 
     #[test]
     fn pacing_swap_buffers_and_meter_worker() {
-        assert_eq!(pacing::parse_swap_buffers(None), 2);
-        assert_eq!(pacing::parse_swap_buffers(Some("1")), 2);
-        assert_eq!(pacing::parse_swap_buffers(Some("3")), 3);
-        assert_eq!(pacing::parse_swap_buffers(Some("8")), 4);
-        assert!(!pacing::parse_flag(None));
-        assert!(!pacing::parse_flag(Some("0")));
-        assert!(pacing::parse_flag(Some("1")));
+        assert_eq!(pacing::parse_swap_buffers(""), None);
+        assert_eq!(pacing::parse_swap_buffers("three"), None);
+        assert_eq!(pacing::parse_swap_buffers("1"), Some(2));
+        assert_eq!(pacing::parse_swap_buffers(" 3 "), Some(3));
+        assert_eq!(pacing::parse_swap_buffers("8"), Some(4));
         pacing::test_worker_fifo_and_overflow();
     }
 

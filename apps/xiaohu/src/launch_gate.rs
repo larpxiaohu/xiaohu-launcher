@@ -6,6 +6,10 @@
 //! launcher scripts set `XIAOHU_LAUNCHED_BY=xiaohu-launcher` in the process
 //! environment, or when an explicit direct-start override (`--direct` or
 //! `XIAOHU_ALLOW_DIRECT_START=1`) is given. Non-game subcommands are never gated.
+//!
+//! Under Wine or Proton those scripts do not run, so the start is let through and
+//! [`crate::wine_start`] chooses what they would have (`XIAOHU_WINE_START=0`:
+//! refused there as everywhere).
 
 use std::io::Write as _;
 
@@ -18,6 +22,11 @@ pub const ALLOW_DIRECT_ENV: &str = "XIAOHU_ALLOW_DIRECT_START";
 /// Legacy alias for [`ALLOW_DIRECT_ENV`].
 pub const ALLOW_DIRECT_ALIAS_ENV: &str = "VICTORY_ALLOW_DIRECT_START";
 
+/// Whether a start under Wine goes without the launcher (default on).
+pub const WINE_START_ENV: &str = "XIAOHU_WINE_START";
+/// Alias for [`WINE_START_ENV`].
+pub const WINE_START_ALIAS_ENV: &str = "VICTORY_WINE_START";
+
 /// Distinct process exit code when title startup is refused by the launch gate.
 pub const EXIT_CODE: i32 = 77;
 
@@ -25,6 +34,13 @@ pub const EXIT_CODE: i32 = 77;
 pub const REFUSAL_TITLE: &str = "Xiaohu";
 /// Message written to the log, stdout, and the Windows message box on refusal.
 pub const REFUSAL_MESSAGE: &str = "Please start Xiaohu with Xiaohu-Launcher.cmd (or PLAY_FRAMEGEN.cmd) in its folder. Other launchers skip settings this build needs, and the game will not run correctly with them.";
+
+/// The same under Wine, where there is no launcher to send the player to.
+pub const WINE_REFUSAL_MESSAGE: &str = "Xiaohu's launcher does not run under Wine, and XIAOHU_WINE_START=0 asks for it. Take that setting out, or start victory.exe play with --direct.";
+
+fn refusal_message(wine: bool) -> &'static str {
+    if wine { WINE_REFUSAL_MESSAGE } else { REFUSAL_MESSAGE }
+}
 
 /// Outcome of the startup launch gate check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +53,8 @@ pub enum LaunchGateDecision {
     AllowedByDirectFlag,
     /// Explicitly bypassed via `XIAOHU_ALLOW_DIRECT_START=1` / `VICTORY_ALLOW_DIRECT_START=1`.
     AllowedByDirectEnv,
+    /// Under Wine, where the launcher does not run: with [`crate::wine_start`]'s choices.
+    AllowedOnWine,
     /// Blocked: title startup requested without launcher token or direct override.
     Refused,
 }
@@ -79,6 +97,20 @@ pub fn decide(
     LaunchGateDecision::Refused
 }
 
+/// [`decide`]'s answer where a start without the launcher is let through (`wine_start`): only
+/// what would be refused changes.
+fn let_through(decision: LaunchGateDecision, wine_start: bool) -> LaunchGateDecision {
+    match decision {
+        LaunchGateDecision::Refused if wine_start => LaunchGateDecision::AllowedOnWine,
+        other => other,
+    }
+}
+
+fn wine_start() -> bool {
+    xiaohu_gpu::on_wine()
+        && xiaohu_core::switch::asked_either(WINE_START_ENV, WINE_START_ALIAS_ENV).unwrap_or(true)
+}
+
 /// Evaluates the gate against the current process environment and settings report.
 ///
 /// `XIAOHU_LAUNCHED_BY` must originate from the process environment (not from
@@ -96,23 +128,25 @@ pub fn check(
         .flatten();
     let allow_direct = std::env::var(ALLOW_DIRECT_ENV).ok();
     let allow_direct_alias = std::env::var(ALLOW_DIRECT_ALIAS_ENV).ok();
-    decide(
+    let decision = decide(
         starts_title,
         direct_flag,
         launched_by.as_deref(),
         allow_direct.as_deref(),
         allow_direct_alias.as_deref(),
-    )
+    );
+    let_through(decision, wine_start())
 }
 
 /// Logs the refusal line, writes it to stdout, shows a Windows message box, and
 /// exits with [`EXIT_CODE`].
 pub fn refuse_and_exit() -> ! {
-    tracing::error!(exit_code = EXIT_CODE, "{REFUSAL_MESSAGE}");
+    let message = refusal_message(xiaohu_gpu::on_wine());
+    tracing::error!(exit_code = EXIT_CODE, "{message}");
     xiaohu_core::logging::flush();
-    crate::outln!("{REFUSAL_MESSAGE}");
+    crate::outln!("{message}");
     let _ = std::io::stdout().flush();
-    show_message_box(REFUSAL_MESSAGE);
+    show_message_box(message);
     std::process::exit(EXIT_CODE);
 }
 
@@ -208,6 +242,25 @@ mod tests {
                 "VICTORY_ALLOW_DIRECT_START={truthy:?} should allow direct start"
             );
         }
+    }
+
+    #[test]
+    fn under_wine_only_a_refused_start_is_let_through() {
+        use LaunchGateDecision::*;
+        assert!(AllowedOnWine.is_allowed());
+        assert_eq!(let_through(decide(true, false, None, None, None), true), AllowedOnWine);
+        assert_eq!(let_through(decide(true, false, None, None, None), false), Refused);
+        // A start that was let through before stays what it was, and gets no choices of ours.
+        for (direct, token, expected) in [
+            (true, None, AllowedByDirectFlag),
+            (false, Some(EXPECTED_LAUNCH_TOKEN), AllowedByLauncherToken),
+        ] {
+            assert_eq!(let_through(decide(true, direct, token, None, None), true), expected);
+        }
+        assert_eq!(let_through(decide(true, false, None, Some("1"), None), true), AllowedByDirectEnv);
+        assert_eq!(let_through(decide(false, false, None, None, None), true), NotGameCommand);
+        assert_eq!(refusal_message(false), REFUSAL_MESSAGE);
+        assert!(refusal_message(true).contains("--direct"));
     }
 
     #[test]

@@ -43,9 +43,14 @@ fn passes_ahead() -> bool {
 
 /// NVIDIA cards alone: elsewhere no compile of ours is added beside the ones
 /// the start makes (Intel's compiler takes one at a time, AMD's has crashed
-/// under load), and the passes are made at their first use as before.
-fn wanted_on(vendor: u32) -> bool {
-    vendor == crate::hwrt_policy::NVIDIA_VENDOR_ID
+/// under load), and the passes are made at their first use as before, unless
+/// `XIAOHU_PASSES_AHEAD=1` asks for it (`asked`).
+fn wanted_on(vendor: u32, asked: bool) -> bool {
+    vendor == crate::hwrt_policy::NVIDIA_VENDOR_ID || asked
+}
+
+fn asked_ahead() -> bool {
+    xiaohu_core::switch::asked_either("XIAOHU_PASSES_AHEAD", "VICTORY_PASSES_AHEAD") == Some(true)
 }
 
 /// Makes the passes a recording thread would else compile in the world's
@@ -58,7 +63,8 @@ pub(crate) fn behind_loading() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // (No thread of the driver's at work when a test's process ends.)
-        if cfg!(test) || !wanted_on(crate::intelgen::rules_vendor(crate::host::host_vendor())) || !passes_ahead() {
+        let vendor = crate::intelgen::rules_vendor(crate::host::host_vendor());
+        if cfg!(test) || !wanted_on(vendor, asked_ahead()) || !passes_ahead() {
             return;
         }
         let spawned = std::thread::Builder::new().name("xiaohu-passes-ahead".into()).spawn(|| {
@@ -217,10 +223,13 @@ pub(crate) mod tests {
 
     #[test]
     fn passes_are_made_ahead_on_nvidia_alone() {
-        assert!(wanted_on(0x10de));
-        assert!(!wanted_on(0x1002));
-        assert!(!wanted_on(0x8086));
-        assert!(!wanted_on(0), "a vendor nobody knows yet");
+        assert!(wanted_on(0x10de, false));
+        assert!(!wanted_on(0x1002, false));
+        assert!(!wanted_on(0x8086, false));
+        assert!(!wanted_on(0, false), "a vendor nobody knows yet");
+        for vendor in [0x10de, 0x1002, 0x8086] {
+            assert!(wanted_on(vendor, true), "{vendor:#x} asked for");
+        }
     }
 
     #[test]

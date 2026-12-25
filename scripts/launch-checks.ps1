@@ -1055,7 +1055,7 @@ function Get-AutoProfileCores {
 function Get-AutoProfileMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$PhysicalCores) {
     if ($RamMB -gt 0 -and $RamMB -lt $ram16BelowMB) { return '16' }
     if ($GpuName -match '\bGTX\s*16\d\d' -or ($CardMB -gt 0 -and $CardMB -lt $card8BelowMB)) { return '7' }
-    if ($RamMB -ge $ram16BelowMB -and $PhysicalCores -gt 6 -and $CardMB -ge 15000 -and $GpuName -match '\bRTX\s*\d') { return '9' }
+    if ($RamMB -ge $ram16BelowMB -and $PhysicalCores -gt 6 -and $CardMB -ge 15000 -and $GpuName -match '\bRTX\s*\d|\bRX\s*90[67]\d') { return '9' }
     return '3'
 }
 
@@ -1085,6 +1085,52 @@ function Resolve-PrepareProfile([string]$Repo, [int64]$RamMB, [bool]$Ram16 = $fa
         return @{ Ram16 = $true; Why = 'the 16 GB RAM profile, as the launcher starts the game on this PC (for another mode: PLAY_FRAMEGEN.cmd prepare 3)' }
     }
     return @{ Ram16 = $false; Why = 'a start without the 16 GB RAM profile' }
+}
+
+# How many frames are shown for each one drawn at the start, of the $Times saved; whether the game's own MVFG makes them
+# because the generator is on automatic (ByMvfg); and what held them lower (Why: memory, screen, fsr). The same rule as
+# victory.exe's own for a start without the launcher (apps\xiaohu\src\saved_framegen.rs, which says why): change both, and
+# the rows of both tests.
+# $FsrPath: AMD, Intel and GTX 16 cards, where automatic is FSR at 2x and MVFG from 3x on. $CardMB: the card's own memory, 0
+# where it is not known or does not count. $Hz: gives the screen's rate, asked only where it counts. $Keep: XIAOHU_FG_SAVED_X;
+# off, which it is until it was seen in a run, is as in 3.6.
+function Resolve-FrameGenTimes([int]$Times, [string]$FgType, [bool]$FsrPath, [int64]$CardMB, [bool]$NoCap, [scriptblock]$Hz, [bool]$Keep) {
+    $said = @{ Times = $Times; ByMvfg = $false; Why = '' }
+    if ($Times -le 2) { return $said }
+    $under = { param([int64]$MB) $CardMB -gt 0 -and $CardMB -lt $MB -and -not $NoCap }
+    $held = { param([string]$Why) $said.Times = 2; $said.Why = $Why; $said }
+    $mvfg = $FgType -in 'mvfg', 'vfg'
+    if (-not $Keep) {
+        if ($FsrPath -and -not $mvfg) { return & $held 'fsr' }
+        if (& $under 8704) { return & $held 'memory' }
+        return $said
+    }
+    if ($FgType -in 'fsr', 'fsr4' -or ($FsrPath -and $FgType -eq 'dlss')) { return & $held 'fsr' }
+    if (-not $FsrPath -and -not $mvfg) {
+        if (& $under 8704) { return & $held 'memory' }
+        return $said
+    }
+    if (& $under 5632) { return & $held 'memory' }
+    if ($mvfg) { return $said }
+    # (59.94 and 119.88 are read as 59 and 119.)
+    $most = [math]::Max(2, [int][math]::Floor(([int](& $Hz) + 1) / 30))
+    if ($Times -gt $most) { $said.Times = $most; $said.Why = 'screen' }
+    $said.ByMvfg = $said.Times -gt 2
+    return $said
+}
+
+# XIAOHU_FG_SAVED_X (alias VICTORY_), off unless switched on: from the settings, -More or this window, as victory.exe reads it.
+function Test-FgSavedX($Menu, $More) {
+    return (Get-NamedLine 'FG_SAVED_X' $Menu $More).Trim('"').Trim() -in '1', 'on', 'true', 'yes'
+}
+
+# The rate of the fastest screen in use, in whole Hz; 0 where Windows does not say.
+function Get-ScreenHz {
+    try {
+        $rates = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 5 -ErrorAction Stop | ForEach-Object { [int]$_.CurrentRefreshRate } | Where-Object { $_ -gt 1 })
+        if ($rates.Count) { return [int]($rates | Measure-Object -Maximum).Maximum }
+    } catch { }
+    return 0
 }
 
 # Unknown adapters keep the existing launcher defaults.
@@ -1237,20 +1283,28 @@ function Show-ConsoleNvidiaDriverAdvice($Advice) {
     return $true
 }
 
-# An AMD RDNA 2 / 3 / 3.5 (e.g. Radeon 8060S, 890M) / 4 card that can use AMD's
-# PC FidelityFX FSR 4 / FSR 3.1 upscaler and FSR 4 / FSR 3 frame generation
-# (Darner PR #53 `5345be7`/`295621e`, GPL-3.0-or-later).
+# An AMD RDNA 2 / 3 / 3.5 / 4 card that can use AMD's PC FidelityFX FSR 4 / FSR 3.1 upscaler and FSR 4 / FSR 3
+# frame generation (Darner PR #53 `5345be7`/`295621e`, GPL-3.0-or-later). By the name Windows gives it:
+# RX 6000, 7000, 9000, also those of laptops (RX 6600M, 6700S, 7600M XT); Radeon PRO W6000 and W7000 and
+# AI PRO R9000; the graphics of processors (660M to 890M, 8060S). Not RX 5000 and before, nor FirePro W7000,
+# nor the plain "Radeon Graphics", which can be any of them.
 function Test-AmdFsr4Card([string]$Name) {
     if (-not (Test-AmdCard $Name)) { return $false }
     $clean = ($Name.ToUpperInvariant() -replace '[^A-Z0-9]+', ' ').Trim()
     $words = @($clean -split '\s+')
     for ($i = 0; $i -lt ($words.Count - 1); $i++) {
-        if ($words[$i] -eq 'RX' -and $words[$i + 1] -match '^[679]\d{3}$') { return $true }
+        if ($words[$i] -eq 'RX' -and $words[$i + 1] -match '^[679]\d{3}[MS]?$') { return $true }
+        if ($words[$i] -eq 'PRO' -and $words[$i + 1] -match '^(W[67]\d{3}[MX]?|R9\d{3}[A-Z]?)$') { return $true }
     }
     foreach ($w in $words) {
-        if ($w -match '^80\d{2}S$' -or $w -match '^8\d{2}M$') { return $true }
+        if ($w -match '^80\d{2}S$' -or $w -match '^(6[68]|7[468])0M$' -or $w -match '^8\d{2}M$') { return $true }
     }
     return $false
+}
+
+# An AMD card on which AMD's library offers FSR 4 frame generation: RX 9000 and AI PRO R9000. Elsewhere it is FSR 3.
+function Test-AmdRdna4Card([string]$Name) {
+    return (Test-AmdFsr4Card $Name) -and $Name -match '\bRX\s*9\d{3}|\bR9\d{3}'
 }
 
 function Test-NeedsFsrFiles([string]$Name, [string]$FgType) {
@@ -1561,6 +1615,13 @@ function Test-Card6ProfileSwitch([string]$Raw = '') {
 function Get-RecommendedNvidiaShaderHeapMB([int64]$CardMB = 0) {
     if ($CardMB -gt 0 -and $CardMB -lt $card6BelowMB) { return 1024 }
     return 2048
+}
+
+# The size Fix-NVIDIA-ShaderHeap.cmd sets: the one named, else the one recommended for the card the game runs on ($Card, from
+# Get-SelectedCard). Started by hand it set 2048 on every card. Not by a card that is only played ($Simulated): it stays.
+function Resolve-NvidiaShaderHeapMB([bool]$Named, [int]$MB, $Card, [bool]$Simulated) {
+    if ($Named -or $Simulated -or -not $Card -or -not (Test-NvidiaCard "$($Card.Name)")) { return $MB }
+    return [int](Get-RecommendedNvidiaShaderHeapMB ([int64]$Card.DedicatedMB))
 }
 
 # Canonical opt-in 6 GB VRAM profile settings bundle (applied ONLY when the player opts in via

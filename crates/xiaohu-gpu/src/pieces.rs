@@ -55,7 +55,8 @@
 //!   ([`upload_bound`]): a making past the bound waits for a submission or a
 //!   cancellation, at most a second. The table's lock protects the table: upload
 //!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]). Bytes that find none are owed and go up with a
+//!   afterwards ([`upload`]), and so are the buffers and their chunks' memory
+//!   ([`room_off_lock`]). Bytes that find none are owed and go up with a
 //!   later submission ([`Owed`]).
 //! - **A piece lives as long as its buffer object.** It is made where the
 //!   title makes the object's resource (`gbuf_create_resource`) and
@@ -430,6 +431,9 @@ struct State {
     next_id: u64,
     large_made: u64,
     own_made: u64,
+    /// A thread makes a large buffer with the lock let go ([`Turn`]); others
+    /// that need one wait for it ([`LARGE_DONE`]).
+    making: bool,
 }
 // SAFETY: D3D12 objects are free-threaded; the upload mapping is written
 // only by the thread that cut its range.
@@ -438,6 +442,8 @@ unsafe impl Send for State {}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// Signalled when a submission or cancellation frees upload space.
 static DRAINED: Condvar = Condvar::new();
+/// Signalled when a large buffer was made, or could not be ([`Turn`]).
+static LARGE_DONE: Condvar = Condvar::new();
 /// Lock-free hint that `State::copies` is non-empty: updated under [`STATE`],
 /// checked by [`take`] before locking `STATE`.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
@@ -662,9 +668,9 @@ impl State {
         None
     }
 
-    /// A buffer of `slots` slots, `size` bytes, its host copy over its
-    /// slots' addresses; `large` with all its units free.
-    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+    /// `slots` free slots taken for a buffer of `size` bytes to be made
+    /// ([`make_buffer`], then [`State::install`]).
+    fn reserve(&mut self, slots: u32, size: u64, large: bool) -> Option<New> {
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -673,50 +679,37 @@ impl State {
             said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
             return None;
         };
-        let host = crate::host::host()?;
-        // A large buffer is a reserved one where the host can (module
-        // comment): in the common state, as a committed one is.
-        let sparse = if large {
-            let sparse = crate::sparse::Sparse::new(
-                size,
-                CHUNK,
-                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                crate::sparse::Class::Geometry,
-            );
-            if sparse.is_none() {
-                crate::sparse::whole(crate::sparse::Class::Geometry);
+        for s in slot..slot + slots {
+            self.taken[s as usize] = true;
+        }
+        Some(New { slot, slots, size, large })
+    }
+
+    /// The buffer `made` for `new` is the table's, its host copy over its
+    /// slots' addresses, a large one with all its units free. With none made
+    /// the slots are free again. No address in them is a piece's before this.
+    fn install(&mut self, new: &New, made: Option<Fresh>) {
+        let &New { slot, slots, large, .. } = new;
+        let Some(Fresh { resource, sparse, shadow }) = made else {
+            for s in slot..slot + slots {
+                self.taken[s as usize] = false;
             }
-            sparse
-        } else {
-            None
-        };
-        let resource = match &sparse {
-            Some(s) => {
-                crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
-                Some(s.resource().clone())
-            }
-            None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
-        };
-        let Some(resource) = resource else {
             add(NO_BUFFER, 1);
             said_once(&SAID_BUFFER, "pieces: no buffer on the card for more pieces; buffers made from now on are served from title memory (said once; counted)");
-            return None;
+            return;
         };
-        let start = slot_address(slot);
-        crate::host::name(&resource, || {
-            format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
-        });
-        let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
         {
             let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
             for s in slot..slot + slots {
-                self.taken[s as usize] = true;
                 if let Some(e) = shadows.get_mut(s as usize) {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
+        // (Behind the write: a view staged before it ends here, and binds wait
+        // for the table alone.)
+        let start = slot_address(slot);
+        crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
@@ -727,28 +720,56 @@ impl State {
             self.own_made += 1;
             add(OWN_MADE, 1);
         }
-        Some(slot)
+    }
+
+    /// A buffer made and installed under the lock.
+    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+        let new = self.reserve(slots, size, large)?;
+        let made = make_buffer(&new);
+        let there = made.is_some();
+        self.install(&new, made);
+        there.then_some(new.slot)
+    }
+
+    /// `n` units of the first large buffer that has them together: its slot
+    /// and the first unit.
+    fn first_fit(&mut self, n: u32) -> Option<(u32, u32)> {
+        self.buffers.iter_mut().find_map(|(&slot, b)| Some((slot, take_units(b.free.as_mut()?, n)?)))
+    }
+
+    /// Room for a piece of `len` bytes, or what must be made first with the
+    /// lock let go ([`room_off_lock`]).
+    fn ask(&mut self, len: u64) -> Ask {
+        if len > OWN {
+            let (slots, size) = own_size(len);
+            return self.reserve(slots, size, false).map_or(Ask::Full, Ask::Make);
+        }
+        let n = (len / UNIT) as u32;
+        if let Some((slot, first)) = self.first_fit(n) {
+            UNITS_HELD.fetch_add(u64::from(n) * UNIT, Relaxed);
+            let sparse = self.buffers.get(&slot).and_then(|b| b.sparse.clone());
+            return Ask::Units { slot, first, sparse };
+        }
+        if self.making {
+            return Ask::Wait;
+        }
+        let new = self.reserve(1, LARGE, true);
+        self.making = new.is_some();
+        new.map_or(Ask::Full, Ask::Make)
     }
 
     /// Room for a piece of `len` bytes: its slot and offset, and the chunks
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
-    /// where the card has no memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    /// where the card has no memory for a chunk it needs. What is missing is
+    /// made under the lock (`XIAOHU_PIECES_MAKE_OFF_LOCK=0`).
+    fn room(&mut self, len: u64) -> Option<Room> {
         if len > OWN {
-            let size = (len + TAIL).next_multiple_of(1 << 16);
-            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            let (slots, size) = own_size(len);
+            let slot = self.new_buffer(slots, size, false)?;
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
-            }
-        }
-        let (slot, first) = match found {
+        let (slot, first) = match self.first_fit(n) {
             Some(found) => found,
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
@@ -836,6 +857,161 @@ impl State {
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+    }
+}
+
+/// Where a piece lies: the slot of its buffer, its offset there, and the chunks
+/// it holds of a reserved buffer.
+type Room = (u32, u64, Option<crate::sparse::Span>);
+
+/// What a making of `len` bytes finds in the table ([`State::ask`]).
+enum Ask {
+    /// The units from `first` on of the large buffer at `slot` are the
+    /// making's. `sparse`: the buffer is a reserved one, and a span of its
+    /// chunks is still to be taken.
+    Units { slot: u32, first: u32, sparse: Option<Arc<crate::sparse::Sparse>> },
+    /// This buffer is to be made.
+    Make(New),
+    /// Another thread makes a large buffer: its units will do.
+    Wait,
+    /// No slots are free (counted).
+    Full,
+}
+
+/// A buffer to be made: the slots taken for it, its bytes, and whether it is a
+/// large one.
+#[derive(Clone, Copy)]
+struct New {
+    slot: u32,
+    slots: u32,
+    size: u64,
+    large: bool,
+}
+
+/// A buffer made for a [`New`], not in the table yet.
+struct Fresh {
+    resource: ID3D12Resource,
+    sparse: Option<Arc<crate::sparse::Sparse>>,
+    shadow: Arc<Shadow>,
+}
+
+/// The slots and the bytes of a buffer of its own for a piece of `len` bytes.
+fn own_size(len: u64) -> (u32, u64) {
+    let size = (len + TAIL).next_multiple_of(1 << 16);
+    (size.div_ceil(LARGE) as u32, size)
+}
+
+/// The buffer `new` asks for. Driver calls: a large one can take milliseconds.
+fn make_buffer(new: &New) -> Option<Fresh> {
+    let &New { slot, size, large, .. } = new;
+    let host = crate::host::host()?;
+    // A large buffer is a reserved one where the host can (module comment): in
+    // the common state, as a committed one is.
+    let sparse = if large {
+        let sparse = crate::sparse::Sparse::new(
+            size,
+            CHUNK,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
+            crate::sparse::Class::Geometry,
+        );
+        if sparse.is_none() {
+            crate::sparse::whole(crate::sparse::Class::Geometry);
+        }
+        sparse
+    } else {
+        None
+    };
+    let resource = match &sparse {
+        Some(s) => {
+            crate::host::note_buffer("streamed geometry's pieces, reserved", s.resource(), size);
+            s.resource().clone()
+        }
+        None => host.uav_buffer(crate::hostmem::Pool::Geometry, size)?,
+    };
+    let start = slot_address(slot);
+    crate::host::name(&resource, || {
+        format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
+    });
+    let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
+    Some(Fresh { resource, sparse, shadow })
+}
+
+/// The making of `new` with the lock let go. Its end, a panic's too, installs
+/// what was made or gives the slots back, and wakes who waited for a large one.
+struct Turn {
+    new: New,
+    made: Option<Fresh>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        s.install(&self.new, self.made.take());
+        if self.new.large {
+            s.making = false;
+        }
+        drop(g);
+        if self.new.large {
+            LARGE_DONE.notify_all();
+        }
+    }
+}
+
+/// Room for a piece of `len` bytes ([`State::room`]) from what the table
+/// answered (`ask`), its buffer made by `make` and its chunks' memory by `span`
+/// with no lock held: submissions ([`take`]), the pager ([`released`]) and
+/// recording threads use the table meanwhile.
+///
+/// What is made is no one else's until it is installed. The slots are marked
+/// taken and the units cut from the free ones before the lock is let go. No
+/// piece names them yet, so no list and no copy: given back unused, they need
+/// not rest. A large buffer is never let go, so the units stay units of one.
+/// The span is held before the piece is in the table, so before any copy to it
+/// is queued: the chunks are mapped ahead of the first submission that uses
+/// them, as before. One large buffer is made at a time.
+fn room_off_lock(
+    mut ask: Ask,
+    len: u64,
+    make: impl Fn(&New) -> Option<Fresh>,
+    span: impl Fn(&Arc<crate::sparse::Sparse>, u64, u64) -> Option<crate::sparse::Span>,
+) -> Option<Room> {
+    loop {
+        match ask {
+            Ask::Full => return None,
+            Ask::Units { slot, first, sparse: None } => return Some((slot, u64::from(first) * UNIT, None)),
+            Ask::Units { slot, first, sparse: Some(sparse) } => {
+                let offset = u64::from(first) * UNIT;
+                if let Some(span) = span(&sparse, offset, len) {
+                    return Some((slot, offset, Some(span)));
+                }
+                let n = (len / UNIT) as u32;
+                if let Some(free) = state().as_mut().and_then(|s| s.buffers.get_mut(&slot)).and_then(|b| b.free.as_mut()) {
+                    give(free, first, n);
+                }
+                UNITS_HELD.fetch_sub(u64::from(n) * UNIT, Relaxed);
+                add(NO_BUFFER, 1);
+                return None;
+            }
+            Ask::Make(new) => {
+                let mut turn = Turn { new, made: None };
+                turn.made = make(&new);
+                let there = turn.made.is_some();
+                drop(turn);
+                if !there {
+                    return None;
+                }
+                if !new.large {
+                    return Some((new.slot, 0, None));
+                }
+            }
+            Ask::Wait => {}
+        }
+        let mut g = state();
+        while g.as_ref().is_some_and(|s| s.making) {
+            g = LARGE_DONE.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        ask = g.get_or_insert_with(State::default).ask(len);
     }
 }
 
@@ -1025,7 +1201,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let began = std::time::Instant::now();
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
-    let (address, id, dropped) = {
+    let (room, dropped) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
         let dropped = s.settle();
@@ -1052,15 +1228,27 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 }
             }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
-            add(REFUSED, 1);
-            drop(g);
-            if !dropped.is_empty() {
-                crate::host::drop_later(dropped);
-            }
-            return None;
-        };
-        let address = slot_address(slot) + offset;
+        // (`Err`: with the lock let go.)
+        let room = if crate::perf_flags::pieces_make_off_lock() { Err(s.ask(plen)) } else { Ok(s.room(plen)) };
+        (room, dropped)
+    };
+    if !dropped.is_empty() {
+        crate::host::drop_later(dropped);
+    }
+    let room = room.unwrap_or_else(|ask| room_off_lock(ask, plen, make_buffer, crate::sparse::Sparse::span));
+    let Some((slot, offset, span)) = room else {
+        add(REFUSED, 1);
+        return None;
+    };
+    let address = slot_address(slot) + offset;
+    let id = {
+        let mut g = state();
+        let s = g.get_or_insert_with(State::default);
+        // (Made on another thread while the lock was let go: one piece an object.)
+        if let Some(&old) = s.by_object.get(&object) {
+            s.release(old);
+            add(REMADE, 1);
+        }
         s.next_id += 1;
         let id = s.next_id;
         s.pieces.insert(
@@ -1085,11 +1273,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.by_system.entry(part).or_default().push(address);
         }
         s.by_object.insert(object, address);
-        (address, id, dropped)
+        id
     };
-    if !dropped.is_empty() {
-        crate::host::drop_later(dropped);
-    }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
@@ -2459,6 +2644,100 @@ mod tests {
         let g = state();
         let last = g.as_ref().unwrap().resting.back().expect("the space rests");
         assert_eq!(last.sent.is_none(), crate::perf_flags::piece_rest());
+    }
+
+    /// A buffer for `new` that no card holds.
+    fn fresh(new: &New, sparse: Option<Arc<crate::sparse::Sparse>>) -> Fresh {
+        let (resource, _) = super::test_support::counted_resource();
+        let shadow = Arc::new(Shadow::pieces_at(resource.clone(), 0, slot_address(new.slot), new.size));
+        Fresh { resource, sparse, shadow }
+    }
+
+    /// An open range of `slots` slots, and what keeps tests that count the
+    /// staged views' changes away.
+    fn open_range(slots: usize) -> (std::sync::MutexGuard<'static, ()>, PieceRange) {
+        let counted = crate::descriptor::stage::EPOCH_NARROW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let range = PieceRange::new();
+        open(ADDRESS as usize, slots * LARGE as usize);
+        (counted, range)
+    }
+
+    /// Whether another thread gets the table and the binds' copies now.
+    fn others_go_on() -> bool {
+        let (told, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(state());
+            drop(SHADOWS.write().unwrap_or_else(|e| e.into_inner()));
+            let _ = told.send(());
+        });
+        heard.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+    }
+
+    fn ask(len: u64) -> Ask {
+        state().get_or_insert_with(State::default).ask(len)
+    }
+
+    #[test]
+    fn the_table_is_free_while_a_buffer_and_a_chunks_memory_are_made() {
+        let _range = open_range(4);
+        let sparse = crate::sparse::Sparse::for_test();
+        let make = |new: &New| {
+            assert!(others_go_on(), "the table waits for a buffer");
+            Some(fresh(new, new.large.then(|| sparse.clone())))
+        };
+        // The chunk's memory is refused: the units are free again.
+        let refused = room_off_lock(ask(3 * UNIT), 3 * UNIT, make, |_, at, len| {
+            assert_eq!((at, len), (0, 3 * UNIT));
+            assert!(others_go_on(), "the table waits for a chunk's memory");
+            None
+        });
+        assert!(refused.is_none());
+        {
+            let g = state();
+            let s = g.as_ref().unwrap();
+            assert!(!s.making);
+            assert_eq!(s.buffers[&0].free, Some(BTreeMap::from([(0, UNITS)])));
+            assert_eq!(s.taken, [true, false, false, false]);
+        }
+        assert!(answer(ADDRESS).is_some_and(|copy| copy.span() == (ADDRESS, LARGE)));
+        // A piece too long for it has slots of its own.
+        let (slot, offset, span) = room_off_lock(ask(LARGE), LARGE, make, |_, _, _| None).expect("a buffer of its own");
+        assert_eq!((slot, offset, span.is_none()), (1, 0, true));
+        assert_eq!(state().as_ref().unwrap().taken, [true, true, true, false]);
+    }
+
+    #[test]
+    fn makings_that_need_a_large_buffer_at_once_share_one() {
+        let _range = open_range(2);
+        let made = AtomicU64::new(0);
+        let first = ask(UNIT);
+        assert!(matches!(first, Ask::Make(New { large: true, .. })));
+        assert!(matches!(ask(UNIT), Ask::Wait));
+        let make = |new: &New| {
+            made.fetch_add(1, Relaxed);
+            Some(fresh(new, None))
+        };
+        let mut offsets = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| room_off_lock(Ask::Wait, UNIT, make, |_, _, _| None).map(|r| r.1));
+            let maker = scope.spawn(|| room_off_lock(first, UNIT, make, |_, _, _| None).map(|r| r.1));
+            [waiting.join().unwrap(), maker.join().unwrap()]
+        });
+        offsets.sort_unstable();
+        assert_eq!(offsets, [Some(0), Some(UNIT)]);
+        assert_eq!(made.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_buffer_that_could_not_be_made_gives_its_slots_back() {
+        let _range = open_range(2);
+        assert!(room_off_lock(ask(UNIT), UNIT, |_| None, |_, _, _| None).is_none());
+        // A panic in the making too: nobody waits for ever.
+        let panicked = std::panic::catch_unwind(|| room_off_lock(ask(UNIT), UNIT, |_| panic!("refused"), |_, _, _| None));
+        assert!(panicked.is_err());
+        let g = state();
+        let s = g.as_ref().unwrap();
+        assert!(!s.making && s.buffers.is_empty());
+        assert_eq!(s.taken, [false, false]);
     }
 
     #[test]

@@ -683,14 +683,7 @@ fn simd_mode() -> u8 {
     // 0 = rep movsb, 1 = SSE2, 2 = AVX2, 3 = AVX-512 (F+VL)
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
-        let val = std::env::var("XIAOHU_SAFECOPY_SIMD")
-            .or_else(|_| std::env::var("VICTORY_SAFECOPY_SIMD"))
-            .ok();
-        let on = match val.as_deref().map(str::trim) {
-            Some("0") => false,
-            Some("1") => true,
-            _ => true,
-        };
+        let on = xiaohu_core::switch::asked_either("XIAOHU_SAFECOPY_SIMD", "VICTORY_SAFECOPY_SIMD").unwrap_or(true);
         if !on {
             0
         } else if avx512_dispatch_on()

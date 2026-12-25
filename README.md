@@ -149,6 +149,7 @@ offline, and if something breaks, switch mods off first and try again.
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Fixes for `-2005270523`, `-1073741819`, `-1073740791`, `-2147483645`, and missing files |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, `bindings.ini` / `controls.ini`, native DualSense HID & adaptive triggers, `mods\` loader |
 | **[Community FAQ](docs/faq.md)** | UMA memory behavior, shader precompilation, display modes, and common questions |
+| **[Linux and Steam Deck](docs/linux.md)** | What to install and set under Proton, step by step (not tested by us) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Complete list of CLI subcommands and `XIAOHU_*` / `VICTORY_*` environment switches |
 
 ---

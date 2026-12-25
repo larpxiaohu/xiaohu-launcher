@@ -1875,10 +1875,12 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 /// Waits a moment for a file another program holds: passed over, the next place
 /// (or the default keys) would take its part.
 fn read_controls(path: &Path) -> Option<String> {
+    try_read_controls(path).ok()
+}
+
+fn try_read_controls(path: &Path) -> std::io::Result<String> {
     use xiaohu_core::host_files::{SHORT_WAITS_MS, read_held};
-    read_held(path, SHORT_WAITS_MS)
-        .ok()
-        .map(|bytes| decode_controls(&bytes))
+    read_held(path, SHORT_WAITS_MS).map(|bytes| decode_controls(&bytes))
 }
 
 fn parse_ini_text(text: &str) -> HashMap<String, String> {
@@ -1961,6 +1963,7 @@ fn temp_save_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+#[cfg(test)]
 fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     save_atomic_as(path, text, true)
 }
@@ -3135,8 +3138,8 @@ fn startup_profile(
 
 struct LiveStore {
     path: Option<PathBuf>,
-    /// The store's text was read from a file at start (so a save may replace
-    /// the file at `path`); otherwise only after the store's own first save.
+    /// The store read `path` itself at start. A redirected save may replace
+    /// the destination only after the store's own first save.
     loaded_from_disk: bool,
     raw_text: String,
     entries: HashMap<String, String>,
@@ -3706,9 +3709,7 @@ fn store() -> &'static Mutex<LiveStore> {
         );
 
         let live = LiveStore {
-            // (A read-only file read elsewhere counts too: its text is what the
-            // save carries to the user folder, as before.)
-            loaded_from_disk: loaded_path.is_some(),
+            loaded_from_disk: loaded_path.is_some() && loaded_path == save_path,
             path: save_path.or_else(default_controls_save_path),
             raw_text,
             entries: custom,
@@ -3909,11 +3910,15 @@ fn save_newest() {
     }
 }
 
-/// Writes the live store's text. Call with `SAVE_LOCK` held. Until the store
-/// has saved once, a store that read no file at start never writes over a
-/// file that is there now (one it could not read, or one made since).
+/// A fallback must not replace the user's file or its Custom backup until
+/// the store has successfully created the main file. Call with `SAVE_LOCK` held.
+fn can_replace_controls(loaded_from_disk: bool) -> bool {
+    loaded_from_disk || STORE_SAVED.load(Ordering::Relaxed)
+}
+
+/// Writes the live store's text. Call with `SAVE_LOCK` held.
 fn save_store(path: &Path, text: &str, loaded_from_disk: bool) -> std::io::Result<()> {
-    save_atomic_as(path, text, loaded_from_disk || STORE_SAVED.load(Ordering::Relaxed))?;
+    save_atomic_as(path, text, can_replace_controls(loaded_from_disk))?;
     STORE_SAVED.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -4308,15 +4313,21 @@ pub fn active_preset() -> (&'static str, &'static str) {
 pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), String> {
     // Lock order: `SAVE_LOCK` -> `STORE` (released before disk I/O).
     let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (prev_profile, path, prev_raw) = {
+    let (prev_profile, path, prev_raw, can_replace) = {
         let guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        (guard.profile, guard.path.clone(), guard.raw_text.clone())
+        (
+            guard.profile,
+            guard.path.clone(),
+            guard.raw_text.clone(),
+            can_replace_controls(guard.loaded_from_disk),
+        )
     };
     let mut backup_written = None;
     if prev_profile == Profile::Custom && p != Profile::Custom && !prev_raw.trim().is_empty() {
         if let Some(ref controls_path) = path {
             let backup = custom_backup_path(controls_path);
-            save_atomic(&backup, &prev_raw).map_err(|e| format!("backup failed: {e}"))?;
+            save_atomic_as(&backup, &prev_raw, can_replace)
+                .map_err(|e| format!("backup failed: {e}"))?;
             tracing::info!(
                 backup = %backup.display(),
                 "backed up custom M&K controls before switching preset"
@@ -4324,9 +4335,16 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
             backup_written = Some(backup);
         }
     }
-    let restored_custom = if p == Profile::Custom && prev_profile != Profile::Custom {
-        path.as_ref()
-            .and_then(|controls_path| read_controls(&custom_backup_path(controls_path)))
+    let restored_custom = if p == Profile::Custom && prev_profile != Profile::Custom
+        && let Some(path) = &path
+    {
+        // Calling the current preset Custom would overwrite the unread backup
+        // the next time the player switches away.
+        match try_read_controls(&custom_backup_path(path)) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read custom backup: {e}")),
+        }
     } else {
         None
     };
@@ -4334,11 +4352,16 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
     let (save_path, text, loaded) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         let s = &mut *guard;
+        let restoring = restored_custom.is_some();
         if let Some(saved) = restored_custom {
             s.entries = parse_ini_text(&saved);
             s.raw_text = saved;
-            s.is_victory_bindings = false;
-            apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Custom);
+            // The original filename can identify a sparse bindings.ini. Adding
+            // a profile line would make it controls.ini on the next start.
+            s.is_victory_bindings = path.as_ref().is_some_and(|path| detect_bindings_ini(path, &s.entries));
+            if !s.is_victory_bindings {
+                apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Custom);
+            }
         } else {
             if p == Profile::Custom {
                 let layout = s.profile.pad_layout().unwrap_or(s.bindings.pad_layout);
@@ -4379,12 +4402,16 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
         s.menu_stick_scale = behavior.menu_stick_scale;
         s.profile = p;
         s.profile_source = ProfileSource::Chosen;
-        let (bindings, _, _) = live_bindings(
+        let (bindings, sens, use_bindings_scale) = live_bindings(
             &s.entries,
             s.is_victory_bindings,
             s.base_sens,
             s.victory_sens_override,
         );
+        if restoring {
+            s.sens = sens;
+            s.use_bindings_scale = use_bindings_scale;
+        }
         s.bindings = Arc::new(bindings);
         sync_atomics(&s);
         (s.path.clone(), s.raw_text.clone(), s.loaded_from_disk)
@@ -5713,6 +5740,13 @@ static MAP_TAKEN_AT: AtomicU64 = AtomicU64::new(0);
 /// open map.
 #[cfg(windows)]
 const MOUSE_TAKES_MAP: usize = 0x4D41_5054;
+/// `wparam` of the `WM_NULL` that asks the window for the capture timer's look
+/// now. No `WM_TIMER`: Windows gives a timer's own only when no input waits, by
+/// which a click to the front is known to be over, and gives a posted one ahead
+/// of the click. (Nor one with an `lparam` of its own, which is taken for the
+/// address of a function to call.)
+#[cfg(windows)]
+const MOUSE_CLIP_LOOK: usize = 0x434C_4950;
 
 /// One mouse packet on the raw-input thread, at `now` (us). With that thread
 /// the title's window gets no `WM_INPUT`, so what the window's handler does
@@ -5761,15 +5795,15 @@ fn os_post_to_window(hwnd: usize, ask: WindowAsk) {
     if with_mock_os(|mock| mock.ops.push(MockOsOp::PostAsk(hwnd, ask))).is_some() {
         return;
     }
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL, WM_TIMER};
-    let (message, wparam) = match ask {
-        WindowAsk::Clip => (WM_TIMER, KBM_CAPTURE_TIMER),
-        WindowAsk::Map => (WM_NULL, MOUSE_TAKES_MAP),
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
+    let wparam = match ask {
+        WindowAsk::Clip => MOUSE_CLIP_LOOK,
+        WindowAsk::Map => MOUSE_TAKES_MAP,
     };
     // SAFETY: messages without pointers to a window of ours; one that is gone
     // fails the call.
     unsafe {
-        let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, message, wparam, 0);
+        let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_NULL, wparam, 0);
     }
 }
 
@@ -6488,10 +6522,13 @@ fn handle_mnk_window_message(
         front_wait_moves(FRONT_CLICK, FRONT_BUTTONS);
     }
 
-    if message == wm::WM_TIMER && wparam == KBM_CAPTURE_TIMER {
+    let timer = message == wm::WM_TIMER && wparam == KBM_CAPTURE_TIMER;
+    if timer || (message == wm::WM_NULL && wparam == MOUSE_CLIP_LOOK) {
         // The title bar keeps the end of a click on it to itself. Windows
         // gives a timer's message only when no input waits to be read.
-        if FRONT_WAIT.load(Ordering::Relaxed) & FRONT_KIND == FRONT_CLICK && !os_main_button_down()
+        if timer
+            && FRONT_WAIT.load(Ordering::Relaxed) & FRONT_KIND == FRONT_CLICK
+            && !os_main_button_down()
         {
             front_wait_moves(FRONT_CLICK, FRONT_BUTTONS);
         }
@@ -11200,6 +11237,9 @@ mod tests {
         // On the title bar, which keeps the end of the click: the timer ends it.
         assert!(!sent(wm::WM_NCLBUTTONDOWN, wm::HTCLOSE as usize));
         left_alone();
+        // Not the look the raw-input thread asked for, read ahead of the click.
+        assert!(sent(wm::WM_NULL, MOUSE_CLIP_LOOK));
+        left_alone();
         assert!(sent(wm::WM_TIMER, KBM_CAPTURE_TIMER));
         assert!(mouse_captured());
     }
@@ -11275,7 +11315,7 @@ mod tests {
         assert_eq!(packet(1_000_000), vec![MockOsOp::PostAsk(TEST_RAW, WindowAsk::Clip)]);
         assert_eq!(packet(1_049_999), vec![]);
         assert_eq!(packet(1_050_000), vec![MockOsOp::PostAsk(TEST_RAW, WindowAsk::Clip)]);
-        assert!(handle_presenter_message(hwnd, wm::WM_TIMER, KBM_CAPTURE_TIMER, 0));
+        assert!(handle_presenter_message(hwnd, wm::WM_NULL, MOUSE_CLIP_LOOK, 0));
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::ClipCenter(TEST_RAW)]);
         assert!(mouse_captured());
         strayed(false);
@@ -12815,6 +12855,87 @@ mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
         false
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn redirected_controls_edits_cannot_replace_an_unread_user_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        if !alone("redirected_controls_edits_cannot_replace_an_unread_user_file", &[]) {
+            return;
+        }
+        let home = xiaohu_core::test_home::TestHome::new("redirect");
+        let file = home.path().join("controls.ini");
+        std::fs::write(&file, "jump = K").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let legacy = home.path().join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("controls.ini"), "profile = custom\njump = J").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&legacy).unwrap();
+        let jump = format_binding("jump");
+        std::env::set_current_dir(cwd).unwrap();
+        assert_eq!(jump, binding_display_name(b'J'));
+        drop(lock);
+        let backup = custom_backup_path(&file);
+        std::fs::write(&backup, "jump = H").unwrap();
+        assert!(set_profile(Profile::Suggested).is_err());
+        assert_eq!(profile(), Profile::Custom);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "jump = H");
+        assert!(rebind_control("jump", b'L').is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "jump = K");
+        std::fs::remove_file(&file).unwrap();
+        rebind_control("jump", b'L').unwrap();
+        rebind_control("jump", b'M').unwrap();
+        assert_eq!(parse_ini_text(&read_controls(&file).unwrap())["jump"], "M");
+        set_profile(Profile::Suggested).unwrap();
+        assert_eq!(parse_ini_text(&read_controls(&backup).unwrap())["jump"], "M");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_custom_backup_leaves_the_preset_in_place_until_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        if !alone("a_locked_custom_backup_leaves_the_preset_in_place_until_retry", &[]) {
+            return;
+        }
+        let _home = xiaohu_core::test_home::TestHome::new("locked-backup");
+        let (_, file) = rebind_control("jump", b'J').unwrap();
+        let custom = std::fs::read(&file).unwrap();
+        let (_, backup) = set_profile(Profile::Suggested).unwrap();
+        let backup = backup.unwrap();
+        let preset = std::fs::read(&file).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&backup).unwrap();
+        assert!(set_profile(Profile::Custom).is_err());
+        assert_eq!(profile(), Profile::Suggested);
+        assert_eq!(std::fs::read(&file).unwrap(), preset);
+        drop(lock);
+        set_profile(Profile::Custom).unwrap();
+        assert_eq!(format_binding("jump"), binding_display_name(b'J'));
+        assert_eq!(std::fs::read(&backup).unwrap(), custom);
+    }
+
+    #[test]
+    fn restoring_custom_keeps_legacy_keys_and_sensitivity_units() {
+        if !alone("restoring_custom_keeps_legacy_keys_and_sensitivity_units", &[]) {
+            return;
+        }
+        let home = xiaohu_core::test_home::TestHome::new("legacy-custom");
+        let file = home.path().join("bindings.ini");
+        std::fs::write(&file, "X = J\nSensitivity = 0.20\n").unwrap();
+        let before = load_config();
+        assert_eq!(profile(), Profile::Custom);
+        set_profile(Profile::Suggested).unwrap();
+        set_profile(Profile::Custom).unwrap();
+        assert_eq!(load_config(), before);
+        assert_eq!(saved_sensitivity(), 0.20);
+        assert!(USE_BINDINGS_SCALE.load(Ordering::Relaxed));
+        let entries = parse_ini_text(&read_controls(&file).unwrap());
+        let legacy = detect_bindings_ini(&file, &entries);
+        assert_eq!(startup_profile(None, &entries, legacy), (None, ProfileSource::Chosen));
+        assert_eq!(live_bindings(&entries, legacy, 1.0, None), ((*before).clone(), 0.20, true));
     }
 
     /// The store itself: a start with a stock `bindings.ini` under

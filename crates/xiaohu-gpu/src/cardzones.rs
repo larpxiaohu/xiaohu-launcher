@@ -220,11 +220,12 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
 }
 
 /// What the title records on this thread now, when lists take timestamps
-/// or their draws are counted (`crate::vis_audit`; none otherwise): for a
+/// or their draws are counted (`crate::vis_audit`) or may be left out
+/// (`crate::unseen`; none otherwise): for a
 /// call translated later on another thread (`XIAOHU_THIN_LISTS`).
 #[inline]
 pub(crate) fn recording_scope() -> Option<&'static str> {
-    if on() || crate::vis_audit::configured() { SCOPE.get() } else { None }
+    if on() || crate::vis_audit::configured() || crate::unseen::configured() { SCOPE.get() } else { None }
 }
 
 /// The timestamps of a list and where they are read.

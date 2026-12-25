@@ -31,7 +31,7 @@ target\
 
 ## 2. First launch
 
-On NVIDIA cards, double-click `Fix-NVIDIA-ShaderHeap.cmd` to set the driver shader heap to 2048 MiB. Accept the administrator prompt. To check the current setting, open PowerShell in the extracted folder and run `.\target\release\victory.exe nv-profile`.
+On NVIDIA cards, double-click `Fix-NVIDIA-ShaderHeap.cmd` to set the driver shader heap to 2048 MiB (1024 MiB on cards of 6 GB and less). Accept the administrator prompt. To check the current setting, open PowerShell in the extracted folder and run `.\target\release\victory.exe nv-profile`.
 
 If Windows selects your integrated GPU, open **Settings → System → Display → Graphics**. Add `target\release\victory.exe` as a desktop app and select **High performance**.
 

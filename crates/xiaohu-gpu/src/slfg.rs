@@ -745,7 +745,17 @@ fn record_hudless(
                     t(&source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                 ];
                 list.ResourceBarrier(&before[..n]);
-                let drawn = crate::planes::record_one(host, list, &target, size, out, &source, scene_format, false);
+                let drawn = crate::planes::record_one(
+                    host,
+                    list,
+                    &target,
+                    size,
+                    out,
+                    &source,
+                    scene_format,
+                    false,
+                    crate::planes::Fade::NONE,
+                );
                 let after = [
                     t(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     t(&source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -1694,16 +1704,38 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
-/// The card the host device is made on first (`host::create_host_device`,
-/// #852): the first hardware card of DXGI's high-performance order, else
-/// DXGI's first card. On a hybrid laptop DXGI's first card is often the
-/// integrated GPU, which Streamline was asked about before (#617).
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+type Card = (String, windows::Win32::Foundation::LUID);
+
+/// The card the host device is made on first (`device::create_host_device`):
+/// the first of [`crate::dxgi::ranked_hardware_adapters`], so the one named by
+/// `XIAOHU_ADAPTER`, and otherwise no virtual screen's and no graphics of the
+/// processor's beside a card of its own. Asked about another one than that,
+/// frame generation and Reflex through Streamline stayed out for the whole run
+/// ([`another_card`]). `XIAOHU_SL_SAME_CARD=0`: DXGI's own first, as before.
+fn default_adapter() -> Option<Card> {
+    let same = xiaohu_core::switch::asked_either("XIAOHU_SL_SAME_CARD", "VICTORY_SL_SAME_CARD").unwrap_or(true);
+    let ours = || crate::dxgi::hardware_adapter_with_luid().map(|(_, name, _, luid)| (name, luid));
+    card_to_check(same, ours, first_of_dxgi)
+}
+
+/// `ours` with the switch on (`same`), DXGI's first where that finds none.
+fn card_to_check(
+    same: bool,
+    ours: impl FnOnce() -> Option<Card>,
+    of_dxgi: impl FnOnce() -> Option<Card>,
+) -> Option<Card> {
+    if same { ours().or_else(of_dxgi) } else { of_dxgi() }
+}
+
+/// The first hardware card of DXGI's high-performance order, else DXGI's first
+/// card. On a hybrid laptop DXGI's first card is often the integrated GPU,
+/// which Streamline was asked about before (#617).
+fn first_of_dxgi() -> Option<Card> {
     // SAFETY: plain factory and adapter queries.
     unsafe {
         let mut listed = Vec::new();
         if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            // As in create_host_device: the order ends at the first error.
+            // The order ends at the first error.
             while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
                 listed.len() as u32,
                 DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
@@ -1727,8 +1759,8 @@ fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
     }
 }
 
-/// The place of the first card of `listed` that `create_host_device` tries:
-/// not a software adapter (a card without a description is tried too).
+/// The place of the first card of `listed` that is no software adapter (a card
+/// without a description is taken too).
 fn first_tried(listed: &[Option<DXGI_ADAPTER_DESC1>]) -> Option<usize> {
     listed.iter().position(|desc| {
         desc.is_none_or(|desc| desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
@@ -1922,7 +1954,7 @@ fn another_card(
 
 #[cfg(test)]
 mod card_tests {
-    use super::{another_card, first_tried};
+    use super::{another_card, card_to_check, first_tried};
     use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Dxgi::{DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE};
 
@@ -1953,6 +1985,18 @@ mod card_tests {
         assert!(
             another_card(Some(luid(2)), luid(1)).is_some_and(|why| why.contains("different card"))
         );
+    }
+
+    /// `XIAOHU_ADAPTER` names the second card, or DXGI's first is a virtual screen's.
+    #[test]
+    fn the_card_the_device_is_made_on_is_the_one_checked() {
+        let ours = || Some(("ours".to_owned(), luid(2)));
+        let first = || Some(("DXGI's first".to_owned(), luid(1)));
+        let checked = |same| card_to_check(same, ours, first).map(|(_, luid)| luid);
+        assert_eq!(checked(true), Some(luid(2)));
+        assert_eq!(checked(false), Some(luid(1)), "switched off: as before");
+        assert_eq!(card_to_check(true, || None, first).map(|(_, luid)| luid), Some(luid(1)));
+        assert_eq!(card_to_check(true, || None, || None), None);
     }
 
     #[test]
@@ -2278,17 +2322,23 @@ fn with_pcl_marker<R>(call: impl FnOnce() -> R) -> R {
     call()
 }
 
-/// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost. The SL result.
-pub(crate) fn reflex_set(mode: u32) -> i32 {
-    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
-    let options = abi::ReflexOptions {
+fn reflex_options(mode: u32, frame_limit_us: u32) -> abi::ReflexOptions {
+    abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: false,
         virtual_key: 0,
         id_thread: 0,
-    };
+    }
+}
+
+/// `slReflexSetOptions`: 0 off, 1 low latency, 2 with boost; `frame_limit_us` the
+/// least time between two frames of the title's (0: no limit), which Streamline
+/// hands to the driver as it is. The SL result.
+pub(crate) fn reflex_set(mode: u32, frame_limit_us: u32) -> i32 {
+    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else { return -1 };
+    let options = reflex_options(mode, frame_limit_us);
     with_reflex_direct(|| {
         // SAFETY: initialized options, serialized with Sleep and GetState.
         unsafe { set(&options) }
@@ -2420,7 +2470,17 @@ struct State {
     restart_pending: bool,
     /// Consecutive `off` rejections during the current pending restart.
     restart_rejects: u32,
+    /// The pending restart is one of [`resetting`]'s: the present queue has run
+    /// dry before the resources go, whatever [`safe_sync`] says.
+    restart_drains: bool,
+    /// A restart met a present without inputs while the submissions were busy: it
+    /// is off, but with the resources kept. They go before it is on again.
+    release_owed: bool,
 }
+
+/// The title resets its frame ([`resetting`]): the next present restarts frame
+/// generation ([`State::take_reset`]).
+static RESET_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// So many presents in a row without a generated frame, with the game in front
 /// and DLSS-G's status 0: the generator has stopped and is restarted.
@@ -2465,6 +2525,22 @@ impl State {
         true
     }
 
+    /// At a present: takes what the title's frame reset `asked` for. Frame
+    /// generation, if on, is turned off with its resources let go, and on again
+    /// a present later: the restart of a stall ([`State::watch`]).
+    fn take_reset(&mut self, asked: &AtomicBool) {
+        if !self.restart_pending && !self.release_owed {
+            self.restart_drains = false;
+        }
+        if !asked.load(Acquire) || !asked.swap(false, AcqRel) || !self.on {
+            return;
+        }
+        self.restart_pending = true;
+        self.restart_rejects = 0;
+        self.restart_drains = true;
+        self.previous_sizes = None;
+    }
+
     /// Updates consecutive UI-tag eligibility independently of the last
     /// provider-accepted `recompose` state. If a disable after a UI gap is
     /// still pending (`self.recompose && !self.recompose_eligible`), eligibility
@@ -2483,6 +2559,11 @@ impl State {
 
     fn desired_recompose(&self, on: bool) -> bool {
         on && !self.recompose_refused && self.recompose_eligible
+    }
+
+    /// Frame generation was asked for and `slDLSSGSetOptions` would not have it.
+    fn turned_down(&self) -> bool {
+        !self.on && self.last_rejected.is_some_and(|(on, ..)| on)
     }
 
     fn options_match(
@@ -2578,15 +2659,13 @@ static OVERLAY_HUDLESS: Mutex<Option<OverlayHudless>> = Mutex::new(None);
 /// allocating `OVERLAY_HUDLESS` (so avoided bytes are reported once per shape).
 static SHARED_HUDLESS_LOGGED: Mutex<Option<([u32; 2], i32)>> = Mutex::new(None);
 
-/// Pure decision: skip allocating/copying `OVERLAY_HUDLESS` and share the title
-/// HUD-less render target directly when `XIAOHU_FG_COMPACT` is on and the title
-/// HUD-less capture already covers the back buffer.
+/// Whether a panel of the layer's needs [`copy_overlay_hudless`]'s copy: not when
+/// [`draw_hudless`] has drawn this present's frame without the interface
+/// (`drawn`). That one has no panel in it either and is the one
+/// [`before_present`] tags; a copy beside it is read by nobody.
 #[inline]
-pub(crate) const fn should_skip_overlay_hudless_copy(
-    fg_compact: bool,
-    title_hudless_fits: bool,
-) -> bool {
-    fg_compact && title_hudless_fits
+pub(crate) const fn overlay_needs_a_copy(drawn: bool) -> bool {
+    !drawn
 }
 
 /// Pure threshold of consecutive overlay-free presents before retiring idle
@@ -2936,11 +3015,39 @@ struct PresentState(State);
 
 impl Drop for PresentState {
     fn drop(&mut self) {
+        MOST.store(self.0.most, Relaxed);
+        TURNED_DOWN.store(self.0.turned_down(), Relaxed);
         *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(&mut self.0));
     }
 }
 
 static FG_PER: AtomicU32 = AtomicU32::new(1);
+/// The most the card generates to one of the title's frames, as [`State::most`]
+/// has it; 0 until DLSS-G was asked.
+static MOST: AtomicU32 = AtomicU32::new(0);
+/// [`State::turned_down`] at the last present.
+static TURNED_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// The frames asked of DLSS-G to each of the title's, within what the card does:
+/// what [`crate::dlssfg::generated_each`] is for the layer's own generators. It
+/// stays through a menu or a load, where DLSS-G rests for a moment. 0: off, paused
+/// (`XIAOHU_FG_MIN_FPS`), Streamline is not there, or its generator does not run
+/// ([`refused`], [`State::turned_down`]): no card memory is kept back for it then.
+pub(crate) fn planned_each() -> u32 {
+    if !live() || !crate::dlss::on() {
+        return 0;
+    }
+    let idle = crate::dlssfg::min_fps_paused()
+        || TURNED_DOWN.load(Relaxed)
+        || refused(QUIET.load(Relaxed), crate::mfg::optiscaler_generates());
+    planned_for(crate::dlssfg::asked(), MOST.load(Relaxed), idle)
+}
+
+/// [`planned_each`] of the count asked for and [`MOST`]: 2x until that is known.
+fn planned_for(asked: u32, most: u32, idle: bool) -> u32 {
+    if idle { 0 } else { asked.min(most.max(1)) }
+}
+
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
@@ -3036,6 +3143,7 @@ pub(crate) fn before_present(
         PresentState(state)
     };
     let state = &mut state.0;
+    state.take_reset(&RESET_ASKED);
     let rearm_off = if auto_rearm_enabled() {
         state.rearm.on_before_present(
             presentation_focused(),
@@ -3051,7 +3159,7 @@ pub(crate) fn before_present(
         REARM_ATTEMPT_COUNT.store(attempt, Relaxed);
         queue_warning(WARN_REARM);
     }
-    let drain_on_restart = safe_sync() && own_present().is_some();
+    let drain_on_restart = (safe_sync() || state.restart_drains) && own_present().is_some();
     let apply = |state: &mut State, on| {
         switch(functions, state, on, wanted, size, drain_on_restart, || {
             if !crate::host::try_settle_for_sync() {
@@ -3064,7 +3172,7 @@ pub(crate) fn before_present(
             }
         })
     };
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && rearm_off.is_none());
+    let inputs = crate::dlssfg::for_streamline(may_generate(wanted, frame, rearm_off.is_some(), crate::minimised::rests()));
     let previous_sizes = state.take_previous(std::time::Instant::now());
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
@@ -3236,6 +3344,15 @@ pub(crate) fn before_present(
             trim_overlay_hudless_idle();
         }
     }
+}
+
+/// Whether this present may be one with generated frames, as far as it is ours to
+/// say: not without a Reflex number, not at the one present a re-arm holds it off,
+/// and not while a minimized game `rests` ([`crate::minimised`]). Then DLSS-G is
+/// off with its resources kept, as in a menu, and what it does not show then is
+/// no refusal ([`QUIET`]).
+fn may_generate(wanted: u32, frame: u64, rearming: bool, rests: bool) -> bool {
+    wanted != 0 && frame != 0 && !rearming && !rests
 }
 
 /// Only successfully tagged inputs can enable generation for this present.
@@ -3466,7 +3583,9 @@ fn switch_with_policy(
     // A restart holds `restart_pending` until the `off` (flags = 0) request is
     // accepted (or retries are exhausted); the next present turns it on again.
     let restarting = state.restart_pending && state.on;
-    let on = on && wanted != 0 && !restarting;
+    // It is off already and is told so once more, without the flag that keeps them.
+    let owed = state.release_owed && !state.on && wanted != 0;
+    let on = on && wanted != 0 && !restarting && !owed;
     let auto_rearm = auto_rearm_enabled();
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
@@ -3507,6 +3626,13 @@ fn switch_with_policy(
     // without it. Both stay 0/false while opt-in switches are off.
     let ui_format = ui_format();
     let desired_recompose = state.desired_recompose(on);
+    if owed {
+        state.release_owed = release_kept(state, size, present_queue, orig_on, settle, |options| {
+            // SAFETY: filled options for viewport 0, on the presenting thread.
+            unsafe { set_options(&viewport, options) }
+        });
+        return;
+    }
     if state.options_match(on, generated, format, ui_format, desired_recompose) {
         return;
     }
@@ -3515,6 +3641,7 @@ fn switch_with_policy(
         crate::mfg::try_unlock_loaded_providers();
     }
     let leaving_fg = release_on_off && was_on && !on && wanted == 0;
+    let mut busy = false;
     let drained = if was_on && !on && (restarting || leaving_fg) && present_queue {
         // Earlier presents on the separate queue may still use the resources.
         match settle() {
@@ -3524,6 +3651,7 @@ fn switch_with_policy(
                 if orig_on && wanted != 0 {
                     state.restart_pending = true;
                 }
+                busy = true;
                 false
             }
             SettleResult::Drained => true,
@@ -3591,6 +3719,7 @@ fn switch_with_policy(
                     if restarting {
                         state.restart_pending = false;
                         state.restart_rejects = 0;
+                        state.release_owed = busy;
                     }
                     FG_PER.store(1, Relaxed);
                     QUIET.store(0, Relaxed);
@@ -3625,6 +3754,47 @@ fn switch_with_policy(
             }
         }
     }
+}
+
+/// Lets go what a restart had to keep ([`State::release_owed`]), DLSS-G being off:
+/// it is told "off" again without the flag, once the present queue has run dry
+/// (`present_queue`: it has one of its own). Whether that is still owed: while the
+/// submissions are busy, for [`MOST_RESTART_REJECTS`] presents at most at which it
+/// would generate (`tagged`), and not after a drain that failed or a refusal. It
+/// is on again at the next present, as after a restart.
+fn release_kept(
+    state: &mut State,
+    size: [u32; 2],
+    present_queue: bool,
+    tagged: bool,
+    settle: impl FnOnce() -> SettleResult,
+    set_options: impl FnOnce(&abi::DlssgOptions) -> i32,
+) -> bool {
+    let settled = if present_queue { settle() } else { SettleResult::Drained };
+    match settled {
+        SettleResult::Busy => {
+            state.restart_rejects += u32::from(tagged);
+            if state.restart_rejects < MOST_RESTART_REJECTS {
+                return true;
+            }
+        }
+        SettleResult::Failed => {}
+        SettleResult::Drained => {
+            let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            options.num_frames_to_generate = 1;
+            options.num_back_buffers = buffers();
+            options.color_width = size[0];
+            options.color_height = size[1];
+            let code = set_options(&options);
+            tracing::info!(
+                code,
+                result = abi::result_name(code),
+                "Streamline: what DLSS Frame Generation kept over the frame reset is let go"
+            );
+        }
+    }
+    state.restart_rejects = 0;
+    false
 }
 
 unsafe extern "C" fn present_error(error: *const i32) {
@@ -3852,6 +4022,33 @@ pub(crate) fn resizing() -> bool {
     ready
 }
 
+/// The title resets its frame, on its render thread, while the submitting
+/// thread may be inside a present. [`resizing`] there called into Streamline
+/// beside that present, let go what it read, and [`PresentState`] then put
+/// "on" back over the off just asked for: no generated frame until the stall
+/// was noticed. So the reset is only asked for here, and the next present,
+/// which holds the presenter's lock, makes it. What frame generation reads are
+/// copies of our own, so nothing of the title's waits for it.
+///
+/// `XIAOHU_SL_RESET_AT_PRESENT=0`: at once, as before.
+#[must_use]
+pub(crate) fn resetting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let at_present = crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_SL_RESET_AT_PRESENT",
+        "VICTORY_SL_RESET_AT_PRESENT",
+        "Streamline's frame generation is reset by the presenting thread",
+    );
+    if !at_present {
+        return resizing();
+    }
+    if live() {
+        RESET_ASKED.store(true, Release);
+    }
+    true
+}
+
 fn resizing_with(
     live: bool,
     state: Option<&mut State>,
@@ -3959,6 +4156,40 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn the_frame_limit_reaches_streamlines_options() {
+        let options = reflex_options(2, 33_333);
+        assert_eq!((options.mode, options.frame_limit_us), (2, 33_333));
+        assert_eq!(reflex_options(1, 0).frame_limit_us, 0);
+    }
+
+    #[test]
+    fn what_is_planned_stays_within_what_the_card_does() {
+        // Not asked yet: 2x, which every card of DLSS-G does.
+        assert_eq!([0, 1, 3].map(|asked| planned_for(asked, 0, false)), [0, 1, 1]);
+        assert_eq!([0, 1, 3, 5].map(|asked| planned_for(asked, 3, false)), [0, 1, 3, 3]);
+        // 4x asked of an 8 GB card, which is held to 2x.
+        assert_eq!(planned_for(3, 1, false), 1);
+        // Paused, or its generator does not run.
+        assert_eq!(planned_for(3, 3, true), 0);
+    }
+
+    #[test]
+    fn a_generator_that_was_turned_down_is_known_until_it_runs() {
+        let mut state = State::default();
+        assert!(!state.turned_down());
+        // A refused "off" says nothing about it.
+        state.last_rejected = Some((false, 0, false, -1));
+        assert!(!state.turned_down());
+        state.last_rejected = Some((true, 1, false, -1));
+        assert!(state.turned_down());
+        state.accept_options(true, 1, 0, 0, false);
+        assert!(!state.turned_down());
+        // 4x refused while 2x runs: it runs.
+        state.last_rejected = Some((true, 3, false, -1));
+        assert!(!state.turned_down());
+    }
 
     #[test]
     fn token_cache_fetches_once_per_interleaved_frame_and_evicts_recycled_pointers() {
@@ -4387,6 +4618,112 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_frame_reset_restarts_the_generator_at_the_next_present_alone() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            abi::RESULT_OK
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let asked = AtomicBool::new(false);
+        let settles = Cell::new(0u32);
+        // As `before_present` does, on a present queue of its own.
+        let present = |state: &mut State, answer: SettleResult| {
+            state.take_reset(&asked);
+            let drains = state.restart_drains;
+            switch(&functions, state, true, 1, [1920, 1080], drains, || {
+                settles.set(settles.get() + 1);
+                answer
+            });
+            CALLS.take()
+        };
+        let sizes = Some([[1280, 720], [960, 540], [1920, 1080]]);
+        let mut state = State { native_most: 1, most: 1, ..State::default() };
+        // Asked while it is off: nothing to restart, now or later.
+        asked.store(true, Relaxed);
+        assert_eq!(present(&mut state, SettleResult::Drained), [(abi::DLSSG_ON, KEEP)]);
+        assert!(present(&mut state, SettleResult::Drained).is_empty());
+
+        // Asked while it is on: the submissions are busy at one present, off
+        // with the resources let go at the next, then on.
+        state.previous_sizes = sizes;
+        asked.store(true, Relaxed);
+        assert!(present(&mut state, SettleResult::Busy).is_empty());
+        assert!(state.on && state.restart_pending);
+        assert_eq!(state.previous_sizes, None);
+        assert_eq!(present(&mut state, SettleResult::Drained), [(abi::DLSSG_OFF, 0)]);
+        assert!(!state.on);
+        assert_eq!(settles.get(), 2);
+        assert_eq!(present(&mut state, SettleResult::Drained), [(abi::DLSSG_ON, KEEP)]);
+        assert!(present(&mut state, SettleResult::Drained).is_empty());
+        assert!(!state.restart_drains, "a later stall's restart drains as the switch says");
+        assert_eq!(settles.get(), 2);
+    }
+
+    /// The first present after a frame reset often has no inputs, and the submitting
+    /// thread may hold the submissions just then: the old size's resources still go
+    /// before it is on again.
+    #[test]
+    fn a_frame_reset_without_inputs_and_with_busy_submissions_lets_the_resources_go_later() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            abi::RESULT_OK
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let asked = AtomicBool::new(false);
+        let settles = Cell::new(0u32);
+        let present = |state: &mut State, tagged, answer: SettleResult| {
+            state.take_reset(&asked);
+            let drains = state.restart_drains;
+            switch(&functions, state, tagged, 1, [1920, 1080], drains, || {
+                settles.set(settles.get() + 1);
+                answer
+            });
+            CALLS.take()
+        };
+        let running = || State { on: true, generated: 1, native_most: 1, most: 1, ..State::default() };
+
+        let mut state = running();
+        asked.store(true, Relaxed);
+        assert_eq!(present(&mut state, false, SettleResult::Busy), [(abi::DLSSG_OFF, KEEP)]);
+        // A long load: asked for at each present, and busy ones there do not count.
+        for _ in 0..MOST_RESTART_REJECTS * 2 {
+            assert!(present(&mut state, false, SettleResult::Busy).is_empty());
+        }
+        assert_eq!(present(&mut state, true, SettleResult::Drained), [(abi::DLSSG_OFF, 0)]);
+        assert_eq!(settles.get(), 2 + MOST_RESTART_REJECTS * 2, "never without the drain");
+        assert_eq!(present(&mut state, true, SettleResult::Drained), [(abi::DLSSG_ON, KEEP)]);
+        assert!(state.on && !state.restart_drains && !state.release_owed);
+
+        // Busy for good: it generates again all the same.
+        let mut state = running();
+        asked.store(true, Relaxed);
+        assert_eq!(present(&mut state, false, SettleResult::Busy), [(abi::DLSSG_OFF, KEEP)]);
+        for _ in 0..MOST_RESTART_REJECTS {
+            assert!(present(&mut state, true, SettleResult::Busy).is_empty());
+        }
+        assert_eq!(present(&mut state, true, SettleResult::Busy), [(abi::DLSSG_ON, KEEP)]);
+
+        // A menu alone keeps them, as ever.
+        let mut state = running();
+        assert_eq!(present(&mut state, false, SettleResult::Busy), [(abi::DLSSG_OFF, KEEP)]);
+        assert_eq!(present(&mut state, true, SettleResult::Busy), [(abi::DLSSG_ON, KEEP)]);
+    }
+
+    #[test]
     fn only_restarts_on_the_present_queue_settle_before_set_options() {
         use std::cell::{Cell, RefCell};
         thread_local! {
@@ -4440,6 +4777,36 @@ pub(super) mod tests {
         assert_eq!(run(&mut state, true, 0, SettleResult::Failed), (0, vec![(abi::DLSSG_OFF, KEEP)]));
         assert!(!state.on);
         assert_eq!(state.restarts, 0);
+    }
+
+    #[test]
+    fn a_minimized_game_that_rests_generates_nothing_and_goes_on_with_what_it_had() {
+        use std::cell::RefCell;
+        thread_local! {
+            static CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
+        }
+        unsafe extern "C" fn set(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: `switch` passes filled options.
+            let options = unsafe { &*options };
+            CALLS.with_borrow_mut(|calls| calls.push((options.mode, options.flags)));
+            abi::RESULT_OK
+        }
+        const KEEP: u32 = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let functions = Functions { dlssg_set_options: Some(set), ..Functions::default() };
+        let mut state = State { native_most: 1, most: 1, ..State::default() };
+        let mut present = |rests| {
+            let tagged = may_generate(1, 7, false, rests);
+            switch(&functions, &mut state, tagged, 1, [1920, 1080], true, || panic!("nothing is let go"));
+            (CALLS.take(), state.on)
+        };
+        assert_eq!(present(false), (vec![(abi::DLSSG_ON, KEEP)], true));
+        assert_eq!(present(true), (vec![(abi::DLSSG_OFF, KEEP)], false));
+        assert_eq!(present(true), (vec![], false));
+        assert_eq!(present(false), (vec![(abi::DLSSG_ON, KEEP)], true), "at the first present after it");
+
+        assert!(!may_generate(0, 7, false, false), "off");
+        assert!(!may_generate(1, 0, false, false), "no Reflex number");
+        assert!(!may_generate(1, 7, true, false), "the one present of a re-arm");
     }
 
     #[test]
@@ -5203,12 +5570,10 @@ pub(super) mod tests {
 
     #[test]
     fn fg_compact_shares_title_hudless_and_bounds_overlay_idle_retirement() {
-        // Off: never skips overlay copy.
-        assert!(!should_skip_overlay_hudless_copy(false, true));
-        assert!(!should_skip_overlay_hudless_copy(false, false));
-        // On: skips duplicate overlay copy iff title HUD-less fits the back buffer.
-        assert!(should_skip_overlay_hudless_copy(true, true));
-        assert!(!should_skip_overlay_hudless_copy(true, false));
+        // The frame drawn without the interface is tagged: no copy beside it,
+        // whatever `XIAOHU_FG_COMPACT` says. Without it the panel needs its own.
+        assert!(!overlay_needs_a_copy(true));
+        assert!(overlay_needs_a_copy(false));
 
         // Idle retirement always waits past swapchain_buffers + 4 (in-flight Streamline tags),
         // and uses 60 presents when calm to avoid reallocating on quick menu toggles.

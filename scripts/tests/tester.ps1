@@ -351,6 +351,24 @@ exit $LASTEXITCODE
     $said = Hide-Extra 'Commit:    30.1 GB/32.0 GB used (1.9 GB free); largest now: victory 9.0 GB, Bank 2 Go 3.1 GB, chat 200 MB, cut of...; Windows event 2004: secret app 4.0 GB (at 12:00:01)'
     Check ($said -ceq 'Commit:    30.1 GB/32.0 GB used (1.9 GB free); largest now: victory 9.0 GB, a program 3.1 GB, a program 200 MB, a program; Windows event 2004: a program 4.0 GB (at 12:00:01)') "other programs keep their size and lose their name ($said)"
 
+    # 14b. How many frames a saved choice comes to on this PC, as the launcher starts it.
+    foreach ($fn in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-FrameGenTimes', 'Get-Setting' }, $true)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    . (Join-Path $source 'scripts\launch-checks.ps1')
+    $gtx = @{ CardName = 'NVIDIA GeForce GTX 1660'; Card = 'nvidia'; CardMB = 6144; Hz = 144 }
+    $rx = @{ CardName = 'AMD Radeon RX 6600'; Card = 'amd'; CardMB = 8176; Hz = 144 }
+    $rx60 = @{ CardName = 'AMD Radeon RX 6600'; Card = 'amd'; CardMB = 8176; Hz = 60 }
+    $rtx = @{ CardName = 'NVIDIA GeForce RTX 4070'; Card = 'nvidia'; CardMB = 12282; Hz = 60 }
+    $bad = @(foreach ($r in @(
+        @('GTX 16, 3x', $gtx, @{ VICTORY_MENU_FRAMEGEN = '3' }, 2), @('GTX 16, 3x, switch on', $gtx, @{ VICTORY_MENU_FRAMEGEN = '3'; XIAOHU_FG_SAVED_X = '1' }, 3),
+        @('GTX 16, 4x of MVFG, switch on', $gtx, @{ VICTORY_MENU_FRAMEGEN = '4'; VICTORY_MENU_FG_TYPE = 'mvfg'; XIAOHU_FG_SAVED_X = '1' }, 4),
+        @('GTX 16, 3x of FSR', $gtx, @{ VICTORY_MENU_FRAMEGEN = '3'; VICTORY_MENU_FG_TYPE = 'fsr' }, 2), @('GTX 16, 2x', $gtx, @{ VICTORY_MENU_FRAMEGEN = '2' }, 2),
+        @('GTX 16, nothing saved', $gtx, @{}, 0), @('RX, 4x, switch on', $rx, @{ VICTORY_MENU_FRAMEGEN = '4'; XIAOHU_FG_SAVED_X = '1' }, 4), @('RX, 4x, 60 Hz, switch on', $rx60, @{ VICTORY_MENU_FRAMEGEN = '4'; XIAOHU_FG_SAVED_X = '1' }, 2),
+        @('RX, 4x', $rx, @{ VICTORY_MENU_FRAMEGEN = '4' }, 2), @('RTX, nothing saved', $rtx, @{}, 2), @('RTX, 3x', $rtx, @{ VICTORY_MENU_FRAMEGEN = '3' }, 3))) {
+        $got = Get-FrameGenTimes $r[1] $r[2] '3'
+        if ($got -ne $r[3]) { "$($r[0]): $got instead of $($r[3])" }
+    })
+    Check ($bad.Count -eq 0) "a saved frame generation is counted as the launcher starts it $($bad -join '; ')"
+
     # 15. The list itself: every row whole, simple words of the switches documented or named in the list's own notes.
     $table = Import-PowerShellDataFile -LiteralPath (Join-Path $source 'scripts\tester-tests.psd1')
     $bad = @($table.Tests | Where-Object { -not $_.Id -or $_.Id -notmatch '^[a-z0-9-]+$' -or -not $_.Title -or -not $_.Text -or -not $_.Env.Count -or -not $_.Who.Count -or -not $_.Minutes })

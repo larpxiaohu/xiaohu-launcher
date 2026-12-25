@@ -257,9 +257,9 @@ impl Figures {
             self.budget,
             margin_least(),
             small_card_overhead(),
-            fg_headroom_for(crate::dlssfg::planned_each()),
+            fg_headroom_now(),
             shared_or_commit_tight(),
-            fg_headroom_in_target_override().unwrap_or_else(card12_profile),
+            fg_in_large(),
         )
     }
 
@@ -381,6 +381,118 @@ fn fg_headroom_for(generated_each: u32) -> u64 {
     }
     let extra = u64::from(generated_each.saturating_sub(1)) * (128 << 20);
     ((512 << 20) + extra).min(1024 << 20)
+}
+
+/// `XIAOHU_FG_ROOM_ONCE` (alias `VICTORY_FG_ROOM_ONCE`, on by default): on
+/// NVIDIA cards of 6 and 8 GB what frame generation is to find free is taken
+/// off once, here, by the generator that runs. Off is as in 3.6: the
+/// launcher takes 512 MB (DLSS) or 128 MB (FSR) off `--card-budget`, and
+/// [`fg_headroom_for`] is taken off what is left. The launcher reads the same
+/// switch (`Get-SmallCardBudgetMB` in `scripts/play-foxhound.ps1`).
+const FG_ROOM_SWITCH: &str = "XIAOHU_FG_ROOM_ONCE";
+const FG_ROOM_SWITCH_ALIAS: &str = "VICTORY_FG_ROOM_ONCE";
+
+/// Cards of 6 and 8 GB, by their own memory in MiB as DXGI gives it: some 256
+/// less than the driver names (an RTX 5060 of 8,151 has 7,895).
+const CARDS_6_8_GB_MB: std::ops::Range<u64> = 5_632..8_704;
+
+/// What FSR's generator and MVFG are to find free on such a card, for 2x and
+/// for each generated frame more. Theirs is less than DLSS's 357 to 706 MB: FSR's
+/// context is 118 MB at 1440p, MVFG's 65 at 1080p, and the layer's textures
+/// beside either some 105. [`small_card_overhead`] is more than that and stays
+/// free in any case, so by this no more is kept than with frame generation off.
+const FG_HEADROOM_LIGHT: u64 = 160 << 20;
+const FG_HEADROOM_LIGHT_MORE: u64 = 32 << 20;
+
+static FG_ROOM_ONCE: OnceLock<bool> = OnceLock::new();
+
+/// Whether [`FG_ROOM_SWITCH`] holds on this card. Any other card, by maker or
+/// by size, keeps what it had.
+fn fg_room_once_for(asked: Option<bool>, vendor_id: u32, own_mb: u64) -> bool {
+    asked.unwrap_or(true)
+        && vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID
+        && CARDS_6_8_GB_MB.contains(&own_mb)
+}
+
+/// Decides and logs [`fg_room_once_for`] once the card is known (honours
+/// `XIAOHU_SIMULATE_VRAM_MB`).
+pub(crate) fn init_fg_room() {
+    FG_ROOM_ONCE.get_or_init(|| {
+        let asked = xiaohu_core::switch::asked_either(FG_ROOM_SWITCH, FG_ROOM_SWITCH_ALIAS);
+        let (vendor, own_mb) =
+            crate::dxgi::selected_adapter().map_or((0, 0), |a| (a.vendor_id, a.dedicated_vram_mb));
+        let on = fg_room_once_for(asked, vendor, own_mb);
+        tracing::info!(
+            on,
+            card_vram_mb = own_mb,
+            "card memory: frame generation's room is taken off once, by its generator (XIAOHU_FG_ROOM_ONCE)"
+        );
+        on
+    });
+}
+
+/// What frame generation is to find free, by the generator.
+fn fg_headroom_by(generator: crate::dlssfg::Generator, generated_each: u32) -> u64 {
+    use crate::dlssfg::Generator;
+    match (generator, generated_each) {
+        (_, 0) => 0,
+        (Generator::Dlss, each) => fg_headroom_for(each),
+        (Generator::Fsr | Generator::Mvfg, each) => {
+            FG_HEADROOM_LIGHT + u64::from(each - 1) * FG_HEADROOM_LIGHT_MORE
+        }
+    }
+}
+
+/// What the target and the placement of copies leave free for frame
+/// generation now.
+fn fg_headroom_now() -> u64 {
+    if FG_ROOM_ONCE.get() == Some(&true) {
+        let (generator, each) = crate::dlssfg::reserved_each();
+        fg_headroom_by(generator, each)
+    } else {
+        match crate::dlssfg::planned_each() {
+            0 => fg_headroom_beside(0, crate::slfg::planned_each(), streamline_counts),
+            each => fg_headroom_of_large(crate::dlssfg::reserved_each().0, each, mvfg_by_pictures),
+        }
+    }
+}
+
+/// What is kept free on every other card than [`fg_room_once_for`] names: 512 MiB for
+/// any generator at 2x, as ever. MVFG's further frames are pictures alone (`takes` in
+/// `crate::fgroom`): they are counted as on the small cards, not as DLSS's 128 MiB
+/// each, which kept 768 of an 8 GB card for its 4x.
+fn fg_headroom_of_large(generator: crate::dlssfg::Generator, each: u32, by_pictures: impl Fn() -> bool) -> u64 {
+    match (generator, each) {
+        (crate::dlssfg::Generator::Mvfg, 2..) if by_pictures() => {
+            fg_headroom_for(1) + u64::from(each - 1) * FG_HEADROOM_LIGHT_MORE
+        }
+        _ => fg_headroom_for(each),
+    }
+}
+
+/// [`fg_headroom_for`] where the layer's own generators make `own` frames to each of
+/// the title's and Streamline `streamline`: its DLSS takes the same of the card, and
+/// until 3.6 nothing was left free for it (a 12 GB card on the Series X profile;
+/// 10 GB and 16 GB cards keep nothing for either).
+fn fg_headroom_beside(own: u32, streamline: u32, counts: impl FnOnce() -> bool) -> u64 {
+    fg_headroom_for(if own == 0 && streamline != 0 && counts() { streamline } else { own })
+}
+
+/// Goes with `XIAOHU_FG_SAVED_X` (alias `VICTORY_FG_SAVED_X`, off by default): what keeps
+/// a saved 3x or 4x of MVFG also counts it by what it takes.
+pub(crate) fn mvfg_by_pictures() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::asked_either("XIAOHU_FG_SAVED_X", "VICTORY_FG_SAVED_X").unwrap_or(false))
+}
+
+/// `XIAOHU_SL_FG_ROOM` (alias `VICTORY_SL_FG_ROOM`), off until its run.
+pub(crate) fn streamline_counts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_SL_FG_ROOM", "VICTORY_SL_FG_ROOM").unwrap_or(false);
+        tracing::info!(on, "card memory: room is kept for Streamline's frame generation too (XIAOHU_SL_FG_ROOM)");
+        on
+    })
 }
 
 /// Lower DXGI local-VRAM budget bound (inclusive, in MiB) for the automatic
@@ -536,6 +648,12 @@ fn fg_headroom_in_target_override() -> Option<bool> {
     })
 }
 
+/// Whether budgets of 7.5 GiB and more keep frame generation's headroom free,
+/// in the target and in the placement of copies alike.
+fn fg_in_large() -> bool {
+    fg_headroom_in_target_override().unwrap_or_else(card12_profile)
+}
+
 /// Optional override (`XIAOHU_PLACE_LIMIT_PCT`, 0..=100) for the copy-placement
 /// ceiling percentage of budget in [`may_place`].
 fn place_limit_pct_override() -> Option<u64> {
@@ -615,6 +733,8 @@ fn target_for(
 /// - On small cards (`< 7.5 GiB`) or under shared/commit pressure: respects
 ///   [`target_for`] and active FG headroom minus `reserve()`, preventing host
 ///   copies from crowding out streamed textures and frame generation.
+/// - `fg_in_large` ([`fg_in_large`]): the target keeps the FG headroom free on
+///   larger cards too; while frames are generated the ceiling follows it.
 fn place_limit_for_with_card12(
     f: Figures,
     margin_floor: u64,
@@ -622,15 +742,16 @@ fn place_limit_for_with_card12(
     fg_headroom: u64,
     tight: bool,
     card12: bool,
+    fg_in_large: bool,
 ) -> u64 {
-    if f.budget < SMALL_CARD_BUDGET || tight || card12 {
+    if f.budget < SMALL_CARD_BUDGET || tight || card12 || (fg_in_large && fg_headroom > 0) {
         let target = target_for_with_large_fg(
             f.budget,
             margin_floor,
             small_overhead,
             fg_headroom,
             tight,
-            card12,
+            fg_in_large,
         );
         (target / 10 * 8).min(target.saturating_sub(f.reserve()))
     } else {
@@ -646,7 +767,7 @@ fn place_limit_for(
     fg_headroom: u64,
     tight: bool,
 ) -> u64 {
-    place_limit_for_with_card12(f, margin_floor, small_overhead, fg_headroom, tight, false)
+    place_limit_for_with_card12(f, margin_floor, small_overhead, fg_headroom, tight, false, false)
 }
 
 /// Pure pressure predicate: true when DXGI `NON_LOCAL` shared GPU usage is at
@@ -732,6 +853,18 @@ struct Look {
     sample_gen: u64,
 }
 
+impl Look {
+    /// The system's figures were asked: ends their `sample`, and the look has
+    /// the count of samples from now on. Only here, so only under [`LOOK`]'s
+    /// lock: counted before it, the count ran ahead of the look, and of two
+    /// looks at once the one with the older count could be kept last. Then
+    /// every reservation ([`reserve_committed_card`]) found the look stale and
+    /// asked again without a pause until the next one, up to [`HELD`].
+    fn end_sample(&mut self, sample: crate::admission::SampleGuard<'_>, succeeded: bool) {
+        self.sample_gen = sample.finish(succeeded);
+    }
+}
+
 static LOOK: Mutex<Look> = Mutex::new(Look {
     frame: 0,
     at: None,
@@ -792,6 +925,44 @@ pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
 }
 
+/// [`room`] for the title's streaming pause ([`pause_room_of`]), in a word
+/// of its own as [`ROOM_LOOK`] is.
+static PAUSE_ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+
+/// What the pool may still grow by in the title's streaming pause as of the
+/// last look, with the count of looks it is from: read as [`room`], for
+/// `crate::pager`'s loan.
+pub(crate) fn pause_room() -> (u64, Option<u64>) {
+    read_room(&PAUSE_ROOM_LOOK)
+}
+
+/// The most the pool may put on the card past its target in the title's
+/// streaming pause. A pool refused there ends the run (`crate::pager`),
+/// while some hundreds of MB past the target are moved to system memory by
+/// the OS.
+pub(crate) const PAUSE_SPILL: u64 = 512 << 20;
+
+/// What the pool may grow by in the title's streaming pause: its room
+/// ([`pool_room`]) and [`PAUSE_SPILL`], as far as the memory shared with the
+/// card has that free under its last 5%. A card past its target already has
+/// used that much of it. Nothing is added on UMA, with no figures of the
+/// shared memory, or with the system's `commit` nearly out or not known.
+pub(crate) fn pause_room_of(
+    s: Snapshot,
+    pending: u64,
+    free: u64,
+    commit: Option<crate::commit_pressure::CommitPressure>,
+) -> u64 {
+    let enough = commit.is_some_and(|c| c != crate::commit_pressure::CommitPressure::Critical);
+    let spill = if s.discrete && enough {
+        let most = s.non_local_budget - s.non_local_budget / NON_LOCAL_MARGIN_DIVISOR;
+        PAUSE_SPILL.min(most.saturating_sub(s.non_local_used))
+    } else {
+        0
+    };
+    pool_room(s.local, pending, free.saturating_add(spill))
+}
+
 /// What the title's streamed memory may grow by with the card's use kept at
 /// or under the target: the card's free memory under it, past everything on
 /// the card now (whoever's) and the `pending` bytes admitted and not yet in
@@ -812,6 +983,7 @@ fn pool_room(f: Figures, pending: u64, free: u64) -> u64 {
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
+    publish_room(&PAUSE_ROOM_LOOK, room);
 }
 
 /// Whether the last published VRAM look was at or over target (lock-free,
@@ -1150,7 +1322,7 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
             .is_none_or(|at| now.saturating_duration_since(at) >= PRESSURE_CHECK_INTERVAL);
         (need, l.avail_page_file)
     };
-    let (avail_page_file, raw, sample_gen, heaps, taken) = {
+    let (avail_page_file, sample, raw, heaps, taken) = {
         let _hitch = if background {
             crate::hitch::PagingSub::BudgetBg.enter()
         } else {
@@ -1159,14 +1331,14 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
         let avail = if need_commit_check { query_avail_page_file() } else { cached_avail };
         let sample = crate::admission::begin_sample();
         let raw = host.video_memory();
-        let sample_gen = sample.finish(raw.is_some());
         crate::pager::sample_local_budget(raw);
         let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
-        (avail, raw, sample_gen, heaps, taken)
+        (avail, sample, raw, heaps, taken)
     };
     let uma = host.uma_classification();
     let asked = ASKED.load(Relaxed);
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    l.end_sample(sample, raw.is_some());
     if need_commit_check {
         l.avail_page_file = avail_page_file;
         l.pressure_checked = Some(now);
@@ -1187,21 +1359,7 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
     l.shared_used = shared_used;
     let tight = is_shared_or_commit_tight(shared_budget, shared_used, l.avail_page_file);
     let was_tight = TIGHT.swap(tight, Relaxed);
-    if tight && !was_tight {
-        tracing::warn!(
-            shared_used_mb = shared_used >> 20,
-            shared_budget_mb = shared_budget >> 20,
-            avail_commit_mb = l.avail_page_file.unwrap_or(0) >> 20,
-            "card memory: shared GPU or OS commit tight; tightening VRAM trims before 0x8007000E"
-        );
-    } else if !tight && was_tight {
-        tracing::info!(
-            shared_used_mb = shared_used >> 20,
-            shared_budget_mb = shared_budget >> 20,
-            avail_commit_mb = l.avail_page_file.unwrap_or(0) >> 20,
-            "card memory: shared GPU and OS commit pressure cleared"
-        );
-    }
+    let avail_commit_mb = l.avail_page_file.unwrap_or(0) >> 20;
     l.heaps = heaps;
     let figs = l.figures.map(|s| s.local);
     let pending_card = crate::admission::pending_bytes(crate::hostmem::Place::Card);
@@ -1209,7 +1367,11 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
         &ROOM_LOOK,
         figs.map(|f| pool_room(f, pending_card, heaps.saturating_sub(taken))),
     );
-    l.sample_gen = sample_gen;
+    let commit = crate::commit_pressure::measured();
+    publish_room(
+        &PAUSE_ROOM_LOOK,
+        l.figures.map(|s| pause_room_of(s, pending_card, heaps.saturating_sub(taken), commit)),
+    );
     OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
     let wm_change = publish_watermarks(&mut l.watermarks, figs, tight);
     l.placed_look = advance_placed_word_carrying_delta(&PLACED_SINCE, placed_before);
@@ -1220,6 +1382,24 @@ fn refresh_look_unlocked(host: &crate::host::Host, frame: u64, background: bool)
     }
     let out = (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen);
     drop(l);
+    // Said with the look let go: a warning can wait for the disk, this one comes
+    // when Windows is paging, and every thread that asks for the card's figures
+    // would stand behind it.
+    if tight && !was_tight {
+        tracing::warn!(
+            shared_used_mb = shared_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            avail_commit_mb,
+            "card memory: shared GPU or OS commit tight; tightening VRAM trims before 0x8007000E"
+        );
+    } else if !tight && was_tight {
+        tracing::info!(
+            shared_used_mb = shared_used >> 20,
+            shared_budget_mb = shared_budget >> 20,
+            avail_commit_mb,
+            "card memory: shared GPU and OS commit pressure cleared"
+        );
+    }
     vram_reserve_look(host, figs);
     if crate::vram_stock::enabled() {
         let idle = crate::mips::kept_bytes_atomic().saturating_add(crate::texheap::empty_bytes());
@@ -1283,7 +1463,7 @@ fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
     }
     let sample = crate::admission::begin_sample();
     let raw = host.video_memory();
-    let sample_gen = sample.finish(raw.is_some());
+    l.end_sample(sample, raw.is_some());
     let uma = host.uma_classification();
     crate::pager::sample_local_budget(raw);
     let (shared_budget, shared_used) = match raw {
@@ -1325,7 +1505,11 @@ fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
         &ROOM_LOOK,
         figs.map(|f| pool_room(f, pending_card, heaps.saturating_sub(taken))),
     );
-    l.sample_gen = sample_gen;
+    let commit = crate::commit_pressure::measured();
+    publish_room(
+        &PAUSE_ROOM_LOOK,
+        l.figures.map(|s| pause_room_of(s, pending_card, heaps.saturating_sub(taken), commit)),
+    );
     OVER_TARGET_CACHED.store(over_target_from_figures(figs), Ordering::Release);
     let wm_change = publish_watermarks(&mut l.watermarks, figs, tight);
     l.placed_look = reset_placed_word(&PLACED_SINCE);
@@ -1853,6 +2037,12 @@ pub(crate) struct Pressure {
     bounces: u32,
     /// Frames since the last lowering (saturating).
     since_lower: u32,
+    /// Frames in a row with nothing refused at this level, while it leaves the
+    /// near textures whole ([`CARD_OVER_MOST`] or less).
+    rest: u32,
+    /// The refusals that run now came after a rest at least as long as the calm
+    /// the bounces ask for (`XIAOHU_PRESSURE_NEW_SPELL`).
+    rested: bool,
 }
 
 /// One frame's figures for [`Pressure::step`].
@@ -1940,15 +2130,46 @@ impl Default for Pressure {
 
 impl Pressure {
     /// At level 0, with no lowering behind it.
-    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+    const NEW: Pressure =
+        Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX, rest: 0, rested: false };
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
-        self.step_with_decay(s, bounce_decay_enabled())
+        self.step_with(s, bounce_decay_enabled(), crate::perf_flags::pressure_new_spell())
     }
 
+    #[cfg(test)]
     fn step_with_decay(&mut self, s: Sample, decay_any_level: bool) -> Option<u32> {
+        self.step_with(s, decay_any_level, true)
+    }
+
+    /// `new_spell`: a shortage that comes after a long rest does not pay the
+    /// calm an old one asked for. The bounces end only at level 0, and a card
+    /// past its target never gets there: it is held at [`CARD_OVER_MOST`]. Three
+    /// bounces of a loading screen then made every later handful of refusals
+    /// cost the nearest textures two levels for two minutes, for the whole run.
+    /// The rest asked for is the bounces' own calm, so the near textures go down
+    /// and up no more often than the bounces allow.
+    fn step_with(&mut self, s: Sample, decay_any_level: bool, new_spell: bool) -> Option<u32> {
+        let level = self.level;
+        let changed = self.step_level(s, decay_any_level, new_spell);
+        if self.level != level {
+            self.rest = 0;
+        }
+        changed
+    }
+
+    fn step_level(&mut self, s: Sample, decay_any_level: bool, new_spell: bool) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        if s.refused > 0 {
+            // (Asked at the first frame of a run of refusals.)
+            if self.rest > 0 {
+                self.rested = self.rest >= LOWER_FRAMES << self.bounces;
+                self.rest = 0;
+            }
+        } else if self.level <= CARD_OVER_MOST {
+            self.rest = self.rest.saturating_add(1);
+        }
         if decay_any_level
             && self.since_lower != u32::MAX
             && self.since_lower.is_multiple_of(BOUNCE_FRAMES)
@@ -1968,6 +2189,10 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
                 self.hot = 0;
+                // From here on the near textures pay.
+                if self.level == CARD_OVER_MOST && std::mem::take(&mut self.rested) && new_spell {
+                    self.bounces = 0;
+                }
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
@@ -2382,9 +2607,10 @@ fn active_place_limit_with_pending(s: Snapshot, used_before_request: u64, pendin
             s.local,
             margin_least(),
             small_card_overhead(),
-            fg_headroom_for(crate::dlssfg::planned_each()),
+            fg_headroom_now(),
             shared_or_commit_tight(),
             card12_profile(),
+            fg_in_large(),
         ),
     };
     s.spill_cap_with_pending(used_before_request, pending_pc)
@@ -2820,16 +3046,8 @@ const PACK_COPIES_UNDER: u64 = 10 << 30;
 /// each copy committed. `XIAOHU_PACK_COPIES=1` or `0` (alias
 /// `VICTORY_PACK_COPIES`) says it for the run, whatever the card.
 pub(crate) fn pack_copies() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> = std::sync::LazyLock::new(|| {
-        let raw = std::env::var("XIAOHU_PACK_COPIES")
-            .or_else(|_| std::env::var("VICTORY_PACK_COPIES"))
-            .ok();
-        match raw.as_deref().map(str::trim) {
-            Some("1") => Some(true),
-            Some("0") => Some(false),
-            _ => None,
-        }
-    });
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| xiaohu_core::switch::asked_either("XIAOHU_PACK_COPIES", "VICTORY_PACK_COPIES"));
     // By the first figures there are, and then for the run, as
     // [`share_pool`].
     static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3429,6 +3647,84 @@ mod tests {
         assert_eq!(target_for(b6, margin, overhead, 0, true), t6_off - TIGHT_TRIM_EXTRA);
     }
 
+    /// The room is taken once on NVIDIA's 6 and 8 GB, and nowhere else.
+    #[test]
+    fn frame_generations_room_is_taken_once_on_nvidia_cards_of_6_and_8_gb_only() {
+        const NVIDIA: u32 = crate::hwrt_policy::NVIDIA_VENDOR_ID;
+        for own in [5_920, 6_144, 7_895, 8_192, 8_703] {
+            assert!(fg_room_once_for(None, NVIDIA, own), "{own} MiB");
+            assert!(fg_room_once_for(Some(true), NVIDIA, own), "{own} MiB");
+            assert!(!fg_room_once_for(Some(false), NVIDIA, own), "{own} MiB");
+            for other in [0x1002, 0x8086, 0] {
+                assert!(!fg_room_once_for(None, other, own), "maker {other:#x}, {own} MiB");
+                assert!(!fg_room_once_for(Some(true), other, own), "maker {other:#x}, {own} MiB");
+            }
+        }
+        for own in [0, 4_095, 8_704, 10_053, 12_010, 16_384, 24_576] {
+            assert!(!fg_room_once_for(Some(true), NVIDIA, own), "{own} MiB");
+        }
+    }
+
+    /// The budgets of real cards: what Windows left an RTX 5060 in the world
+    /// (7,066 MB) and an RTX 4050 laptop (5,152 MB), and what the launcher of
+    /// 3.5.2 made of them.
+    #[test]
+    fn a_small_cards_target_with_each_generator() {
+        use crate::dlssfg::Generator;
+        let target = |budget_mb: u64, fg: u64| {
+            target_for(budget_mb * MIB, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg, false)
+        };
+        for (windows, asked_dlss) in [(7_066u64, 6_620u64), (5_152, 4_864)] {
+            let off = target(windows, 0);
+            assert_eq!(off, (windows - 512) * MIB);
+            // Until 3.6: the launcher's 512 MB and the engine's.
+            let before = target(windows.min(asked_dlss), fg_headroom_for(1));
+            let dlss = target(windows, fg_headroom_by(Generator::Dlss, 1));
+            assert!(dlss >= before + 280 * MIB, "{windows}: {} MB more", (dlss - before) / MIB);
+            // DLSS takes 357 to 706 MB as it starts: 732 stay free on the 8 GB card,
+            // 673 on the 6 GB one.
+            let free = windows * MIB - dlss;
+            assert_eq!(free, (windows * MIB / 32).max(MARGIN_LEAST) + 512 * MIB);
+            // The guard that lets generation go on asks for 384 MB.
+            assert!(free >= 384 * MIB);
+            for light in [Generator::Fsr, Generator::Mvfg] {
+                assert_eq!(target(windows, fg_headroom_by(light, 1)), off, "{windows}, {}", light.name());
+            }
+        }
+        // Frame generation off, whoever would generate: nothing.
+        for generator in [Generator::Dlss, Generator::Fsr, Generator::Mvfg] {
+            assert_eq!(fg_headroom_by(generator, 0), 0);
+        }
+        // DLSS keeps what it had, MVFG's further frames count.
+        assert_eq!(fg_headroom_by(Generator::Dlss, 2), fg_headroom_for(2));
+        assert_eq!(fg_headroom_by(Generator::Mvfg, 2), 192 * MIB);
+    }
+
+    #[test]
+    fn streamlines_frames_have_room_on_a_12_gb_card() {
+        // A 4070 as Windows leaves it, on the Series X profile, where the room counts.
+        let budget = 10_826 * MIB;
+        let target = |fg: u64| target_for_with_large_fg(budget, MARGIN_LEAST, 0, fg, false, true);
+        let ours = fg_headroom_beside(1, 0, || panic!("Streamline is not there"));
+        assert_eq!(ours, fg_headroom_for(1));
+        assert_eq!(fg_headroom_beside(0, 1, || true), ours);
+        assert_eq!(target(fg_headroom_beside(0, 1, || true)), target(0) - 512 * MIB);
+        assert_eq!(fg_headroom_beside(0, 1, || false), 0, "as in 3.6");
+        assert_eq!(fg_headroom_beside(0, 0, || panic!("frame generation is off")), 0);
+    }
+
+    #[test]
+    fn mvfgs_further_frames_are_counted_by_their_pictures_on_every_card() {
+        use crate::dlssfg::Generator;
+        for generator in [Generator::Dlss, Generator::Fsr, Generator::Mvfg] {
+            assert_eq!(fg_headroom_of_large(generator, 0, || true), 0);
+            assert_eq!(fg_headroom_of_large(generator, 1, || true), 512 * MIB, "{}", generator.name());
+        }
+        assert_eq!(fg_headroom_of_large(Generator::Mvfg, 3, || true), 576 * MIB);
+        assert_eq!(fg_headroom_of_large(Generator::Mvfg, 3, || false), 768 * MIB);
+        assert_eq!(fg_headroom_of_large(Generator::Dlss, 3, || true), 768 * MIB);
+    }
+
     #[test]
     fn may_place_and_shared_commit_pressure_signal() {
         let margin = MARGIN_LEAST;
@@ -3511,9 +3807,51 @@ mod tests {
         assert_eq!(t_on, t_off - fg_2x);
         assert!(t_on < b10400 * 95 / 100);
         let f10400 = Figures { budget: b10400, system: 11_242 * MIB, used: 0 };
-        let pl_off = place_limit_for_with_card12(f10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg_2x, false, false);
-        let pl_on = place_limit_for_with_card12(f10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg_2x, false, true);
-        assert!(pl_on < pl_off);
+        let place = |fg, card12, fg_in_large| {
+            place_limit_for_with_card12(f10400, MARGIN_LEAST, SMALL_CARD_OVERHEAD_DEFAULT_MB * MIB, fg, false, card12, fg_in_large)
+        };
+        assert!(place(fg_2x, true, true) < place(fg_2x, false, false));
+
+        // `XIAOHU_FG_HEADROOM_IN_TARGET=1` without the profile (a 10 GB card):
+        // copies leave the generator its room too, and only while it runs.
+        assert!(place(fg_2x, false, true) < place(fg_2x, false, false));
+        assert_eq!(place(0, false, true), place(0, false, false));
+        // `=0` with the profile: the profile's ceiling without that room.
+        assert!(place(fg_2x, true, false) > place(fg_2x, true, true));
+        assert_eq!(place(fg_2x, true, false), place(0, true, true));
+    }
+
+    /// Two looks at once, as at the start: whichever is kept last, the look
+    /// has the tracker's count, and a reservation by it is not turned away.
+    #[test]
+    fn a_look_kept_out_of_order_has_the_count_of_the_last_sample() {
+        let tracker = crate::admission::Tracker::new();
+        let mut look = Look {
+            frame: 0,
+            at: None,
+            figures: None,
+            shared_budget: 0,
+            shared_used: 0,
+            heaps: 0,
+            smoother: BudgetSmoother::new(),
+            avail_page_file: None,
+            pressure_checked: None,
+            watermarks: Watermarks::new(),
+            placed_look: 0,
+            room_look: 0,
+            sample_gen: 0,
+        };
+        for swapped in [false, true] {
+            let (a, b) = (tracker.begin_sample(), tracker.begin_sample());
+            let (first, last) = if swapped { (b, a) } else { (a, b) };
+            for sample in [first, last] {
+                look.end_sample(sample, true);
+                assert_eq!(look.sample_gen, tracker.sample_gen());
+                let asked = tracker.try_reserve_card(look.sample_gen, None, 0, 1 << 16);
+                assert!(matches!(asked, crate::admission::ReserveAttempt::Reserved(_)), "{asked:?}");
+            }
+        }
+        assert_eq!(look.sample_gen, 2);
     }
 
     #[test]
@@ -3665,6 +4003,42 @@ mod tests {
     }
 
     #[test]
+    fn a_shortage_after_a_long_rest_does_not_pay_an_old_ones_calm() {
+        const OVER: Sample = Sample { refused: 0, card_over: true };
+        const SHORT: Sample = Sample { refused: 5, card_over: true };
+        let old = Pressure { level: CARD_OVER_MOST, bounces: MOST_BOUNCES, since_lower: 10_000, ..Pressure::NEW };
+        // The levels after `rest` frames held by the card alone, a burst of
+        // refusals and two plain calms.
+        let after = |rest: u32, new_spell: bool| {
+            let mut p = old;
+            let mut levels = Vec::new();
+            for (s, frames) in [(OVER, rest), (SHORT, RAISE_FRAMES * 2), (OVER, LOWER_FRAMES * 2)] {
+                levels.extend((0..frames).filter_map(|_| p.step_with(s, false, new_spell)));
+            }
+            levels
+        };
+        let long = LOWER_FRAMES << MOST_BOUNCES;
+        assert_eq!(after(long, true), [3, 4, 3, 2], "the near textures are whole again after two calms");
+        assert_eq!(after(long, false), [3, 4], "switched off: eight times as long for each level");
+        assert_eq!(after(long - 1, true), [3, 4], "a shorter rest is the same spell");
+
+        // A lowering undone soon after is a bounce as ever, however long the
+        // rest a level above it was.
+        let mut p = Pressure { level: 1, bounces: 1, ..Pressure::NEW };
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES << 1), [0]);
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 3), [1, 2, 3]);
+        assert_eq!(p.bounces, MOST_BOUNCES);
+
+        // Single refusals raise nothing and end no spell.
+        let mut p = old;
+        assert!(run(&mut p, OVER, long).is_empty());
+        assert_eq!(p.step(SHORT), None);
+        assert_eq!(p.step(OVER), None);
+        assert_eq!(run(&mut p, SHORT, RAISE_FRAMES), [3]);
+        assert_eq!(p.bounces, MOST_BOUNCES);
+    }
+
+    #[test]
     fn old_bounces_expire_only_after_a_full_quiet_interval_at_zero() {
         let mut p = Pressure { level: 1, bounces: MOST_BOUNCES, ..Pressure::NEW };
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES), [0]);
@@ -3697,6 +4071,37 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn the_streaming_pause_has_a_spill_past_a_full_cards_target() {
+        use crate::commit_pressure::CommitPressure::{Critical, Normal, Tight};
+        const MB: u64 = 1 << 20;
+        let budget = 6764 * MB;
+        let target = Figures { budget, system: budget, used: 0 }.target();
+        let at = |used, shared: [u64; 2], uma| {
+            Snapshot::from_video_memory([budget, used, shared[0], shared[1]], 0, Some(uma))
+        };
+        let shared = [16000 * MB, 1000 * MB];
+        let room = |used, free| pause_room_of(at(used, shared, false), 0, free, Some(Normal));
+        assert_eq!(room(target, 0), PAUSE_SPILL);
+        assert_eq!(room(target - 100 * MB, 0), 100 * MB + PAUSE_SPILL);
+        assert_eq!(room(target, 400 * MB), 400 * MB + PAUSE_SPILL);
+        // What the card is past its target by is taken from it, to nothing.
+        assert_eq!(room(target + 200 * MB, 0), PAUSE_SPILL - 200 * MB);
+        assert_eq!(room(target + PAUSE_SPILL + MB, 0), 0);
+        // The shared memory's last 5% is not for it.
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 15100 * MB], false), 0, 0, Some(Normal)), 100 * MB);
+        assert_eq!(pause_room_of(at(target, [16000 * MB, 15900 * MB], false), 0, 0, Some(Normal)), 0);
+        // Nor is there any on UMA, with no figures of it, or with commit
+        // nearly out; a tight commit still has it.
+        assert_eq!(pause_room_of(at(target, shared, true), 0, 0, Some(Normal)), 0);
+        assert_eq!(pause_room_of(at(target, [0, 0], false), 0, 0, Some(Normal)), 0);
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Critical)), 0);
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, Some(Tight)), PAUSE_SPILL);
+        // A commit nobody reads is not one that is fine: only the card's own room.
+        assert_eq!(pause_room_of(at(target, shared, false), 0, 0, None), 0);
+        assert_eq!(pause_room_of(at(target - 100 * MB, shared, false), 0, 0, None), 100 * MB);
     }
 
     #[test]
@@ -4475,7 +4880,7 @@ mod tests {
 
     #[test]
     fn pressure_bounce_decay_reduces_backoff_while_holding_above_zero() {
-        let mut p = Pressure { level: 2, hot: 0, calm: 0, bounces: 2, since_lower: 0 };
+        let mut p = Pressure { level: 2, bounces: 2, since_lower: 0, ..Pressure::NEW };
         let hold = Sample { refused: 0, card_over: true };
         // Default OFF leaves bounces stuck at 2 while held at level 2.
         let mut p_off = p;
@@ -4495,7 +4900,7 @@ mod tests {
         assert_eq!(p.bounces, 0);
 
         // Undoing a lowering resets `since_lower` so a subsequent hold does not decay prematurely.
-        let mut p_undo = Pressure { level: 2, hot: 0, calm: 0, bounces: 1, since_lower: 10 };
+        let mut p_undo = Pressure { level: 2, bounces: 1, since_lower: 10, ..Pressure::NEW };
         let press = Sample { refused: 1, card_over: true };
         for _ in 0..RAISE_FRAMES {
             p_undo.step_with_decay(press, true);

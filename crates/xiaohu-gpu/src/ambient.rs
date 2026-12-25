@@ -2076,6 +2076,11 @@ struct ShaderOpts {
     sun_guard: bool,
     room_near: bool,
     sun_halo: bool,
+    /// The parts only a switch asks for: the bound on the air's and the
+    /// particles' light (`clear_air`), and the stand-ins for reflections
+    /// (`reflect_light`, `bound_light`).
+    air: bool,
+    reflect: bool,
 }
 
 impl ShaderOpts {
@@ -2094,6 +2099,8 @@ impl ShaderOpts {
             sun_guard: sun_guard(),
             room_near: room_near(),
             sun_halo: sun_halo(),
+            air: air() > 0.0 || alpha() > 0.0,
+            reflect: specular().is_some(),
         }
     }
 }
@@ -2141,6 +2148,20 @@ fn shader_source_for(part: &str, opts: ShaderOpts) -> String {
     src
 }
 
+/// Whether the title's resolve of its probes gathers the light around in each
+/// frame, so that its ray misses find it there: not where that program's own
+/// stand-in needs none (`Constant`, or `Off` with `specular`), unless the
+/// reflections `indoor` are weighed by the light it is about to replace
+/// (`sky_map`); and not where a level takes that program's place altogether
+/// (`neutral`: `XIAOHU_PROBE_NEUTRAL`).
+fn resolve_gathers(set: Set, specular: bool, indoor: bool, neutral: bool) -> bool {
+    !neutral
+        && match set {
+            Set::Estimate(_) => true,
+            Set::Off | Set::Constant(_) => indoor && !specular,
+        }
+}
+
 const fn gather_dispatch(fast: bool) -> (u32, u32, u32) {
     if fast { (20, 12, 1) } else { (20, 45, 1) }
 }
@@ -2169,8 +2190,8 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
-    air: ID3D12PipelineState,
-    reflect: ID3D12PipelineState,
+    air: Option<ID3D12PipelineState>,
+    reflect: Option<ID3D12PipelineState>,
     bound: Option<ID3D12PipelineState>,
     clamp_reflect: Option<ID3D12PipelineState>,
     clamp_reflect_f32: Option<ID3D12PipelineState>,
@@ -2222,11 +2243,18 @@ fn make_with(
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
-    let air = pipeline("AIR", s!("clear_air"))?;
-    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
-    let bound = pipeline("BOUND", s!("bound_light"))
-        .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
-        .ok();
+    // (Only what this run asks for: without the prewarm behind loading, AMD
+    // and Intel cards make these in the first frame of the world.)
+    let air = opts.air.then(|| pipeline("AIR", s!("clear_air"))).transpose()?;
+    let reflect = opts.reflect.then(|| pipeline("REFLECT", s!("reflect_light"))).transpose()?;
+    let bound = opts
+        .reflect
+        .then(|| {
+            pipeline("BOUND", s!("bound_light"))
+                .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
+                .ok()
+        })
+        .flatten();
     let clamp_reflect = opts
         .clamp_reflect
         .then(|| {
@@ -2477,6 +2505,10 @@ pub(crate) fn neutral_after(
 static KEPT: AtomicBool = AtomicBool::new(false);
 /// Whether the points have been gathered once.
 static GATHERED: AtomicBool = AtomicBool::new(false);
+/// Whether a list has the pass that weighs the title's probes against the
+/// points (`sky_map`): until one does, `reflect_light_indoor` leaves every
+/// texel as it is, and its dispatch is left out.
+static SKY_MAPPED: AtomicBool = AtomicBool::new(false);
 
 fn bound_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2720,7 +2752,11 @@ pub(crate) fn after_with(
     };
     let indoor = indoor_light();
     let miss_mode = miss_params(specular(), force_zero_sky);
-    let use_indoor_miss = role == Role::Miss && miss_mode.is_none() && indoor && pass.reflect_indoor.is_some();
+    let use_indoor_miss = role == Role::Miss
+        && miss_mode.is_none()
+        && indoor
+        && pass.reflect_indoor.is_some()
+        && SKY_MAPPED.load(Relaxed);
     let (level, constant, sky_cap) = match (role, set(), miss_mode) {
         (Role::Miss, _, Some((share, sky, cap))) => (share, sky, cap),
         (Role::Miss, _, None) if use_indoor_miss => (0.75, 0.0, 1.0),
@@ -2808,16 +2844,18 @@ pub(crate) fn after_with(
                 KEPT.store(true, Relaxed);
             }
             Role::Air | Role::Alpha => {
-                run(
-                    &pass.air,
-                    views.size[0].div_ceil(8),
-                    views.size[1].div_ceil(8),
-                    views.slices.div_ceil(2),
-                );
+                if let Some(air) = pass.air.as_ref() {
+                    run(air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2));
+                }
             }
             Role::Reflect => {}
             Role::Resolve => {
-                if constant == 0.0 {
+                // (With a constant for the diffuse light the reflections indoors
+                // need the points all the same, once a frame's light is kept.)
+                if constant == 0.0
+                    || ((guarded || KEPT.load(Relaxed))
+                        && resolve_gathers(set(), specular().is_some(), indoor && pass.sky_map.is_some(), false))
+                {
                     // `place` writes only `pass.cells`; `gather` writes only `pass.points`.
                     // `sky_map` reads `views.image` before `raise` writes it, so `sky_map`
                     // keeps the global `uav_wait` for WAR on `views.image`.
@@ -2826,6 +2864,7 @@ pub(crate) fn after_with(
                     GATHERED.store(true, Relaxed);
                     if let Some(sky_map) = pass.sky_map.as_ref() {
                         run(sky_map, 8, 9, 1);
+                        SKY_MAPPED.store(true, Relaxed);
                     }
                 }
                 if set() != Set::Off {
@@ -2836,7 +2875,12 @@ pub(crate) fn after_with(
                 let need_gather = should_gather_in_miss(
                     pass.fast,
                     skip_gather,
-                    matches!(set(), Set::Estimate(_)) || indoor,
+                    resolve_gathers(
+                        set(),
+                        specular().is_some(),
+                        indoor && pass.sky_map.is_some(),
+                        neutral_level().is_some(),
+                    ),
                     guarded,
                     GATHERED.load(Relaxed),
                 );
@@ -2854,8 +2898,8 @@ pub(crate) fn after_with(
                     if let Some(reflect_indoor) = pass.reflect_indoor.as_ref() {
                         run(reflect_indoor, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                     }
-                } else {
-                    run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                } else if let Some(reflect) = pass.reflect.as_ref() {
+                    run(reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 }
             }
         }
@@ -3032,6 +3076,46 @@ pub(crate) mod tests {
         assert_eq!(shade_from(Some("-1,nan")), [0.0, 0.6]);
     }
 
+    /// A part no switch asks for is not made: it would be made in a frame.
+    #[test]
+    fn parts_nothing_asks_for_are_not_made() {
+        let warp = WarpHarness::new();
+        let plain = warp.make_pass(ShaderOpts { air: false, reflect: false, ..launcher_opts(true) });
+        assert!(plain.air.is_none() && plain.reflect.is_none() && plain.bound.is_none());
+        assert!(plain.sky_map.is_some() && plain.miss_meter.is_some() && plain.reflect_indoor.is_some());
+        let asked = warp.make_pass(launcher_opts(true));
+        assert!(asked.air.is_some() && asked.reflect.is_some() && asked.bound.is_some());
+    }
+
+    /// The misses gather for themselves exactly where the title's resolve does
+    /// not in each frame: else the points stay those of the first frame, or are
+    /// never there (with the guard).
+    #[test]
+    fn the_misses_gather_where_the_resolve_does_not() {
+        let (estimate, constant) = (Set::Estimate(0.8), Set::Constant(0.3));
+        // (what the diffuse light is, a specular stand-in, reflections indoors, a neutral level) -> the resolve gathers
+        for (set, specular, indoor, neutral, gathers) in [
+            (estimate, false, true, false, true), // the default
+            (estimate, true, true, false, true),
+            (estimate, false, false, false, true),
+            (estimate, true, true, true, false),
+            (Set::Off, false, true, false, true),
+            (Set::Off, true, true, false, false),
+            (Set::Off, true, true, true, false),
+            (constant, false, true, false, true),
+            (constant, false, false, false, false),
+            (constant, true, true, false, false),
+        ] {
+            let what = format!("{set:?} specular {specular} indoor {indoor} neutral {neutral}");
+            assert_eq!(resolve_gathers(set, specular, indoor, neutral), gathers, "{what}");
+            for guarded in [false, true] {
+                // In the frames after the first gather.
+                let misses = should_gather_in_miss(true, false, gathers, guarded, true);
+                assert_eq!(misses, !gathers, "{what} guarded {guarded}");
+            }
+        }
+    }
+
     #[test]
     fn neutral_probe_settings_and_image_scope() {
         for value in ["", "0", "off", "-1", "nan", "inf", "constant:0.3"] {
@@ -3095,6 +3179,8 @@ pub(crate) mod tests {
             sun_guard: false,
             room_near: false,
             sun_halo: false,
+            air: true,
+            reflect: true,
         };
         let bloom_fix = ShaderOpts {
             fast: true,
@@ -3110,6 +3196,8 @@ pub(crate) mod tests {
             sun_guard: false,
             room_near: false,
             sun_halo: false,
+            air: true,
+            reflect: true,
         };
         let launcher_room_fix = ShaderOpts {
             fast: true,
@@ -3125,6 +3213,8 @@ pub(crate) mod tests {
             sun_guard: false,
             room_near: false,
             sun_halo: false,
+            air: true,
+            reflect: true,
         };
         let legacy_room_fix = ShaderOpts { room_fix: true, ..legacy };
         let bloom_room_fix = ShaderOpts { room_fix: true, ..bloom_fix };
@@ -3730,6 +3820,8 @@ pub(crate) mod tests {
             sun_guard,
             room_near: false,
             sun_halo: false,
+            air: true,
+            reflect: true,
         }
     }
 
@@ -4179,7 +4271,7 @@ pub(crate) mod tests {
                 list.SetComputeRootDescriptorTable(2, air_gpu);
                 list.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-                list.SetPipelineState(&pass.air);
+                list.SetPipelineState(pass.air.as_ref().expect("asked for"));
                 list.Dispatch(W.div_ceil(8), H.div_ceil(8), u32::from(D).div_ceil(2));
                 WarpHarness::uav_barrier(list);
             });

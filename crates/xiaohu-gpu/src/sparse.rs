@@ -59,7 +59,7 @@
 //! Lock order: [`SPARSE`] is taken under any of `crate::rt`'s locks (a span dropped with a
 //! structure's record, a range of the positions' pool, what a top level holds or what a heap
 //! slot shows, under the lock of what held it) and under `crate::pieces`' state (a piece's
-//! span taken and dropped), never before one; under it only the heaps'
+//! span taken there with `XIAOHU_PIECES_MAKE_OFF_LOCK=0`, and dropped), never before one; under it only the heaps'
 //! lock is taken (a chunk's piece taken or given back), and under that the list of what was
 //! made (`crate::made`, a new heap). The submission lock is held around
 //! [`send`] and never taken under [`SPARSE`]; nothing is retired under it.
@@ -697,6 +697,13 @@ impl Sparse {
         BUFFERS[class as usize].fetch_add(1, Ordering::Relaxed);
         RESERVED[class as usize].fetch_add(width, Ordering::Relaxed);
         Some(Arc::new(Sparse { id, resource: Some(resource), width, chunk, class }))
+    }
+
+    /// A buffer the registry does not know, with no resource: for tests that
+    /// only hand it on.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Arc<Sparse> {
+        Arc::new(Sparse { id: u64::MAX, resource: None, width: 0, chunk: TILE, class: Class::Geometry })
     }
 
     /// The buffer (its width the size asked for, on its chunk).

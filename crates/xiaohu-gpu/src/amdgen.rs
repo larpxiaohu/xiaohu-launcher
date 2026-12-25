@@ -47,6 +47,13 @@ pub(crate) fn is_integrated(device_id: u32) -> bool {
     integrated_generation(device_id).is_some()
 }
 
+/// Whether an adapter of `vendor` and `device_id` is the chip of a Steam Deck: the first one's
+/// (0x163f) or the OLED one's (0x1435). Its memory is the machine's own, whatever part of it the
+/// firmware sets aside and however the driver divides it.
+pub(crate) fn is_steam_deck(vendor: u32, device_id: u32) -> bool {
+    vendor == 0x1002 && matches!(device_id, 0x163f | 0x1435)
+}
+
 /// Identifies the generation from the adapter's PCI `DeviceId`, cards and integrated graphics.
 pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
@@ -79,6 +86,16 @@ pub(crate) fn host_device_id() -> u32 {
 /// Returns whether the active host is an AMD Radeon RX 9000 (RDNA 4) GPU.
 pub(crate) fn is_host_amd_rx9000() -> bool {
     xiaohu_shader::emit::host_is_amd() && generation(host_device_id()) == Some(AmdGen::Rdna4)
+}
+
+/// Whether the host is an RDNA 2 card or processor graphics (RX 6000, Radeon 680M) with
+/// AMD's own driver, not under Wine.
+pub(crate) fn is_windows_rdna2() -> bool {
+    windows_rdna2_for(xiaohu_shader::emit::host_is_amd(), host_device_id(), crate::host::on_wine())
+}
+
+fn windows_rdna2_for(is_amd: bool, device_id: u32, on_wine: bool) -> bool {
+    is_amd && !on_wine && generation(device_id) == Some(AmdGen::Rdna2)
 }
 
 /// Parses an explicit AMD boolean override (`XIAOHU_AMD_*` / `VICTORY_AMD_*`),
@@ -166,6 +183,18 @@ pub(crate) fn amd_compiler_guard() -> bool {
     )
 }
 
+/// Whether a title thread that needs a pipeline AMD's compiler has not seen
+/// leaves it to a worker, where [`amd_compiler_guard`] catches a crash in it.
+/// Asked only once that guard is in place, so on no other maker's card.
+/// `XIAOHU_AMD_GUARD_WAITS` (alias `VICTORY_AMD_GUARD_WAITS`), off until its
+/// run on such a card: the waiting thread compiles, and a crash there ends the game.
+pub(crate) fn amd_guard_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_AMD_GUARD_WAITS", "VICTORY_AMD_GUARD_WAITS").unwrap_or(false)
+    })
+}
+
 /// Whether stray sampler records found in CBV/SRV/UAV view heaps are replaced
 /// with a null view instead of calling `CreateSampler` into a view heap.
 /// Default: ON on all GPUs (w22 port). Override: `XIAOHU_AMD_SAMPLER_GUARD=0|1`.
@@ -226,6 +255,7 @@ pub(crate) fn log_amd_switches(is_amd: bool, device_id: u32) {
         rq_lane_guard = u8::from(xiaohu_shader::emit::amd_rq_lane_guard()),
         worker_cap = u8::from(amd_worker_cap()),
         compiler_guard = u8::from(amd_compiler_guard()),
+        guard_waits = u8::from(amd_compiler_guard() && amd_guard_waits()),
         sampler_guard = u8::from(amd_sampler_guard()),
         compare_split = u8::from(amd_compare_split()),
         leave_out = %leave_out,
@@ -299,6 +329,32 @@ mod tests {
         assert!(!is_integrated(0x73f0) && !is_integrated(0x744c));
         assert_eq!(generation(0x1638), None); // integrated, before RDNA
         assert_eq!(generation(0x2786), None); // NVIDIA
+    }
+
+    #[test]
+    fn the_rdna2_rule_holds_for_that_generation_alone() {
+        // RX 6600, 6700 XT, 6900 XT, 6500 XT, Radeon 680M
+        for id in [0x73ff, 0x73df, 0x73bf, 0x743f, 0x1681] {
+            assert!(windows_rdna2_for(true, id, false), "{id:#x}");
+            assert!(!windows_rdna2_for(true, id, true), "{id:#x} under Wine");
+            assert!(!windows_rdna2_for(false, id, false), "{id:#x} of another maker");
+        }
+        // RX 5700 XT, 7600, 7600M XT, 7800 XT, 780M, 9060 XT, unknown
+        for id in [0x731f, 0x7480, 0x73f0, 0x747e, 0x15bf, 0x7590, 0] {
+            assert!(!windows_rdna2_for(true, id, false), "{id:#x}");
+        }
+    }
+
+    #[test]
+    fn the_steam_decks_are_two_built_in_chips() {
+        for id in [0x163f, 0x1435] {
+            assert!(is_steam_deck(0x1002, id) && is_integrated(id), "{id:#x}");
+            assert!(!is_steam_deck(0x10de, id), "{id:#x} of another maker");
+        }
+        // 680M, 780M, 8060S, RX 6600
+        for id in [0x1681, 0x15bf, 0x1586, 0x73ff, 0] {
+            assert!(!is_steam_deck(0x1002, id), "{id:#x}");
+        }
     }
 
     #[test]

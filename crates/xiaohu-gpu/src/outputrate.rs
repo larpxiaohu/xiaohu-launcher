@@ -45,6 +45,20 @@ pub(crate) fn monitor_refresh(hwnd: usize) -> Option<RefreshRate> {
     rate
 }
 
+/// The rate of the main screen in whole Hz, before there is a window; 0 where Windows
+/// does not say (it answers 0 or 1 for "the screen's own").
+pub fn main_screen_hz() -> u32 {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, VREFRESH};
+    // SAFETY: the screen's device context, asked one thing and given back.
+    let hz = unsafe {
+        let screen = GetDC(None);
+        let hz = GetDeviceCaps(Some(screen), VREFRESH);
+        ReleaseDC(None, screen);
+        hz
+    };
+    u32::try_from(hz).ok().filter(|&hz| hz > 1).unwrap_or(0)
+}
+
 fn monitor_device_name(hwnd: usize) -> Option<[u16; 32]> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{

@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -47,6 +47,13 @@ static WINDOWS_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// [`WINDOWS_RDNA3`]: false before the device is made and on any other card.
 pub(crate) fn is_windows_rdna3() -> bool {
     WINDOWS_RDNA3.load(Ordering::Relaxed)
+}
+
+/// From here on [`is_windows_rdna3`] is true in this test process, whatever its card. After the
+/// device is made, which sets it.
+#[cfg(test)]
+pub(crate) fn pose_as_windows_rdna3() {
+    WINDOWS_RDNA3.store(true, Ordering::Relaxed);
 }
 
 /// Whether an adapter of `vendor` and `device_id` is a desktop or mobile RDNA 3 card: Navi 31
@@ -489,7 +496,8 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 ///   [`Host::execute_own`] and [`Host::run_own`] calls currently between [`enter_submit_guard`] entry and post-stamp
 ///   completion;
 /// - bits `52..64` (`& RETIRE_GATE_MASK`, `>> RETIRE_GATE_SHIFT`): re-entrant idle retire-gate
-///   depth held across inline `drop(object)` in [`retire`] and [`retire_release`] (re-entrant so
+///   depth held across inline `drop(object)` in [`retire`] (and in [`retire_release`] without
+///   [`idle_release_apart`]; re-entrant so
 ///   completion drops such as `rt::Remake::drop` that recursively call [`retire`] stay lock-free
 ///   without self-deadlocking while keeping new submitters blocked until the outermost idle drop
 ///   finishes).
@@ -1341,8 +1349,10 @@ impl SendLog {
 /// Lock order: `Host::submitted` -> `SEND_LOG` (leaf lock).
 static SEND_LOG: std::sync::LazyLock<Mutex<SendLog>> = std::sync::LazyLock::new(Default::default);
 
-/// Set by `Host::tiles_send` so `Host::submit` marks `SendKeys::opaque` before `sends_signal`.
-static TILES_SENT_OPAQUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by `Host::tiles_send`, and by `Host::graphics_send` for readback objects'
+/// bytes, whose copies nobody names in the keys, so `Host::submit` marks
+/// `SendKeys::opaque` before `sends_signal`.
+static SENT_OPAQUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const STAGE_DYN_TEX_READ: u8 = 1 << 0;
 const STAGE_DYN_TEX_WRITE: u8 = 1 << 1;
@@ -2491,6 +2501,9 @@ fn sweep_budgeted(budget_us: u64, per_frame: bool) {
                 crate::descriptor::stage::record_sweep_budget_timing(elapsed_us);
                 return;
             }
+            // The rest of the step, as in `run_host_maint_step`.
+            crate::ownedslab::trim_idle();
+            crate::smallpack::trim();
         } else {
             run_host_maint_step(step, now);
         }
@@ -3080,6 +3093,28 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// An object on its way to `retire`, with the lists it waits for first.
+struct AfterLists<T>(T, fn(T));
+// SAFETY: as for [`Retired`]: D3D12 objects (free-threaded) and the
+// reference-counted wrappers holding them, handed on once.
+unsafe impl<T> Send for AfterLists<T> {}
+
+impl<T> AfterLists<T> {
+    fn go(self) {
+        self.1(self.0);
+    }
+}
+
+/// Hands `object` to `retire` ([`retire`] or one of its kind) once every
+/// list live now has ended (`crate::descriptor::stage::after_live_lists`).
+/// `retire` alone counts the submissions started, and a list that is
+/// recorded and not submitted yet is in none of them: with the card idle the
+/// object went at once, and the list then named freed memory.
+pub(crate) fn retire_after_lists<T: 'static>(object: T, retire: fn(T)) {
+    let object = AfterLists(object, retire);
+    crate::descriptor::stage::after_live_lists(Box::new(move || object.go()));
+}
+
 /// Payload stored in `RETIRED_RELEASE` / `SUBMIT_WINDOW.pending_release`.
 /// Inlining `Resources` and `Resource` avoids a heap `Box::new` allocation
 /// (`RtlAllocateHeap`) and free (`RtlFreeHeap`) on every `retire_com_batch` /
@@ -3105,6 +3140,14 @@ impl ReleaseObject {
 
     fn gives_back(&mut self) -> GivesBack {
         match self {
+            // Each unknown one would be charged 1 MB, most of them for nothing:
+            // the slots of a view heap that showed one buffer.
+            Self::Resources(handles) if overflow_apart() => {
+                let mut kept: Vec<_> = std::mem::take(handles).collect();
+                let charged = filter_shared_batch(&mut kept, gives_back);
+                *handles = kept.into_iter();
+                charged
+            }
             Self::Resources(_) => GivesBack::AsRetired,
             Self::Resource(r) => gives_back(&r.0),
             Self::Dyn(inner) => inner.gives_back(),
@@ -3121,6 +3164,24 @@ struct ReleaseEntry {
     entries: usize,
     bytes: usize,
     object: ReleaseObject,
+}
+
+impl ReleaseEntry {
+    /// Asks the object, whose submission has finished, what its drop gives
+    /// back, and charges it with that. `false`: nothing (others hold it too),
+    /// so there is nothing to hand to the reaper.
+    fn gives_back(&mut self) -> bool {
+        match self.object.gives_back() {
+            GivesBack::AsRetired => {}
+            GivesBack::Nothing => return false,
+            GivesBack::Bytes(bytes) => self.bytes = bytes,
+            GivesBack::Remaining { entries, bytes } => {
+                self.entries = entries;
+                self.bytes = bytes;
+            }
+        }
+        true
+    }
 }
 
 /// Keep one completion stamp per group. Only move a bounded prefix when
@@ -3275,9 +3336,12 @@ const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 /// waits for it may not go on growing in the card's memory.
 const REAPER_RELAY_BYTE_LIMIT: usize = 4 * REAPER_BYTE_BUDGET;
 const REAPER_ENTRY_BUDGET: usize = 4096;
-/// Objects [`bury_within`] released itself since the last [`reaper_line`], the
-/// reaper having no room for them.
+/// Objects released since the last [`reaper_line`] by the thread that finished
+/// their submission, the reaper having no room for them.
 static REAPER_NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What those releases took that thread since the last [`reaper_line`], in
+/// microseconds: all of them, and the longest at once.
+static REAPER_NO_ROOM_US: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 const MIN_ENTRY_BYTES: usize = 4096;
 // Allow at most two 32-item descriptor bursts across queued and in-flight
 // work within the shared budget (a landing may queue more). Charging 1 MiB per
@@ -3334,14 +3398,18 @@ pub(crate) fn reaper_stats() -> ReaperStats {
 /// them as the reaper had no room ([`REAPER_NO_ROOM`]); no line where none was.
 fn reaper_line() {
     let objects = REAPER_NO_ROOM.swap(0, Ordering::Relaxed);
-    if objects == 0 {
+    let [all, longest] = REAPER_NO_ROOM_US.each_ref().map(|us| us.swap(0, Ordering::Relaxed) as f64 / 1e3);
+    let left = LEFT_OBJECTS.load(Ordering::Relaxed);
+    let most_left = LEFT_PEAK.swap(0, Ordering::Relaxed);
+    if objects == 0 && most_left == 0 {
         return;
     }
     let now = reaper_stats();
     tracing::info!(
         "host objects let go: {objects} since the last line released by the thread that finished their submission, as \
          the releasing thread had no room; waiting for that thread now: {} objects charged {} MB, the oldest for {} ms \
-         (at most {} objects, {} MB and {} ms so far)",
+         (at most {} objects, {} MB and {} ms so far); the releases beside it took {all:.1} ms, {longest:.1} ms the \
+         longest at once; {left} objects are left for the next (XIAOHU_RELEASE_OVERFLOW_APART), {most_left} at most",
         now.queued_entries,
         now.accounted_bytes >> 20,
         now.oldest_age_ms,
@@ -3349,6 +3417,176 @@ fn reaper_line() {
         now.peak_bytes >> 20,
         now.peak_oldest_age_ms,
     );
+}
+
+/// `XIAOHU_RELEASE_OVERFLOW_APART` (alias `VICTORY_RELEASE_OVERFLOW_APART`), off
+/// until a run has shown its gain and what it does to a full card: what the
+/// reaper has no room for stays with the threads that finish submissions. Each
+/// releases a small part of it a time and leaves the rest to the next, which
+/// offers it to the reaper again ([`leave_refused`]). And a batch of handles is
+/// looked through for those that free nothing, as single ones are
+/// ([`ReleaseObject::gives_back`]). Off, all without room is released at once.
+///
+/// Off in tests but where one asks for it: many look for the drops at once.
+fn overflow_apart() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_LEFT_ROOM.get().is_some()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            overflow_apart_of(xiaohu_core::switch::asked_either(
+                "XIAOHU_RELEASE_OVERFLOW_APART",
+                "VICTORY_RELEASE_OVERFLOW_APART",
+            ))
+        })
+    }
+}
+
+/// [`overflow_apart`] for what the switch says, if anything.
+fn overflow_apart_of(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Turns [`overflow_apart`] on, with this for [`left_room_now`].
+    static FORCE_LEFT_ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Release-only objects whose submission has finished and which the reaper had
+/// no room for, the oldest first. Whoever finishes the next submission takes
+/// them all out ([`take_left`]). Nothing is released with this lock held.
+static LEFT: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+/// The objects in [`LEFT`] (written with its lock held), and the most since the
+/// last [`reaper_line`].
+static LEFT_OBJECTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LEFT_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How long a thread that finished a submission releases objects without room
+/// before it leaves the rest, if as much may wait ([`left_room`]).
+const LEFT_SHARE: std::time::Duration = std::time::Duration::from_millis(1);
+/// The most that may be left on any card.
+const LEFT_MOST: u64 = 256 << 20;
+
+/// The charge that may be left on a card with `(used, budget)`: a quarter of
+/// what it has free. Nothing on a small card, where what is in use decides about
+/// frame generation (`crate::fgroom`), nor where the use is not known: there it
+/// is all released at once.
+fn left_room(card: Option<(u64, u64)>) -> usize {
+    match card {
+        Some((used, budget)) if budget >= crate::cardmem::SMALL_CARD => {
+            (budget.saturating_sub(used) / 4).min(LEFT_MOST) as usize
+        }
+        _ => 0,
+    }
+}
+
+/// [`left_room`] by the last look at the card. Nothing over the target: what is
+/// let go to make room (`crate::mips`) has to be gone at once.
+fn left_room_now() -> usize {
+    #[cfg(test)]
+    {
+        FORCE_LEFT_ROOM.get().unwrap_or(0)
+    }
+    #[cfg(not(test))]
+    {
+        if crate::cardmem::is_over_target_cached() {
+            return 0;
+        }
+        left_room(crate::cardmem::last_used_and_budget())
+    }
+}
+
+/// The bytes `part` of `entries` objects stand for that have `bytes` together
+/// (0: not known, for the part neither).
+fn part_of(bytes: usize, entries: usize, part: usize) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    ((bytes as u128 * part as u128 / entries.max(1) as u128) as usize).max(1)
+}
+
+/// Puts what is in [`LEFT`] in front of `done`.
+fn take_left(done: &mut Vec<ReleaseEntry>) {
+    if LEFT_OBJECTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut left = {
+        let mut waiting = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        LEFT_OBJECTS.store(0, Ordering::Release);
+        std::mem::take(&mut *waiting)
+    };
+    left.append(done);
+    *done = left;
+}
+
+/// Releases `refused`, which the reaper had no room for, object by object: at
+/// least one, all over `room` (charged as in [`reaper_entry_charge`]), and
+/// more for [`LEFT_SHARE`]. The rest goes into [`LEFT`]. With the device lost
+/// (`failing`) nothing is released any more, as in [`drop_later`]. Called with
+/// no lock held.
+fn leave_refused(refused: &mut Vec<ReleaseEntry>, room: usize, failing: bool) {
+    if failing {
+        refused.drain(..).for_each(std::mem::forget);
+        return;
+    }
+    if refused.is_empty() {
+        return;
+    }
+    let _zone = xiaohu_tracy::zone_fine!("bury: a part of the releases without room dropped here");
+    let charge = |entry: &ReleaseEntry| reaper_entry_charge(entry.entries, entry.bytes).1;
+    let mut waiting = refused.iter().map(charge).fold(0, usize::saturating_add);
+    let began = std::time::Instant::now();
+    let mut objects = 0;
+    let mut left = Vec::new();
+    let mut rest = refused.drain(..);
+    'entries: while let Some(mut entry) = rest.next() {
+        loop {
+            if objects > 0 && waiting <= room && began.elapsed() >= LEFT_SHARE {
+                left.push(entry);
+                left.extend(rest);
+                break 'entries;
+            }
+            let before = charge(&entry);
+            if entry.entries > 1
+                && let Some(one) = entry.object.take_prefix(1)
+            {
+                entry.bytes = part_of(entry.bytes, entry.entries, entry.entries - 1);
+                entry.entries -= 1;
+                waiting = waiting.saturating_sub(before.saturating_sub(charge(&entry)));
+                objects += 1;
+                drop(one);
+            } else {
+                waiting = waiting.saturating_sub(before);
+                objects += entry.entries;
+                drop(entry);
+                break;
+            }
+        }
+    }
+    released_here(objects, began.elapsed());
+    if !left.is_empty() {
+        let count: usize = left.iter().map(|entry| entry.entries).sum();
+        let mut waiting = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.append(&mut left);
+        let now = LEFT_OBJECTS.fetch_add(count, Ordering::AcqRel) + count;
+        LEFT_PEAK.fetch_max(now, Ordering::Relaxed);
+    }
+}
+
+/// Counts `objects` released by the thread that finished their submission, in
+/// `took` ([`reaper_line`]).
+fn released_here(objects: usize, took: std::time::Duration) {
+    if objects == 0 {
+        return;
+    }
+    let us = took.as_micros() as u64;
+    REAPER_NO_ROOM.fetch_add(objects as u64, Ordering::Relaxed);
+    REAPER_NO_ROOM_US[0].fetch_add(us, Ordering::Relaxed);
+    REAPER_NO_ROOM_US[1].fetch_max(us, Ordering::Relaxed);
 }
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
@@ -3397,13 +3635,72 @@ pub(crate) fn retire_release_payload(entries: usize, bytes: usize, object: impl 
     retire_release_object(entries, bytes, ReleaseObject::Dyn(Box::new(object)));
 }
 
+/// `XIAOHU_IDLE_RELEASE_APART` (alias `VICTORY_IDLE_RELEASE_APART`), off
+/// until its run: with the card idle, a [`retire_release`]d object goes with no
+/// submission kept waiting ([`release_idle`]). `0`: its drop holds the idle
+/// gate, as [`retire`]'s does and as before the switch.
+///
+/// Off in tests but where one asks for it: with it a large object is dropped
+/// some time later, and tests all over look for the drop at once.
+fn idle_release_apart() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_IDLE_RELEASE_APART.get()
+    }
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            idle_release_apart_of(xiaohu_core::switch::asked_either(
+                "XIAOHU_IDLE_RELEASE_APART",
+                "VICTORY_IDLE_RELEASE_APART",
+            ))
+        })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_IDLE_RELEASE_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`idle_release_apart`] for what the switch says, if anything.
+pub(crate) fn idle_release_apart_of(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
+/// From here on an object let go while the card is idle goes to the reaper.
+/// Handing one over wakes a thread, which is worth it for the heaps, textures
+/// and large buffers the system takes long to take back, not for a reference.
+const IDLE_RELEASE_LARGE: usize = 1 << 20;
+
+/// Lets `entry` go, retired while nothing ran on the card and nothing was on
+/// its way there: no submission reads it, and none that comes later can, as
+/// the caller let it go before. So the idle gate need not be held, and is not:
+/// every submission would wait at it for the drop. A large one goes to the
+/// reaper as at a landing ([`bury_within`]), the rest here.
+fn release_idle(mut entry: ReleaseEntry) {
+    if entry.gives_back()
+        && entry.bytes >= IDLE_RELEASE_LARGE
+        && crate::perf_flags::opt_release_held()
+        && let Some(tx) = reaper_tx()
+    {
+        let _ = bury_release_with(tx, vec![entry], REAPER_BYTE_BUDGET);
+    }
+}
+
 fn retire_release_object(entries: usize, bytes: usize, object: ReleaseObject) {
     let entries = entries.max(1);
     #[cfg(test)]
     run_retire_entry_hook();
-    if let Some(_gate) = try_enter_idle_retire_gate() {
+    if let Some(gate) = try_enter_idle_retire_gate() {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if idle_release_apart() {
+            drop(gate);
+            release_idle(ReleaseEntry { at: FINISHED.load(Ordering::SeqCst), entries, bytes, object });
+        } else {
+            drop(object);
+        }
         return;
     }
     let started = {
@@ -3754,7 +4051,7 @@ fn bury(finished: u64) {
 /// uploads/textures/shadows and opt-in COM batches) is handed to the bounded
 /// `xiaohu-reaper` worker when enabled and while the reaper's charge stays
 /// within `byte_limit` and `REAPER_ENTRY_BUDGET`, falling back to inline drop
-/// for the excess.
+/// for the excess (with [`overflow_apart`] for a part of it, [`leave_refused`]).
 fn bury_within(finished: u64, byte_limit: usize) {
     let _zone = xiaohu_tracy::zone!("host: bury");
     thread_local! {
@@ -3794,7 +4091,7 @@ fn bury_within(finished: u64, byte_limit: usize) {
             RETIRED_QUEUED.fetch_sub(release_done.len(), Ordering::SeqCst);
         }
     }
-    let recycled = if release_done.is_empty() {
+    let recycled = if release_done.is_empty() && LEFT_OBJECTS.load(Ordering::Acquire) == 0 {
         release_done
     } else if crate::perf_flags::opt_release_held() && let Some(tx) = reaper_tx() {
         {
@@ -3805,25 +4102,20 @@ fn bury_within(finished: u64, byte_limit: usize) {
             );
             // In order, each dropped as it is found: of several references to
             // one resource that end here, the last is then seen as such.
-            release_done.retain_mut(|entry| match entry.object.gives_back() {
-                GivesBack::AsRetired => true,
-                GivesBack::Nothing => false,
-                GivesBack::Bytes(bytes) => {
-                    entry.bytes = bytes;
-                    true
-                }
-                GivesBack::Remaining { entries, bytes } => {
-                    entry.entries = entries;
-                    entry.bytes = bytes;
-                    true
-                }
-            });
+            release_done.retain_mut(ReleaseEntry::gives_back);
         }
+        take_left(&mut release_done);
         if release_done.is_empty() {
             release_done
         } else {
             let _zone = xiaohu_tracy::zone_fine!("bury: releases handed to the reaper", "{} entries", release_done.len());
-            bury_release_with(tx, release_done, byte_limit)
+            if overflow_apart() {
+                let mut refused = offer_releases(tx, release_done, byte_limit);
+                leave_refused(&mut refused, left_room_now(), HOST_FAILING.load(Ordering::Acquire));
+                refused
+            } else {
+                bury_release_with(tx, release_done, byte_limit)
+            }
         }
     } else {
         let _zone = xiaohu_tracy::zone_fine!("bury: releases dropped here, no reaper", "{} entries", release_done.len());
@@ -3863,21 +4155,34 @@ thread_local! {
 }
 
 /// Drops `excess`, which the reaper had no room for, on this thread, and
-/// counts it ([`REAPER_NO_ROOM`]). Called with no lock held.
+/// counts it ([`released_here`]). Called with no lock held.
 fn drop_excess(excess: &mut Vec<ReleaseEntry>) {
     if excess.is_empty() {
         return;
     }
     let objects = excess.iter().map(|entry| entry.entries).sum::<usize>();
-    REAPER_NO_ROOM.fetch_add(objects as u64, Ordering::Relaxed);
+    let began = std::time::Instant::now();
     let _zone = xiaohu_tracy::zone_fine!("bury: releases without room in the reaper dropped here", "{objects} objects");
     excess.clear();
+    released_here(objects, began.elapsed());
 }
 
 /// Hands `release_done` to the reaper behind `tx` as far as its charge stays
 /// within `byte_limit` and [`REAPER_ENTRY_BUDGET`], and drops the rest here.
 /// Gives back an empty list to use again.
 fn bury_release_with(
+    tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
+    release_done: Vec<ReleaseEntry>,
+    byte_limit: usize,
+) -> Vec<ReleaseEntry> {
+    let mut refused = offer_releases(tx, release_done, byte_limit);
+    drop_excess(&mut refused);
+    refused
+}
+
+/// Hands `release_done` to the reaper behind `tx` as far as its charge stays
+/// within `byte_limit` and [`REAPER_ENTRY_BUDGET`], and gives back the rest.
+fn offer_releases(
     tx: &std::sync::mpsc::SyncSender<ReaperBatch>,
     mut release_done: Vec<ReleaseEntry>,
     byte_limit: usize,
@@ -3892,10 +4197,7 @@ fn bury_release_with(
     if batch_entries <= REAPER_ENTRY_BUDGET && batch_bytes <= byte_limit {
         match reaper_try_enqueue(tx, release_done, batch_entries, batch_bytes, byte_limit) {
             EnqueueResult::Queued => return Vec::new(),
-            EnqueueResult::ChannelRejected(mut batch) => {
-                drop_excess(&mut batch);
-                return batch;
-            }
+            EnqueueResult::ChannelRejected(batch) => return batch,
             EnqueueResult::OverBudget(returned) => {
                 release_done = returned;
             }
@@ -3903,7 +4205,7 @@ fn bury_release_with(
     }
     // Partial budget admission: offload entries that fit within remaining
     // REAPER_ENTRY_BUDGET and `byte_limit` using the same per-item
-    // charges as the whole-batch path. Drop only over-budget excess inline.
+    // charges as the whole-batch path. Only the over-budget excess goes back.
     let mut offload = Vec::new();
     let mut inline = Vec::new();
     let mut rejected = Vec::new();
@@ -3925,7 +4227,7 @@ fn bury_release_with(
                 inline.push(ReleaseEntry {
                     at: entry.at,
                     entries: entry.entries - fit,
-                    bytes: entry.bytes,
+                    bytes: part_of(entry.bytes, entry.entries, entry.entries - fit),
                     object: tail,
                 });
                 entry.entries = fit;
@@ -3978,8 +4280,8 @@ fn bury_release_with(
             }
         }
     }
-    drop_excess(&mut rejected);
-    drop_excess(&mut inline);
+    release_done.append(&mut rejected);
+    release_done.append(&mut inline);
     release_done
 }
 
@@ -4560,11 +4862,16 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// neither standing at a wait for the other (the card could run both); and
 /// per queue how long it stood at a wait for the other ([`card_clock_held`]).
 ///
-/// Every send of lists to a queue is followed by a signal on a fence of the
+/// Every send of lists to a queue is followed by a signal: the host's own
+/// behind a submission ([`Host::card_sent_by`]), else one on a fence of the
 /// clock's own for that queue ([`Host::card_sent`]). A thread of the clock
-/// per queue waits for the newest signal on it and notes the moment the
-/// card reached it with nothing newer sent; the next send to that queue
+/// per queue waits for the newest signals and notes the moment the
+/// card reached them with nothing newer sent; the next send to that queue
 /// ends that queue's idle stretch.
+///
+/// The last three figures only the log's own line says, and only where it is
+/// written ([`card_clock_line`]); elsewhere they are not taken
+/// ([`clock_takes_waits`]).
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Of the thread that holds the submission lock: the microseconds it has
@@ -4677,12 +4984,36 @@ struct CardClock {
     sent: [std::sync::Condvar; 2],
     /// Per queue: a wait for the other queue was put on it.
     waits: [std::sync::Condvar; 2],
+    /// The waits between the queues are timed too ([`clock_takes_waits`]).
+    /// Every send then has a signal of the clock's own, which the waits are
+    /// placed by.
+    takes_waits: bool,
+}
+
+/// `XIAOHU_CARD_CLOCK_LEAN` (alias `VICTORY_CARD_CLOCK_LEAN`), off until its run:
+/// the card's clock takes only what something reads. `0`: everything in every
+/// run, as before the switch.
+pub(crate) fn card_clock_lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_CARD_CLOCK_LEAN", "VICTORY_CARD_CLOCK_LEAN").unwrap_or(false)
+    })
+}
+
+/// Whether the clock times how long each queue stands at a wait for the other,
+/// with a thread per queue ([`card_clock_held`]): for the line of the log
+/// alone, so only where that line is `said`, or with `lean` off.
+fn clock_takes_waits(lean: bool, said: bool) -> bool {
+    !lean || said
 }
 
 /// [`CardClock`]'s state.
 struct ClockState {
     /// Signals sent so far on each queue's fence.
     sent: [u64; 2],
+    /// Per queue, the newest value of the host's own fence behind a
+    /// submission, where the clock goes by that ([`Host::card_sent_by`]).
+    host_sent: [u64; 2],
     /// Per queue, since when the card has reached its last signal (`None`
     /// while something sent to it is not run).
     idle: [Option<std::time::Instant>; 2],
@@ -4699,6 +5030,71 @@ struct ClockState {
     /// While both have something sent and not run and neither stands at a
     /// wait for the other: since when.
     both: Option<std::time::Instant>,
+}
+
+impl ClockState {
+    /// What queue `queue` was sent last: the clock's own value and the host's.
+    /// Both are watched: another thread's send can be noted between a
+    /// submission's signal and its note.
+    fn newest(&self, queue: usize) -> [u64; 2] {
+        [self.sent[queue], self.host_sent[queue]]
+    }
+
+    /// The host's own fence was signalled with `value` behind a submission to
+    /// `queue`: whether that is news. An older value than the newest is not:
+    /// the watching thread waits for the newer one, which stands behind it.
+    fn host_signalled(&mut self, queue: usize, value: u64) -> bool {
+        let news = value > self.host_sent[queue];
+        if news {
+            self.host_sent[queue] = value;
+        }
+        news
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_clock_goes_by_the_newest_signal_of_either_fence() {
+    let mut state = ClockState {
+        sent: [0; 2],
+        host_sent: [0; 2],
+        idle: [None; 2],
+        none: None,
+        waits: Default::default(),
+        held: [None; 2],
+        both: None,
+    };
+    assert!(state.host_signalled(1, 7));
+    assert_eq!((state.newest(0), state.newest(1)), ([0, 0], [0, 7]));
+    // Noted late, behind a newer one: the thread that watches is not told, and
+    // the queue's idle time must not end for it.
+    assert!(!state.host_signalled(1, 6));
+    assert!(!state.host_signalled(1, 7));
+    assert_eq!(state.newest(1), [0, 7]);
+    // A send of the clock's own between them is waited for as well.
+    state.sent[1] += 1;
+    assert_eq!(state.newest(1), [1, 7]);
+    assert!(state.host_signalled(1, 8));
+    assert_eq!(state.newest(1), [1, 8]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_clock_times_waits_only_for_the_log() {
+    assert!(!clock_takes_waits(true, false), "a player's run");
+    assert!(clock_takes_waits(true, true), "the line is written");
+    assert!(clock_takes_waits(false, false) && clock_takes_waits(false, true), "as before the switch");
+}
+
+/// Returns once `fence` has reached `value`; at once where it has, or where
+/// `event` cannot be told of it.
+fn clock_reached(fence: &ID3D12Fence, value: u64, event: HANDLE) {
+    // SAFETY: a plain query; the fence and the calling thread's own event.
+    unsafe {
+        if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+            WaitForSingleObject(event, INFINITE);
+        }
+    }
 }
 
 /// After a change of a queue's idle or held time: starts or ends the
@@ -4721,14 +5117,6 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         return;
     };
-    let reached = |fence: &ID3D12Fence, value: u64| {
-        // SAFETY: a plain query; the fence and this thread's event.
-        unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
-    };
     let other = crate::queues::other(queue);
     loop {
         let (before, value) = {
@@ -4741,7 +5129,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
                 state = clock.waits[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
         };
-        reached(&clock.fences[queue], before);
+        clock_reached(&clock.fences[queue], before, event);
         // SAFETY: a plain query.
         if unsafe { clock.host[other].GetCompletedValue() } >= value {
             continue;
@@ -4751,7 +5139,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
             state.held[queue] = Some(std::time::Instant::now());
             clock_both(&mut state);
         }
-        reached(&clock.host[other], value);
+        clock_reached(&clock.host[other], value, event);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(since) = state.held[queue].take() {
             CARD_CLOCK_US[4 + queue].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -4765,8 +5153,8 @@ unsafe impl Send for CardClock {}
 // SAFETY: as above.
 unsafe impl Sync for CardClock {}
 
-/// The clock's thread for host queue `queue`: waits for the newest signal
-/// sent to it and notes when the card got there with nothing newer behind
+/// The clock's thread for host queue `queue`: waits for the newest signals
+/// sent to it ([`ClockState::newest`]) and notes when the card got there with nothing newer behind
 /// it.
 fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     // SAFETY: a plain event of our own.
@@ -4776,28 +5164,26 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
     };
     CARD_CLOCK_WATCHED[queue].store(true, Ordering::Relaxed);
     let other = crate::queues::other(queue);
-    let mut seen = 0;
+    let mut seen = [0; 2];
     loop {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-            while state.sent[queue] == seen {
+            while state.newest(queue) == seen {
                 state = clock.sent[queue].wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.sent[queue]
+            state.newest(queue)
         };
-        // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
+        clock_reached(&clock.fences[queue], target[0], event);
+        clock_reached(&clock.host[queue], target[1], event);
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sent[queue] == target && state.idle[queue].is_none() {
+        if state.newest(queue) == target && state.idle[queue].is_none() {
             let now = std::time::Instant::now();
             state.idle[queue] = Some(now);
-            clock_both(&mut state);
+            if clock.takes_waits {
+                clock_both(&mut state);
+            }
             if state.idle[other].is_some() {
                 state.none = Some((now, worked()));
                 crate::hitch_more::card_idle(true);
@@ -5747,11 +6133,22 @@ struct FeedState {
 
 impl FeedState {
     fn current() -> Self {
+        Self::current_with(|| {})
+    }
+
+    /// The registrations are read ahead of the count, the other way round
+    /// than [`ActiveGuard::advance_started`] moves a submitter from one to the
+    /// other: a late submission does so with the submission mutex let go, and
+    /// read in its order it could be in neither. `between` runs between the
+    /// two reads, for the test.
+    fn current_with(between: impl FnOnce()) -> Self {
+        // Pair with synchronous submitters publishing their registration.
+        let registering = REGISTERING.load(Ordering::SeqCst);
+        between();
         Self {
             started: started(),
             finished: finished(),
-            // Pair with synchronous submitters publishing their registration.
-            registering: REGISTERING.load(Ordering::SeqCst),
+            registering,
         }
     }
 
@@ -5762,6 +6159,24 @@ impl FeedState {
     fn retry(self, previous: Self, queued: u64, rejected: u64) -> bool {
         self != previous || queued < rejected || queued - rejected >= crate::heapfeed::EARLY_BYTES
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_submission_counted_during_the_read_is_seen() {
+    alone_in_process::alone(module_path!(), "a_submission_counted_during_the_read_is_seen", &[], || {
+        let before = FeedState::current();
+        assert!(!before.live());
+        let guard = enter_submit_guard();
+        let mut number = 0;
+        let state = FeedState::current_with(|| number = guard.advance_started());
+        assert_eq!(number, before.started + 1);
+        assert!(reg_count(state.registering) != 0 || state.started == number, "the feed saw no submission");
+        assert!(state.live());
+        let after = FeedState::current();
+        assert_eq!((after.started, reg_count(after.registering)), (number, 0));
+        FINISHED.store(number, Ordering::SeqCst);
+    });
 }
 
 #[cfg(test)]
@@ -6106,13 +6521,15 @@ pub(crate) fn host() -> Option<&'static Host> {
             crate::dxgi::init_simulate_vram();
             let sys_budget = host.video_memory().map(|[budget, ..]| budget);
             crate::cardmem::init_card12_profile(sys_budget);
+            crate::cardmem::init_fg_room();
             crate::perf_flags::resolve_alias_share_strict(host.dedicated_vram_mb());
             crate::perf_flags::resolve_alloc_off_frame(host.dedicated_vram_mb());
+            crate::perf_flags::resolve_card_staging(host.dedicated_vram_mb());
             crate::perf_flags::init_shared_buf_pool();
             crate::perf_flags::resolve_cardmap_buf_pool(host.dedicated_vram_mb());
             crate::perf_flags::init_dlss_precreate();
             crate::perf_flags::resolve_scratch_prewarm(host.dedicated_vram_mb());
-            crate::perf_flags::init_tex_obj_ahead();
+            crate::perf_flags::resolve_tex_obj_ahead();
             crate::poolheap::log_pool_retire_setting();
             if xiaohu_shader::emit::direct_bindings().phase_a()
                 && crate::perf_flags::direct_bindings_fast()
@@ -7198,6 +7615,7 @@ fn create() -> windows::core::Result<Host> {
         crate::watch::ours_tell_before();
         crate::sampler::resolve_sec_bias_mode();
         crate::sampler::resolve_aniso_16();
+        crate::sampler::exact_points();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -7265,29 +7683,14 @@ fn create() -> windows::core::Result<Host> {
                  keeping AMD workarounds off"
             );
         }
-        // 19 Dec 2026 hotfix: an AMD RX 9060 XT hung mid-play on 3.3.8. On cards other than
-        // NVIDIA, the two loading speed-ups new in 3.3.8 start off (both were proven on NVIDIA
-        // only; the heap pass pre-resolve worker is the first suspect). The pre-resolve switch is
-        // read after this point; texture objects ahead gets an explicit override. Neither is part
-        // of a cache key. Setting either switch yourself wins.
+        // 19 Dec 2026 hotfix (`perf_flags::non_nvidia_loading_off`): two loading speed-ups start
+        // off on cards other than NVIDIA. Neither is part of a cache key.
         // Posing as an Arc card (`XIAOHU_TEST_VENDOR=intel`) takes these defaults with it.
         let rules_vendor = crate::intelgen::rules_vendor(vendor_id);
         if rules_vendor != 0x10DE && !is_software {
-            let mut off: Vec<&str> = Vec::new();
-            for (var, alias) in [
-                ("XIAOHU_HEAP_PASS_PRERESOLVE", "VICTORY_HEAP_PASS_PRERESOLVE"),
-                ("XIAOHU_TEX_OBJ_AHEAD", "VICTORY_TEX_OBJ_AHEAD"),
-            ] {
-                if std::env::var_os(var).is_none() && std::env::var_os(alias).is_none() {
-                    // SAFETY: set once at device creation, before anything reads these two
-                    // switches (the first heap pass and the post-device init both come later).
-                    std::env::set_var(var, "0");
-                    if var == "XIAOHU_TEX_OBJ_AHEAD" {
-                        crate::perf_flags::tex_obj_ahead_vendor_off();
-                    }
-                    off.push(var);
-                }
-            }
+            // SAFETY: once at device creation, before anything reads these two switches (the
+            // first heap pass and the post-device resolve both come later).
+            let off = crate::perf_flags::non_nvidia_loading_off();
             tracing::info!(
                 vendor = %format!("0x{rules_vendor:04x}"),
                 off = ?off,
@@ -7572,6 +7975,12 @@ fn create() -> windows::core::Result<Host> {
                     (None, false, "unknown")
                 }
             };
+            // vkd3d-proton calls a device UMA only where the processor can write every kind of
+            // its memory; a chip that shares the machine's with the processor stays one.
+            if is_uma != Some(true) && crate::amdgen::is_steam_deck(vendor_id, device_id) {
+                is_uma = Some(true);
+                source = "steam-deck";
+            }
             let asked = if std::env::var_os("XIAOHU_UMA").is_some() {
                 Some(xiaohu_core::switch::on("XIAOHU_UMA"))
             } else if std::env::var_os("VICTORY_UMA").is_some() {
@@ -7709,6 +8118,10 @@ fn say_card(adapter: Option<&IDXGIAdapter3>) {
     let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
     xiaohu_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
     let _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{line}\n").as_bytes());
+    // There no launcher keeps what goes to the standard output (the program's `header::print`).
+    if on_wine() {
+        tracing::info!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -8133,6 +8546,12 @@ pub(crate) struct HostList {
     pub(crate) zones: crate::cardzones::OnList,
     /// Its draws counted by what is seen of them (`crate::vis_audit`).
     pub(crate) vis_audit: crate::vis_audit::OnList,
+    /// Its draws that are looked at, so that others can be left out
+    /// (`crate::unseen`).
+    pub(crate) unseen: crate::unseen::OnList,
+    /// Its places in what the closer cull's trials and checks leave to be read
+    /// (`crate::tight_trial`).
+    pub(crate) tight: crate::tight_trial::OnList,
     /// Its draws, dispatches and drops since it was last closed, added into
     /// the frame line's totals at [`HostList::close`] (and when dropped).
     pub(crate) draw_counts: crate::draw::ListDrawCounts,
@@ -8166,6 +8585,30 @@ type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 const LEASE_LIST: usize = 0;
 const LEASE_PRELUDE: usize = 1;
 const LEASE_BEHIND: usize = 2;
+
+/// Pure decision for [`HostList::close_cancelled`]: given whether each lease slot
+/// (`[LEASE_LIST, LEASE_PRELUDE, LEASE_BEHIND]`) is currently recording, returns
+/// `Err(())` if a side lease (prelude/behind) is still open, `Ok(true)` if the main
+/// list must be closed, or `Ok(false)` if it is already closed or released.
+fn close_cancelled_plan(recording: [bool; 3]) -> Result<bool, ()> {
+    if recording[LEASE_PRELUDE] || recording[LEASE_BEHIND] {
+        return Err(());
+    }
+    Ok(recording[LEASE_LIST])
+}
+
+#[cfg(test)]
+#[test]
+fn close_cancelled_plan_closes_open_main_and_rejects_open_side_leases() {
+    assert_eq!(close_cancelled_plan([false, false, false]), Ok(false));
+    assert_eq!(close_cancelled_plan([true, false, false]), Ok(true));
+    assert_eq!(close_cancelled_plan([false, true, false]), Err(()));
+    assert_eq!(close_cancelled_plan([true, true, false]), Err(()));
+    assert_eq!(close_cancelled_plan([false, false, true]), Err(()));
+    assert_eq!(close_cancelled_plan([true, false, true]), Err(()));
+    assert_eq!(close_cancelled_plan([false, true, true]), Err(()));
+    assert_eq!(close_cancelled_plan([true, true, true]), Err(()));
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -12188,6 +12631,15 @@ impl HeapPassSpans {
         }
     }
 
+    /// The copies of which the pass asks a refresh (not the layer's own, which
+    /// it only holds) and their ranges.
+    fn refreshed(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        match self {
+            Self::Batch(batch) => batch.refreshable.to_vec(),
+            Self::Spans(spans, _) => spans.iter().filter(|(shadow, ..)| !shadow.only_held()).cloned().collect(),
+        }
+    }
+
     /// Asks on `list` what the pass asks: with `refresh`, a refresh of each
     /// copy that is not the layer's own (an unwatched one only if it is due
     /// at `frame`, [`crate::shadow::Shadow::whole_due`]) and the hold of the
@@ -12228,6 +12680,11 @@ struct HeapPassLate {
 
 static HEAP_PASS_LATE: std::sync::Mutex<HeapPassLate> =
     std::sync::Mutex::new(HeapPassLate { sent: 0, pending: None, older: Vec::new() });
+
+/// With `XIAOHU_THIN_CHECK`: what each heap pass asks for, kept apart from
+/// [`HEAP_PASS_LATE`] until a submission has asked it.
+static HEAP_PASS_LEDGER: std::sync::Mutex<crate::list::thin_check::Ledger<crate::shadow::Shadow>> =
+    std::sync::Mutex::new(crate::list::thin_check::Ledger::new());
 
 /// Without `XIAOHU_HEAP_PASS_AT_SUBMIT`: the stamp of the newest heap pass
 /// whose list has been submitted (its refresh went with it).
@@ -12271,13 +12728,43 @@ pub(crate) fn heap_pass_at_submit() -> bool {
 /// threads are behind, so unset it is on exactly then.
 pub(crate) fn heap_pass_own_frame() -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let raw = std::env::var("XIAOHU_HEAP_PASS_OWN_FRAME")
-            .or_else(|_| std::env::var("VICTORY_HEAP_PASS_OWN_FRAME"))
-            .ok();
-        parse_heap_pass_own_frame(raw.as_deref())
-    });
-    asked.unwrap_or_else(crate::list::translated_later)
+    asked_of_heap_pass(&ASKED, "XIAOHU_HEAP_PASS_OWN_FRAME", "VICTORY_HEAP_PASS_OWN_FRAME")
+        .unwrap_or_else(crate::list::translated_later)
+}
+
+/// `XIAOHU_HEAP_PASS_SPAN_MERGE` (or `VICTORY_HEAP_PASS_SPAN_MERGE`): a pass
+/// whose refresh has not gone up when the next one is made keeps waiting
+/// beside it. Without it the older refresh is thrown away. The newer pass
+/// asks for every copy its heap's views still read, so nothing a list can
+/// reach through that heap is lost with it; copies only the older one names
+/// are views of another heap, or ended ones. Unset it is on while lists are
+/// translated later, as [`heap_pass_own_frame`]: there passes wait longer.
+fn heap_pass_span_merge() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    asked_of_heap_pass(&ASKED, "XIAOHU_HEAP_PASS_SPAN_MERGE", "VICTORY_HEAP_PASS_SPAN_MERGE")
+        .unwrap_or_else(crate::list::translated_later)
+}
+
+/// `XIAOHU_HEAP_PASS_SPAN_COALESCE` (or `VICTORY_HEAP_PASS_SPAN_COALESCE`),
+/// for [`heap_pass_span_merge`]: two waiting passes that ask for the very same
+/// copies are one. Unset it is on under the same condition.
+fn heap_pass_span_coalesce() -> bool {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    asked_of_heap_pass(&ASKED, "XIAOHU_HEAP_PASS_SPAN_COALESCE", "VICTORY_HEAP_PASS_SPAN_COALESCE")
+        .unwrap_or_else(crate::list::translated_later)
+}
+
+/// What the switch `name` (or its `alias`) asks for, read once and said if it
+/// asks for anything.
+fn asked_of_heap_pass(asked: &OnceLock<Option<bool>>, name: &str, alias: &str) -> Option<bool> {
+    *asked.get_or_init(|| {
+        let raw = std::env::var(name).or_else(|_| std::env::var(alias)).ok();
+        let on = parse_heap_pass_own_frame(raw.as_deref());
+        if let Some(on) = on {
+            tracing::info!(on, "heap pass: {name} is set");
+        }
+        on
+    })
 }
 
 /// `None` (unset, or a word that is neither): as the lists are translated.
@@ -12306,20 +12793,35 @@ pub(crate) fn heap_pass_made(list: &HostList, stamp: u64, frame: u64, spans: Hea
     let late = heap_pass_at_submit();
     spans.ask(list, frame, !late);
     if late {
-        static MERGE: OnceLock<bool> = OnceLock::new();
-        let merge = crate::perf_flags::env_bool_default_off(&MERGE, "XIAOHU_HEAP_PASS_SPAN_MERGE", "retain pending heap passes");
-        HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).publish(stamp, frame, spans, merge);
+        let merge = heap_pass_span_merge();
+        let mut late = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::list::thin_check::on()
+            && stamp > late.sent
+        {
+            if let Some(alone) = late.leaves_out(stamp, &spans) {
+                crate::list::thin_check::passes_met(alone);
+            }
+            HEAP_PASS_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).made(stamp, spans.refreshed());
+        }
+        late.publish(stamp, frame, spans, merge);
     }
 }
 
 impl HeapPassLate {
+    /// Before the pass stamped `stamp` is published: how many copies the one
+    /// waiting asks a refresh of that `spans` does not. None if none waits.
+    fn leaves_out(&self, stamp: u64, spans: &HeapPassSpans) -> Option<usize> {
+        let (_, _, waiting) = self.pending.as_ref().filter(|p| p.0 < stamp && stamp > self.sent)?;
+        if waiting.same_snapshot(spans) {
+            return Some(0);
+        }
+        Some(crate::list::thin_check::left_out(&waiting.refreshed(), &spans.refreshed()))
+    }
+
     /// HeapPass serializes publication in stamp order. When merging, retain
     /// previous snapshots because a newer snapshot can omit an older range.
     fn publish(&mut self, stamp: u64, frame: u64, spans: HeapPassSpans, merge: bool) {
-        static COALESCE: OnceLock<bool> = OnceLock::new();
-        let coalesce = merge && crate::perf_flags::env_bool_default_off(
-            &COALESCE, "XIAOHU_HEAP_PASS_SPAN_COALESCE", "coalesce repeated pending heap spans",
-        );
+        let coalesce = merge && heap_pass_span_coalesce();
         self.publish_with_coalescing(stamp, frame, spans, merge, coalesce);
     }
 
@@ -12360,7 +12862,9 @@ impl HeapPassLate {
     /// later one than `need`, its copies, which are those of the pass of
     /// `need` and more, are asked at the frame of `need` (`need - 1`: a copy
     /// without a write watch stays due for the later frame), and it goes on
-    /// waiting for a submission of its own frame.
+    /// waiting for a submission of its own frame. So are those kept beside it
+    /// from before: one of them may stand for several frames' passes, `need`'s
+    /// among them, under the stamp of the last ([`Self::publish_with_coalescing`]).
     fn take_own(&mut self, need: u64) -> Option<Vec<(u64, u64, HeapPassSpans)>> {
         if need <= self.sent {
             return None;
@@ -12371,6 +12875,7 @@ impl HeapPassLate {
         };
         let (mut passes, later): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.older).into_iter().partition(|p| p.0 <= need);
+        passes.extend(later.iter().map(|p| (need, need - 1, p.2.clone())));
         self.older = later;
         passes.push(ahead);
         self.sent = need;
@@ -12418,6 +12923,10 @@ fn heap_pass_order(runs: &[&HostList]) {
                 heap_pass_goes_up(runs, need, made, passes);
             }
         }
+        if crate::list::thin_check::on() {
+            let sent = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).sent;
+            crate::list::thin_check::submission(need, sent);
+        }
     } else {
         let (ahead, before) = heap_pass_ahead(&HEAP_PASS_SUBMITTED, need, made);
         if ahead {
@@ -12440,8 +12949,18 @@ fn heap_pass_goes_up(
         say_heap_pass_ahead(need, made, true);
     }
     if let Some(first) = runs.first() {
+        let check = crate::list::thin_check::on();
+        let mut asked = Vec::new();
         for (_, frame, spans) in passes {
             spans.ask(first, frame, true);
+            if check {
+                asked.extend(spans.refreshed());
+            }
+        }
+        if check {
+            let sent = HEAP_PASS_LATE.lock().unwrap_or_else(|e| e.into_inner()).sent;
+            let missed = HEAP_PASS_LEDGER.lock().unwrap_or_else(|e| e.into_inner()).went_up(sent, &asked);
+            crate::list::thin_check::refresh_missed(missed);
         }
     }
 }
@@ -12704,14 +13223,7 @@ const KEEP_MAP_BYTES: usize = 16 << 10;
 fn reuse_sparse_map() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let val = std::env::var("XIAOHU_REUSE_SPARSE_MAP")
-            .or_else(|_| std::env::var("VICTORY_REUSE_SPARSE_MAP"))
-            .ok();
-        match val.as_deref().map(str::trim) {
-            Some("0") => false,
-            Some("1") => true,
-            _ => true,
-        }
+        xiaohu_core::switch::asked_either("XIAOHU_REUSE_SPARSE_MAP", "VICTORY_REUSE_SPARSE_MAP").unwrap_or(true)
     })
 }
 
@@ -12723,14 +13235,7 @@ fn reuse_sparse_map() -> bool {
 fn submit_trim() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let val = std::env::var("XIAOHU_SUBMIT_TRIM")
-            .or_else(|_| std::env::var("VICTORY_SUBMIT_TRIM"))
-            .ok();
-        match val.as_deref().map(str::trim) {
-            Some("0") => false,
-            Some("1") => true,
-            _ => true,
-        }
+        xiaohu_core::switch::asked_either("XIAOHU_SUBMIT_TRIM", "VICTORY_SUBMIT_TRIM").unwrap_or(true)
     })
 }
 
@@ -15985,7 +16490,7 @@ pub(crate) fn renderer_resetting() {
         crate::dlssfg::before_resize();
     }
     crate::framewarp::before_resize();
-    let _ = discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline);
+    let _ = discard_deferred_frame(crate::slfg::resetting(), crate::dlssfg::for_streamline);
 }
 
 /// For tests: marks the line as being landed (a settle then waits), or
@@ -16205,6 +16710,102 @@ struct RelayFetch {
     sent: u64,
     /// Buffer, mapping, bytes.
     buffer: Option<(ID3D12Resource, usize, u64)>,
+    /// What of it the fetches of late needed.
+    room: FetchRoom,
+}
+
+/// Bytes in which [`RelayFetch::buffer`] is made.
+const FETCH_STEP: u64 = 16 << 20;
+/// How long [`FetchRoom`] looks at the fetches before it judges the buffer.
+const FETCH_ROOM_MS: u64 = 30_000;
+
+/// The most bytes one of the relay's fetches brought in the stretch under way.
+#[derive(Default)]
+struct FetchRoom {
+    since_ms: u64,
+    most: u64,
+}
+
+impl FetchRoom {
+    /// The buffer made for a fetch of `bytes`.
+    fn buffer_for(bytes: u64) -> u64 {
+        bytes.max(1).next_multiple_of(FETCH_STEP)
+    }
+
+    fn used(&mut self, bytes: u64) {
+        self.most = self.most.max(bytes);
+    }
+
+    /// At the end of a stretch of [`FETCH_ROOM_MS`]: whether a buffer of `held`
+    /// bytes is more than twice the one its fetches needed. (Twice: one that is
+    /// let go is made anew at the next larger fetch, while the title waits.)
+    fn too_large(&mut self, held: u64, now: u64) -> bool {
+        if now.saturating_sub(self.since_ms) < FETCH_ROOM_MS {
+            return false;
+        }
+        self.since_ms = now;
+        let most = std::mem::take(&mut self.most);
+        held > 2 * Self::buffer_for(most)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_fetch_buffer_of_one_large_fetch_does_not_stay() {
+    const MB: u64 = 1 << 20;
+    assert_eq!([0, 1, 16 * MB, 16 * MB + 1].map(FetchRoom::buffer_for), [16 * MB, 16 * MB, 16 * MB, 32 * MB]);
+    let mut room = FetchRoom::default();
+    // The first look, long after the clock's start, begins a stretch.
+    room.used(100 * MB);
+    let held = FetchRoom::buffer_for(100 * MB);
+    assert!(!room.too_large(held, 1_000_000), "just needed");
+    room.used(100 * MB);
+    room.used(3 * MB);
+    assert!(!room.too_large(held, 1_029_999), "not before the stretch is over");
+    assert!(!room.too_large(held, 1_030_000), "needed in it");
+    room.used(3 * MB);
+    assert!(room.too_large(held, 1_060_000));
+    // What is left is never let go for want of use: it would be made anew.
+    assert!(!room.too_large(16 * MB, 1_090_000) && !room.too_large(32 * MB, 1_120_000));
+    // Twice what is needed stays too.
+    room.used(40 * MB);
+    assert!(!room.too_large(96 * MB, 1_150_000));
+    room.used(40 * MB);
+    assert!(room.too_large(112 * MB, 1_180_000));
+}
+
+/// `XIAOHU_RELAY_FETCH_TRIM` (alias `VICTORY_RELAY_FETCH_TRIM`), on by default:
+/// the relay's fetch buffer does not keep the size of its largest fetch for
+/// good while the PC is short of memory ([`trim_relay_fetch`]). `0`: it does.
+fn relay_fetch_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_RELAY_FETCH_TRIM", "VICTORY_RELAY_FETCH_TRIM").unwrap_or(true)
+    })
+}
+
+/// Free memory under which the relay's fetch buffer shrinks.
+const FETCH_TRIM_FREE: u64 = 4 << 30;
+
+/// Between two landings, on the relay's thread: lets a fetch buffer go that is
+/// far larger than the fetches of late, if the PC has little memory free. Every
+/// fetch is waited for and its bytes are merged before its landing ends, so
+/// nothing reads the buffer here.
+fn trim_relay_fetch(fetch: &mut Option<RelayFetch>, now: u64) {
+    let Some(f) = fetch.as_mut() else { return };
+    let Some(held) = f.buffer.as_ref().map(|b| b.2) else { return };
+    if f.room.too_large(held, now)
+        && relay_fetch_trim()
+        && available_physical_ram().is_some_and(|free| free < FETCH_TRIM_FREE)
+        && let Some((buffer, ..)) = f.buffer.take()
+    {
+        tracing::info!(
+            "card copies fetched: their buffer of {} MB is let go, as less than half of it was needed of late and the \
+             PC has little memory free (XIAOHU_RELAY_FETCH_TRIM)",
+            held >> 20
+        );
+        drop_later(buffer);
+    }
 }
 
 /// The thread that lands flights ([`late`]): as soon as the card has run
@@ -16344,7 +16945,10 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(observed) => host.relay_land(&mut items_buf, &mut fetch, observed),
+            Ok(observed) => {
+                host.relay_land(&mut items_buf, &mut fetch, observed);
+                trim_relay_fetch(&mut fetch, coarse_ms());
+            }
             Err(wait) => {
                 let waiting = std::time::Instant::now();
                 if recheck || crate::perf_flags::fence_wake_direct() {
@@ -17251,6 +17855,8 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 vis_audit: crate::vis_audit::OnList::default(),
+                unseen: crate::unseen::OnList::default(),
+                tight: crate::tight_trial::OnList::default(),
                 draw_counts: crate::draw::ListDrawCounts::new(),
                 notes,
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
@@ -17279,6 +17885,7 @@ impl Host {
                     host: self.fences.clone(),
                     state: Mutex::new(ClockState {
                         sent: [0; 2],
+                        host_sent: [0; 2],
                         idle: [Some(now); 2],
                         none: None,
                         waits: Default::default(),
@@ -17287,6 +17894,11 @@ impl Host {
                     }),
                     sent: [std::sync::Condvar::new(), std::sync::Condvar::new()],
                     waits: [std::sync::Condvar::new(), std::sync::Condvar::new()],
+                    // As [`card_clock_line`] asks whether its line is written.
+                    takes_waits: clock_takes_waits(
+                        card_clock_lean(),
+                        crate::cardzones::times() || tracing::enabled!(tracing::Level::DEBUG),
+                    ),
                 })
             })
             .as_ref()?;
@@ -17298,6 +17910,9 @@ impl Host {
                     card_clock_watch(clock, queue);
                 }) {
                     tracing::warn!(error = %e, "card's clock: no thread; its idle times stay 0");
+                }
+                if !clock.takes_waits {
+                    continue;
                 }
                 let name = format!("xiaohu-card-clock-{}-held", crate::queues::name(queue));
                 if let Err(e) = std::thread::Builder::new().name(name).spawn(move || {
@@ -19155,14 +19770,33 @@ impl Host {
     /// way, ends here, with the card's if the other queue was idle too
     /// ([`CARD_CLOCK_US`]).
     fn card_sent(&self, queue: usize) {
+        self.card_sent_to_clock(queue, None);
+    }
+
+    /// [`Host::card_sent`] for lists the queue's own fence ([`Host::fences`])
+    /// was signalled behind with `value` already: the clock goes by that
+    /// signal, and the queue gets none of the clock's.
+    fn card_sent_by(&self, queue: usize, value: u64) {
+        self.card_sent_to_clock(queue, Some(value));
+    }
+
+    fn card_sent_to_clock(&self, queue: usize, by: Option<u64>) {
         let Some(clock) = self.card_clock() else {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.sent[queue] += 1;
-        // SAFETY: our queue and the clock's fence.
-        let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], state.sent[queue]) });
+        if let Some(value) = by
+            && !clock.takes_waits
+        {
+            if !state.host_signalled(queue, value) {
+                return;
+            }
+        } else {
+            state.sent[queue] += 1;
+            // SAFETY: our queue and the clock's fence.
+            let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], state.sent[queue]) });
+        }
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 let stood = since.elapsed().as_micros() as u64;
@@ -19171,7 +19805,9 @@ impl Host {
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
                 crate::hitch_more::card_idle(false);
             }
-            clock_both(&mut state);
+            if clock.takes_waits {
+                clock_both(&mut state);
+            }
         }
         drop(state);
         clock.sent[queue].notify_one();
@@ -19846,6 +20482,7 @@ impl Host {
                 event,
                 sent: 0,
                 buffer: None,
+                room: FetchRoom::default(),
             })
         }
     }
@@ -20082,8 +20719,9 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory"));
         };
+        f.room.used(total);
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
+            let size = FetchRoom::buffer_for(total);
             f.buffer = self.shared_buffer(Pool::ReadBack, size).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
@@ -20397,6 +21035,8 @@ impl Host {
                         read_backs(flight.lists[i].host());
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                         crate::vis_audit::landed(flight.lists[i].host());
+                        crate::unseen::landed(flight.lists[i].host());
+                        crate::tight_trial::landed(flight.lists[i].host());
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -20629,7 +21269,9 @@ impl Host {
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
-        if let Some(clock) = self.card_clock() {
+        if let Some(clock) = self.card_clock()
+            && clock.takes_waits
+        {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
             let before = state.sent[queue];
             state.waits[queue].push_back((before, value));
@@ -20918,6 +21560,8 @@ impl Host {
                             if let Some(run_idx) = slot.run_idx {
                                 crate::cardzones::discard(runs[run_idx]);
                                 crate::vis_audit::discard(runs[run_idx]);
+                                crate::unseen::discard(runs[run_idx]);
+                                crate::tight_trial::dropped(runs[run_idx]);
                             }
                             if slot.sync_raw != 0 {
                                 crate::cardzones::discard_layer(slot.sync_raw);
@@ -21127,6 +21771,9 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
+        if kind == crate::queues::SEND_READBACK {
+            SENT_OPAQUE.store(true, Ordering::Relaxed);
+        }
         let narrow = crate::queues::narrow_sends();
         if narrow && kind != crate::queues::SEND_TILES {
             let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
@@ -21207,7 +21854,7 @@ impl Host {
     /// from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if send_selective_wait() {
-            TILES_SENT_OPAQUE.store(true, Ordering::Relaxed);
+            SENT_OPAQUE.store(true, Ordering::Relaxed);
         }
         Self::send_tile_mappings(
             unmaps,
@@ -21973,7 +22620,7 @@ impl Host {
         if let Some(crate::reflex::FrameWork::Finish(frame)) = reflex {
             frame.submitted();
         }
-        self.card_sent(graphics);
+        self.card_sent_by(graphics, mark);
         Ok(())
     }
 
@@ -22167,7 +22814,7 @@ impl Host {
         // Keep submitted through track_graphics to preserve flight order.
         // Take the Reflex lock under it before card_sent can wait for a turn.
         reflex.submitted();
-        self.card_sent(crate::queues::GRAPHICS);
+        self.card_sent_by(crate::queues::GRAPHICS, fence);
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         submitting(0, 0);
         working(was_working);
@@ -22257,7 +22904,13 @@ impl Host {
     /// `submitted`, at time `now` ([`now_ms`]).
     fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64, fresh: &mut crate::descriptor::host::Refreshes) {
         let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
+        let began = std::time::Instant::now();
         let slots = crate::descriptor::slots_placed_in(&heaps);
+        tracing::info!(
+            slots = slots.len(),
+            us = began.elapsed().as_micros() as u64,
+            "alias pool: view slots of replaced layouts looked for (XIAOHU_POOL_SLOT_MARKS)"
+        );
         let let_go = if slots.is_empty() {
             vec![0; heaps.len()]
         } else {
@@ -22488,7 +23141,7 @@ impl Host {
         let mut send_keys = if send_sel {
             SendKeys {
                 opaque: self.sends_made.load(Ordering::Relaxed)
-                    || TILES_SENT_OPAQUE.swap(false, Ordering::Relaxed),
+                    || SENT_OPAQUE.swap(false, Ordering::Relaxed),
                 ..Default::default()
             }
         } else {
@@ -22816,6 +23469,8 @@ impl Host {
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
                 crate::vis_audit::discard(list);
+                crate::unseen::discard(list);
+                crate::tight_trial::dropped(list);
                 crate::hudless::submitted(list.take_hudless());
             } else {
                 // Include reads that needed no barrier. A skipped list never
@@ -23002,7 +23657,7 @@ impl Host {
         // classes go out on the graphics queue ahead of this submission's
         // lists, while `Class::Geometry` goes onto `copy_queue`.
         crate::sparse::send(self);
-        if send_sel && TILES_SENT_OPAQUE.swap(false, Ordering::Relaxed) {
+        if send_sel && SENT_OPAQUE.swap(false, Ordering::Relaxed) {
             send_keys.opaque = true;
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
@@ -23152,7 +23807,7 @@ impl Host {
             if let Some(frame) = reflex.take() {
                 frame.submitted();
             }
-            self.card_sent(queue);
+            self.card_sent_by(queue, fence);
             crate::submitzones::to(crate::submitzones::Place::After);
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -23253,7 +23908,7 @@ impl Host {
                     // under it before card_sent or the synchronous fence wait.
                     if i + 1 == groups.len() { reflex.take() } else { None },
                     |value| {
-                        self.card_sent(crate::queues::GRAPHICS);
+                        self.card_sent_by(crate::queues::GRAPHICS, value);
                         self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                     },
                 );
@@ -24064,6 +24719,7 @@ impl HostList {
         crate::barriers::flush(self);
         crate::query::close(self);
         crate::vis_audit::close(self);
+        crate::unseen::close(self);
         crate::indirect_batch::finish(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -24167,6 +24823,43 @@ impl HostList {
         crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[LEASE_LIST]
             .as_ref()
             .is_some_and(crate::allocators::Lease::recording)
+    }
+
+    /// Closes a recording that will never be submitted, if it is still open, so that the list can
+    /// be emptied and returned to the idle pool. None of a title close's work is done for it.
+    /// After an error the list can neither be given back nor opened again.
+    ///
+    /// Preludes and the list behind are closed by the call that records them. One that is still
+    /// open all the same is an error too: its allocator must not be reset under it.
+    pub(crate) fn close_cancelled(&mut self) -> windows::core::Result<()> {
+        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
+        let recording = [
+            leases[LEASE_LIST].as_ref().is_some_and(crate::allocators::Lease::recording),
+            leases[LEASE_PRELUDE].as_ref().is_some_and(crate::allocators::Lease::recording),
+            leases[LEASE_BEHIND].as_ref().is_some_and(crate::allocators::Lease::recording),
+        ];
+        match close_cancelled_plan(recording) {
+            Err(()) => return Err(windows::Win32::Foundation::E_UNEXPECTED.into()),
+            Ok(true) => {
+                // SAFETY: our list, open on this lease; nothing records into it any more, as the
+                // caller owns it exclusively.
+                unsafe { self.list.Close()? };
+                if let Some(lease) = leases[LEASE_LIST].as_ref() {
+                    lease.closed();
+                }
+            }
+            Ok(false) => {}
+        }
+        Ok(())
+    }
+
+    /// Leaves the prelude open, as no production caller does (for cancelled-close tests).
+    #[cfg(test)]
+    pub(crate) fn open_prelude(&self) {
+        let list = self.prelude[usize::from(self.compute_list)]
+            .get_or_init(|| host().and_then(|h| h.prelude_list(self.compute_list)));
+        self.open_side(LEASE_PRELUDE, list.as_ref().expect("a prelude"))
+            .expect("the prelude opens");
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -24294,6 +24987,8 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         crate::vis_audit::reset(self);
+        crate::unseen::reset(self);
+        crate::tight_trial::dropped(self);
         self.zones.reset();
         if !clear_fast || mask & CLEAR_NAMED != 0 {
             if crate::perf_flags::heap_spans_batch_hold() && reuse_sparse_map() {
@@ -24937,7 +25632,7 @@ impl HostList {
         }
         // The textures that share memory with others in the alias pool, by a
         // barrier or by a use without one: each is named once.
-        if mask & CLEAR_NAMED == 0 || !crate::poolheap::any_alive() {
+        if mask & CLEAR_NAMED == 0 || !crate::poolheap::watches_overlaps() {
             return;
         }
         let mut taken = Vec::new();
@@ -26090,6 +26785,11 @@ impl HostList {
         self.compute_list
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_compute_for_test(&mut self, compute: bool) {
+        self.compute_list = compute;
+    }
+
     /// The allocators (`crate::allocators`) of the list's type.
     fn allocator_kind(&self) -> usize {
         if self.compute_list { crate::allocators::COMPUTE } else { crate::allocators::DIRECT }
@@ -26824,11 +27524,11 @@ impl HostList {
         let lent = |buffer: &ID3D12Resource| unsafe {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
-        let host = host()?;
         self.mark_clear(CLEAR_SCRATCH);
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).checked_next_multiple_of(ALIGN)?;
         if len > SCRATCH_CHUNK {
+            let host = host()?;
             let (buffer, data, _) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
             // SAFETY: a live buffer.
@@ -26845,6 +27545,7 @@ impl HostList {
             span = 0..len;
         }
         if s.current == s.chunks.len() {
+            let host = host()?;
             let size = scratch_chunk_size(s.chunks.last().map(|(_, size)| *size), len);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
@@ -27398,7 +28099,7 @@ impl HostList {
         // Shadow::refresh takes deferred again and deduplicates identical
         // reads, including a swap also reported by this submission.
         for (shadow, address, len) in fresh.drain(..) {
-            shadow.refresh(self, address, len, Ask::sized(crate::askwhy::Who::HeapViews, len));
+            shadow.refresh_for_run(self, address, len, Ask::sized(crate::askwhy::Who::HeapViews, len));
         }
     }
 
@@ -28738,18 +29439,103 @@ pub(crate) fn stand_flights() -> String {
     )
 }
 
+/// How long a wait for the card has lasted when it begins to feed the title's
+/// watchdog, and when it stops. The watchdog ends the title 30 s after the last
+/// change it sees: a card that answers by then keeps the run, and one
+/// that never does still ends it about 30 s later. Waits that overlap or follow
+/// one another share a limit too (`crate::pipeline::make`).
+const WATCHDOG_FED_FROM: std::time::Duration = std::time::Duration::from_secs(5);
+/// See [`WATCHDOG_FED_FROM`].
+const WATCHDOG_FED_UNTIL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Where one wait for the card stands with the title's watchdog: `G` feeds it
+/// while held (`crate::pipeline::card_wait_feed`). Taken at most once a wait.
+enum WaitFeed<G> {
+    NotYet,
+    Feeding { _guard: G },
+    Over,
+}
+
+/// What a step of a [`WaitFeed`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitFeedStep {
+    Same,
+    Began,
+    Stopped,
+}
+
+impl<G> WaitFeed<G> {
+    /// The wait has lasted `waited`; `take` gives the guard, or none where the
+    /// watchdog is not fed.
+    fn step(&mut self, waited: std::time::Duration, take: impl FnOnce() -> Option<G>) -> WaitFeedStep {
+        match self {
+            Self::NotYet if waited >= WATCHDOG_FED_UNTIL => {
+                *self = Self::Over;
+                WaitFeedStep::Same
+            }
+            Self::NotYet if waited >= WATCHDOG_FED_FROM => match take() {
+                Some(guard) => {
+                    *self = Self::Feeding { _guard: guard };
+                    WaitFeedStep::Began
+                }
+                None => {
+                    *self = Self::Over;
+                    WaitFeedStep::Same
+                }
+            },
+            Self::Feeding { .. } if waited >= WATCHDOG_FED_UNTIL => {
+                *self = Self::Over;
+                WaitFeedStep::Stopped
+            }
+            _ => WaitFeedStep::Same,
+        }
+    }
+}
+
+/// [`WaitFeed::step`] of a wait of `what` that began at `started`, said in the log.
+fn feed_for_wait(feed: &mut WaitFeed<crate::pipeline::CardWaitFeed>, what: &str, started: std::time::Instant) {
+    let waited = started.elapsed();
+    match feed.step(waited, crate::pipeline::card_wait_feed) {
+        WaitFeedStep::Same => {}
+        WaitFeedStep::Began => tracing::warn!(
+            what,
+            waited_s = waited.as_secs(),
+            limit_s = WATCHDOG_FED_UNTIL.as_secs(),
+            "card wait: the title's watchdog is fed while it lasts, up to the limit (XIAOHU_CARD_WAIT_FEED=0 leaves it out)"
+        ),
+        WaitFeedStep::Stopped => tracing::warn!(
+            what,
+            waited_s = waited.as_secs(),
+            "card wait: the title's watchdog is no longer fed; it ends the run in about 30 s if the card does not answer"
+        ),
+    }
+}
+
 /// The rest of a wait for the card that already took long, in 1 s slices: a
 /// removed host device ends the run immediately with removal diagnostics, and
 /// a fence that makes no progress for `XIAOHU_FENCE_STALL_S` seconds (default
 /// 0; 0 waits forever) ends the run cleanly instead of hanging indefinitely.
 fn wait_long(event: HANDLE, what: &str, started: std::time::Instant, retirement: Option<RetirementWait>) {
+    let mut feed = WaitFeed::NotYet;
+    wait_long_feeding(event, what, started, retirement, &mut feed);
+}
+
+fn wait_long_feeding(
+    event: HANDLE,
+    what: &str,
+    started: std::time::Instant,
+    retirement: Option<RetirementWait>,
+    feed: &mut WaitFeed<crate::pipeline::CardWaitFeed>,
+) {
     let stall_s = fence_stall_s();
     let mut next_warning = started.elapsed().as_secs() + 60;
+    feed_for_wait(feed, what, started);
     loop {
         // SAFETY: an event of ours.
         if card_event_signaled(event, 1_000, what, retirement) || reached_without_event(what, retirement) {
             return;
         }
+        feed_for_wait(feed, what, started);
         if started.elapsed().as_secs() >= next_warning {
             tracing::warn!(what, "card wait: still not ended after another 60 s");
             next_warning = started.elapsed().as_secs() + 60;
@@ -28778,11 +29564,13 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     let started = std::time::Instant::now();
     let initial_ms = initial_card_wait_ms(fence_stall_s());
+    let mut feed = WaitFeed::NotYet;
     // SAFETY: an event of ours.
     for _ in 0..initial_ms.div_ceil(1_000) {
         if card_event_signaled(event, 1_000, what, retirement) || reached_without_event(what, retirement) {
             return;
         }
+        feed_for_wait(&mut feed, what, started);
     }
     tracing::warn!(
         what,
@@ -28796,13 +29584,84 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
     }
     #[cfg(feature = "diagnostics")]
     unfinished_flights();
-    wait_long(event, what, started, retirement);
+    wait_long_feeding(event, what, started, retirement, &mut feed);
     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
 }
 
 #[cfg(test)]
 mod card_wait_tests {
-    use super::{CardWaitOutcome, WaitSlice, wait_card_bounded};
+    use super::{CardWaitOutcome, WaitFeed, WaitFeedStep, WaitSlice, wait_card_bounded};
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    struct Held<'a>(&'a Cell<u32>);
+
+    impl<'a> Held<'a> {
+        fn take(held: &'a Cell<u32>, taken: &Cell<u32>) -> Option<Self> {
+            held.set(held.get() + 1);
+            taken.set(taken.get() + 1);
+            Some(Self(held))
+        }
+    }
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    fn fed_seconds(ends_after: u64) -> (Vec<u64>, u32) {
+        let (held, taken) = (Cell::new(0), Cell::new(0));
+        let mut seconds = Vec::new();
+        {
+            let mut feed = WaitFeed::NotYet;
+            let mut now = 0;
+            while wait_card_bounded(
+                60,
+                |_| {
+                    if now == ends_after {
+                        return WaitSlice::Signaled;
+                    }
+                    now += 1;
+                    feed.step(Duration::from_secs(now), || Held::take(&held, &taken));
+                    if held.get() != 0 {
+                        seconds.push(now);
+                    }
+                    WaitSlice::TimedOut
+                },
+                || false,
+            ) != CardWaitOutcome::Signaled
+            {}
+        }
+        assert_eq!(held.get(), 0, "the guard goes with the wait");
+        (seconds, taken.get())
+    }
+
+    #[test]
+    fn a_card_wait_feeds_the_watchdog_from_5_to_60_seconds_once() {
+        assert_eq!(fed_seconds(4), (vec![], 0));
+        assert_eq!(fed_seconds(33), ((5..=33).collect(), 1));
+        assert_eq!(fed_seconds(200), ((5..60).collect(), 1));
+    }
+
+    #[test]
+    fn a_card_wait_says_when_feeding_begins_and_stops() {
+        let (held, taken) = (Cell::new(0), Cell::new(0));
+        let mut feed = WaitFeed::NotYet;
+        let mut step = |ms| feed.step(Duration::from_millis(ms), || Held::take(&held, &taken));
+        assert_eq!(step(4_999), WaitFeedStep::Same);
+        assert_eq!(step(5_000), WaitFeedStep::Began);
+        assert_eq!(step(59_999), WaitFeedStep::Same);
+        assert_eq!(step(60_000), WaitFeedStep::Stopped);
+        assert_eq!(step(61_000), WaitFeedStep::Same);
+
+        let mut late = WaitFeed::NotYet;
+        assert_eq!(late.step(Duration::from_secs(61), || Held::take(&held, &taken)), WaitFeedStep::Same);
+        assert_eq!(taken.get(), 1);
+        let mut off = WaitFeed::<Held<'_>>::NotYet;
+        assert_eq!(off.step(Duration::from_secs(5), || None), WaitFeedStep::Same);
+        assert_eq!(off.step(Duration::from_secs(60), || None), WaitFeedStep::Same);
+    }
 
     #[test]
     fn a_fence_counts_as_reached_at_its_value_but_not_on_a_lost_device() {
@@ -29227,23 +30086,10 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 /// avoid DXGI flip-queue starvation across 2x+ FG `Present()` bursts, or 3
 /// (triple buffering) when FG is off or standing down without an upscaler,
 /// while honouring `VICTORY_SWAP_BUFFERS` / `XIAOHU_SWAP_BUFFERS` via
-/// [`crate::frame::pacing::swap_buffers`].
+/// [`crate::frame::pacing::swap_buffers_asked`].
 fn swap_buffer_count() -> u32 {
-    static ENV_SET: OnceLock<bool> = OnceLock::new();
-    let env_set = *ENV_SET.get_or_init(|| {
-        std::env::var_os("VICTORY_SWAP_BUFFERS").is_some()
-            || std::env::var_os("XIAOHU_SWAP_BUFFERS").is_some()
-    });
-    let configured = crate::frame::pacing::swap_buffers();
-    if env_set {
-        configured
-    } else {
-        let default_count = if crate::dlssfg::on_at_start() { 4 } else { 3 };
-        configured.max(default_count).clamp(
-            crate::frame::pacing::MIN_SWAP_BUFFERS,
-            crate::frame::pacing::MAX_SWAP_BUFFERS,
-        )
-    }
+    crate::frame::pacing::swap_buffers_asked()
+        .unwrap_or_else(|| if crate::dlssfg::on_at_start() { 4 } else { 3 })
 }
 
 /// Whether periodic 1 s / 5 s [`Meter::frame`] telemetry and logging runs on
@@ -29252,13 +30098,7 @@ fn swap_buffer_count() -> u32 {
 /// `XIAOHU_METER_ASYNC=0` restores inline reporting via
 /// [`crate::frame::pacing::meter_async`].
 pub(crate) fn meter_async_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let env_set = std::env::var_os("VICTORY_METER_ASYNC").is_some()
-            || std::env::var_os("XIAOHU_METER_ASYNC").is_some();
-        let configured = crate::frame::pacing::meter_async();
-        if env_set { configured } else { true }
-    })
+    crate::frame::pacing::meter_async()
 }
 
 /// The swap chain's back buffers: [`swap_buffer_count`], or Streamline's
@@ -29466,7 +30306,7 @@ fn made_size() -> (u32, u32) {
 }
 
 /// Bytes per pixel for a DXGI swap-chain format supported by [`swap_format`].
-const fn swap_format_bytes_per_pixel(format: DXGI_FORMAT) -> u64 {
+pub(crate) const fn swap_format_bytes_per_pixel(format: DXGI_FORMAT) -> u64 {
     match format.0 {
         9..=14 => 8, // R16G16B16A16_FLOAT family
         _ => 4,      // R8G8B8A8 / B8G8R8A8 / R10G10B10A2
@@ -30103,7 +30943,7 @@ const fn cover_equal_asked(switch: Option<bool>, default: bool, choice: WindowCh
 }
 
 /// The cover decision of a run for each "Window mode": the choice can change while the game runs, all
-/// else it depends on is fixed at the first present.
+/// else it depends on is fixed at the first present (but for [`cover_follows`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CoverDecisions {
     /// As the game was started.
@@ -30149,7 +30989,39 @@ fn decide_flip_cover(
     )
 }
 
-static FLIP_COVER_DECISION: OnceLock<CoverDecisions> = OnceLock::new();
+/// The run's cover decisions and what they were made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecidedCover {
+    decisions: CoverDecisions,
+    output: (u32, u32),
+    monitor: Option<(u32, u32)>,
+}
+
+impl DecidedCover {
+    /// Whether to decide anew: the automatic way stayed a window because the monitor was
+    /// smaller than the picture, and the window is on one now that shows it whole.
+    fn outgrown(&self, monitor: Option<(u32, u32)>) -> bool {
+        monitor != self.monitor
+            && self.decisions.automatic.reason == CoverReason::MonitorSmallerThanOutput
+            && monitor.is_some_and(|m| m.0 > 0 && m.1 > 0 && !is_oversized(self.output, m))
+    }
+}
+
+/// Made at the first present, on the presenting thread.
+static COVER_DECIDED: RwLock<Option<DecidedCover>> = RwLock::new(None);
+
+fn cover_decided() -> Option<DecidedCover> {
+    *COVER_DECIDED.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `XIAOHU_COVER_FOLLOW` (alias `VICTORY_COVER_FOLLOW`, off: not seen on two monitors
+/// yet): the automatic window mode is decided anew on a larger monitor
+/// ([`DecidedCover::outgrown`]). A game started on a laptop's own screen stayed a framed
+/// window on the large one it was moved to, until Alt+Enter or the next start.
+fn cover_follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_COVER_FOLLOW", "VICTORY_COVER_FOLLOW"))
+}
 
 /// What is done when the automatic window mode fills a screen of the picture's own size, for a player
 /// who may be used to a window (`xiaohu-hle`'s settings say it once on the screen).
@@ -30162,7 +31034,7 @@ pub fn on_screen_filled(filled: fn()) {
 
 /// Whether "Automatic" fills the screen in this run (false before the first present).
 fn automatic_covers() -> bool {
-    FLIP_COVER_DECISION.get().is_some_and(|d| d.automatic.mode.is_on())
+    cover_decided().is_some_and(|d| d.decisions.automatic.mode.is_on())
 }
 
 fn resolve_flip_cover_decision(
@@ -30171,87 +31043,118 @@ fn resolve_flip_cover_decision(
     monitor: Option<(u32, u32)>,
     format: DXGI_FORMAT,
 ) -> CoverDecision {
-    FLIP_COVER_DECISION.get_or_init(|| {
-        let streamline = crate::slfg::ready() || crate::slfg::backend_streamline();
-        let swap_if_cover = flip_cover_swap_size(pic, monitor, true);
-        let buf_count = buffers();
-        let fg_gen = crate::dlssfg::asked().max(1);
-        let cost = cover_extra_vram_bytes(pic, swap_if_cover, buf_count, format, streamline, fg_gen);
-        let budget_ok = if flip_cover_budget_enabled() {
-            cover_fits_vram_budget(cost, host.video_memory(), host.dedicated_vram_mb())
-        } else {
-            true
-        };
-        let equal = xiaohu_core::switch::asked_either("XIAOHU_FLIP_COVER_EQUAL", "VICTORY_FLIP_COVER_EQUAL");
-        let decide = |window_mode: StartupWindowMode, choice: WindowChoice| {
-            let decision = decide_flip_cover_with(
-                crate::dlssfg::on_at_start(),
-                window_mode,
-                pic,
-                monitor,
-                flip_cover_env(),
-                flip_windowed_env(),
-                streamline,
-                budget_ok,
-            );
-            let default = xiaohu_core::menu_defaults::WINDOW_FILLS_SCREEN;
-            cover_equal(decision, cover_equal_asked(equal, default, choice))
-        };
-        let choice = startup_choice();
-        let decisions = CoverDecisions {
-            started: decide(startup_window_mode(), choice),
-            automatic: decide(
-                parse_startup_window_mode(None, false, explicit_geometry()),
-                WindowChoice::Automatic,
-            ),
-            full_screen: decide(StartupWindowMode::Borderless, WindowChoice::FullScreen),
-        };
-        let decision = decisions.started;
+    let decided = cover_decided();
+    // Not while the player still holds the window: it would leave the hand.
+    let again = decided.is_some_and(|d| {
+        d.outgrown(monitor) && cover_follows() && !crate::pipeline::window_held()
+    });
+    let decided = match decided {
+        Some(decided) if !again => decided,
+        before => {
+            // (A present can be smaller than the picture that was decided for.)
+            let output = before.map_or(pic, |d| d.output);
+            let decided =
+                DecidedCover { decisions: decide_covers(host, output, monitor, format), output, monitor };
+            *COVER_DECIDED.write().unwrap_or_else(|e| e.into_inner()) = Some(decided);
+            decided
+        }
+    };
+    let live = live_choice();
+    let decision = decided.decisions.at(live);
+    if again && cover_shows(decision.mode, live) && !is_borderless() {
         tracing::info!(
-            output = %format!("{}x{}", pic.0, pic.1),
-            monitor = %monitor.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}")),
-            "cover: {}",
-            decision.describe()
+            "cover: the window is on a monitor now that shows the picture whole: it fills it (XIAOHU_COVER_FOLLOW)"
         );
-        if decision.mode.is_on() && cost.total_extra_bytes() > 0 {
-            tracing::info!(
-                "cover: +{} MB at {}x{} (from {}x{}, {} buffers, swap +{} MB, fg +{} MB)",
-                cost.total_extra_mb(),
-                swap_if_cover.0,
-                swap_if_cover.1,
-                pic.0,
-                pic.1,
-                buf_count,
-                cost.swap_extra_mb(),
-                cost.fg_extra_mb(),
-            );
-        } else if decision.reason == CoverReason::VramBudgetGuard && cost.total_extra_bytes() > 0 {
-            tracing::info!(
-                "cover: skipped +{} MB at {}x{} (from {}x{}, {} buffers; XIAOHU_FLIP_COVER_BUDGET=1)",
-                cost.total_extra_mb(),
-                swap_if_cover.0,
-                swap_if_cover.1,
-                pic.0,
-                pic.1,
-                buf_count,
-            );
-        }
-        if decision.reason == CoverReason::PictureOfMonitorSize
-            && equal.is_none()
-            && choice == WindowChoice::Automatic
-            && let Some(filled) = ON_SCREEN_FILLED.get()
-        {
-            filled();
-        }
-        decisions
-    })
-    .at(live_choice())
+        set_borderless(true);
+    }
+    decision
+}
+
+/// The cover decisions for a picture of `pic` on `monitor`.
+fn decide_covers(
+    host: &Host,
+    pic: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    format: DXGI_FORMAT,
+) -> CoverDecisions {
+    let streamline = crate::slfg::ready() || crate::slfg::backend_streamline();
+    let swap_if_cover = flip_cover_swap_size(pic, monitor, true);
+    let buf_count = buffers();
+    let fg_gen = crate::dlssfg::asked().max(1);
+    let cost = cover_extra_vram_bytes(pic, swap_if_cover, buf_count, format, streamline, fg_gen);
+    let budget_ok = if flip_cover_budget_enabled() {
+        cover_fits_vram_budget(cost, host.video_memory(), host.dedicated_vram_mb())
+    } else {
+        true
+    };
+    let equal = xiaohu_core::switch::asked_either("XIAOHU_FLIP_COVER_EQUAL", "VICTORY_FLIP_COVER_EQUAL");
+    let decide = |window_mode: StartupWindowMode, choice: WindowChoice| {
+        let decision = decide_flip_cover_with(
+            crate::dlssfg::on_at_start(),
+            window_mode,
+            pic,
+            monitor,
+            flip_cover_env(),
+            flip_windowed_env(),
+            streamline,
+            budget_ok,
+        );
+        let default = xiaohu_core::menu_defaults::WINDOW_FILLS_SCREEN;
+        cover_equal(decision, cover_equal_asked(equal, default, choice))
+    };
+    let choice = startup_choice();
+    let decisions = CoverDecisions {
+        started: decide(startup_window_mode(), choice),
+        automatic: decide(
+            parse_startup_window_mode(None, false, explicit_geometry()),
+            WindowChoice::Automatic,
+        ),
+        full_screen: decide(StartupWindowMode::Borderless, WindowChoice::FullScreen),
+    };
+    let decision = decisions.started;
+    tracing::info!(
+        output = %format!("{}x{}", pic.0, pic.1),
+        monitor = %monitor.map_or_else(|| "unknown".to_owned(), |(w, h)| format!("{w}x{h}")),
+        "cover: {}",
+        decision.describe()
+    );
+    if decision.mode.is_on() && cost.total_extra_bytes() > 0 {
+        tracing::info!(
+            "cover: +{} MB at {}x{} (from {}x{}, {} buffers, swap +{} MB, fg +{} MB)",
+            cost.total_extra_mb(),
+            swap_if_cover.0,
+            swap_if_cover.1,
+            pic.0,
+            pic.1,
+            buf_count,
+            cost.swap_extra_mb(),
+            cost.fg_extra_mb(),
+        );
+    } else if decision.reason == CoverReason::VramBudgetGuard && cost.total_extra_bytes() > 0 {
+        tracing::info!(
+            "cover: skipped +{} MB at {}x{} (from {}x{}, {} buffers; XIAOHU_FLIP_COVER_BUDGET=1)",
+            cost.total_extra_mb(),
+            swap_if_cover.0,
+            swap_if_cover.1,
+            pic.0,
+            pic.1,
+            buf_count,
+        );
+    }
+    if decision.reason == CoverReason::PictureOfMonitorSize
+        && equal.is_none()
+        && choice == WindowChoice::Automatic
+        && let Some(filled) = ON_SCREEN_FILLED.get()
+    {
+        filled();
+    }
+    decisions
 }
 
 fn resolved_flip_cover_decision() -> CoverDecision {
-    FLIP_COVER_DECISION.get().map_or(
+    cover_decided().map_or(
         CoverDecision { mode: FlipCoverMode::Off, reason: CoverReason::FrameGenOff },
-        |decisions| decisions.at(live_choice()),
+        |decided| decided.decisions.at(live_choice()),
     )
 }
 
@@ -31925,7 +32828,10 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::line(frames);
             let busy = card_clock_line(frames, ms);
-            crate::moment::note_card_share(busy);
+            // (Behind our wait for a minimized window the card rests: that says nothing of its load.)
+            if !crate::minimised::slowed() {
+                crate::moment::note_card_share(busy);
+            }
             if crate::reflex::feed::enabled() {
                 crate::reflex::feed::meter(busy, ms, draws, frames);
             }
@@ -32169,6 +33075,7 @@ impl Meter {
                 crate::pipeline::host::log_first_bind_once();
                 crate::antilag2::line();
                 crate::mesh_rest::line(line_frames);
+                crate::overlap::line(line_frames);
                 crate::indirect_gate::line(line_frames);
                 crate::indirect_batch::line(line_frames);
                 crate::xell::line();
@@ -32176,6 +33083,8 @@ impl Meter {
                 crate::list::staged_texture_copy_line();
                 crate::cardzones::report();
                 crate::vis_audit::report();
+                crate::unseen::report();
+                crate::tight_cull::report();
                 crate::texevents::skip_same_line(line_frames);
                 crate::texevents::held_pictures_line(line_frames);
                 crate::shadow::memory_line();
@@ -32237,21 +33146,29 @@ impl Meter {
             // which may not pump for a while), so a thread of ours does it and
             // presenting never waits; it takes the newest text when free.
             static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
+            static GIVEN: std::sync::Condvar = std::sync::Condvar::new();
             static SETTER: std::sync::Once = std::sync::Once::new();
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd_raw, text));
+            GIVEN.notify_one();
             SETTER.call_once(|| {
                 let _ = std::thread::Builder::new()
                     .name("xiaohu-caption".into())
                     .spawn(|| {
                         xiaohu_core::threads::hint_background();
                         loop {
-                            let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                            match next {
-                                // SAFETY: a window handle and a NUL-terminated text.
-                                Some((hwnd, text)) => unsafe {
-                                    let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                                },
-                                None => std::thread::sleep(std::time::Duration::from_millis(100)),
+                            let next = {
+                                let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    match pending.take() {
+                                        Some(next) => break next,
+                                        None => pending = GIVEN.wait(pending).unwrap_or_else(|e| e.into_inner()),
+                                    }
+                                }
+                            };
+                            let (hwnd, text) = next;
+                            // SAFETY: a window handle and a NUL-terminated text.
+                            unsafe {
+                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
                             }
                         }
                     });
@@ -34770,6 +35687,58 @@ mod execute_own_retirement_tests {
         REAPER_OLDEST_AGE_MS.store(0, Ordering::SeqCst);
     }
 
+    /// With the card idle a large object's release is the reaper's, and a
+    /// submission starts in the middle of it. A small one is gone at once, on
+    /// the thread that let it go, with the gate open; a shared one frees
+    /// nothing and is no work for the reaper either.
+    #[test]
+    fn an_idle_release_keeps_no_submission_waiting() {
+        struct Small(std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>);
+        impl Drop for Small {
+            fn drop(&mut self) {
+                let _ = self.0.send((std::thread::current().id(), retire_gate_depth()));
+            }
+        }
+        struct Shared(#[allow(dead_code)] Small);
+        impl ReleasePayload for Shared {
+            fn gives_back(&mut self) -> GivesBack {
+                GivesBack::Nothing
+            }
+        }
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                FORCE_IDLE_RELEASE_APART.set(false);
+            }
+        }
+
+        let _state = StateGuard::enter(350, 350);
+        wait_for_reaper_drained();
+        let _off = Off;
+        FORCE_IDLE_RELEASE_APART.set(true);
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        retire_release(16 << 20, GateDrop { entered: entered.clone(), release: release.clone() });
+        entered.wait();
+        let (depth, stats) = (retire_gate_depth(), reaper_stats());
+        // (Asked first: behind a held gate the submission would never start.)
+        let started = (depth == 0).then(|| enter_submit_guard().advance_started());
+        FINISHED.store(351, Ordering::SeqCst);
+        release.wait();
+        wait_for_reaper_drained();
+        assert_eq!((depth, started), (0, Some(351)));
+        assert_eq!((stats.queued_entries, stats.accounted_bytes), (1, 16 << 20));
+
+        let (send, gone) = std::sync::mpsc::channel();
+        let here = std::thread::current().id();
+        retire_release(IDLE_RELEASE_LARGE - 1, Small(send.clone()));
+        assert_eq!(gone.try_recv(), Ok((here, 0)));
+        retire_release_payload(1, 16 << 20, Shared(Small(send)));
+        assert_eq!(gone.try_recv(), Ok((here, 0)));
+        assert_eq!(retired_waiting(), 0);
+    }
+
     struct CountDrop(Arc<AtomicUsize>);
     impl Drop for CountDrop {
         fn drop(&mut self) {
@@ -35303,6 +36272,235 @@ mod execute_own_retirement_tests {
         assert_eq!(REAPER_PEAK_ENTRIES.load(Ordering::SeqCst), 0);
         assert_eq!(REAPER_PEAK_BYTES.load(Ordering::SeqCst), 0);
         assert!(REAPER_PENDING_TIMESTAMPS.lock().unwrap().is_empty());
+    }
+
+    /// Turns [`overflow_apart`] on for this thread until dropped, with room for
+    /// so much to be left; nothing is left over from one test to the next.
+    struct OverflowApart;
+    impl OverflowApart {
+        fn on(room: usize) -> Self {
+            FORCE_LEFT_ROOM.set(Some(room));
+            Self
+        }
+    }
+    impl Drop for OverflowApart {
+        fn drop(&mut self) {
+            FORCE_LEFT_ROOM.set(None);
+            take_left(&mut Vec::new());
+        }
+    }
+
+    #[test]
+    fn releases_without_room_wait_only_when_asked() {
+        assert!(!overflow_apart_of(None));
+        assert!(!overflow_apart_of(Some(false)));
+        assert!(overflow_apart_of(Some(true)));
+    }
+
+    /// Slow to let go, as a large texture is: longer than [`LEFT_SHARE`].
+    struct SlowDrop(Arc<AtomicUsize>);
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(LEFT_SHARE);
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Holds the reaper up until the second barrier is waited at.
+    fn hold_the_reaper() -> Arc<Barrier> {
+        wait_for_reaper_drained();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        reap_now(1, vec![GateDrop { entered: entered.clone(), release: release.clone() }]);
+        entered.wait();
+        release
+    }
+
+    /// With no place free at the reaper a landing releases for its share of
+    /// time only, one object between two looks at the clock; a later one with
+    /// nothing new goes on; with places free the reaper gets the rest.
+    #[test]
+    fn a_landing_releases_only_a_part_of_what_the_reaper_has_no_room_for() {
+        const OVER: usize = 40;
+        let _state = StateGuard::enter(580, 580);
+        let _on = OverflowApart::on(OVER * MIN_ENTRY_BYTES);
+        let release = hold_the_reaper();
+        let filler = Arc::new(AtomicUsize::new(0));
+        let fill: Vec<CountDrop> = (0..REAPER_ENTRY_BUDGET - 1).map(|_| CountDrop(filler.clone())).collect();
+        reap_now(MIN_ENTRY_BYTES * fill.len(), fill);
+        let full = reaper_stats().queued_entries;
+
+        let gone = Arc::new(AtomicUsize::new(0));
+        STARTED.store(581, Ordering::SeqCst);
+        retire_release_many(OVER, OVER * MIN_ENTRY_BYTES, (0..OVER).map(|_| SlowDrop(gone.clone())).collect());
+        FINISHED.store(581, Ordering::SeqCst);
+        bury_within(581, REAPER_RELAY_BYTE_LIMIT);
+        let first = gone.load(Ordering::SeqCst);
+        let left: Vec<_> = LEFT.lock().unwrap().iter().map(|entry| (entry.entries, entry.bytes)).collect();
+        bury_within(581, REAPER_RELAY_BYTE_LIMIT);
+        let second = (gone.load(Ordering::SeqCst), LEFT_OBJECTS.load(Ordering::SeqCst));
+        release.wait();
+        wait_for_reaper_drained();
+        bury_within(581, REAPER_RELAY_BYTE_LIMIT);
+        let handed = LEFT_OBJECTS.load(Ordering::SeqCst);
+        wait_for_reaper_drained();
+
+        assert_eq!(full, REAPER_ENTRY_BUDGET);
+        assert_eq!(first, 1);
+        assert_eq!(left, [(OVER - 1, (OVER - 1) * MIN_ENTRY_BYTES)], "the rest has the size of the rest");
+        assert_eq!(second, (2, OVER - 2));
+        assert_eq!(handed, 0);
+        assert_eq!(gone.load(Ordering::SeqCst), OVER);
+    }
+
+    /// However many landings leave something while the reaper is held up, its
+    /// queue stays free for others.
+    #[test]
+    fn what_is_left_takes_no_place_in_the_reapers_queue() {
+        const LANDINGS: usize = 70;
+        let _state = StateGuard::enter(585, 585);
+        let _on = OverflowApart::on(usize::MAX);
+        let release = hold_the_reaper();
+        let gone = Arc::new(AtomicUsize::new(0));
+        STARTED.store(586, Ordering::SeqCst);
+        // Too large for the reaper to the end.
+        let items = (0..2 * LANDINGS).map(|_| SlowDrop(gone.clone())).collect();
+        retire_release_many(2 * LANDINGS, 8 * REAPER_RELAY_BYTE_LIMIT, items);
+        FINISHED.store(586, Ordering::SeqCst);
+        for _ in 0..LANDINGS {
+            bury_within(586, REAPER_RELAY_BYTE_LIMIT);
+        }
+        let left = LEFT_OBJECTS.load(Ordering::SeqCst);
+        let other = Arc::new(AtomicUsize::new(0));
+        reap_now(1, vec![CountDrop(other.clone())]);
+        let (queued, dropped_here) = (reaper_stats().queued_entries, other.load(Ordering::SeqCst));
+        // A full card: all of it at once.
+        FORCE_LEFT_ROOM.set(Some(0));
+        bury_within(586, REAPER_RELAY_BYTE_LIMIT);
+        let at_once = (gone.load(Ordering::SeqCst), LEFT_OBJECTS.load(Ordering::SeqCst));
+        release.wait();
+        wait_for_reaper_drained();
+
+        assert_eq!(left, LANDINGS);
+        assert_eq!((queued, dropped_here), (2, 0));
+        assert_eq!(at_once, (2 * LANDINGS, 0));
+        assert_eq!(other.load(Ordering::SeqCst), 1);
+    }
+
+    /// Only so much is left as there is room for, however long the rest takes.
+    #[test]
+    fn what_is_over_the_room_is_released_at_once() {
+        let _state = StateGuard::enter(588, 588);
+        let _on = OverflowApart::on(0);
+        let gone = Arc::new(AtomicUsize::new(0));
+        let items: Vec<_> = (0..10).map(|_| SlowDrop(gone.clone())).collect();
+        let mut refused = vec![ReleaseEntry {
+            at: 588,
+            entries: 10,
+            bytes: 10 << 20,
+            object: ReleaseObject::Dyn(Box::new(items.into_iter())),
+        }];
+        leave_refused(&mut refused, 3 << 20, false);
+        assert_eq!(gone.load(Ordering::SeqCst), 7);
+        assert_eq!(LEFT_OBJECTS.load(Ordering::SeqCst), 3);
+    }
+
+    /// With the device lost nothing is released, and nothing kept to be.
+    #[test]
+    fn with_the_device_lost_nothing_without_room_is_released() {
+        let _state = StateGuard::enter(589, 589);
+        let _on = OverflowApart::on(0);
+        let gone = Arc::new(AtomicUsize::new(0));
+        let mut refused = vec![ReleaseEntry {
+            at: 589,
+            entries: 1,
+            bytes: 1,
+            object: ReleaseObject::Dyn(Box::new([CountDrop(gone.clone())])),
+        }];
+        leave_refused(&mut refused, 0, true);
+        assert!(refused.is_empty());
+        assert_eq!((gone.load(Ordering::SeqCst), LEFT_OBJECTS.load(Ordering::SeqCst)), (0, 0));
+    }
+
+    /// Let go with the card idle, when no landing may follow for long, nothing
+    /// is left for one.
+    #[test]
+    fn an_idle_release_without_room_leaves_nothing() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                FORCE_IDLE_RELEASE_APART.set(false);
+            }
+        }
+        let _state = StateGuard::enter(590, 590);
+        let _on = OverflowApart::on(usize::MAX);
+        let _off = Off;
+        FORCE_IDLE_RELEASE_APART.set(true);
+        wait_for_reaper_drained();
+        let gone = Arc::new(AtomicUsize::new(0));
+        let items = (0..3).map(|_| SlowDrop(gone.clone())).collect();
+        retire_release_many(3, REAPER_BYTE_BUDGET + 1, items);
+        assert_eq!((gone.load(Ordering::SeqCst), LEFT_OBJECTS.load(Ordering::SeqCst)), (3, 0));
+    }
+
+    /// Handles of one object others hold too free nothing: a batch of them
+    /// takes no room at the reaper, where each was charged as 1 MB.
+    #[test]
+    fn a_batch_of_handles_that_free_nothing_takes_no_room() {
+        type Method = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
+        #[repr(C)]
+        struct Counted {
+            methods: *const [Method; 3],
+            count: std::sync::atomic::AtomicU32,
+        }
+        unsafe extern "system" fn query(_: *mut std::ffi::c_void) -> u32 {
+            unreachable!("nothing asks for another interface")
+        }
+        unsafe extern "system" fn add(this: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: only called on the `Counted` below.
+            let object = unsafe { &*this.cast::<Counted>() };
+            object.count.fetch_add(1, Ordering::SeqCst) + 1
+        }
+        unsafe extern "system" fn release(this: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: as in `add`; the object is the test's and outlives its handles.
+            let object = unsafe { &*this.cast::<Counted>() };
+            object.count.fetch_sub(1, Ordering::SeqCst) - 1
+        }
+        const HANDLES: usize = 2 * REAPER_RELAY_BYTE_LIMIT / UNKNOWN_ENTRY_BYTES;
+        static METHODS: [Method; 3] = [query, add, release];
+
+        let _state = StateGuard::enter(591, 591);
+        // One more reference is the test's own.
+        let object = Counted { methods: &METHODS, count: std::sync::atomic::AtomicU32::new(HANDLES as u32 + 1) };
+        let raw = std::ptr::from_ref(&object).cast_mut().cast::<std::ffi::c_void>();
+        // SAFETY: `object` counts one reference for each handle, and only the
+        // three methods it has are called on it.
+        let handles: Vec<ID3D12Resource> = (0..HANDLES).map(|_| unsafe { ID3D12Resource::from_raw(raw) }).collect();
+        let mut batch = ReleaseObject::Resources(handles.into_iter());
+        let off = matches!(batch.gives_back(), GivesBack::AsRetired);
+        let _on = OverflowApart::on(0);
+        let on = matches!(batch.gives_back(), GivesBack::Nothing);
+        assert_eq!((off, on), (true, true));
+        assert_eq!(object.count.load(Ordering::SeqCst), 1);
+    }
+
+    /// Nothing is left on a small card, nor where the use is not known, and
+    /// never more than a quarter of what is free.
+    #[test]
+    fn little_is_left_on_a_card_and_nothing_on_a_small_one() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(left_room(None), 0);
+        assert_eq!(left_room(Some((GB, 7 * GB))), 0);
+        assert_eq!(left_room(Some((4 * GB, 11 * GB))), LEFT_MOST as usize);
+        assert_eq!(left_room(Some((11 * GB - (400 << 20), 11 * GB))), 100 << 20);
+        assert_eq!(left_room(Some((12 * GB, 11 * GB))), 0);
+    }
+
+    #[test]
+    fn a_part_has_its_share_of_the_bytes() {
+        assert_eq!(part_of(0, 10, 3), 0, "not known stays not known");
+        assert_eq!(part_of(1000, 10, 3), 300);
+        assert_eq!(part_of(1, 10, 3), 1);
     }
 
     /// With the reaper held up, a landing's releases of unknown size queue past
@@ -36194,8 +37392,9 @@ impl Host {
         let windowed_opt = flip_windowed_mode();
         let shown_in = SHOWN_IN.load(Ordering::Acquire);
         // Once a window is shown the live borderless state below takes precedence.
-        // Re-read the startup configuration on window replacement (shown_in == 0).
-        let startup_is_borderless = (shown_in == 0 || !crate::frame::present_prewarmed())
+        // Re-read the startup configuration on window replacement (shown_in == 0), and only
+        // then: it asks the environment nine times.
+        let startup_is_borderless = shown_in == 0
             && matches!(
                 startup_window_mode(),
                 StartupWindowMode::Borderless | StartupWindowMode::Fullscreen
@@ -36398,12 +37597,14 @@ impl Host {
                     // swap chain yet.
                     PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
                     PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
-                    self.presenter(width, height, format, old).map(|p| (p.hwnd, p))
+                    self.presenter(width, height, format, old).map(|p| (forget_other_window(p.hwnd), p))
                 },
                 close_fallback,
             )
         };
         let mut resize = None;
+        // The buffers were made again for the same window.
+        let mut remade = false;
         if let Some(p) = presenter.as_mut()
             // IsWindow alone can succeed for a recycled handle.
             && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
@@ -36476,6 +37677,8 @@ impl Host {
                             |p| {
                                 self.present_queue_idle();
                                 retire_for_recreate(p);
+                                // (The window and what is kept of it stay.)
+                                crate::slfg::swap_chain_retired();
                                 fallback.then_some(hwnd)
                             },
                             |reuse| {
@@ -36485,7 +37688,13 @@ impl Host {
                                     Ok(p) => Ok((p.hwnd, p)),
                                     Err(e) => {
                                         tracing::warn!(error = %e, "swap chain: recreation failed; selecting a presentation window");
-                                        self.presenter(width, height, format, reuse).map(|p| (p.hwnd, p))
+                                        // A live one may be selected again, and is as it was.
+                                        if !window_alive(hwnd) {
+                                            clear_retired_window(hwnd);
+                                            PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
+                                            PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
+                                        }
+                                        self.presenter(width, height, format, reuse).map(|p| (forget_other_window(p.hwnd), p))
                                     }
                                 }
                             },
@@ -36496,6 +37705,7 @@ impl Host {
                             MONITOR_CHANGED.store(true, Ordering::Relaxed);
                             return None;
                         }
+                        remade = true;
                     }
                     ResizeAction::Resize => resize = Some(policy),
                     // A monitor move can change only the size comparison when tearing is disabled.
@@ -36555,6 +37765,7 @@ impl Host {
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                    remade = true;
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -36564,6 +37775,9 @@ impl Host {
         } else {
             PICTURE_SCALE_FIT.store(desired_scale_fit, Ordering::Relaxed);
             PICTURE_SIZE.store(desired_picture_size, Ordering::Relaxed);
+        }
+        if remade {
+            refit_for_buffers(p.hwnd);
         }
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment or sub-buffer viewport is active; otherwise it
@@ -36575,6 +37789,8 @@ impl Host {
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // What the title's fade covers at this present, for every picture made of it.
+        let fade = crate::planes::fade_of_present();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; xiaohu's own stays out.
         let streamline = crate::slfg::live();
@@ -36587,6 +37803,8 @@ impl Host {
         } else { None };
         let clean = if hide_ui { hudless.take() } else { None };
         let sl_title = if sl_title_hudless { hudless.take() } else { None };
+        // Nothing is drawn for it while a minimized game rests: it generates nothing then.
+        let sl_generates = streamline && !crate::minimised::rests();
         // With `XIAOHU_SL_PRESENT_QUEUE`, the queue the swap chain presents on,
         // where frame generation's work for a present runs.
         let own_queue = if streamline { crate::slfg::present_queue() } else { None };
@@ -36615,7 +37833,7 @@ impl Host {
             None
         };
         if !streamline
-            && crate::dlssfg::present::<MODS>(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, sync_read_now || hide_ui, target.get(), frame, hudless, &mut reflex, &mut fg_capture)
+            && crate::dlssfg::present::<MODS>(self, &p.swap_chain, shown, &laid, fade, [own.0, own.1], [width, height], format, sync_read_now || hide_ui || crate::minimised::rests(), target.get(), frame, hudless, &mut reflex, &mut fg_capture)
         {
             if crate::perf_flags::vsync_divisor_hold() {
                 crate::frame::hold_to_vblanks(None);
@@ -36744,6 +37962,7 @@ impl Host {
                     self, list, back, [width, height], format,
                     (!whole).then_some((picture, picture_format)),
                     over.iter().filter(|_| !hide_ui).map(|plane| (&plane.0.texture, plane.1)),
+                    fade,
                 );
             }
             if let Some(w) = &warped {
@@ -36782,7 +38001,7 @@ impl Host {
             // `XIAOHU_SL_UI`): draw the frame without the interface in the swap chain's
             // own format (and optionally the interface planes alone) into fence-gated
             // ring textures, while the source picture and planes are in their read state.
-            let sl_title_drawn = if streamline && (sl_title_hudless || crate::slfg::ui_now()) {
+            let sl_title_drawn = if sl_generates && (sl_title_hudless || crate::slfg::ui_now()) {
                 let scene = match (over.is_empty(), whole) {
                     (true, _) => crate::slfg::Scene::WithInterface,
                     (false, true) => crate::slfg::Scene::Whole,
@@ -36793,7 +38012,7 @@ impl Host {
                     crate::slfg::draw_ui(self, list, [width, height], overlay_shown, |target, ui_format| {
                         let mut any = false;
                         for plane in &over {
-                            any |= crate::planes::record_one(self, list, target, [width, height], ui_format, &plane.0.texture, plane.1, true);
+                            any |= crate::planes::record_one(self, list, target, [width, height], ui_format, &plane.0.texture, plane.1, true, fade);
                         }
                         any
                     });
@@ -36806,15 +38025,11 @@ impl Host {
             // our panels about to be drawn over it, the picture without the
             // panel is copied first and tagged as the HUD-less colour, so the
             // panel is not moved with the scene in the generated frames
-            // (`crate::slfg::copy_overlay_hudless`). With `XIAOHU_FG_COMPACT`,
-            // if the title HUD-less texture was already drawn for the back
-            // buffer, share it across both paths instead of allocating/copying
-            // a duplicate overlay HUD-less ring.
-            let sl_hudless = if streamline && overlay_shown && crate::slfg::overlay_hudless_now() {
-                if crate::slfg::should_skip_overlay_hudless_copy(
-                    crate::perf_flags::fg_compact(),
-                    sl_title_drawn,
-                ) {
+            // (`crate::slfg::copy_overlay_hudless`). Not when the frame without
+            // the interface was drawn above: that one is tagged, and the panel
+            // is not in it either.
+            let sl_hudless = if sl_generates && overlay_shown && crate::slfg::overlay_hudless_now() {
+                if !crate::slfg::overlay_needs_a_copy(sl_title_drawn) {
                     crate::slfg::note_shared_hudless_avoided(back);
                     None
                 } else {
@@ -37488,6 +38703,12 @@ pub(crate) fn monitor_pixels() -> Option<(u32, u32)> {
 pub(crate) fn shown_window() -> Option<HWND> {
     let hwnd = SHOWN_IN.load(Ordering::Acquire);
     (hwnd != 0).then_some(HWND(hwnd as *mut _))
+}
+
+/// Whether the window the picture is shown in is minimized (false before there is one).
+pub(crate) fn shown_minimized() -> bool {
+    // SAFETY: a plain question about a window; one that is gone is not minimized.
+    shown_window().is_some_and(|hwnd| unsafe { IsIconic(hwnd) }.as_bool())
 }
 
 /// Whether a framed window is made so that Windows can show it directly (`XIAOHU_FLIP_WINDOWED`).
@@ -41302,6 +42523,22 @@ fn of_borderless<T>(hwnd: HWND, f: impl FnOnce(&mut Windowed) -> T) -> Option<T>
     windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize).map(f)
 }
 
+/// A swap chain was made for `hwnd`, which is given back: what is kept of
+/// another window is of no use any more. Not before that: where none could be
+/// made, the next try can come back to the same window, which is as it was and
+/// needs its way back from full screen. The new window's thread may be making it
+/// borderless already: it takes what is kept out first, and then there is
+/// nothing of another window to find here.
+fn forget_other_window(hwnd: HWND) -> HWND {
+    let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    if windowed.as_ref().is_some_and(|w| w.hwnd != hwnd.0 as usize) {
+        *windowed = None;
+        BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
+        invalidate_monitor_pixels();
+    }
+    hwnd
+}
+
 /// Whether `hwnd` is borderless, and then whether it stays a pixel short.
 fn borderless_topmost(hwnd: HWND) -> Option<bool> {
     of_borderless(hwnd, |w| w.topmost)
@@ -41358,6 +42595,28 @@ fn refit_due(hwnd: HWND) -> bool {
     })
 }
 
+/// Whether a borderless window that so far stayed a pixel short of its monitor
+/// or not (`was`; `None`: it is not borderless) is to change that, `now` being
+/// asked only then.
+fn short_changes(was: Option<bool>, now: impl FnOnce() -> Option<bool>) -> bool {
+    was.is_some_and(|was| now().is_some_and(|now| now != was))
+}
+
+/// After the buffers were made again for the window `hwnd`, on the thread that
+/// presents: a borderless window is fitted again, on its own thread, where the
+/// new size asks for the pixel to be left off or given back. Windows says
+/// nothing then, as the window was not moved; without this it stayed on top and
+/// a pixel short of a picture that fills the monitor (or full under a larger
+/// one) until the next Alt+Tab.
+fn refit_for_buffers(hwnd: HWND) {
+    if borderless_follows()
+        && short_changes(borderless_topmost(hwnd), || monitor_to_fit(hwnd).map(borderless_short))
+    {
+        // SAFETY: a plain post to the window the swap chain was made for.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_REFIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// For the procedure of a window the picture may be shown in, before
 /// [`alt_enter`]: true if `message` is ours to fit the borderless window to its
 /// monitor again, which is then done and goes no further. Posted by
@@ -41388,13 +42647,15 @@ static ASLEEP: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// `WM_POWERBROADCAST` at the shown window. After a sleep the display can be another
 /// one, or in another mode, without a message of its own to a window that stayed in
 /// front: it is looked at anew, and what Windows refused while the screens went dark
-/// is asked for again. The log says so for whoever reads a report.
-fn power_changed(event: usize) {
+/// is asked for again. The log says so for whoever reads a report. Whether the PC
+/// woke up: a borderless window is then to be fitted again too ([`fit_owed`]).
+fn power_changed(event: usize) -> bool {
     let mut asleep = ASLEEP.lock().unwrap_or_else(|e| e.into_inner());
     match event as u32 {
         PBT_APMSUSPEND => {
             *asleep = Some(std::time::Instant::now());
             tracing::info!("Windows: the PC goes to sleep");
+            false
         }
         PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
             // (Windows says it twice where the player woke it.)
@@ -41406,8 +42667,24 @@ fn power_changed(event: usize) {
             MONITOR_CHANGED.store(true, Ordering::Relaxed);
             crate::outputrate::display_changed();
             crate::dxgi::forget_tearing_refusal();
+            true
         }
-        _ => {}
+        _ => false,
+    }
+}
+
+/// Marks a borderless `hwnd` to be fitted to its monitor again; false for a
+/// window with a frame. The size of its monitor as the picture is made for it
+/// ([`BORDERLESS_MONITOR_SIZE`]) is only read anew by that fit.
+fn fit_owed(hwnd: HWND) -> bool {
+    of_borderless(hwnd, |w| w.refit = true).is_some()
+}
+
+/// Asks for that fit once the message at hand is through.
+fn fit_later(hwnd: HWND) {
+    if fit_owed(hwnd) {
+        // SAFETY: a plain post to the shown window, whose thread this is.
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_REFIT, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -41430,8 +42707,8 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
             let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
         }
     }
-    if is_shown && message == WM_POWERBROADCAST && looks_after_sleep() {
-        power_changed(wparam);
+    if is_shown && message == WM_POWERBROADCAST && looks_after_sleep() && power_changed(wparam) {
+        fit_later(HWND(hwnd));
     }
     // A refusal says something of the display as it was then.
     if is_shown && (message == WM_DISPLAYCHANGE || (message == WM_ACTIVATE && (wparam & 0xFFFF) != WA_INACTIVE as usize)) {
@@ -41471,10 +42748,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         invalidate_monitor_pixels();
         if message == WM_DPICHANGED && borderless_follows() {
             // Not in the middle of the move: the size for the new scaling may come after this message.
-            if of_borderless(HWND(hwnd), |w| w.refit = true).is_some() {
-                // SAFETY: a plain post to the shown window, whose thread this is.
-                let _ = unsafe { PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT, WPARAM(0), LPARAM(0)) };
-            }
+            fit_later(HWND(hwnd));
         } else if let Some(short) = borderless_topmost(HWND(hwnd)) {
             sync_borderless_rect(HWND(hwnd), short, in_front(HWND(hwnd)));
         }
@@ -41491,9 +42765,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
                 set_order_only(HWND(hwnd), if active { HWND_TOPMOST } else { HWND_NOTOPMOST });
                 // The front may have gone on during the calls above, whose message came before this order.
                 if active && borderless_follows() && !in_front(HWND(hwnd)) {
-                    of_borderless(HWND(hwnd), |w| w.refit = true);
-                    // SAFETY: a plain post to the shown window, whose thread this is.
-                    let _ = unsafe { PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT, WPARAM(0), LPARAM(0)) };
+                    fit_later(HWND(hwnd));
                 }
             }
         }
@@ -41872,7 +43144,10 @@ fn switch_borderless(hwnd: HWND) {
 mod alt_enter_tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{RECT, WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{
+        HWND, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PBT_APMSUSPEND, RECT, WINDOWED, WINDOWPLACEMENT, Windowed,
+        fit_owed, forget_other_window, power_changed, report_key_switch,
+    };
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -41940,6 +43215,26 @@ mod alt_enter_tests {
         assert!(!cover_shows(FlipCoverMode::Off, Some(WindowChoice::Automatic)));
     }
 
+    /// Decided anew only where the window was too large for the monitor and is not any more.
+    #[test]
+    fn cover_is_decided_anew_on_a_monitor_that_shows_the_picture_whole() {
+        use super::{CoverDecision, CoverDecisions, CoverReason, DecidedCover, FlipCoverMode};
+        let decided = |reason| {
+            let one = CoverDecision { mode: FlipCoverMode::Off, reason };
+            let decisions = CoverDecisions { started: one, automatic: one, full_screen: one };
+            DecidedCover { decisions, output: (2560, 1440), monitor: Some((1920, 1080)) }
+        };
+        let small = decided(CoverReason::MonitorSmallerThanOutput);
+        assert!(small.outgrown(Some((2560, 1440))));
+        assert!(small.outgrown(Some((3840, 2160))));
+        assert!(!small.outgrown(Some((1920, 1080))), "the same one");
+        assert!(!small.outgrown(Some((1920, 1200))), "still too small");
+        assert!(!small.outgrown(Some((3440, 1080))), "still too low");
+        assert!(!small.outgrown(None));
+        assert!(!decided(CoverReason::ExplicitCoverOff).outgrown(Some((2560, 1440))));
+        assert!(!decided(CoverReason::StreamlineSwapChain).outgrown(Some((2560, 1440))));
+    }
+
     /// The callback gets the mode the window ended in: borderless after a
     /// switch to it, windowed after the way back, the unchanged mode after a
     /// switch that could not be made, and nothing is called without one.
@@ -41962,7 +43257,26 @@ mod alt_enter_tests {
         GIVEN.store(0, Ordering::SeqCst);
         report_key_switch(None);
         let unregistered = GIVEN.load(Ordering::SeqCst);
+        // (Here, as no other test may change `WINDOWED` meanwhile.) A swap chain
+        // made again for the same window leaves its way back, one for another does not.
+        set_windowed(Some(a_window_before()));
+        let kept = [1usize, 2].map(|made_for| {
+            forget_other_window(HWND(made_for as *mut std::ffi::c_void));
+            WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        });
+        // The PC woke up: a borderless window is fitted again, one with a frame is not.
+        let [ours, another] = [1usize, 2].map(|hwnd| HWND(hwnd as *mut std::ffi::c_void));
+        set_windowed(Some(a_window_before()));
+        let refit = || WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|w| w.refit);
+        let asleep = power_changed(PBT_APMSUSPEND as usize);
+        let not_its_own = (fit_owed(another), refit());
+        let awake = [PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND].map(|event| power_changed(event as usize));
+        let its_own = (fit_owed(ours), refit());
         set_windowed(None);
+        let framed = fit_owed(ours);
+        assert_eq!((asleep, awake), (false, [true, true]));
+        assert_eq!((not_its_own, its_own, framed), ((false, Some(false)), (true, Some(true)), false));
+        assert_eq!(kept, [true, false]);
         assert_eq!(to_borderless, 2);
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
@@ -44199,11 +45513,82 @@ mod heap_pass_order_tests {
         }
     }
 
+    /// Frames 5 and 6 ask for the same copies, frame 7 for others, all before a
+    /// list of frame 5 goes up: the two that became one stand under frame 6's
+    /// stamp, and frame 5's submission asks them all the same. Each later
+    /// frame still finds its own.
+    #[test]
+    fn a_refresh_that_stands_for_two_frames_goes_up_with_the_first() {
+        use std::sync::Arc;
+        type Spans = Arc<[(Arc<crate::shadow::Shadow>, u64, u64)]>;
+        let snapshot = || -> Spans { Arc::new([]) };
+        let (both, seventh) = (snapshot(), snapshot());
+        let mut late = HeapPassLate { sent: 5, pending: None, older: Vec::new() };
+        for (stamp, spans) in [(6, &both), (7, &both), (8, &seventh)] {
+            late.publish_with_coalescing(stamp, stamp - 1, HeapPassSpans::Spans(spans.clone(), true), true, true);
+        }
+        let mut asked = |need: u64| -> Vec<(u64, u8)> {
+            late.take_own(need)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(_, frame, spans)| match spans {
+                    HeapPassSpans::Spans(s, _) if Arc::ptr_eq(&s, &both) => (frame, 0),
+                    HeapPassSpans::Spans(s, _) if Arc::ptr_eq(&s, &seventh) => (frame, 1),
+                    _ => panic!("another snapshot"),
+                })
+                .collect()
+        };
+        assert_eq!(asked(6), [(5, 0), (5, 1)], "at frame 5");
+        assert!(asked(6).is_empty(), "once");
+        assert_eq!(asked(7), [(6, 0), (6, 1)]);
+        assert_eq!(asked(8), [(7, 1)]);
+        assert!(asked(8).is_empty());
+    }
+
     #[test]
     fn the_own_frame_switch_follows_the_deferred_lists_unless_it_is_set() {
         assert_eq!([Some("1"), Some(" ON "), Some("yes")].map(parse_heap_pass_own_frame), [Some(true); 3]);
         assert_eq!([Some("0"), Some("off"), Some("no")].map(parse_heap_pass_own_frame), [Some(false); 3]);
         assert_eq!([None, Some(""), Some("2")].map(parse_heap_pass_own_frame), [None; 3]);
+        // The refreshes of passes that wait are kept under the same condition.
+        // (Nothing is set for the tests, and no thread of ours is counted.)
+        assert_eq!(heap_pass_own_frame(), crate::list::translated_later());
+        assert_eq!(heap_pass_span_merge(), crate::list::translated_later());
+        assert_eq!(heap_pass_span_coalesce(), crate::list::translated_later());
+    }
+
+    /// Frame 5's pass waits (its lists are translated late), frame 6's is made
+    /// meanwhile and asks for other copies: frame 5's refresh still goes up
+    /// with frame 5, and only frame 6's own is left.
+    #[test]
+    fn a_waiting_refresh_outlives_the_next_frames_pass() {
+        use std::sync::Arc;
+        type Spans = Arc<[(Arc<crate::shadow::Shadow>, u64, u64)]>;
+        let snapshot = || -> Spans { Arc::new([]) };
+        let (fifth, sixth) = (snapshot(), snapshot());
+        let mut late = HeapPassLate { sent: 5, pending: None, older: Vec::new() };
+        late.publish_with_coalescing(6, 5, HeapPassSpans::Spans(fifth.clone(), true), true, true);
+        late.publish_with_coalescing(7, 6, HeapPassSpans::Spans(sixth.clone(), true), true, true);
+        let asked = |passes: Vec<(u64, u64, HeapPassSpans)>| -> Vec<(u64, Spans)> {
+            passes
+                .into_iter()
+                .map(|(_, frame, spans)| match spans {
+                    HeapPassSpans::Spans(spans, _) => (frame, spans),
+                    HeapPassSpans::Batch(_) => panic!("a batch"),
+                })
+                .collect()
+        };
+        let first = asked(late.take_own(6).expect("frame 5's submission takes its refresh"));
+        assert_eq!(first.iter().map(|p| p.0).collect::<Vec<_>>(), [5, 5], "all at frame 5");
+        assert!(Arc::ptr_eq(&first[0].1, &fifth) && Arc::ptr_eq(&first[1].1, &sixth));
+        let second = asked(late.take_own(7).expect("frame 6 has its own"));
+        assert!(second.len() == 1 && second[0].0 == 6 && Arc::ptr_eq(&second[0].1, &sixth));
+        // Without it the older one is gone.
+        let mut late = HeapPassLate { sent: 5, pending: None, older: Vec::new() };
+        late.publish_with_coalescing(6, 5, HeapPassSpans::Spans(fifth.clone(), true), false, false);
+        late.publish_with_coalescing(7, 6, HeapPassSpans::Spans(sixth.clone(), true), false, false);
+        let only = asked(late.take_own(6).expect("the newer one's"));
+        assert!(only.len() == 1 && Arc::ptr_eq(&only[0].1, &sixth));
     }
 
     #[test]
@@ -44352,6 +45737,34 @@ mod heap_pass_order_tests {
 }
 
 #[cfg(test)]
+mod run_holds_tests {
+    use super::*;
+
+    /// The title runs a closed list again without a reset, and a slot it reads
+    /// by number shows another copy than when it was recorded: each run holds
+    /// that copy anew, for its order behind the copy queue and its memory.
+    #[test]
+    fn a_list_run_again_holds_each_time_what_its_slots_show() {
+        use std::sync::Arc;
+        let heap = crate::bufobj::Heap::WcHeap;
+        let object = crate::bufobj::Object::new(0x7931_0000_0000, 0x1000, 0, 0, heap, false, false);
+        let start = object.start as u64;
+        let copy = crate::shadow::Shadow::test_uploaded(object);
+        let (list, _log) = pix_test_support::mock_host_list();
+        for run in 0..3 {
+            list.refresh_rebound(&mut vec![(copy.clone(), start, 64), (copy.clone(), start + 64, 64)]);
+            assert!(list.holds_copy_checked(&copy), "run {run} does not hold it");
+            assert!(list.held_copies_for_test().contains(&(Arc::as_ptr(&copy) as usize)), "run {run}");
+            assert_eq!(Arc::strong_count(&copy), 2, "held once in run {run}");
+        }
+        // Shown no more: the next run lets it go.
+        list.refresh_rebound(&mut Vec::new());
+        assert!(!list.holds_copy_checked(&copy));
+        assert_eq!(Arc::strong_count(&copy), 1);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn touch_orders_lists(a: &HostList, b: &HostList) -> bool {
     let touch = |list: &HostList| Touch::of(&[list], None, &PreludeNotes::default(), 0);
     meet(&touch(a), &touch(b)).order
@@ -44373,6 +45786,9 @@ pub(crate) mod pix_test_support {
         Global(crate::barriers::Global),
         UavBarrier(usize),
         Transition(usize, i32, i32),
+        Dispatch([u32; 3]),
+        /// The most commands, the arguments' buffer and offset, and whether there is a count buffer.
+        ExecuteIndirect(u32, usize, u64, bool),
         Close,
         BindTargets { count: u32, handles: Vec<usize>, range: bool, depth: Option<usize> },
     }
@@ -44382,6 +45798,8 @@ pub(crate) mod pix_test_support {
     const SLOT_RELEASE: usize = 2;
     const SLOT_CLOSE: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, Close) / size_of::<*const ()>();
+    const SLOT_DISPATCH: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, Dispatch) / size_of::<*const ()>();
     const SLOT_RESOURCE_BARRIER: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, ResourceBarrier) / size_of::<*const ()>();
     const SLOT_OM_SET_RENDER_TARGETS: usize =
@@ -44392,6 +45810,8 @@ pub(crate) mod pix_test_support {
         offset_of!(ID3D12GraphicsCommandList_Vtbl, BeginEvent) / size_of::<*const ()>();
     const SLOT_END_EVENT: usize =
         offset_of!(ID3D12GraphicsCommandList_Vtbl, EndEvent) / size_of::<*const ()>();
+    const SLOT_EXECUTE_INDIRECT: usize =
+        offset_of!(ID3D12GraphicsCommandList_Vtbl, ExecuteIndirect) / size_of::<*const ()>();
 
     #[repr(C)]
     struct MockD3D12List {
@@ -44621,18 +46041,48 @@ pub(crate) mod pix_test_support {
         }
     }
 
+    unsafe extern "system" fn mock_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(MockListPixOp::Dispatch([x, y, z]));
+    }
+
+    unsafe extern "system" fn mock_execute_indirect(
+        this: *mut c_void,
+        _sig: *mut c_void,
+        max_count: u32,
+        args: *mut c_void,
+        args_offset: u64,
+        count: *mut c_void,
+        _count_offset: u64,
+    ) {
+        // SAFETY: `this` is a live `MockD3D12List` allocated by `mock_host_list`.
+        let obj = unsafe { &*this.cast::<MockD3D12List>() };
+        obj.ops.lock().unwrap_or_else(|e| e.into_inner()).push(MockListPixOp::ExecuteIndirect(
+            max_count,
+            args as usize,
+            args_offset,
+            !count.is_null(),
+        ));
+    }
+
     const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
         let mut t = [mock_unexpected as *const (); VTBL_SLOTS];
         t[offset_of!(ID3D12CommandList_Vtbl, GetType) / size_of::<*const ()>()] = mock_get_type as *const ();
         t[SLOT_ADD_REF] = mock_add_ref as *const ();
         t[SLOT_RELEASE] = mock_release as *const ();
         t[SLOT_CLOSE] = mock_close as *const ();
+        t[SLOT_DISPATCH] = mock_dispatch as *const ();
         t[SLOT_RESOURCE_BARRIER] = mock_resource_barrier as *const ();
         t[offset_of!(ID3D12GraphicsCommandList7_Vtbl, Barrier) / size_of::<*const ()>()] = mock_barrier as *const ();
         t[SLOT_OM_SET_RENDER_TARGETS] = mock_om_set_render_targets as *const ();
         t[SLOT_SET_MARKER] = mock_set_marker as *const ();
         t[SLOT_BEGIN_EVENT] = mock_begin_event as *const ();
         t[SLOT_END_EVENT] = mock_end_event as *const ();
+        t[SLOT_EXECUTE_INDIRECT] = mock_execute_indirect as *const ();
         t
     }
 
@@ -44753,6 +46203,8 @@ pub(crate) mod pix_test_support {
             list,
             list7,
             vis_audit: Default::default(),
+            unseen: Default::default(),
+            tight: Default::default(),
             pending_barriers: Default::default(),
             compute_list: false,
             deferred: Mutex::default(),
@@ -44830,6 +46282,62 @@ pub(crate) mod pix_test_support {
             dirty_stages: crate::barriers::dirty_stages::OnList::default(),
         };
         (host_list, MockListLog { ops, failures })
+    }
+
+    /// Standalone [`HostList`] with CPU-only scratch chunks; drops its chunks
+    /// without returning mock buffers to the global pool.
+    pub(crate) struct ScratchFixture(pub(crate) HostList, pub(crate) Box<[u32; 256]>, pub(crate) MockListLog);
+
+    impl Drop for ScratchFixture {
+        fn drop(&mut self) {
+            self.0.scratch.get_mut().unwrap_or_else(|e| e.into_inner()).chunks.clear();
+        }
+    }
+
+    impl ScratchFixture {
+        /// Replaces the list's scratch with `buffer` alone, `size` bytes mapped at `data`.
+        pub(crate) fn scratch_in(&mut self, buffer: ID3D12Resource, data: *mut u8, gpu: u64, size: u64) {
+            let chunk = Chunk {
+                buffer,
+                data: data as usize,
+                gpu,
+                card: false,
+                upload: None,
+                prewarmed: false,
+                given_ms: 0,
+            };
+            let s = self.0.scratch.get_mut().unwrap_or_else(|e| e.into_inner());
+            s.chunks = vec![(chunk, size)];
+            s.current = 0;
+            s.used = 0;
+        }
+
+        /// The address of the first scratch buffer's COM interface.
+        pub(crate) fn first_buffer(&self) -> usize {
+            self.0.scratch.lock().unwrap_or_else(|e| e.into_inner()).chunks[0].0.buffer.as_raw() as usize
+        }
+    }
+
+    pub(crate) fn scratch_fixture() -> ScratchFixture {
+        let (list, log) = mock_host_list();
+        let mut f = ScratchFixture(list, Box::new([0; 256]), log);
+        for (i, words) in f.1.chunks_mut(128).enumerate() {
+            let chunk = Chunk {
+                buffer: crate::resource::copyback_tests::resource_interface(),
+                data: words.as_mut_ptr() as usize,
+                gpu: (i as u64 + 1) * 0x1000,
+                card: false,
+                upload: None,
+                prewarmed: false,
+                given_ms: 0,
+            };
+            f.0.scratch
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .chunks
+                .push((chunk, std::mem::size_of_val(words) as u64));
+        }
+        f
     }
 
     #[test]
@@ -46409,6 +47917,23 @@ mod fullscreen_tests {
         let m = RECT { left: -1920, top: 100, right: 0, bottom: 1180 };
         assert_eq!(fitted_rect(m, false), m);
         assert_eq!(fitted_rect(m, true), RECT { bottom: 1179, ..m });
+    }
+
+    /// The buffers were made again and no window was moved: it is fitted again
+    /// only where the pixel is to go or to come, and only if it is borderless.
+    #[test]
+    fn new_buffers_fit_a_borderless_window_again_only_where_the_pixel_changes() {
+        for (was, now, again) in [
+            (Some(true), Some(false), true),
+            (Some(false), Some(true), true),
+            (Some(true), Some(true), false),
+            (Some(false), Some(false), false),
+            // Its monitor is not known.
+            (Some(true), None, false),
+        ] {
+            assert_eq!(short_changes(was, || now), again, "{was:?} {now:?}");
+        }
+        assert!(!short_changes(None, || panic!("a window with a frame is not asked about")));
     }
 
     /// A 4K window moved to a 1080p monitor on its left is still mostly on the old one.

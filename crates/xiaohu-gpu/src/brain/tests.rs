@@ -100,6 +100,13 @@ fn the_parts_are_words() {
     assert_eq!(parse_parts("\"gear,detail\""), Some(GEAR | DETAIL));
     assert_eq!(parse_parts("rest,sky"), None);
     assert_eq!(part_names(EVERY_PART), "rest,hold,gear,detail");
+    // Never without its own word.
+    assert_eq!(EVERY_PART & UNSEEN, 0);
+    assert_eq!(parse_parts("unseen"), Some(UNSEEN));
+    assert_eq!(part_names(HOLD | UNSEEN), "hold,unseen");
+    assert_eq!(EVERY_PART & TIGHT, 0);
+    assert_eq!(parse_parts("hold,tight"), Some(HOLD | TIGHT));
+    assert_eq!(part_names(UNSEEN | TIGHT), "unseen,tight");
     assert_eq!(part_names(0), "none");
 }
 
@@ -117,6 +124,8 @@ fn only_what_rests_has_hooks_placed_for_it() {
         ("hold", false),
         ("gear", false),
         ("hold,gear,detail", false),
+        ("unseen", false),
+        ("tight", false),
         ("rest", true),
         ("rest,hold", true),
     ] {
@@ -164,6 +173,77 @@ fn the_hold_alone_is_nothing_but_the_hold() {
     assert_ne!(orders.hold_us, 0);
     assert_eq!(orders.plan, 0);
     assert_eq!(orders.flags & (flag::RESTS | flag::FACES | flag::DETAIL), 0);
+}
+
+/// "Quicker controls" (`XIAOHU_BRAIN`) and "Skip what you can't see" (`XIAOHU_SKIP_HIDDEN`):
+/// each alone, both and neither, as the start finds them and turned while the title runs;
+/// and `XIAOHU_BRAIN_PARTS` goes before both.
+#[test]
+fn the_two_rows_act_alone_and_together_and_named_parts_go_before_them() {
+    const CHILD: &str = "XIAOHU_TEST_BRAIN_ROWS";
+    const FOUR: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+    if std::env::var_os(CHILD).is_none() {
+        let word = |on: bool| if on { "1" } else { "0" };
+        for parts in [None, Some("hold"), Some("tight"), Some("sky")] {
+            for (quicker, skips) in FOUR {
+                let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+                child
+                    .args([
+                        "--exact",
+                        "brain::tests::the_two_rows_act_alone_and_together_and_named_parts_go_before_them",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env("XIAOHU_BRAIN", word(quicker))
+                    .env("XIAOHU_SKIP_HIDDEN", word(skips))
+                    .env_remove("XIAOHU_BRAIN_PARTS")
+                    .env_remove("VICTORY_BRAIN_PARTS");
+                if let Some(parts) = parts {
+                    child.env("XIAOHU_BRAIN_PARTS", parts);
+                }
+                let output = child.output().expect("a second process");
+                let said = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && said.contains("1 passed"),
+                    "{parts:?} {quicker} {skips}: {said}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        return;
+    }
+    let is = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    let start = (is("XIAOHU_BRAIN"), is("XIAOHU_SKIP_HIDDEN"));
+    let named = std::env::var("XIAOHU_BRAIN_PARTS").ok();
+    // What must act: the hold, and the closer test.
+    let acts = |(quicker, skips): (bool, bool)| match named.as_deref() {
+        Some("hold") => (quicker, false),
+        Some("tight") => (false, quicker),
+        // Not set, or not understood.
+        _ => (quicker, skips),
+    };
+    let now = || (may_hold(), tight());
+    init();
+    assert_eq!(now(), acts(start), "at the start");
+    // Who reads the moment does so only where something needs it.
+    assert_eq!(crate::moment::wanted(), start.0 || acts(start).1);
+    for from in FOUR {
+        for to in FOUR {
+            ask(from.0);
+            ask_skip_hidden(from.1);
+            assert_eq!(now(), acts(from), "{from:?}");
+            ask_skip_hidden(to.1);
+            ask(to.0);
+            assert_eq!(now(), acts(to), "{from:?} to {to:?}");
+            // Neither brings anything else with it.
+            assert!(!governs() && !plans() && !gears() && !unseen() && !asked_at_start());
+        }
+    }
+    // The frame plan's word turns what the row turns, unless the parts are named.
+    ask(false);
+    ask_skip_hidden(false);
+    assert!(ask_word("tight", "1"));
+    assert_eq!(tight(), !matches!(named.as_deref(), Some("hold" | "tight")));
 }
 
 #[test]

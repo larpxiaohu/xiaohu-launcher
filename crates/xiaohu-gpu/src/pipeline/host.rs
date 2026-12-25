@@ -45,6 +45,9 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// The title's own depth format where the host makes another of it
+    /// (`crate::resource::depth16_as_32`): [`GraphicsState::key_str`] names it.
+    depth_asked: Option<DXGI_FORMAT>,
     /// Whether subobject 16 asked for console format 118 (`D16_UNORM_S8_UINT`),
     /// which `pc_format` promotes to `D24_UNORM_S8_UINT` (45).
     promoted_d16_s8: bool,
@@ -52,6 +55,8 @@ pub(crate) struct GraphicsState {
     /// Cached text form from [`describe_str`] so `Pending::new` and
     /// `HostPipeline::new` do not format the same D3D12 structs twice.
     described: std::sync::OnceLock<Arc<str>>,
+    /// The text of [`key_str`] where it is not `described`.
+    key_text: std::sync::OnceLock<Arc<str>>,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -109,12 +114,14 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            depth_asked: None,
             promoted_d16_s8: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
             described: std::sync::OnceLock::new(),
+            key_text: std::sync::OnceLock::new(),
         }
     }
 }
@@ -272,6 +279,117 @@ fn mesh_raster<'a>(
     (raster, state, false)
 }
 
+/// What this run's card and switches add to a mesh pipeline's name ([`mesh_state`]).
+#[derive(Clone, Copy, Debug)]
+struct MeshRules {
+    /// Those that only write depth get the empty pixel program (`crate::depth_pixel::on`).
+    empty_pixels: bool,
+    /// `XIAOHU_MESH_CONSERVATIVE` as asked ([`conservative_left_out`]).
+    conservative: Option<bool>,
+    /// The card is an RDNA 3 one under Windows (`crate::host::is_windows_rdna3`).
+    rdna3: bool,
+}
+
+impl MeshRules {
+    fn of_this_run() -> Self {
+        static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+        MeshRules {
+            empty_pixels: crate::depth_pixel::on(),
+            conservative: *ASKED.get_or_init(|| {
+                xiaohu_core::switch::asked_either(
+                    "XIAOHU_MESH_CONSERVATIVE",
+                    "VICTORY_MESH_CONSERVATIVE",
+                )
+            }),
+            rdna3: crate::host::is_windows_rdna3(),
+        }
+    }
+}
+
+/// The state text a pipeline's blob is named by, before the marks of [`mesh_state`].
+fn state_text(g: &GraphicsState, quad: bool) -> std::borrow::Cow<'_, str> {
+    if quad {
+        std::borrow::Cow::Owned(format!("{} quad mask", g.describe_str()))
+    } else {
+        std::borrow::Cow::Borrowed(g.describe_str())
+    }
+}
+
+/// How a mesh pipeline is made from the title's state on this card, and the text that says so
+/// in its blob's name.
+struct MeshState<'a> {
+    raster: D3D12_RASTERIZER_DESC,
+    text: std::borrow::Cow<'a, str>,
+    /// It gets the empty pixel program.
+    empty_pixels: bool,
+    /// The title's conservative rasterization is left out.
+    conservative_off: bool,
+}
+
+/// The one place where the state of a mesh pipeline (mesh program `mesh`, `stages` stages) is
+/// changed for a card. The creation ([`HostPipeline::build_once`]) and the preparation's look
+/// for what is on disk ([`HostPipeline::preload_meta`]) both ask here: with a change known to
+/// one of them alone the other looks under a name the pipeline does not have.
+fn mesh_state<'a>(g: &'a GraphicsState, quad: bool, mesh: &str, stages: usize, rules: MeshRules) -> MeshState<'a> {
+    let empty_pixels = crate::depth_pixel::takes(rules.empty_pixels, stages, g.depth_format);
+    let text = crate::depth_pixel::described(state_text(g, quad), empty_pixels);
+    let leave_out = conservative_left_out(rules.conservative, rules.rdna3, mesh);
+    let (raster, text, conservative_off) = mesh_raster(g.rasterizer, text, leave_out);
+    MeshState { raster, text, empty_pixels, conservative_off }
+}
+
+/// The kinds a pipeline with a geometry stage of ours is named by ([`graphics_name`]).
+const RECTANGLE_KIND: &str = "graphics rectangles";
+const BARYCENTRIC_KIND: &str = "graphics barycentrics";
+
+/// The name of a vertex pipeline's blob: `prefix` holds its root signature `root` and its
+/// stages' `codes` already; one with a geometry stage of ours (`gs`: its kind and code) has a
+/// name of its own.
+fn graphics_name(
+    prefix: &blake3::Hasher,
+    root: &[u8],
+    codes: &[Arc<[u8]>],
+    gs: Option<(&str, &[u8])>,
+    state: &str,
+) -> [u8; 16] {
+    let Some((kind, gs)) = gs else {
+        return super::blobs::finish_name_key(prefix.clone(), state);
+    };
+    let absent: &[u8] = &[];
+    let code = |i: usize| codes.get(i).map_or(absent, |c| &c[..]);
+    super::blobs::name_key(kind, root, &[code(0), code(1), gs], state)
+}
+
+/// The geometry stage of a pipeline whose pixel shader (`codes[1]`) was translated without
+/// barycentrics (no `SV_Barycentrics` on the host): it reads inputs of ours in their place,
+/// which a title vertex shader (`codes[0]`) does not write; the stage writes them
+/// (`xiaohu_shader::emit::barycentric_gs`). Triangles only.
+/// Only on a host where barycentrics are emulated: elsewhere no pixel shader of ours reads
+/// those inputs (the setting is part of the shader cache key), and parsing every pixel
+/// shader's input signature at each pipeline creation would be work for nothing.
+fn barycentric_stage(
+    topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+    codes: &[Arc<[u8]>],
+    shaders: &[Arc<Shader>],
+) -> Option<Arc<[u8]>> {
+    let [vs, ps] = codes else {
+        return None;
+    };
+    if topology != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        || !xiaohu_shader::emit::barycentrics_emulated()
+        || !xiaohu_shader::emit::reads_emulated_barycentrics(ps)
+    {
+        return None;
+    }
+    match xiaohu_shader::emit::barycentric_gs(vs, ps) {
+        Ok(gs) => Some(Arc::from(gs)),
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made");
+            None
+        }
+    }
+}
+
 impl GraphicsState {
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
@@ -323,6 +441,25 @@ impl GraphicsState {
         } else {
             self.title_depth_bias
         };
+    }
+
+    /// Takes the depth format `asked` of the title (a PC one). With `as_32` the
+    /// host makes 16-bit depth 32 bits wide; `title_keys`: the pipeline's key
+    /// still names the format asked for ([`Self::key_str`]).
+    fn set_depth_format(&mut self, asked: u32, as_32: bool, title_keys: bool) {
+        let made = crate::resource::depth_format_for(asked, as_32);
+        self.depth_format = DXGI_FORMAT(made as i32);
+        self.depth_asked = (title_keys && made != asked).then_some(DXGI_FORMAT(asked as i32));
+        let _ = self.described.take();
+        let _ = self.key_text.take();
+    }
+
+    /// This state as a card that makes 16-bit depth 32 bits wide (`as_32`), or
+    /// one that does not, would hold it.
+    #[cfg(test)]
+    pub(crate) fn make_depth16(&mut self, as_32: bool) {
+        let asked = self.depth_asked.unwrap_or(self.depth_format).0 as u32;
+        self.set_depth_format(asked, as_32, true);
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -415,7 +552,12 @@ impl GraphicsState {
                     const XBOX_D16_UNORM_S8_UINT: u32 = 118;
                     let f = data.cast::<u32>().read_unaligned();
                     self.promoted_d16_s8 = f == XBOX_D16_UNORM_S8_UINT;
-                    self.depth_format = DXGI_FORMAT(crate::resource::depth_format(crate::resource::pc_format(f)) as i32);
+                    let as_32 = crate::resource::depth16_as_32();
+                    self.set_depth_format(
+                        crate::resource::pc_format(f),
+                        as_32,
+                        as_32 && crate::perf_flags::title_depth_keys(),
+                    );
                     self.apply_d16_s8_depth_bias_when(scale_d16_s8_bias);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -423,6 +565,7 @@ impl GraphicsState {
             }
         }
         let _ = self.described.take();
+        let _ = self.key_text.take();
         true
     }
 
@@ -450,13 +593,14 @@ impl GraphicsState {
             })
             .collect();
         let _ = self.described.take();
+        let _ = self.key_text.take();
     }
 
     /// Exact field-by-field BLAKE3 key covering every value formatted by
-    /// [`describe_str`] (including raw `BOOL.0` bits and float bits, with zero
-    /// uninitialized padding bytes), used to intern identical graphics state
+    /// [`text_with_depth`] of `depth` (including raw `BOOL.0` bits and float
+    /// bits, with zero uninitialized padding bytes), used to intern identical graphics state
     /// descriptions across 83,909 pipelines into a few thousand `Arc<str>`s.
-    fn describe_intern_key(&self) -> [u8; 32] {
+    fn describe_intern_key(&self, depth: DXGI_FORMAT) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         h.update(&self.blend.AlphaToCoverageEnable.0.to_le_bytes());
         h.update(&self.blend.IndependentBlendEnable.0.to_le_bytes());
@@ -515,66 +659,86 @@ impl GraphicsState {
         for f in &self.targets.RTFormats {
             h.update(&f.0.to_le_bytes());
         }
-        h.update(&self.depth_format.0.to_le_bytes());
+        h.update(&depth.0.to_le_bytes());
         h.update(&self.samples.Count.to_le_bytes());
         h.update(&self.samples.Quality.to_le_bytes());
         *h.finalize().as_bytes()
     }
     /// Everything the state holds, as text: part of a pipeline's name in
-    /// its blob on disk and of the key a title pipeline has across runs.
+    /// its blob on disk and, where the host makes the title's depth format as
+    /// it is, of the key a title pipeline has across runs ([`key_str`]).
+    pub(crate) fn describe_str(&self) -> &str {
+        self.described.get_or_init(|| self.text_with_depth(self.depth_format)).as_ref()
+    }
+
+    /// The state's part of the key a title pipeline has across runs and PCs:
+    /// [`describe_str`], but with the depth format the title asked for. The
+    /// shipped lists hold such keys, so a key must not say what this card
+    /// makes of the format: a shipped shadow pipeline was never made ahead on
+    /// Battlemage, whose 16-bit depth is made 32 bits wide.
+    pub(crate) fn key_str(&self) -> &str {
+        match self.depth_asked {
+            None => self.describe_str(),
+            Some(asked) => self.key_text.get_or_init(|| self.text_with_depth(asked)).as_ref(),
+        }
+    }
+
+    /// The text the key was made from before [`key_str`] named the title's
+    /// depth format; none where the two are one. This PC's own lists still
+    /// hold such keys.
+    pub(crate) fn earlier_key_str(&self) -> Option<&str> {
+        self.depth_asked.map(|_| self.describe_str())
+    }
+
+    /// The state's text with `depth` as its depth format.
     /// Interned by exact binary fields so tens of thousands of identical
     /// graphics states share one `Arc<str>` with byte-identical output.
-    pub(crate) fn describe_str(&self) -> &str {
-        self.described
-            .get_or_init(|| {
-                use std::collections::HashMap;
-                use std::sync::{OnceLock, RwLock};
-                const SHARDS: usize = 16;
-                static INTERN: OnceLock<[RwLock<HashMap<[u8; 32], Arc<str>>>; SHARDS]> =
-                    OnceLock::new();
-                let shards = INTERN.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
-                let key = self.describe_intern_key();
-                let shard = &shards[key[0] as usize & (SHARDS - 1)];
-                if let Some(existing) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-                    return existing.clone();
-                }
-                let inputs: Vec<String> = self
-                    .inputs
-                    .iter()
-                    .zip(&self.names)
-                    .map(|(e, name)| {
-                        format!(
-                            "{name:?} {} {} {} {} {} {}",
-                            e.SemanticIndex,
-                            e.Format.0,
-                            e.InputSlot,
-                            e.AlignedByteOffset,
-                            e.InputSlotClass.0,
-                            e.InstanceDataStepRate
-                        )
-                    })
-                    .collect();
-                let bounds = if self.depth_bounds {
-                    " depth-bounds"
-                } else {
-                    ""
-                };
-                let formatted: Arc<str> = Arc::from(format!(
-                    "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
-                    self.blend,
-                    self.sample_mask,
-                    self.rasterizer,
-                    self.depth,
-                    self.strip_cut.0,
-                    self.topology.0,
-                    self.targets,
-                    self.depth_format.0,
-                    self.samples
-                ));
-                let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-                map.entry(key).or_insert_with(|| formatted.clone()).clone()
+    fn text_with_depth(&self, depth: DXGI_FORMAT) -> Arc<str> {
+        use std::collections::HashMap;
+        use std::sync::{OnceLock, RwLock};
+        const SHARDS: usize = 16;
+        static INTERN: OnceLock<[RwLock<HashMap<[u8; 32], Arc<str>>>; SHARDS]> = OnceLock::new();
+        let shards = INTERN.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
+        let key = self.describe_intern_key(depth);
+        let shard = &shards[key[0] as usize & (SHARDS - 1)];
+        if let Some(existing) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return existing.clone();
+        }
+        let inputs: Vec<String> = self
+            .inputs
+            .iter()
+            .zip(&self.names)
+            .map(|(e, name)| {
+                format!(
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
+                )
             })
-            .as_ref()
+            .collect();
+        let bounds = if self.depth_bounds {
+            " depth-bounds"
+        } else {
+            ""
+        };
+        let formatted: Arc<str> = Arc::from(format!(
+            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            self.blend,
+            self.sample_mask,
+            self.rasterizer,
+            self.depth,
+            self.strip_cut.0,
+            self.topology.0,
+            self.targets,
+            depth.0,
+            self.samples
+        ));
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+        map.entry(key).or_insert_with(|| formatted.clone()).clone()
     }
 
     /// Owned form of [`describe_str`] kept for backwards-compatibility.
@@ -827,6 +991,33 @@ pub(super) fn ended_views(program: u64) -> Option<(u8, u32)> {
     ENDED_VIEWS.iter().find(|e| e.0 == program).map(|e| (e.1, e.2))
 }
 
+/// Whether the records of [`ended_entries`] get views with an end: on unless
+/// `XIAOHU_HIT_RECORD_ENDS=0`.
+fn hit_record_ends() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| xiaohu_core::switch::asked("XIAOHU_HIT_RECORD_ENDS").unwrap_or(true));
+    *ON
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. A buffer view named by its bytes' place has no
+/// end (`xiaohu_shader::emit::BYTES_IN_HEAP`): such a read would return whatever memory follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in
+/// a batch reads its paint there by its number in the batch, and where the batch has no paint of
+/// its own the title binds one record, so that every object but the first reads past it. The
+/// programs are known by the two lists of the scene's records that only they read, of 68 and of
+/// 116 bytes each.
+fn ended_entries(table_used: &[xiaohu_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used.iter().filter(move |u| u.kind == xiaohu_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+}
+
 impl Plan {
     #[cfg(test)]
     pub(crate) fn of(t: &Translated, meta: &super::NativeMeta) -> Plan {
@@ -881,6 +1072,7 @@ impl Plan {
             })
             .copied()
             .collect();
+        let hit_ended = if hit_record_ends() { ended_entries(&table_used) } else { Vec::new() };
         let words = host.user_data.iter().any(|u| u.root == RootType::Other(USER_TABLE_WORD));
         let mut slots: Vec<u8> = host
             .user_data
@@ -918,7 +1110,7 @@ impl Plan {
                 halves.dedup();
                 let slot_bits = {
                     let mut bits = Vec::new();
-                    let views = host.slot_views.iter().chain(&ended);
+                    let views = host.slot_views.iter().chain(&ended).chain(&hit_ended);
                     for v in views.filter(|v| v.0 == slot && v.1 != xiaohu_shader::emit::EVERY_ENTRY) {
                         let at = v.1 as usize / 64;
                         if bits.len() <= at {
@@ -1491,7 +1683,7 @@ pub(crate) fn log_first_bind_once() {
 
 /// Opt-in switch for marking list-scratch table SRV ranges
 /// `DATA_STATIC_WHILE_SET_AT_EXECUTE` (`XIAOHU_STATIC_SCRATCH_SRV`, default OFF).
-fn static_scratch_srv() -> bool {
+pub(super) fn static_scratch_srv() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         xiaohu_core::switch::on_either("XIAOHU_STATIC_SCRATCH_SRV", "VICTORY_STATIC_SCRATCH_SRV")
@@ -1759,7 +1951,7 @@ struct StageBindings {
 }
 
 /// Cached root signature + serialized blob + stage bindings + pre-hashed
-/// BLAKE3 blob-name prefix keyed by stage `Translated` pointers so repeated
+/// BLAKE3 blob-name prefix keyed by the stages' translations so repeated
 /// shader pairs across thousands of state permutations skip param/range/sampler
 /// building, root-signature hashing, and re-hashing full DXIL bytecodes.
 #[derive(Clone)]
@@ -1846,6 +2038,34 @@ fn shared_roots(
     stages.iter().map(|&(visibility, host)| shared_root(visibility, host)).collect()
 }
 
+thread_local! {
+    /// The programs this thread makes pipelines of are let go soon ([`with_programs_let_go`]).
+    static PROGRAMS_LET_GO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f`, which makes pipelines of programs that are let go after it: what is kept for a
+/// program for the whole run ([`root_for_stages`], [`cached_rect_list_gs`]) is read there and
+/// not added to, for nothing would ever ask for it again.
+pub(super) fn with_programs_let_go<R>(f: impl FnOnce() -> R) -> R {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            PROGRAMS_LET_GO.set(self.0);
+        }
+    }
+    let _back = Back(PROGRAMS_LET_GO.replace(true));
+    f()
+}
+
+/// The numbers of the first two stages' translations (0: no such stage). Not their addresses:
+/// a translation made after one was let go can lie in its place.
+fn translation_ids(
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
+) -> (u64, u64) {
+    let id = |i: usize| stages.get(i).map_or(0, |s| s.3.code.id());
+    (id(0), id(1))
+}
+
 fn root_for_stages(
     device: &ID3D12Device,
     stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, &Translated)],
@@ -1859,17 +2079,17 @@ fn root_for_stages(
     use windows::core::Interface;
 
     const SHARDS: usize = 16;
-    type StageKey = (usize, u8, usize, usize);
+    type StageKey = (usize, u8, u64, u64);
     static STAGE_ROOTS: OnceLock<[RwLock<HashMap<StageKey, CachedStageRoot>>; SHARDS]> =
         OnceLock::new();
     let shards =
         STAGE_ROOTS.get_or_init(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
 
     let compute = stage_kind == STAGE_KIND_COMPUTE;
-    let t0 = stages.first().map_or(0, |s| std::ptr::from_ref(s.3) as usize);
-    let t1 = stages.get(1).map_or(0, |s| std::ptr::from_ref(s.3) as usize);
+    let (t0, t1) = translation_ids(stages);
     let key: StageKey = (device.as_raw() as usize, stage_kind, t0, t1);
-    let shard_idx = ((t0 >> 4) ^ (t1 >> 4) ^ usize::from(stage_kind)) & (SHARDS - 1);
+    // (Two stages are often translated one after the other: `t0 ^ t1` would be 1 for most.)
+    let shard_idx = (t0 ^ (t1 >> 1) ^ u64::from(stage_kind)) as usize & (SHARDS - 1);
     let shard = &shards[shard_idx];
     if let Some(hit) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(hit.clone());
@@ -2141,11 +2361,15 @@ fn root_for_stages(
         blob_prefix,
         run_own,
     };
+    if PROGRAMS_LET_GO.get() {
+        return Ok(entry);
+    }
     let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     Ok(map.entry(key).or_insert_with(|| entry.clone()).clone())
 }
 
-/// Memoized rectangle-list geometry shader synthesis keyed by `(vs_ptr, ps_ptr)`.
+/// Memoized rectangle-list geometry shader synthesis keyed by the numbers of the two
+/// translations (as [`translation_ids`]).
 fn cached_rect_list_gs(
     vs: &Translated,
     vs_dxil: &[u8],
@@ -2155,12 +2379,9 @@ fn cached_rect_list_gs(
 ) -> Option<Arc<[u8]>> {
     use std::collections::HashMap;
     use std::sync::{OnceLock, RwLock};
-    static CACHE: OnceLock<RwLock<HashMap<(usize, usize), Option<Arc<[u8]>>>>> = OnceLock::new();
+    static CACHE: OnceLock<RwLock<HashMap<(u64, u64), Option<Arc<[u8]>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    let key = (
-        std::ptr::from_ref(vs) as usize,
-        ps.map_or(0, |p| std::ptr::from_ref(p) as usize),
-    );
+    let key = (vs.code.id(), ps.map_or(0, |p| p.code.id()));
     if let Some(hit) = cache.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return hit.clone();
     }
@@ -2171,6 +2392,9 @@ fn cached_rect_list_gs(
             None
         }
     };
+    if PROGRAMS_LET_GO.get() {
+        return made;
+    }
     let mut map = cache.write().unwrap_or_else(|e| e.into_inner());
     map.entry(key).or_insert_with(|| made.clone()).clone()
 }
@@ -2527,15 +2751,36 @@ impl HostPipeline {
                 stage_count,
             });
         }
-        let state: std::borrow::Cow<'_, str> = if quad {
-            std::borrow::Cow::Owned(format!("{} quad mask", g.describe_str()))
+        // As `build_once` names it. Switched off, without what was not known here before: a
+        // conservative rasterization left out, and the barycentric geometry stage.
+        let same_names = crate::perf_flags::prepare_same_names();
+        let bk = if let Some(ms) = mesh {
+            let mut rules = MeshRules::of_this_run();
+            if !same_names {
+                rules.conservative = Some(true);
+            }
+            let state = mesh_state(g, quad, &ms.hash, stages.len(), rules);
+            super::blobs::finish_name_key(cached_root.blob_prefix, &state.text)
         } else {
-            std::borrow::Cow::Borrowed(g.describe_str())
+            // The code is asked for only where it can take that stage.
+            let mut codes: Vec<Arc<[u8]>> = Vec::new();
+            if same_names
+                && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+                && xiaohu_shader::emit::barycentrics_emulated()
+            {
+                for (i, &(s, _, q, t)) in stages.iter().enumerate() {
+                    codes.push(s.dxil(t, q, leans.get(i).copied().unwrap_or(false)).ok()?);
+                }
+            }
+            let gs = barycentric_stage(g.topology, &codes, shaders);
+            graphics_name(
+                &cached_root.blob_prefix,
+                &cached_root.blob,
+                &codes,
+                gs.as_deref().map(|gs| (BARYCENTRIC_KIND, gs)),
+                &state_text(g, quad),
+            )
         };
-        // As `build_once` names it.
-        let empty_pixels = mesh.is_some() && crate::depth_pixel::taken_by(stages.len(), g.depth_format);
-        let state = crate::depth_pixel::described(state, empty_pixels);
-        let bk = super::blobs::finish_name_key(cached_root.blob_prefix, &state);
         Some(PreloadMeta {
             blob_key: Some(bk),
             run_own: cached_root.run_own,
@@ -2822,7 +3067,7 @@ impl HostPipeline {
                     // blob outlives the call.
                     |cached| {
                         create_pso_with_oom_retry(cached.is_some(), || {
-                            track_pipeline_call("compute", cached.is_some(), slot_slice, || unsafe {
+                            track_pipeline_call("compute", cached.is_some(), &blob_key, slot_slice, || unsafe {
                                 host.device.CreateComputePipelineState(&*with_cached(
                                     &desc,
                                     cached,
@@ -2937,24 +3182,10 @@ impl HostPipeline {
         };
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
-        let state: std::borrow::Cow<'_, str> = if quad {
-            std::borrow::Cow::Owned(format!("{} quad mask", g.describe_str()))
-        } else {
-            std::borrow::Cow::Borrowed(g.describe_str())
-        };
         if let Some(ms) = mesh {
-            let empty_pixels = crate::depth_pixel::taken_by(stages.len(), g.depth_format);
-            let state = crate::depth_pixel::described(state, empty_pixels);
-            static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-            let asked = *ASKED.get_or_init(|| {
-                xiaohu_core::switch::asked_either(
-                    "XIAOHU_MESH_CONSERVATIVE",
-                    "VICTORY_MESH_CONSERVATIVE",
-                )
-            });
-            let leave_out = conservative_left_out(asked, crate::host::is_windows_rdna3(), &ms.hash);
-            let (raster, state, changed) = mesh_raster(g.rasterizer, state, leave_out);
-            if changed {
+            let MeshState { raster, text: state, empty_pixels, conservative_off } =
+                mesh_state(g, quad, &ms.hash, stages.len(), MeshRules::of_this_run());
+            if conservative_off {
                 tracing::info!(
                     ?shaders,
                     "host mesh pipeline: made without conservative rasterization (XIAOHU_MESH_CONSERVATIVE=1 keeps it)"
@@ -3046,6 +3277,7 @@ impl HostPipeline {
             );
         }
 
+        let state = state_text(g, quad);
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
@@ -3056,26 +3288,8 @@ impl HostPipeline {
         } else {
             None
         };
-        // A pixel shader translated without barycentrics (no `SV_Barycentrics` on the host)
-        // reads inputs of ours in their place, which a title vertex shader does not write: a
-        // geometry stage writes them (`xiaohu_shader::emit::barycentric_gs`). Triangles only.
-        // Only on a host where barycentrics are emulated: elsewhere no pixel shader of ours reads
-        // those inputs (the setting is part of the shader cache key), and parsing every pixel
-        // shader's input signature at each pipeline creation would be work for nothing.
-        let mut bary_gs: Option<Arc<[u8]>> = None;
-        if rect_gs.is_none()
-            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-            && xiaohu_shader::emit::barycentrics_emulated()
-            && let Some(ps) = codes.get(1)
-            && xiaohu_shader::emit::reads_emulated_barycentrics(ps)
-        {
-            match xiaohu_shader::emit::barycentric_gs(&codes[0], ps) {
-                Ok(gs) => bary_gs = Some(Arc::from(gs)),
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
-                }
-            }
-        }
+        // (Triangles only, so never beside the one for rectangles.)
+        let bary_gs = barycentric_stage(g.topology, &codes, shaders);
         let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
         let (c0, c1) = (code(0), code(1));
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -3112,19 +3326,9 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let gs_kind = if bary_gs.is_some() {
-            "graphics barycentrics"
-        } else {
-            "graphics rectangles"
-        };
-        let key_for = |gs: Option<&Arc<[u8]>>| match gs {
-            Some(gs) => super::blobs::name_key(
-                gs_kind,
-                &root_blob,
-                &[code_slice(&c0), code_slice(&c1), &gs[..]],
-                &state,
-            ),
-            None => super::blobs::finish_name_key(blob_prefix.clone(), &state),
+        let gs_kind = if bary_gs.is_some() { BARYCENTRIC_KIND } else { RECTANGLE_KIND };
+        let key_for = |gs: Option<&Arc<[u8]>>| {
+            graphics_name(&blob_prefix, &root_blob, &codes, gs.map(|gs| (gs_kind, &gs[..])), &state)
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, blob_key: [u8; 16]| {
             if depth_bounds {
@@ -3144,7 +3348,7 @@ impl HostPipeline {
                 // blob outlives the call.
                 |cached| {
                     create_pso_with_oom_retry(cached.is_some(), || {
-                        track_pipeline_call("graphics", cached.is_some(), slot_slice, || unsafe {
+                        track_pipeline_call("graphics", cached.is_some(), &blob_key, slot_slice, || unsafe {
                             host.device.CreateGraphicsPipelineState(&*with_cached(
                                 desc,
                                 cached,
@@ -3338,7 +3542,7 @@ fn stream_pipeline<S>(
         |cached| {
             create_pso_with_oom_retry(cached.is_some(), || match cached {
                 // SAFETY: the stream holds whole subobjects pointing at live data.
-                None => track_pipeline_call(kind, false, slot_shaders, || unsafe {
+                None => track_pipeline_call(kind, false, &blob_key, slot_shaders, || unsafe {
                     device.CreatePipelineState(&desc)
                 }),
                 Some(_) => {
@@ -3353,7 +3557,7 @@ fn stream_pipeline<S>(
                         pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                     };
                     // SAFETY: as above; the cached blob outlives the call.
-                    track_pipeline_call(kind, true, slot_shaders, || unsafe {
+                    track_pipeline_call(kind, true, &blob_key, slot_shaders, || unsafe {
                         device.CreatePipelineState(&desc)
                     })
                 }
@@ -3749,6 +3953,7 @@ fn pretranslate_pair_if_cold(stage_refs: &[(&Arc<Shader>, D3D12_SHADER_VISIBILIT
 fn track_pipeline_call<T>(
     pipeline_kind: &str,
     cached_blob: bool,
+    blob_key: &[u8; 16],
     shaders: &[ShaderRef],
     f: impl FnOnce() -> windows::core::Result<T>,
 ) -> windows::core::Result<T> {
@@ -3767,6 +3972,9 @@ fn track_pipeline_call<T>(
     }
     trace_creation(InFlightKind::Pipeline, pipeline_kind, cached_blob, tid, shaders, started);
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
+    if !cached_blob {
+        super::make::crash_journal::prepare();
+    }
     // Never both locks. Which one a load from a blob takes changes once, when
     // the start's pipelines are made.
     let one_call = cached_blob && super::make::first_start::one_driver_call();
@@ -3776,7 +3984,7 @@ fn track_pipeline_call<T>(
     let compiling = if cached_blob {
         None
     } else {
-        match super::make::crash_journal::ask(shaders) {
+        match super::make::crash_journal::ask(blob_key, shaders) {
             super::make::crash_journal::Asked::Go(compiling) => compiling,
             super::make::crash_journal::Asked::LeftOut => {
                 return Err(windows::core::Error::from(super::blobs::TWIN_LOST));
@@ -3949,15 +4157,6 @@ fn retry_on_oom<T>(
         made = create();
     }
     made
-}
-
-/// The bytes of shader code (none for an absent stage), zero-copy.
-fn code_slice<'a>(code: &'a D3D12_SHADER_BYTECODE) -> &'a [u8] {
-    if code.pShaderBytecode.is_null() || code.BytecodeLength == 0 {
-        return &[];
-    }
-    // SAFETY: a translation's own bytes in a `OnceLock` on `Shader`, alive for the call.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
 }
 
 /// Wrapper for caching immutable D3D12 root signatures across threads.
@@ -4659,6 +4858,38 @@ mod host_blend_tests {
         let plain = g.describe();
         let (same, state, changed) = mesh_raster(g.rasterizer, Cow::Borrowed(plain.as_str()), true);
         assert_eq!((same, state.as_ref(), changed), (g.rasterizer, plain.as_str(), false));
+    }
+
+    #[test]
+    fn a_key_names_the_depth_format_asked_for_and_a_blob_the_one_made() {
+        // D16_UNORM, as the title's shadow maps have it.
+        let state = |format: u32, as_32: bool| {
+            let mut g = super::GraphicsState::default();
+            g.set_depth_format(format, as_32, true);
+            g
+        };
+        let (kept, wide) = (state(55, false), state(55, true));
+        assert_eq!(wide.depth_format, DXGI_FORMAT_D32_FLOAT);
+        assert_eq!(wide.key_str(), kept.key_str());
+        assert_ne!(wide.describe_str(), kept.describe_str());
+        assert_eq!(wide.describe_str(), state(40, false).describe_str());
+        assert_eq!(wide.earlier_key_str(), Some(wide.describe_str()));
+        // One text, and no second one, where the format is made as it is.
+        for g in [kept, state(40, true), state(20, true), state(45, true), state(0, true)] {
+            assert_eq!(g.key_str().as_ptr(), g.describe_str().as_ptr());
+            assert_eq!(g.earlier_key_str(), None);
+        }
+        // XIAOHU_TITLE_DEPTH_KEYS=0: the key says what the card makes, as before.
+        let mut before = super::GraphicsState::default();
+        before.set_depth_format(55, true, false);
+        assert_eq!(before.key_str(), before.describe_str());
+        // A change after the text was made takes both texts along.
+        let mut later = state(55, true);
+        let was = later.key_str().to_owned();
+        // SAFETY: subobject 9 is its type and the sample mask.
+        assert!(unsafe { later.read(9, [9u32, 5].as_ptr().cast()) });
+        assert_ne!(later.key_str(), was);
+        assert!(later.key_str().contains("} 5 D3D12_RASTERIZER_DESC"));
     }
 
     #[test]

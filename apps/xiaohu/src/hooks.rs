@@ -2420,7 +2420,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 
 /// In place of the title's call of a render phase: the same call, with the
 /// phase named to the layer for as long as it records
-/// (`xiaohu_hle::cardzones::title_records`), and a zone on this thread.
+/// (`xiaohu_hle::cardzones::title_records`, `xiaohu_hle::overlap::phase`), and a zone on this thread.
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
@@ -2429,25 +2429,35 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = xiaohu_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = xiaohu_hle::cardzones::title_records(names.map(|n| n.0));
+    let phase_before = xiaohu_hle::overlap::phase(Some(id));
     let deferred = xiaohu_gpu::list::phase_begins(id);
     let result = original(phase);
     xiaohu_gpu::list::phase_ends(deferred);
+    xiaohu_hle::overlap::phase(phase_before);
     xiaohu_hle::cardzones::title_records(before);
     result
 }
 
-/// In a build that is a profiler's client or when `XIAOHU_CARD_TIMES=1` sums
-/// GPU time by render phase: detours the title's call of a render phase in
+/// In a build that is a profiler's client, when `XIAOHU_CARD_TIMES=1` sums
+/// GPU time by render phase, when `XIAOHU_THIN_LISTS` names phases whose lists
+/// our threads translate, or when `XIAOHU_DISPATCH_OVERLAP` (`skinning`, or `all`,
+/// which a card without known Xe2 identity takes as that) asks for one phase's
+/// dispatches (`xiaohu_hle::overlap`): detours the title's call of a render phase in
 /// the image at `base`, if it is a build we have it for, so the zones of
 /// the card's time are grouped by the phase whose work they are. Also when
-/// `XIAOHU_THIN_LISTS` names phases, whose lists our threads translate, or
-/// `XIAOHU_VIS_AUDIT` counts the phases' draws. Call before the title runs.
+/// `XIAOHU_VIS_AUDIT` counts the phases' draws, or `XIAOHU_BRAIN_PARTS` names
+/// `unseen`, which knows draws by their phase. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !xiaohu_hle::cardzones::on() && !xiaohu_gpu::list::deferred_by_phase() && !xiaohu_gpu::vis_audit::configured() {
+    if !xiaohu_hle::cardzones::on()
+        && !xiaohu_gpu::list::deferred_by_phase()
+        && !xiaohu_gpu::vis_audit::configured()
+        && !xiaohu_hle::overlap::wants_phases()
+        && !xiaohu_gpu::unseen::configured()
+    {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and no list is \
-                           translated later by phase (XIAOHU_THIN_LISTS=lighting)";
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, no list is \
+                           translated later by phase (XIAOHU_THIN_LISTS=lighting), and XIAOHU_DISPATCH_OVERLAP=skinning finds none";
     let Some(phases) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;

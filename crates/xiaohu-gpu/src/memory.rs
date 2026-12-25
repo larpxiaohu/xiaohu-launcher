@@ -321,6 +321,14 @@ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
     holders == 1 && used + IDLE_FRAMES <= now
 }
 
+/// Whether an ask made in `frame` is the first of a frame, `last` the frame
+/// that began last (`u64::MAX`: none). An older frame has had its beginning:
+/// a list translated later than it was recorded (`XIAOHU_THIN_LISTS`) asks
+/// beside those of the next frame, and by turns each would begin its own.
+fn begins(last: u64, frame: u64) -> bool {
+    last == u64::MAX || frame > last
+}
+
 /// Whether [`Memory::orphans`] runs: `XIAOHU_MEMORY_ORPHANS=1`, off unless
 /// set. A shader that reaches such a copy's pages after it is let go reads
 /// zeros for a frame where it read the copy's last contents, which no run
@@ -977,8 +985,8 @@ pub(crate) fn ready(
     }
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
-    m.now = frame;
-    if m.frame != frame {
+    if begins(m.frame, frame) {
+        m.now = frame;
         m.frame = frame;
         m.refused.clear();
         m.take_faults();
@@ -1275,6 +1283,19 @@ mod tests {
             assert!(!orphaned(holders, 0, IDLE_FRAMES), "{holders} holders, idle");
             assert!(!orphaned(holders, 0, u64::from(u32::MAX)), "{holders} holders, idle for a run");
         }
+    }
+
+    #[test]
+    fn a_frame_begins_once_whatever_the_order_of_the_asks() {
+        let mut last = u64::MAX;
+        let mut begun = Vec::new();
+        for frame in [0, 0, 1, 0, 1, 2, 1, 2, 5, 4] {
+            if begins(last, frame) {
+                last = frame;
+                begun.push(frame);
+            }
+        }
+        assert_eq!(begun, [0, 1, 2, 5]);
     }
 
     /// One only the table holds goes once nothing named it for

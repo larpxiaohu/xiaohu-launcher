@@ -446,6 +446,11 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// limit, gated by `XIAOHU_EXTRA_SHADER_FIXES=1`.
 const TILE_BALANCE_CLAMP: &[u64] = include!("by_hash/tile_balance_clamp.rs");
 
+/// Compute programs whose LDS wave32 meetings also fence device buffer writes
+/// (`lower::Lower::meeting_mode`): their group writes buffer counts, passes an
+/// atomic counter through LDS, and the last group reads the counts back.
+const FENCED_MEETINGS: &[u64] = include!("by_hash/fenced_meetings.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -473,6 +478,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`TILE_BALANCE_CLAMP`] (opt-in via `XIAOHU_EXTRA_SHADER_FIXES=1`).
     pub tile_balance_clamp: bool,
+    /// [`FENCED_MEETINGS`].
+    pub fenced_meetings: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -497,6 +504,7 @@ fn lowering_of(h: u64) -> Lowering {
         rounded_point_samples: extra && ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: extra && BOUNDED_SCALAR_READS.contains(&h),
         tile_balance_clamp: extra && TILE_BALANCE_CLAMP.contains(&h),
+        fenced_meetings: FENCED_MEETINGS.contains(&h),
     }
 }
 
@@ -516,6 +524,7 @@ thread_local! {
             rounded_point_samples: false,
             bounded_scalar_reads: false,
             tile_balance_clamp: false,
+            fenced_meetings: false,
         }) };
 }
 
@@ -795,6 +804,7 @@ fn rules_digest_with_scoped(
             rounded_point_samples,
             bounded_scalar_reads,
             tile_balance_clamp,
+            fenced_meetings,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -822,6 +832,9 @@ fn rules_digest_with_scoped(
         }
         if tile_balance_clamp {
             f.u64(11);
+        }
+        if fenced_meetings {
+            f.u64(12);
         }
         any = true;
     }
@@ -957,7 +970,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -973,6 +986,7 @@ mod tests {
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("TILE_BALANCE_CLAMP", TILE_BALANCE_CLAMP.to_vec()),
+            ("FENCED_MEETINGS", FENCED_MEETINGS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1567,5 +1581,21 @@ mod tests {
         assert_eq!(&patched[0x1358..], &orig[0x1358..]);
 
         TEST_SUN_TILE_PACK.set(prev);
+    }
+
+    #[test]
+    fn the_far_trees_programs_fence_their_meetings() {
+        let fenced = Lowering { fenced_meetings: true, ..Lowering::default() };
+        for h in [
+            0x1c4b_3c05_47e3_e6fa,
+            0x651c_3e09_4924_61e5,
+            0x038b_dace_6570_bb21,
+            0x508b_d37c_5156_bbe2,
+            0xa808_75c4_2562_d595,
+            0x6798_8243_e32a_d516,
+        ] {
+            assert_eq!(lowering_of(h), fenced, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0x1c4b_3c05_47e3_e6fb), Lowering::default());
     }
 }

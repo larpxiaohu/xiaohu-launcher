@@ -1079,6 +1079,25 @@ fn asked(most: usize, text: Option<&str>, fast: impl FnOnce() -> Option<usize>) 
     }
 }
 
+/// What [`xiaohu_core::few_cores`] makes of the count and of async compute
+/// where the player named neither: fewer added threads on a PC with few cores,
+/// and async compute off as with the added ones. Five threads alone would turn
+/// it on again, which cost 5 to 11 % of the frames here, so that five and async
+/// compute were only ever measured together.
+fn with_few_cores(
+    few: Option<usize>,
+    threads: usize,
+    async_compute: Option<bool>,
+    kept_async: bool,
+) -> (usize, Option<bool>) {
+    if few.is_none() {
+        return (threads, async_compute);
+    }
+    let fewer = xiaohu_core::few_cores::recorders(few, threads);
+    let off = fewer < threads && !kept_async;
+    (fewer, async_compute.or(off.then_some(false)))
+}
+
 #[derive(Clone, Copy)]
 struct Plan {
     threads: usize,
@@ -1141,6 +1160,13 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         resolve_asked(most, None, auto_enabled, fast_cores).unwrap_or(BUILT)
     };
     let async_compute = xiaohu_core::switch::asked("XIAOHU_ASYNC_COMPUTE");
+    let few = if text.is_some() {
+        None
+    } else {
+        xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Recorders)
+    };
+    let (threads, async_compute) =
+        with_few_cores(few, threads, async_compute, crate::subrender_async::asked());
     let scheduled = schedule::requested(blake3_hex, s.run_phases, base, || schedule::Machine {
         workers: threads,
         async_compute: async_compute != Some(false)
@@ -1589,6 +1615,27 @@ mod tests {
         let error = install(&published, live(2), |_| Ok(())).unwrap_err();
         assert!(error.contains("callback state already installed"), "{error}");
         assert_eq!(published.get().map(|live| live.base), Some(1));
+    }
+
+    #[test]
+    fn few_cores_get_fewer_recorders_and_never_async_compute_by_it() {
+        let of = |few, threads, asked| with_few_cores(few, threads, asked, false);
+        for threads in [5, 8] {
+            for asked in [None, Some(false), Some(true)] {
+                assert_eq!(of(None, threads, asked), (threads, asked), "off, or more than twelve processors");
+            }
+        }
+        assert_eq!(of(Some(12), 8, None), (6, Some(false)));
+        assert_eq!(of(Some(6), 8, None), (5, Some(false)));
+        // The title's five without async compute: only that one write.
+        let (threads, async_compute) = of(Some(6), 8, None);
+        let plan = Plan::new(threads, false, async_compute);
+        assert!(plan.threads == BUILT && plan.disable_async);
+        assert!(!Plan::new(BUILT, false, None).disable_async, "five alone keep it on");
+        // The player's own word stands, and a count that was five already is left alone.
+        assert_eq!(of(Some(6), 8, Some(true)), (5, Some(true)));
+        assert_eq!(of(Some(6), 5, None), (5, None));
+        assert_eq!(with_few_cores(Some(12), 8, None, true), (6, None), "XIAOHU_TITLE_ASYNC_COMPUTE=1");
     }
 
     #[test]

@@ -80,6 +80,28 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), split_value(value).0))
 }
 
+/// `line` with the current choice in place of a value its option no longer
+/// offers (`xiaohu_game::settings::RETIRED_VALUES`); none for any other line.
+/// Everything else on the line stays as the player wrote it.
+fn without_retired_value(line: &str) -> Option<String> {
+    let (key, old) = entry(line)?;
+    let new = xiaohu_game::settings::retired_value(key, old)?;
+    let value_at = line.find('=')? + 1;
+    let (head, value) = line.split_at(value_at);
+    // The first place the value stands is the value: only spaces or a quote
+    // come before it.
+    Some(format!("{head}{}", value.replacen(old, new, 1)))
+}
+
+/// The lines of `text` that hold a value their option no longer offers:
+/// 1-based number, key and that value.
+pub(super) fn retired_values(text: &str) -> impl Iterator<Item = (usize, &str, &str)> {
+    text.trim_start_matches('\u{FEFF}').lines().enumerate().filter_map(|(i, l)| {
+        let (key, old) = entry(l)?;
+        xiaohu_game::settings::retired_value(key, old).map(|_| (i + 1, key, old))
+    })
+}
+
 /// A `key = value` line's inline comment, from its `;` or `#` on (what
 /// [`entry`] leaves out of the value), trailing spaces left out.
 fn inline_comment(line: &str) -> Option<&str> {
@@ -105,7 +127,7 @@ impl File {
                 .map(|l| match entry(l).and_then(|(k, _)| xiaohu_game::settings::renamed_key(k).map(|new| (k, new))) {
                     // An option's old key is read, and saved again, as its current one.
                     Some((old, new)) => l.replacen(old, new, 1),
-                    None => l.to_owned(),
+                    None => without_retired_value(l).unwrap_or_else(|| l.to_owned()),
                 })
                 .collect(),
             can_replace: true,
@@ -696,6 +718,31 @@ pub(super) mod victory_txt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_ultra_global_illumination_becomes_high_and_nothing_else_moves() {
+        let text = "\u{FEFF}; ultra everywhere\n[untested]\nglobal_illumination_quality =  Ultra ; ultra looks best\nlighting_quality = ultra\nmy ultra note\nwater_quality = \"ultra\"\n";
+        let file = File::parse(text);
+        assert_eq!(file.get("global_illumination_quality"), Some("high"));
+        assert_eq!(
+            file.text(),
+            "; ultra everywhere\n[untested]\nglobal_illumination_quality =  high ; ultra looks best\nlighting_quality = ultra\nmy ultra note\nwater_quality = \"ultra\"\n"
+        );
+        assert_eq!(
+            super::retired_values(text).collect::<Vec<_>>(),
+            [(3, "global_illumination_quality", "Ultra")]
+        );
+        // The number was a value too, quoted or not; what is read once stays read.
+        for line in ["global_illumination_quality=3", "global_illumination_quality = \"ultra\" # x"] {
+            let file = File::parse(line);
+            assert_eq!(file.get("global_illumination_quality"), Some("high"), "{line}");
+            assert_eq!(File::parse(&file.text()).text(), file.text());
+            assert_eq!(super::retired_values(&file.text()).count(), 0);
+        }
+        for kept in ["global_illumination_quality = medium\n", "global_illumination_quality = default\n"] {
+            assert_eq!(File::parse(kept).text(), kept);
+        }
+    }
 
     #[test]
     fn an_old_key_is_read_and_saved_as_the_current_one() {

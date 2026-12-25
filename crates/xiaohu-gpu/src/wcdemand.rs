@@ -22,6 +22,15 @@
 //! neighbouring range meanwhile commits its own pages again before its
 //! caller has the address.
 //!
+//! With `XIAOHU_WC_HEAP_APART` Windows commits and takes back with the live
+//! allocations' lock free ([`apart`]): every thread of the title that allocates or frees here stood
+//! behind a call of milliseconds. An allocation is tracked first and its pages
+//! committed then, so a neighbour's free leaves the page they share. A free
+//! lets the lock go only for the pages that lie in the allocation whole
+//! ([`own_pages`]). Its first and last page can belong to a neighbour handed
+//! out a moment later: given back after the lock, they would take that one's
+//! first bytes along.
+//!
 //! On the console a freed range stays readable. A read or write of the
 //! heap outside a live allocation (the title's after a free, or one of
 //! ours of a buffer just released) faults here; the handler commits the
@@ -87,7 +96,7 @@ static LIVE: Mutex<BTreeMap<usize, LiveRange>> = Mutex::new(BTreeMap::new());
 /// count once per range), pages committed by the handler, and commits the
 /// host refused; then, since [`figures`] last took them, the commits of
 /// [`allocated`], nanoseconds in them, the decommits of [`freeing`] and
-/// nanoseconds in them (each under the live allocations' lock, in every build).
+/// nanoseconds in them.
 static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 const COMMITS: usize = 4;
 const COMMIT_NS: usize = 5;
@@ -144,9 +153,23 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, LiveRange>> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner())
+fn held(live: &Mutex<BTreeMap<usize, LiveRange>>) -> std::sync::MutexGuard<'_, BTreeMap<usize, LiveRange>> {
+    live.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// `XIAOHU_WC_HEAP_APART` (alias `VICTORY_WC_HEAP_APART`), off until its run: the
+/// host's calls are made with the live allocations' lock free (module
+/// comment). `0`: under it, as before the switch.
+pub(crate) fn apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_WC_HEAP_APART", "VICTORY_WC_HEAP_APART").unwrap_or(false)
+    })
+}
+
+/// The least a free gives back with the lock free: less takes microseconds,
+/// and apart it is up to three calls where one does.
+const APART_LEAST: usize = 64 << 10;
 
 fn page_up(at: usize) -> Option<usize> {
     at.checked_add(PAGE - 1).map(|end| end & !(PAGE - 1))
@@ -183,9 +206,55 @@ fn commit_part_and_track(
     commit: impl FnOnce(usize, usize) -> bool,
 ) -> bool {
     let len = len.max(1);
-    let Some((from, to)) = page_span(at, len) else {
+    let Some((from, to)) = track(live, committed, at, len, on_touch) else {
         return false;
     };
+    let range = live.get_mut(&at).expect("the range was just inserted");
+    if !commit(from, to - from) {
+        range.commit_failed = true;
+        return false;
+    }
+    credit(range, committed, peak, (to - from) as u64);
+    true
+}
+
+/// [`commit_part_and_track`] with the lock let go for the commit: the range is
+/// tracked before, so a neighbour's free leaves the page both share, and nobody
+/// has the allocation's address before this returns.
+fn track_and_commit_apart(
+    live: &Mutex<BTreeMap<usize, LiveRange>>,
+    committed: &AtomicU64,
+    peak: &AtomicU64,
+    at: usize,
+    len: usize,
+    on_touch: u64,
+    commit: impl FnOnce(usize, usize) -> bool,
+) -> bool {
+    let len = len.max(1);
+    let Some((from, to)) = track(&mut held(live), committed, at, len, on_touch) else {
+        return false;
+    };
+    let done = commit(from, to - from);
+    if let Some(range) = held(live).get_mut(&at).filter(|r| r.len == len) {
+        if done {
+            credit(range, committed, peak, (to - from) as u64);
+        } else {
+            range.commit_failed = true;
+        }
+    }
+    done
+}
+
+/// Tracks `(at, len)` in `live`, nothing of it credited yet; the pages it
+/// lies on. `None`, nothing tracked, where it overflows the address space.
+fn track(
+    live: &mut BTreeMap<usize, LiveRange>,
+    committed: &AtomicU64,
+    at: usize,
+    len: usize,
+    on_touch: u64,
+) -> Option<(usize, usize)> {
+    let span = page_span(at, len)?;
     if let Some(previous) = live.insert(
         at,
         LiveRange {
@@ -198,13 +267,7 @@ fn commit_part_and_track(
     {
         committed.fetch_sub(previous.eager_commit_credit, Relaxed);
     }
-    let range = live.get_mut(&at).expect("the range was just inserted");
-    if !commit(from, to - from) {
-        range.commit_failed = true;
-        return false;
-    }
-    credit(range, committed, peak, (to - from) as u64);
-    true
+    Some(span)
 }
 
 /// Credits `bytes`, less what is left to `crate::ontouch`, to `range`.
@@ -249,6 +312,37 @@ fn recommit_if_still_failed(
     }
     credit(range, committed, peak, (to - from) as u64);
     Recommit::Committed
+}
+
+/// [`recommit_if_still_failed`] with the lock let go for the commit. The
+/// allocation is looked for again after it: only what is still live and
+/// refused is credited.
+fn recommit_apart(
+    live: &Mutex<BTreeMap<usize, LiveRange>>,
+    committed: &AtomicU64,
+    peak: &AtomicU64,
+    at: usize,
+    len: usize,
+    commit: impl FnOnce(usize, usize) -> bool,
+) -> Recommit {
+    let len = len.max(1);
+    let waits = |r: &LiveRange| r.len == len && r.commit_failed;
+    if !held(live).get(&at).is_some_and(waits) {
+        return Recommit::Gone;
+    }
+    let Some((from, to)) = page_span(at, len) else {
+        return Recommit::Gone;
+    };
+    if !commit(from, to - from) {
+        return Recommit::Refused;
+    }
+    match held(live).get_mut(&at).filter(|r| waits(r)) {
+        Some(range) => {
+            credit(range, committed, peak, (to - from) as u64);
+            Recommit::Committed
+        }
+        None => Recommit::Gone,
+    }
 }
 
 /// Commits `[from, from + bytes)` of the heap, timed and counted; the
@@ -308,6 +402,64 @@ fn untrack_and_decommit_range(
     Some((from, to))
 }
 
+/// The part of `[from, to)`, what a free of `[at, at + len)` gives back
+/// ([`untrack_and_decommit_range`]), that no allocation handed out meanwhile
+/// can reach: the pages that lie in the allocation whole, which its allocator
+/// has not taken back yet. `None` where it is less than [`APART_LEAST`].
+fn own_pages(at: usize, len: usize, (from, to): (usize, usize)) -> Option<(usize, usize)> {
+    let a = page_up(at)?.max(from);
+    let b = (at.checked_add(len)? & !(PAGE - 1)).min(to);
+    (b.saturating_sub(a) >= APART_LEAST).then_some((a, b))
+}
+
+/// The allocation at `at` is about to be freed: untracks it and has `free`
+/// give back (address, bytes) the pages no live neighbour shares. With
+/// `apart` its own pages go after the lock, and only the pages at its ends
+/// under it.
+fn give_back(
+    live: &Mutex<BTreeMap<usize, LiveRange>>,
+    committed: &AtomicU64,
+    at: usize,
+    apart: bool,
+    mut free: impl FnMut(usize, usize),
+) {
+    let own = {
+        let mut live = held(live);
+        let Some(range) = live.get(&at) else {
+            return;
+        };
+        let len = range.len;
+        if range.on_touch != 0 {
+            crate::ontouch::freed(at, len);
+        }
+        let Some((from, to)) = untrack_and_decommit_range(&mut live, committed, at) else {
+            return;
+        };
+        let own = if apart { own_pages(at, len, (from, to)) } else { None };
+        let (a, b) = own.unwrap_or((to, to));
+        for (from, to) in [(from, a), (b, to)] {
+            if from < to {
+                free(from, to - from);
+            }
+        }
+        own
+    };
+    if let Some((a, b)) = own {
+        free(a, b - a);
+    }
+}
+
+/// Gives `[from, from + bytes)` of the heap back to the host, timed and
+/// counted.
+fn decommit_pages(from: usize, bytes: usize) {
+    let started = std::time::Instant::now();
+    // SAFETY: whole pages of the heap's reservation that no live allocation
+    // reaches and none is handed meanwhile ([`give_back`]).
+    unsafe { VirtualFree(from as *mut _, bytes, MEM_DECOMMIT) };
+    COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+}
+
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
 /// are committed before the caller has the address.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
@@ -318,9 +470,12 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     // Told before the allocation is tracked: nobody has its address yet.
     let later = crate::ontouch::allocated(at, len);
     let on_touch = later.map_or(0, |(a, b)| (b - a) as u64);
-    let ok = commit_part_and_track(&mut live(), &COUNTS[0], &COUNTS[1], at, len, on_touch, |from, bytes| {
-        commit_around(from, bytes, later).map_err(|e| refused = Some(e)).is_ok()
-    });
+    let commit = |from, bytes| commit_around(from, bytes, later).map_err(|e| refused = Some(e)).is_ok();
+    let ok = if apart() {
+        track_and_commit_apart(&LIVE, &COUNTS[0], &COUNTS[1], at, len, on_touch, commit)
+    } else {
+        commit_part_and_track(&mut held(&LIVE), &COUNTS[0], &COUNTS[1], at, len, on_touch, commit)
+    };
     if ok {
         return;
     }
@@ -337,9 +492,12 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
         }
         std::thread::yield_now();
         let mut again = None;
-        let outcome = recommit_if_still_failed(&mut live(), &COUNTS[0], &COUNTS[1], at, len, |from, bytes| {
-            commit_around(from, bytes, later).map_err(|e| again = Some(e)).is_ok()
-        });
+        let commit = |from, bytes| commit_around(from, bytes, later).map_err(|e| again = Some(e)).is_ok();
+        let outcome = if apart() {
+            recommit_apart(&LIVE, &COUNTS[0], &COUNTS[1], at, len, commit)
+        } else {
+            recommit_if_still_failed(&mut held(&LIVE), &COUNTS[0], &COUNTS[1], at, len, commit)
+        };
         match (outcome, again) {
             (Recommit::Refused, Some(e)) => error = e,
             // Committed, or no longer this allocation's to commit.
@@ -385,22 +543,7 @@ pub fn freeing(allocator: usize, at: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
-    let mut live = live();
-    if let Some(range) = live.get(&at).filter(|r| r.on_touch != 0) {
-        crate::ontouch::freed(at, range.len);
-    }
-    let Some((from, to)) = untrack_and_decommit_range(&mut live, &COUNTS[0], at) else {
-        return;
-    };
-    if from < to {
-        let started = std::time::Instant::now();
-        // SAFETY: whole pages of the heap's reservation that no live
-        // allocation reaches; the allocator has not freed the range yet,
-        // so none is handed it meanwhile.
-        unsafe { VirtualFree(from as *mut _, to - from, MEM_DECOMMIT) };
-        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
-    }
+    give_back(&LIVE, &COUNTS[0], at, apart(), decommit_pages);
 }
 
 /// Non-destructive atomic snapshot of the on-demand write-combined heap's
@@ -834,6 +977,84 @@ mod tests {
         assert!(!refused_live_at(&live, fine + 0x10));
         assert!(!refused_live_at(&live, refused - 1));
         assert!(!refused_live_at(&live, fine + 0x10_0000));
+    }
+
+    /// The order that would lose a neighbour's bytes: A is freed and its pages
+    /// go back with the lock free; before they are gone the allocator hands out
+    /// B, which begins on A's last page, and B's owner writes there.
+    #[test]
+    fn a_neighbour_handed_out_while_a_free_gives_pages_back_keeps_its_first_bytes() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        const SIZE: usize = 1 << 20;
+        // SAFETY: a reservation of our own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let commit = |from: usize, bytes: usize| {
+            // SAFETY: pages of the reservation above.
+            !unsafe { VirtualAlloc(from as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+        };
+        let live = Mutex::new(BTreeMap::new());
+        let (committed, peak) = (AtomicU64::new(0), AtomicU64::new(0));
+        // A begins and ends inside a page.
+        let (a, len) = (base + 0x100, (512 << 10) + 0x40);
+        let b = a + len;
+        assert!(track_and_commit_apart(&live, &committed, &peak, a, len, 0, commit));
+        let mut calls = Vec::new();
+        give_back(&live, &committed, a, true, |from, bytes| {
+            let open = live.try_lock().is_ok();
+            calls.push((from - base, bytes, open));
+            if open {
+                // Another thread of the title, before the host has the pages.
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        assert!(track_and_commit_apart(&live, &committed, &peak, b, 64, 0, commit));
+                        // SAFETY: B's memory, committed a moment ago.
+                        unsafe { (b as *mut u64).write_unaligned(0x5a5a) };
+                    });
+                });
+            }
+            // SAFETY: pages of the reservation above.
+            assert_ne!(unsafe { VirtualFree(from as *mut _, bytes, MEM_DECOMMIT) }, 0);
+        });
+        assert_eq!(
+            calls,
+            [(0, PAGE, false), (512 << 10, PAGE, false), (PAGE, (512 << 10) - PAGE, true)],
+            "the pages at its ends under the lock, its own after it"
+        );
+        // SAFETY: B is live; its page would fault if it had gone back with A's.
+        assert_eq!(unsafe { (b as *const u64).read_unaligned() }, 0x5a5a);
+        assert_eq!(committed.load(Relaxed), PAGE as u64);
+        // Off, or small: one call, under the lock.
+        assert!(track_and_commit_apart(&live, &committed, &peak, a, len, 0, commit));
+        let mut calls = Vec::new();
+        give_back(&live, &committed, a, false, |from, bytes| calls.push((from - base, bytes, live.try_lock().is_ok())));
+        assert_eq!(calls, [(0, 512 << 10, false)], "B holds the last page now");
+        assert_eq!(own_pages(a, 0x4000, (base, base + 0x5000)), None);
+        // SAFETY: nothing uses the range after this.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A commit runs with the lock free, and a neighbour freed meanwhile leaves
+    /// the page both lie on; a refusal is marked, and tried again apart too.
+    #[test]
+    fn an_allocation_is_tracked_while_its_pages_are_committed_with_the_lock_free() {
+        let live = Mutex::new(BTreeMap::new());
+        let (committed, peak) = (AtomicU64::new(0), AtomicU64::new(0));
+        let (a, b) = (0x10_0000, 0x10_0100);
+        assert!(track_and_commit_apart(&live, &committed, &peak, a, 64, 0, |_, _| true));
+        let mut given = Vec::new();
+        assert!(!track_and_commit_apart(&live, &committed, &peak, b, 64, 0, |from, bytes| {
+            assert_eq!((from, bytes), (0x10_0000, PAGE));
+            assert!(live.try_lock().is_ok(), "committed with the lock free");
+            give_back(&live, &committed, a, true, |from, bytes| given.push((from, bytes)));
+            false
+        }));
+        assert!(given.is_empty(), "the page is B's too");
+        assert!(held(&live)[&b].commit_failed);
+        assert_eq!(recommit_apart(&live, &committed, &peak, b, 64, |_, _| false), Recommit::Refused);
+        assert_eq!(recommit_apart(&live, &committed, &peak, b, 64, |_, _| live.try_lock().is_ok()), Recommit::Committed);
+        assert_eq!((committed.load(Relaxed), held(&live)[&b].commit_failed), (PAGE as u64, false));
+        assert_eq!(recommit_apart(&live, &committed, &peak, b, 64, |_, _| panic!("it has its pages")), Recommit::Gone);
     }
 
     /// What is left to a first touch is neither credited nor taken back, and

@@ -295,6 +295,7 @@ pub(super) fn external_hold() -> bool {
         || crate::frame::adaptive_holding()
         || crate::perf_flags::vsync_divisor_hold()
         || crate::overlay::middle_shown()
+        || crate::minimised::slowed()
 }
 
 fn allowed_for(stamp: ModeStamp) -> bool {

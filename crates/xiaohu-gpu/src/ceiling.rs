@@ -116,7 +116,7 @@ fn raise_this_thread() -> Option<i32> {
     (had < NORMAL && set_priority(NORMAL)).then_some(had)
 }
 
-fn priority() -> i32 {
+pub(crate) fn priority() -> i32 {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
     // SAFETY: a plain question about the calling thread. The answer for an
     // error is a large positive number, which is not below normal.

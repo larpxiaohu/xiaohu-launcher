@@ -152,6 +152,24 @@ fn windows_leaves_mb(mb: u64) -> u64 {
     mb * 84 / 100
 }
 
+/// The advice for graphics without memory of their own beside the `mb` set aside for them.
+fn built_in_advice(mb: u64) -> String {
+    format!(
+        "{mb} MB of graphics memory of its own: integrated graphics take the rest from the PC's \
+         memory. Use 1280x720 output (XIAOHU_RESOLUTION=1280x720), Series S, ray tracing off and \
+         frame generation off."
+    )
+}
+
+/// [`vram_tier_advice`], or a Steam Deck's (`deck`): what its firmware or driver calls the
+/// graphics' own memory says nothing of the class of card it is.
+fn memory_advice(deck: bool, vram_mb: Option<u64>, card6_profile: bool) -> Option<String> {
+    if deck {
+        return vram_mb.map(built_in_advice);
+    }
+    vram_tier_advice(vram_mb, card6_profile)
+}
+
 /// Actionable VRAM advice for 4 GB (`< 5,000 MB`), 6 GB (`< 7,000 MB`) and 8 GB (`7,000..8,704 MB`) cards.
 /// Returns `None` for 10 GB+ / 12 GB+ or unknown VRAM.
 pub fn vram_tier_advice(vram_mb: Option<u64>, card6_profile: bool) -> Option<String> {
@@ -168,11 +186,7 @@ pub fn vram_tier_advice(vram_mb: Option<u64>, card6_profile: bool) -> Option<Str
             ));
         }
         if mb < VRAM_OWN_BELOW_MB {
-            return Some(format!(
-                "{mb} MB of graphics memory of its own: integrated graphics take the rest from the PC's \
-                 memory. Use 1280x720 output (XIAOHU_RESOLUTION=1280x720), Series S, ray tracing off and \
-                 frame generation off."
-            ));
+            return Some(built_in_advice(mb));
         }
         let leaves = windows_leaves_mb(mb);
         if mb < VRAM_4GB_BELOW_MB {
@@ -416,7 +430,7 @@ pub fn check(
     }
 
     // 4. 6 GB / 8 GB VRAM guidance (advice only; never changes settings unless opted in)
-    if let Some(advice) = vram_tier_advice(vram_mb, card6_on) {
+    if let Some(advice) = memory_advice(xiaohu_gpu::dxgi::selected_is_steam_deck(), vram_mb, card6_on) {
         tracing::info!("advisor: {advice}");
         eprintln!("[Xiaohu advisor] {advice}");
     }
@@ -1060,6 +1074,18 @@ mod tests {
         let cmd6_ex = heap_fix_for_vram(Some(own), &existing, Some(6_144)).join("\n");
         assert!(cmd6_ex.contains("--mb 1024 --allow-existing-profile"), "{cmd6_ex}");
         assert!(cmd6_ex.contains("Fix-NVIDIA-ShaderHeap.cmd -MB 1024 -AllowExistingProfile"), "{cmd6_ex}");
+    }
+
+    #[test]
+    fn a_steam_deck_is_not_called_a_card_of_four_gigabytes() {
+        for mb in [1_024, 4_096, 10_900] {
+            let said = memory_advice(true, Some(mb), false).expect("advice");
+            assert!(said.contains("integrated graphics") && !said.contains("4 GB VRAM"), "{said}");
+        }
+        assert_eq!(memory_advice(true, None, false), None);
+        for mb in [Some(4_096), Some(12_010), None] {
+            assert_eq!(memory_advice(false, mb, false), vram_tier_advice(mb, false));
+        }
     }
 
     #[test]

@@ -162,6 +162,10 @@ pub(crate) fn budget_at<'a>(roots: impl Iterator<Item = &'a [u32]>) -> Option<(u
     found
 }
 
+/// Frames a list may be translated behind the newest one; a count further back
+/// has started anew.
+const LATE_MOST: u64 = 4;
+
 /// The length of a frame, smoothed.
 #[derive(Debug)]
 struct Pace {
@@ -181,6 +185,10 @@ impl Pace {
     fn budget(&mut self, frame: u64, now_us: u64, hz: u32) -> u32 {
         match self.last {
             Some((last, _)) if last == frame => {}
+            // A list translated later than it was recorded: its frame has been
+            // measured. (`XIAOHU_THIN_LISTS`; otherwise the count never goes
+            // back.)
+            Some((last, _)) if frame < last && last - frame <= LATE_MOST => {}
             Some((last, at)) if frame > last => {
                 let took = now_us.saturating_sub(at) / (frame - last);
                 self.last = Some((frame, now_us));
@@ -296,6 +304,19 @@ mod tests {
         }
         let first = pace.budget(100, 2_000_000, 30);
         assert_eq!(pace.budget(100, 2_015_000, 30), first);
+    }
+
+    #[test]
+    fn a_list_of_the_frame_before_changes_nothing() {
+        let mut pace = Pace::new();
+        for i in 0..100 {
+            pace.budget(i, i * 20_000, 30);
+        }
+        let now = pace.budget(100, 2_000_000, 30);
+        assert!(now < BUDGET);
+        assert_eq!(pace.budget(99, 2_001_000, 30), now);
+        assert_eq!(pace.budget(100, 2_002_000, 30), now);
+        assert_eq!(pace.budget(101, 2_020_000, 30), now, "the next frame is measured from the newest");
     }
 
     #[test]

@@ -11,6 +11,9 @@
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size.
 //
 // MVFG_FINE is a second form of passes 0, 2, 3 and 6 (XIAOHU_MVFG_FINE); without it the code is what it was.
+//
+// With XIAOHU_MVFG_FEWER_PASSES pass 8 stands for three of pass 4, and pass 9 for all of pass 5 and for 6 (in either
+// form): the resolve looks a hole's motion up in the levels itself. The picture is the same. (7 is not in this file.)
 
 cbuffer Constants : register(b0)
 {
@@ -20,7 +23,7 @@ cbuffer Constants : register(b0)
     float2 vscale;  // B's motion vectors to render pixels
     float2 vscaleA; // A's motion vectors in B's render-pixel grid
     float t;        // this generated frame's time, 0 (A) to 1 (B)
-    uint level;     // passes 4 and 5: the finer level of the two
+    uint level;     // passes 4 and 5: the finer level of the two; 8: the level it reads
     uint flags;
     float nearp;    // the near and far plane distances
     float farp;
@@ -265,7 +268,71 @@ void splat(float2 pos, uint key, float4 v)
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
-#elif PASS == 6 // ---------------- resolve: the generated frame at time t ----------------
+#elif PASS == 8 // ---------------- pyramid down, three levels in one dispatch ----------------
+// A thread to each cell of level + 3: it reads the 8x8 texels of `level` under it and writes the 16, 4 and 1 cells above
+// them, each chosen from its children as pass 4 chooses it, in the same order. No two threads share a cell. What a level
+// is given is carried on as it was read (level 0 stores no more digits than the others), so nothing is read again.
+void take(float4 v, inout float4 best, inout float bd)
+{
+    if (v.w > 0.5 && v.z < bd)
+    {
+        bd = v.z;
+        best = v;
+    }
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 s0 = level_of(level), s1 = level_of(level + 1u), s2 = level_of(level + 2u), s3 = level_of(level + 3u);
+    if (any(id.xy >= s3))
+        return;
+    float4 best3 = float4(0.0, 0.0, 0.0, 0.0);
+    float bd3 = 1e30;
+    for (uint a = 0u; a < 4u; ++a)
+    {
+        const uint2 c2 = id.xy * 2u + uint2(a & 1u, a >> 1);
+        if (any(c2 >= s2))
+            continue;
+        float4 best2 = float4(0.0, 0.0, 0.0, 0.0);
+        float bd2 = 1e30;
+        for (uint b = 0u; b < 4u; ++b)
+        {
+            const uint2 c1 = c2 * 2u + uint2(b & 1u, b >> 1);
+            if (any(c1 >= s1))
+                continue;
+            float4 best1 = float4(0.0, 0.0, 0.0, 0.0);
+            float bd1 = 1e30;
+            for (uint j = 0u; j < 4u; ++j)
+            {
+                const uint2 c0 = c1 * 2u + uint2(j & 1u, j >> 1);
+                if (all(c0 < s0))
+                    take(lvl[level][c0], best1, bd1);
+            }
+            lvl[level + 1u][c1] = best1;
+            take(best1, best2, bd2);
+        }
+        lvl[level + 2u][c2] = best2;
+        take(best2, best3, bd3);
+    }
+    lvl[level + 3u][id.xy] = best3;
+}
+#elif PASS == 6 || PASS == 9 // ---------------- resolve: the generated frame at time t ----------------
+// The motion at texel q of the render size, a hole's from the pyramid: what pass 5 has carried down to level 0, or in
+// pass 9 the finest level above that has any, which is the same. w is 0 where no level has.
+float4 motion_at(int2 q)
+{
+    float4 v = lvl[0][q];
+#if PASS == 9
+    [branch] if (v.w < 0.5)
+    {
+        [unroll] for (uint l = 1u; l <= 6u; ++l)
+        {
+            [branch] if (v.w < 0.5)
+                v = lvl[l][uint2(q) >> l];
+        }
+    }
+#endif
+    return v;
+}
 // Colors are worked on in "8-bit units", 0..255 of a display encoding (as stored for the title's 8-bit pictures, PQ
 // for a linear HDR one), so every threshold means what it meant on the PS5.
 float3 pq_encode(float3 lin)
@@ -324,7 +391,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float2 sc = float2(osz) / float2(rsz);
     const float2 scA = float2(osz) / float2(rszA);
     const int2 r = clamp(int2(float2(p) / sc), int2(0, 0), int2(rsz) - 1);
-    float4 v = lvl[0][r];
+    float4 v = motion_at(r);
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
     if (v.w < 0.5)
@@ -660,7 +727,7 @@ float differ(float2 c, float2 m, float2 sc)
     const float2 sc = lim / float2(rsz), scA = lim / float2(rszA);
     const float2 pr = c / sc; // the pixel's centre: its corner is in another texel along many edges at 0.58
     const int2 r = clamp(int2(pr), int2(0, 0), int2(rsz) - 1);
-    float4 v = lvl[0][r];
+    float4 v = motion_at(r);
     if (v.w < 0.5)
         v = float4(mB(texelB(pr)), rzB(texelB(pr)), 1.0);
     const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
@@ -764,7 +831,7 @@ float differ(float2 c, float2 m, float2 sc)
             else if (k == 1)
                 n = float4(mA(qa), rzA(qa), 1.0);
             else
-                n = lvl[0][clamp(r + AROUND[k - 2], int2(0, 0), int2(rsz) - 1)];
+                n = motion_at(clamp(r + AROUND[k - 2], int2(0, 0), int2(rsz) - 1));
             if (n.w > 0.5 && length(n.xy - had) * sc.x > 0.5)
             {
                 const float d = differ(c, n.xy, sc);

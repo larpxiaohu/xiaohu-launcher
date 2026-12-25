@@ -98,6 +98,14 @@ pub(crate) fn try_add_ref(this: This) -> bool {
     .is_ok()
 }
 
+/// Gives back a reference that is not the last. `false`: it is, and it is
+/// kept.
+pub(crate) fn release_unless_last(this: This) -> bool {
+    // SAFETY: the caller holds the reference it gives back.
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 1).then(|| n - 1)).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

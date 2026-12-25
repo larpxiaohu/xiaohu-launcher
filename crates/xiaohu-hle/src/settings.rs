@@ -124,13 +124,14 @@ pub(super) struct ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 10] = [
+pub(super) const SWITCH_ROWS: [&str; 11] = [
     "steady_shadows",
     "reflection_rays",
     "room_light",
     "even_frames",
     "fg_by_load",
     "adaptive_frame",
+    "skip_hidden",
     "steady_fps",
     "fast_detail",
     "road_ahead",
@@ -290,6 +291,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. Does nothing without frame generation. Changes at once.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::ADAPTIVE_FRAME as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "skip_hidden",
+        victory_var: "XIAOHU_SKIP_HIDDEN",
+        xiaohu_var: Some("VICTORY_SKIP_HIDDEN"),
+        label_key: "setting.skip_hidden.label",
+        label_fallback: "Skip what you can't see (experimental)",
+        about_key: "setting.skip_hidden.about",
+        about_fallback: "Leaves out pieces of the scene that are hidden behind others, before the graphics card draws them. Cutscenes, menus and photo mode run as always. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::SKIP_HIDDEN as usize,
         live: true,
         is_toggle: true,
     },
@@ -1241,10 +1255,10 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
 
 /// Whether the row's value is handed on at the start. "Even frames" that nobody has chosen is not: its default is
 /// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator. Nor are the
-/// three whose switches know their default themselves: a value the row does not understand is left to them. The light
+/// four whose switches know their default themselves: a value the row does not understand is left to them. The light
 /// bar's is one as well: a colour typed as `RRGGBB` is none of the row's.
 fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
-    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "adaptive_frame" | "fast_detail" | "ds_light") && source == Source::Default)
+    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "adaptive_frame" | "skip_hidden" | "fast_detail" | "ds_light") && source == Source::Default)
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -1270,6 +1284,7 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
         "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
         "adaptive_frame" => xiaohu_gpu::brain::ask(idx != 0),
+        "skip_hidden" => xiaohu_gpu::brain::ask_skip_hidden(idx != 0),
         "fast_detail" => crate::fast_detail::ask(idx != 0),
         "ds_light" => crate::modules::gameinput::ask_light(def.choices[idx].0),
         row => {
@@ -2095,11 +2110,13 @@ fn upscaler_scale_alias(text: &str) -> &str {
 }
 
 /// The choice of `s` whose text is `value` (any case) or whose number it
-/// is; `Some(None)` for `default`, `None` if it is neither.
+/// is; `Some(None)` for `default`, `None` if it is neither. A value the option
+/// no longer offers gives the choice that stands for it.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    let value = xiaohu_game::settings::retired_value(s.key, value).unwrap_or(value);
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
         output_size_alias(value)
     } else if s.target == Target::UpscalerScale {
@@ -2982,6 +2999,31 @@ fn unknown_key_warning(path: &Path, line: usize, key: &str) -> String {
     }
 }
 
+/// The line that says that `value`, found at `place`, is read as another choice
+/// of `key` (`xiaohu_game::settings::RETIRED_VALUES`); none for any other value.
+fn retired_line(place: &str, key: &str, value: &str) -> Option<String> {
+    let new = xiaohu_game::settings::retired_value(key, value.trim())?;
+    Some(format!("settings: {place}: {key} no longer has `{value}` (its picture was broken), read as `{new}`"))
+}
+
+/// [`retired_line`] of the option `key` in `victory-settings.txt` and of its
+/// variable `name`. The start copies that file's lines into the environment:
+/// such a value is the file's, and told once.
+fn saved_retired_lines(
+    key: &str,
+    name: &str,
+    file: Option<&str>,
+    env: Option<(&str, xiaohu_core::config::EnvSource)>,
+) -> Vec<String> {
+    let env = env
+        .filter(|(_, from)| file.is_none() || *from != xiaohu_core::config::EnvSource::SettingsFile)
+        .map(|(value, _)| value);
+    [("victory-settings.txt", file), (name, env)]
+        .into_iter()
+        .filter_map(|(place, value)| retired_line(place, key, value?))
+        .collect()
+}
+
 pub fn load(path: PathBuf) {
     let (text, can_replace) = match read_text(&path) {
         Ok(text) => (text, true),
@@ -3021,6 +3063,11 @@ pub fn load(path: PathBuf) {
                 path.display(),
                 i + 1
             );
+        }
+    }
+    for (line, key, value) in file::retired_values(&text) {
+        if let Some(told) = retired_line(&format!("{} line {line}", path.display()), key, value) {
+            tracing::info!("{told}");
         }
     }
     let file = if can_replace {
@@ -3210,6 +3257,11 @@ pub fn load(path: PathBuf) {
         // either the launcher or the F1 menu stay in sync at every start.
         let vkey = victory_key_for_opt(o.def.key);
         if o.def.env.is_none() {
+            let in_env = std::env::var(&vkey).ok();
+            let in_env = in_env.as_deref().map(|val| (val, xiaohu_core::config::env_source(&vkey)));
+            for told in saved_retired_lines(o.def.key, &vkey, victory_last(&vkey), in_env) {
+                tracing::info!("{told}");
+            }
             if let Some(val) = victory_last(&vkey) {
                 if val.trim().is_empty() {
                     o.wanted = None;
@@ -7375,12 +7427,55 @@ mod tests {
             assert_eq!(reflection_rays_raise(KEY, value(low), false), Some(value("high")), "{low}");
             assert_eq!(reflection_rays_raise(KEY, value(low), true), None, "{low}: the performance preset");
         }
-        for enough in ["high", "ultra"] {
-            assert_eq!(reflection_rays_raise(KEY, value(enough), false), None, "{enough}");
+        // 3 is ultra: no choice of ours, but the title's own table has it.
+        for enough in [value("high"), 3.0] {
+            assert_eq!(reflection_rays_raise(KEY, enough, false), None, "{enough}");
         }
         for other in SETTINGS.iter().filter(|s| s.key != KEY) {
             assert_eq!(reflection_rays_raise(other.key, 0.0, false), None, "{}", other.key);
         }
+    }
+
+    #[test]
+    fn a_saved_ultra_is_told_once_for_each_place_that_holds_it() {
+        use super::{saved_retired_lines, victory_key_for_opt};
+        use xiaohu_core::config::EnvSource::{EnvOrLauncher, SettingsFile};
+        const KEY: &str = "global_illumination_quality";
+        let name = victory_key_for_opt(KEY);
+        assert_eq!(name, "XIAOHU_SETTING_GLOBAL_ILLUMINATION_QUALITY");
+        let places = |file: Option<&str>, env| -> Vec<bool> {
+            saved_retired_lines(KEY, &name, file, env)
+                .iter()
+                .map(|line| {
+                    assert!(line.contains("read as `high`"), "{line}");
+                    line.starts_with("settings: victory-settings.txt:")
+                })
+                .collect()
+        };
+        // The file's line, copied into the environment at the start.
+        assert_eq!(places(Some("ultra"), Some(("ultra", SettingsFile))), [true]);
+        assert_eq!(places(Some("ultra"), Some(("ultra", EnvOrLauncher))), [true, false]);
+        assert_eq!(places(Some("medium"), Some(("3", EnvOrLauncher))), [false]);
+        assert_eq!(places(None, Some(("ultra", EnvOrLauncher))), [false]);
+        for (file, env) in [(None, None), (Some("high"), Some(("high", SettingsFile))), (Some(""), None)] {
+            assert_eq!(places(file, env), Vec::<bool>::new());
+        }
+    }
+
+    // The launcher and the environment hand `XIAOHU_SETTING_...` values to `parse` as they were saved.
+    #[test]
+    fn a_saved_ultra_global_illumination_is_read_as_high() {
+        let find = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the setting exists");
+        let text = |key: &str, value: &str| {
+            let s = find(key);
+            parse(s, value).flatten().map(|i| s.choices[i].text)
+        };
+        for old in ["ultra", "ULTRA", "3", "high", "2"] {
+            assert_eq!(text("global_illumination_quality", old), Some("high"), "{old}");
+        }
+        assert_eq!(text("global_illumination_quality", "medium"), Some("medium"));
+        assert_eq!(parse(find("global_illumination_quality"), "default"), Some(None));
+        assert_eq!(text("reflection_quality", "ultra"), Some("ultra"));
     }
 
     // The strength the layer uses where none is set is one the menu offers,
@@ -9129,7 +9224,7 @@ mod hdr_settings_tests {
         for source in [super::Source::SettingsIni, super::Source::VictorySettings, super::Source::EnvOrLauncher] {
             assert!(super::applied_at_start(even, source), "{source:?}");
         }
-        for key in ["fg_by_load", "adaptive_frame", "fast_detail"] {
+        for key in ["fg_by_load", "adaptive_frame", "skip_hidden", "fast_detail"] {
             assert!(!super::applied_at_start(row(key), super::Source::Default), "{key}");
             assert!(super::applied_at_start(row(key), super::Source::VictorySettings), "{key}");
         }

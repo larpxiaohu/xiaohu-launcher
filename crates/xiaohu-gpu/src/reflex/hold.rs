@@ -42,6 +42,14 @@
 //! pictures are generated (a loading screen), while the window cannot be seen,
 //! with a frame rate limit that binds, with V-Sync once the shown pictures reach
 //! what the screen follows, and where the driver sleeps by itself.
+//!
+//! After a card that stood the hold keeps a floor under the queue
+//! ([`Hold::floor`]), and there are two rules for it (`XIAOHU_HOLD_RULE`,
+//! [`Rule`]). By the old one a frame in which the title was late nails the queue
+//! to what it held at that moment, which behind a long frame is just what the
+//! hold came to drain, and it then sinks by 6 us a frame: in heavy scenes the
+//! floor steers for half a minute and the goal does not. By the new one it
+//! starts from the goal.
 
 use std::sync::atomic::Ordering::AcqRel;
 use std::time::Duration;
@@ -117,6 +125,70 @@ fn read() -> u32 {
         }
         Err(set) => set,
     }
+}
+
+/// How the floor is found, and what else goes with it (`XIAOHU_HOLD_RULE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    /// From the lead of the moment in which the card stood. What stands teaches
+    /// the target too ([`Hold::learn_need`]).
+    Old = 1,
+    /// From the goal, or the floor there is ([`Hold::raise`]). The target goes
+    /// by the title's usual pause alone.
+    New = 2,
+}
+
+/// 0: the environment has not been read yet.
+static RULE: AtomicU32 = AtomicU32::new(0);
+
+fn parse_rule(text: &str) -> Option<Rule> {
+    let text = xiaohu_core::switch::unquoted(text);
+    [("old", Rule::Old), ("new", Rule::New)]
+        .into_iter()
+        .find_map(|(word, rule)| text.eq_ignore_ascii_case(word).then_some(rule))
+}
+
+fn rule() -> Rule {
+    #[cfg(test)]
+    if let Some(rule) = tests::RULE_HERE.get() {
+        return rule;
+    }
+    match RULE.load(Relaxed) {
+        0 => read_rule(),
+        rule if rule == Rule::New as u32 => Rule::New,
+        _ => Rule::Old,
+    }
+}
+
+#[cold]
+fn read_rule() -> Rule {
+    let asked = env_var("VICTORY_HOLD_RULE", "XIAOHU_HOLD_RULE");
+    let rule = asked.as_deref().map_or(Rule::New, |text| {
+        parse_rule(text).unwrap_or_else(|| {
+            tracing::warn!("XIAOHU_HOLD_RULE: {text:?} is neither old nor new; new");
+            Rule::New
+        })
+    });
+    // (Whoever set it meanwhile is right.)
+    match RULE.compare_exchange(0, rule as u32, Relaxed, Relaxed) {
+        Err(set) if set == Rule::New as u32 => Rule::New,
+        Err(_) => Rule::Old,
+        Ok(_) => rule,
+    }
+}
+
+/// Changes the rule while the game runs; false for a word that is none. The hold
+/// then begins from nothing, as with [`ask`]: what one rule learned must not
+/// steer by the other. Asked for the rule there is, it goes on as it was.
+pub fn ask_rule(text: &str) -> bool {
+    let Some(asked) = parse_rule(text) else {
+        return false;
+    };
+    if rule() != asked {
+        RULE.store(asked as u32, Relaxed);
+        anew();
+    }
+    true
 }
 
 /// Changes the switch while the game runs, by the words the environment takes.
@@ -228,6 +300,16 @@ const SETTLED: u32 = 600;
 const QUIET: u32 = 120;
 const QUIET_EVERY: u32 = 40;
 const LEAST_DOWN_US: u64 = 250;
+/// By the new rule it goes down by this in every frame in which the card did not
+/// stand: a little faster, and at once.
+const DOWN_US: u64 = 8;
+/// By the new rule a stand by itself moves the floor by a quarter of it, and by
+/// no more than this; one with another in the 16 frames before it by all of it,
+/// and by no more than that, with a minimum for consecutive stands below.
+/// (A late frame says little of the next: at most 12 % of the lateness
+/// could be foreseen from the last ones.)
+const ALONE_MOST_US: u64 = 1_500;
+const AGAIN_MOST_US: u64 = 4_000;
 const FRAMES: usize = 16;
 const INTERVALS: usize = 16;
 const LAST: usize = 16;
@@ -321,6 +403,7 @@ enum Step {
 /// The decision, by times in microseconds and nothing else.
 #[derive(Debug)]
 struct Hold {
+    rule: Rule,
     /// The target is exactly what was asked for, not at least that.
     given: bool,
     /// The target asked for ([`asked_us`]).
@@ -402,6 +485,7 @@ fn follow(have: u64, new: u64) -> u64 {
 impl Hold {
     fn new(mode: u32) -> Self {
         Self {
+            rule: rule(),
             given: !matches!(mode, OFF | AUTO),
             asked_us: 0,
             pacer_us: 0,
@@ -464,7 +548,9 @@ impl Hold {
             (self.period.saturating_sub(self.span) + SLACK_US).min(self.period)
         };
         // (Never so much that nothing is left to hold back.)
-        let need = if self.need == 0 {
+        // (By the new rule not at all: it is learned from frames in which the
+        // title was late, and not from its usual pause, which `quiet` has.)
+        let need = if self.need == 0 || self.rule == Rule::New {
             0
         } else {
             (self.need + SLACK_US).min(self.period * 3 / 4)
@@ -487,6 +573,11 @@ impl Hold {
         } else {
             self.least + self.way.min(self.least_way)
         }
+    }
+
+    /// The queue the floor keeps, to be read beside the goal; 0: there is none.
+    fn floor_us(&self) -> u64 {
+        self.floor().saturating_sub(self.way)
     }
 
     /// No hold, and nothing kept of what was learned with it: what comes behind a
@@ -658,12 +749,18 @@ impl Hold {
         frame.sent = now;
         let (ticked, held) = (frame.ticked, frame.held);
         self.learn_need(number, stood);
+        let before = self.stood & 0xFFFF;
         self.stood = (self.stood << 1) | u32::from(stood >= STOOD_US);
         if stood < STOOD_US {
             self.since_stood += 1;
             if self.since_stood >= QUIET {
                 self.since_stood -= QUIET_EVERY;
-                self.least = self.least.saturating_sub(LEAST_DOWN_US);
+                if self.rule == Rule::Old {
+                    self.least = self.least.saturating_sub(LEAST_DOWN_US);
+                }
+            }
+            if self.rule == Rule::New {
+                self.least = self.least.saturating_sub(DOWN_US);
             }
             return;
         }
@@ -672,17 +769,48 @@ impl Hold {
             return;
         }
         if held >= 300 && ticked >= self.changed {
-            // So much earlier the tick had to be, and no more.
-            let more = stood.clamp(500, 4_000);
-            self.lead += more;
-            self.least = self.lead.saturating_sub(self.way);
-            self.least_way = self.way;
+            match self.rule {
+                Rule::Old => {
+                    // So much earlier the tick had to be, and no more.
+                    let more = stood.clamp(500, 4_000);
+                    self.lead += more;
+                    self.least = self.lead.saturating_sub(self.way);
+                    self.least_way = self.way;
+                }
+                Rule::New => self.raise(stood, before),
+            }
             self.changed = now;
         }
-        if (self.stood & 0b11 == 0b11 && stood >= 2_000) || (self.stood & 0xFFFF).count_ones() >= 8
-        {
+        // In a row: two, or three by the new rule, which has more of the short ones.
+        let row = match self.rule {
+            Rule::Old => 0b11,
+            Rule::New => 0b111,
+        };
+        if (self.stood & row == row && stood >= 2_000) || (self.stood & 0xFFFF).count_ones() >= 8 {
             self.let_go(Why::Processor, now);
         }
+    }
+
+    /// The new rule's answer to a card that stood for `stood` in a frame that was
+    /// held; `before`: a bit for each of the previous 16 frames, newest first.
+    ///
+    /// The floor goes up from the goal or from where it is, never from the lead of
+    /// the moment: that can still be on its way down from a full queue. The lead
+    /// goes up at once by as much, but not beyond the floor.
+    fn raise(&mut self, stood: u64, before: u32) {
+        let up = if before == 0 {
+            (stood / 4).min(ALONE_MOST_US)
+        } else if before & 1 != 0 && self.least != 0 && self.way < self.least_way {
+            // The card stood again as the tick-to-send time fell, taking
+            // the floor with it. Cover one more step down and leave the
+            // usual slack, or eight short stands can end the hold.
+            stood.clamp(SLEW_US + SLACK_US, AGAIN_MOST_US)
+        } else {
+            stood.min(AGAIN_MOST_US)
+        };
+        self.least = self.goal().max(self.floor_us()) + up;
+        self.least_way = self.way;
+        self.lead = self.lead.max((self.lead + up).min(self.way + self.least));
     }
 
     /// The card is done with frame `number`.
@@ -1271,7 +1399,7 @@ fn text(hold: &Hold, window: &Window) -> Option<String> {
          hold {:.1} or more; the card stood {:.2} ms a frame; frame {:.1} ms, tick to sent {:.1} ms; let \
          go {let_go} times (processor {processor}, long frame {long}, nothing generated {none}, \
          window hidden {hidden}, driver {driver}, limit {limit}, not asked for {not_asked}), not \
-         waited for a late card {} times",
+         waited for a late card {} times; floor {:.1} ms, now steered by {}, rule {}",
         mean(window.held_us, window.ticks),
         ms(window.held_most),
         window.held,
@@ -1285,12 +1413,31 @@ fn text(hold: &Hold, window: &Window) -> Option<String> {
         ms(hold.period),
         ms(hold.way),
         window.late,
+        ms(hold.floor_us()),
+        // (The queue is kept at the larger of the two.)
+        match (hold.lead, hold.floor_us() > hold.goal()) {
+            (0, _) => "nothing",
+            (_, true) => "the floor",
+            (_, false) => "the goal",
+        },
+        match hold.rule {
+            Rule::Old => "old",
+            Rule::New => "new",
+        },
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    mod new_rule;
+
+    thread_local! {
+        /// The rule for the holds this thread's test makes; none: what the switch says.
+        pub(super) static RULE_HERE: Cell<Option<Rule>> = const { Cell::new(Some(Rule::Old)) };
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum What {
@@ -1344,6 +1491,8 @@ mod tests {
         ahead: u64,
         /// A waiting tick is woken when the card is done with a frame ([`news`]).
         wakes: bool,
+        /// Also deliver the wake from `sent` as soon as the card stood.
+        wake_on_stand: bool,
         /// The title sends two fifths of a frame, then nothing until 5 ms before
         /// its end.
         pauses: bool,
@@ -1367,6 +1516,7 @@ mod tests {
             Self {
                 ahead: 20_000,
                 wakes: true,
+                wake_on_stand: false,
                 pauses: false,
                 asked: None,
                 mode,
@@ -1407,7 +1557,9 @@ mod tests {
             while let Step::Until(at) = self.hold.step(now, self.number, arrived) {
                 assert!(at > now, "a wait that ends in the past");
                 let done = self.to_come.iter().filter_map(|&(done, _, what)| {
-                    (matches!(what, What::Landed) && now < done).then_some(done)
+                    let wake = matches!(what, What::Landed)
+                        || (self.wake_on_stand && matches!(what, What::Sent(us) if us >= STOOD_US));
+                    (wake && now < done).then_some(done)
                 });
                 let news = done.min().filter(|_| self.wakes);
                 now = news.map_or(at, |news| news.min(at));
@@ -2137,6 +2289,24 @@ mod tests {
             assert!(screen_binds(164.0, 2, 0, held), "frames not known yet");
         }
         assert!(screen_binds(164.0, 3, 19_900, false) && !screen_binds(164.0, 3, 19_900, true));
+    }
+
+    #[test]
+    fn a_real_frame_limit_and_a_screen_limit_count_different_frames() {
+        for held in [false, true] {
+            for fps in [30, 45, 60, 120] {
+                let period = 1_000_000 / fps;
+                assert_eq!(cap_binds(Some(16_667), period, held), fps >= 60);
+                for pictures in [2, 3, 4] {
+                    let shown = fps * u64::from(pictures);
+                    assert_eq!(screen_binds(120.0, pictures, period, held), shown >= 120);
+                    assert_eq!(screen_binds(165.0, pictures, period, held), shown >= 165);
+                }
+            }
+        }
+        // At 135 pictures/s on 144 Hz the hold may continue but cannot start.
+        assert!(screen_binds(144.0, 3, 22_222, false));
+        assert!(!screen_binds(144.0, 3, 22_222, true));
     }
 
     #[test]

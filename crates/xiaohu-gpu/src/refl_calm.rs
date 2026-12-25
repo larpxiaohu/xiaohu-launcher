@@ -697,8 +697,9 @@ struct History {
     textures: Arc<Textures>,
     /// The one of the two the last pass wrote.
     written: usize,
-    /// The frame of the last pass.
+    /// The frame of the last pass, and when it was (`crate::host::coarse_ms`).
     frame: u64,
+    used_ms: u64,
     /// The host texture of the title's image that holds ours (0: none).
     ours_in: usize,
     /// The mode it was written in: another reads it otherwise.
@@ -708,30 +709,38 @@ struct History {
 static HISTORIES: Mutex<[Option<History>; 2]> = Mutex::new([const { None }; 2]);
 
 /// Frames without a pass after which stale reflection histories are retired
-/// ([`reclaim_idle`]): ~4 s at 60 fps, matching `stabilise::IDLE_FRAMES`.
+/// ([`reclaim_idle`]): ~4 s at 60 fps, matching `stabilise::IDLE_FRAMES`. A
+/// loading screen begins as many in 0.2 s, so the clock is asked as well
+/// (`crate::over_loads`).
 const IDLE_FRAMES: u64 = 240;
 
 /// Whether a history held in `HISTORIES` can be retired as idle: no pass has
-/// touched it for more than [`IDLE_FRAMES`] and its `ours_in` is no longer live
-/// for [`restore`].
-fn should_reclaim_idle(last_frame: u64, ours_in: usize, now: u64) -> bool {
+/// touched it for more than [`IDLE_FRAMES`], nor for `rest_ms` (`idle_ms`: how
+/// long none has), and its `ours_in` is no longer live for [`restore`].
+fn should_reclaim_idle(last_frame: u64, ours_in: usize, now: u64, idle_ms: u64, rest_ms: u64) -> bool {
     last_frame != u64::MAX
         && now.saturating_sub(last_frame) > IDLE_FRAMES
+        && idle_ms >= rest_ms
         && (ours_in == 0 || !follows(last_frame, now))
 }
 
 /// Releases stale reflection histories (43–225 MiB at typical render sizes)
-/// once no pass has run for [`IDLE_FRAMES`] (menus, cutscenes, reloads).
+/// once no pass has run for [`IDLE_FRAMES`] and `crate::over_loads`'s rest
+/// (menus, cutscenes; not a reload with room on the card).
 /// Lists still in flight hold their `Arc<Textures>` via `list.hold`, and
 /// resources are retired outside `HISTORIES` via `host::retire_references`.
 pub(crate) fn reclaim_idle() {
     let now = crate::frame::current();
+    let now_ms = crate::host::coarse_ms();
+    // (Switched off: nothing takes them again soon.)
+    let rest_ms = if mode() == 0 { 0 } else { crate::over_loads::rest_ms() };
     let Ok(mut histories) = HISTORIES.try_lock() else { return };
     let mut retired = Vec::new();
     for slot in histories.iter_mut() {
-        if slot.as_ref().is_some_and(|h| should_reclaim_idle(h.frame, h.ours_in, now))
-            && let Some(h) = slot.take()
-        {
+        let idle = slot.as_ref().is_some_and(|h| {
+            should_reclaim_idle(h.frame, h.ours_in, now, now_ms.saturating_sub(h.used_ms), rest_ms)
+        });
+        if idle && let Some(h) = slot.take() {
             retired.push(h.textures);
         }
     }
@@ -786,7 +795,7 @@ fn turn(
             .ok()?;
         failed.made();
         tracing::info!(?target, width = size[0], height = size[1], "calmer reflections: history made");
-        *slot = Some(History { textures: Arc::new(textures), written: 0, frame: u64::MAX, ours_in: 0, mode });
+        *slot = Some(History { textures: Arc::new(textures), written: 0, frame: u64::MAX, used_ms: 0, ours_in: 0, mode });
     }
     let h = slot.as_mut()?;
     let read = h.written;
@@ -794,6 +803,7 @@ fn turn(
     h.mode = mode;
     h.written = 1 - read;
     h.frame = frame;
+    h.used_ms = crate::host::coarse_ms();
     h.ours_in = image;
     Some((Arc::clone(&h.textures), read, follows))
 }
@@ -1175,11 +1185,21 @@ mod tests {
 
     #[test]
     fn reclaim_idle_only_retires_stale_histories() {
-        assert!(!should_reclaim_idle(u64::MAX, 0, 1000), "unwritten");
-        assert!(!should_reclaim_idle(100, 0, 100 + IDLE_FRAMES), "at boundary");
-        assert!(should_reclaim_idle(100, 0, 100 + IDLE_FRAMES + 1), "past idle window");
-        assert!(!should_reclaim_idle(100, 0x1234, 101), "active ours_in must stay for restore");
-        assert!(should_reclaim_idle(100, 0x1234, 100 + IDLE_FRAMES + 1), "stale ours_in no longer follows");
+        // By frames alone (`rest_ms` 0): switched off, or the card is short.
+        assert!(!should_reclaim_idle(u64::MAX, 0, 1000, 9999, 0), "unwritten");
+        assert!(!should_reclaim_idle(100, 0, 100 + IDLE_FRAMES, 9999, 0), "at boundary");
+        assert!(should_reclaim_idle(100, 0, 100 + IDLE_FRAMES + 1, 0, 0), "past idle window");
+        assert!(!should_reclaim_idle(100, 0x1234, 101, 9999, 0), "active ours_in must stay for restore");
+        assert!(should_reclaim_idle(100, 0x1234, 100 + IDLE_FRAMES + 1, 0, 0), "stale ours_in no longer follows");
+    }
+
+    #[test]
+    fn a_loading_screens_frames_do_not_retire_the_histories() {
+        // 2.1 s at 1,400 frames a second, and a minute in a map at 60.
+        assert!(!should_reclaim_idle(100, 0, 100 + 2_940, 2_100, 30_000));
+        assert!(should_reclaim_idle(100, 0, 100 + 3_600, 60_000, 30_000));
+        // Seconds a frame: not by the clock alone.
+        assert!(!should_reclaim_idle(100, 0, 110, 60_000, 30_000));
     }
 
     #[test]
@@ -1188,8 +1208,11 @@ mod tests {
         let quick = [s!("calm"), s!("strong"), s!("keep"), s!("back")];
         for (set, entries) in [(Set::Plain, &plain[..]), (Set::Quick, &quick[..])] {
             for entry in entries {
-                let code = crate::host::compile(&set.source(SHADER), *entry, s!("cs_5_1"));
+                let source = set.source(SHADER);
+                let code = crate::host::compile(&source, *entry, s!("cs_5_1"));
                 assert!(code.is_ok(), "{set:?}: {:?}", code.err());
+                // What is made of the text where the compiler leaves the root signature out.
+                crate::root_sig_fallback::assert_as_compiled(&code.unwrap(), set.root_text(&source));
             }
         }
     }

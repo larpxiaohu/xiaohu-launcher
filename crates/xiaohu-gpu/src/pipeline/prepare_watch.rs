@@ -75,6 +75,18 @@ fn has_room() -> bool {
     host_memory_status().is_none_or(|(_, phys, commit)| phys.min(commit) >= ROOM)
 }
 
+/// `XIAOHU_PREPARE_FREE_HUNG` (alias `VICTORY_PREPARE_FREE_HUNG`), off
+/// until its run: the shaders one given up shares with others are tried once more.
+pub(super) fn frees_hung() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PREPARE_FREE_HUNG", "VICTORY_PREPARE_FREE_HUNG").unwrap_or(false)
+    })
+}
+
+/// Lets those go on that wait for one given up; whether any did wait.
+pub(super) type Free = Box<dyn FnOnce() -> bool + Send>;
+
 struct InCompiler {
     id: u64,
     /// The pipelines of its group, and how many of them were done before it:
@@ -86,6 +98,7 @@ struct InCompiler {
     giant: bool,
     /// Over [`PATIENCE`]: it takes nobody's place any more.
     given_up: bool,
+    free: Option<Free>,
 }
 
 struct State {
@@ -187,7 +200,16 @@ impl Watch {
         state.next += 1;
         state.moved = Instant::now();
         let since = state.moved;
-        state.running.push(InCompiler { id, keys: keys.clone(), from, name, since, giant, given_up: false });
+        state.running.push(InCompiler {
+            id,
+            keys: keys.clone(),
+            from,
+            name,
+            since,
+            giant,
+            given_up: false,
+            free: None,
+        });
         Some(Turn { watch: self, id })
     }
 
@@ -195,13 +217,19 @@ impl Watch {
     pub(super) fn look(&self, now: Instant) -> Seen {
         let mut seen = Seen::default();
         let mut state = self.lock();
+        let mut freed = false;
         for one in state.running.iter_mut().filter(|r| !r.given_up) {
             let taken = now.saturating_duration_since(one.since);
             if taken >= PATIENCE {
                 one.given_up = true;
                 seen.given_up.push((one.name.clone(), taken.as_secs()));
                 self.noted().add(&one.keys[one.from..], &one.name);
+                freed |= one.free.take().is_some_and(|free| free());
             }
+        }
+        if freed {
+            // Others begin now: this is not the end yet.
+            state.moved = now;
         }
         seen.stands = !state.running.is_empty()
             && state.running.iter().all(|r| r.given_up)
@@ -239,6 +267,15 @@ impl Watch {
 pub(super) struct Turn<'a> {
     watch: &'a Watch,
     id: u64,
+}
+
+impl Turn<'_> {
+    /// What to do should this one be given up.
+    pub(super) fn when_given_up(&self, free: Free) {
+        if let Some(one) = self.watch.lock().running.iter_mut().find(|r| r.id == self.id) {
+            one.free = Some(free);
+        }
+    }
 }
 
 impl Drop for Turn<'_> {
@@ -392,6 +429,24 @@ mod tests {
         drop(hung);
         assert!(!w.left_out("hangs") && w.stuck() == 0);
         assert!(!w.look(late + PATIENCE).stands);
+    }
+
+    #[test]
+    fn the_end_waits_for_those_one_given_up_held_up() {
+        for waited in [true, false] {
+            let w = watch(1);
+            let hung = enter(&w, "g", true, true).unwrap();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            hung.when_given_up(Box::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                waited
+            }));
+            let late = Instant::now() + PATIENCE;
+            assert_eq!(w.look(late).stands, !waited, "they need a moment to begin");
+            assert!(w.look(late + QUIET).stands, "none began");
+            assert_eq!(asked.load(Ordering::Relaxed), 1, "once");
+        }
     }
 
     #[test]

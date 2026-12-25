@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use crate::staging::{Made, Want};
 
 use super::{
-    EVENTS, Event, Feed, QUEUED, Queued, RANGE, can_coalesce_span, feed, heapfeed_fast, take,
+    EVENTS, Event, Feed, QUEUED, Queued, can_coalesce_span, feed, heapfeed_fast, take, watch_range,
 };
 
 /// Size of each per-thread upload chunk leased from `Feed::staging` (32 KiB
@@ -42,13 +42,7 @@ pub(super) const TLS_MAX_COPY: usize = 4 * 1024;
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let val = std::env::var("XIAOHU_FEED_TLS_LANES")
-            .or_else(|_| std::env::var("VICTORY_FEED_TLS_LANES"))
-            .ok();
-        let flag_on = !matches!(
-            val.as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
-        );
+        let flag_on = xiaohu_core::switch::asked_either("XIAOHU_FEED_TLS_LANES", "VICTORY_FEED_TLS_LANES").unwrap_or(true);
         #[cfg(feature = "diagnostics")]
         let model_off = !super::check_on();
         #[cfg(not(feature = "diagnostics"))]
@@ -617,8 +611,8 @@ pub(super) fn try_write_one(address: usize, len: usize, event: Event) -> bool {
     if len == 0 || len > TLS_MAX_COPY || !enabled() {
         return false;
     }
-    let heap_start = RANGE[0].load(Ordering::Acquire) as usize;
-    let heap_end = RANGE[1].load(Ordering::Acquire) as usize;
+    let (start, end) = watch_range();
+    let (heap_start, heap_end) = (start as usize, end as usize);
     if heap_end == 0 {
         return false;
     }
@@ -648,8 +642,8 @@ pub(super) fn try_write_batch(ranges: &[(usize, usize)], event: Event) -> bool {
     if ranges.is_empty() || !enabled() {
         return false;
     }
-    let heap_start = RANGE[0].load(Ordering::Acquire) as usize;
-    let heap_end = RANGE[1].load(Ordering::Acquire) as usize;
+    let (start, end) = watch_range();
+    let (heap_start, heap_end) = (start as usize, end as usize);
     if heap_end == 0 {
         return false;
     }

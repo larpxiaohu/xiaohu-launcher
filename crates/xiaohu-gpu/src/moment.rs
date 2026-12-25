@@ -218,6 +218,8 @@ struct Estimator {
     card_ms: f32,
     usual_fov: Option<f32>,
     zoomed_for: f32,
+    /// Our wait for a minimized window lies in the frames now: their time is not the card's.
+    waits: bool,
 }
 
 impl Estimator {
@@ -230,7 +232,7 @@ impl Estimator {
         let zoomed = self.zoomed(input, view, dt) || (input.playing && !input.cinematic && input.aims);
         self.ride = input.ride;
         self.view = view;
-        if dt <= LONGEST_FRAME_SECONDS {
+        if dt <= LONGEST_FRAME_SECONDS && !self.waits {
             let ms = dt * 1000.0 * card_share.clamp(0.0, 1.0);
             self.card_ms = if self.card_ms == 0.0 {
                 ms
@@ -511,6 +513,7 @@ pub fn sample(input: Input) {
     let at = Instant::now();
     let (estimator, last) = state.get_or_insert((Estimator::default(), at));
     let dt = at.duration_since(std::mem::replace(last, at)).as_secs_f32();
+    estimator.waits = crate::minimised::slowed();
     let view = if fresh(VIEW_MADE.load(Relaxed)) { unpack_view(VIEW.load(Relaxed)) } else { None };
     let signs = estimator.signs_before(input);
     let moment = estimator.step(input, view, f32::from_bits(CARD_SHARE.load(Relaxed)), dt);
@@ -598,6 +601,20 @@ mod tests {
         assert_eq!(m.speed, 0.0);
         let m = e.step(at(x + 500.0, CAR), looking(0.0, 50.0), 1.0, DT);
         assert!(!m.jumped && m.speed < 0.1);
+    }
+
+    #[test]
+    fn a_minimized_windows_frames_say_nothing_of_the_cards_time() {
+        let mut e = Estimator::default();
+        let (x, before) = drive(&mut e, 0.0, 10.0, 200, None);
+        assert!((before.card_ms - 25.0).abs() < 0.1, "{}", before.card_ms);
+        e.waits = true;
+        let mut m = before;
+        for i in 1..=100 {
+            m = e.step(at(x + 0.33 * f64::from(i), CAR), None, 0.3, 0.033);
+        }
+        assert_eq!(m.card_ms, before.card_ms);
+        assert!((m.speed - 10.0).abs() < 0.5, "the car's speed goes on: {}", m.speed);
     }
 
     #[test]

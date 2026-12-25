@@ -153,6 +153,13 @@ static LAST_RENDER_OUTPUT_W: AtomicU64 = AtomicU64::new(0);
 /// Why DLSS, FSR, and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
 
+/// NGX refused to make super resolution's feature ([`refused_for_run`]):
+/// DLSS answers no more in this run, and [`MISSING`] has why.
+static DLSS_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// NGX made super resolution's feature at least once in this run.
+static SR_MADE: AtomicBool = AtomicBool::new(false);
+
 /// The title's request for its frame reset (`g_frame_reset_request`, a
 /// byte), as an address; 0 where the reset is not hooked, and what is asked
 /// later than the start is then for the next start.
@@ -168,11 +175,15 @@ static NOT_USED: OnceLock<String> = OnceLock::new();
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
-        DLSS => NGX.get().is_some(),
+        DLSS => dlss_ready(NGX.get().is_some(), DLSS_REFUSED.load(Relaxed)),
         FSR => crate::fsr::ready(),
         XESS => crate::xess::ready(),
         _ => true,
     }
+}
+
+fn dlss_ready(ngx_loaded: bool, refused: bool) -> bool {
+    ngx_loaded && !refused
 }
 
 fn name(upscaler: u32) -> &'static str {
@@ -290,7 +301,9 @@ fn asked_for() -> u64 {
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
-    ASKED_UPSCALER.store(which, Relaxed);
+    if ASKED_UPSCALER.swap(which, Relaxed) != which {
+        crate::xess::try_again();
+    }
 }
 
 /// `upscaler` ([`DLSS`], [`FSR`] or [`XESS`]) cannot answer in this run: why,
@@ -298,6 +311,45 @@ pub fn ask_upscaler(which: Option<u32>) {
 pub fn missing(upscaler: u32, why: &str) {
     if let Some(slot) = upscaler.checked_sub(1).and_then(|i| MISSING.get(i as usize)) {
         let _ = slot.set(why.to_owned());
+    }
+}
+
+/// Whether NGX's `result` for making the super-resolution feature ends DLSS
+/// for this run: the picture of a dispatch it refuses is not written at all,
+/// so the upscaler asked for next takes over ([`asked_upscaler`]) at the
+/// title's frame reset, which [`render_frame_begins`] raises.
+///
+/// Only the results whose meaning ([`result_name`]) is the system, the driver
+/// or the feature library, which no other request changes. Any other may be
+/// of this request alone (its sizes, its mode, the card memory of the
+/// moment): the slot keeps that shape as refused ([`find_or_make`]) and the
+/// next shape asks NGX again. `made`: super resolution was made in this run,
+/// so its library is there and a failed initialisation is of the request too.
+fn refused_for_run(result: u32, made: bool) -> bool {
+    const FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+    const UNABLE_TO_INITIALIZE_FEATURE: u32 = 0xBAD0_000B;
+    const OUT_OF_DATE: u32 = 0xBAD0_000C;
+    const DENIED: u32 = 0xBAD0_0011;
+    const NOT_IMPLEMENTED: u32 = 0xBAD0_0012;
+    match result {
+        FEATURE_NOT_SUPPORTED | OUT_OF_DATE | DENIED | NOT_IMPLEMENTED => true,
+        UNABLE_TO_INITIALIZE_FEATURE => !made,
+        _ => false,
+    }
+}
+
+/// NGX refused super resolution with `result`: [`ready`] says so from here on.
+fn dlss_refused(result: u32) {
+    // (The reason first: `status` reads it once the other is set.)
+    missing(DLSS, &result_text(result));
+    if !DLSS_REFUSED.swap(true, Relaxed) {
+        tracing::warn!(
+            result = %result_text(result),
+            instead = name(asked_upscaler()),
+            live = live(),
+            "DLSS: NGX refuses the feature; another upscaler answers from the title's next frame reset \
+             (not live: DLSS stays until the end of this run)"
+        );
     }
 }
 
@@ -343,7 +395,12 @@ pub fn status() -> String {
         return xiaohu_core::i18n::format("status.not_there", &[why]);
     }
     let mut said = Vec::new();
-    let asked = ASKED_UPSCALER.load(Relaxed);
+    let refused = DLSS_REFUSED.load(Relaxed);
+    let asked = match ASKED_UPSCALER.load(Relaxed) {
+        // (The default is DLSS until it is refused.)
+        DEFAULT if refused => DLSS,
+        asked => asked,
+    };
     if matches!(asked, DLSS | FSR | XESS) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
@@ -352,6 +409,8 @@ pub fn status() -> String {
         said.push(xiaohu_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
     match TAKEN.load(Relaxed) {
+        // (The next start asks NGX again, so nothing is taken there.)
+        taken if refused && !live() && taken != NOT_TAKEN && upscaler_of(taken) == DLSS => {}
         taken if taken != NOT_TAKEN && taken != asked_for() => {
             let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
             said.push(xiaohu_core::i18n::text(key).to_owned());
@@ -370,6 +429,23 @@ pub fn status() -> String {
         },
     }
     said.join(" ")
+}
+
+/// `taken`, with `upscaler` in place of its own.
+fn with_upscaler(taken: u64, upscaler: u32) -> u64 {
+    (taken & u64::from(u32::MAX)) | (u64::from(upscaler) << UPSCALER_SHIFT)
+}
+
+/// XeSS could not be made and `upscaler` stands in for it in the context the
+/// title makes now. What is asked is that upscaler as well while XeSS stands
+/// refused: said here, the title need not reset its frame and make the same
+/// context a second time. Where nothing stands in ([`OWN`]) it must: the
+/// context it has upscales nothing.
+fn stand_in_taken(slot: &AtomicU64, upscaler: u32) {
+    let taken = slot.load(Relaxed);
+    if upscaler != OWN && taken != NOT_TAKEN && upscaler_of(taken) == XESS {
+        let _ = slot.compare_exchange(taken, with_upscaler(taken, upscaler), Relaxed, Relaxed);
+    }
 }
 
 /// What the title is answered with: at its first question what is asked,
@@ -646,6 +722,8 @@ pub fn resetting() {
     crate::discard_zero::on_frame_reset();
     let own_now = OWN_SCALE.load(Relaxed);
     let own_was = OWN_TAKEN.swap(own_now, Relaxed);
+    // (The title makes its context again behind this: a moment for XeSS too.)
+    crate::xess::try_again();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1240,7 +1318,7 @@ fn effective_exposure(auto_exposure: bool, exposure: Option<*mut c_void>) -> *mu
 }
 
 /// Translates an `FfxApiResourceState` bitmask into the legacy D3D12 state
-/// bitmask expected by [`crate::barriers::title_transition`] (matches `fsr.rs`).
+/// bitmask expected by [`crate::barriers::title_transition`].
 fn ffx_legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (crate::ffx::STATE_UNORDERED_ACCESS, 0x8),
@@ -2420,7 +2498,7 @@ impl LastEvalParams {
 }
 
 /// Replaces non-finite jitter offsets with `0.0` before passing to NGX.
-fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+pub(crate) fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
 }
 
@@ -2610,10 +2688,24 @@ impl<K: Copy + PartialEq> FeatureRemake<K> {
 /// a normal frame time. Measure the gap on the host before reusing history.
 const MAX_HISTORY_GAP_US: u64 = 1_000_000;
 
+/// `XIAOHU_UPSCALER_HISTORY_GAP` (on): FSR starts its history anew after a
+/// dispatch that did not reach it, and FSR and XeSS after a second without one,
+/// as DLSS does ([`History`]).
+pub(crate) fn history_gap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_UPSCALER_HISTORY_GAP",
+        "VICTORY_UPSCALER_HISTORY_GAP",
+        "FSR and XeSS start their history anew after a pause, as DLSS does",
+    )
+}
+
 /// Only the dispatch following a successful evaluation can reproject from
 /// this feature's history. The title's motion vectors span one frame.
+/// (FSR's and XeSS's contexts keep one too: [`history_gap`].)
 #[derive(Default)]
-struct History {
+pub(crate) struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
     /// Start of this feature's last evaluation, under the same NGX lock as `next_dispatch`.
@@ -2622,7 +2714,7 @@ struct History {
 
 impl History {
     /// Called under the NGX lock, together with the evaluation.
-    fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now_us: u64) -> bool {
+    pub(crate) fn needs_reset_at(&self, dispatch: u64, title_reset: bool, now_us: u64) -> bool {
         title_reset
             || self.next_dispatch.load(Relaxed) != dispatch
             || now_us.saturating_sub(self.last_evaluation_us.load(Relaxed)) > MAX_HISTORY_GAP_US
@@ -2641,8 +2733,13 @@ impl History {
     }
 
     fn evaluated_at(&self, dispatch: u64, result: u32, now_us: u64) {
+        self.ran_at(dispatch, succeeded(result), now_us);
+    }
+
+    /// `dispatch` was recorded at `now_us` (`ok`), or the call failed.
+    pub(crate) fn ran_at(&self, dispatch: u64, ok: bool, now_us: u64) {
         self.last_evaluation_us.store(now_us, Relaxed);
-        self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        self.next_dispatch.store(if ok { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
     }
 
     #[cfg(test)]
@@ -2717,7 +2814,7 @@ enum Slot<F> {
 /// times in all: a creation takes the recording thread's time, and one that
 /// always fails is no use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Refusal {
+pub(crate) struct Refusal {
     times: u32,
     at: Instant,
 }
@@ -2726,8 +2823,13 @@ const REFUSED_AGAIN: Duration = Duration::from_secs(1);
 const REFUSED_MOST: u32 = 7;
 
 impl Refusal {
+    /// Refused once more at `now`, after `before` (none: for the first time).
+    pub(crate) fn after(before: Option<Refusal>, now: Instant) -> Refusal {
+        Refusal { times: before.map_or(0, |b| b.times) + 1, at: now }
+    }
+
     /// Whether the shape is asked for again at `now`.
-    fn over(self, now: Instant) -> bool {
+    pub(crate) fn over(self, now: Instant) -> bool {
         self.times < REFUSED_MOST
             && now.saturating_duration_since(self.at) >= REFUSED_AGAIN * (1 << (self.times.max(1) - 1))
     }
@@ -2996,6 +3098,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
                     name(fallback)
                 );
                 upscaler = fallback;
+                if crate::xess::tries_again() {
+                    stand_in_taken(&TAKEN, fallback);
+                }
                 match fallback {
                     FSR => {
                         let (fsr, code) = crate::fsr::create(desc);
@@ -3321,9 +3426,13 @@ fn make_feature_with_flags(
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
         once_failed("creating the feature", result);
+        if refused_for_run(result, SR_MADE.load(Relaxed)) {
+            dlss_refused(result);
+        }
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    SR_MADE.store(true, Relaxed);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -3828,6 +3937,124 @@ fn note_moved_mask(
     }
 }
 
+/// `XIAOHU_UPSCALER_INPUT_ORDER` (on): what DLSS's reactive mask has held for
+/// every texture FSR and XeSS move for their dispatch ([`Moves`]).
+pub(crate) fn input_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_UPSCALER_INPUT_ORDER",
+        "VICTORY_UPSCALER_INPUT_ORDER",
+        "inputs FSR and XeSS move are ordered against the other queue, placed ones stay",
+    )
+}
+
+/// The places of an upscaler dispatch (`ffxDispatchDescUpscale`): colour,
+/// depth, motion vectors, exposure, the reactive and the transparency mask,
+/// and the output.
+pub(crate) const PLACES: usize = 7;
+const OUTPUT_PLACE: usize = PLACES - 1;
+
+/// The `FfxApiResourceState` FSR and XeSS take the texture in `place` in.
+fn needs(place: usize) -> u32 {
+    if place == OUTPUT_PLACE { crate::ffx::STATE_UNORDERED_ACCESS } else { crate::ffx::STATE_COMPUTE_READ }
+}
+
+/// The textures of an FSR or XeSS dispatch the title states in no layout the
+/// runtime takes: each is moved for the dispatch and back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Moves {
+    /// Place, and the legacy D3D12 states before and after; `count` of them.
+    moved: [(usize, u32, u32); PLACES],
+    count: usize,
+    /// Inputs that stay where they are though the title states them in no read
+    /// of compute shaders: views placed in another texture's memory
+    /// ([`Placed`]), whose copy rests in a layout that holds one.
+    placed: [bool; PLACES],
+}
+
+impl Moves {
+    /// Of the textures `named`, which the title states in `stated`. `hosted`:
+    /// it has a host copy; `placed`: it is a placed view, asked only of an
+    /// input that would be moved. With `order` ([`input_order`]) a placed view
+    /// stays, and a texture two places name is moved once: a second barrier
+    /// out of the same layout would find it in another. (The rules of
+    /// [`mask_use`].)
+    pub(crate) fn of(
+        named: &[This; PLACES],
+        stated: &[u32; PLACES],
+        order: bool,
+        hosted: impl Fn(This) -> bool,
+        placed: impl Fn(This) -> bool,
+    ) -> Moves {
+        let mut moves = Moves::default();
+        for (i, &texture) in named.iter().enumerate() {
+            if texture.is_null() || stated[i] & needs(i) != 0 || !hosted(texture) {
+                continue;
+            }
+            let (from, to) = (ffx_legacy_state(stated[i]), ffx_legacy_state(needs(i)));
+            if from == to {
+                continue;
+            }
+            if order && i != OUTPUT_PLACE {
+                let elsewhere = (0..PLACES).any(|j| {
+                    j != i && named[j] == texture && (j < i || j == OUTPUT_PLACE || stated[j] & needs(j) != 0)
+                });
+                if elsewhere {
+                    continue;
+                }
+                if placed(texture) {
+                    moves.placed[i] = true;
+                    continue;
+                }
+            }
+            moves.moved[moves.count] = (i, from, to);
+            moves.count += 1;
+        }
+        moves
+    }
+
+    /// Place, state before and state after of each texture that is moved.
+    pub(crate) fn list(&self) -> &[(usize, u32, u32)] {
+        &self.moved[..self.count]
+    }
+
+    /// The `FfxApiResourceState` the texture in place `i` is in between
+    /// [`Moves::go`] and the way back.
+    pub(crate) fn stated(&self, i: usize, named: &[This; PLACES], stated: &[u32; PLACES]) -> u32 {
+        // (The same texture in another input's place.)
+        let same = |j: usize| j == i || (j != OUTPUT_PLACE && i != OUTPUT_PLACE && named[j] == named[i]);
+        let stays = (0..PLACES).any(|j| self.placed[j] && same(j));
+        // Not moved because the other place says it is ready to be read.
+        let ready = !named[i].is_null() && (0..PLACES).any(|j| j != i && same(j) && stated[j] & needs(j) != 0);
+        if stays || ready || self.list().iter().any(|m| same(m.0)) { needs(i) } else { stated[i] }
+    }
+
+    /// Notes on `list` that it takes the moved textures to another layout and
+    /// back ([`note_moved_mask`] for DLSS). `copy`: the host copy of a place.
+    fn note(
+        &self,
+        list: &crate::host::HostList,
+        copy: impl Fn(usize) -> Option<std::sync::Arc<crate::resource::HostTexture>>,
+    ) {
+        for &(i, _, _) in self.list() {
+            if let Some(copy) = copy(i) {
+                list.note_bracket(&copy);
+            }
+        }
+    }
+
+    /// Records the way there.
+    pub(crate) fn go(&self, list: &crate::host::HostList, named: &[This; PLACES], order: bool) {
+        if order {
+            self.note(list, |i| crate::resource::host_copy(named[i]));
+        }
+        for &(i, from, to) in self.list() {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
+    }
+}
+
 /// Runs `evaluate` with the reactive mask moved as `mask` says: `barrier` is
 /// called with the states before and after right ahead of it, and the other
 /// way round right behind it, so the title's own barriers find the mask where
@@ -4109,7 +4336,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let planes: [f32; 2] = [read(desc, 0x19C), read(desc, 0x1A0)];
     let fov: f32 = read(desc, 0x1A4);
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
-    crate::list::with_state(title_list, |list, state| {
+    crate::list::with_state_for_upscaler(title_list, |list, state| {
         ran = true;
         let found = (input_resource(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color_res), Some(depth), Some(vectors), Some(out)) = found else {
@@ -5058,6 +5285,37 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refusal_no_other_request_changes_ends_dlss_for_the_run() {
+        let lasting = ["FeatureNotSupported", "OutOfDate", "Denied", "NotImplemented"];
+        for code in 0xBAD0_0000..=0xBAD0_0012 {
+            let name = result_name(code).expect("a named failure").name;
+            let ends = lasting.contains(&name);
+            assert_eq!(refused_for_run(code, true), ends, "{name}, made before");
+            let first = ends || name == "UnableToInitializeFeature";
+            assert_eq!(refused_for_run(code, false), first, "{name}, never made");
+        }
+        assert!(!refused_for_run(1, false), "Success with no handle");
+    }
+
+    #[test]
+    fn a_refused_dlss_is_not_ready_and_hands_over_to_fsr_or_own() {
+        const NVIDIA: u32 = PCI_VENDOR_NVIDIA;
+        assert!(dlss_ready(true, false));
+        assert!(!dlss_ready(true, true));
+        assert!(!dlss_ready(false, false));
+        let ready = |refused: bool, has_fsr: bool| {
+            move |u: u32| match u {
+                DLSS => dlss_ready(true, refused),
+                FSR => has_fsr,
+                _ => false,
+            }
+        };
+        assert_eq!(resolve_upscaler(DEFAULT, NVIDIA, ready(false, true)), DLSS);
+        assert_eq!(resolve_upscaler(DEFAULT, NVIDIA, ready(true, true)), FSR);
+        assert_eq!(resolve_upscaler(DEFAULT, NVIDIA, ready(true, false)), OWN);
+    }
+
+    #[test]
     fn dlss_feature_remake_settles_and_caps_live_survivors() {
         let settle = Duration::from_secs(1);
         assert_eq!(
@@ -5121,7 +5379,7 @@ mod upscaler_reset_tests {
 
     use super::{
         DLSS, FSR, LiveResetState, NOT_TAKEN, OWN, UPSCALER_SHIFT, XESS, frame_reset_changed,
-        pack_render_size, parse_upscaler_reset, unpack_render_size,
+        pack_render_size, parse_upscaler_reset, stand_in_taken, unpack_render_size,
     };
 
     fn packed(upscaler: u32, scale: f32) -> u64 {
@@ -5144,6 +5402,25 @@ mod upscaler_reset_tests {
         assert!(parse_upscaler_reset(Some(OsStr::new("1")), Some(OsStr::new("0"))));
         // Whitespace-only primary falls back to alias.
         assert!(!parse_upscaler_reset(Some(OsStr::new("  ")), Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn an_upscaler_that_stands_in_for_xess_asks_for_no_second_frame_reset() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let slot = AtomicU64::new(packed(XESS, 0.667));
+        stand_in_taken(&slot, FSR);
+        // What is asked while XeSS stands refused.
+        assert!(!frame_reset_changed(slot.load(Relaxed), packed(FSR, 0.667), 0, 0));
+        // Nothing stands in: the title must take its own upscaler at a reset.
+        let slot = AtomicU64::new(packed(XESS, 0.667));
+        stand_in_taken(&slot, OWN);
+        assert!(frame_reset_changed(slot.load(Relaxed), packed(OWN, 0.667), 0, 0));
+        // The title took another one, or asked for none yet.
+        for other in [packed(DLSS, 0.5), NOT_TAKEN] {
+            let slot = AtomicU64::new(other);
+            stand_in_taken(&slot, FSR);
+            assert_eq!(slot.load(Relaxed), other);
+        }
     }
 
     #[test]
@@ -5382,8 +5659,8 @@ mod reactive_and_lock_tests {
     use std::sync::{Arc, Barrier, Mutex};
 
     use super::{
-        MakeOutcome, MaskUse, PRESET_K, PRESET_M, Placed, Slot, SrShape, find_or_make, fits_output, mask_use,
-        note_moved_mask, with_mask_moved,
+        MakeOutcome, MaskUse, Moves, OUTPUT_PLACE, PLACES, PRESET_K, PRESET_M, Placed, Slot, SrShape, find_or_make,
+        fits_output, mask_use, note_moved_mask, with_mask_moved,
     };
     use crate::object::This;
 
@@ -5660,6 +5937,77 @@ mod reactive_and_lock_tests {
         assert_eq!(run(MaskUse::Moved { from: 0x8, to: 0x40 }), moved);
         assert_eq!(run(MaskUse::AsIs), [Did::Evaluate]);
         assert_eq!(run(MaskUse::Left), [Did::Evaluate]);
+    }
+
+    fn moves(named: &[This; PLACES], stated: &[u32; PLACES], order: bool, placed: &[This]) -> Moves {
+        Moves::of(named, stated, order, |_| true, |t| placed.contains(&t))
+    }
+
+    #[test]
+    fn fsr_and_xess_move_only_what_no_compute_shader_reads_where_it_is() {
+        let named = [1, 2, 3, 4, 5, 6, 7].map(title);
+        let read = PIXEL_READ | COMPUTE_READ;
+        // As the title states them in play: nothing is moved.
+        let stated = [read, read, read, read, read, read, WRITTEN];
+        assert!(moves(&named, &stated, true, &[]).list().is_empty());
+        let stated = [read, PIXEL_READ, read, read, WRITTEN, 0, RENDER_TARGET];
+        let all = moves(&named, &stated, true, &[]);
+        assert_eq!(all.list(), [(1, 0x80, 0x40), (4, 0x8, 0x40), (5, 0, 0x40), (6, 0x4, 0x8)]);
+        let during: [u32; PLACES] = std::array::from_fn(|i| all.stated(i, &named, &stated));
+        assert_eq!(during, [read, COMPUTE_READ, read, read, COMPUTE_READ, COMPUTE_READ, WRITTEN]);
+        // None named, or without a host copy: left alone.
+        let mut fewer = named;
+        fewer[4] = std::ptr::null();
+        let some = Moves::of(&fewer, &stated, true, |t| t != title(2), |_| false);
+        assert_eq!(some.list(), [(5, 0, 0x40), (6, 0x4, 0x8)]);
+    }
+
+    #[test]
+    fn a_placed_input_of_fsr_and_xess_stays_and_is_stated_as_read() {
+        let named = [1, 2, 3, 4, 5, 6, 7].map(title);
+        let read = PIXEL_READ | COMPUTE_READ;
+        let stated = [read, PIXEL_READ, read, read, WRITTEN, read, WRITTEN];
+        let ordered = moves(&named, &stated, true, &[title(2)]);
+        assert_eq!(ordered.list(), [(4, 0x8, 0x40)]);
+        assert_eq!(ordered.stated(1, &named, &stated), COMPUTE_READ);
+        // The switch off: moved with the rest, as before.
+        assert_eq!(moves(&named, &stated, false, &[title(2)]).list(), [(1, 0x80, 0x40), (4, 0x8, 0x40)]);
+    }
+
+    #[test]
+    fn a_texture_two_places_name_is_moved_once() {
+        let read = PIXEL_READ | COMPUTE_READ;
+        // One mask in both of the masks' places.
+        let named = [1, 2, 3, 4, 5, 5, 7].map(title);
+        let stated = [read, read, read, read, WRITTEN, WRITTEN, WRITTEN];
+        let ordered = moves(&named, &stated, true, &[]);
+        assert_eq!(ordered.list(), [(4, 0x8, 0x40)]);
+        assert_eq!(ordered.stated(5, &named, &stated), COMPUTE_READ);
+        assert_eq!(moves(&named, &stated, false, &[]).list().len(), 2);
+        // Another input's texture, read there, and the output's.
+        for other in [1, 7] {
+            let named = [1, 2, 3, 4, other, 6, 7].map(title);
+            assert!(moves(&named, &[read, read, read, read, WRITTEN, read, WRITTEN], true, &[]).list().is_empty());
+        }
+    }
+
+    #[test]
+    fn inputs_fsr_and_xess_move_are_ordered_against_another_queues_read() {
+        let texture = crate::resource::copyback_tests::host_texture();
+        let [(upscaler, _a), (other_queue, _b)] =
+            std::array::from_fn(|_| crate::host::pix_test_support::mock_host_list());
+        for list in [&upscaler, &other_queue] {
+            list.uses(std::ptr::null(), &texture, 0x40);
+        }
+        let named = [1, 2, 3, 4, 5, 6, 7].map(title);
+        let mut stated = [COMPUTE_READ; PLACES];
+        stated[OUTPUT_PLACE] = WRITTEN;
+        moves(&named, &stated, true, &[]).note(&upscaler, |_| Some(texture.clone()));
+        assert!(!crate::host::touch_orders_lists(&upscaler, &other_queue), "nothing moved: the queues overlap");
+        stated[0] = PIXEL_READ;
+        moves(&named, &stated, true, &[]).note(&upscaler, |i| (i == 0).then(|| texture.clone()));
+        assert!(crate::host::touch_orders_lists(&upscaler, &other_queue));
+        assert!(crate::host::touch_orders_lists(&other_queue, &upscaler));
     }
 
     #[test]

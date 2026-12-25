@@ -128,7 +128,7 @@ function New-PrivacyContext([string[]]$GameDirs, [string[]]$Extra = @()) {
     $sorted = @($folders | Sort-Object { $_.Path.Length } -Descending)
     $byLength = @($names | Sort-Object Length -Descending)
     # What the line of a log must hold for Protect-Text to change anything in it (scripts\tester.ps1).
-    $look = '[\\/@\x1b]|in effect: |settings: |^Layer:|^Tail: |Error: preparing|endpoint|wasapi|audio: |host pads: |\{0\.0\.|dev_|largest now: |event 2004: |serial|ssid|gamertag|xuid|account|hostname|(?:user|computer|machine|network|host)[ _]?name|e-?mail|mac[ _]address|(?:[0-9a-f]{2}[:-]){5}|(?:desktop|laptop|win)-'
+    $look = '[\\/@\x1b]|in effect: |settings: |^Layer:|^Tail: |Error: preparing|endpoint|wasapi|audio: |host pads: |\{0\.0\.|dev_|pid[_&]|subsys_|largest now: |event 2004: |serial|ssid|gamertag|xuid|account|hostname|(?:user|computer|machine|network|host)[ _]?name|e-?mail|mac[ _]address|(?:[0-9a-f]{2}[:-]){5}|(?:desktop|laptop|win)-'
     foreach ($n in $byLength) { $look += '|' + ([regex]::Escape($n) -replace '[^\x00-\x7F]+', '[^\x00-\x7F?]+') }
     return @{ Names = $byLength; Folders = $sorted; Words = $words; Look = $look }
 }
@@ -1894,7 +1894,7 @@ function Read-RunLog([string]$Path) {
             elseif ($r.Stage -lt 6 -and ($nt -in @('victory_gpu::draw','victory_gpu::texture','victory_gpu::streamline','victory_gpu::dlss','victory_gpu::dlssfg') -or ($target -eq 'streamline' -and $msg.IndexOf('slEvaluateFeature') -ge 0))) { $r.Stage = 6 }
             elseif ($nt -eq 'victory_hle::modules::lifecycle' -and ($msg.StartsWith('window closed: suspending the title') -or $msg -match 'title: (?:suspending|ending) \(window closed')) { $r.Closed = $true }
             elseif ($nt -eq 'victory_gpu::amdgen' -and $msg -match 'amd switches: effective settings') {
-                foreach ($am in [regex]::Matches($msg, '\b(heap_index_split|heap_first_lane|no_live_quads|coherent_views|bvh_fences|wave32_fallback|wave32_lane_mask|loop_exit|join_edges|worker_cap|compiler_guard|sampler_guard|compare_split|leave_out|glass_prepass)=([A-Za-z0-9_,]+)')) {
+                foreach ($am in [regex]::Matches($msg, '\b(heap_index_split|heap_first_lane|no_live_quads|coherent_views|bvh_fences|wave32_fallback|wave32_lane_mask|loop_exit|join_edges|scalar_clamp|rq_lane_guard|worker_cap|compiler_guard|guard_waits|sampler_guard|compare_split|leave_out|glass_prepass)=([A-Za-z0-9_,]+)')) {
                     $r.AmdSwitches[$am.Groups[1].Value] = $am.Groups[2].Value
                 }
             }
@@ -2860,7 +2860,7 @@ function Get-SettingsSummary($Run) {
             if ($v -in '0', 'off', 'false') { 'off' } elseif ($v -match '^[2-6]$') { "${v}x" } else { '2x' }
         } elseif ($sw.VICTORY_FRAMEGEN -eq '1') {
             "DLSS $(if ($sw.VICTORY_FRAMEGEN_X) { $sw.VICTORY_FRAMEGEN_X } else { '2' })x"
-        } elseif ($sw.VICTORY_FSR_FRAMEGEN -eq '1' -and $sw.VICTORY_FRAMEGEN_X -ne '0') {
+        } elseif ($sw.VICTORY_FSR_FRAMEGEN -in '1', '4' -and $sw.VICTORY_FRAMEGEN_X -ne '0') {
             "FSR $(if ($sw.VICTORY_FRAMEGEN_X) { $sw.VICTORY_FRAMEGEN_X } else { '2' })x"
         } elseif ($sw.VICTORY_VFG_X -match '^[2-6]$') {
             "VFG $($sw.VICTORY_VFG_X)x"
@@ -2915,8 +2915,9 @@ function Get-ModeText([string]$Header) {
     } else { 'no DLSS' }
     $fg = if ($sw.VICTORY_FRAMEGEN -eq '1') {
         "frame generation $(if ($sw.VICTORY_FRAMEGEN_X) { $sw.VICTORY_FRAMEGEN_X } else { 2 })x"
-    } elseif ($sw.VICTORY_FSR_FRAMEGEN -eq '1' -and $sw.VICTORY_FRAMEGEN_X -ne '0') {
-        "FSR 3 frame generation $(if ($sw.VICTORY_FRAMEGEN_X) { $sw.VICTORY_FRAMEGEN_X } else { 2 })x"
+    } elseif ($sw.VICTORY_FSR_FRAMEGEN -in '1', '4' -and $sw.VICTORY_FRAMEGEN_X -ne '0') {
+        # 4: the newest AMD's library offers the card, which is FSR 3 before RX 9000.
+        "FSR $(if ($sw.VICTORY_FSR_FRAMEGEN -eq '4') { '4 or 3' } else { '3' }) frame generation $(if ($sw.VICTORY_FRAMEGEN_X) { $sw.VICTORY_FRAMEGEN_X } else { 2 })x"
     } elseif ($sw.VICTORY_VFG_X -match '^[2-6]$') {
         "NVIDIA VFG $($sw.VICTORY_VFG_X)x"
     } else { 'no frame generation' }
@@ -3100,8 +3101,11 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         'XIAOHU_AMD_WAVE32_LANE_MASK' = 'wave32_lane_mask'
         'XIAOHU_AMD_LOOP_EXIT'        = 'loop_exit'
         'XIAOHU_AMD_JOIN_EDGES'       = 'join_edges'
+        'XIAOHU_AMD_SCALAR_CLAMP'     = 'scalar_clamp'
+        'XIAOHU_AMD_RQ_LANE_GUARD'    = 'rq_lane_guard'
         'XIAOHU_AMD_WORKER_CAP'       = 'worker_cap'
         'XIAOHU_AMD_COMPILER_GUARD'   = 'compiler_guard'
+        'XIAOHU_AMD_GUARD_WAITS'      = 'guard_waits'
         'XIAOHU_AMD_SAMPLER_GUARD'    = 'sampler_guard'
         'XIAOHU_AMD_COMPARE_SPLIT'    = 'compare_split'
         'XIAOHU_AMD_LEAVE_OUT'        = 'leave_out'
@@ -3253,8 +3257,8 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         $Run.Header -notmatch '\bVICTORY_DLSS=1\b' -and $Run.Header -match '\bconsole=series-s\b') {
         'Launcher:  AMD compatibility settings, Series S game upscaling'
     }
-    if ($Run.Header -match '\bVICTORY_FSR_FRAMEGEN=1\b') {
-        "Launcher:  FSR 3 frame generation requested$(if ($Run.Header -match '\bVICTORY_FRAMEGEN_X=0\b') { ', initially off' })"
+    if ($Run.Header -match '\bVICTORY_FSR_FRAMEGEN=([14])\b') {
+        "Launcher:  FSR $(if ($Matches[1] -eq '4') { '4 or 3' } else { '3' }) frame generation requested$(if ($Run.Header -match '\bVICTORY_FRAMEGEN_X=0\b') { ', initially off' })"
     }
     $hasCard12Reason = $false
     foreach ($reason in $Run.Reasons) {
@@ -3640,6 +3644,8 @@ function Format-WeatherLine($Run) {
 
 # Public report vocabulary. Copied logs can contain personal text even in key names.
 $reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance|0x7c3f7b63|(?:rest|hold|gear|detail)(?:,(?:rest|hold|gear|detail)){0,3})$'
+# Of these a small number or a version is told too: how many, or which FSR.
+$reportNumberSwitches = 'XIAOHU_RT_MAX_BATCH', 'XIAOHU_FSR_VERSION', 'XIAOHU_FSR_FG_VERSION'
 $reportSwitchNames = 'VICTORY_ADAPTER VICTORY_DLSS VICTORY_DLSS_MODE VICTORY_FLICKER_TRACE VICTORY_FPS_CAP
 VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAME_INTERVAL_MS VICTORY_FRAME_INTERVAL_US
 VICTORY_FRAME_RATE VICTORY_FSR_FRAMEGEN VICTORY_GAME_DIR VICTORY_HOME VICTORY_HW_RT VICTORY_LOG
@@ -3651,22 +3657,23 @@ XIAOHU_AMD_COHERENT_VIEWS XIAOHU_AMD_COMPARE_SPLIT XIAOHU_AMD_COMPILER_GUARD
 XIAOHU_AMD_GLASS_PREPASS XIAOHU_AMD_HEAP_FIRST_LANE XIAOHU_AMD_HEAP_INDEX_SPLIT
 XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LIVE_QUADS
 XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_TRY XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
-XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_HYBRID_ANY_PROCESSOR XIAOHU_ANY_PROCESSOR_WRAP XIAOHU_KEEP_LIGHT_PRIORITY XIAOHU_KEEP_ONE_SHOT_YIELD XIAOHU_MAP_LOCK_CEILING XIAOHU_DSTORAGE_LOAD_PRIORITY XIAOHU_CONSOLE_QUICK_EDIT XIAOHU_HYBRID_PIN_ROOM XIAOHU_KEEP_PRIORITY_BOOST XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
+XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_HYBRID_ANY_PROCESSOR XIAOHU_ANY_PROCESSOR_WRAP XIAOHU_KEEP_LIGHT_PRIORITY XIAOHU_KEEP_ONE_SHOT_YIELD XIAOHU_MAP_LOCK_CEILING XIAOHU_FEW_CORES_COMPILERS XIAOHU_FEW_CORES_QUIET XIAOHU_FEW_CORES_RECORDERS XIAOHU_FEW_CORES_READERS XIAOHU_FEW_CORES_BURSTS XIAOHU_DSTORAGE_LOAD_PRIORITY XIAOHU_CONSOLE_QUICK_EDIT XIAOHU_HYBRID_PIN_ROOM XIAOHU_KEEP_PRIORITY_BOOST XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
+XIAOHU_AMD_SCALAR_CLAMP XIAOHU_AMD_RQ_LANE_GUARD XIAOHU_AMD_GUARD_WAITS XIAOHU_COMPILE_JOURNAL XIAOHU_AMD_WHOLE_TILES XIAOHU_AMD_CAP_LAUNCHER XIAOHU_RT_MAX_BATCH XIAOHU_HEAP_PASS_PRERESOLVE XIAOHU_TEX_OBJ_AHEAD XIAOHU_BARRIER_KEEP_INDIRECT_READS XIAOHU_INDIRECT_SEPARATE_COUNT XIAOHU_GEOMETRY_WHOLE XIAOHU_REPLACE_LOOP_BOUNDS XIAOHU_PASSES_AHEAD XIAOHU_FIRST_START XIAOHU_FSR_FG_VERSION XIAOHU_FSR_VERSION
 XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
-XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_CONSOLE_PACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD
+XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_SKIP_HIDDEN XIAOHU_UNSEEN_WHERE XIAOHU_UNSEEN_CHECK XIAOHU_TIGHT_WHERE XIAOHU_TIGHT_CHECK XIAOHU_CONSOLE_PACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD
 XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_ALL XIAOHU_FG_EVEN_KEEP XIAOHU_FG_EVEN_MISSED XIAOHU_FG_EVEN_FOLLOW XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH
 XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
 XIAOHU_VIS_AUDIT XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
 XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
 XIAOHU_HITCH_EXPLAIN XIAOHU_HOME XIAOHU_HW_RT XIAOHU_HYBRID_JOB_ROOM XIAOHU_INTEL_CMD_SIG_UNLOCK XIAOHU_INTEL_COPY_GUARD
 XIAOHU_INTEL_IGC_LOCK XIAOHU_INTEL_MAX_CS_DXIL_KB XIAOHU_INTEL_MESH_REST
-XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_CLIP_REAL_PIXELS XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
+XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_RELAY_FETCH_TRIM XIAOHU_IDLE_RELEASE_APART XIAOHU_RELEASE_OVERFLOW_APART XIAOHU_PLACED_FREE_UNLOCKED XIAOHU_WC_HEAP_APART XIAOHU_PAGER_COMMIT_APART XIAOHU_CARD_CLOCK_LEAN XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_MINIMISED_FPS XIAOHU_COVER_FOLLOW XIAOHU_CLIP_REAL_PIXELS XIAOHU_SL_SAME_CARD XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
 XIAOHU_INTEL_NO_BACKGROUND_WORK XIAOHU_INTEL_SINGLE_SUBMIT XIAOHU_LOG XIAOHU_LOG_FILE
-XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING
+XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING XIAOHU_POOL_MAKE_APART XIAOHU_OWNED_UPLOAD_SLOTS
 XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VSYNC' -split '\s+'
 $reportSettingNames = 'aniso_16 display_mode dlss_nr dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
 even_frames steady_shadows reflection_rays room_light
-graphics_preset fg_by_load adaptive_frame steady_fps fast_detail road_ahead console_pace
+graphics_preset fg_by_load adaptive_frame skip_hidden steady_fps fast_detail road_ahead console_pace
 performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise vignette
 alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
 decoration_texture_shift deepsurface_quality desired_fps directional_screen_space_shadow_quality
@@ -3708,7 +3715,8 @@ function Format-RunSwitchesLine($Run) {
         if ($key -cnotin $reportSwitchNames) { $unknown++; continue }
         $value = $switches[$key]
         if ($testerDiagnostics -and $value -in '0','off','false','no','none','') { continue }
-        if ($value -notmatch $reportSafeSwitchValue) {
+        $isNumber = $key -cin $reportNumberSwitches -and $value -match '^[0-9]{1,2}(?:[.][0-9]{1,2}){0,2}$'
+        if (-not $isNumber -and $value -notmatch $reportSafeSwitchValue) {
             $value = '<set>'
         }
         "$key=$value"
@@ -5481,7 +5489,7 @@ function Test-PrivacyMask([string]$Dir) {
         'open \\rosebud\C$\Users\Bob\x', 'device lost on Rosebud.', 'host rosebud.local:80', "account Jane Doe, JANE DOE; jane_save.dat (Jane)",
         'D:/JANEDO~1/x Jane%20Doe', "$esc[3mJane$esc[0m=$esc[2mROSEBUD$esc[0m", 'mail jane.doe+x@mail.example.org, or <sam@example.com>',
         'serial=30242f7f0a1b size=3', '{"Serial Number": "30242F7F", "ssid" : "Home Net 5G"}', 'pad_serial=30242f7f', 'SSID: Home Net',
-        'adapter A1:B2:C3:D4:E5:F6 up, a1-b2-c3-d4-e5-f6 down', 'on USB\VID_054C&PID_0CE6\30242F7F',
+        'adapter A1:B2:C3:D4:E5:F6 up, a1-b2-c3-d4-e5-f6 down', 'on USB\VID_054C&PID_0CE6\30242F7F', 'pad HID#VID_054C&PID_0CE6#30242F7F gone', 'card PCI#VEN_10DE&SUBSYS_40941458#30242F7F',
         'pad path=\\?\hid#vid_054c&pid_0ce6&mi_03#a&30242f7f&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}', 'BTHENUM\Dev_A1B2C3D4E5F6\8&1',
         "audio: WASAPI endpoint opened name=Headphones (Sam's AirPods Pro) flow=0 role=0", 'audio: WASAPI endpoint stalled name="Sam''s AirPods"',
         'endpoint {0.0.0.00000000}.{4f2a0000-1111-2222-3333-444455556666} gone', 'on DESKTOP-A1B2C3D and laptop-a1b2c3d4',
@@ -5866,7 +5874,7 @@ function Invoke-SelfTest {
             # Extended AMD diagnostics: Calling: line, >8 frames with victory.exe (fn ...) offset, and AMD Switches on/off.
             $extRows = @(
                 $header,
-                "$(& $st 1)  INFO xiaohu_gpu::amdgen: is_amd=true device_id=0x7590 amd_gen=`"RDNA4`" heap_index_split=1 heap_first_lane=1 no_live_quads=1 coherent_views=1 bvh_fences=1 wave32_fallback=1 wave32_lane_mask=1 loop_exit=1 join_edges=1 worker_cap=1 compiler_guard=1 sampler_guard=1 compare_split=1 leave_out=1 glass_prepass=0 amd switches: effective settings",
+                "$(& $st 1)  INFO xiaohu_gpu::amdgen: is_amd=true device_id=0x7590 amd_gen=`"RDNA4`" heap_index_split=1 heap_first_lane=1 no_live_quads=1 coherent_views=1 bvh_fences=1 wave32_fallback=1 wave32_lane_mask=1 loop_exit=1 join_edges=1 scalar_clamp=1 rq_lane_guard=1 worker_cap=1 compiler_guard=1 guard_waits=1 sampler_guard=1 compare_split=1 leave_out=1 glass_prepass=0 amd switches: effective settings",
                 $amdHead,
                 '  rax 0x0',
                 '  r8 0x0'
@@ -6504,6 +6512,7 @@ function Invoke-SelfTest {
         & $assertEq 'in-effect CPU fast' (Format-CpuFastLine $ieRun) 'on (default)'
         & $assertEq 'in-effect Weather' (Format-WeatherLine $ieRun) 'varied (environment / launcher); patched=yes'
         & $assertEq 'in-effect Switches' (Format-RunSwitchesLine $ieRun) 'XIAOHU_HW_RT=1; unlisted switches: 1; unknown settings.ini keys: 2'
+        & $assertEq 'a limit and a version of FSR are told, a path is not' (Format-RunSwitchesLine @{ InEffectSwitches = 'XIAOHU_FSR_FG_VERSION=3.1 XIAOHU_FSR_VERSION=D:/me/3.1 XIAOHU_RT_MAX_BATCH=8'; InEffectUnknownSettings = @(); InferredUnknownSettings = @() }) 'XIAOHU_FSR_FG_VERSION=3.1 XIAOHU_FSR_VERSION=<set> XIAOHU_RT_MAX_BATCH=8'
         & $assertEq 'the Radeon comparison names its step' (Format-RunSwitchesLine @{ InEffectSwitches = 'XIAOHU_AMD_TRY=rt XIAOHU_REPLACE_AMD_SET=safe,1/2'; InEffectUnknownSettings = @(); InferredUnknownSettings = @() }) 'XIAOHU_AMD_TRY=rt XIAOHU_REPLACE_AMD_SET=safe,1/2'
         & $assertEq 'in-effect Changed' (Format-ChangedLine $ieRun) '+42s upscaler <redacted>-><redacted> (<redacted>); +1m15s ray_tracing off->on (restart)'
         & {

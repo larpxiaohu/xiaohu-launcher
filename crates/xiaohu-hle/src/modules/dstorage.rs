@@ -869,6 +869,10 @@ mod buffer_pool {
         pub(super) spares: Vec<Spare>,
         pub(super) bytes: usize,
         pub(super) last_used: Option<Instant>,
+        /// Buffers that left the pool for good and are not freed yet: up to
+        /// all of its 64 MB, which Windows takes milliseconds to take back.
+        /// Whoever holds the pool's lock frees them after it ([`with_pool`]).
+        pub(super) gone: Vec<Spare>,
     }
 
     impl Pool {
@@ -877,13 +881,24 @@ mod buffer_pool {
                 spares: Vec::new(),
                 bytes: 0,
                 last_used: None,
+                gone: Vec::new(),
             }
+        }
+
+        /// Every spare leaves the pool. Asks for no memory while nothing else
+        /// waits in `gone`: it is called when there is none to be had.
+        fn let_all_go(&mut self) {
+            if self.gone.is_empty() {
+                std::mem::swap(&mut self.gone, &mut self.spares);
+            } else {
+                self.gone.append(&mut self.spares);
+            }
+            self.bytes = 0;
         }
 
         fn trim(&mut self, budget: usize, max_single: usize) {
             if budget == 0 {
-                self.spares.clear();
-                self.bytes = 0;
+                self.let_all_go();
                 return;
             }
             let mut i = 0;
@@ -891,6 +906,7 @@ mod buffer_pool {
                 if self.spares[i].buf.capacity() > max_single {
                     let v = self.spares.swap_remove(i);
                     self.bytes = self.bytes.saturating_sub(v.buf.capacity());
+                    self.gone.push(v);
                 } else {
                     i += 1;
                 }
@@ -901,6 +917,7 @@ mod buffer_pool {
                     break;
                 };
                 self.bytes = self.bytes.saturating_sub(v.buf.capacity());
+                self.gone.push(v);
             }
         }
 
@@ -908,8 +925,7 @@ mod buffer_pool {
             let count = self.spares.len();
             if count > 0 {
                 let released_bytes = self.bytes;
-                self.spares.clear();
-                self.bytes = 0;
+                self.let_all_go();
                 counters.pressure_releases.fetch_add(1, Ordering::Relaxed);
                 counters
                     .pressure_released_bufs
@@ -927,8 +943,7 @@ mod buffer_pool {
         /// cap (`warm_cap`) across idle periods, keeping already-touched buffers.
         pub(super) fn trim_warm_idle(&mut self, warm_cap: usize) {
             if warm_cap == 0 {
-                self.spares.clear();
-                self.bytes = 0;
+                self.let_all_go();
                 return;
             }
             let quotas = warm_quotas_for_cap(warm_cap);
@@ -955,6 +970,8 @@ mod buffer_pool {
                     kept_per_class[cls] += 1;
                     self.bytes += s.buf.capacity();
                     self.spares.push(s);
+                } else {
+                    self.gone.push(s);
                 }
             }
             // Enforce the hard total byte cap, dropping largest spares first so
@@ -971,6 +988,7 @@ mod buffer_pool {
                 };
                 let dropped = self.spares.swap_remove(idx);
                 self.bytes = self.bytes.saturating_sub(dropped.buf.capacity());
+                self.gone.push(dropped);
             }
         }
 
@@ -1024,9 +1042,11 @@ mod buffer_pool {
             }
             if cfg.enabled && cfg.warm_cap > 0 && is_memory_pressure(pressure) {
                 self.release_for_pressure(counters);
+                self.gone.push(spare);
                 return;
             }
             if cfg.active_budget == 0 || cap > cfg.max_single {
+                self.gone.push(spare);
                 return;
             }
             self.trim(cfg.active_budget, cfg.max_single);
@@ -1034,6 +1054,8 @@ mod buffer_pool {
             if self.bytes.saturating_add(cap) <= cfg.active_budget {
                 self.bytes += cap;
                 self.spares.push(spare);
+            } else {
+                self.gone.push(spare);
             }
         }
 
@@ -1063,8 +1085,7 @@ mod buffer_pool {
                     .last_used
                     .is_none_or(|t| now.saturating_duration_since(t) >= IDLE_DRAIN)
             {
-                self.spares.clear();
-                self.bytes = 0;
+                self.let_all_go();
             }
         }
     }
@@ -1072,6 +1093,33 @@ mod buffer_pool {
     static POOL: Mutex<Pool> = Mutex::new(Pool::new());
     static POOL_BYTES_APPROX: AtomicUsize = AtomicUsize::new(0);
     static WARM_COUNTERS: WarmCounters = WarmCounters::new();
+
+    /// `f` on the pool, under its lock. What `f` let go of ([`Pool::gone`]) is
+    /// freed before this returns, but with the lock free: every storage worker
+    /// that takes or gives back a buffer stood behind it.
+    pub(super) fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> R {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let out = f(&mut pool);
+        POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+        let gone = std::mem::take(&mut pool.gone);
+        drop(pool);
+        #[cfg(test)]
+        if !gone.is_empty()
+            && let Some(look) = AT_FREE.with(std::cell::Cell::take)
+        {
+            look(POOL.try_lock().is_ok());
+        }
+        drop(gone);
+        out
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Asked on this thread as [`with_pool`] is about to free buffers: whether
+        /// the pool's lock is to be had.
+        pub(super) static AT_FREE: std::cell::Cell<Option<Box<dyn FnOnce(bool)>>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     pub(super) struct PooledBuf {
         buf: Vec<u8>,
@@ -1086,9 +1134,7 @@ mod buffer_pool {
         let mut buf = Vec::new();
         if buf.try_reserve_exact(alloc).is_err() {
             if POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = pool.release_for_pressure(&WARM_COUNTERS);
-                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                with_pool(|pool| pool.release_for_pressure(&WARM_COUNTERS));
             }
             if alloc != needed {
                 buf.try_reserve_exact(needed).map_err(|_| super::E_OUTOFMEMORY)?;
@@ -1119,10 +1165,7 @@ mod buffer_pool {
             };
             let pressed = cfg.enabled && is_memory_pressure(pressure);
             if cfg.active_budget > 0 && needed > 0 && needed <= cfg.max_single {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                let found = pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS);
-                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
-                drop(pool);
+                let found = with_pool(|pool| pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS));
                 if let Some(mut spare) = found {
                     // Only zero-initialize any newly exposed tail beyond previous `len`.
                     if spare.buf.len() < needed {
@@ -1135,9 +1178,7 @@ mod buffer_pool {
                     });
                 }
             } else if pressed && POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = pool.release_for_pressure(&WARM_COUNTERS);
-                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                with_pool(|pool| pool.release_for_pressure(&WARM_COUNTERS));
             }
             if cfg.enabled && needed > 0 {
                 WARM_COUNTERS.misses.fetch_add(1, Ordering::Relaxed);
@@ -1171,10 +1212,7 @@ mod buffer_pool {
             };
             let pressed = cfg.enabled && is_memory_pressure(pressure);
             if cfg.active_budget > 0 && needed > 0 && needed <= cfg.max_single {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                let found = pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS);
-                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
-                drop(pool);
+                let found = with_pool(|pool| pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS));
                 if let Some(mut spare) = found {
                     spare.buf.clear();
                     return Ok(Self {
@@ -1184,9 +1222,7 @@ mod buffer_pool {
                     });
                 }
             } else if pressed && POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = pool.release_for_pressure(&WARM_COUNTERS);
-                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                with_pool(|pool| pool.release_for_pressure(&WARM_COUNTERS));
             }
             if cfg.enabled && needed > 0 {
                 WARM_COUNTERS.misses.fetch_add(1, Ordering::Relaxed);
@@ -1261,9 +1297,7 @@ mod buffer_pool {
                 let pressure = current_pressure_sample();
                 if is_memory_pressure(pressure) {
                     if POOL_BYTES_APPROX.load(Ordering::Relaxed) > 0 {
-                        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = pool.release_for_pressure(&WARM_COUNTERS);
-                        POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                        with_pool(|pool| pool.release_for_pressure(&WARM_COUNTERS));
                     }
                     return;
                 }
@@ -1277,28 +1311,24 @@ mod buffer_pool {
                 // the next batch reuses warm pages with zero page faults.
                 let mut touched = self.touched;
                 prepare_warm_buf(&mut buf, &mut touched);
-                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-                pool.return_raw(
-                    Spare { buf, touched },
-                    Instant::now(),
-                    cfg,
-                    pressure,
-                    &WARM_COUNTERS,
-                );
-                POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+                let spare = Spare { buf, touched };
+                with_pool(|pool| pool.return_raw(spare, Instant::now(), cfg, pressure, &WARM_COUNTERS));
                 return;
             }
             if cfg.active_budget == 0 || cap > cfg.max_single {
                 return;
             }
-            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-            pool.trim(cfg.active_budget, cfg.max_single);
-            pool.last_used = Some(Instant::now());
-            if pool.bytes + cap <= cfg.active_budget {
-                pool.bytes += cap;
-                pool.spares.push(Spare { buf, touched: false });
-            }
-            POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+            let spare = Spare { buf, touched: false };
+            with_pool(|pool| {
+                pool.trim(cfg.active_budget, cfg.max_single);
+                pool.last_used = Some(Instant::now());
+                if pool.bytes + cap <= cfg.active_budget {
+                    pool.bytes += cap;
+                    pool.spares.push(spare);
+                } else {
+                    pool.gone.push(spare);
+                }
+            });
         }
     }
 
@@ -1321,10 +1351,7 @@ mod buffer_pool {
                 pager_pressure_level: 0,
             }
         };
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.drain_idle_at(Instant::now(), cfg, pressure, &WARM_COUNTERS);
-        POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
-        drop(pool);
+        with_pool(|pool| pool.drain_idle_at(Instant::now(), cfg, pressure, &WARM_COUNTERS));
         maybe_log_warm_stats();
     }
 
@@ -1335,9 +1362,7 @@ mod buffer_pool {
         }
         let pressure = current_pressure_sample();
         if is_memory_pressure(pressure) {
-            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = pool.release_for_pressure(&WARM_COUNTERS);
-            POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
+            with_pool(|pool| pool.release_for_pressure(&WARM_COUNTERS));
         }
     }
 
@@ -1964,10 +1989,7 @@ impl Deref for SourceBytes {
 fn bcpack_fast_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let v = std::env::var("XIAOHU_BCPACK_FAST")
-            .or_else(|_| std::env::var("VICTORY_BCPACK_FAST"))
-            .ok();
-        let on = !matches!(v.as_deref().map(str::trim), Some("0"));
+        let on = xiaohu_core::switch::asked_either("XIAOHU_BCPACK_FAST", "VICTORY_BCPACK_FAST").unwrap_or(true);
         tracing::debug!(on, "dstorage: fast zero-alloc BCPack decoder (VICTORY_BCPACK_FAST)");
         on
     })
@@ -2443,6 +2465,31 @@ impl File {
 /// together.
 static TITLE_DRIVE: OnceLock<Option<bool>> = OnceLock::new();
 
+/// Whether packed (BCPack) reads that lie close together are read in one piece
+/// like the others ([`coalesce_and_sort_segment`]), if the store has not their
+/// result. `XIAOHU_DSTORAGE_JOIN_PACKED` (alias `VICTORY_DSTORAGE_JOIN_PACKED`):
+/// off until it has been run. Meant for a hard disk, where each read for itself
+/// costs a move of the heads (4 to 5 MB/s with 32 KiB a read, 22 to 31 with
+/// 256 KiB). On an SSD the gain is not known.
+fn joins_packed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let joins = joins_packed_for(xiaohu_core::switch::asked_either(
+            "XIAOHU_DSTORAGE_JOIN_PACKED",
+            "VICTORY_DSTORAGE_JOIN_PACKED",
+        ));
+        if joins {
+            tracing::info!("dstorage: packed reads that lie close together are joined (XIAOHU_DSTORAGE_JOIN_PACKED)");
+        }
+        joins
+    })
+}
+
+/// [`joins_packed`] of what the switch says, on whatever drive.
+fn joins_packed_for(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
 fn note_title_drive(file: &std::fs::File) {
     TITLE_DRIVE.get_or_init(|| {
         let seeks = seek_penalty(file);
@@ -2697,8 +2744,72 @@ mod sched_counters {
     pub(super) static LAND_INFO_LOGGED: AtomicBool = AtomicBool::new(false);
 }
 
+/// `XIAOHU_DSTORAGE_LATENESS` (alias `VICTORY_DSTORAGE_LATENESS`, default off):
+/// a measurement, how long after the title's Submit its reads are done. That is
+/// how late streamed textures and geometry come, which no figure of the frames
+/// shows.
+fn measures_lateness() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_DSTORAGE_LATENESS", "VICTORY_DSTORAGE_LATENESS"))
+}
+
+/// Of the reads done since the last line.
+struct Lateness {
+    reads: AtomicU64,
+    sum_us: AtomicU64,
+    over_100_ms: AtomicU64,
+    over_500_ms: AtomicU64,
+    longest_us: AtomicU64,
+}
+
+impl Lateness {
+    const fn new() -> Self {
+        Self {
+            reads: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+            over_100_ms: AtomicU64::new(0),
+            over_500_ms: AtomicU64::new(0),
+            longest_us: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, us: u64) {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.over_100_ms.fetch_add(u64::from(us > 100_000), Ordering::Relaxed);
+        self.over_500_ms.fetch_add(u64::from(us > 500_000), Ordering::Relaxed);
+        self.longest_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    /// The line's words, and a new beginning; `None` where nothing was read.
+    fn take(&self) -> Option<String> {
+        let taken = |of: &AtomicU64| of.swap(0, Ordering::Relaxed);
+        let reads = taken(&self.reads);
+        let (sum, over_100, over_500, longest) = (
+            taken(&self.sum_us),
+            taken(&self.over_100_ms),
+            taken(&self.over_500_ms),
+            taken(&self.longest_us),
+        );
+        (reads > 0).then(|| {
+            format!(
+                "{reads} reads, {:.1} ms after their submission on average, {over_100} over 100 ms, {over_500} over 500 ms, the longest {:.0} ms",
+                sum as f64 / reads as f64 / 1e3,
+                longest as f64 / 1e3
+            )
+        })
+    }
+}
+
+static LATENESS: Lateness = Lateness::new();
+
 fn report_scheduling_summaries() {
     use std::sync::atomic::Ordering::Relaxed;
+    if measures_lateness()
+        && let Some(words) = LATENESS.take()
+    {
+        tracing::info!("dstorage: done since the last line: {words} (XIAOHU_DSTORAGE_LATENESS)");
+    }
     if xiaohu_gpu::dstorage_barrier_prio() {
         let polls_stamped = sched_counters::BARRIER_POLLS_STAMPED.load(Relaxed);
         let tail_overrides = sched_counters::BARRIER_TAIL_OVERRIDES.load(Relaxed);
@@ -2769,11 +2880,7 @@ struct BlockedWinner {
 fn lpt_batch_sort_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let off = std::env::var("XIAOHU_DSTORAGE_LPT")
-            .or_else(|_| std::env::var("VICTORY_DSTORAGE_LPT"))
-            .ok()
-            .is_some_and(|v| v.trim() == "0");
-        !off
+        xiaohu_core::switch::asked_either("XIAOHU_DSTORAGE_LPT", "VICTORY_DSTORAGE_LPT").unwrap_or(true)
     })
 }
 
@@ -2932,14 +3039,18 @@ fn configured_worker_count() -> usize {
     *WORKERS.get_or_init(|| {
         let parallelism = xiaohu_core::sim_pc::logical_processors(4);
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
-        std::env::var("XIAOHU_DSTORAGE_WORKERS")
-            .or_else(|_| std::env::var("VICTORY_DSTORAGE_WORKERS"))
-            .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers)
+        worker_count_named().unwrap_or(default_workers)
     })
+}
+
+/// The number of readers the environment names.
+fn worker_count_named() -> Option<usize> {
+    std::env::var("XIAOHU_DSTORAGE_WORKERS")
+        .or_else(|_| std::env::var("VICTORY_DSTORAGE_WORKERS"))
+        .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 64))
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -2979,7 +3090,14 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = configured_worker_count();
+        let all_workers = configured_worker_count();
+        let few = if worker_count_named().is_some() {
+            None
+        } else {
+            xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Readers)
+        };
+        // The others work as spare ones until the world is reached.
+        let workers = xiaohu_core::few_cores::readers(few, all_workers);
         let explicit_priority = std::env::var("XIAOHU_DSTORAGE_PRIORITY")
             .or_else(|_| std::env::var("VICTORY_DSTORAGE_PRIORITY"))
             .ok()
@@ -3017,11 +3135,21 @@ fn scheduler() -> Option<&'static Scheduler> {
         );
         xiaohu_gpu::storage_readers(started);
         let cores = xiaohu_core::sim_pc::logical_processors(4);
-        let spares = (0..spare_readers(xiaohu_gpu::load_boost(), started, cores))
-            .filter(|i| {
+        let resting = all_workers - workers;
+        RESTING.store(resting, Ordering::Release);
+        if resting > 0 {
+            tracing::info!(
+                readers = started,
+                resting,
+                "dstorage: some readers rest once the world is reached (XIAOHU_FEW_CORES_READERS)"
+            );
+        }
+        // The first of them are the resting ones.
+        let spares = (0..spare_readers(xiaohu_gpu::load_boost(), started, cores).max(resting))
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("xiaohu-dstorage-spare-{i}"))
-                    .spawn(move || work_spare(scheduler, priority_of_reader))
+                    .spawn(move || work_spare(scheduler, priority_of_reader, i < resting))
                     .is_ok()
             })
             .count();
@@ -3053,10 +3181,23 @@ impl Scheduler {
         // More than the usual readers can start: the spare ones, if it is
         // their time (none with the switch off).
         let spares = self.spares.load(Ordering::Acquire);
-        if spares > 0 && added > count && spares_wanted_now() {
-            for _ in 0..(added - count).min(spares) {
-                self.spare.notify_one();
+        if spares > 0 && added > count {
+            if spare_works_now(false) {
+                for _ in 0..(added - count).min(spares) {
+                    self.spare.notify_one();
+                }
+            } else {
+                self.wake_resting();
             }
+        }
+    }
+
+    /// Wakes the readers that rest in play while they still work (none without
+    /// `XIAOHU_FEW_CORES_READERS`). All that sleep here: the spare ones of a
+    /// load wait for the same call, and one of them alone would let it go by.
+    fn wake_resting(&self) {
+        if RESTING.load(Ordering::Acquire) > 0 && spare_works_now(true) {
+            self.spare.notify_all();
         }
     }
 
@@ -3255,21 +3396,37 @@ fn spares_wanted(boosting: bool, seeks: Option<bool>, free_bytes: u64) -> bool {
     boosting && seeks != Some(true) && free_bytes >= LOAD_FREE_BYTES
 }
 
-fn spares_wanted_now() -> bool {
-    xiaohu_gpu::boosting()
-        && spares_wanted(true, TITLE_DRIVE.get().copied().flatten(), avail_phys_bytes())
+/// How many of the usual readers were started as spare ones
+/// (`XIAOHU_FEW_CORES_READERS` on a PC with few cores).
+static RESTING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a spare reader works now. One of the usual readers that rests in
+/// play (`rests`) works until the player is in the world, on any drive and with
+/// any memory, as it would without the switch. The others, and it from then on,
+/// work where a load may have more readers (`wanted`, [`spares_wanted`]).
+fn spare_works(rests: bool, in_the_world: impl FnOnce() -> bool, wanted: impl FnOnce() -> bool) -> bool {
+    (rests && !in_the_world()) || wanted()
 }
 
-/// A spare reader (`XIAOHU_LOAD_BOOST=1`): works like the others while no
-/// world is on the screen, sleeps else. A Submit wakes it; it is not among
-/// [`Lanes::idle_workers`], so nothing else counts on it.
-fn work_spare(scheduler: &'static Scheduler, mut priority: ReaderPriority) {
+fn spare_works_now(rests: bool) -> bool {
+    spare_works(rests, xiaohu_gpu::pipeline::world_reached, || {
+        xiaohu_gpu::boosting()
+            && spares_wanted(true, TITLE_DRIVE.get().copied().flatten(), avail_phys_bytes())
+    })
+}
+
+/// A spare reader (`XIAOHU_LOAD_BOOST=1`, `XIAOHU_FEW_CORES_READERS=1`): works
+/// like the others while no world is on the screen, sleeps else. A Submit
+/// wakes it; it is not among [`Lanes::idle_workers`], so nothing else counts on
+/// it. `rests`: one of the usual readers, which rests in play
+/// ([`spare_works`]).
+fn work_spare(scheduler: &'static Scheduler, mut priority: ReaderPriority, rests: bool) {
     xiaohu_core::threads::hint_background();
     priority.settle();
     xiaohu_gpu::lands_textures();
     let mut lanes = scheduler.lock();
     loop {
-        if spares_wanted_now()
+        if spare_works_now(rests)
             && let Some(job) = lanes.start()
         {
             drop(lanes);
@@ -3399,9 +3556,11 @@ fn run_job_with_priority<'a>(
         Some(into) => {
             let is_mip_buffer = matches!(into, Destination::Buffer(_));
             let staging = std::mem::take(&mut job.staging);
+            let mut room_again = false;
             let wake_idle = if staging > 0 {
                 let mut g = scheduler.lock();
-                if g.release_staged(staging) {
+                room_again = g.release_staged(staging);
+                if room_again {
                     if wake_fast { g.idle_workers } else { usize::MAX }
                 } else {
                     0
@@ -3411,6 +3570,9 @@ fn run_job_with_priority<'a>(
             };
             if wake_idle > 0 {
                 scheduler.work.notify_all();
+            }
+            if room_again {
+                scheduler.wake_resting();
             }
             // Only the designated primary worker may raise to normal priority
             // across synchronous mip landing, and strictly OUTSIDE scheduler
@@ -3442,13 +3604,19 @@ fn run_job_with_priority<'a>(
         result = Err(WORKER_PANICKED);
     }
     stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    if job.submitted_us != 0 && measures_lateness() {
+        LATENESS.add(dstorage_clock_us().saturating_sub(job.submitted_us));
+    }
     // Release the file handle before taking the scheduler lock and before
     // `Lanes::finish` publishes status completion.
     job.request.release_file();
     let mut lanes = scheduler.lock();
     lanes.finish(&job, result.map(drop));
-    if std::mem::take(&mut lanes.starved) && (!wake_fast || lanes.idle_workers > 0) {
-        scheduler.work.notify_all();
+    if std::mem::take(&mut lanes.starved) {
+        if !wake_fast || lanes.idle_workers > 0 {
+            scheduler.work.notify_all();
+        }
+        scheduler.wake_resting();
     }
     if lanes.finished_waiters > 0 {
         scheduler.finished.notify_all();
@@ -3788,9 +3956,10 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
-        let submitted_us = if self.land_protect { dstorage_clock_us() } else { 0 };
+        let submitted_us = if self.land_protect || measures_lateness() { dstorage_clock_us() } else { 0 };
         let lpt = self.lpt;
         let coalesce = super::files::file_read_fast();
+        let packed = coalesce && joins_packed();
         let next_seq = &mut self.next_seq;
         let before = lane.reads.len();
         let mut from = before;
@@ -3803,14 +3972,14 @@ impl Lanes {
                     lane.reads.push_back((seq, request, now, into));
                 }
                 Command::Status(mut status) => {
-                    coalesce_and_sort_segment(&mut lane.reads, from, lpt, coalesce);
+                    coalesce_and_sort_segment(&mut lane.reads, from, lpt, coalesce, packed);
                     from = lane.reads.len();
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
                 }
             }
         }
-        coalesce_and_sort_segment(&mut lane.reads, from, lpt, coalesce);
+        coalesce_and_sort_segment(&mut lane.reads, from, lpt, coalesce, packed);
         let added = lane.reads.len() - before;
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
@@ -3822,12 +3991,13 @@ impl Lanes {
 /// [`CoalescedRead`] extents (when `coalesce` is enabled) and sorts the segment
 /// by cost (when `lpt` is enabled) while keeping members of each coalesced
 /// group adjacent in ascending file-offset order so shared buffers release
-/// promptly.
+/// promptly. `packed`: BCPack reads too, but not those the store answers.
 fn coalesce_and_sort_segment(
     reads: &mut VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     from: usize,
     lpt: bool,
     coalesce: bool,
+    packed: bool,
 ) {
     let count = reads.len().saturating_sub(from);
     if count <= 1 {
@@ -3843,7 +4013,7 @@ fn coalesce_and_sort_segment(
     let mut eligible: Vec<(usize, u64, u64, usize)> = Vec::new();
     for (idx, (_, req, _, _)) in slice.iter().enumerate() {
         let r = &req.request;
-        if r.options & BCPACK != 0
+        if (r.options & BCPACK != 0 && !packed)
             || r.source_size == 0
             || (r.source_size as usize) > COALESCE_MAX_SPAN
         {
@@ -3860,7 +4030,7 @@ fn coalesce_and_sort_segment(
         let Some(end) = r.offset.checked_add(u64::from(r.source_size)) else {
             continue;
         };
-        if end > file_len {
+        if end > file_len || (r.options & BCPACK != 0 && store::holds(r, state.id.as_ref())) {
             continue;
         }
         eligible.push((file_ptr as usize, r.offset, end, idx));
@@ -5784,7 +5954,7 @@ fn into_destination(
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
-    xiaohu_gpu::kernel_write_begins(request.destination as usize, len);
+    let written = xiaohu_gpu::kernel_write_begins(request.destination as usize, len);
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -5793,7 +5963,7 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    xiaohu_gpu::kernel_wrote(request.destination as usize, len);
+    xiaohu_gpu::kernel_wrote(written);
     done.map(drop)
 }
 
@@ -7242,6 +7412,55 @@ mod queue_tests {
     }
 
     #[test]
+    fn a_pc_with_few_cores_reads_with_all_readers_until_the_world_and_with_fewer_in_it() {
+        use xiaohu_core::few_cores::readers;
+        let of = |few, ram_gib, processors| {
+            let all = dstorage_workers_for(Some(ram_gib), processors);
+            let usual = readers(few, all);
+            (usual, spare_readers(false, usual, processors).max(all - usual))
+        };
+        assert_eq!(of(None, 31, 12), (12, 0), "off");
+        assert_eq!(of(None, 31, 16), (12, 0), "sixteen processors: the switch does nothing");
+        assert_eq!(of(Some(12), 31, 12), (8, 4));
+        assert_eq!(of(Some(6), 31, 6), (4, 2));
+        assert_eq!(of(Some(6), 15, 6), (4, 0), "16 GB has four as it is");
+    }
+
+    #[test]
+    fn late_reads_are_counted_from_one_line_to_the_next() {
+        let late = Lateness::new();
+        assert_eq!(late.take(), None);
+        for ms in [10, 100, 101, 500, 1_289] {
+            late.add(ms * 1000);
+        }
+        assert_eq!(
+            late.take().as_deref(),
+            Some(
+                "5 reads, 400.0 ms after their submission on average, 3 over 100 ms, 1 over 500 ms, the longest 1289 ms"
+            )
+        );
+        assert_eq!(late.take(), None, "said once");
+    }
+
+    #[test]
+    fn a_resting_reader_works_before_the_world_and_a_loads_spare_one_keeps_to_its_guards() {
+        let free = 4 << 30;
+        // Of a load's spare ones, on a hard disk or short of memory: none, in the world or not.
+        for in_the_world in [false, true] {
+            for (seeks, free) in [(Some(true), free), (Some(false), LOAD_FREE_BYTES - 1)] {
+                assert!(!spare_works(false, || in_the_world, || spares_wanted(true, seeks, free)));
+            }
+            assert!(spare_works(false, || in_the_world, || spares_wanted(true, Some(false), free)));
+        }
+        // One of the usual ones: before the world on any drive, as without the switch.
+        assert!(spare_works(true, || false, || unreachable!("no guard is asked")));
+        assert!(!spare_works(true, || true, || spares_wanted(false, Some(false), free)), "in play");
+        // In a later load it is a spare one like the others.
+        assert!(spare_works(true, || true, || spares_wanted(true, Some(false), free)));
+        assert!(!spare_works(true, || true, || spares_wanted(true, Some(true), free)));
+    }
+
+    #[test]
     fn spare_readers_rest_in_play_on_a_hard_disk_and_when_memory_is_short() {
         let free = 4 << 30;
         assert!(spares_wanted(true, Some(false), free));
@@ -8098,6 +8317,8 @@ mod queue_tests {
 
     #[test]
     fn coalesced_segment_groups_nearby_reads_and_respects_bounds() {
+        // Its joined read counts among the live groups' bytes, the process's.
+        let _one = one_at_a_time();
         let path_a = std::env::temp_dir().join(format!(
             "xiaohu-dstorage-coal-a-{}.bin",
             std::process::id()
@@ -8107,10 +8328,12 @@ mod queue_tests {
             std::process::id()
         ));
         let size = 128usize << 10;
-        std::fs::write(&path_a, vec![0x11u8; size]).unwrap();
+        std::fs::write(&path_a, (0..size).map(|i| (i * 73 + i / 251) as u8).collect::<Vec<u8>>()).unwrap();
         std::fs::write(&path_b, vec![0x22u8; size]).unwrap();
 
-        let sa = File::new_overlapped(std::fs::File::open(&path_a).unwrap(), None);
+        use std::os::windows::fs::OpenOptionsExt;
+        let raw_a = std::fs::OpenOptions::new().read(true).custom_flags(0x4000_0000).open(&path_a).unwrap();
+        let sa = File::new_overlapped(raw_a, None);
         let _ = sa.len.set(size as u64);
         let file_a = Instance::create(Object::new("dstorage file", &FILE_VTABLE), sa);
 
@@ -8138,7 +8361,7 @@ mod queue_tests {
         let mut off_reads = VecDeque::new();
         off_reads.push_back((1, make(file_a.cast_const(), 0, 0, 4096, 1), now, None));
         off_reads.push_back((2, make(file_a.cast_const(), 0, 4096, 4096, 2), now, None));
-        coalesce_and_sort_segment(&mut off_reads, 0, true, false);
+        coalesce_and_sort_segment(&mut off_reads, 0, true, false, true);
         assert!(off_reads.iter().all(|(_, r, _, _)| r.coalesced.is_none()));
         drop(off_reads);
 
@@ -8161,7 +8384,7 @@ mod queue_tests {
             None,
         ));
 
-        coalesce_and_sort_segment(&mut reads, 0, true, true);
+        coalesce_and_sort_segment(&mut reads, 0, true, true, false);
 
         let find = |tag: u64| reads.iter().position(|(_, r, _, _)| r.tag == tag).unwrap();
         let p1 = find(1);
@@ -8179,11 +8402,41 @@ mod queue_tests {
         assert!(reads[find(5)].1.coalesced.is_none());
         assert!(reads[find(6)].1.coalesced.is_none());
 
+        // Packed reads too: tag 5 fills the gap, and the three are one read of
+        // the same bytes; the rest as before.
+        for (_, r, _, _) in &mut reads {
+            r.release_coalesced();
+        }
+        coalesce_and_sort_segment(&mut reads, 0, true, true, true);
+        let find = |tag: u64| reads.iter().position(|(_, r, _, _)| r.tag == tag).unwrap();
+        let group = reads[find(5)].1.coalesced.as_ref().expect("tag 5 grouped");
+        assert_eq!((group.offset, group.len), (0, 12288));
+        assert_eq!(group.remaining.load(Ordering::Acquire), 3);
+        for tag in [1, 2] {
+            assert!(Arc::ptr_eq(group, reads[find(tag)].1.coalesced.as_ref().expect("grouped")));
+        }
+        for tag in [3, 4, 6] {
+            assert!(reads[find(tag)].1.coalesced.is_none(), "tag {tag}");
+        }
+        // Its source comes out of the joined read, byte for byte its own.
+        let packed = &reads[find(5)].1;
+        let source = unpacked_source(&packed.request, 1, packed.coalesced.as_ref(), None).unwrap();
+        assert!(matches!(source, SourceBytes::Coalesced(_)), "read alone");
+        assert_eq!(&source[..], &std::fs::read(&path_a).unwrap()[4096..8192]);
+        drop(source);
+
         drop(reads);
         release::<File>(file_a.cast());
         release::<File>(file_b.cast());
         std::fs::remove_file(&path_a).unwrap();
         std::fs::remove_file(&path_b).unwrap();
+    }
+
+    #[test]
+    fn packed_reads_are_joined_only_when_asked() {
+        assert!(!joins_packed_for(None), "until it has been run");
+        assert!(joins_packed_for(Some(true)));
+        assert!(!joins_packed_for(Some(false)));
     }
 
     #[test]
@@ -8797,6 +9050,54 @@ mod queue_tests {
         assert_eq!(capped_pool.spares.len(), 4);
     }
 
+    /// What leaves the pool for good is freed by whoever let it go, and only
+    /// after the pool's lock.
+    #[test]
+    fn staging_buffers_are_freed_with_the_pools_lock_free() {
+        let counters = buffer_pool::WarmCounters::new();
+        let mut pool = buffer_pool::Pool::new();
+        for _ in 0..3 {
+            pool.spares.push(buffer_pool::Spare { buf: vec![1u8; 1 << 20], touched: true });
+        }
+        pool.bytes = 3 << 20;
+        assert_eq!(pool.release_for_pressure(&counters), 3);
+        assert_eq!((pool.bytes, pool.spares.len(), pool.gone.len()), (0, 0, 3), "gone, and not freed under the lock");
+        let cfg = buffer_pool::WarmConfig {
+            enabled: false,
+            warm_cap: 0,
+            active_budget: 1 << 20,
+            max_single: 1 << 20,
+        };
+        let calm = buffer_pool::PressureSample {
+            avail_phys: 8 << 30,
+            avail_commit: 8 << 30,
+            pager_pressure_level: 0,
+        };
+        // One fits, the second has no room, the third is larger than any kept.
+        for size in [1 << 20, 1 << 19, 1 << 21] {
+            let spare = buffer_pool::Spare { buf: vec![1u8; size], touched: true };
+            pool.return_raw(spare, Instant::now(), cfg, calm, &counters);
+        }
+        assert_eq!((pool.spares.len(), pool.gone.len()), (1, 5));
+
+        // The shipped way in: the lock is to be had while they are freed.
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        for _ in 0..1000 {
+            let told = seen.clone();
+            buffer_pool::AT_FREE.with(|at| at.set(Some(Box::new(move |free| told.set(Some(free))))));
+            buffer_pool::with_pool(|pool| {
+                pool.gone.push(buffer_pool::Spare { buf: vec![1u8; 1 << 16], touched: true });
+            });
+            // (Another test can have the real pool at this moment.)
+            if seen.get() == Some(true) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(seen.get(), Some(true));
+        assert!(buffer_pool::with_pool(|pool| pool.gone.is_empty()));
+    }
+
     #[test]
     fn staging_warm_releases_immediately_under_memory_pressure() {
         const MIB: usize = 1 << 20;
@@ -9233,11 +9534,21 @@ mod failure_tests {
         }
     }
 
+    /// Runs `f` with `lines` as this thread's subscriber.
+    ///
+    /// For every log line tracing keeps whether anybody listens, one answer for all
+    /// threads. While there is one subscriber alone it asks the thread that comes to the
+    /// line first for its own: a test without one on another thread, and the line was
+    /// left out here too. With two more that are there for good all are asked each time.
+    fn listening<R>(lines: &Lines, f: impl FnOnce() -> R) -> R {
+        static THERE: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+        THERE.get_or_init(|| std::array::from_fn(|_| tracing::Dispatch::new(Lines::default())));
+        tracing::subscriber::with_default(lines.clone(), f)
+    }
+
     /// Runs one request with `lines` as the subscriber.
     fn run(lines: &Lines, request: &Request) -> Result<Served, HRESULT> {
-        tracing::subscriber::with_default(lines.clone(), || {
-            execute(request, Some(&Destination::Title), None)
-        })
+        listening(lines, || execute(request, Some(&Destination::Title), None))
     }
 
     /// A dstorage file over a temp file of `bytes`, known as `path`.
@@ -9349,7 +9660,7 @@ mod failure_tests {
         spoiled[9] ^= 0x10;
         let mut into = vec![0u8; hello.len()];
         let lines = Lines::default();
-        let result = tracing::subscriber::with_default(lines.clone(), || {
+        let result = listening(&lines, || {
             inflate_source(&r, file_id(&r), &spoiled, &mut into)
         });
         assert_eq!(result, Ok(hello.len()));
@@ -9387,7 +9698,7 @@ mod failure_tests {
             offset: OFFSET as u64 + 1,
             ..r
         };
-        let result = tracing::subscriber::with_default(lines.clone(), || {
+        let result = listening(&lines, || {
             inflate_source(&past, file_id(&past), &spoiled, &mut into)
         });
         assert_eq!(result, Err(INVALID_DATA));

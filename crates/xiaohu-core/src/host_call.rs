@@ -156,6 +156,16 @@ impl HostCallTable {
         None
     }
 
+    /// The thread `tid` is parked for good inside its call: nothing of it is shown any more,
+    /// and its slot may go to another. Not for a thread that still runs.
+    pub fn clear_thread(&self, tid: u32) {
+        for slot in &self.slots.0 {
+            if tid != 0 && slot.thread_id.load(Relaxed) == tid {
+                slot.call_id.store(0, Release);
+            }
+        }
+    }
+
     /// Snapshot every active thread's current host call, faulting thread first.
     pub fn snapshot(&self, faulting_thread: Option<u32>) -> Vec<(u32, HostCall, bool)> {
         let mut out = Vec::new();
@@ -319,6 +329,17 @@ mod tests {
             table.format_crash_lines(Some(100)),
             vec!["  calling: thread 100 ExecuteCommandLists (faulting)"]
         );
+    }
+
+    #[test]
+    fn a_parked_thread_is_shown_no_more() {
+        let table = HostCallTable::new();
+        for tid in [100, 200] {
+            let at = table.claim_for(tid).unwrap();
+            table.slots.0[at].call_id.store(HostCall::CreatePipelineState as u16, Release);
+        }
+        table.clear_thread(100);
+        assert_eq!(table.snapshot(None), [(200, HostCall::CreatePipelineState, false)]);
     }
 
     #[test]

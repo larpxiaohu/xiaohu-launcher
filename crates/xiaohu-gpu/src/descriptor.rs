@@ -281,6 +281,48 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     SHADER_HEAPS_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Threads that read a slot's record, and make its host slot, for a write
+/// that is not theirs ([`SlotReading`]).
+static SLOT_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Keeps every heap [`shader_slot`] gives in memory while it lives. The title
+/// keeps a heap it writes a slot of itself, but not one whose slots a
+/// submission goes over (what waited for a texture's copy, a hold, a linger)
+/// or a worker does: it may release the heap meanwhile. A heap that goes
+/// leaves the list first, then waits for the readings that may have found it
+/// ([`wait_for_slot_readers`]). No lock, as a making under one may wait for a
+/// thread that wants it too: a reading never waits, and may lie in another.
+struct SlotReading;
+
+impl SlotReading {
+    fn begin() -> Self {
+        // (One order of all changes of this count: one behind the last look
+        // of a heap's end sees the list that end published.)
+        SLOT_READERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        SlotReading
+    }
+}
+
+impl Drop for SlotReading {
+    fn drop(&mut self) {
+        SLOT_READERS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Waits until no [`SlotReading`] is there, `most` at the longest; whether
+/// none was.
+fn wait_for_slot_readers(most: std::time::Duration) -> bool {
+    let began = std::time::Instant::now();
+    // (An add of nothing, not a load: see `SlotReading::begin`.)
+    while SLOT_READERS.fetch_add(0, std::sync::atomic::Ordering::AcqRel) != 0 {
+        if began.elapsed() >= most {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    true
+}
+
 /// Unified L1-resident TLS cache for `XIAOHU_FAST_PLACED_VIEW`:
 /// combines shader-visible heap range rejection AND a 64-entry inline shape +
 /// precomputed `fed_buffer_layout` cache (~8.7 KiB) in ONE TLS access, avoiding
@@ -686,6 +728,7 @@ fn mirror(handle: u64, by: host::By) {
 /// unchanged and let `unmake_shown` null the slot to black once the linger
 /// expires.
 pub(crate) fn mirror_now(handle: u64) {
+    let _reading = SlotReading::begin();
     let _ = crate::texevents::take_filled_remake(handle);
     remake_now(handle, host::By::Drain);
 }
@@ -1039,7 +1082,33 @@ mod upkeep {
 /// the next view made on any thread. While `crate::slotfree` holds frees
 /// back from the pool, a slot holding a buffer view keeps it until the
 /// slot goes back ([`view_slot_returning`]; `host::HostHeap::buffer_slot_freeing`).
+///
+/// All of it is one step to the makings of the slot, with the record's end
+/// (`XIAOHU_SLOT_FREE_APART`): a making (a draw's, the drain's) that has read
+/// the record before the free would else put its view in the host slot after
+/// it, and one that reads the record between the hold and the record's end
+/// takes it for the title's next view and ends the hold. Either changes the
+/// slot under lists in flight that pick it by an index.
 pub fn view_slot_freeing(handle: u64) {
+    if crate::perf_flags::slot_free_apart() {
+        let Some((heap, index)) = shader_slot(handle) else { return record_ends(handle) };
+        let hold = crate::slotfree::active();
+        if let Some(host) = heap.host.get() {
+            return free_apart(host, index, handle, hold);
+        }
+        // As [`apart_from_makings`]: with no host heap yet, the record ends
+        // under the lock its making replays the slots under; one made
+        // meanwhile may hold the slot's buffer view.
+        let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+        match heap.host.get() {
+            Some(host) => {
+                drop(pending);
+                free_apart(host, index, handle, hold);
+            }
+            None => record_ends(handle),
+        }
+        return;
+    }
     crate::texevents::slot_freed(handle);
     if crate::slotfree::active()
         && let Some((heap, index)) = shader_slot(handle)
@@ -1047,6 +1116,19 @@ pub fn view_slot_freeing(handle: u64) {
     {
         host.buffer_slot_freeing(index);
     }
+}
+
+/// The free of the slot at `handle`, slot `index` of `host`, apart from every
+/// making of it. `hold`: a slot holding a buffer view keeps it too.
+fn free_apart(host: &host::HostHeap, index: u32, handle: u64, hold: bool) {
+    host.slot_freeing(index, hold, || record_ends(handle));
+}
+
+/// The record at `handle` ends, and with it what the slot is to the registry,
+/// but for what it shows (`crate::texevents::freed_held`).
+fn record_ends(handle: u64) {
+    crate::slotfree::names_no_view(handle);
+    crate::texevents::slot_freed(handle);
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -1083,6 +1165,7 @@ pub fn view_slot_freed(handle: u64) {
 /// the making finds it over, and the next pass over the buffer views picked
 /// by index finds the slot changed.
 pub(crate) fn view_slot_returning(handle: u64) {
+    let _reading = SlotReading::begin();
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(host) = heap.host_after_replay()
     {
@@ -1097,21 +1180,29 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// Makes the host slot for the record at `handle` again, whatever it was
 /// made from (`crate::rt`: a structure view whose top level was built
 /// since; a submission's drain: a slot that shows a loaded handle whose
-/// levels it sent), as `by` makes it.
+/// levels it sent), as `by` makes it. The callers are not the threads that
+/// write the record ([`host::HostHeap::remake_apart`]).
 pub(crate) fn remake(handle: u64, by: host::By) {
+    let _reading = SlotReading::begin();
     if matches!(by, host::By::Drain) && crate::texevents::take_mip_creation_mirror(handle) {
         mirror(handle, host::By::Drain);
         return;
     }
-    remake_now(handle, by);
+    remake_with(handle, |host, index| host.remake_apart(index, handle, by));
 }
 
 fn remake_now(handle: u64, by: host::By) {
+    remake_with(handle, |host, index| host.remake(index, handle, by));
+}
+
+/// Runs `make` for the host slot behind `handle`, or leaves the slot to the
+/// making of its host heap.
+fn remake_with(handle: u64, make: impl FnOnce(&host::HostHeap, u32)) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
     if let Some(host) = heap.host.get() {
-        host.remake(index, handle, by);
+        make(host, index);
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1119,7 +1210,7 @@ fn remake_now(handle: u64, by: host::By) {
         None => pending.queue(index),
         Some(host) => {
             drop(pending);
-            host.remake(index, handle, by);
+            make(host, index);
         }
     }
 }
@@ -1186,6 +1277,7 @@ pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize], fresh: &
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
+    let _reading = SlotReading::begin();
     shader_slot(handle)?;
     view(handle).as_ref().and_then(structure_address)
 }
@@ -1205,6 +1297,7 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
 /// linger (`crate::texevents::lingered`), and the linger is still over
 /// (`host::HostHeap::unmake_shown`). True if it did.
 pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let _reading = SlotReading::begin();
     let Some((heap, index)) = shader_slot(handle) else {
         return false;
     };
@@ -1268,6 +1361,8 @@ pub(crate) fn release_dynamic_batch_opt(entries: &[(usize, u32, u32)], drain_kep
 
 /// Clears or remakes title descriptor slots in all live shader-visible view
 /// heaps whose `kept` resource belongs to a retired alias pool in `retired`.
+/// Submissions in the air may read those slots: only what
+/// `XIAOHU_POOL_RETIRE_BY_LOOK=0` asks for (`crate::poolheap::sweep_retired`).
 /// Returns `(nulled, remade)`.
 pub(crate) fn retire_pool_slots(retired: &[u64]) -> (usize, usize) {
     if retired.is_empty() {
@@ -1319,6 +1414,12 @@ impl Drop for Heap {
         // unchanged list permanently allocates another reader snapshot.
         if self.desc.shader_visible() || !crate::perf_flags::skip_unregistered_heap_snapshot() {
             shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+            // Out of the list: no reading finds it from here on. One that did
+            // may still read its records. (Bounded, so that nothing a making
+            // waits for can hold the title here for good.)
+            if !wait_for_slot_readers(std::time::Duration::from_secs(2)) {
+                tracing::warn!("a view heap ends while one of its slots may still be made: waited 2 s");
+            }
         } else {
             SHADER_HEAPS_PUBLISHED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2413,7 +2514,8 @@ pub(crate) fn make_waiting() {
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
             // (Looked up first: the handle is read only while its heap is
-            // there.)
+            // there, and that stays until this slot is done.)
+            let _reading = SlotReading::begin();
             let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
@@ -2455,10 +2557,11 @@ fn write_record(handle: u64, view: View) -> bool {
 /// With `XIAOHU_RECORDER_FAST` a view made right in one of the title's
 /// persistent tables counts as a write of the table, as a copy into it does
 /// ([`copy_simple`]). The title is not known to make one so; more binds rest on
-/// that count alone with the switch.
+/// that count alone with the switch. So does `XIAOHU_THIN_CHECK`, which finds a
+/// table written before its draws are translated by that count.
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     store_words(handle, i, generation, carried);
-    if carried.is_some() && crate::perf_flags::recorder_fast() {
+    if carried.is_some() && (crate::perf_flags::recorder_fast() || crate::list::thin_check::on()) {
         crate::tablefill::written(handle, 32);
     }
 }
@@ -2540,8 +2643,10 @@ pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        // The record's words are stored before the write counts done.
-        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::Release);
+        // The record's words are stored before the write counts done; and
+        // that is so to everyone before the writer asks the slot's key
+        // (`host::HostHeap::take_over`; the same instruction on x86).
+        self.0.fetch_add(STRIPE_DONE - 1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -3000,6 +3105,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// not linger when a descriptor slot is reused.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
+    crate::list::thin_before_view_write(handle, 32);
     let fast_cache = crate::perf_flags::desc_placed_cache_fast();
     let (address, size) = if fast_cache {
         if desc.is_null() {
@@ -3057,6 +3163,7 @@ pub(crate) extern "system" fn create_srv(
     handle: u64,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
+    crate::list::thin_before_view_write(handle, 32);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -3069,6 +3176,7 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
+    crate::list::thin_before_view_write(handle, 32);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -3083,6 +3191,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
+    crate::list::thin_before_view_write(handle, 32);
     let Some(mut raw_res) = words(resource) else { return };
     let Some(raw_desc) = words(desc) else { return };
     let mode = crate::perf_flags::fast_placed_view();
@@ -3268,6 +3377,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = xiaohu_tracy::zone_fine!("views: the title creates a view");
+    crate::list::thin_before_view_write(handle, 32);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
@@ -3597,6 +3707,50 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+/// A heap the title releases stays until the readings of its slots are over.
+#[cfg(test)]
+mod slot_reading_tests {
+    use super::{SlotReading, registered_test_view_heap, shader_slot, wait_for_slot_readers};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_heap_outlives_the_readings_that_found_it() {
+        crate::host::alone_in_process::alone(module_path!(), "a_heap_outlives_the_readings_that_found_it", &[], || {
+            const BOUND: Duration = Duration::from_secs(60);
+            let (made, get) = mpsc::channel();
+            let (ended, end) = mpsc::channel();
+            let (go, start) = mpsc::channel::<()>();
+            let title = std::thread::spawn(move || {
+                let heap = registered_test_view_heap();
+                made.send(heap.start).unwrap();
+                start.recv().unwrap();
+                drop(heap);
+                ended.send(()).unwrap();
+            });
+            let handle = get.recv_timeout(BOUND).unwrap();
+            let outer = SlotReading::begin();
+            // One in another, as a making reads a slot of its own.
+            let inner = SlotReading::begin();
+            assert!(shader_slot(handle).is_some());
+            go.send(()).unwrap();
+            let began = Instant::now();
+            while shader_slot(handle).is_some() {
+                assert!(began.elapsed() < BOUND, "the heap never left the list");
+                std::thread::yield_now();
+            }
+            // Out of the list, and there: its end waits for both readings.
+            drop(inner);
+            assert!(end.recv_timeout(Duration::from_millis(50)).is_err(), "the heap ended under a reading");
+            assert!(!wait_for_slot_readers(Duration::ZERO));
+            drop(outer);
+            end.recv_timeout(BOUND).unwrap();
+            title.join().unwrap();
+            assert!(wait_for_slot_readers(Duration::ZERO));
+        });
+    }
+}
 
 /// The slot-upkeep worker's word, its queue and its line.
 #[cfg(test)]
@@ -4127,27 +4281,47 @@ mod tests {
         );
     }
 
+    /// Views written in and beside a persistent table: only those in it count,
+    /// once `counts` was called (`first`: a write before that, which does not).
+    fn views_written_in_a_table(first: bool, counts: fn()) {
+        #[repr(align(32))]
+        struct Slots([[u32; 8]; 4]);
+        let mut slots = Box::new(Slots([[0; 8]; 4]));
+        let base = std::ptr::from_mut(&mut *slots) as u64;
+        let at = |k: u64| base + 32 * k;
+        // Slots 1 and 2 are the table.
+        let table = at(1);
+        let outside = [at(0), at(3)];
+        crate::tablefill::set_persistent_for_test(table, 2);
+        let before = crate::tablefill::writes(0);
+        if first {
+            super::write_words(table + 32, 1, 1, Some([0; 5]));
+            assert_eq!(crate::tablefill::writes(0), before);
+        }
+        counts();
+        super::write_words(table + 32, 1, 1, Some([0; 5]));
+        assert_eq!(crate::tablefill::writes(0), before + 1);
+        for handle in outside {
+            super::write_words(handle, 1, 1, Some([0; 5]));
+        }
+        assert_eq!(crate::tablefill::writes(0), before + 1);
+        assert_eq!(slots.0.map(|slot| slot[0]), [VIEW_TAG, 0, VIEW_TAG, VIEW_TAG]);
+    }
+
     #[test]
     fn a_view_made_in_a_persistent_table_counts_as_a_write_of_it() {
         let name = "a_view_made_in_a_persistent_table_counts_as_a_write_of_it";
         crate::host::alone_in_process::alone(module_path!(), name, &[("XIAOHU_RECORDER_FAST", "1")], || {
-            #[repr(align(32))]
-            struct Slots([[u32; 8]; 4]);
-            let mut slots = Box::new(Slots([[0; 8]; 4]));
-            let base = std::ptr::from_mut(&mut *slots) as u64;
-            let at = |k: u64| base + 32 * k;
-            // Slots 1 and 2 are the table.
-            let table = at(1);
-            let outside = [at(0), at(3)];
-            crate::tablefill::set_persistent_for_test(table, 2);
-            let before = crate::tablefill::writes(0);
-            super::write_words(table + 32, 1, 1, Some([0; 5]));
-            assert_eq!(crate::tablefill::writes(0), before + 1);
-            for handle in outside {
-                super::write_words(handle, 1, 1, Some([0; 5]));
-            }
-            assert_eq!(crate::tablefill::writes(0), before + 1);
-            assert_eq!(slots.0.map(|slot| slot[0]), [VIEW_TAG, 0, VIEW_TAG, VIEW_TAG]);
+            views_written_in_a_table(false, || ());
+        });
+    }
+
+    #[test]
+    fn the_check_of_the_deferred_lists_counts_a_view_made_in_a_persistent_table() {
+        let name = "the_check_of_the_deferred_lists_counts_a_view_made_in_a_persistent_table";
+        let switches = [("XIAOHU_RECORDER_FAST", "0"), ("XIAOHU_THIN_CHECK", "1")];
+        crate::host::alone_in_process::alone(module_path!(), name, &switches, || {
+            views_written_in_a_table(true, || assert!(crate::list::thin_check::start()));
         });
     }
 

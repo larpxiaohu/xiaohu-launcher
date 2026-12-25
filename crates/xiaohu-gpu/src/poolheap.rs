@@ -60,10 +60,13 @@
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock
-//! (`crate::regions`) is taken, and `xiaohu_hle`'s table of pages is
-//! asked without waiting for it. A place is fixed per member and nothing
-//! is reserved by asking: a copy made and let go unused (another thread's
-//! was stored first) leaves nothing behind.
+//! (`crate::regions`) is taken. A layout is made with it let go ([`place_in`]):
+//! whoever asks for a place meanwhile waits for that making, with the
+//! texture's lock held as when it waited for the lock, so a making takes no
+//! texture's lock; `xiaohu_hle`'s table of pages is asked without waiting for
+//! it. A place is fixed per member and nothing is reserved by asking: a copy
+//! made and let go unused (another thread's was stored first) leaves nothing
+//! behind.
 //! A submission takes it for its look at the replaced layouts with only its
 //! own lock held, and never while it looks at or makes slots.
 
@@ -71,7 +74,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -93,6 +96,7 @@ const SMALL_ALIGN: u64 = 4 << 10;
 const SMALL_MOST: u64 = 128 << 10;
 
 /// A title object at an address of the pool.
+#[derive(Clone)]
 struct Member {
     /// The object (several may be made at one address; the last is the
     /// member).
@@ -318,10 +322,14 @@ const USED_PAIRS_MOST: usize = 64;
 static OVERLAPS_UNTOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// For the long-run line (`crate::longrun`): live-overlap pairs told, and
-/// sightings of untold pairs after the cap ([`OVERLAPS_UNTOLD`]).
-pub(crate) fn overlap_pairs() -> (usize, u64) {
+/// sightings of untold pairs after the cap ([`OVERLAPS_UNTOLD`]). `None`: they
+/// are not followed ([`watches_overlaps`]).
+pub(crate) fn overlap_pairs() -> Option<(usize, u64)> {
+    if !crate::perf_flags::pool_overlap_check() {
+        return None;
+    }
     let told = OVERLAP_TRACKER.get().map_or(0, |m| m.lock().unwrap_or_else(|e| e.into_inner()).reported_pairs.len());
-    (told, OVERLAPS_UNTOLD.load(std::sync::atomic::Ordering::Relaxed))
+    Some((told, OVERLAPS_UNTOLD.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 fn overlap_tracker() -> std::sync::MutexGuard<'static, PoolOverlapTracker> {
@@ -388,10 +396,13 @@ pub(crate) fn note_submitted_pool_textures(
     }
 }
 
-/// Whether a layout of the pool is alive, so that a texture may lie in one.
+/// Whether the lists submitted are to tell their pooled textures
+/// ([`note_submitted_pool_textures`]): a layout of the pool is alive, so that a
+/// texture may lie in one, and somebody asked (`XIAOHU_POOL_OVERLAP_CHECK`).
+/// Nothing but log lines comes of it.
 #[inline]
-pub(crate) fn any_alive() -> bool {
-    POOLS_ALIVE.load(Relaxed) != 0
+pub(crate) fn watches_overlaps() -> bool {
+    POOLS_ALIVE.load(Relaxed) != 0 && crate::perf_flags::pool_overlap_check()
 }
 
 /// Removes a dropped pooled host texture from [`OVERLAP_TRACKER`].
@@ -982,30 +993,62 @@ fn enqueue_retire(pool_id: u64) {
 /// Drops any cached layouts whose reservation/placement has been freed by the
 /// title and schedules their pool ids for fence-safe descriptor-slot cleanup.
 fn retire_stale_layouts() {
-    let placement = crate::regions::pool_placements();
-    let live = crate::regions::pool_ranges();
-    let (dropped_ids, due) = {
-        let mut g = state();
-        let Some(s) = g.as_mut() else {
-            LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
-            return;
-        };
-        let (gone, due) = s.replace(placement, &live);
-        s.publish();
-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-        (gone, due)
-    };
-    LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
-    for id in dropped_ids {
-        enqueue_retire(id);
+    retire_stale_in(&STATE, pool_now);
+}
+
+/// [`retire_stale_layouts`] of `state`. `now` ([`pool_now`]) is asked with the
+/// lock held: asked before the wait for it, a layout made and a refusal noted
+/// meanwhile, of a newer placement, would be replaced and forgotten.
+fn retire_stale_in(state: &Mutex<Option<State>>, now: impl FnOnce() -> (u64, Vec<(usize, usize)>)) {
+    let mut let_go = LetGo::default();
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    let (placement, live) = now();
+    if let Some(s) = g.as_mut() {
+        (let_go.ids, let_go.heaps) = s.catch_up(placement, &live);
+    } else {
+        LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
     }
-    retire(due);
+}
+
+/// Which placement of the pool there is now, and its reservations: at least
+/// those of that placement (`crate::regions::pool_placements`).
+fn pool_now() -> (u64, Vec<(usize, usize)>) {
+    let placement = crate::regions::pool_placements();
+    (placement, crate::regions::pool_ranges())
+}
+
+/// What a replacement of layouts leaves to do ([`State::replace`]), done when
+/// dropped, on the way out of a panic too: the ids of their pools go to the
+/// cleanup of slots, the heaps no title object outlived to retirement. To be
+/// declared before [`STATE`]'s guard and a [`Making`], so that it comes behind
+/// both: what ends there may take that lock, or the lock of a texture whose
+/// thread waits for the making.
+#[derive(Default)]
+struct LetGo {
+    ids: Vec<u64>,
+    heaps: Vec<Heaps>,
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        for id in std::mem::take(&mut self.ids) {
+            enqueue_retire(id);
+        }
+        retire(std::mem::take(&mut self.heaps));
+    }
 }
 
 /// Called from `Host::texture_send` on the submitter thread before the new
 /// submission's command lists execute: advances retiring alias pools through
-/// `WaitFrames -> WaitFence` and clears/remakes any `HostHeap::kept` slots
-/// pointing into fence-completed retired pools.
+/// `WaitFrames -> WaitFence`, then has the `HostHeap::kept` slots pointing into
+/// fence-completed retired pools looked at.
+///
+/// The fence tells only of submissions up to the one that armed it. A title
+/// object of the layout may outlive it, its slot be read by every submission
+/// since, and those run now: so nothing is written here. The look is the next
+/// submission's (`crate::host` `let_replaced_pools_go`): under the submission
+/// lock, after every flight has landed, and only of slots that no longer show
+/// what their record names.
 ///
 /// Fast path during steady play (no pool retiring, placement unchanged):
 /// two relaxed atomic loads.
@@ -1033,6 +1076,23 @@ pub(crate) fn sweep_retired() {
         crate::host::retire(PoolFenceToken { done });
     }
     if ready.is_empty() {
+        return;
+    }
+    if crate::perf_flags::pool_retire_by_look() {
+        let looks = {
+            let mut g = state();
+            g.as_mut().map_or(0, |s| {
+                let looks = s.look_again(&ready);
+                s.publish();
+                looks
+            })
+        };
+        let (pools_alive, heaps_alive, bytes_alive) = alive();
+        tracing::info!(
+            "alias pool: retired pool(s) {ready:?} have settled: {looks} of them looked at once more at the next \
+             submission; {pools_alive} pool(s) alive ({heaps_alive} heap(s), {} MB)",
+            bytes_alive >> 20,
+        );
         return;
     }
     let (nulled, remade) = crate::descriptor::retire_pool_slots(&ready);
@@ -1134,6 +1194,8 @@ struct State {
     /// Reservations (with their placement) no heap could be made for: not
     /// tried again.
     refused: Vec<(usize, usize, u64)>,
+    /// A layout is being made with the lock let go ([`place_in`]).
+    making: bool,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
@@ -1174,6 +1236,16 @@ impl State {
             });
         }
         (dropped_ids, due)
+    }
+
+    /// The title's pool is at `placement` now, its reservations are `live`:
+    /// [`State::replace`], and what was refused for others is forgotten.
+    fn catch_up(&mut self, placement: u64, live: &[(usize, usize)]) -> (Vec<u64>, Vec<Heaps>) {
+        let left = self.replace(placement, live);
+        self.publish();
+        self.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
+        left
     }
 
     /// `object` at `address` ended. A layout it was the last live title
@@ -1264,12 +1336,58 @@ impl State {
         Looked { ended, evict }
     }
 
+    /// The replaced layouts `ids` are due a look at the next submission, one
+    /// beside those of [`LOOKS`] (the count and the later ones' times stay).
+    /// How many of them are still here.
+    fn look_again(&mut self, ids: &[u64]) -> usize {
+        let mut found = 0;
+        for r in self.replaced.iter_mut().filter(|r| ids.contains(&r.id)) {
+            r.due = 0;
+            r.looks = r.looks.saturating_sub(1);
+            found += 1;
+        }
+        found
+    }
+
     /// The layouts (by id) that something still holds [`LISTS_AFTER`] looks
     /// or more after the title replaced them, with every title object of
     /// theirs released.
     fn left_behind(&self) -> Vec<u64> {
         let left = |r: &&Replaced| r.looks >= LISTS_AFTER && matches!(r.eviction, Eviction::Handed);
         self.replaced.iter().filter(left).map(|r| r.id).collect()
+    }
+
+    /// The making of the layout of a reservation's placement ended with
+    /// `laid`: it stands from here on, or is noted so that it is not tried
+    /// again. The answer to the ask it was made for.
+    fn laid(
+        &mut self,
+        (range, placement): ((usize, usize), u64),
+        (address, desc): (usize, &D3D12_RESOURCE_DESC),
+        laid: Result<Layout, Why>,
+    ) -> Answer {
+        match laid {
+            Ok(layout) => {
+                let textures = if crate::perf_flags::tex_obj_ahead().is_enabled() {
+                    collect_placed_texture_objects(&layout, &self.members, range, address)
+                } else {
+                    Vec::new()
+                };
+                let place = lookup_place(&layout, address, desc);
+                self.layouts.push(layout);
+                self.publish();
+                Answer { place, laid_out: true, textures }
+            }
+            Err(Why::Busy) => {
+                COUNT[BUSY].fetch_add(1, Relaxed);
+                Answer::default()
+            }
+            Err(why @ (Why::NoHeap | Why::Room)) => {
+                COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
+                self.refused.push((range.0, range.1, placement));
+                Answer::default()
+            }
+        }
     }
 
     /// Tells [`replaced_due`] what there is to look at.
@@ -1280,6 +1398,8 @@ impl State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// Told when the making of a layout is over ([`State::making`]).
+static LAID_OUT_NOW: Condvar = Condvar::new();
 
 /// The earliest placement a layout stands for, and when the next look for
 /// the slots of a replaced one is due (`u64::MAX`: none): what
@@ -1614,7 +1734,7 @@ fn retire(due: Vec<Heaps>) {
     for heaps in due {
         #[cfg(test)]
         HANDED.fetch_add(1, Relaxed);
-        crate::host::retire(Evicted(heaps));
+        crate::host::retire_after_lists(Evicted(heaps), crate::host::retire);
     }
 }
 
@@ -2138,6 +2258,246 @@ mod replaced_tests {
         (ended, evict)
     }
 
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A state with one member, a buffer of one page at the pool's start.
+    fn one_member() -> Mutex<Option<State>> {
+        let mut s = laid_out(&[]);
+        s.objects.insert(10, (POOL.0, 1));
+        s.members.insert(
+            POOL.0,
+            Member { object: 10, end: POOL.0 + PAGE, desc: buffer_desc(PAGE as u64), casts: Box::default(), initial_layout: 0 },
+        );
+        Mutex::new(Some(s))
+    }
+
+    /// That member's layout, of placement 1, in a heap of its own.
+    fn its_layout() -> Layout {
+        // SAFETY: the mock answers the calls every object has; no other is made.
+        let heap = unsafe { ID3D12Heap::from_raw(crate::host::pix_test_support::mock_resource().into_raw()) };
+        let place = Place { heap: 0, offset: 3 << 16, size: 1, has_overlap: false, desc: buffer_desc(PAGE as u64) };
+        Layout {
+            id: 77,
+            range: POOL,
+            placement: 1,
+            heaps: vec![heap],
+            places: HashMap::from([(POOL.0, place)]),
+            excluded: HashSet::new(),
+        }
+    }
+
+    /// Asks for the member's place, a layout made with `lay`: its offset.
+    fn ask(
+        state: &Mutex<Option<State>>,
+        made: &Condvar,
+        apart: bool,
+        lay: impl FnOnce(&BTreeMap<usize, Member>) -> Result<Layout, Why>,
+    ) -> Option<u64> {
+        ask_at((state, made), (1, 1), &[POOL], apart, lay)
+    }
+
+    /// [`ask`] of placement `of` while the title is at placement `now`, with
+    /// the reservations `live`.
+    fn ask_at(
+        (state, made): (&Mutex<Option<State>>, &Condvar),
+        (of, now): (u64, u64),
+        live: &[(usize, usize)],
+        apart: bool,
+        lay: impl FnOnce(&BTreeMap<usize, Member>) -> Result<Layout, Why>,
+    ) -> Option<u64> {
+        let desc = buffer_desc(PAGE as u64);
+        place_in((state, made), (POOL.0, &desc), (POOL, of), apart, || (now, live.to_vec()), lay)
+            .place
+            .map(|(_, span, _)| span.offset)
+    }
+
+    /// The title places the pool again, and the new placement's layout is made
+    /// or refused while a thread of the world before waits with its ask: that
+    /// thread makes no second heap and takes nothing back.
+    #[test]
+    fn an_ask_that_waited_out_its_world_leaves_the_next_one_alone() {
+        for refused in [true, false] {
+            let (state, made) = (one_member(), Condvar::new());
+            let (state, made) = (&state, &made);
+            let (begun, has_begun) = std::sync::mpsc::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            std::thread::scope(|t| {
+                let newer = t.spawn(move || {
+                    ask_at((state, made), (2, 2), &[POOL], true, |_| {
+                        begun.send(()).unwrap();
+                        may_go_on.recv_timeout(WAIT).unwrap();
+                        if refused { Err(Why::Room) } else { Ok(Layout { placement: 2, ..its_layout() }) }
+                    })
+                });
+                has_begun.recv_timeout(WAIT).unwrap();
+                let older = t.spawn(move || {
+                    ask_at((state, made), (1, 2), &[POOL], true, |_| unreachable!("a second heap, for a world that ended"))
+                });
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                go_on.send(()).unwrap();
+                assert_eq!(newer.join().unwrap(), (!refused).then_some(3 << 16));
+                assert_eq!(older.join().expect("no making"), None);
+            });
+            let g = state.lock().unwrap();
+            let s = g.as_ref().unwrap();
+            assert_eq!(placements(s), (if refused { vec![] } else { vec![2] }, vec![]));
+            assert_eq!(s.refused, if refused { vec![(POOL.0, POOL.1, 2)] } else { vec![] });
+        }
+        // The reservation is gone, no other made yet.
+        let (state, made) = (one_member(), Condvar::new());
+        assert_eq!(ask_at((&state, &made), (1, 1), &[ELSEWHERE], true, |_| unreachable!("no reservation")), None);
+    }
+
+    /// The layouts a making replaced are let go of though it unwinds, with the
+    /// lock let go or held.
+    #[test]
+    fn a_making_that_unwinds_lets_go_of_what_it_replaced() {
+        for (apart, id) in [(true, 0x10c5_0001), (false, 0x10c5_0002)] {
+            let (state, made) = (one_member(), Condvar::new());
+            {
+                let mut g = state.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                s.layouts = laid_out(&[(ELSEWHERE, 0)]).layouts;
+                s.layouts[0].id = id;
+            }
+            let handed = HANDED.load(Relaxed);
+            let (state, made) = (&state, &made);
+            std::thread::scope(|t| {
+                let unwinds = t.spawn(move || ask(state, made, apart, |_| panic!("test: a making that unwinds")));
+                assert!(unwinds.join().is_err());
+            });
+            let queued = RETIRE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().any(|e| e.pool_id == id);
+            assert!(queued, "its slots are never cleaned, apart {apart}");
+            assert!(HANDED.load(Relaxed) > handed, "its heaps are never evicted, apart {apart}");
+            // (Held over the panic, the lock is poisoned; ours are taken all the same.)
+            assert!(!state.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().making);
+        }
+    }
+
+    /// A sweep that waited for the lock while the title placed the pool again
+    /// and the layout was made goes by the pool as it is then.
+    #[test]
+    fn a_sweep_that_waited_leaves_the_newer_layout() {
+        let state = Mutex::new(Some(laid_out(&[])));
+        let world = Mutex::new((1u64, vec![POOL]));
+        std::thread::scope(|t| {
+            let mut g = state.lock().unwrap();
+            let sweep = t.spawn(|| retire_stale_in(&state, || world.lock().unwrap().clone()));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            *world.lock().unwrap() = (2, vec![ELSEWHERE]);
+            let s = g.as_mut().unwrap();
+            s.layouts = laid_out(&[(ELSEWHERE, 2)]).layouts;
+            s.refused.push((ELSEWHERE.0, ELSEWHERE.1, 2));
+            drop(g);
+            sweep.join().unwrap();
+        });
+        let g = state.lock().unwrap();
+        let s = g.as_ref().unwrap();
+        assert_eq!(placements(s), (vec![2], vec![]));
+        assert_eq!(s.refused.len(), 1);
+    }
+
+    /// While a layout is made the title releases objects and a submission
+    /// looks at the replaced ones; a second thread that asks for a place takes
+    /// it from that layout.
+    #[test]
+    fn a_layout_is_made_with_the_pools_lock_free_and_once_for_all_who_ask() {
+        let (state, made, makings) = (one_member(), Condvar::new(), AtomicUsize::new(0));
+        let (state, made, makings) = (&state, &made, &makings);
+        let (begun, has_begun) = std::sync::mpsc::channel();
+        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|t| {
+            let first = t.spawn(move || {
+                ask(state, made, true, |members| {
+                    makings.fetch_add(1, Relaxed);
+                    assert_eq!(members.len(), 1);
+                    begun.send(()).unwrap();
+                    may_go_on.recv_timeout(WAIT).unwrap();
+                    Ok(its_layout())
+                })
+            });
+            has_begun.recv_timeout(WAIT).unwrap();
+            {
+                let mut g = state.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                assert!(s.making && s.due(0).is_empty());
+                assert!(!s.gone(10, POOL.0));
+            }
+            let second = t.spawn(move || {
+                ask(state, made, true, |_| {
+                    makings.fetch_add(1, Relaxed);
+                    Ok(its_layout())
+                })
+            });
+            // Time for it to come to the wait (the answers are the same if not).
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            go_on.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Some(3 << 16));
+            assert_eq!(second.join().unwrap(), Some(3 << 16));
+        });
+        assert_eq!(makings.load(Relaxed), 1);
+        assert!(!state.lock().unwrap().as_ref().unwrap().making);
+        // As before, under the lock: the same answer.
+        let state = one_member();
+        assert_eq!(ask(&state, made, false, |_| Ok(its_layout())), Some(3 << 16));
+    }
+
+    /// A making that found the table of pages busy, or did not come back at
+    /// all, leaves the next to whoever waited; one refused is not tried again.
+    #[test]
+    fn a_failed_making_of_a_layout_wakes_the_next() {
+        let (state, made) = (one_member(), Condvar::new());
+        let (state, made) = (&state, &made);
+        for unwinds in [false, true] {
+            let (begun, has_begun) = std::sync::mpsc::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            std::thread::scope(|t| {
+                let first = t.spawn(move || {
+                    ask(state, made, true, |_| {
+                        begun.send(()).unwrap();
+                        may_go_on.recv_timeout(WAIT).unwrap();
+                        assert!(!unwinds, "test: a making that unwinds");
+                        Err(Why::Busy)
+                    })
+                });
+                has_begun.recv_timeout(WAIT).unwrap();
+                let second = t.spawn(move || ask(state, made, true, |_| Ok(its_layout())));
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                go_on.send(()).unwrap();
+                match first.join() {
+                    Ok(place) => assert!(!unwinds && place.is_none()),
+                    Err(_) => assert!(unwinds),
+                }
+                assert_eq!(second.join().unwrap(), Some(3 << 16));
+            });
+            state.lock().unwrap().as_mut().unwrap().layouts.clear();
+        }
+        assert_eq!(ask(state, made, true, |_| Err(Why::Room)), None);
+        assert_eq!(ask(state, made, true, |_| unreachable!("refused for this placement")), None);
+    }
+
+    /// The title places the pool again while a layout is made: the layout
+    /// stands for the placement before, and is replaced by the next look, its
+    /// heap handed on at once since no title object outlived it.
+    #[test]
+    fn a_layout_whose_world_ended_while_it_was_made_is_replaced() {
+        let (state, made) = (one_member(), Condvar::new());
+        let place = ask(&state, &made, true, |_| {
+            let mut g = state.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(!s.gone(10, POOL.0));
+            assert!(s.replace(2, &[ELSEWHERE]).0.is_empty());
+            Ok(its_layout())
+        });
+        assert_eq!(place, Some(3 << 16), "the ask was of that placement");
+        let mut g = state.lock().unwrap();
+        let s = g.as_mut().unwrap();
+        assert_eq!(placements(s), (vec![1], vec![]));
+        let (ids, due) = s.replace(2, &[ELSEWHERE]);
+        assert_eq!((ids, due.len()), (vec![77], 1));
+        assert_eq!(placements(s), (vec![], vec![1]));
+    }
+
     /// The line of what holds a replaced layout tells the textures lists
     /// hold from the rest.
     #[test]
@@ -2300,6 +2660,33 @@ mod replaced_tests {
         assert!(!s.gone(10, POOL.0), "no look is due for a layout let go of");
     }
 
+    /// A replaced layout whose lists have run is looked at once more, by the
+    /// submission that waits for the card, while its title object lives: what
+    /// slots show of the object is kept, and nothing is evicted. The looks
+    /// after it come as often and as late as without it.
+    #[test]
+    fn a_settled_layout_is_looked_at_once_more_beside_its_looks() {
+        let mut s = with_owner();
+        s.layouts[0].id = 5;
+        s.replace(2, &[POOL]);
+        let begun = begin(&mut s, 0);
+        assert!(end(&mut s, 0, &begun, 1).1.is_empty());
+        assert!(begin(&mut s, 60).is_empty(), "the second look is not due yet");
+
+        assert_eq!(s.look_again(&[4, 5]), 1);
+        let begun = begin(&mut s, 60);
+        assert_eq!(begun, [1]);
+        assert!(end(&mut s, 60, &begun, 1).1.is_empty(), "the owner lives");
+        assert_eq!((s.replaced[0].looks, s.replaced[0].due), (1, 60 + LOOK_AGAIN_MS));
+
+        // Released before the extra look: that one evicts.
+        assert!(s.gone(10, POOL.0));
+        assert_eq!(s.look_again(&[5]), 1);
+        let begun = begin(&mut s, 61);
+        assert_eq!(end(&mut s, 61, &begun, 1).1.len(), 1);
+        assert_eq!(s.look_again(&[4]), 0, "a layout that is not here");
+    }
+
     /// After the last of its looks, a layout whose title object still lives
     /// is no longer looked at, but kept: the release brings one more look,
     /// and the heaps are evicted after it.
@@ -2424,6 +2811,8 @@ pub(crate) fn hold_in_pool(resource: &ID3D12Resource, heap: &ID3D12Heap, pool_id
     if !hold(resource, heap) {
         return false;
     }
+    // Before anyone has the resource: a view slot that shows it is marked.
+    crate::descriptor::host::note_placed(resource.as_raw() as usize);
     let bytes = pool_id.to_le_bytes();
     // SAFETY: plain 8-byte private data copy onto a live D3D12 resource.
     if let Err(e) = unsafe { resource.SetPrivateData(&POOL_ID_KEY, bytes.len() as u32, Some(bytes.as_ptr().cast())) } {
@@ -2437,6 +2826,7 @@ pub(crate) fn hold_in_pool(resource: &ID3D12Resource, heap: &ID3D12Heap, pool_id
 /// does.
 #[cfg(test)]
 pub(crate) fn tag_for_test(resource: &ID3D12Resource, pool_id: u64) {
+    crate::descriptor::host::note_placed(resource.as_raw() as usize);
     let bytes = pool_id.to_le_bytes();
     // SAFETY: plain 8-byte private data copy onto a live D3D12 resource.
     unsafe { resource.SetPrivateData(&POOL_ID_KEY, bytes.len() as u32, Some(bytes.as_ptr().cast())) }
@@ -2506,6 +2896,7 @@ fn lookup_place(layout: &Layout, address: usize, desc: &D3D12_RESOURCE_DESC) -> 
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, PoolSpan, u64)> {
     let range = crate::regions::pool_range_of(address)?;
+    crate::over_loads::world_loads(false);
     if !crate::cardmem::share_pool()
         && !crate::cardmem::may_share_by_need()
         && !crate::cardmem::may_share_by_commit()
@@ -2517,79 +2908,120 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Pool
     let one_heap = crate::host::host()?
         .options()
         .is_some_and(|options| options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0);
-    let mut dropped_ids: Vec<u64> = Vec::new();
-    let mut due: Vec<Heaps> = Vec::new();
-    let mut precreate_pool: Vec<usize> = Vec::new();
-    let mut laid_out_new_pool = false;
-    let result = {
-        let mut g = state();
-        let Some(s) = g.as_mut() else {
-            return None;
-        };
-        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
-            // The layouts of placements before this one, and of reservations the
-            // title freed, are replaced: a submission has their heaps let go and
-            // retired-pool descriptor cleanup clears stale slots.
-            let live = crate::regions::pool_ranges();
-            (dropped_ids, due) = s.replace(placement, &live);
-            s.publish();
-            s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
-            LAST_CHECKED_PLACEMENT.store(placement, Relaxed);
-            if s.refused.contains(&(range.0, range.1, placement)) {
-                None
-            } else {
-                match lay_out(&s.members, range, placement, one_heap) {
-                    Ok(layout) => {
-                        laid_out_new_pool = true;
-                        if crate::perf_flags::tex_obj_ahead().is_enabled() {
-                            precreate_pool =
-                                collect_placed_texture_objects(&layout, &s.members, range, address);
-                        }
-                        s.layouts.push(layout);
-                        s.publish();
-                        s.layouts
-                            .iter()
-                            .find(|l| l.range == range && l.placement == placement)
-                            .and_then(|layout| lookup_place(layout, address, desc))
-                    }
-                    Err(Why::Busy) => {
-                        COUNT[BUSY].fetch_add(1, Relaxed);
-                        None
-                    }
-                    Err(why @ (Why::NoHeap | Why::Room)) => {
-                        COUNT[NO_HEAP].fetch_add(u64::from(matches!(why, Why::NoHeap)), Relaxed);
-                        s.refused.push((range.0, range.1, placement));
-                        None
-                    }
-                }
-            }
-        } else {
-            s.layouts
-                .iter()
-                .find(|l| l.range == range && l.placement == placement)
-                .and_then(|layout| lookup_place(layout, address, desc))
-        }
-    };
-    for id in dropped_ids {
-        enqueue_retire(id);
-    }
-    retire(due);
+    let Answer { place, laid_out: laid_out_new_pool, textures: precreate_pool } = place_in(
+        (&STATE, &LAID_OUT_NOW),
+        (address, desc),
+        (range, placement),
+        crate::perf_flags::pool_make_apart(),
+        pool_now,
+        |members| lay_out(members, range, placement, one_heap),
+    );
     if !precreate_pool.is_empty() {
         crate::alloc_bg::enqueue_tex_objs_pool(&precreate_pool);
     }
-    if laid_out_new_pool && crate::perf_flags::scratch_prewarm() {
-        crate::alloc_bg::enqueue_scratch_prewarm_once();
-    }
-    if laid_out_new_pool && crate::perf_flags::cmd_prewarm() {
-        crate::alloc_bg::enqueue_cmd_prewarm_once();
-    }
-    if laid_out_new_pool && crate::perf_flags::helper_prewarm() {
-        crate::alloc_bg::enqueue_helper_prewarm_once();
-    }
     if laid_out_new_pool {
-        crate::upscaler_prewarm::behind_loading();
+        crate::over_loads::world_loads(true);
     }
-    result
+    place
+}
+
+/// What [`place_in`] found, and what [`place`] does behind it with no lock
+/// held.
+#[derive(Default)]
+struct Answer {
+    place: Option<(ID3D12Heap, PoolSpan, u64)>,
+    /// This ask made the layout; the title's textures placed in it, to be
+    /// made ahead.
+    laid_out: bool,
+    textures: Vec<usize>,
+}
+
+/// The making of a layout under way ([`State::making`]). Over when dropped, on
+/// the way out of a panic too: whoever waits for it asks again.
+struct Making<'a> {
+    state: &'a Mutex<Option<State>>,
+    made: &'a Condvar,
+}
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.state.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            s.making = false;
+        }
+        self.made.notify_all();
+    }
+}
+
+/// The place of the member at `address`, of host description `desc`, in the
+/// layout of reservation `range`'s placement `placement`; made with `lay` if
+/// there is none yet. `now`: [`pool_now`], asked with the lock held.
+///
+/// `None` for an ask whose placement is over by the time it has the lock (it
+/// may have waited for the making of the next one): it changes nothing. Its
+/// texture is of the world that ended and has memory of its own; a layout for
+/// it would be a second heap of that size, and would take back what was noted
+/// of the newer placement.
+///
+/// `apart` (`XIAOHU_POOL_MAKE_APART`): the layout is made with the lock let go,
+/// from the members as they were when its making began. Packing them and the
+/// heap (764 MB on a 12 GB card) take some 20 ms, and meanwhile a submission
+/// looks at the replaced layouts and the title makes and releases resources.
+/// One layout is made at a time, whatever it is of (whether the pool shares by
+/// need is settled by the first, `crate::cardmem::share_pool_of`): another
+/// thread that asks for a place waits, and takes it from the layout made, or
+/// makes one itself where that failed. A member the title makes meanwhile is
+/// one made after the layout, as it was when it waited for the lock. If the
+/// title places the pool again meanwhile, the layout stands for the placement
+/// before and the next submission replaces it ([`State::publish`],
+/// [`replaced_due`]).
+fn place_in(
+    (state, made): (&Mutex<Option<State>>, &Condvar),
+    (address, desc): (usize, &D3D12_RESOURCE_DESC),
+    (range, placement): ((usize, usize), u64),
+    apart: bool,
+    now: impl FnOnce() -> (u64, Vec<(usize, usize)>),
+    lay: impl FnOnce(&BTreeMap<usize, Member>) -> Result<Layout, Why>,
+) -> Answer {
+    let mut let_go = LetGo::default();
+    let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = lock();
+    loop {
+        let Some(s) = g.as_ref() else { return Answer::default() };
+        if let Some(layout) = s.layouts.iter().find(|l| l.range == range && l.placement == placement) {
+            return Answer { place: lookup_place(layout, address, desc), ..Answer::default() };
+        }
+        if !s.making {
+            break;
+        }
+        g = made.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    let Some(s) = g.as_mut() else { return Answer::default() };
+    // What the ask was decided on was read before the wait: asked again.
+    let (latest, live) = now();
+    if latest != placement || !live.contains(&range) {
+        return Answer::default();
+    }
+    // The layouts of placements before this one, and of reservations the
+    // title freed, are replaced: a submission has their heaps let go and
+    // retired-pool descriptor cleanup clears stale slots.
+    (let_go.ids, let_go.heaps) = s.catch_up(placement, &live);
+    if s.refused.contains(&(range.0, range.1, placement)) {
+        return Answer::default();
+    }
+    if !apart {
+        let laid = lay(&s.members);
+        return s.laid((range, placement), (address, desc), laid);
+    }
+    let members: BTreeMap<usize, Member> =
+        s.members.range(range.0..range.1).map(|(&at, m)| (at, m.clone())).collect();
+    s.making = true;
+    drop(g);
+    let making = Making { state, made };
+    let laid = lay(&members);
+    // In place before the making is over: nobody finds neither.
+    let answer = lock().as_mut().map_or_else(Answer::default, |s| s.laid((range, placement), (address, desc), laid));
+    drop(making);
+    answer
 }
 
 enum Why {

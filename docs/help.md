@@ -52,7 +52,7 @@ Your graphics driver has to compile thousands of shaders for your card once and 
 
 This shows up as exit code **`-2005270523`** (`0x887A0005` / `0x887A0006`, "Device Removed") or Windows System event **Display 4101**.
 
-- **NVIDIA cards:** Double-click **`Fix-NVIDIA-ShaderHeap.cmd`** once and accept the administrator prompt. It raises NVIDIA's 512 MiB shader heap cap to 2048 MiB (on 8 GB cards you can pass `-MB 1024`). Check anytime with `.\target\release\victory.exe nv-profile`.
+- **NVIDIA cards:** Double-click **`Fix-NVIDIA-ShaderHeap.cmd`** once and accept the administrator prompt. It raises NVIDIA's 512 MiB shader heap cap to 2048 MiB, to 1024 MiB on cards of 6 GB and less (on 8 GB cards you can pass `-MB 1024`). Check anytime with `.\target\release\victory.exe nv-profile`.
 - **Update Xiaohu and your GPU driver:** One cause of card resets was fixed in **3.4.5**. On Intel Arc B580, avoid driver `32.0.101.9175` (use `32.0.101.8974` or a driver newer than `9175`).
 - **Remove card overclocks or undervolts**, and test with **Ray Tracing** off and **Mode 3 (Series S)**.
 - **Slower cards hitting Windows' 2-second timeout:** Run **`Raise-GPU-Timeout.cmd`** to check and optionally raise Windows' `TdrDelay` to 10 seconds, then restart Windows (undo with `Raise-GPU-Timeout.cmd -Reset`).

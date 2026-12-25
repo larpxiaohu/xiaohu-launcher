@@ -83,6 +83,10 @@ const FADE_DRAWN: usize = 0x098c_144c;
 /// title gives full object detail by the same bit (`0x45f460`).
 const SCENES: usize = 0x0ab4_4324;
 const SCENE_PLAYS: u32 = 1 << 1;
+/// The camera's fade as the title draws it over its interface (`0x689350`; copied
+/// for the frame at `0x49f4af`): how much it covers (f32), its colour (u32),
+/// flags (u8). What `xiaohu_gpu::planes::watch_fade` reads.
+pub(crate) const FADE_RECORD: usize = 0x098c_144c;
 /// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
 /// then let the title smoothly auto-center behind the vehicle.
 const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
@@ -572,12 +576,64 @@ unsafe fn seat_in(base: usize) -> Seat {
     }
 }
 
+/// The image whose state may be read (0: none, or not build 1.0.2.1).
+fn telemetry_base() -> usize {
+    match TELEMETRY_BASE.load(Ordering::Acquire) {
+        0 => BASE.load(Ordering::Acquire),
+        base => base,
+    }
+}
+
+/// While the title is not in play: whether what stopped it lies over a world that
+/// is played. Not where no player is there and another camera than the one of
+/// play has the picture (the scene of a loading screen, the main menu). One of
+/// the two alone says nothing: Photo Mode may have a camera of its own, and a
+/// player who dies may be gone for a moment.
+///
+/// Says each change of what it goes by in the log.
+pub(crate) fn play_stands_behind() -> bool {
+    static LAST: AtomicU8 = AtomicU8::new(u8::MAX);
+    let base = telemetry_base();
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: a base is only ever set for the image of build 1.0.2.1.
+    let [player, another] = unsafe { player_and_another_camera(base) };
+    let seen = u8::from(player) | u8::from(another) << 1;
+    if LAST.swap(seen, Ordering::Relaxed) != seen {
+        tracing::info!(
+            player,
+            another_camera = another,
+            "field of view: out of play (a pause, a menu, the map, Photo Mode or a loading screen)"
+        );
+    }
+    stands_behind([player, another])
+}
+
+/// [`play_stands_behind`] of what [`player_and_another_camera`] saw.
+fn stands_behind([player, another]: [bool; 2]) -> bool {
+    player || !another
+}
+
+/// Whether there is a player, and whether another camera than the one of play is
+/// known to have the picture. From the image's own data: no pointer is followed,
+/// as the title lets its cameras go while it loads.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+unsafe fn player_and_another_camera(base: usize) -> [bool; 2] {
+    // SAFETY: `.data` globals of that image; the title writes them meanwhile.
+    let [player, play, dominant] = unsafe {
+        [LOCAL_PLAYER, CAM_GAMEPLAY_DIRECTOR, CAM_DOMINANT_DIRECTOR]
+            .map(|at| ((base + at) as *const u64).read_volatile())
+    };
+    let another = ptr_ok(play) && ptr_ok(dominant) && dominant != play;
+    [player != 0, another]
+}
+
 /// Read-only gameplay and vehicle snapshot for adaptive triggers & trigger trace.
 pub fn gameplay_state() -> GameplayState {
-    let base = {
-        let b = TELEMETRY_BASE.load(Ordering::Acquire);
-        if b != 0 { b } else { BASE.load(Ordering::Acquire) }
-    };
+    let base = telemetry_base();
     if base == 0 {
         return GameplayState::default();
     }
@@ -1405,6 +1461,42 @@ mod tests {
             write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
             write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
             assert!(!cinematic_camera_active_in(base).0);
+        }
+    }
+
+    /// The view of play is let go on the scene of a loading screen alone, not in
+    /// Photo Mode, on the map, in a pause or when the player is gone for a moment.
+    #[test]
+    fn play_stands_behind_all_but_the_scene_of_a_loading_screen() {
+        const PLAY: u64 = 0x10_0000;
+        const SCENE: u64 = 0x20_0000;
+        const PLAYER: u64 = 0x30_0000;
+        // (Zeroed memory: only the pages touched are ever there.)
+        let mut arena = vec![0u8; LOCAL_PLAYER + 16];
+        let base = arena.as_ptr() as usize;
+        let mut seen = |player, play, dominant| {
+            write_u64(&mut arena, LOCAL_PLAYER, player);
+            write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, play);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dominant);
+            // SAFETY: `arena` reaches past the last of the three.
+            unsafe { player_and_another_camera(base) }
+        };
+        for (player, play, dominant, says, behind) in [
+            (PLAYER, PLAY, PLAY, [true, false], true),
+            (PLAYER, PLAY, SCENE, [true, true], true),
+            (0, PLAY, PLAY, [false, false], true),
+            (0, PLAY, SCENE, [false, true], false),
+            // The cameras are not known.
+            (PLAYER, 0, 0, [true, false], true),
+            (0, PLAY, 0, [false, false], true),
+        ] {
+            let what = seen(player, play, dominant);
+            assert_eq!(what, says, "{player:#x} {play:#x} {dominant:#x}");
+            assert_eq!(
+                stands_behind(what),
+                behind,
+                "{player:#x} {play:#x} {dominant:#x}"
+            );
         }
     }
 

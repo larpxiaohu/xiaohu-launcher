@@ -14,6 +14,11 @@
 //! `XIAOHU_D3D12_DRED=0` on a run also keeps DRED off for that run while
 //! clearing the stale marker.
 //!
+//! Not under Wine: vkd3d-proton hands out DRED's settings and takes them, but
+//! nothing is behind them, so the names and notes would cost a whole run and
+//! say nothing. The marker is cleared and the log names vkd3d-proton's own
+//! fault report instead. `XIAOHU_DRED_AFTER_HANG=1`, said, arms it there too.
+//!
 //! Separately, every device removal also updates a persistent
 //! `gpu-hang-seen.marker` in the same folder (count, last reason code, UTC
 //! date; never deleted by us). It belongs to the indirect batch clamp
@@ -56,6 +61,9 @@ pub enum DredAfterHangOutcome {
     /// Enabled and a marker existed, but removing it failed; DRED stays off so
     /// a read-only marker cannot arm DRED permanently.
     MarkerRemoveFailed,
+    /// Enabled by default and marker consumed, but under Wine, where DRED has
+    /// nothing to say ([`where_dred_is`]): DRED stays off.
+    ClearedUnderWine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +111,11 @@ pub fn init(data_dir: &Path) -> DredAfterHangOutcome {
             alias.as_deref(),
             dred_env.as_deref(),
         );
+        let outcome = where_dred_is(
+            outcome,
+            crate::host::on_wine(),
+            said_on(primary.as_deref(), alias.as_deref()),
+        );
         if unrecognized {
             tracing::warn!(
                 "{ENV_PRIMARY}: unrecognized switch value, keeping default on; use 1 or 0"
@@ -144,6 +157,14 @@ pub fn init(data_dir: &Path) -> DredAfterHangOutcome {
                     armed = false,
                     marker = MARKER_FILE_NAME,
                     "dred-after-hang: cleared previous device-removal marker ({ENV_DRED} already on)"
+                );
+            }
+            DredAfterHangOutcome::ClearedUnderWine => {
+                tracing::info!(
+                    on = true,
+                    armed = false,
+                    marker = MARKER_FILE_NAME,
+                    "dred-after-hang: the previous run ended in device removal; under Wine this run is not slowed for it, as vkd3d-proton has no {ENV_DRED} data. For its own report start with VKD3D_CONFIG=fault VKD3D_DEBUG=err ({ENV_PRIMARY}=1 arms {ENV_DRED} all the same)"
                 );
             }
             DredAfterHangOutcome::MarkerRemoveFailed => {
@@ -271,6 +292,21 @@ fn resolve_enabled(primary: Option<&OsStr>, alias: Option<&OsStr>) -> (bool, boo
         "" | "1" | "on" | "true" | "yes" => (true, false),
         "0" | "off" | "false" | "no" => (false, false),
         _ => (true, true),
+    }
+}
+
+/// Whether the player said the switch is on, beside its being on by default.
+fn said_on(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
+    let said = non_empty_value(primary).or_else(|| non_empty_value(alias)).is_some();
+    said && resolve_enabled(primary, alias) == (true, false)
+}
+
+/// What [`evaluate_startup`] found, on this system: a run is not armed by
+/// itself under Wine (module comment).
+fn where_dred_is(outcome: DredAfterHangOutcome, wine: bool, said_on: bool) -> DredAfterHangOutcome {
+    match outcome {
+        DredAfterHangOutcome::ArmedOnce if wine && !said_on => DredAfterHangOutcome::ClearedUnderWine,
+        other => other,
     }
 }
 
@@ -533,6 +569,30 @@ mod tests {
         std::fs::write(&path, b"garbage").unwrap();
         assert!(hang_seen_at(&data_dir));
         assert_eq!(write_hang_seen(&data_dir, None, 0).unwrap(), 1);
+    }
+
+    #[test]
+    fn under_wine_a_hang_arms_nothing_unless_the_player_says_so() {
+        use DredAfterHangOutcome::*;
+        let home = xiaohu_core::test_home::TestHome::new("dred_after_hang_wine");
+        let data_dir = home.data_dir();
+        xiaohu_core::test_home::assert_safe_write_path(&marker_path(&data_dir), "device-removal marker");
+        for (primary, alias, wine, expected) in [
+            (None, None, false, ArmedOnce),
+            (None, None, true, ClearedUnderWine),
+            (os("banana"), None, true, ClearedUnderWine),
+            (os("1"), None, true, ArmedOnce),
+            (None, os("on"), true, ArmedOnce),
+        ] {
+            write_marker(&data_dir, Some(0x887A_0006)).expect("write marker");
+            let (enabled, _, found, _) = evaluate_startup(&data_dir, primary, alias, None);
+            assert!(enabled);
+            assert_eq!(where_dred_is(found, wine, said_on(primary, alias)), expected, "{primary:?} {alias:?} {wine}");
+            assert!(!marker_path(&data_dir).exists(), "the marker is consumed either way");
+        }
+        for other in [Disabled, NoMarker, ClearedExplicitOff, ClearedAlreadyOn, MarkerRemoveFailed] {
+            assert_eq!(where_dred_is(other, true, false), other);
+        }
     }
 
     #[test]

@@ -22,8 +22,8 @@ pub use menu_ui::{
     MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, render_menu_rgba, render_notice_rgba,
 };
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The colour of a span of text.
@@ -207,6 +207,34 @@ pub fn hide_notice() {
 /// Whether any panel is currently shown.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
+}
+
+/// `XIAOHU_MENU_TEXT_FIT` (alias `VICTORY_MENU_TEXT_FIT`, default on): the F1
+/// menu's descriptions and the notices break beside Chinese characters too,
+/// and a description too long for two lines is set in three or four of
+/// smaller letters. Off: broken at spaces only, two lines, the rest cut off.
+fn menu_text_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_with_alias(
+        &ON,
+        "XIAOHU_MENU_TEXT_FIT",
+        "VICTORY_MENU_TEXT_FIT",
+        "menu descriptions are broken into lines that show them whole",
+    )
+}
+
+/// `XIAOHU_MENU_WHOLE_ALPHA` (alias `VICTORY_MENU_WHOLE_ALPHA`, default on):
+/// with a 10-bit back buffer the menu is blended from a texture that has
+/// eight bits of alpha or more ([`Texel::glass`]). Off: from one of the back
+/// buffer's format, whose two bits know four opacities.
+fn menu_whole_alpha() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_with_alias(
+        &ON,
+        "XIAOHU_MENU_WHOLE_ALPHA",
+        "VICTORY_MENU_WHOLE_ALPHA",
+        "menu blended with its whole alpha on 10-bit back buffers",
+    )
 }
 
 pub(crate) fn middle_shown() -> bool {
@@ -1255,7 +1283,7 @@ fn raster_bitmap_glyph(
     }
 }
 
-/// How a back buffer's texel is laid out.
+/// How a texel of a back buffer, or of the texture the menu is blended from, is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Texel {
     Rgba8,
@@ -1264,13 +1292,27 @@ pub(crate) enum Texel {
     /// As `Rgb10a2` on an HDR10 swap chain: PQ codes in BT.2020 primaries, white at the
     /// interface's paper white ([`PqColours`]).
     Pq10,
+    /// The codes of `Pq10` in 16 bits a channel, with the whole alpha: only a
+    /// texture the menu is blended from ([`Texel::glass`]).
+    Pq16,
     /// Four half floats; the colours are made linear.
     Rgba16f,
 }
 
 impl Texel {
     pub(crate) fn bytes(self) -> usize {
-        if self == Texel::Rgba16f { 8 } else { 4 }
+        if matches!(self, Texel::Rgba16f | Texel::Pq16) { 8 } else { 4 }
+    }
+
+    /// How the texture is laid out that the menu is blended from onto a back
+    /// buffer of this layout. Two bits of alpha make its shadow (1 to 92 of
+    /// 255) a dark box a third opaque, and its glass (238) two thirds.
+    fn glass(self, whole_alpha: bool) -> Texel {
+        match self {
+            Texel::Rgb10a2 if whole_alpha => Texel::Rgba8,
+            Texel::Pq10 if whole_alpha => Texel::Pq16,
+            same => same,
+        }
     }
 }
 
@@ -1378,6 +1420,11 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
                         };
                         let v = r | (g << 10) | (b << 20) | (a2 << 30);
                         out.add(4 * x).cast::<u32>().write_unaligned(v);
+                    }
+                    Texel::Pq16 => {
+                        // Code / 1023 as 65535ths: the blend writes the same code again.
+                        let [r, g, b] = PQ.rgb([r, g, b]).map(|v| ((v * 65535 + 511) / 1023) as u16);
+                        out.add(8 * x).cast::<[u16; 4]>().write_unaligned([r, g, b, u16::from(a) * 257]);
                     }
                     Texel::Rgba16f => {
                         let linear = &*LINEAR;
@@ -1577,23 +1624,40 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
-    const BLIT_SLOTS: u32 = 4;
-
-    struct Blitter {
+    /// What every blend onto back buffers of one format is made with.
+    struct GlassPipeline {
         root: ID3D12RootSignature,
         pso: ID3D12PipelineState,
-        heap: ID3D12DescriptorHeap,
-        step: u32,
-        slot: u32,
+        /// The back buffer's format.
         format: DXGI_FORMAT,
-        tex: Option<(ID3D12Resource, u32, u32, bool)>,
     }
 
-    // SAFETY: D3D12 interfaces are free-threaded; mutated only under DRAWN[Middle]'s lock.
-    unsafe impl Send for Blitter {}
+    /// A texture the menu is blended from, and a descriptor heap with its view
+    /// alone: no view is written that a list in the air may read.
+    struct GlassTexture {
+        tex: ID3D12Resource,
+        heap: ID3D12DescriptorHeap,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    }
+
+    /// Everything a recorded blend uses. A command list holds no reference to
+    /// any of it, so [`Held`] does until the card has run the list.
+    #[allow(dead_code)]
+    struct Glass {
+        pipeline: Arc<GlassPipeline>,
+        texture: Arc<GlassTexture>,
+    }
+
+    struct Blitter {
+        pipeline: Arc<GlassPipeline>,
+        /// The texture, and whether a list has filled it.
+        texture: Option<(Arc<GlassTexture>, bool)>,
+    }
 
     impl Blitter {
-        fn new(host: &crate::host::Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
             use windows::core::s;
             let vs = crate::host::compile(BLIT_HLSL, s!("vs"), s!("vs_5_1"))?;
             let ps = crate::host::compile(BLIT_HLSL, s!("ps"), s!("ps_5_1"))?;
@@ -1601,7 +1665,7 @@ float4 ps(V v) : SV_Target {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             };
-            let root = crate::root_sig_fallback::create_root_signature_or_text(&host.device, &ps, BLIT_HLSL)?;
+            let root = crate::root_sig_fallback::create_root_signature_or_text(device, &ps, BLIT_HLSL)?;
             // SAFETY: live D3D12 device, root signature, and valid compiled shader blobs.
             unsafe {
                 let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -1630,79 +1694,68 @@ float4 ps(V v) : SV_Target {
                 rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
                 rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
                 let _igc = crate::intelgen::igc_lock();
-                let pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&desc)?;
-
-                let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: BLIT_SLOTS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })?;
-                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                Ok(Self {
-                    root,
-                    pso,
-                    heap,
-                    step,
-                    slot: 0,
-                    format,
-                    tex: None,
-                })
+                let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+                Ok(Self { pipeline: Arc::new(GlassPipeline { root, pso, format }), texture: None })
             }
         }
 
-        fn ensure_tex(
+        /// The texture for a picture of this size and format, and whether a
+        /// list has filled it. Another size or format gets a new one.
+        fn texture(
             &mut self,
-            host: &crate::host::Host,
-            w: u32,
-            h: u32,
-        ) -> windows::core::Result<(ID3D12Resource, bool, u32)> {
-            let need_new = self.tex.as_ref().is_none_or(|(_, tw, th, _)| *tw != w || *th != h);
-            if need_new {
-                let mut tex: Option<ID3D12Resource> = None;
-                // SAFETY: live device creating a standard 2D texture for overlay blending.
-                unsafe {
-                    host.device.CreateCommittedResource(
-                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                        D3D12_HEAP_FLAG_NONE,
-                        &D3D12_RESOURCE_DESC {
-                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                            Width: u64::from(w),
-                            Height: h,
-                            DepthOrArraySize: 1,
-                            MipLevels: 1,
-                            Format: self.format,
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                            ..Default::default()
-                        },
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut tex,
-                    )?;
-                }
+            device: &ID3D12Device,
+            width: u32,
+            height: u32,
+            format: DXGI_FORMAT,
+        ) -> windows::core::Result<(Arc<GlassTexture>, bool)> {
+            if let Some((texture, filled)) = &self.texture
+                && (texture.width, texture.height, texture.format) == (width, height, format)
+            {
+                return Ok((texture.clone(), *filled));
+            }
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: live device creating a standard 2D texture for overlay
+            // blending, and a heap of one descriptor for its view.
+            let (tex, heap) = unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(width),
+                        Height: height,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut tex,
+                )?;
                 let tex = tex.ok_or_else(windows::core::Error::empty)?;
-                self.slot = (self.slot + 1) % BLIT_SLOTS;
-                let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: self.format,
+                let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
                     ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                         Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
                     },
                 };
-                // SAFETY: valid ring slot in our shader-visible SRV heap.
-                unsafe {
-                    let base = self.heap.GetCPUDescriptorHandleForHeapStart();
-                    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: base.ptr + (self.slot * self.step) as usize,
-                    };
-                    host.device.CreateShaderResourceView(Some(&tex), Some(&srv_desc), cpu);
-                }
-                self.tex = Some((tex, w, h, false));
-            }
-            let (tex, _, _, used) = self.tex.as_ref().expect("set above");
-            Ok((tex.clone(), *used, self.slot))
+                device.CreateShaderResourceView(Some(&tex), Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
+                (tex, heap)
+            };
+            let texture = Arc::new(GlassTexture { tex, heap, width, height, format });
+            self.texture = Some((texture.clone(), false));
+            Ok((texture, false))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1716,10 +1769,13 @@ float4 ps(V v) : SV_Target {
             x: u32,
             y: u32,
             need_upload: bool,
-        ) -> Option<Vec<ID3D12Resource>> {
+        ) -> Option<Glass> {
             let f = footprint.Footprint;
-            let (tex, was_used, slot) = self.ensure_tex(host, f.Width, f.Height).ok()?;
-            let mut keep = Vec::with_capacity(2);
+            let (texture, was_used) = self
+                .texture(&host.device, f.Width, f.Height, f.Format)
+                .inspect_err(|e| tracing::warn!(?e, "overlay: no texture for the glass menu, using opaque copy fallback"))
+                .ok()?;
+            let (tex, pipeline) = (&texture.tex, &self.pipeline);
             // SAFETY: open command list; `back` arrives & leaves in COPY_DEST.
             unsafe {
                 if need_upload || !was_used {
@@ -1729,7 +1785,7 @@ float4 ps(V v) : SV_Target {
                         D3D12_RESOURCE_STATE_COMMON
                     };
                     list.ResourceBarrier(&[crate::host::transition(
-                        &tex,
+                        tex,
                         before,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
@@ -1739,20 +1795,19 @@ float4 ps(V v) : SV_Target {
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
                     };
                     let dst = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&tex),
+                        pResource: std::mem::transmute_copy(tex),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                     };
                     list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                     list.ResourceBarrier(&[crate::host::transition(
-                        &tex,
+                        tex,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     )]);
-                    if let Some((_, _, _, used)) = self.tex.as_mut() {
-                        *used = true;
+                    if let Some((_, filled)) = self.texture.as_mut() {
+                        *filled = true;
                     }
-                    keep.push(upload.clone());
                 }
 
                 list.ResourceBarrier(&[crate::host::transition(
@@ -1762,14 +1817,10 @@ float4 ps(V v) : SV_Target {
                 )]);
                 let rtv = host.rtv(0, Some(back), None);
                 list.OMSetRenderTargets(1, Some(&rtv), false, None);
-                list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
-                list.SetGraphicsRootSignature(&self.root);
-                list.SetPipelineState(&self.pso);
-                let gpu_base = self.heap.GetGPUDescriptorHandleForHeapStart();
-                let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                    ptr: gpu_base.ptr + u64::from(slot * self.step),
-                };
-                list.SetGraphicsRootDescriptorTable(0, gpu);
+                list.SetDescriptorHeaps(&[Some(texture.heap.clone())]);
+                list.SetGraphicsRootSignature(&pipeline.root);
+                list.SetPipelineState(&pipeline.pso);
+                list.SetGraphicsRootDescriptorTable(0, texture.heap.GetGPUDescriptorHandleForHeapStart());
                 list.SetGraphicsRoot32BitConstant(1, (x as f32).to_bits(), 0);
                 list.SetGraphicsRoot32BitConstant(1, (y as f32).to_bits(), 1);
                 list.IASetPrimitiveTopology(
@@ -1796,8 +1847,7 @@ float4 ps(V v) : SV_Target {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
-            keep.push(tex);
-            Some(keep)
+            Some(Glass { pipeline: pipeline.clone(), texture })
         }
     }
 
@@ -1841,19 +1891,26 @@ float4 ps(V v) : SV_Target {
     unsafe impl Sync for UploadSlot {}
 
     /// Token returned to callers (`host.rs`, `dlssfg.rs`) so their retire
-    /// queues keep the upload buffer alive until the GPU finishes reading it.
+    /// queues keep alive what the recorded panel uses until the GPU has
+    /// finished with it: the upload buffer, and for the menu the pipeline, its
+    /// root signature, the texture and the descriptor heap.
     #[allow(dead_code)]
-    pub(crate) struct Held(Arc<UploadSlot>, Vec<ID3D12Resource>);
+    pub(crate) struct Held(Arc<UploadSlot>, Option<Glass>);
+
+    /// What a panel is drawn for: the back buffer's size and format, the
+    /// squeeze, the picture's rectangle in it, and the texel.
+    type Output = (u32, u32, i32, (u32, u32), (u32, u32, u32, u32), Texel);
 
     struct Drawn {
-        output: (u32, u32, i32, (u32, u32), (u32, u32, u32, u32), Texel),
+        output: Output,
         buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         pool: Vec<Arc<UploadSlot>>,
         number: u64,
         uploaded_number: u64,
         alpha_blend: bool,
         blitter: Option<Blitter>,
-        blitter_failed: bool,
+        /// The back buffer format no blitter could be made or used for.
+        blitter_failed: Option<DXGI_FORMAT>,
         inset: u32,
     }
 
@@ -1887,7 +1944,65 @@ float4 ps(V v) : SV_Target {
         picked
     }
 
+    /// The place's state for `output`: as it was if it was drawn for the same,
+    /// else with the panel to draw again.
+    ///
+    /// The blitter stays. It depends on the format alone, and while a window
+    /// is resized every frame is another output: made anew, its two shaders
+    /// were compiled on the presenting thread for each of them.
+    fn drawn_for(drawn: &mut Option<Drawn>, output: Output) -> &mut Drawn {
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            pool: Vec::new(),
+            number: 0,
+            uploaded_number: 0,
+            alpha_blend: false,
+            blitter: None,
+            blitter_failed: None,
+            inset: 0,
+        });
+        if d.output != output {
+            d.output = output;
+            d.draw_again();
+        }
+        d
+    }
+
     impl Drawn {
+        /// Forgets the drawn panel, so that the next frame draws it again. Its
+        /// upload buffer goes to the pool; a list in the air still holds it.
+        fn draw_again(&mut self) {
+            if let Some((old, _)) = self.buffer.take() {
+                self.pool.push(old);
+            }
+            self.number = 0;
+            self.uploaded_number = 0;
+            self.alpha_blend = false;
+            self.inset = 0;
+        }
+
+        /// Whether there is a blitter for back buffers of `format`, made here if not.
+        fn blitter_ready(&mut self, device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+            if self.blitter_failed == Some(format) {
+                return false;
+            }
+            if self.blitter.as_ref().is_some_and(|b| b.pipeline.format == format) {
+                return true;
+            }
+            match Blitter::new(device, format) {
+                Ok(blitter) => {
+                    self.blitter = Some(blitter);
+                    true
+                }
+                Err(e) => {
+                    tracing::warn!(?e, "overlay: glass alpha-blitter unavailable, using opaque copy fallback");
+                    self.blitter_failed = Some(format);
+                    false
+                }
+            }
+        }
+
         /// Acquires an upload slot of at least `need` bytes, reusing an idle
         /// pooled slot when available instead of calling `CreateCommittedResource`.
         fn take_slot(&mut self, host: &crate::host::Host, need: u64) -> Option<Arc<UploadSlot>> {
@@ -1926,6 +2041,18 @@ float4 ps(V v) : SV_Target {
             DXGI_FORMAT_R16G16B16A16_FLOAT => Texel::Rgba16f,
             _ => return None,
         })
+    }
+
+    /// The layout and format of the texture the menu is blended from onto a
+    /// back buffer of `texel` and `format`.
+    fn glass_layout(texel: Texel, format: DXGI_FORMAT, whole_alpha: bool) -> (Texel, DXGI_FORMAT) {
+        let glass = texel.glass(whole_alpha);
+        let format = match glass {
+            same if same == texel => format,
+            Texel::Pq16 => DXGI_FORMAT_R16G16B16A16_UNORM,
+            _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        (glass, format)
     }
 
     pub(crate) fn record(
@@ -1982,20 +2109,7 @@ float4 ps(V v) : SV_Target {
         let bounds = overlay_bounds(width, height, crate::planes::picture_viewport([width, height]));
         let (bx, by, bw, bh) = bounds;
         let output = (width, height, format.0, sq, bounds, texel);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
-        }
-        let d = drawn.get_or_insert_with(|| Drawn {
-            output,
-            buffer: None,
-            pool: Vec::new(),
-            number: 0,
-            uploaded_number: 0,
-            alpha_blend: false,
-            blitter: None,
-            blitter_failed: false,
-            inset: 0,
-        });
+        let d = drawn_for(&mut drawn, output);
 
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |content: &Content| {
@@ -2028,19 +2142,11 @@ float4 ps(V v) : SV_Target {
 
         if let Some((number, picture, inset)) = picture(place, d.number, draw) {
             // Lazily initialize alpha-blitter ONLY for Place::Middle (settings menu).
-            let use_blitter = if picture.alpha_blend && !d.blitter_failed {
-                if d.blitter.is_none() {
-                    match Blitter::new(host, format) {
-                        Ok(b) => d.blitter = Some(b),
-                        Err(e) => {
-                            tracing::warn!(?e, "overlay: glass alpha-blitter unavailable, using opaque copy fallback");
-                            d.blitter_failed = true;
-                        }
-                    }
-                }
-                d.blitter.is_some()
+            let use_blitter = picture.alpha_blend && d.blitter_ready(&host.device, format);
+            let (texel, format) = if use_blitter {
+                glass_layout(texel, format, super::menu_whole_alpha())
             } else {
-                false
+                (texel, format)
             };
 
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -2093,12 +2199,17 @@ float4 ps(V v) : SV_Target {
             let need_upload = d.uploaded_number != d.number;
             let upload_buf = buffer.resource.clone();
             let fp = *footprint;
-            if let Some(blitter) = d.blitter.as_mut()
-                && let Some(kept) = blitter.draw(host, list, back, &upload_buf, &fp, x, y, need_upload)
-            {
-                d.uploaded_number = d.number;
-                return Some((Held(buffer.clone(), kept), rect));
-            }
+            let glass =
+                d.blitter.as_mut().and_then(|b| b.draw(host, list, back, &upload_buf, &fp, x, y, need_upload));
+            let Some(glass) = glass else {
+                // What is in the buffer is meant for the blend, not for a
+                // copy: from the next frame on it is drawn for one.
+                d.blitter_failed = Some(format);
+                d.draw_again();
+                return None;
+            };
+            d.uploaded_number = d.number;
+            return Some((Held(buffer.clone(), Some(glass)), rect));
         }
 
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -2115,7 +2226,131 @@ float4 ps(V v) : SV_Target {
         };
         // SAFETY: open list; back buffer is COPY_DEST and holds the footprint at (x, y).
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((Held(buffer.clone(), Vec::new()), rect))
+        Some((Held(buffer.clone(), None), rect))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::Weak;
+
+        use super::super::Picture;
+        use super::*;
+
+        fn warp_device() -> Option<ID3D12Device> {
+            use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+            };
+            let mut device: Option<ID3D12Device> = None;
+            // SAFETY: plain WARP D3D12 device creation for unit tests.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+                let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            }
+            device
+        }
+
+        #[test]
+        fn a_resize_keeps_the_blitter_and_a_list_in_the_air_what_it_reads() {
+            const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
+            const OTHER: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+            // Declared first: the device's objects go before the lock does.
+            let _warp_lock = crate::warp_test_lock();
+            let Some(device) = warp_device() else {
+                return;
+            };
+            let output = |squeeze: u32, format: DXGI_FORMAT| -> Output {
+                (1920, 1080, format.0, (4096, squeeze), (0, 0, 1920, 1080), Texel::Rgba8)
+            };
+            let mut drawn: Option<Drawn> = None;
+
+            // A frame with the menu, its list sent and not yet run.
+            let d = drawn_for(&mut drawn, output(4096, FORMAT));
+            assert!(d.blitter_ready(&device, FORMAT));
+            (d.number, d.uploaded_number) = (7, 7);
+            let blitter = d.blitter.as_mut().expect("made above");
+            let (texture, filled) = blitter.texture(&device, 64, 32, FORMAT).expect("texture");
+            assert!(!filled);
+            let pipeline = Arc::downgrade(&blitter.pipeline);
+            let read: Weak<GlassTexture> = Arc::downgrade(&texture);
+            let upload =
+                Arc::new(UploadSlot { resource: texture.tex.clone(), data: std::ptr::null_mut(), capacity: 0 });
+            let held = Held(upload, Some(Glass { pipeline: blitter.pipeline.clone(), texture }));
+
+            // The same output changes nothing.
+            assert_eq!(drawn_for(&mut drawn, output(4096, FORMAT)).number, 7);
+
+            // The window's shape changes: the panel is drawn again, with the same pipeline.
+            let d = drawn_for(&mut drawn, output(4000, FORMAT));
+            assert_eq!((d.number, d.uploaded_number), (0, 0));
+            assert!(d.blitter_ready(&device, FORMAT));
+            let blitter = d.blitter.as_mut().expect("kept");
+            assert!(std::ptr::eq(Arc::as_ptr(&blitter.pipeline), pipeline.as_ptr()), "not made anew");
+            let (next, filled) = blitter.texture(&device, 64, 31, FORMAT).expect("texture");
+            assert!(!filled && !std::ptr::eq(Arc::as_ptr(&next), read.as_ptr()));
+            assert!(read.upgrade().is_some(), "the list in the air reads the first texture through its own heap");
+
+            // Another format takes another pipeline; the list in the air still has its own.
+            let d = drawn_for(&mut drawn, output(4000, OTHER));
+            assert!(d.blitter_ready(&device, OTHER));
+            assert!(pipeline.upgrade().is_some());
+
+            // The card has run it.
+            drop(held);
+            assert!(pipeline.upgrade().is_none() && read.upgrade().is_none());
+        }
+
+        #[test]
+        fn a_format_that_made_no_blitter_is_not_tried_at_every_size() {
+            let mut drawn: Option<Drawn> = None;
+            let output = |width: u32| -> Output { (width, 1080, 0, (4096, 4096), (0, 0, width, 1080), Texel::Rgba8) };
+            drawn_for(&mut drawn, output(1920)).blitter_failed = Some(DXGI_FORMAT_R8G8B8A8_UNORM);
+            assert_eq!(drawn_for(&mut drawn, output(1900)).blitter_failed, Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        }
+
+        #[test]
+        fn the_menu_keeps_its_alpha_and_colours_on_ten_bit_back_buffers() {
+            const TEN: DXGI_FORMAT = DXGI_FORMAT_R10G10B10A2_UNORM;
+            assert_eq!(glass_layout(Texel::Rgb10a2, TEN, true), (Texel::Rgba8, DXGI_FORMAT_R8G8B8A8_UNORM));
+            assert_eq!(glass_layout(Texel::Pq10, TEN, true), (Texel::Pq16, DXGI_FORMAT_R16G16B16A16_UNORM));
+            for (texel, format) in [
+                (Texel::Rgba8, DXGI_FORMAT_R8G8B8A8_UNORM),
+                (Texel::Bgra8, DXGI_FORMAT_B8G8R8A8_UNORM),
+                (Texel::Rgba16f, DXGI_FORMAT_R16G16B16A16_FLOAT),
+            ] {
+                assert_eq!(glass_layout(texel, format, true), (texel, format));
+            }
+            assert_eq!(glass_layout(Texel::Pq10, TEN, false), (Texel::Pq10, TEN));
+
+            let picture = Picture {
+                width: 256,
+                height: 1,
+                pixels: (0..=255u8).map(|a| [a, 255 - a, a.wrapping_mul(7), a]).collect(),
+                alpha_blend: true,
+            };
+            let encoded = |texel: Texel| {
+                let mut out = vec![0u8; 256 * texel.bytes()];
+                // SAFETY: one row of 256 texels, as long as `out`.
+                unsafe { encode(&picture, texel, out.as_mut_ptr(), out.len(), false) };
+                out
+            };
+            let back = encoded(Texel::Pq10);
+            let (hdr, sdr) = (encoded(Texel::Pq16), encoded(Texel::Rgba8));
+            for (a, code) in back.chunks_exact(4).enumerate() {
+                let code = u32::from_le_bytes([code[0], code[1], code[2], code[3]]);
+                let wide: Vec<u32> = hdr[8 * a..8 * a + 8]
+                    .chunks_exact(2)
+                    .map(|c| u32::from(u16::from_le_bytes([c[0], c[1]])))
+                    .collect();
+                assert_eq!(wide[3], a as u32 * 257, "all 256 opacities");
+                assert_eq!(u32::from(sdr[4 * a + 3]), a as u32);
+                for (channel, &wide) in wide[..3].iter().enumerate() {
+                    let shown = (wide as f32 / 65535.0 * 1023.0).round() as u32;
+                    assert_eq!(shown, (code >> (10 * channel)) & 1023, "the code a copy would show");
+                }
+            }
+        }
     }
 }
 

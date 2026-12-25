@@ -8,7 +8,7 @@
 //! (`crate::turns::frame_begins`). It reads what others noted (atomics alone),
 //! works out one set of [`Orders`] and publishes it; everybody else only reads
 //! those. No thread waits for it, nothing is read back from the card, and no
-//! time stamp is written there. Its four parts (`XIAOHU_BRAIN_PARTS`):
+//! time stamp is written there. Its parts (`XIAOHU_BRAIN_PARTS`):
 //!
 //! - **rest**: a frame has a place in a beat of three (`crate::turns`), and
 //!   each block of work that may be left out rests in one of the three places,
@@ -20,7 +20,15 @@
 //! - **gear**: 2x or 3x of frame generation ([`gear`]), never more pictures
 //!   than the screen can follow.
 //! - **detail**: less object detail while driving fast
-//!   (`xiaohu_hle::fast_detail`).
+//!   (`xiaohu_hle::fast_detail`);
+//! - **unseen**: draws that left nothing to see when they were last looked at
+//!   are left out (`crate::unseen`). Only if it is named; it goes by the guard
+//!   and not by [`Orders`];
+//! - **tight**: mesh groups that this very frame hides, and that the title's own
+//!   test lets through, are left out (`crate::tight_cull`), by the guard too. It has
+//!   a switch of its own (`XIAOHU_SKIP_HIDDEN`, "Skip what you can't see" in the
+//!   menu), which needs no brain. Where `XIAOHU_BRAIN_PARTS` names the parts, that
+//!   says it alone, as for all the others.
 //!
 //! What it goes by, and what happens without it: the time the card takes for a
 //! frame (none for half a second: no rest, no hold, the player's own gear); how long after it was sent
@@ -65,18 +73,29 @@ const REST: u32 = 1;
 const HOLD: u32 = 2;
 const GEAR: u32 = 4;
 const DETAIL: u32 = 8;
+const UNSEEN: u32 = 16;
+const TIGHT: u32 = 32;
+/// What acts if none is named: not [`UNSEEN`] or [`TIGHT`].
 const EVERY_PART: u32 = REST | HOLD | GEAR | DETAIL;
 /// What acts where `XIAOHU_BRAIN_PARTS` names nothing: the only part that has
 /// shown its worth in play.
 const USUAL_PARTS: u32 = HOLD;
-const PART_WORDS: [(&str, u32); 4] = [
+const PART_WORDS: [(&str, u32); 6] = [
     ("rest", REST),
     ("hold", HOLD),
     ("gear", GEAR),
     ("detail", DETAIL),
+    ("unseen", UNSEEN),
+    ("tight", TIGHT),
 ];
 const PARTS_UNREAD: u32 = u32::MAX;
 static PARTS: AtomicU32 = AtomicU32::new(PARTS_UNREAD);
+/// `XIAOHU_BRAIN_PARTS` named them: [`SKIP_HIDDEN`] says nothing then. Written before
+/// [`PARTS`].
+static NAMED: AtomicBool = AtomicBool::new(false);
+/// "Skip what you can't see" (`XIAOHU_SKIP_HIDDEN`): what [`TIGHT`] stands for, with
+/// the brain or without it.
+static SKIP_HIDDEN: AtomicU8 = AtomicU8::new(UNREAD);
 
 /// What the first of `names` that says anything says.
 fn said(names: [&str; 2]) -> Option<String> {
@@ -107,13 +126,18 @@ pub(crate) fn governs() -> bool {
 /// What the switch says. Read once.
 fn said_at_start() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| match said(["XIAOHU_BRAIN", "VICTORY_BRAIN"]) {
-        Some(word) => xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(&word))
-            .unwrap_or_else(|| {
-                tracing::warn!("XIAOHU_BRAIN: {word:?} is neither on nor off; off");
-                false
-            }),
-        None => xiaohu_core::menu_defaults::ADAPTIVE_FRAME,
+    *ASKED.get_or_init(|| {
+        on_or_off(["XIAOHU_BRAIN", "VICTORY_BRAIN"], xiaohu_core::menu_defaults::ADAPTIVE_FRAME)
+    })
+}
+
+/// What the switch `names` says; `unset` if nothing, off if it is no word of a switch.
+fn on_or_off(names: [&str; 2], unset: bool) -> bool {
+    said(names).map_or(unset, |word| {
+        xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(&word)).unwrap_or_else(|| {
+            tracing::warn!("{}: {word:?} is neither on nor off; off", names[0]);
+            false
+        })
     })
 }
 
@@ -141,9 +165,54 @@ fn read() -> bool {
     SWITCH.load(Relaxed) == ON
 }
 
-/// Reads the switch. Once, before the title runs.
+/// Reads the switches. Once, before the title runs.
 pub fn init() {
     on();
+    skip_hidden();
+}
+
+/// Whether "Skip what you can't see" is on.
+fn skip_hidden() -> bool {
+    match SKIP_HIDDEN.load(Acquire) {
+        UNREAD => read_skip_hidden(),
+        now => now == ON,
+    }
+}
+
+#[cold]
+fn read_skip_hidden() -> bool {
+    let on = on_or_off(
+        ["XIAOHU_SKIP_HIDDEN", "VICTORY_SKIP_HIDDEN"],
+        xiaohu_core::menu_defaults::SKIP_HIDDEN,
+    );
+    let to = if on { ON } else { OFF };
+    if SKIP_HIDDEN.compare_exchange(UNREAD, to, AcqRel, Relaxed).is_ok() && on {
+        skip_hidden_says("asked for at the start");
+    }
+    SKIP_HIDDEN.load(Relaxed) == ON
+}
+
+/// Turns "Skip what you can't see" on or off, also while the title runs: from its next
+/// frame on.
+pub fn ask_skip_hidden(wanted: bool) {
+    if skip_hidden() == wanted {
+        return;
+    }
+    SKIP_HIDDEN.store(if wanted { ON } else { OFF }, Release);
+    skip_hidden_says("asked for while the game runs");
+}
+
+fn skip_hidden_says(when: &str) {
+    let on = skip_hidden();
+    if names_parts() {
+        tracing::info!(on, "skip hidden: {when}, and does nothing: XIAOHU_BRAIN_PARTS says what acts");
+        return;
+    }
+    if on {
+        // The guard goes by it.
+        crate::moment::want();
+    }
+    tracing::info!(on, "skip hidden: {when} (XIAOHU_SKIP_HIDDEN)");
 }
 
 /// Turns the brain on or off, also while the title runs. Off gives everything
@@ -239,18 +308,43 @@ fn parts() -> u32 {
 
 #[cold]
 fn read_parts() -> u32 {
-    let parts = said(["XIAOHU_BRAIN_PARTS", "VICTORY_BRAIN_PARTS"]).map_or(USUAL_PARTS, |text| {
-        parse_parts(&text).unwrap_or_else(|| {
-            tracing::warn!("XIAOHU_BRAIN_PARTS: {text:?} is not a list of rest, hold, gear and detail; hold alone");
-            USUAL_PARTS
-        })
+    let named = said(["XIAOHU_BRAIN_PARTS", "VICTORY_BRAIN_PARTS"]).and_then(|text| {
+        let parts = parse_parts(&text);
+        if parts.is_none() {
+            tracing::warn!("XIAOHU_BRAIN_PARTS: {text:?} is not a list of rest, hold, gear, detail, unseen and tight; as if it were not set");
+        }
+        parts
     });
-    let _ = PARTS.compare_exchange(PARTS_UNREAD, parts, Relaxed, Relaxed);
+    if named.is_some() {
+        NAMED.store(true, Relaxed);
+    }
+    let _ = PARTS.compare_exchange(PARTS_UNREAD, named.unwrap_or(USUAL_PARTS), Release, Relaxed);
     PARTS.load(Relaxed)
+}
+
+/// Whether the player named the parts.
+fn names_parts() -> bool {
+    parts();
+    NAMED.load(Relaxed)
 }
 
 fn has(part: u32) -> bool {
     on() && parts() & part != 0
+}
+
+/// Whether draws nobody would see may be left out (`crate::unseen`).
+pub(crate) fn unseen() -> bool {
+    has(UNSEEN)
+}
+
+/// Whether that part is named, whether or not the brain is on.
+pub(crate) fn names_unseen() -> bool {
+    parts() & UNSEEN != 0
+}
+
+/// Whether the title's mesh groups may go through a closer test (`crate::tight_cull`).
+pub(crate) fn tight() -> bool {
+    if names_parts() { has(TIGHT) } else { skip_hidden() }
 }
 
 /// Blocks that sit out by `XIAOHU_AT="3000 block=<name>"`.
@@ -294,6 +388,14 @@ pub(crate) fn ask_word(what: &str, value: &str) -> bool {
             let Some(wanted) = xiaohu_core::switch::on_off(value) else {
                 return false;
             };
+            if *bit == UNSEEN && !crate::unseen::configured() {
+                // Its hook is placed at the start only.
+                return false;
+            }
+            if *bit == TIGHT && !names_parts() {
+                ask_skip_hidden(wanted);
+                return true;
+            }
             let have = parts();
             if *bit == REST {
                 BY_HAND.store(true, Relaxed);
@@ -1545,6 +1647,10 @@ pub(crate) fn decide(begun: u64) {
             Orders::NONE.publish();
             crate::rests::follow(false);
             turns::cut();
+        }
+        if tight() {
+            // Settled here too, for `crate::tight_cull` to say more of.
+            crate::brain_marks::set(begun, false, 0);
         }
         return;
     }

@@ -150,6 +150,27 @@ fn every_documented_switch_is_mentioned_in_the_code() {
     );
 }
 
+/// The switch a table row of the registry is for: the name alone in its first cell.
+fn row_name(line: &str) -> Option<&str> {
+    let (cell, _) = line.strip_prefix("| `")?.split_once("` |")?;
+    (cell.starts_with("XIAOHU_") && cell.bytes().all(ident)).then_some(cell)
+}
+
+/// Two branches that both changed a row left it there twice, each with a part of
+/// what was to be said.
+#[test]
+fn every_switch_has_one_row() {
+    let registry = std::fs::read_to_string(root().join("docs/environment-variables.md")).expect("the switch registry is readable");
+    let (mut seen, mut twice) = (BTreeSet::new(), Vec::new());
+    for name in registry.lines().filter_map(row_name) {
+        if !seen.insert(name) {
+            twice.push(name);
+        }
+    }
+    assert!(seen.len() > 500, "only {} rows: the scan reads nothing", seen.len());
+    assert!(twice.is_empty(), "more than one row: {}", twice.join(", "));
+}
+
 fn set(of: &[&str]) -> BTreeSet<String> {
     of.iter().map(|s| (*s).to_owned()).collect()
 }

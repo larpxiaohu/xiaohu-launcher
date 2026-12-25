@@ -1350,6 +1350,10 @@ struct PadTriggerDriver {
     enabled: bool,
     bluetooth: bool,
     sent: Triggers,
+    /// A timed-out or failed engage report may have reached the pad anyway, so
+    /// a subsequent release must still emit `effect_off()` (`0x05`) for that side.
+    maybe_active_left: bool,
+    maybe_active_right: bool,
     needs_initial_release: bool,
     last_change_ms: Option<u64>,
     bt_release_left: (u8, u64),
@@ -1362,6 +1366,8 @@ impl PadTriggerDriver {
             enabled,
             bluetooth,
             sent: Triggers::default(),
+            maybe_active_left: false,
+            maybe_active_right: false,
             needs_initial_release: enabled,
             last_change_ms: None,
             bt_release_left: (0, 0),
@@ -1370,13 +1376,14 @@ impl PadTriggerDriver {
     }
 
     fn any_active(&self) -> bool {
-        self.sent.any_active()
+        self.sent.any_active() || self.maybe_active_left || self.maybe_active_right
     }
 
     fn plan_side(
         now_ms: u64,
         sent: Trigger,
         wanted: Trigger,
+        maybe_active: bool,
         initial_release: bool,
         bt_retry: (u8, u64),
         can_change: bool,
@@ -1385,7 +1392,7 @@ impl PadTriggerDriver {
             return if wanted[0] != 0 { wanted } else { effect_off() };
         }
         if wanted[0] == 0 {
-            if sent[0] != 0 && sent[0] != 0x05 {
+            if (sent[0] != 0 && sent[0] != 0x05) || maybe_active {
                 return effect_off();
             }
             if bt_retry.0 > 0 && now_ms >= bt_retry.1 {
@@ -1420,6 +1427,7 @@ impl PadTriggerDriver {
                 now_ms,
                 self.sent.left,
                 wanted.left,
+                self.maybe_active_left,
                 self.needs_initial_release,
                 self.bt_release_left,
                 can_change,
@@ -1428,6 +1436,7 @@ impl PadTriggerDriver {
                 now_ms,
                 self.sent.right,
                 wanted.right,
+                self.maybe_active_right,
                 self.needs_initial_release,
                 self.bt_release_right,
                 can_change,
@@ -1437,10 +1446,20 @@ impl PadTriggerDriver {
         (trigger_work || rumble_changed || lightbar_needed).then_some(outgoing)
     }
 
-    /// Records the result of writing `outgoing`. Failed writes leave state pending
-    /// so the next cycle retries cleanly.
+    /// Records the result of writing `outgoing`. Failed writes leave `sent`
+    /// unchanged so the next cycle retries, while marking any attempted engage
+    /// as potentially active on the pad so a later release still sends `effect_off()`.
     fn commit(&mut self, now_ms: u64, outgoing: Triggers, write_ok: bool) {
-        if !self.enabled || !write_ok {
+        if !self.enabled {
+            return;
+        }
+        if !write_ok {
+            if outgoing.left[0] != 0 && outgoing.left != effect_off() {
+                self.maybe_active_left = true;
+            }
+            if outgoing.right[0] != 0 && outgoing.right != effect_off() {
+                self.maybe_active_right = true;
+            }
             return;
         }
         let was_initial = self.needs_initial_release;
@@ -1449,13 +1468,14 @@ impl PadTriggerDriver {
         }
         let bt = self.bluetooth;
         let mut engaged_any = false;
-        let mut commit_side = |sent: &mut Trigger, retry: &mut (u8, u64), out: Trigger| {
+        let mut commit_side = |sent: &mut Trigger, maybe_active: &mut bool, retry: &mut (u8, u64), out: Trigger| {
             if out[0] == 0 {
                 return;
             }
             if out == effect_off() {
-                let was_active = sent[0] != 0 && sent[0] != 0x05;
+                let was_active = (sent[0] != 0 && sent[0] != 0x05) || *maybe_active;
                 *sent = [0u8; 11];
+                *maybe_active = false;
                 if was_active || was_initial {
                     if bt {
                         *retry = (BT_RELEASE_RETRIES, now_ms + BT_RELEASE_RETRY_MS);
@@ -1468,12 +1488,23 @@ impl PadTriggerDriver {
                 }
             } else {
                 *sent = out;
+                *maybe_active = false;
                 *retry = (0, 0);
                 engaged_any = true;
             }
         };
-        commit_side(&mut self.sent.left, &mut self.bt_release_left, outgoing.left);
-        commit_side(&mut self.sent.right, &mut self.bt_release_right, outgoing.right);
+        commit_side(
+            &mut self.sent.left,
+            &mut self.maybe_active_left,
+            &mut self.bt_release_left,
+            outgoing.left,
+        );
+        commit_side(
+            &mut self.sent.right,
+            &mut self.maybe_active_right,
+            &mut self.bt_release_right,
+            outgoing.right,
+        );
         if engaged_any {
             self.last_change_ms = Some(now_ms);
         }
@@ -4378,6 +4409,45 @@ mod tests {
         assert_eq!(usb.plan(1_110, Triggers::default(), false, false), Some(off_both));
         usb.commit(1_110, off_both, true);
         assert_eq!(usb.plan(1_200, Triggers::default(), false, false), None);
+    }
+
+    #[test]
+    fn a_trigger_effect_whose_write_failed_is_still_released() {
+        let accel = title_presets::resistance(title_presets::DRIVING_ACCEL_TWO_STAGE);
+        let off_both = Triggers { left: effect_off(), right: effect_off() };
+        let pull_right = Triggers { left: [0; 11], right: accel };
+        let release_right = Triggers { left: [0; 11], right: effect_off() };
+
+        for bluetooth in [false, true] {
+            let mut driver = PadTriggerDriver::new(true, bluetooth);
+            assert_eq!(driver.plan(0, Triggers::default(), false, false), Some(off_both));
+            driver.commit(0, off_both, true);
+            if bluetooth {
+                driver.commit(40, off_both, true);
+                driver.commit(80, off_both, true);
+            }
+            assert_eq!(driver.plan(200, Triggers::default(), false, false), None);
+
+            // Engage right trigger, but the HID write times out / fails: the pad may have
+            // taken it anyway, so `any_active()` is true, retries still fire if still wanted,
+            // and once the title wants none the driver explicitly sends `effect_off()`.
+            assert_eq!(driver.plan(300, pull_right, false, false), Some(pull_right));
+            driver.commit(300, pull_right, false);
+            assert!(driver.any_active(), "bluetooth={bluetooth}");
+            assert_eq!(driver.plan(310, pull_right, false, false), Some(pull_right));
+            assert_eq!(
+                driver.plan(320, Triggers::default(), false, false),
+                Some(release_right),
+                "bluetooth={bluetooth}"
+            );
+            driver.commit(320, release_right, true);
+            assert!(!driver.any_active(), "bluetooth={bluetooth}");
+            if bluetooth {
+                assert_eq!(driver.plan(360, Triggers::default(), false, false), Some(release_right));
+            } else {
+                assert_eq!(driver.plan(360, Triggers::default(), false, false), None);
+            }
+        }
     }
 
     #[test]

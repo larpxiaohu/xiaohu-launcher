@@ -527,9 +527,7 @@ fn address_range(flags: u64) -> (usize, usize) {
 fn own_search() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var_os("XIAOHU_XMEM_OWN_SEARCH")
-            .or_else(|| std::env::var_os("VICTORY_XMEM_OWN_SEARCH"))
-            .is_some_and(|v| v == "0");
+        let on = xiaohu_core::switch::asked_either("XIAOHU_XMEM_OWN_SEARCH", "VICTORY_XMEM_OWN_SEARCH").unwrap_or(true);
         tracing::info!(
             on,
             "xmem: reservations placed via VirtualQueryEx first-fit walk (VICTORY_XMEM_OWN_SEARCH=0: kernel search)"

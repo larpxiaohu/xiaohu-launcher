@@ -336,9 +336,17 @@ fn pool_workers_with(parallelism: usize, max_workers: usize, low_cpu_cap: bool) 
 /// Scales pool worker count conservatively by logical CPUs (`parallelism / 4`),
 /// clamped to `1..=max_workers.max(1)` (`1` for `< 8` CPUs, `2` for `8..11`,
 /// `3` for `12..15`, and `4` for `>= 16` when `max_workers >= 4`). When
-/// `XIAOHU_LOW_CPU_POOL_CAP=1`, caps streaming pools at `2` on `<= 16` CPUs.
+/// `XIAOHU_LOW_CPU_POOL_CAP=1`, caps streaming pools at `2` on `<= 16` CPUs;
+/// so does `XIAOHU_FEW_CORES_READERS=1` where the game may use 12 or fewer.
 pub(crate) fn pool_workers(parallelism: usize, max_workers: usize) -> usize {
-    pool_workers_with(parallelism, max_workers, low_cpu_pool_cap_enabled())
+    let few = xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Readers);
+    pool_workers_with(parallelism, max_for(few, max_workers), low_cpu_pool_cap_enabled())
+}
+
+/// `max_workers`, or [`LOW_CPU_MAX_WORKERS`] where the game may use few
+/// processors (`few`), however many the PC has.
+fn max_for(few: Option<usize>, max_workers: usize) -> usize {
+    if few.is_some() { max_workers.min(LOW_CPU_MAX_WORKERS) } else { max_workers }
 }
 
 /// Logical CPU count reported by the runtime (falls back to 1).
@@ -713,6 +721,15 @@ mod tests {
             |_, _| Err(std::io::Error::other("all failed")),
         );
         assert!(none.is_none());
+    }
+
+    #[test]
+    fn a_game_held_to_few_processors_of_a_large_pc_has_two_pool_workers() {
+        for parallelism in [12, 16, 32] {
+            assert_eq!(pool_workers_with(parallelism, max_for(Some(12), 4), false), 2, "{parallelism}");
+        }
+        assert_eq!(pool_workers_with(6, max_for(Some(6), 4), false), 1);
+        assert_eq!([max_for(None, 4), max_for(None, 1), max_for(Some(12), 1)], [4, 1, 1]);
     }
 
     #[test]

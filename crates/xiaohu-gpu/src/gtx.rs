@@ -27,6 +27,18 @@ pub(crate) fn no_tensor_cores(vendor_id: u32, device_id: u32, name: Option<&str>
         && (matches!(device_id, 0x1F80..=0x1FFF | 0x2180..=0x21FF) || name.is_some_and(is_gtx_name))
 }
 
+/// Whether a card of this name can have DLSS: NVIDIA's that are no GTX. A card
+/// nobody could name is taken for one, as the start always has.
+pub fn may_have_dlss(name: Option<&str>) -> bool {
+    name.is_none_or(|name| {
+        let upper = name.to_ascii_uppercase();
+        ["NVIDIA", "GEFORCE", "RTX", "QUADRO"]
+            .iter()
+            .any(|word| upper.contains(word))
+            && !is_gtx_name(name)
+    })
+}
+
 /// Whether ray tracing stays off on a card of this name, whatever was chosen
 /// (`XIAOHU_RT_CARD_CHECK=0`: as chosen). Not under Wine: there the tier is that of another
 /// translation layer, which may offer more than NVIDIA's driver for Windows.
@@ -57,6 +69,25 @@ fn ini_choice_for(choice: Option<String>, stay_off: impl FnOnce() -> bool) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_that_may_have_dlss_are_known_by_name() {
+        for name in [
+            "NVIDIA GeForce RTX 4070",
+            "Quadro RTX 4000",
+            "NVIDIA GeForce RTX 2060",
+        ] {
+            assert!(may_have_dlss(Some(name)), "{name}");
+        }
+        for name in [
+            "NVIDIA GeForce GTX 1660",
+            "AMD Radeon RX 6600",
+            "Intel(R) Arc(TM) B580 Graphics",
+        ] {
+            assert!(!may_have_dlss(Some(name)), "{name}");
+        }
+        assert!(may_have_dlss(None));
+    }
 
     #[test]
     fn gtx_cards_are_known_by_name() {

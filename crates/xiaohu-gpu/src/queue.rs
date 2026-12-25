@@ -1712,6 +1712,8 @@ extern "system" fn present<const MODS: bool>(
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }
+    // Minimized for a while, the next frame waits.
+    crate::minimised::presented();
     // The profiler's frame: from present to present.
     xiaohu_tracy::frame_mark();
     S_OK

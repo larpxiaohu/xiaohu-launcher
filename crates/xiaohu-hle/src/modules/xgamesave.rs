@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,20 @@ static SAVES: Mutex<()> = Mutex::new(());
 static SAVES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static SAVE_DONE_LOCK: Mutex<()> = Mutex::new(());
 static SAVE_DONE_CV: Condvar = Condvar::new();
+
+/// Set for good by [`write_no_more`].
+static WRITES_NONE: AtomicBool = AtomicBool::new(false);
+
+/// From here on no game save is written or deleted in this process; the title is told that it
+/// was. For the bench's test drive (`XIAOHU_TEST_DRIVE`), which moves the player about in the
+/// loaded game: no player's save may ever hold that.
+pub fn write_no_more() {
+    WRITES_NONE.store(true, Ordering::SeqCst);
+}
+
+fn writes() -> bool {
+    !WRITES_NONE.load(Ordering::SeqCst)
+}
 
 struct SaveCommitGuard;
 
@@ -326,6 +340,22 @@ impl Commit {
 
     /// Does `work` in its turn and says what it wrote and how long it took.
     fn carry_out(self, what: &str, name: &str, bytes: usize, work: impl FnOnce() -> HRESULT) -> HRESULT {
+        self.carry_out_if(writes(), what, name, bytes, work)
+    }
+
+    fn carry_out_if(
+        self,
+        writes: bool,
+        what: &str,
+        name: &str,
+        bytes: usize,
+        work: impl FnOnce() -> HRESULT,
+    ) -> HRESULT {
+        if !writes {
+            // Its place in the order goes with it, so nothing waits for it.
+            tracing::warn!(container = name, "game save: NOT {what}, as a test drive is on");
+            return S_OK;
+        }
         let Self {
             place,
             in_flight,
@@ -1119,8 +1149,16 @@ fn containers(
         }
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".gone") {
-            let _ = io.tidy(&path);
+        if let Some(base) = file.strip_suffix(".gone") {
+            // A suffix alone does not identify our deletion. If the readable
+            // part was truncated and we cannot verify its hash, leave it too.
+            if let Some((encoded, _)) = base.split_once('~')
+                && let Some(name) = decode(encoded)
+                && valid_container(&name)
+                && container_dir(Path::new(""), &name) == Path::new(base)
+            {
+                let _ = io.tidy(&path);
+            }
         } else if file.contains('~') {
             let summary = match checked {
                 Some((dir, version)) if dir == path => version.map(Summary::from),
@@ -1728,6 +1766,29 @@ fn submit_refuses_when_an_existing_container_cannot_be_scanned_for_quota() {
     drop(held);
     assert!(remaining(&root) > 0);
     assert_eq!(used_bytes(&SaveIo::default(), &root, None).unwrap(), 8);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// While a test drive is on, the title is told that its saves went well and none is touched.
+#[cfg(test)]
+#[test]
+fn a_test_drive_writes_and_deletes_no_save() {
+    let root = crash_tests::scratch("no-more-saves");
+    let dir = container_dir(&root, "Slot");
+    commit(&SaveIo::default(), &dir, 1, "Slot", "", &[("a", Source::Data(b"played"))]).unwrap();
+    let update = Update {
+        name: "Slot".into(),
+        dir: dir.clone(),
+        display: None,
+        changes: vec![("a".into(), Some(b"driven".to_vec()))],
+    };
+    let refused = |what: &str, work: &dyn Fn() -> HRESULT| Commit::asked().carry_out_if(false, what, "Slot", 0, work);
+    assert_eq!(refused("written", &|| update.write()), S_OK);
+    assert_eq!(refused("deleted", &|| remove(&root, "Slot")), S_OK);
+    assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"played");
+    assert!(!dir.join("v2").exists());
+    assert_eq!(update.submit(), S_OK);
+    assert_eq!(std::fs::read(dir.join("v2/0")).unwrap(), b"driven");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3174,6 +3235,32 @@ mod tests {
         assert!(rogue.is_dir());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_and_quota_only_tidy_verified_deletions() {
+        let saves = temp_save_dir("gone");
+        let root = Provider::open(&saves, None).unwrap().root;
+        let gone = gone_path(&container_dir(&root, "Slot.bak"));
+        let backup = root.join("backup.gone");
+        let other = root.join("Slot~0000000000000000.gone");
+        for dir in [&backup, &other] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("keep"), b"mine").unwrap();
+        }
+        for open in [true, false] {
+            std::fs::create_dir(&gone).unwrap();
+            if open {
+                Provider::open(&saves, None).unwrap();
+            } else {
+                remaining(&root);
+            }
+            assert!(!gone.exists());
+            for dir in [&backup, &other] {
+                assert_eq!(std::fs::read(dir.join("keep")).unwrap(), b"mine");
+            }
+        }
+        std::fs::remove_dir_all(saves).unwrap();
     }
 
     #[test]

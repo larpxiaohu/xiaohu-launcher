@@ -586,8 +586,9 @@ struct Guards {
     views: BTreeSet<usize>,
     /// Next id for [`Guards::writing`].
     next_write: u64,
-    /// Block ranges `[first, last)` currently being written by [`our_write`]:
-    /// kept writable without holding `GUARDS` across `NtWriteVirtualMemory`.
+    /// Block ranges `[first, last)` currently being written by [`our_write`]
+    /// or a write that [`write_begins`] opened: kept writable without holding
+    /// `GUARDS` across the write.
     writing: Vec<(u64, usize, usize)>,
 }
 
@@ -603,14 +604,22 @@ impl Guards {
         removed
     }
 
-    /// Whether `block` lies in an in-flight [`our_write`] range and must not
+    /// Keeps blocks `[first, last)` writable until the pin is dropped.
+    fn pin(&mut self, first: usize, last: usize) -> WritePin {
+        let id = self.next_write;
+        self.next_write = self.next_write.wrapping_add(1);
+        self.writing.push((id, first, last));
+        WritePin(id)
+    }
+
+    /// Whether `block` lies in the range of a write in flight and must not
     /// be made read-only until that write completes.
     fn is_writing(&self, block: usize) -> bool {
         !self.writing.is_empty() && self.writing.iter().any(|&(_, a, b)| a <= block && block < b)
     }
 }
 
-/// RAII pin removing an [`our_write`] range from [`Guards::writing`] on drop.
+/// Takes its range out of [`Guards::writing`] when it is dropped.
 struct WritePin(u64);
 
 impl Drop for WritePin {
@@ -1434,17 +1443,22 @@ fn set_blocks(from: usize, to: usize, protection: u32) -> bool {
 /// part.
 #[must_use]
 pub(crate) fn writing(at: usize, len: usize) -> Writing {
-    write_begins(at, len);
-    Writing(at, len)
+    Writing { pin: write_begins(at, len), at, len }
 }
 
-/// Our write into title memory that [`writing`] or [`our_write`] opened:
-/// dropped once the bytes are in.
-pub(crate) struct Writing(usize, usize);
+/// A write into title memory that [`writing`] or [`kernel_write_begins`]
+/// opened: dropped once the bytes are in.
+pub struct Writing {
+    pin: Option<WritePin>,
+    at: usize,
+    len: usize,
+}
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        write_told(self.0, self.1);
+        // First: a consumer that is told may guard the blocks again.
+        drop(self.pin.take());
+        write_told(self.at, self.len);
     }
 }
 
@@ -1452,9 +1466,15 @@ impl Drop for Writing {
 /// len)`: what is final there stops being so, and its guarded blocks are
 /// opened. It tells no consumer of the bytes: [`write_told`] does, once they are
 /// in.
-fn write_begins(at: usize, len: usize) {
+///
+/// The blocks stay open while the pin it returns lives (`XIAOHU_WRITE_PIN`):
+/// a refresh on another thread that asks in between reports them written and
+/// leaves them so. Without it that refresh made them read-only again before
+/// the bytes were in, and Windows refused a file read into them
+/// (`ERROR_NOACCESS`), which the title asks for again a millisecond later.
+fn write_begins(at: usize, len: usize) -> Option<WritePin> {
     if len == 0 {
-        return;
+        return None;
     }
     // Recommit any placed-decommitted texture pages before a kernel-mode or
     // runtime write into title memory that bypasses the user-mode VEH.
@@ -1465,10 +1485,12 @@ fn write_begins(at: usize, len: usize) {
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
+    let pinned = crate::perf_flags::write_pin();
     let mut g = guards();
     open(&mut g, at, end);
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
+    pinned.then(|| g.pin(at / BLOCK, end.div_ceil(BLOCK)))
 }
 
 /// A write of ours into title memory `[at, at + len)` is done (after
@@ -1572,10 +1594,7 @@ fn our_write_telling<R>(
         open(&mut g, at, end);
         #[cfg(feature = "diagnostics")]
         unobserve(at, end);
-        let id = g.next_write;
-        g.next_write = g.next_write.wrapping_add(1);
-        g.writing.push((id, first, last));
-        Some(WritePin(id))
+        Some(g.pin(first, last))
     } else {
         None
     };
@@ -1587,16 +1606,18 @@ fn our_write_telling<R>(
 
 /// Before the runtime writes title memory `[at, at + len)` (a file read into
 /// it, a storage read and its decode into the destination): the guarded
-/// blocks are opened and nothing is told yet. [`kernel_wrote`] follows when
-/// the bytes are in.
-pub fn kernel_write_begins(at: usize, len: usize) {
-    write_begins(at, len);
+/// blocks are opened and nothing is told yet. [`kernel_wrote`] follows with
+/// what this returns when the bytes are in; dropped on the way out of a panic
+/// it does the same.
+#[must_use]
+pub fn kernel_write_begins(at: usize, len: usize) -> Writing {
+    writing(at, len)
 }
 
-/// After [`kernel_write_begins`]: the runtime's write into title memory
-/// `[at, at + len)` is done, whole or in part.
-pub fn kernel_wrote(at: usize, len: usize) {
-    write_told(at, len);
+/// After [`kernel_write_begins`]: the runtime's write into title memory is
+/// done, whole or in part.
+pub fn kernel_wrote(written: Writing) {
+    drop(written);
 }
 
 // Reads of title memory in place and changes of its mapping keep apart
@@ -3412,17 +3433,17 @@ mod tests {
 
         // Outside the heap: nothing goes up.
         let at = decoy.as_ptr() as usize;
-        kernel_write_begins(at, decoy.len());
+        let written = kernel_write_begins(at, decoy.len());
         // SAFETY: the leaked decoy, written by this thread alone.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0xEE, 4 << 10) };
-        kernel_wrote(at, 4 << 10);
+        kernel_wrote(written);
         assert!(heapfeed::take_for_send(2).is_none(), "a write outside the fed heap queued a copy");
 
         // A runtime write into the heap (`kernel_wrote`).
-        kernel_write_begins(start + 0x100, 0x80);
+        let written = kernel_write_begins(start + 0x100, 0x80);
         // SAFETY: inside the leaked heap, written by this thread alone.
         unsafe { std::ptr::write_bytes((start + 0x100) as *mut u8, 0xA5, 0x80) };
-        kernel_wrote(start + 0x100, 0x80);
+        kernel_wrote(written);
         let sent = heapfeed::take_for_send(3).expect("a runtime write into the fed heap queued no copy");
         assert_eq!(uploaded(&sent, 0x100, 0x180), Some(vec![0xA5; 0x80]), "the runtime's write went up as written");
         drop(sent);
@@ -3716,6 +3737,40 @@ mod tests {
         let mut expected = vec![0xAA; LEN / 2];
         expected.extend(std::iter::repeat_n(0xBB, LEN / 2));
         assert_eq!(observed, expected.as_slice(), "aliased view must expose complete written bytes");
+    }
+
+    /// The game reads a file into memory a frame looks at: the frame's refresh
+    /// comes between the opening and Windows' write.
+    #[test]
+    fn a_file_read_into_a_block_a_refresh_asks_about_is_not_refused() {
+        let _on = crate::perf_flags::test_switch::on("XIAOHU_WRITE_PIN");
+        use std::io::Read;
+
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let views = AliasedViews::new();
+        let (at, end) = (views.view_a, views.view_a + BLOCK);
+        let block = at / BLOCK;
+        let ask = || guard(at, end).expect("a view").len();
+        assert_eq!(ask(), 1, "never taken before");
+        assert!(guards().protected.contains(&block));
+        assert_eq!(ask(), 0, "clean since");
+
+        let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let written = kernel_write_begins(at, BLOCK);
+        assert_eq!(std::thread::scope(|s| s.spawn(ask).join().unwrap()), 1, "what is being written is not clean");
+        assert!(!guards().protected.contains(&block), "made read-only again in the middle of the read");
+        // SAFETY: the test's own mapped view, which nothing else touches now.
+        let into = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, BLOCK) };
+        file.read_exact(into).expect("Windows writes the view");
+        kernel_wrote(written);
+
+        // The bytes that came after that refresh are found by the next.
+        assert_eq!(ask(), 1);
+        assert!(guards().protected.contains(&block));
+        assert_eq!(ask(), 0);
+        let mut g = guards();
+        g.views.remove(&block);
+        g.remove_clean(block);
     }
 
     #[test]

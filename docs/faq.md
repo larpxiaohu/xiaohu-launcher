@@ -77,7 +77,7 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 ---
 
 ### 11. Why does Xiaohu refuse to start when started from another launcher?
-`victory.exe` checks for the launcher token set by `Xiaohu-Launcher.cmd`, `PLAY_FRAMEGEN.cmd`, and `PLAY_16GB.cmd` because starting `victory.exe` directly from another launcher skips card/RAM profiles, upscaler and frame-generation routing, and shader preparation. Start the game with `Xiaohu-Launcher.cmd` (or `PLAY_FRAMEGEN.cmd` / `PLAY_16GB.cmd`) inside its folder. Advanced users and scripts that intentionally start `victory.exe` directly can pass `--direct` or set `XIAOHU_ALLOW_DIRECT_START=1`.
+`victory.exe` checks for the launcher token set by `Xiaohu-Launcher.cmd`, `PLAY_FRAMEGEN.cmd`, and `PLAY_16GB.cmd` because starting `victory.exe` directly from another launcher skips card/RAM profiles, upscaler and frame-generation routing, and shader preparation. Start the game with `Xiaohu-Launcher.cmd` (or `PLAY_FRAMEGEN.cmd` / `PLAY_16GB.cmd`) inside its folder. Advanced users and scripts that intentionally start `victory.exe` directly can pass `--direct` or set `XIAOHU_ALLOW_DIRECT_START=1`. Under Wine or Proton no launcher is needed: see [Linux and Steam Deck](linux.md).
 
 ### Can I use DLSS 5?
 Yes, with a file of your own, `nvngx_dlssnr.dll`. It does not come with Xiaohu, and we cannot help you get one. Only NVIDIA's unchanged, signed file works, and that file decides which cards it runs on: RTX 50 so far, with driver 616.64 or newer.

@@ -975,21 +975,19 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
     let info_cy = py((INFO_Y0 + INFO_Y1) * 0.5);
     draw_info_icon(&mut c, px(36.0), info_cy, sc(10.0), s, [234, 178, 60, 255]);
 
-    let info_font = fpx(13.8);
     let info_x0 = px(58.0).round() as i32;
     let info_max_w = (px(PANEL_W - 42.0) - px(58.0)).max(80.0) as u32;
-    let info_lines = wrap_proportional(&view.info_text, info_max_w, info_font, Weight::Regular, traditional_cjk, 2);
+    let info = layout_info_text(&view.info_text, info_max_w, s, traditional_cjk, super::menu_text_fit());
     let info_col = if view.info_amber {
         [248, 208, 102]
     } else {
         [218, 226, 240]
     };
     let info_clip = Some(px(PANEL_W - 20.0).round() as i32);
-    if info_lines.len() == 1 {
-        draw_text_centered_y(&mut c, info_x0, info_cy, &info_lines[0], info_font, Weight::Regular, 0, traditional_cjk, info_col, info_clip);
-    } else if info_lines.len() >= 2 {
-        draw_text_centered_y(&mut c, info_x0, info_cy - sc(9.5), &info_lines[0], info_font, Weight::Regular, 0, traditional_cjk, info_col, info_clip);
-        draw_text_centered_y(&mut c, info_x0, info_cy + sc(9.5), &info_lines[1], info_font, Weight::Regular, 0, traditional_cjk, info_col, info_clip);
+    let above = info.lines.len().saturating_sub(1) as f32 * 0.5;
+    for (n, line) in info.lines.iter().enumerate() {
+        let cy = info_cy + (n as f32 - above) * info.spacing;
+        draw_text_centered_y(&mut c, info_x0, cy, line, info.font_px, Weight::Regular, 0, traditional_cjk, info_col, info_clip);
     }
 
     // 8. Bottom Keybind Footer Bar + optional one-line restart legend at page foot.
@@ -2485,6 +2483,7 @@ fn blit_text_run(c: &mut Canvas<'_>, x: i32, cy: f32, run: &TextRun, rgb: [u8; 3
     }
 }
 
+/// `text`, cut and ended with `...` where it is wider than `max_w` with them.
 fn elide_text(
     text: &str,
     max_w: u32,
@@ -2493,24 +2492,103 @@ fn elide_text(
     extra_px: i32,
     traditional_cjk: bool,
 ) -> String {
-    let (ell_w, _) = font::measure_proportional("...", px_height, weight, extra_px, traditional_cjk);
+    let width = |text: &str| font::measure_proportional(text, px_height, weight, extra_px, traditional_cjk).0;
+    let ell_w = width("...");
     if max_w <= ell_w {
         return String::new();
     }
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        let (w, _) = font::measure_proportional(&out, px_height, weight, extra_px, traditional_cjk);
-        if w + ell_w > max_w {
-            out.pop();
+    let widths = font::prefix_widths(text, px_height, weight, extra_px, traditional_cjk);
+    let mut kept = widths.iter().take_while(|&&w| w + ell_w <= max_w).count();
+    loop {
+        let end = text.char_indices().nth(kept).map_or(text.len(), |(at, _)| at);
+        let out = format!("{}...", text[..end].trim_end_matches(' '));
+        // The dots, or a part with no wide character, can have another font.
+        if kept == 0 || width(&out) <= max_w {
+            return out;
+        }
+        kept -= 1;
+    }
+}
+
+/// What may not begin a line, and what may not end one, where a line is
+/// broken beside a Chinese character.
+const NO_LINE_START: &str = "，。、；：？！）」』】》〉〕］｝”’…—～％·,.;:?!)]}%";
+const NO_LINE_END: &str = "（「『【《〈〔［｛“‘([{";
+
+/// Whether a line may end between these two characters: at a space, and
+/// beside a wide character, as Chinese has no spaces.
+fn may_break(before: char, after: char) -> bool {
+    if before == ' ' || after == ' ' {
+        return true;
+    }
+    let wide = |c| xiaohu_core::i18n::char_width(c) == 2;
+    (wide(before) || wide(after)) && !NO_LINE_START.contains(after) && !NO_LINE_END.contains(before)
+}
+
+/// Breaks `text` into at most `max_lines` lines of `max_w` pixels. The last
+/// one is elided if the text does not end in it; the flag says so.
+///
+/// `anywhere` (`XIAOHU_MENU_TEXT_FIT`): a line also ends beside a Chinese
+/// character, and inside a word too long for a line. Without it only at a
+/// space, and a longer word is elided in the line it stands in.
+fn wrap_lines(
+    text: &str,
+    max_w: u32,
+    px_height: u32,
+    weight: Weight,
+    traditional_cjk: bool,
+    max_lines: usize,
+    anywhere: bool,
+) -> (Vec<String>, bool) {
+    let width = |text: &str| font::measure_proportional(text, px_height, weight, 0, traditional_cjk).0;
+    let elide = |text: &str| elide_text(text, max_w, px_height, weight, 0, traditional_cjk);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut lines: Vec<String> = Vec::new();
+    let mut cut = false;
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        if width(rest) <= max_w {
+            lines.push(rest.to_owned());
             break;
         }
+        if lines.len() + 1 >= max_lines {
+            lines.push(elide(rest));
+            cut = true;
+            break;
+        }
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let widths = font::prefix_widths(rest, px_height, weight, 0, traditional_cjk);
+        // The rest is wider than a line, so one character at least is left.
+        let fits = widths.iter().take_while(|&&w| w <= max_w).count().min(chars.len() - 1);
+        let end = (1..=fits)
+            .rev()
+            .filter(|&n| {
+                let (before, after) = (chars[n - 1].1, chars[n].1);
+                if anywhere { may_break(before, after) } else { before == ' ' || after == ' ' }
+            })
+            .map(|n| chars[n].0)
+            // Measured by itself: a line with no wide character has another font.
+            .find(|&at| width(rest[..at].trim_end()) <= max_w);
+        let end = match end {
+            Some(at) => at,
+            // Inside the word, as far as that part fits measured by itself; one character at least.
+            None if anywhere => (1..=fits.max(1))
+                .rev()
+                .map(|n| chars.get(n).map_or(rest.len(), |&(at, _)| at))
+                .find(|&at| width(&rest[..at]) <= max_w)
+                .unwrap_or_else(|| chars.get(1).map_or(rest.len(), |&(at, _)| at)),
+            None => rest.find(' ').unwrap_or(rest.len()),
+        };
+        let line = rest[..end].trim_end();
+        if width(line) <= max_w {
+            lines.push(line.to_owned());
+        } else {
+            lines.push(elide(line));
+            cut = true;
+        }
+        rest = rest[end..].trim_start();
     }
-    while out.ends_with(' ') {
-        out.pop();
-    }
-    out.push_str("...");
-    out
+    (lines, cut)
 }
 
 fn wrap_proportional(
@@ -2521,47 +2599,42 @@ fn wrap_proportional(
     traditional_cjk: bool,
     max_lines: usize,
 ) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for word in text.split_whitespace() {
-        let candidate = if cur.is_empty() {
-            word.to_owned()
-        } else {
-            format!("{cur} {word}")
-        };
-        let (w, _) = font::measure_proportional(&candidate, px_height, weight, 0, traditional_cjk);
-        if w <= max_w || cur.is_empty() {
-            cur = candidate;
-        } else {
-            lines.push(cur);
-            cur = word.to_owned();
-            if lines.len() + 1 >= max_lines {
-                // Append the rest onto the final line and elide cleanly if needed.
-                break;
-            }
+    wrap_lines(text, max_w, px_height, weight, traditional_cjk, max_lines, super::menu_text_fit()).0
+}
+
+/// How the info card's text is set: the letters' size, the lines the card
+/// holds of them and the distance between two, before scaling. The first is
+/// the card's look; the others are for texts that do not fit so.
+const INFO_STEPS: [(f32, usize, f32); 3] = [(13.8, 2, 19.0), (12.4, 3, 17.0), (11.2, 4, 13.5)];
+
+struct InfoText {
+    lines: Vec<String>,
+    font_px: u32,
+    /// Pixels from one line's middle to the next one's.
+    spacing: f32,
+    /// Whether some of the text is not shown.
+    cut: bool,
+}
+
+/// Sets the info card's text in the largest of [`INFO_STEPS`] it fits in
+/// whole (`fit`, `XIAOHU_MENU_TEXT_FIT`; without it in the first), else
+/// elided in the last.
+fn layout_info_text(text: &str, max_w: u32, s: f32, traditional_cjk: bool, fit: bool) -> InfoText {
+    let set = |(size, max_lines, spacing): (f32, usize, f32)| {
+        let font_px = (size * s).round().max(8.0) as u32;
+        let (lines, cut) = wrap_lines(text, max_w, font_px, Weight::Regular, traditional_cjk, max_lines, fit);
+        InfoText { lines, font_px, spacing: spacing * s, cut }
+    };
+    let mut info = set(INFO_STEPS[0]);
+    for &step in &INFO_STEPS[1..] {
+        // Letters are not made smaller than 8 pixels: the lines would run
+        // into each other.
+        if !info.cut || !fit || step.0 * s < 8.0 {
+            break;
         }
+        info = set(step);
     }
-    // Collect any remaining words after early break onto the final line.
-    if !cur.is_empty() {
-        let already: usize = lines
-            .iter()
-            .map(|l| l.split_whitespace().count())
-            .sum::<usize>()
-            + cur.split_whitespace().count();
-        for rest in text.split_whitespace().skip(already) {
-            cur.push(' ');
-            cur.push_str(rest);
-        }
-        let (w, _) = font::measure_proportional(&cur, px_height, weight, 0, traditional_cjk);
-        if w > max_w {
-            cur = elide_text(&cur, max_w, px_height, weight, 0, traditional_cjk);
-        }
-        lines.push(cur);
-    }
-    if lines.is_empty() && !text.is_empty() {
-        lines.push(elide_text(text, max_w, px_height, weight, 0, traditional_cjk));
-    }
-    lines
+    info
 }
 
 // ---------------------------------------------------------------------------
@@ -3305,5 +3378,134 @@ mod tests {
             }
         }
         xiaohu_core::i18n::set_language(Some(prev_lang));
+    }
+
+    /// The messages of a locale file whose names `wanted` takes.
+    fn messages(json: &'static str, wanted: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
+        json.lines()
+            .filter_map(|line| {
+                let (name, text) = line.trim().strip_prefix('"')?.split_once("\": \"")?;
+                let text = text.trim_end_matches(',').strip_suffix('"')?;
+                wanted(name).then(|| (name, text.replace("\\\"", "\"").replace("\\\\", "\\")))
+            })
+            .collect()
+    }
+
+    const LOCALES: [(&str, &str); 11] = [
+        ("de", include_str!("../../../../locales/de.json")),
+        ("en", include_str!("../../../../locales/en.json")),
+        ("es", include_str!("../../../../locales/es.json")),
+        ("fr", include_str!("../../../../locales/fr.json")),
+        ("it", include_str!("../../../../locales/it.json")),
+        ("pl", include_str!("../../../../locales/pl.json")),
+        ("pt-BR", include_str!("../../../../locales/pt-BR.json")),
+        ("ru", include_str!("../../../../locales/ru.json")),
+        ("tr", include_str!("../../../../locales/tr.json")),
+        ("zh-CN", include_str!("../../../../locales/zh-CN.json")),
+        ("zh-TW", include_str!("../../../../locales/zh-TW.json")),
+    ];
+
+    fn no_spaces(text: &str) -> String {
+        text.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// `-- --nocapture` says how many were cut before.
+    #[test]
+    fn every_description_is_shown_whole_in_all_languages() {
+        for (tag, json) in LOCALES {
+            let trad = tag == "zh-TW";
+            let one = |wanted: &str| messages(json, |name| name == wanted).pop().expect("message").1;
+            // What stands behind a setting that waits for a restart.
+            let ending = one("menu.effect.start").replace("{0}", &one("setting.start_reason.vsync"));
+            let abouts = messages(json, |name| {
+                (name.starts_with("setting.") && name.ends_with(".about")) || name.starts_with("controls.about.")
+            });
+            assert!(abouts.len() > 100, "{tag}: {}", abouts.len());
+            for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1440), (3840, 2160)] {
+                let s = menu_scale(w, h);
+                let max_w = ((PANEL_W - 100.0) * s) as u32;
+                let mut cut_before = 0;
+                for (name, about) in &abouts {
+                    let text = format!("{about} {ending}");
+                    cut_before += u32::from(layout_info_text(&text, max_w, s, trad, false).cut);
+                    let info = layout_info_text(&text, max_w, s, trad, true);
+                    assert!(!info.cut, "{tag} {name} at {w}x{h}: {:?}", info.lines);
+                    assert_eq!(no_spaces(&info.lines.concat()), no_spaces(&text), "{tag} {name} at {w}x{h}");
+                    for line in &info.lines {
+                        let (lw, _) = font::measure_proportional(line, info.font_px, Weight::Regular, 0, trad);
+                        assert!(lw <= max_w, "{tag} {name} at {w}x{h}: {lw} > {max_w}: {line}");
+                    }
+                    assert!(
+                        info.lines.len() as f32 * info.spacing <= (INFO_Y1 - INFO_Y0) * s,
+                        "{tag} {name} at {w}x{h}: {} lines leave the card",
+                        info.lines.len()
+                    );
+                }
+                println!("{tag} at {w}x{h}: {cut_before} of {} were cut", abouts.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_fits_two_lines_keeps_the_card_s_look() {
+        for fit in [false, true] {
+            let info = layout_info_text("Smooths the picture. Applies at once.", 1020, 1.0, false, fit);
+            assert_eq!((info.lines.len(), info.font_px, info.spacing, info.cut), (1, 14, 19.0, false));
+            let two = "Smooths the picture and keeps its edges still. ".repeat(4);
+            let info = layout_info_text(&two, 1020, 1.0, false, fit);
+            assert_eq!((info.lines.len(), info.font_px, info.spacing, info.cut), (2, 14, 19.0, false));
+        }
+    }
+
+    #[test]
+    fn chinese_breaks_beside_its_characters_and_not_before_a_comma() {
+        let text = "一二三四五六七八九，".repeat(16);
+        for max_w in 400..440 {
+            let (lines, _) = wrap_lines(&text, max_w, 14, Weight::Regular, false, 8, true);
+            assert!(lines.len() > 2);
+            assert!(lines.iter().all(|line| !line.starts_with('，')), "{max_w}: {lines:?}");
+        }
+        // Off: one line, cut.
+        let (lines, cut) = wrap_lines(&text, 420, 14, Weight::Regular, false, 2, false);
+        assert!(cut && lines.len() == 1 && lines[0].ends_with("..."), "{lines:?}");
+        // A Latin word is broken only where it is longer than a line.
+        let (lines, _) = wrap_lines("使用 DLSS 帧生成", 60, 14, Weight::Regular, false, 8, true);
+        assert!(lines.iter().any(|line| line.contains("DLSS")), "{lines:?}");
+        let (lines, cut) = wrap_lines(&"x".repeat(100), 200, 14, Weight::Regular, false, 8, true);
+        assert!(!cut && lines.len() > 1 && lines.concat().len() == 100, "{lines:?}");
+        // Nothing fits: it ends all the same.
+        assert!(wrap_lines("一二三", 1, 14, Weight::Regular, false, 2, true).1);
+    }
+
+    #[test]
+    fn an_elided_text_is_the_longest_that_fits() {
+        let text = "帧生成 draws frames between the game's own, 需要重启";
+        let width = |text: &str| font::measure_proportional(text, 14, Weight::Regular, 0, false).0;
+        for max_w in [60, 120, 200] {
+            let out = elide_text(text, max_w, 14, Weight::Regular, 0, false);
+            let kept = out.strip_suffix("...").expect("dots");
+            assert!(width(&out) <= max_w && text.starts_with(kept), "{max_w}: {out}");
+            assert!(!kept.is_empty());
+        }
+        assert_eq!(elide_text(text, 2, 14, Weight::Regular, 0, false), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_text_is_measured_without_being_drawn_and_drawn_as_measured() {
+        for (text, trad) in [("Measured, not drawn: 7f", false), ("只量不画的一行字", false), ("只量不畫的一行字", true)] {
+            for (px, weight, extra) in [(14, Weight::Regular, 0), (21, Weight::Bold, 1), (12, Weight::SemiBold, 0)] {
+                let (w, h) = font::measure_proportional(text, px, weight, extra, trad);
+                assert!(w > 0 && h > 0);
+                let ends = font::prefix_widths(text, px, weight, extra, trad);
+                assert_eq!(ends.len(), text.chars().count());
+                assert!(ends.is_sorted());
+                assert_eq!(ends.last(), Some(&w), "{text} {px}");
+                assert!(!font::run_is_kept(text, px, weight, extra, trad), "{text} was drawn to be measured");
+                let run = font::rasterize_proportional(text, px, weight, extra, trad).expect("drawn");
+                assert_eq!(run.advance, w);
+                assert!(font::run_is_kept(text, px, weight, extra, trad));
+            }
+        }
     }
 }

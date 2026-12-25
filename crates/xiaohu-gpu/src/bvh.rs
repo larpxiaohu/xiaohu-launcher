@@ -129,6 +129,12 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
     (at != 0).then_some(at)
 }
 
+/// Whether `view` names a ray-tracing structure and the host traces none: a shader is
+/// given 0 for its address then, on purpose, and nothing is missing.
+pub(crate) fn unserved_structure(view: &crate::descriptor::View, hw_rt: bool) -> bool {
+    !hw_rt && matches!(view, crate::descriptor::View::Shader(_, Some(d)) if d[1] == 11)
+}
+
 /// Writes the 24-byte prebuild answer to the title's `info` out-parameter
 /// when it gave one; a null `info` writes nothing. Used for both the host
 /// answer and the zero sizes answered on the unbound path, so a caller
@@ -456,6 +462,18 @@ mod tests {
         VTABLE_OWNS_SLOT, VTABLE_SIZE_SLOT, VTABLE_SPAN_BYTES, arena_place_at, arena_vtable_at,
         decode_alloc_failures, decode_arena_vtable, decode_packed_header, packed_indices_len, write_info,
     };
+
+    /// With ray tracing off a structure's view has no host address on purpose; any other
+    /// view without one, and any with ray tracing on, is still told.
+    #[test]
+    fn only_a_structure_with_ray_tracing_off_goes_without_an_address() {
+        use crate::descriptor::View;
+        let structure = View::Shader(0, Some([0, 11, 5768, 0, 1543185152, 1, 0, 0, 0, 0]));
+        assert!(super::unserved_structure(&structure, false));
+        assert!(!super::unserved_structure(&structure, true));
+        assert!(!super::unserved_structure(&View::Shader(0, Some([0, 1, 5768, 0, 0, 0, 0, 0, 0, 0])), false));
+        assert!(!super::unserved_structure(&View::Shader(1, None), false));
+    }
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {

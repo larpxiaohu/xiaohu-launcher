@@ -3339,8 +3339,10 @@ pub fn start() {
         }
         if topo.is_hybrid && topo.p_core_physical_count > 0 {
             xiaohu_core::threads::set_hybrid_fast_cores(topo.p_core_physical_count);
+            xiaohu_core::threads::set_hybrid_fast_processors(topo.p_core_lps.len());
         }
         xiaohu_core::threads::set_background_hint(hint_background_worker);
+        xiaohu_core::few_cores::set_frame_processors(|| bound_to().map(|mask| mask.count_ones() as usize));
         tracing::info!(
             mode = ?m,
             frame_cache_requested = xiaohu_core::switch::on("XIAOHU_FRAME_CACHE"),

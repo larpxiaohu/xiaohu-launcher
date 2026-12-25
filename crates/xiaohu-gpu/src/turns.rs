@@ -327,6 +327,8 @@ pub fn frame_begins() {
         }
     }
     crate::brain::decide(begun);
+    crate::unseen::frame_begins(begun);
+    crate::tight_cull::frame_begins(begun);
     // Last: who sees the new number, and may ask a frame ahead of it, sees the
     // cut and the plan of this frame too, not those of the one before.
     BEGUN.store(begun, Release);

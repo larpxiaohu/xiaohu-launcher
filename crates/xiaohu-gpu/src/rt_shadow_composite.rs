@@ -333,11 +333,10 @@ pub(crate) fn reconcile_title_barriers(
 fn build_pipe(device: &ID3D12Device, hlsl: &str, label: &str) -> Result<ComputePipe, String> {
     let bytecode = crate::host::compile(hlsl, s!("main"), s!("cs_5_1"))
         .map_err(|e| format!("{label}: compile failed: {e}"))?;
-    // SAFETY: valid DXBC with embedded root signature.
+    let root = crate::root_sig_fallback::create_root_signature_or_text(device, &bytecode, hlsl)
+        .map_err(|e| format!("{label}: CreateRootSignature failed: {e}"))?;
+    // SAFETY: `root` and `bytecode` live through the call.
     unsafe {
-        let root: ID3D12RootSignature = device
-            .CreateRootSignature(0, &bytecode)
-            .map_err(|e| format!("{label}: CreateRootSignature failed: {e}"))?;
         let pso: ID3D12PipelineState = device
             .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -1389,6 +1388,7 @@ mod tests {
             let bc = crate::host::compile(src, s!("main"), s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{name} HLSL failed to compile: {e}"));
             assert!(!bc.is_empty(), "{name} bytecode empty");
+            crate::root_sig_fallback::assert_as_compiled(&bc, src);
         }
     }
 

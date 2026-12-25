@@ -133,7 +133,7 @@ pub fn run_child(shaders: PathBuf) -> Result<()> {
         }
         drop(input);
         let graphics = listed.graphics();
-        let base = listed.key_with(Err(graphics.as_ref().map_or("", |g| g.describe_str())));
+        let base = listed.key_with(Err(graphics.as_ref().map_or("", |g| g.key_str())));
         let key = if quad[0] == 1 { quad_key(&base) } else { base };
         OUTPUT.replace(None);
         let ok = HostPipeline::preload_one_pinned(
@@ -210,8 +210,11 @@ fn exchange(
             if cmd == "lookup" {
                 let mut key = [0; 16];
                 r.read_exact(&mut key)?;
+                // The first name shows that the child names as its parent does. One after it is
+                // the pipeline made in another way, the first one refused (a replaced program's
+                // own translation): a name the parent does not know before.
                 ensure!(
-                    job.expected.is_none_or(|want| want == key),
+                    last.is_some() || job.expected.is_none_or(|want| want == key),
                     "child descriptor key mismatch"
                 );
                 let (cached, replace) = blobs::preload_input(&key);
@@ -568,5 +571,33 @@ mod tests {
         }
         valid.pop();
         assert!(simulate(valid).0.is_err());
+    }
+
+    /// The host refused the pipeline under the name the parent knows, and the child made it with
+    /// the program's own translation: a name of its own, and no reason to give the child up.
+    #[test]
+    fn a_pipeline_made_in_another_way_after_a_refusal_is_taken() {
+        let made_as = |names: &[u8]| {
+            let mut input = b"@intel-preload ready scope\n".to_vec();
+            for &name in names {
+                input.extend_from_slice(b"@intel-preload lookup\n");
+                input.extend_from_slice(&[name; 16]);
+            }
+            input.extend_from_slice(b"@intel-preload record pending\n");
+            input.extend_from_slice(&[names[names.len() - 1]; 16]);
+            input.push(0);
+            put(&mut input, &blobs::build_record(b"blob")).unwrap();
+            simulate(input)
+        };
+        // (5 is the name the job expects.)
+        let (result, replies) = made_as(&[5, 6]);
+        assert!(result.is_ok());
+        assert!(
+            matches!(replies.as_slice(), [Ok(Reply::Ready), Ok(Reply::Finished(Some((record, _))))] if record.key == [6; 16])
+        );
+        assert!(
+            made_as(&[6]).0.is_err(),
+            "its first name is another: it does not name as the parent does"
+        );
     }
 }

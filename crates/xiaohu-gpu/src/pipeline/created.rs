@@ -1133,7 +1133,7 @@ impl<'a> ListedShaders<'a> {
 
 /// Deduplicates identical raw graphics-state subobject slices across the
 /// pipeline catalog into shared `Arc<GraphicsState>` instances paired with
-/// their startup-scoped `GraphicsState::describe()` text. Both decoding and
+/// their startup-scoped `GraphicsState::key_str()` text. Both decoding and
 /// formatting run once per distinct render state (~1.6k states across ~81k
 /// graphics pipelines), `Pending` objects share the immutable state in memory,
 /// and the temporary description strings are freed as soon as catalog loading
@@ -1145,7 +1145,7 @@ impl<'a> GraphicsStates<'a> {
     pub(crate) fn get(&mut self, raw: &'a [u8]) -> (Arc<GraphicsState>, &Described) {
         let (state, described) = self.0.entry(raw).or_insert_with(|| {
             let built = decode_graphics_state(raw);
-            let desc = Described::new(built.describe());
+            let desc = Described::new(built.key_str().to_owned());
             (Arc::new(built), desc)
         });
         (Arc::clone(state), described)
@@ -1451,7 +1451,7 @@ impl<'a> Listed<'a> {
 
     /// The graphics state the title's call made of these subobjects,
     /// deduplicated across identical raw subobject slices via `cache`, paired
-    /// with its preformatted `describe()` text (`None` when there is no state).
+    /// with its preformatted `key_str()` text (`None` when there is no state).
     pub(crate) fn graphics_cached<'c>(
         &self,
         cache: &'c mut GraphicsStates<'a>,
@@ -1479,8 +1479,16 @@ impl<'a> Listed<'a> {
 
     #[cfg(test)]
     fn key(&self) -> String {
-        let described = self.graphics().map(|g| g.describe());
+        let described = self.graphics().map(|g| g.key_str().to_owned());
         self.key_with(Err(described.as_deref().unwrap_or("")))
+    }
+
+    /// The key this pipeline had on this PC before keys named the title's own
+    /// depth format (`GraphicsState::key_str`): the lists of what was drawn
+    /// here may hold it still. `None` where it is the same key. `state` is
+    /// this record's.
+    pub(crate) fn earlier_key(&self, state: Option<&GraphicsState>) -> Option<String> {
+        Some(self.key_with(Err(state?.earlier_key_str()?)))
     }
 
     /// The key with a state's cached description (`Ok`), or with a plain
@@ -1508,7 +1516,7 @@ impl<'a> Listed<'a> {
     }
 }
 
-fn decode_graphics_state(raw: &[u8]) -> GraphicsState {
+pub(super) fn decode_graphics_state(raw: &[u8]) -> GraphicsState {
     let mut graphics = GraphicsState::default();
     let mut at = Reader::new(raw, 0);
     while !at.is_empty() {

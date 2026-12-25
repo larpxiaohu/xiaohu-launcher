@@ -287,6 +287,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("frame_warp"),
     Page0Item::Opt("frame_rate"),
     Page0Item::Extra("adaptive_frame"),
+    Page0Item::Extra("skip_hidden"),
     Page0Item::Extra("steady_fps"),
     Page0Item::Extra("fast_detail"),
     Page0Item::Extra("road_ahead"),
@@ -370,6 +371,13 @@ struct ImportPicker {
     cursor: usize,
     top: usize,
     confirm: Option<usize>,
+}
+
+impl ImportPicker {
+    fn slots(&self) -> usize {
+        // The heading and, when present, the empty-list message take rows.
+        VISIBLE - 1 - usize::from(self.items.is_empty())
+    }
 }
 
 #[derive(Default)]
@@ -1763,17 +1771,15 @@ fn act_on_import_picker(s: &mut State, act: u32) {
             return;
         }
         picker.confirm = Some(picker.cursor);
-        s.menu.note = Some(
-            xiaohu_core::i18n::lookup("menu.import.confirm")
-                .unwrap_or("Confirm import? Press Enter / A again (backs up current save first)")
-                .to_owned(),
-        );
+        let prompt = xiaohu_core::i18n::lookup("menu.import.confirm")
+            .unwrap_or("Confirm import? Press Enter / A again (backs up current save first)");
+        s.menu.note = Some(format!("{} — {prompt}", picker.items[picker.cursor]));
         return;
     }
     if picker.cursor < picker.top {
         picker.top = picker.cursor;
-    } else if picker.cursor >= picker.top + VISIBLE {
-        picker.top = picker.cursor + 1 - VISIBLE;
+    } else if picker.cursor >= picker.top + picker.slots() {
+        picker.top = picker.cursor + 1 - picker.slots();
     }
 }
 
@@ -1874,6 +1880,8 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "VICTORY_LOAD_TIP",
     "XIAOHU_BRAIN",
     "VICTORY_BRAIN",
+    "XIAOHU_SKIP_HIDDEN",
+    "VICTORY_SKIP_HIDDEN",
 ];
 
 /// The variables cleared before the F1 "Save & Restart" shell starts:
@@ -3056,6 +3064,7 @@ fn extra_icon(key: &str) -> MenuIcon {
         "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
         "even_frames" | "fg_by_load" | "adaptive_frame" => MenuIcon::Wave,
+        "skip_hidden" => MenuIcon::Eye,
         "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" => MenuIcon::Bolt,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
@@ -3289,11 +3298,7 @@ fn build_import_picker_view(s: &State, picker: &ImportPicker) -> MenuView {
             },
         });
     }
-    let slots = if picker.items.is_empty() {
-        VISIBLE.saturating_sub(2)
-    } else {
-        VISIBLE.saturating_sub(1)
-    };
+    let slots = picker.slots();
     for slot in 0..slots {
         let idx = picker.top + slot;
         if idx >= total {
@@ -4488,6 +4493,44 @@ mod tests {
             }
         }
         write_png_rgba(path, cw, ch, &canvas).expect("write menu preview png");
+    }
+
+    #[test]
+    fn every_import_selection_and_confirmation_is_visible() {
+        let _lang_guard = I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("import-scroll");
+        let mut s = sample_state();
+        for count in [18, 19, 25] {
+            s.menu.import_picker = Some(ImportPicker {
+                items: (0..count).map(|i| format!("save-{i}.zip")).collect(),
+                cursor: 0,
+                top: 0,
+                confirm: None,
+            });
+            for i in 0..=count {
+                if i < count {
+                    act_on_import_picker(&mut s, CONFIRM);
+                }
+                let view = build_menu_view(&s);
+                let mut selected = view.rows.iter().filter_map(|row| match row {
+                    MenuRow::Item { selected: true, label, .. } => Some(label),
+                    _ => None,
+                });
+                let label = selected.next().unwrap();
+                assert!(selected.next().is_none());
+                if i < count {
+                    assert_eq!(label, &format!("save-{i}.zip"));
+                    assert!(view.info_text.starts_with(label.as_str()));
+                    act_on_import_picker(&mut s, BACK);
+                    assert!(wheel_in(&mut s, -1, false));
+                }
+            }
+            act_on_import_picker(&mut s, DOWN);
+            assert_eq!(s.menu.import_picker.as_ref().unwrap().cursor, 0);
+            act_on_import_picker(&mut s, UP);
+            act_on_import_picker(&mut s, CONFIRM);
+            assert!(s.menu.import_picker.is_none());
+        }
     }
 
     #[test]

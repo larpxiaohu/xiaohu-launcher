@@ -1,10 +1,43 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
-//! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding. Set `XIAOHU_CPU_FAST=0`
+//! Every optimization defaults to ON; set `<FLAG>=0` (or `off`, `false`, `no`)
+//! to disable it for A/B testing without rebuilding. Set `XIAOHU_CPU_FAST=0`
 //! (alias `VICTORY_CPU_FAST=0`) to turn all 13 tri-state CPU fast-path
 //! switches off at once unless overridden individually.
+//!
+//! The words of a switch are `xiaohu_core::switch`'s for all of them
+//! (`perf_flag_words_test.rs` puts every switch here through every word).
 
 use std::sync::OnceLock;
+
+/// For tests of what is off by default: a switch that is on for one thread.
+#[cfg(test)]
+pub(crate) mod test_switch {
+    thread_local! {
+        static ON: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// The switch is on for this thread while this lives.
+    pub(crate) struct On(&'static str);
+
+    pub(crate) fn on(name: &'static str) -> On {
+        ON.with_borrow_mut(|on| on.push(name));
+        On(name)
+    }
+
+    pub(crate) fn asked(name: &str) -> bool {
+        ON.with_borrow(|on| on.contains(&name))
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            ON.with_borrow_mut(|on| {
+                if let Some(at) = on.iter().rposition(|name| *name == self.0) {
+                    on.remove(at);
+                }
+            });
+        }
+    }
+}
 
 pub(crate) fn prewarm_enabled(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
@@ -703,6 +736,16 @@ pub const fn decide_alias_share_strict(
     }
 }
 
+/// What the value of a switch says that also takes `auto`, for the default the
+/// card gives it: `None` for `auto`, a blank value and (named in the log) any
+/// word that is no switch word.
+fn asked_or_auto(name: &str, value: &std::ffi::OsStr) -> Option<bool> {
+    let auto = value
+        .to_str()
+        .is_some_and(|v| xiaohu_core::switch::unquoted(v).eq_ignore_ascii_case("auto"));
+    if auto { None } else { xiaohu_core::switch::asked_in(name, Some(value)) }
+}
+
 /// Parses `XIAOHU_ALIAS_SHARE_STRICT` (or legacy `VICTORY_ALIAS_SHARE_STRICT`).
 ///
 /// A non-empty primary value takes precedence over the legacy alias. Recognises
@@ -722,15 +765,7 @@ fn parse_alias_share_strict_override(
     } else {
         return None;
     };
-    match xiaohu_core::switch::word_in(
-        name,
-        Some(value),
-        &["1", "true", "on", "yes", "0", "false", "off", "no", "auto"],
-    ) {
-        Some("1" | "true" | "on" | "yes") => Some(true),
-        Some("0" | "false" | "off" | "no") => Some(false),
-        _ => None,
-    }
+    asked_or_auto(name, value)
 }
 
 fn read_alias_share_strict_override() -> Option<bool> {
@@ -1393,28 +1428,105 @@ pub fn rt_post_scoped_barriers() -> bool {
     RT_POST_SCOPED_BARRIERS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static CARD_STAGING_32MB_INIT: OnceLock<bool> = OnceLock::new();
+static CARD_STAGING_ASKED: OnceLock<Option<bool>> = OnceLock::new();
 static CARD_STAGING_32MB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CARD_STAGING_ON_CARD: OnceLock<bool> = OnceLock::new();
+
+/// What the switch of [`init_card_staging_32mb`] says: `None` for `auto` alone.
+/// Unset is on, on every card, until the smaller ones were measured both ways.
+fn card_staging_said(primary: Option<&std::ffi::OsStr>, alias: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let said = |name: &str, value: Option<&std::ffi::OsStr>| {
+        let value = value?;
+        let text = value.to_str().map(xiaohu_core::switch::unquoted);
+        if text.is_some_and(str::is_empty) {
+            return None;
+        }
+        Some(if text.is_some_and(|v| v.eq_ignore_ascii_case("auto")) {
+            None
+        } else {
+            Some(xiaohu_core::switch::asked_in(name, Some(value)).unwrap_or(true))
+        })
+    };
+    said("XIAOHU_CARD_STAGING_32MB", primary)
+        .or_else(|| said("VICTORY_CARD_STAGING_32MB", alias))
+        .unwrap_or(Some(true))
+}
+
+fn read_card_staging() -> Option<bool> {
+    let asked = card_staging_said(
+        std::env::var_os("XIAOHU_CARD_STAGING_32MB").as_deref(),
+        std::env::var_os("VICTORY_CARD_STAGING_32MB").as_deref(),
+    );
+    tracing::info!(
+        on = asked.unwrap_or(true),
+        "perf: 32 MiB staging arenas (XIAOHU_CARD_STAGING_32MB)"
+    );
+    asked
+}
 
 /// Resolve `XIAOHU_CARD_STAGING_32MB` (alias `VICTORY_CARD_STAGING_32MB`) on
 /// the startup thread (default ON since 3.3.4; `=0` restores the previous path).
 ///
 /// When enabled, `staging::Staging` raises its upload arena size from 16 MiB
-/// to 32 MiB (piece threshold from 4 MiB to 16 MiB) and places staging arenas
-/// in budget-gated card-mapped memory (`GPU_UPLOAD` / ReBAR or opt-in CVV,
-/// bypassing `heaps::Kind::GpuUpload` to prevent double-holding with
+/// to 32 MiB (piece threshold from 4 MiB to 16 MiB) and, on the cards
+/// [`decide_card_staging`] names, places staging arenas in budget-gated
+/// card-mapped memory (`GPU_UPLOAD` / ReBAR or opt-in CVV, bypassing
+/// `heaps::Kind::GpuUpload` to prevent double-holding with
 /// `XIAOHU_BUF_COMMIT_POOL`) whenever `cardmem::reserve_place` stays within
 /// the active VRAM placement budget, falling back cleanly to host `UPLOAD`
 /// memory otherwise. Off preserves exact 16 MiB / 4 MiB host `UPLOAD` arenas
 /// (0 MiB VRAM held).
 pub fn init_card_staging_32mb() {
-    let on = env_bool_with_alias(
-        &CARD_STAGING_32MB_INIT,
-        "XIAOHU_CARD_STAGING_32MB",
-        "VICTORY_CARD_STAGING_32MB",
-        "budget-gated card-mapped 32 MiB staging arenas",
-    );
-    CARD_STAGING_32MB.store(on, std::sync::atomic::Ordering::Release);
+    let asked = *CARD_STAGING_ASKED.get_or_init(read_card_staging);
+    CARD_STAGING_32MB.store(asked.unwrap_or(true), std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the 32 MiB staging arenas may lie in the card's memory, and why:
+/// - `Some(false)` / `Some(true)` (the switch, on where it says nothing): never /
+///   on every card.
+/// - `None` (`auto`, not measured yet): on cards of 10 GB or more ([`ALLOC_OFF_FRAME_MIN_VRAM_MB`], the
+///   line of everything else the layer holds there for speed alone).
+///
+/// The budget test each arena passes does not do it on a smaller card: the
+/// first ones are made while the card is still empty, the uploads of every
+/// frame keep them in use, and so they stay. On the 8 GB stand-in they came to
+/// 128 to 160 MB in each of 21 runs, with 70 to 270 MB of the budget left and
+/// some 800 MB of streamed textures. What they gain, 0.4 ms a frame of the
+/// copies' time, was measured on a 12 GB card.
+pub(crate) const fn decide_card_staging(
+    asked: Option<bool>,
+    dedicated_vram_mb: Option<u64>,
+) -> (bool, &'static str) {
+    match (asked, dedicated_vram_mb) {
+        (Some(false), _) => (false, "forced off"),
+        (Some(true), _) => (true, "on"),
+        (None, Some(mb)) if mb >= ALLOC_OFF_FRAME_MIN_VRAM_MB => (true, "auto on (>= 10 GB dedicated VRAM)"),
+        (None, Some(mb)) if mb > 0 => (false, "auto off (< 10 GB dedicated VRAM)"),
+        (None, _) => (false, "auto off (dedicated VRAM unknown)"),
+    }
+}
+
+/// Latches and logs [`decide_card_staging`] once the host adapter is known
+/// (honouring `XIAOHU_SIMULATE_VRAM_MB`).
+pub(crate) fn resolve_card_staging(dedicated_vram_mb: Option<u64>) -> bool {
+    *CARD_STAGING_ON_CARD.get_or_init(|| {
+        let asked = *CARD_STAGING_ASKED.get_or_init(read_card_staging);
+        let (on_card, reason) = decide_card_staging(asked, dedicated_vram_mb);
+        tracing::info!(
+            on_card,
+            reason,
+            card_vram_mb = dedicated_vram_mb.unwrap_or(0),
+            min_vram_mb = ALLOC_OFF_FRAME_MIN_VRAM_MB,
+            "staging: whether upload arenas may lie in the card's memory (XIAOHU_CARD_STAGING_32MB)"
+        );
+        on_card
+    })
+}
+
+/// Whether staging arenas may lie in the card's memory ([`resolve_card_staging`]).
+#[inline]
+pub(crate) fn card_staging_on_card() -> bool {
+    CARD_STAGING_ON_CARD.get().copied().unwrap_or(false)
 }
 
 #[inline(always)]
@@ -1565,9 +1677,9 @@ static SMALL_CARD_STREAM_GUARD: std::sync::atomic::AtomicBool =
 /// `VICTORY_SMALL_CARD_STREAM_GUARD`) on the startup thread (default OFF).
 ///
 /// When enabled:
-/// 1. `pager::lower_budget` keeps small (`<= 16 MiB`) streaming categories
-///    unshrunk whenever the lowered pool budget is at least `1024 MiB`,
-///    avoiding menu/map streaming starvation on 6-8 GB cards.
+/// 1. Small streaming categories stay unshrunk, avoiding menu/map streaming
+///    starvation on 6-8 GB cards: by now the rule without this switch too
+///    (`pager::category_budgets`).
 /// 2. `mips::Store::trim` caps its default kept-texture ceiling to
 ///    `(target / 48).clamp(64 MiB, 128 MiB)` whenever the card's target is
 ///    under `6 GiB` and no explicit `XIAOHU_KEPT_CAP_MB` override is set.
@@ -1605,13 +1717,9 @@ static COMPUTE_SPEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// Primary takes precedence whenever set, even if malformed.
 pub(crate) fn parse_compute_spec(primary: Option<&str>, alias: Option<&str>) -> ComputeSpecMode {
     let raw = primary.or(alias).unwrap_or("");
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("report") {
+    if raw.trim().eq_ignore_ascii_case("report") {
         ComputeSpecMode::Report
-    } else if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "1" | "on" | "true" | "yes"
-    ) {
+    } else if word_of(raw) == Some(true) {
         ComputeSpecMode::On
     } else {
         ComputeSpecMode::Off
@@ -1798,6 +1906,9 @@ pub fn watch_index_no_stall() -> bool {
 #[cfg(test)]
 #[path = "perf_flag_startup_test.rs"]
 mod startup_test;
+#[cfg(test)]
+#[path = "perf_flag_words_test.rs"]
+mod words_test;
 
 #[test]
 fn preresolve_world_gate_startup_thread() {
@@ -3168,6 +3279,57 @@ fn card_staging_32mb_victory_alias() {
     assert_eq!(std::thread::spawn(card_staging_32mb).join().unwrap(), expect);
 }
 #[test]
+fn staging_arenas_lie_on_the_card_or_by_its_size_with_auto() {
+    for mb in [512, 5_980, 6_144, 7_899, 8_151, 8_192, ALLOC_OFF_FRAME_MIN_VRAM_MB - 1] {
+        assert!(!decide_card_staging(None, Some(mb)).0, "{mb} MiB");
+    }
+    for mb in [ALLOC_OFF_FRAME_MIN_VRAM_MB, 10_067, 12_010, 12_288, 16_384, 24_576] {
+        assert!(decide_card_staging(None, Some(mb)).0, "{mb} MiB");
+    }
+    for unknown in [None, Some(0)] {
+        assert!(!decide_card_staging(None, unknown).0);
+    }
+    for vram in [None, Some(0), Some(6_144), Some(8_192), Some(12_288)] {
+        assert_eq!(decide_card_staging(Some(true), vram), (true, "on"));
+        assert_eq!(decide_card_staging(Some(false), vram), (false, "forced off"));
+    }
+}
+/// The size of the arenas is the startup thread's, their place the card's.
+#[test]
+fn staging_arenas_keep_their_size_on_a_small_card() {
+    const CHILD: &str = "XIAOHU_TEST_CARD_STAGING_PLACE";
+    let cases = [
+        (None, 6_144, true, true),
+        (None, 12_288, true, true),
+        (Some(" Auto "), 8_192, true, false),
+        (Some("auto"), 12_288, true, true),
+        (Some("yes"), 8_192, true, true),
+        (Some("no"), 12_288, false, false),
+    ];
+    let Ok(case) = std::env::var(CHILD) else {
+        let test = std::thread::current().name().unwrap().to_owned();
+        for (i, (said, ..)) in cases.iter().enumerate() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", &test])
+                .env(CHILD, i.to_string())
+                .env_remove("XIAOHU_CARD_STAGING_32MB")
+                .env_remove("VICTORY_CARD_STAGING_32MB");
+            if let Some(word) = said {
+                child.env("XIAOHU_CARD_STAGING_32MB", word);
+            }
+            assert!(child.status().unwrap().success(), "case {:?}", cases[i]);
+        }
+        return;
+    };
+    let (_, vram, wide, on_card) = cases[case.parse::<usize>().unwrap()];
+    assert!(!card_staging_on_card(), "not before the card is known");
+    init_card_staging_32mb();
+    assert_eq!(resolve_card_staging(Some(vram)), on_card);
+    assert_eq!((card_staging_32mb(), card_staging_on_card()), (wide, on_card));
+    assert_eq!(resolve_card_staging(Some(24_576)), on_card, "decided once");
+}
+#[test]
 fn scratch_on_card_startup_thread() {
     startup_test::check(
         "XIAOHU_SCRATCH_ON_CARD",
@@ -3656,20 +3818,9 @@ pub(crate) fn parse_cpu_fast_master<'a>(
     let Some(v) = raw else {
         return (true, None);
     };
-    if v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-    {
-        (false, None)
-    } else if v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("yes")
-    {
-        (true, None)
-    } else {
-        (true, Some(v))
+    match word_of(v) {
+        Some(on) => (on, None),
+        None => (true, Some(v)),
     }
 }
 
@@ -3749,22 +3900,11 @@ fn parse_opt_mode_with_master<'a>(
     let Some(v) = raw else {
         return (default.0, default.1, None);
     };
-    if v.eq_ignore_ascii_case("verify") {
-        (OptMode::Verify, CpuSwitchSource::Switch, None)
-    } else if v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-    {
-        (OptMode::Off, CpuSwitchSource::Switch, None)
-    } else if v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("yes")
-    {
-        (OptMode::On, CpuSwitchSource::Switch, None)
-    } else {
-        (default.0, default.1, Some(v))
+    match word_of(v) {
+        Some(false) => (OptMode::Off, CpuSwitchSource::Switch, None),
+        Some(true) => (OptMode::On, CpuSwitchSource::Switch, None),
+        None if v.eq_ignore_ascii_case("verify") => (OptMode::Verify, CpuSwitchSource::Switch, None),
+        None => (default.0, default.1, Some(v)),
     }
 }
 
@@ -3800,7 +3940,7 @@ fn env_opt_mode_entry(
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let on = flag_on(std::env::var_os(var).as_deref());
+        let on = flag_on(var, std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
@@ -3810,30 +3950,13 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 #[inline]
 pub(crate) fn env_bool_alias(cell: &OnceLock<bool>, var: &str, alias: &str, label: &str) -> bool {
     *cell.get_or_init(|| {
-        let primary = std::env::var_os(var);
-        let chosen = primary
-            .as_deref()
-            .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
-            .map(|v| v.to_os_string())
-            .or_else(|| {
-                std::env::var_os(alias)
-                    .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
-            });
-        let on = chosen
-            .as_deref()
-            .and_then(|v| v.to_str())
-            .map(str::trim)
-            .is_none_or(|v| {
-                v != "0"
-                    && !v.eq_ignore_ascii_case("off")
-                    && !v.eq_ignore_ascii_case("false")
-                    && !v.eq_ignore_ascii_case("no")
-            });
+        let on = xiaohu_core::switch::asked_either(var, alias).unwrap_or(true);
         tracing::info!(on, "perf: {label} ({var})");
         on
     })
 }
 
+/// [`env_bool_alias`] by its other name.
 #[inline]
 pub(crate) fn env_bool_with_alias(
     cell: &OnceLock<bool>,
@@ -3841,16 +3964,7 @@ pub(crate) fn env_bool_with_alias(
     alias: &str,
     label: &str,
 ) -> bool {
-    *cell.get_or_init(|| {
-        let raw = std::env::var_os(var)
-            .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
-            .or_else(|| {
-                std::env::var_os(alias).filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
-            });
-        let on = flag_on(raw.as_deref());
-        tracing::info!(on, "perf: {label} ({var})");
-        on
-    })
+    env_bool_alias(cell, var, alias, label)
 }
 
 pub fn prewarm_xma_codebooks() -> bool {
@@ -3917,18 +4031,22 @@ pub(crate) fn opt_in_with_alias(primary: &str, alias: &str) -> bool {
     flag_on_default_off(value.as_deref())
 }
 
-/// Whether a flag's value leaves its optimization on: unset, or anything but
-/// `0` / `off`. The value is trimmed first: `set XIAOHU_OPT_COPY_BATCH=0 ` in a
-/// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+/// Whether the value of the default-on switch `var` leaves it on: unset, blank,
+/// or anything but an off word (`0`, `off`, `false`, `no`). Any case, and the
+/// spaces and quotes a `.cmd` keeps (`set XIAOHU_OPT_COPY_BATCH=0 `) do not
+/// count; a word that is none of the switch words is named in the log.
+fn flag_on(var: &str, value: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_core::switch::asked_in(var, value).unwrap_or(true)
 }
 
-/// Whether an opt-in (default-off) flag is enabled: `1`, `on`, `true`, or `yes`
-/// after trimming ASCII whitespace.
+/// The switch word `text` is, read as `xiaohu_core::switch` reads it: `None`
+/// for any other text.
+fn word_of(text: &str) -> Option<bool> {
+    xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(text))
+}
+
+/// Whether an opt-in (default-off) flag is enabled: `1`, `on`, `true`, or `yes`,
+/// in any case, whatever spaces and quotes are around it.
 #[allow(dead_code)]
 fn flag_on_default_off(value: Option<&std::ffi::OsStr>) -> bool {
     xiaohu_core::switch::explicit_on(value)
@@ -4131,9 +4249,10 @@ pub(crate) fn heap_pass_sources() -> bool {
 #[inline]
 pub fn heap_pass_preresolve() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_with_alias(
         &ON,
         "XIAOHU_HEAP_PASS_PRERESOLVE",
+        "VICTORY_HEAP_PASS_PRERESOLVE",
         "pre-resolve heap buffer views ahead on a background worker and batch freed-slot cleanup",
     )
 }
@@ -4334,6 +4453,107 @@ pub(crate) fn piece_rest() -> bool {
     )
 }
 
+/// `XIAOHU_PIECES_MAKE_OFF_LOCK` (alias `VICTORY_PIECES_MAKE_OFF_LOCK`, default
+/// off): the buffers of streamed geometry and the card memory of their chunks
+/// are made with the lock of their table let go (`crate::pieces`,
+/// `room_off_lock`). Off: under it, and submissions, the pager and recording
+/// threads wait for the driver.
+#[inline]
+pub(crate) fn pieces_make_off_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_PIECES_MAKE_OFF_LOCK",
+        "VICTORY_PIECES_MAKE_OFF_LOCK",
+        "buffers and card memory of streamed geometry are made with their table's lock let go",
+    )
+}
+
+/// `XIAOHU_VIEW_KEEPS_TARGET` (alias `VICTORY_VIEW_KEEPS_TARGET`, default off): a
+/// texture made for a shader view the title placed at the address of one of
+/// its targets does not stand for that target
+/// (`crate::resource::lies_at`). Off: it does, and views placed there in
+/// other formats find it instead of what the title drew.
+#[inline]
+pub(crate) fn view_keeps_target() -> bool {
+    #[cfg(test)]
+    if test_switch::asked("XIAOHU_VIEW_KEEPS_TARGET") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_VIEW_KEEPS_TARGET",
+        "VICTORY_VIEW_KEEPS_TARGET",
+        "a texture made for a placed view does not take a target's place",
+    )
+}
+
+/// `XIAOHU_POOL_RETIRE_BY_LOOK` (alias `VICTORY_POOL_RETIRE_BY_LOOK`, default
+/// off): once a replaced layout of the alias pool has settled
+/// (`XIAOHU_POOL_RETIRE`), the view slots that still show it are left to the
+/// look of the next submission, which first waits for what the card runs
+/// (`crate::poolheap::sweep_retired`). Off: they are written at once, while
+/// submissions in the air may read them.
+#[inline]
+pub(crate) fn pool_retire_by_look() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_POOL_RETIRE_BY_LOOK",
+        "VICTORY_POOL_RETIRE_BY_LOOK",
+        "view slots of a replaced alias pool are made again only behind the submissions that may read them",
+    )
+}
+
+/// `XIAOHU_POOL_MAKE_APART` (alias `VICTORY_POOL_MAKE_APART`, default off): a
+/// layout of the alias pool is worked out and its heap made with the pool's
+/// lock let go (`crate::poolheap`, `place_in`). Off: under it, and submissions
+/// and every thread that makes or releases a resource wait meanwhile.
+#[inline]
+pub(crate) fn pool_make_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_POOL_MAKE_APART",
+        "VICTORY_POOL_MAKE_APART",
+        "a layout of the alias pool and its heap are made with the pool's lock let go",
+    )
+}
+
+/// `XIAOHU_POOL_SLOT_MARKS` (alias `VICTORY_POOL_SLOT_MARKS`, default off): the
+/// view slots that still show a replaced alias pool are looked for among the
+/// slots marked as showing a resource of the pool
+/// (`crate::descriptor::host`, `poolslots.rs`). Off: among all of them, half a
+/// million and more, under the submission lock.
+#[inline]
+pub(crate) fn pool_slot_marks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_POOL_SLOT_MARKS",
+        "VICTORY_POOL_SLOT_MARKS",
+        "view slots of a replaced alias pool are looked for among marked slots alone",
+    )
+}
+
+/// `XIAOHU_POOL_OVERLAP_CHECK` (alias `VICTORY_POOL_OVERLAP_CHECK`, default off;
+/// on in diagnostics builds): follow, at every list submitted, which textures
+/// of the alias pool are live over the same memory, for the log only
+/// (`crate::poolheap::note_submitted_pool_textures`).
+#[inline]
+pub(crate) fn pool_overlap_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let read: fn(&OnceLock<bool>, &str, &str, &str) -> bool =
+        if cfg!(feature = "diagnostics") { env_bool_with_alias } else { env_bool_default_off_with_alias };
+    read(
+        &ON,
+        "XIAOHU_POOL_OVERLAP_CHECK",
+        "VICTORY_POOL_OVERLAP_CHECK",
+        "tell of alias-pool textures live over the same memory",
+    )
+}
+
 /// `XIAOHU_TEST_PIECE_ZERO=1` (test only, unset: off): the card memory of a
 /// released piece is filled with zeros when it is free again, so that a list
 /// that still reads it draws nothing there.
@@ -4475,7 +4695,7 @@ pub(crate) fn heap_pass_catch_up() -> CatchUp {
 }
 
 fn parse_catch_up(raw: Option<&str>) -> CatchUp {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match raw.map(|v| xiaohu_core::switch::unquoted(v).to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => CatchUp::Off,
         Some("2" | "all") => CatchUp::All,
         Some("skin") => CatchUp::Bodies,
@@ -4540,7 +4760,7 @@ pub(crate) fn heap_late_views() -> LateViews {
 }
 
 fn parse_late_views(raw: Option<&str>) -> LateViews {
-    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match raw.map(|v| xiaohu_core::switch::unquoted(v).to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => LateViews::On,
         Some("count") => LateViews::Count,
         Some("verify") => LateViews::Verify,
@@ -4587,6 +4807,21 @@ pub(crate) fn test_fresh_views_hold() -> Option<std::time::Duration> {
         let ms = std::env::var("XIAOHU_TEST_FRESH_VIEWS_HOLD_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
         (ms != 0).then(|| {
             tracing::warn!(ms, "test: the first bytes of copies a heap pass shows are held back (XIAOHU_TEST_FRESH_VIEWS_HOLD_MS)");
+            std::time::Duration::from_millis(ms)
+        })
+    })
+}
+
+/// `XIAOHU_TEST_THIN_STALL_MS` (test only, unset: none, at most 200): each of
+/// our translating threads waits this long before it begins with a recording
+/// (`crate::list`'s `thin`), so that most are translated as late as can be.
+#[inline]
+pub(crate) fn test_thin_stall() -> Option<std::time::Duration> {
+    static STALL: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *STALL.get_or_init(|| {
+        let ms = std::env::var("XIAOHU_TEST_THIN_STALL_MS").ok()?.trim().parse::<u64>().ok()?.min(200);
+        (ms != 0).then(|| {
+            tracing::warn!(ms, "test: the threads that translate lists begin late (XIAOHU_TEST_THIN_STALL_MS)");
             std::time::Duration::from_millis(ms)
         })
     })
@@ -5525,6 +5760,22 @@ pub(crate) fn desc_mirror_fast() -> bool {
     )
 }
 
+/// `XIAOHU_SLOT_TAKE_OVER` (alias `VICTORY_SLOT_TAKE_OVER`, default off): a view
+/// slot has no key while another thread than the one writing its record makes
+/// it (`HostHeap::take_over`), so the title's write of the record it showed
+/// until then is not taken for one that changes nothing. Off: the slot can keep
+/// showing the view between the two.
+#[inline]
+pub(crate) fn slot_take_over() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SLOT_TAKE_OVER",
+        "VICTORY_SLOT_TAKE_OVER",
+        "a view slot has no key while a thread other than its writer makes it",
+    )
+}
+
 /// Split `HostHeap::heap_view` into an `#[inline]` fast path (on a dedicated
 /// read-mostly cache line) plus a `#[cold]` initialization path.
 /// Pure waste removal with identical GPU output; default ON.
@@ -5655,6 +5906,22 @@ pub(crate) fn stage_ranged_fast() -> bool {
     )
 }
 
+/// `XIAOHU_STAGE_RANGED_ORDERED` (alias `VICTORY_STAGE_RANGED_ORDERED`, default
+/// off; with `XIAOHU_STAGE_RANGED_FAST`): the ranges of the kept views that a
+/// large change goes over stay in order as views come and go
+/// (`descriptor::stage::RangedFast`). Off: a change sorts them again after
+/// every view that came or went, while it holds the buffer copies' table.
+#[inline]
+pub(crate) fn stage_ranged_ordered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_STAGE_RANGED_ORDERED",
+        "VICTORY_STAGE_RANGED_ORDERED",
+        "the kept views' ranges stay in order for large changes",
+    )
+}
+
 /// Iterate `HostList::deferred.wrote` in place inside `copyback::buffers::written`
 /// without allocating a `Vec` or cloning non-readback `Arc<HostTexture>`s.
 /// Pure waste removal with identical GPU output; default ON.
@@ -5777,6 +6044,22 @@ pub(crate) fn texture_stated_fast() -> bool {
         "XIAOHU_TEXTURE_STATED_FAST",
         "VICTORY_TEXTURE_STATED_FAST",
         "lock-free uniform layout fast path in HostTexture::stated and layouts",
+    )
+}
+
+/// `XIAOHU_PRERESOLVE_KEEPS_WRITTEN` (alias `VICTORY_PRERESOLVE_KEEPS_WRITTEN`,
+/// default on): with `XIAOHU_PRERESOLVE_WORLD_GATE`, a buffer view the title
+/// wrote during a loading gap and the pre-resolve worker left for the first pass
+/// counts as written until that pass (`Picks::gathered_written`). Off: it can
+/// pass for one left from before the gap, and stays null.
+#[inline]
+pub(crate) fn preresolve_keeps_written() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_with_alias(
+        &ON,
+        "XIAOHU_PRERESOLVE_KEEPS_WRITTEN",
+        "VICTORY_PRERESOLVE_KEEPS_WRITTEN",
+        "buffer views written in a loading gap and left to the first pass count as written until it",
     )
 }
 
@@ -5912,22 +6195,11 @@ pub(crate) fn parse_switch_mode_with_master<'a>(
     let Some(v) = raw else {
         return (default.0, default.1, None);
     };
-    if v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-    {
-        (SwitchMode::Off, CpuSwitchSource::Switch, None)
-    } else if v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("yes")
-    {
-        (SwitchMode::On, CpuSwitchSource::Switch, None)
-    } else if v.eq_ignore_ascii_case("verify") {
-        (SwitchMode::Verify, CpuSwitchSource::Switch, None)
-    } else {
-        (default.0, default.1, Some(v))
+    match word_of(v) {
+        Some(false) => (SwitchMode::Off, CpuSwitchSource::Switch, None),
+        Some(true) => (SwitchMode::On, CpuSwitchSource::Switch, None),
+        None if v.eq_ignore_ascii_case("verify") => (SwitchMode::Verify, CpuSwitchSource::Switch, None),
+        None => (default.0, default.1, Some(v)),
     }
 }
 
@@ -6193,20 +6465,9 @@ pub(crate) fn parse_default_off_bool<'a>(
     let Some(v) = raw else {
         return (false, None);
     };
-    if v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-    {
-        (false, None)
-    } else if v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("yes")
-    {
-        (true, None)
-    } else {
-        (false, Some(v))
+    match word_of(v) {
+        Some(on) => (on, None),
+        None => (false, Some(v)),
     }
 }
 
@@ -6374,10 +6635,11 @@ pub(crate) fn recorder_fast_check() -> u32 {
 
 fn parse_recorder_fast_check(raw: Option<&str>) -> u32 {
     let raw = raw.map_or("", str::trim);
-    if ["1", "on", "true", "yes"].iter().any(|on| raw.eq_ignore_ascii_case(on)) {
-        return 61;
+    match word_of(raw) {
+        Some(true) => 61,
+        Some(false) => 0,
+        None => raw.parse().unwrap_or(0),
     }
-    raw.parse().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -6861,9 +7123,9 @@ pub(crate) fn parse_first_use_manifest_mode(
     alias: Option<&str>,
 ) -> FirstUseManifestMode {
     let raw = primary
-        .map(str::trim)
+        .map(xiaohu_core::switch::unquoted)
         .filter(|s| !s.is_empty())
-        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+        .or_else(|| alias.map(xiaohu_core::switch::unquoted).filter(|s| !s.is_empty()));
     let Some(v) = raw else {
         return FirstUseManifestMode::Off;
     };
@@ -6963,9 +7225,9 @@ pub(crate) fn parse_archive_precompile_mode(
     alias: Option<&str>,
 ) -> ArchivePrecompileMode {
     let raw = primary
-        .map(str::trim)
+        .map(xiaohu_core::switch::unquoted)
         .filter(|s| !s.is_empty())
-        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
+        .or_else(|| alias.map(xiaohu_core::switch::unquoted).filter(|s| !s.is_empty()));
     let Some(v) = raw else {
         return ArchivePrecompileMode::Off;
     };
@@ -7022,6 +7284,14 @@ pub(crate) fn upload_heap_ahead() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_UPLOAD_HEAP_AHEAD"))
 }
 
+/// Begin the stock of upload heaps while the first world of a run loads, and
+/// from 4 GB of free memory on (`XIAOHU_UPLOAD_STOCK_EARLY`, alias
+/// `VICTORY_UPLOAD_STOCK_EARLY`, default OFF; `crate::heaps`, `entry_target`).
+pub(crate) fn upload_stock_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_UPLOAD_STOCK_EARLY", "VICTORY_UPLOAD_STOCK_EARLY"))
+}
+
 /// Have the card heaps and list scratch chunks of the world's first frames
 /// made on a thread of ours while the loading screen still shows
 /// (`XIAOHU_ENTRY_AHEAD`, default OFF; `crate::alloc_bg::enqueue_entry_ahead`).
@@ -7049,10 +7319,7 @@ pub(crate) fn entry_binds_compute() -> bool {
 /// (`XIAOHU_UPLOAD_HEAP_STOCK`, default ON; `crate::heaps`).
 pub(crate) fn upload_heap_stock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let name = "XIAOHU_UPLOAD_HEAP_STOCK";
-        xiaohu_core::switch::default_on_value(name, std::env::var_os(name).as_deref())
-    })
+    *ON.get_or_init(|| xiaohu_core::switch::asked("XIAOHU_UPLOAD_HEAP_STOCK").unwrap_or(true))
 }
 
 /// Make the card's and the upload buffers' heaps of 32 MiB, four in the place
@@ -7063,10 +7330,24 @@ pub(crate) fn heap_parts() -> bool {
 }
 
 /// Step the streaming pressure by time, not by every frame of a loading
-/// screen (`XIAOHU_PRESSURE_STEP_TIME`, default OFF; `crate::cardmem`).
+/// screen (`XIAOHU_PRESSURE_STEP_TIME`, alias `VICTORY_PRESSURE_STEP_TIME`,
+/// default OFF; `crate::cardmem`).
 pub(crate) fn pressure_step_time() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_PRESSURE_STEP_TIME"))
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PRESSURE_STEP_TIME", "VICTORY_PRESSURE_STEP_TIME").unwrap_or(false)
+    })
+}
+
+/// A shortage of streaming memory that comes long after the last one does not
+/// pay that one's backoff (`XIAOHU_PRESSURE_NEW_SPELL`, alias
+/// `VICTORY_PRESSURE_NEW_SPELL`, default OFF until it has been run;
+/// `crate::cardmem` `Pressure`).
+pub(crate) fn pressure_new_spell() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PRESSURE_NEW_SPELL", "VICTORY_PRESSURE_NEW_SPELL").unwrap_or(false)
+    })
 }
 
 /// Pre-allocates streamed mip host textures on the storage landing thread
@@ -7356,6 +7637,142 @@ pub(crate) fn bg_tex_retry() -> bool {
     )
 }
 
+/// `XIAOHU_MIP_TEX_WAIT` (alias `VICTORY_MIP_TEX_WAIT`, default OFF until it has
+/// been run): the storage reader that lands a streamed texture's last bytes asks
+/// a full card again for up to 315 ms (`crate::texevents`' `make_at_landing`).
+/// Off: one refusal, and the texture stays as coarse as it was.
+pub(crate) fn mip_tex_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_MIP_TEX_WAIT", "VICTORY_MIP_TEX_WAIT").unwrap_or(false);
+        tracing::info!(on, "perf: ask a full card again for a streamed texture while its bytes are held (XIAOHU_MIP_TEX_WAIT)");
+        on
+    })
+}
+
+/// `XIAOHU_TEX_SKIP_IDLE` (alias `VICTORY_TEX_SKIP_IDLE`, default OFF
+/// until its run): a submission makes no texture, and moves none, for an upload
+/// whose bytes are gone (`crate::texevents`' `nothing_to_send`).
+#[inline]
+pub(crate) fn tex_skip_idle() -> bool {
+    #[cfg(test)]
+    if test_switch::asked("XIAOHU_TEX_SKIP_IDLE") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_TEX_SKIP_IDLE",
+        "VICTORY_TEX_SKIP_IDLE",
+        "a streamed texture given up before its bytes went up is not made on the card any more",
+    )
+}
+
+/// `XIAOHU_TITLE_DEPTH_KEYS` (alias `VICTORY_TITLE_DEPTH_KEYS`, default ON,
+/// `0` turns it off): where 16-bit depth is made 32 bits wide
+/// (`crate::resource::depth16_as_32`), a pipeline's key names the title's own
+/// format, as the shipped lists do. Asked nowhere else.
+pub(crate) fn title_depth_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_TITLE_DEPTH_KEYS",
+        "VICTORY_TITLE_DEPTH_KEYS",
+        "pipelines with 16-bit depth keep the key the shipped lists name them by",
+    )
+}
+
+/// `XIAOHU_PREPARE_SAME_NAMES` (alias `VICTORY_PREPARE_SAME_NAMES`, default
+/// ON, `0` turns it off): the preparation looks for a pipeline on disk under the
+/// very name the creation gives it (`crate::pipeline`'s `preload_meta`).
+pub(crate) fn prepare_same_names() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_PREPARE_SAME_NAMES",
+        "VICTORY_PREPARE_SAME_NAMES",
+        "the preparation names pipelines as the game does",
+    )
+}
+
+/// `XIAOHU_MIP_MAKE_APART` (alias `VICTORY_MIP_MAKE_APART`, default OFF
+/// until its run): a texture a streamed level set still lacks when its last
+/// read is in is made with the mip handles' lock let go (`crate::mips`'
+/// `settle`).
+#[inline]
+pub(crate) fn mip_make_apart() -> bool {
+    #[cfg(test)]
+    if test_switch::asked("XIAOHU_MIP_MAKE_APART") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_MIP_MAKE_APART",
+        "VICTORY_MIP_MAKE_APART",
+        "a streamed texture is made with the streaming lock let go",
+    )
+}
+
+/// `XIAOHU_WINDOW_MAKE_APART` (alias `VICTORY_WINDOW_MAKE_APART`, default OFF
+/// until its run): the copy of a window of title memory outside buffers is
+/// made with the table of windows let go (`crate::shadow`'s `loose`).
+#[inline]
+pub(crate) fn window_make_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_WINDOW_MAKE_APART",
+        "VICTORY_WINDOW_MAKE_APART",
+        "the copy of a window of game memory is made with the table of windows let go",
+    )
+}
+
+/// `XIAOHU_WRITE_PIN` (alias `VICTORY_WRITE_PIN`, default OFF
+/// until its run): title memory a file read or a storage read is writing is not made
+/// read-only until the bytes are in (`crate::watch`'s `write_begins`).
+pub(crate) fn write_pin() -> bool {
+    #[cfg(test)]
+    if test_switch::asked("XIAOHU_WRITE_PIN") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_WRITE_PIN",
+        "VICTORY_WRITE_PIN",
+        "memory a read is writing is not guarded again until its bytes are in",
+    )
+}
+
+/// `XIAOHU_SLOT_FREE_APART` (alias `VICTORY_SLOT_FREE_APART`, default OFF
+/// until its run): the title's free of a view slot is one step to the threads
+/// that make host slots (`crate::descriptor::view_slot_freeing`).
+#[inline]
+pub(crate) fn slot_free_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_SLOT_FREE_APART",
+        "VICTORY_SLOT_FREE_APART",
+        "a freed view slot keeps what it showed whatever is made of it at that moment",
+    )
+}
+
+/// `XIAOHU_RT_DROP_STALE` (alias `VICTORY_RT_DROP_STALE`, default OFF
+/// until its run): the ray tracing structures of a world that has ended go once
+/// no top level has been built for some frames (`crate::rt::stale_tick`). Off:
+/// they stay on the card until the next world builds its first.
+pub(crate) fn rt_drop_stale() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_RT_DROP_STALE",
+        "VICTORY_RT_DROP_STALE",
+        "the ray tracing structures of a world that has ended leave the card before the next world's come",
+    )
+}
+
 /// Have the texture of a streamed level set made on the allocation workers
 /// while its reads are under way (`XIAOHU_TEX_AHEAD_EARLY`, alias
 /// `VICTORY_TEX_AHEAD_EARLY`, default OFF), so that the storage thread that
@@ -7436,7 +7853,7 @@ pub const fn decide_alloc_off_frame(
 /// A non-empty primary value wins over the alias. Recognises
 /// `1`/`true`/`on`/`yes` (`Some(true)`), `0`/`false`/`off`/`no` (`Some(false)`),
 /// and `auto` (`None`, without warning). Unset, blank, or unrecognised values
-/// return `None` (with the shared `word_in` warning on unrecognised words) so
+/// return `None` (with the shared warning on unrecognised words) so
 /// the automatic VRAM threshold applies.
 fn parse_alloc_off_frame_override(
     primary: Option<&std::ffi::OsStr>,
@@ -7450,15 +7867,7 @@ fn parse_alloc_off_frame_override(
     } else {
         return None;
     };
-    match xiaohu_core::switch::word_in(
-        name,
-        Some(value),
-        &["1", "true", "on", "yes", "0", "false", "off", "no", "auto"],
-    ) {
-        Some("1" | "true" | "on" | "yes") => Some(true),
-        Some("0" | "false" | "off" | "no") => Some(false),
-        _ => None,
-    }
+    asked_or_auto(name, value)
 }
 
 fn read_alloc_off_frame_override() -> Option<bool> {
@@ -7548,17 +7957,20 @@ pub(crate) fn log_warm_switches() {
         loaded_tex_bg();
         tex_ahead_early();
         bg_tex_retry();
+        mip_tex_wait();
         buf_commit_pool();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");
         tracing::info!(enabled = kept_trim_bound(), "XIAOHU_KEPT_TRIM_BOUND");
         tracing::info!(enabled = pressure_step_time(), "XIAOHU_PRESSURE_STEP_TIME");
+        tracing::info!(enabled = pressure_new_spell(), "XIAOHU_PRESSURE_NEW_SPELL");
         tracing::info!(enabled = upload_heap_ahead(), "XIAOHU_UPLOAD_HEAP_AHEAD");
         tracing::info!(enabled = entry_ahead(), "XIAOHU_ENTRY_AHEAD");
         tracing::info!(level = crate::ceiling::level(), "XIAOHU_LOCK_CEILING");
         tracing::info!(enabled = entry_binds(), "XIAOHU_ENTRY_BINDS");
         tracing::info!(enabled = entry_binds_compute(), "XIAOHU_ENTRY_BINDS_COMPUTE");
         tracing::info!(enabled = upload_heap_stock(), "XIAOHU_UPLOAD_HEAP_STOCK");
+        tracing::info!(enabled = upload_stock_early(), "XIAOHU_UPLOAD_STOCK_EARLY");
         tracing::info!(enabled = heap_parts(), "XIAOHU_HEAP_PARTS");
         tracing::info!(enabled = recorder_fast(), "XIAOHU_RECORDER_FAST");
         recorder_fast_check();
@@ -7643,17 +8055,20 @@ mod tests {
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some(OsStr::new("1"))));
-        assert!(flag_on(Some(OsStr::new("on"))));
-        assert!(flag_on(Some(OsStr::new(""))));
+        assert!(flag_on("X", None));
+        for v in ["1", "on", "TRUE", "yes", "", "  ", "\"\"", "perhaps"] {
+            assert!(flag_on("X", Some(OsStr::new(v))), "{v:?} should leave the flag on");
+        }
     }
 
     #[test]
-    fn zero_or_off_turn_it_off_even_with_spaces() {
-        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+    fn every_off_word_turns_it_off_even_with_spaces_and_quotes() {
+        for v in [
+            "0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n", "false", "FALSE", "False ", "no", " NO ",
+            "\"0\"", "\"false\"",
+        ] {
             assert!(
-                !flag_on(Some(OsStr::new(v))),
+                !flag_on("X", Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
         }
@@ -7724,7 +8139,7 @@ mod tests {
         for v in ["", "0", "off", "false", "no", "private-fixture"] {
             assert!(!flag_on_default_off(Some(OsStr::new(v))));
         }
-        for v in ["1", " 1 ", "on", "ON", "true", "yes\r\n"] {
+        for v in ["1", " 1 ", "on", "ON", "true", "yes\r\n", "\"1\""] {
             assert!(flag_on_default_off(Some(OsStr::new(v))));
         }
     }
@@ -8651,11 +9066,7 @@ fn resolve_submit_sweep_budget<'a>(
     let Some(raw) = pick else {
         return (0, None);
     };
-    if raw == "0"
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("no")
-    {
+    if word_of(raw) == Some(false) {
         return (0, None);
     }
     match raw.parse::<u64>() {
@@ -8741,19 +9152,10 @@ fn resolve_cmd_alloc_spare<'a>(
     let Some(raw) = pick else {
         return (0, None);
     };
-    if raw == "0"
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("no")
-    {
-        return (0, None);
-    }
-    if raw == "1"
-        || raw.eq_ignore_ascii_case("on")
-        || raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("yes")
-    {
-        return (CMD_ALLOC_SPARE_DEFAULT, None);
+    match word_of(raw) {
+        Some(false) => return (0, None),
+        Some(true) => return (CMD_ALLOC_SPARE_DEFAULT, None),
+        None => {}
     }
     match raw.parse::<usize>() {
         Ok(0) => (0, None),
@@ -8971,15 +9373,16 @@ pub fn cardmap_buf_pool() -> bool {
 }
 
 // ============================================================================
-// XIAOHU_TEX_OBJ_AHEAD (default off)
+// XIAOHU_TEX_OBJ_AHEAD (default on with NVIDIA cards since 3.3.8)
 // ============================================================================
 
 /// Mode for off-frame title texture host-object pre-creation
-/// (`XIAOHU_TEX_OBJ_AHEAD` / `VICTORY_TEX_OBJ_AHEAD`, default `Off`).
+/// (`XIAOHU_TEX_OBJ_AHEAD` / `VICTORY_TEX_OBJ_AHEAD`, default
+/// `PoolAndViewed` with NVIDIA cards, `Off` with others).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TexObjAheadMode {
-    /// Disabled (default): title texture host objects are created lazily on first use.
+    /// Disabled: title texture host objects are created lazily on first use.
     Off = 0,
     /// Pre-create laid-out alias-pool textures only (strictly `0` MiB extra VRAM).
     PoolOnly = 1,
@@ -9017,79 +9420,111 @@ impl TexObjAheadMode {
     }
 }
 
-static TEX_OBJ_AHEAD_INIT: OnceLock<TexObjAheadMode> = OnceLock::new();
+static TEX_OBJ_AHEAD_ASKED: OnceLock<Option<TexObjAheadMode>> = OnceLock::new();
 static TEX_OBJ_AHEAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-fn resolve_tex_obj_ahead<'a>(
+/// What `XIAOHU_TEX_OBJ_AHEAD` / `VICTORY_TEX_OBJ_AHEAD` say: nothing where both
+/// are unset or blank. A word it does not know turns it off, and comes back.
+fn parse_tex_obj_ahead<'a>(
     primary: Option<&'a str>,
     alias: Option<&'a str>,
-) -> (TexObjAheadMode, Option<&'a str>) {
-    let pick = primary
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| alias.map(str::trim).filter(|s| !s.is_empty()));
-    let Some(raw) = pick else {
-        return (TexObjAheadMode::PoolAndViewed, None);
+) -> (Option<TexObjAheadMode>, Option<&'a str>) {
+    let said = |v: Option<&'a str>| v.map(xiaohu_core::switch::unquoted).filter(|s| !s.is_empty());
+    let Some(raw) = said(primary).or_else(|| said(alias)) else {
+        return (None, None);
     };
-    if raw == "0"
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("no")
-    {
-        return (TexObjAheadMode::Off, None);
+    match word_of(raw) {
+        Some(false) => return (Some(TexObjAheadMode::Off), None),
+        Some(true) => return (Some(TexObjAheadMode::PoolAndViewed), None),
+        None => {}
     }
-    if raw == "1"
-        || raw.eq_ignore_ascii_case("on")
-        || raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("yes")
-        || raw.eq_ignore_ascii_case("pool")
-    {
-        return (TexObjAheadMode::PoolAndViewed, None);
+    match raw.to_ascii_lowercase().as_str() {
+        "pool" => (Some(TexObjAheadMode::PoolAndViewed), None),
+        "pool-only" | "pool_only" | "poolonly" => (Some(TexObjAheadMode::PoolOnly), None),
+        _ => (Some(TexObjAheadMode::Off), Some(raw)),
     }
-    if raw.eq_ignore_ascii_case("pool-only")
-        || raw.eq_ignore_ascii_case("pool_only")
-        || raw.eq_ignore_ascii_case("poolonly")
-    {
-        return (TexObjAheadMode::PoolOnly, None);
-    }
-    (TexObjAheadMode::Off, Some(raw))
 }
 
-/// Initializes `XIAOHU_TEX_OBJ_AHEAD` (alias `VICTORY_TEX_OBJ_AHEAD`, default
-/// off) on the startup thread and logs its state once.
-/// Set at device creation on cards other than NVIDIA when the switch is not set
-/// (19 Dec 2026 AMD hotfix): texture objects ahead then stays off.
+/// The mode of this run, and why: what the player said, else off on cards other
+/// than NVIDIA's (19 Dec 2026 AMD hotfix) and on (pool and viewed) on theirs.
+/// The card's size makes no difference: the pool's textures take no memory of
+/// their own, and a viewed one, which the title uses next, is made only with
+/// 512 MB free (`crate::resource`'s `precreate_host_texture`).
+const fn decide_tex_obj_ahead(asked: Option<TexObjAheadMode>, vendor_off: bool) -> (TexObjAheadMode, &'static str) {
+    match asked {
+        Some(mode) => (mode, "set by the player"),
+        None if vendor_off => (TexObjAheadMode::Off, "default off (not an NVIDIA card)"),
+        None => (TexObjAheadMode::PoolAndViewed, "default on"),
+    }
+}
+
+/// Set at device creation on cards other than NVIDIA when the switch is not set.
 static TEX_OBJ_AHEAD_VENDOR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Turns texture objects ahead off for this run (not NVIDIA, switch not set).
-pub(crate) fn tex_obj_ahead_vendor_off() {
-    TEX_OBJ_AHEAD_VENDOR_OFF.store(true, std::sync::atomic::Ordering::Release);
-    TEX_OBJ_AHEAD.store(TexObjAheadMode::Off as u8, std::sync::atomic::Ordering::Release);
+fn read_tex_obj_ahead() -> Option<TexObjAheadMode> {
+    let primary = std::env::var("XIAOHU_TEX_OBJ_AHEAD").ok();
+    let alias = std::env::var("VICTORY_TEX_OBJ_AHEAD").ok();
+    let (asked, bad) = parse_tex_obj_ahead(primary.as_deref(), alias.as_deref());
+    if let Some(raw) = bad {
+        tracing::warn!(
+            value = raw,
+            "XIAOHU_TEX_OBJ_AHEAD: unrecognized value (defaulting to off)"
+        );
+    }
+    asked
 }
 
+/// Reads `XIAOHU_TEX_OBJ_AHEAD` (alias `VICTORY_TEX_OBJ_AHEAD`) on the startup
+/// thread. The mode follows once the card is known ([`resolve_tex_obj_ahead`]);
+/// until then it is off, and there is no texture to make either.
 pub fn init_tex_obj_ahead() {
-    let mode = *TEX_OBJ_AHEAD_INIT.get_or_init(|| {
-        let primary = std::env::var("XIAOHU_TEX_OBJ_AHEAD").ok();
-        let alias = std::env::var("VICTORY_TEX_OBJ_AHEAD").ok();
-        let (mode, bad) = resolve_tex_obj_ahead(primary.as_deref(), alias.as_deref());
-        if let Some(raw) = bad {
-            tracing::warn!(
-                value = raw,
-                "XIAOHU_TEX_OBJ_AHEAD: unrecognized value (defaulting to off)"
-            );
-        }
+    let _ = TEX_OBJ_AHEAD_ASKED.get_or_init(read_tex_obj_ahead);
+}
+
+/// Latches and logs once per run the mode of `XIAOHU_TEX_OBJ_AHEAD`, after the
+/// device is made ([`non_nvidia_loading_off`]).
+pub(crate) fn resolve_tex_obj_ahead() -> TexObjAheadMode {
+    static MODE: OnceLock<TexObjAheadMode> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| {
+        let asked = *TEX_OBJ_AHEAD_ASKED.get_or_init(read_tex_obj_ahead);
+        let vendor_off = TEX_OBJ_AHEAD_VENDOR_OFF.load(std::sync::atomic::Ordering::Acquire);
+        let (mode, reason) = decide_tex_obj_ahead(asked, vendor_off);
         tracing::info!(
             on = mode.is_enabled(),
             mode = mode.as_str(),
+            reason,
             "perf: off-frame title texture host-object creation (XIAOHU_TEX_OBJ_AHEAD)"
         );
         mode
     });
-    let mode = if TEX_OBJ_AHEAD_VENDOR_OFF.load(std::sync::atomic::Ordering::Acquire) { TexObjAheadMode::Off } else { mode };
     TEX_OBJ_AHEAD.store(mode as u8, std::sync::atomic::Ordering::Release);
+    mode
 }
 
-/// Configured off-frame title texture host-object pre-creation mode (`Off` by default).
+/// 19 Dec 2026 hotfix: an AMD RX 9060 XT hung mid-play on 3.3.8. On cards other
+/// than NVIDIA the two loading speed-ups new in 3.3.8 start off (both were
+/// proven on NVIDIA only; the heap pass pre-resolve worker is the first
+/// suspect). Returns the names of those turned off here: what the player said
+/// of one, by either name, holds; a blank value says nothing.
+///
+/// # Safety
+/// Writes the environment: called once at device creation, before anything
+/// reads the pre-resolve switch and with no other thread at the environment.
+pub(crate) unsafe fn non_nvidia_loading_off() -> Vec<&'static str> {
+    let mut off = Vec::new();
+    if xiaohu_core::switch::asked_either("XIAOHU_HEAP_PASS_PRERESOLVE", "VICTORY_HEAP_PASS_PRERESOLVE").is_none() {
+        // SAFETY: the caller's.
+        unsafe { std::env::set_var("XIAOHU_HEAP_PASS_PRERESOLVE", "0") };
+        off.push("XIAOHU_HEAP_PASS_PRERESOLVE");
+    }
+    if TEX_OBJ_AHEAD_ASKED.get_or_init(read_tex_obj_ahead).is_none() {
+        TEX_OBJ_AHEAD_VENDOR_OFF.store(true, std::sync::atomic::Ordering::Release);
+        off.push("XIAOHU_TEX_OBJ_AHEAD");
+    }
+    off
+}
+
+/// Off-frame title texture host-object pre-creation mode ([`resolve_tex_obj_ahead`]).
 #[inline(always)]
 pub fn tex_obj_ahead() -> TexObjAheadMode {
     TexObjAheadMode::from_u8(TEX_OBJ_AHEAD.load(std::sync::atomic::Ordering::Relaxed))
@@ -9291,20 +9726,9 @@ pub(crate) fn parse_optional_bool<'a>(
     let Some(v) = raw else {
         return (None, None);
     };
-    if v == "0"
-        || v.eq_ignore_ascii_case("off")
-        || v.eq_ignore_ascii_case("false")
-        || v.eq_ignore_ascii_case("no")
-    {
-        (Some(false), None)
-    } else if v == "1"
-        || v.eq_ignore_ascii_case("on")
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("yes")
-    {
-        (Some(true), None)
-    } else {
-        (None, Some(v))
+    match word_of(v) {
+        Some(on) => (Some(on), None),
+        None => (None, Some(v)),
     }
 }
 
@@ -9525,19 +9949,10 @@ fn parse_mesh_warm_early_value(
     if trimmed.is_empty() {
         return 0;
     }
-    if trimmed.eq_ignore_ascii_case("0")
-        || trimmed.eq_ignore_ascii_case("off")
-        || trimmed.eq_ignore_ascii_case("false")
-        || trimmed.eq_ignore_ascii_case("no")
-    {
-        return 0;
-    }
-    if trimmed.eq_ignore_ascii_case("1")
-        || trimmed.eq_ignore_ascii_case("on")
-        || trimmed.eq_ignore_ascii_case("true")
-        || trimmed.eq_ignore_ascii_case("yes")
-    {
-        return MESH_WARM_EARLY_DEFAULT_CAP;
+    match word_of(trimmed) {
+        Some(false) => return 0,
+        Some(true) => return MESH_WARM_EARLY_DEFAULT_CAP,
+        None => {}
     }
     if let Ok(n) = trimmed.parse::<usize>() {
         if n == 0 {
@@ -9686,27 +10101,83 @@ fn cardmap_buf_pool_defaults_off_and_gates_on_10gb_vram() {
 #[test]
 fn tex_obj_ahead_defaults_on_and_parses_modes_and_alias() {
     use TexObjAheadMode as M;
-
-    assert_eq!(resolve_tex_obj_ahead(None, None), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(Some(""), Some("")), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("0"), Some("1")), (M::Off, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("off"), None), (M::Off, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("false"), None), (M::Off, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("no"), None), (M::Off, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("bogus"), Some("1")), (M::Off, Some("bogus")));
-    assert_eq!(resolve_tex_obj_ahead(Some("1"), None), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(Some(" ON "), None), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("true"), None), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(None, Some("yes")), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("pool"), None), (M::PoolAndViewed, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("pool-only"), None), (M::PoolOnly, None));
-    assert_eq!(resolve_tex_obj_ahead(None, Some("POOL_ONLY")), (M::PoolOnly, None));
-    assert_eq!(resolve_tex_obj_ahead(Some("poolonly"), None), (M::PoolOnly, None));
+    let mode = |p: Option<&'static str>, a: Option<&'static str>| {
+        let (asked, bad) = parse_tex_obj_ahead(p, a);
+        (decide_tex_obj_ahead(asked, false).0, bad)
+    };
+    assert_eq!(mode(None, None), (M::PoolAndViewed, None));
+    assert_eq!(mode(Some(""), Some("")), (M::PoolAndViewed, None));
+    assert_eq!(mode(Some("0"), Some("1")), (M::Off, None));
+    for off in ["off", "false", "no", "\"0\""] {
+        assert_eq!(mode(Some(off), None), (M::Off, None), "{off:?}");
+    }
+    assert_eq!(mode(Some("bogus"), Some("1")), (M::Off, Some("bogus")));
+    for on in ["1", " ON ", "true", "pool"] {
+        assert_eq!(mode(Some(on), None), (M::PoolAndViewed, None), "{on:?}");
+    }
+    assert_eq!(mode(None, Some("yes")), (M::PoolAndViewed, None));
+    assert_eq!(mode(Some("pool-only"), None), (M::PoolOnly, None));
+    assert_eq!(mode(None, Some("POOL_ONLY")), (M::PoolOnly, None));
+    assert_eq!(mode(Some("poolonly"), None), (M::PoolOnly, None));
+    // Another maker's card turns off the default alone.
+    assert_eq!(decide_tex_obj_ahead(None, true).0, M::Off);
+    assert_eq!(decide_tex_obj_ahead(Some(M::PoolOnly), true).0, M::PoolOnly);
     assert!(!M::Off.is_enabled() && !M::Off.includes_viewed());
     assert!(M::PoolOnly.is_enabled() && !M::PoolOnly.includes_viewed());
     assert!(M::PoolAndViewed.is_enabled() && M::PoolAndViewed.includes_viewed());
 }
 
+/// What a player with an AMD or Intel card says of the two loading speed-ups of
+/// 3.3.8 holds by either name, and a blank value leaves the hotfix in force.
+#[cfg(test)]
+#[test]
+fn the_loading_speed_ups_stay_off_on_other_cards_unless_asked() {
+    const CHILD: &str = "XIAOHU_TEST_LOADING_OFF";
+    const PRE: [&str; 2] = ["XIAOHU_HEAP_PASS_PRERESOLVE", "VICTORY_HEAP_PASS_PRERESOLVE"];
+    const TEX: [&str; 2] = ["XIAOHU_TEX_OBJ_AHEAD", "VICTORY_TEX_OBJ_AHEAD"];
+    // What both switches say by each name; the card is NVIDIA's or not; on?
+    let cases = [
+        (None, None, false, false),
+        (Some(""), None, false, false),
+        (Some(" "), Some(""), false, false),
+        (None, Some("0"), false, false),
+        (None, Some("no"), false, false),
+        (Some("false"), Some("1"), false, false),
+        (None, Some("1"), false, true),
+        (Some("on"), None, false, true),
+        (None, None, true, true),
+        (Some(""), None, true, true),
+        (None, Some("0"), true, false),
+    ];
+    let Ok(case) = std::env::var(CHILD) else {
+        let test = std::thread::current().name().unwrap().to_owned();
+        for (i, (primary, alias, ..)) in cases.iter().enumerate() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test]).env(CHILD, i.to_string());
+            for [x, v] in [PRE, TEX] {
+                child.env_remove(x).env_remove(v);
+                if let Some(word) = primary {
+                    child.env(x, word);
+                }
+                if let Some(word) = alias {
+                    child.env(v, word);
+                }
+            }
+            assert!(child.status().unwrap().success(), "case {:?}", cases[i]);
+        }
+        return;
+    };
+    let (_, _, nvidia, on) = cases[case.parse::<usize>().unwrap()];
+    init_tex_obj_ahead();
+    assert!(!tex_obj_ahead().is_enabled(), "not before the card is known");
+    if !nvidia {
+        // SAFETY: a process of this test's own, at its start.
+        unsafe { non_nvidia_loading_off() };
+    }
+    assert_eq!(heap_pass_preresolve(), on);
+    assert_eq!(resolve_tex_obj_ahead().is_enabled(), on);
+    assert_eq!(tex_obj_ahead().is_enabled(), on);
+}
 #[cfg(test)]
 #[test]
 fn dlss_precreate_defaults_off_and_parses_alias() {
@@ -9928,19 +10399,10 @@ fn resolve_heap_grow_ahead<'a>(
     let Some(raw) = pick else {
         return (0, None);
     };
-    if raw == "0"
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("no")
-    {
-        return (0, None);
-    }
-    if raw == "1"
-        || raw.eq_ignore_ascii_case("on")
-        || raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("yes")
-    {
-        return (HEAP_GROW_AHEAD_WATERMARK_DEFAULT, None);
+    match word_of(raw) {
+        Some(false) => return (0, None),
+        Some(true) => return (HEAP_GROW_AHEAD_WATERMARK_DEFAULT, None),
+        None => {}
     }
     match raw.parse::<u64>() {
         Ok(0) => (0, None),
@@ -10011,19 +10473,10 @@ fn resolve_sweep_budget<'a>(
     let Some(raw) = pick else {
         return (0, None);
     };
-    if raw == "0"
-        || raw.eq_ignore_ascii_case("off")
-        || raw.eq_ignore_ascii_case("false")
-        || raw.eq_ignore_ascii_case("no")
-    {
-        return (0, None);
-    }
-    if raw == "1"
-        || raw.eq_ignore_ascii_case("on")
-        || raw.eq_ignore_ascii_case("true")
-        || raw.eq_ignore_ascii_case("yes")
-    {
-        return (SWEEP_BUDGET_DEFAULT_US, None);
+    match word_of(raw) {
+        Some(false) => return (0, None),
+        Some(true) => return (SWEEP_BUDGET_DEFAULT_US, None),
+        None => {}
     }
     match raw.parse::<u64>() {
         Ok(0) => (0, None),

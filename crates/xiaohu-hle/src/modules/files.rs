@@ -715,10 +715,11 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // fail there instead of faulting into its handler; the title's
 // synchronous reads (title+0x313fc0) read straight into 4 KiB-aligned
 // destinations and retry a failed `ReadFile` forever. So the destination
-// is opened first. A block guarded again before the kernel writes it (the
-// guard over all the views of a page protects other views from other
-// threads) fails that `ReadFile`, and the title's retry opens it again;
-// `fread` has no such retry and reads beside instead (see there).
+// is opened first, and stays open until the read is over
+// (`XIAOHU_WRITE_PIN`). Switched off, a block guarded again before the kernel
+// writes it (a refresh on another thread) fails that `ReadFile`, and the
+// title's retry opens it again; `fread` has no such retry and reads beside
+// instead (see there).
 
 const READFILE_BOUNCE_MAX: usize = 4 << 20;
 const READFILE_BOUNCE_RETAIN: usize = 1 << 20;
@@ -860,10 +861,10 @@ fn read_file_bounced_with(
         if copied > 0 {
             // SAFETY: `total + copied <= len`, and `buffer` holds `len` bytes.
             let to = unsafe { buffer.add(total as usize) };
-            xiaohu_gpu::kernel_write_begins(to as usize, copied as usize);
+            let written = xiaohu_gpu::kernel_write_begins(to as usize, copied as usize);
             // SAFETY: `scratch` holds at least `want` bytes, `to` the rest of `len`.
             unsafe { std::ptr::copy_nonoverlapping(scratch, to, copied as usize) };
-            xiaohu_gpu::kernel_wrote(to as usize, copied as usize);
+            xiaohu_gpu::kernel_wrote(written);
         }
         total += copied;
         if done == 0 || copied < want || total == len {
@@ -1048,7 +1049,7 @@ pub extern "system" fn ReadFile(
     }
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
-    xiaohu_gpu::kernel_write_begins(buffer as usize, len as usize);
+    let written = xiaohu_gpu::kernel_write_begins(buffer as usize, len as usize);
     if !overlapped.is_null() && xiaohu_gpu::hitch_waits() {
         // SAFETY: caller passed a live `OVERLAPPED` structure for overlapped `ReadFile`.
         let h_event = (unsafe {
@@ -1086,7 +1087,7 @@ pub extern "system" fn ReadFile(
             );
         }
     }
-    xiaohu_gpu::kernel_wrote(buffer as usize, len as usize);
+    xiaohu_gpu::kernel_wrote(written);
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
@@ -1144,11 +1145,11 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
             if n > 0 {
                 // Opened before the copy; the consumers are told once the bytes
                 // are in.
-                xiaohu_gpu::kernel_write_begins(buffer as usize + done, n);
+                let written = xiaohu_gpu::kernel_write_begins(buffer as usize + done, n);
                 // SAFETY: the caller's buffer holds `size * count` bytes, and
                 // `done + n` is at most that.
                 unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer.add(done), n) };
-                xiaohu_gpu::kernel_wrote(buffer as usize + done, n);
+                xiaohu_gpu::kernel_wrote(written);
                 done += n;
             }
             if n < want {

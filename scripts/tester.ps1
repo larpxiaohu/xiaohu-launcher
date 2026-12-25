@@ -353,20 +353,25 @@ function Get-FrameGenTimes($Pc, $Map, [string]$Mode) {
     if ($Mode -eq '16') { return 0 }
     $type = Get-Setting $Map @('VICTORY_MENU_FG_TYPE')
     if ($type -eq 'vfg') { return 0 }
-    # Older cards: the launcher leaves frame generation out.
+    # What is saved, as this PC starts with it: by whoever makes it.
+    $starts = {
+        param([int]$Saved, [bool]$FsrPath)
+        (Resolve-FrameGenTimes $Saved $(if ($type) { $type } else { 'auto' }) $FsrPath ([int64]$Pc.CardMB) ((Get-NamedLine 'FG_NO_8GB_CAP' $Map $null) -eq '1') { [int]$Pc.Hz } (Test-FgSavedX $Map $null)).Times
+    }
     # A GTX 16: only what the player chose, never the mode's.
     if (Test-Gtx16Fsr $Pc.CardName $Map) {
         $own = Get-Setting $Map @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAMEGEN_X', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAMEGEN', 'VICTORY_FRAME_GENERATION')
-        return $(if ($own -match '^([1-6]x?|on|true|yes)$') { 2 } else { 0 })
+        if ($own -match '^([2-6])x?$') { return & $starts ([int]$Matches[1]) $true }
+        return $(if ($own -match '^(1x?|on|true|yes)$') { 2 } else { 0 })
     }
+    # Older cards: the launcher leaves frame generation out.
     if ((Test-CardWithoutDlss $Pc.CardName) -and $Pc.Card -ne 'intel' -and -not (Test-AmdFsr4Card $Pc.CardName)) { return 0 }
     $x = if ($Mode -eq '2') { 0 } else { 2 }
     if ($x -and $type -notin 'fsr', 'fsr4' -and $Pc.CardName -match 'RTX\s*50\d\d' -and ($Pc.CardMB -le 0 -or $Pc.CardMB -ge 8704)) { $x = 4 }
     if ($x -and $Pc.Card -eq 'nvidia' -and $env:GTA6_FRAMEGEN_X -match '^[2-6]$') { $x = [int]$env:GTA6_FRAMEGEN_X }
     $menu = Get-Setting $Map @('VICTORY_MENU_FRAMEGEN')
     if ($menu -match '^[2-6]$') { $x = [int]$menu } elseif ($menu -eq '1') { $x = [math]::Max(2, $x) } elseif ($menu) { $x = 0 }
-    if ($x -gt 2 -and ($type -in 'fsr', 'fsr4' -or $Pc.Card -ne 'nvidia')) { $x = 2 }
-    return $x
+    return & $starts $x ($Pc.Card -ne 'nvidia' -or $type -in 'fsr', 'fsr4')
 }
 
 function Read-Pc {

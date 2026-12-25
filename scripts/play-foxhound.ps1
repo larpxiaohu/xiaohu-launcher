@@ -142,6 +142,32 @@ function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
 function Set-SmallCardSettings([hashtable]$Settings) {
     $Settings.VICTORY_WINDOWS_BAR_MB = '0'
 }
+# What the game may use of a card under $card8BelowMB MB (--card-budget): seven eighths of its memory, about what Windows
+# leaves of it (7,127 of 8,151 MB on an RTX 5060 with nothing else open, 5,152 on an RTX 4050 laptop); the lower of the two
+# holds. On cards of 6 to 8.5 GB ($Once) nothing is taken off for frame generation here: victory.exe keeps its room free by
+# itself (cardmem.rs, by the generator that runs), and until 3.6 both took it, up to 500 MB of an 8 GB card for nothing.
+# $Fg: dlss, fsr, or empty (none, or MVFG).
+function Get-SmallCardBudgetMB([int64]$CardMB, [string]$Fg, [bool]$Once) {
+    $budget = [int64][math]::Floor($CardMB * 7 / 8)
+    if ($Once -and $CardMB -ge 5800 -and $CardMB -lt 8704) { return $budget }
+    if ($Fg -eq 'dlss') { return [math]::Max([int64]4096, $budget - 512) }
+    if ($Fg -eq 'fsr') {
+        $least = if ($CardMB -ge 5800) { [int64]5400 } else { [int64]3072 }
+        return [math]::Min([math]::Max($least, $budget - 128), $CardMB)
+    }
+    return $budget
+}
+# Whether that holds in this start: XIAOHU_FG_ROOM_ONCE (alias VICTORY_), on unless switched off, as victory.exe reads it
+# (VICTORY_ names in the environment do not reach it). On AMD's and Intel's cards the game has always kept 512 MB for every
+# generator, so there only the launcher's 128 MB go. Never for graphics built into the processor.
+function Test-FgRoomOnce([hashtable]$Settings, [bool]$BuiltIn) {
+    if ($BuiltIn) { return $false }
+    foreach ($said in $Settings['XIAOHU_FG_ROOM_ONCE'], $env:XIAOHU_FG_ROOM_ONCE, $Settings['VICTORY_FG_ROOM_ONCE']) {
+        $word = "$said".Trim().Trim('"').Trim()
+        if ($word) { return $word -notin '0', 'off', 'false', 'no' }
+    }
+    return $true
+}
 # Pure decision for the 12 GB Series X VRAM profile in the launcher:
 # - -NoCard12GB or XIAOHU_CARD12_PROFILE=0/off/false/no always disables (wins over -Card12GB).
 # - -Card12GB or XIAOHU_CARD12_PROFILE=1/on/true/yes forces on.
@@ -946,18 +972,19 @@ $vfgDir = if ($checks) { Get-VfgDir $repo } elseif ($env:VICTORY_VFG_RUNTIME) { 
 $hasVfgFiles = if ($checks) { Test-VfgFiles $vfgDir } else { Test-Path -LiteralPath (Join-Path $vfgDir 'NVVideoEffects.dll') -PathType Leaf }
 $fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
 # `auto` probes DLSS Frame Generation (RTX 40/50, or RTX 20/30 with user-modified NVIDIA SDK DLLs / MFG Unlocker)
-# and falls back to native AMD FSR 3 on stock RTX 20/30. On AMD RDNA 2/3/3.5/4 cards, `auto` and `fsr` upgrade
-# to AMD PC FidelityFX FSR 4/3.1 (`fsr4`). On Intel cards, DLSS/DLSS-G/VFG are unavailable: `auto`/`dlss`/`vfg`
+# and falls back to native AMD FSR 3 on stock RTX 20/30. On AMD RDNA 2/3/3.5/4 cards, `auto`, `fsr` and `dlss` (from
+# the settings of another card) become AMD PC FidelityFX FSR 4/3.1 (`fsr4`): FSR 4 on RX 9000, FSR 3 on the others.
+# On Intel cards, DLSS/DLSS-G/VFG are unavailable: `auto`/`dlss`/`vfg`
 # route to PC FidelityFX FSR 3.1 upscaling and analytical FSR 3 frame generation (2X max), or MVFG if selected.
 # A GTX 16 has no DLSS either: the same FSR 3, or MVFG if selected.
 # NVIDIA VFG only ships Ada/Blackwell models, so `auto` never hijacks RTX 20/30 to VFG; explicit `-FgType vfg` / F1 stays available on NVIDIA.
-$effectiveFgType = if ($amdFsr4 -and $FgType -in 'auto', 'fsr') { 'fsr4' }
+$effectiveFgType = if ($amdFsr4 -and $FgType -in 'auto', 'fsr', 'dlss') { 'fsr4' }
     elseif ($intelCard -and $FgType -in 'auto', 'dlss', 'fsr4', 'vfg') { 'fsr' }
     elseif ($gtx16Fsr -and $FgType -in 'auto', 'dlss', 'fsr4') { 'fsr' }
     else { $FgType }
 $isMvfg = $effectiveFgType -in 'mvfg', 'vfg'
-if ($amdFsr4 -and $FgType -eq 'fsr') {
-    Write-Host 'AMD card: FSR 3 frame generation needs DLSS, which AMD cards do not have; FSR 4 is used.'
+if ($amdFsr4 -and $FgType -eq 'dlss') {
+    Write-Host "AMD card: DLSS frame generation is unavailable; AMD FSR $(if (Test-AmdRdna4Card $gpuName) { '4' } else { '3' }) (2X max) is used."
 }
 if ($intelCard -and $FgType -in 'dlss', 'vfg') {
     Write-Host 'Intel card: DLSS / NVIDIA VFG are unavailable; AMD FSR 3 (2X max) is used.'
@@ -979,22 +1006,34 @@ if ($gtx16Fsr -and $pcFsr) {
         $SeriesS = $true
         if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES']) { $Res = '1080' }
     }
-    if ($reportDetails) { $launchReasons += "Card without DLSS: Series S with AMD FSR 3.1 upscaling, frame generation $(if ($FrameGen) { 'by AMD FSR 3' } else { 'off' })." }
 }
 # The upscaler saved as off: FSR upscales all the same (Series S has no picture without it), from this size. A GTX 16 keeps
 # the half size it always had there.
 $fsrWhenOff = if ($gtx16Fsr) { 'performance' } else { 'quality' }
-if (($pcFsr -or ($intelCard -and $effectiveFgType -eq 'fsr')) -and $FrameGen -and $timesWanted -gt 2) {
-    $timesWanted = 2
-    Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
-}
 $fgNo8gbCap = ($menu['VICTORY_FG_NO_8GB_CAP'] -eq '1') -or ($menu['XIAOHU_FG_NO_8GB_CAP'] -eq '1') `
     -or ($More -and ($More['VICTORY_FG_NO_8GB_CAP'] -eq '1' -or $More['XIAOHU_FG_NO_8GB_CAP'] -eq '1')) `
     -or ($env:VICTORY_FG_NO_8GB_CAP -eq '1') -or ($env:XIAOHU_FG_NO_8GB_CAP -eq '1')
-if ($vramUnder8500 -and -not $fgNo8gbCap -and $FrameGen -and $timesWanted -gt 2) {
-    $timesWanted = 2
+# One rule with victory.exe started directly (launch-checks.ps1; without that file no card is known, and nothing is held).
+$fgSaved = if ($FrameGen) { $timesWanted } else { 0 }
+$fgTimes = if ($checks) {
+    Resolve-FrameGenTimes $fgSaved $FgType ($pcFsr -or ($intelCard -and $effectiveFgType -eq 'fsr')) $(if ($vramUnder8500) { $cardMB } else { 0 }) $fgNo8gbCap { Get-ScreenHz } (Test-FgSavedX $menu $More)
+} else { @{ Times = $fgSaved; ByMvfg = $false; Why = '' } }
+if ($FrameGen) { $timesWanted = $fgTimes.Times }
+if ($fgTimes.ByMvfg) {
+    Write-Host "Frame generation ${timesWanted}x: the game's own MVFG makes it, as FSR makes 2x at most (Frame Generation 2x: FSR again)."
+    if ($reportDetails) { $launchReasons += "Frame generation ${timesWanted}x by MVFG, the generator being on automatic." }
+}
+if ($fgTimes.Why -eq 'fsr') { Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).' }
+if ($fgTimes.Why -eq 'screen') {
+    Write-Host "Frame generation is saved as ${fgSaved}x and starts at ${timesWanted}x: at ${fgSaved}x fewer than 30 drawn frames a second fit this screen's rate. To have it all the same, choose MVFG as the frame generator."
+    if ($reportDetails) { $launchReasons += "Frame generation ${fgSaved}x held to ${timesWanted}x by the screen's rate." }
+}
+if ($fgTimes.Why -eq 'memory') {
     Write-Host "8 GB VRAM ($cardMB MB): frame generation capped at 2X max (prevents VRAM exhaustion and GPU reset; set VICTORY_FG_NO_8GB_CAP=1 to override)."
     if ($reportDetails) { $launchReasons += "8 GB VRAM ($cardMB MB): capped frame generation to 2X max." }
+}
+if ($gtx16Fsr -and $pcFsr -and $reportDetails) {
+    $launchReasons += "Card without DLSS: Series S with AMD FSR 3.1 upscaling, frame generation $(if (-not $FrameGen) { 'off' } elseif ($fgTimes.ByMvfg) { "${timesWanted}x by MVFG" } else { 'by AMD FSR 3' })."
 }
 if ($checks) {
     $fx = Get-FsrDir $repo -IncludeUpscaler:($pcFsr -or $noDlss)
@@ -1111,7 +1150,9 @@ if ($effectiveFgType -in 'auto', 'fsr', 'fsr4' -and $fgAsked) {
         Write-Host "No AMD FSR files in ${fx}: Get-AMD-FSR.cmd in the repository's folder fetches them from AMD (about"
         Write-Host '85 MB, once, with both the FSR 3.1 / FSR 4 upscaler and FSR 3 / FSR 4 frame generation).'
     }
-    if ($effectiveFgType -in 'fsr', 'fsr4') { $settings.Remove('VICTORY_FRAMEGEN') }
+    # Both named: the generator stays on automatic (config.rs), so FSR makes 2x and MVFG what is more.
+    if ($fgTimes.ByMvfg) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
+    elseif ($effectiveFgType -in 'fsr', 'fsr4') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
 }
 if ($isMvfg) {
@@ -1361,7 +1402,8 @@ if ($mnkMode -eq '1') {
 }
 # An explicit DLSS or FSR 3 choice must not be hijacked by a stale VICTORY_VFG_X left in victory-settings.txt
 # (an explicit -More @{ VICTORY_VFG_X = '...' } override still wins).
-if ($effectiveFgType -in 'dlss', 'fsr' -and -not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
+$fgKindChosen = $effectiveFgType -in 'dlss', 'fsr' -or ($amdFsr4 -and $FgType -in 'dlss', 'fsr')
+if ($fgKindChosen -and -not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
     $settings.Remove('VICTORY_VFG_X')
 }
 # MFG Unlocker external DLL (opt-in, RTX 20/30 only): RTX 40/50 use the built-in unlocker without downloading an external DLL.
@@ -1393,9 +1435,8 @@ if ($noDlss -and -not $pcFsr) {
     if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) { $settings.Remove('XIAOHU_FRAMEGEN') }
 }
 if ($pcFsr) {
-    foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN') {
-        $settings.Remove($key)
-    }
+    $settings.Remove('VICTORY_DLSS')
+    if (-not $fgTimes.ByMvfg) { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) { $settings.Remove('XIAOHU_FRAMEGEN') }
     if (-not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
         $settings.Remove('VICTORY_VFG_X')
@@ -1423,7 +1464,7 @@ $settings.VICTORY_MENU_FRAMEGEN = if ($isMvfg) {
 } else {
     '0'
 }
-$settings.VICTORY_MENU_FG_TYPE = if ($isMvfg) { 'mvfg' } elseif ($pcFsr) { 'fsr4' } else { $FgType }
+$settings.VICTORY_MENU_FG_TYPE = if ($isMvfg) { 'mvfg' } elseif ($fgTimes.ByMvfg) { 'auto' } elseif ($pcFsr) { 'fsr4' } else { $FgType }
 if ($fpsWanted -gt 0) { $settings.VICTORY_MENU_FPS = [string]$fpsWanted }
 $settings.VICTORY_MENU_FILE = $menuFile
 $settings.VICTORY_MENU_PLAY = $MyInvocation.MyCommand.Path
@@ -1699,8 +1740,7 @@ if ($sbExplicit -and [int]::TryParse("$sbExplicit".Trim(), [ref]$sbParsed) -and 
 
 $cbParsed = 0
 $cbExplicit = if ($settings['XIAOHU_CARD_BUDGET']) { $settings['XIAOHU_CARD_BUDGET'] } elseif ($settings['VICTORY_CARD_BUDGET']) { $settings['VICTORY_CARD_BUDGET'] } elseif ($env:XIAOHU_CARD_BUDGET) { $env:XIAOHU_CARD_BUDGET } else { $env:VICTORY_CARD_BUDGET }
-# Distinguish heavy DLSS-G (RTX 40/50 or MFG Unlocker) from lightweight FSR 3 frame generation
-# so 6 GB / 8 GB cards running FSR 3 are not over-clamped by DLSS-G's -512 MB deduction.
+# DLSS frame generation (RTX 40/50 or MFG Unlocker) and the lighter FSR 3, for Get-SmallCardBudgetMB.
 $isHeavyDlssG = $fgOn -and ($settings.VICTORY_FRAMEGEN -eq '1') -and ($effectiveFgType -notin 'fsr', 'fsr4', 'mvfg', 'vfg') -and (
     ($effectiveFgType -eq 'dlss') -or ($settings.VICTORY_MFG_UNLOCKER -eq '1') -or ($settings.XIAOHU_MFG_UNLOCKER -eq '1') -or (-not ($checks -and (Test-NeedsFsrFiles $gpuName $effectiveFgType)))
 )
@@ -1716,15 +1756,8 @@ if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and 
     $cardBudgetMB = $null
 } elseif ($card8On) {
     if ($cardMB -ge 1024 -and $cardMB -lt $card8BelowMB) {
-        $cb = [int64][math]::Floor($cardMB * 7 / 8)
-        if ($isHeavyDlssG) {
-            $cb = [math]::Max([int64]4096, $cb - 512)
-        } elseif ($isFsrFg) {
-            $fsrFloor = if ($cardMB -ge 5800) { [int64]5400 } else { [int64]3072 }
-            $cb = [math]::Max($fsrFloor, $cb - 128)
-            if ($cb -gt $cardMB) { $cb = $cardMB }
-        }
-        $cardBudgetMB = [int]$cb
+        $fgRoom = if ($isHeavyDlssG) { 'dlss' } elseif ($isFsrFg) { 'fsr' } else { '' }
+        $cardBudgetMB = [int](Get-SmallCardBudgetMB $cardMB $fgRoom (Test-FgRoomOnce $settings ([bool]($selectedCard -and $selectedCard.IsIntegrated))))
     } else {
         $cardBudgetMB = if ($isHeavyDlssG) { 6656 } else { 7168 }
     }

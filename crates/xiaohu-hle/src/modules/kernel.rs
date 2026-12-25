@@ -458,6 +458,10 @@ pub fn report_host_aborts() {
     }
     extern "C" fn on_abort(_: i32) {
         crate::modules::gameinput::stop_rumble();
+        // The exit code will be a crash's: only a compile on this very thread is to blame for it.
+        // SAFETY: a plain query.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        xiaohu_core::pipeline_in_flight::crashed(thread, "");
         let mut frames = [std::ptr::null_mut(); 40];
         // SAFETY: fills at most `frames.len()` return addresses.
         let n = unsafe {
@@ -727,9 +731,7 @@ fn lift_word(disabled: Option<bool>) -> &'static str {
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| {
-        std::env::var_os("XIAOHU_TITLE_PRIORITIES")
-            .or_else(|| std::env::var_os("VICTORY_TITLE_PRIORITIES"))
-            .is_some_and(|v| v == "0")
+        xiaohu_core::switch::asked_either("XIAOHU_TITLE_PRIORITIES", "VICTORY_TITLE_PRIORITIES") == Some(false)
     });
     let base = if as_set { priority } else { title_priority(priority) };
     let (min, max) = (priority_min(), priority_max());

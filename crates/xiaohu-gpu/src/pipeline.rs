@@ -250,6 +250,10 @@ pub(crate) struct Translated {
 /// their BLAKE3 is the one taken here, so a pipeline's code and the name of
 /// its blob on disk are the same after an eviction as before.
 pub(crate) struct Code {
+    /// This translation's number, given once in a run and never 0. What is kept by translation
+    /// (`host::root_for_stages`) goes by it: an address is given again after a shader is let go
+    /// ([`shader_ephemeral`]).
+    id: u64,
     /// BLAKE3 of the code, computed lazily right before eviction so new
     /// translations (and replaced shaders, which are never evicted) pay no
     /// upfront hashing cost.
@@ -272,8 +276,10 @@ impl Code {
     }
 
     fn from_bytes(bytes: Vec<u8>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let bytes: Arc<[u8]> = Arc::from(bytes);
         Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             digest: OnceLock::new(),
             len: bytes.len(),
             bytes: Mutex::new(Some(bytes)),
@@ -286,6 +292,11 @@ impl Code {
     /// the same bytes again.
     fn pin(&mut self) {
         self.pinned = true;
+    }
+
+    /// The number of the translation this is the code of, the same after [`Code::evict`].
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// The code's length in bytes, kept in memory or not.
@@ -1938,8 +1949,8 @@ pub(crate) mod samplers;
 pub(crate) mod spec;
 
 pub(crate) use make::{
-    InPlaySplit, amd_leave_out_summary, host_memory_status, in_play_since_report,
-    mesh_warm_summary_line, note_first_bind,
+    CardWaitFeed, InPlaySplit, amd_leave_out_summary, card_wait_feed, host_memory_status,
+    in_play_since_report, mesh_warm_summary_line, note_first_bind,
     note_first_mesh_draw, pipelines_serialized, wake_workers, warm_siblings_summary_line,
 };
 
@@ -1996,6 +2007,11 @@ pub fn feed_watchdog_at(at: usize) {
 /// lasts as long as the player likes; its watchdog is fed meanwhile.
 pub fn window_holds_title(holds: bool) {
     make::window_holds_title(holds);
+}
+
+/// Whether the player holds the window or its menu now ([`window_holds_title`]).
+pub(crate) fn window_held() -> bool {
+    make::window_held()
 }
 
 /// Whether the title is kept at its menu while its pipelines are made
@@ -2117,6 +2133,12 @@ pub fn save_pipeline_cache() {
     make::stop_carry_verify();
     blobs::end();
     blobs::save_created();
+}
+
+/// For the test of the defaults (`perf_flag_words_test.rs`).
+#[cfg(test)]
+pub(crate) fn frees_hung() -> bool {
+    make::frees_hung()
 }
 
 pub fn intel_preload_enabled() -> bool {

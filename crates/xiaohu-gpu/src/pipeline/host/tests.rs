@@ -617,6 +617,72 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
     }
 }
 
+/// Only the programs that read the scene's records of 68 and of 116 bytes get a view of their
+/// own for each list of 64-byte records.
+#[test]
+fn programs_that_look_up_ray_hits_get_an_end_on_their_64_byte_records() {
+    use xiaohu_shader::ResourceType::{Srv, Uav};
+    let list = |kind, slot, entry: u32, stride| xiaohu_shader::UsedResource {
+        kind,
+        root: xiaohu_shader::RootType::Table,
+        table_offset_dwords: entry * 8,
+        lower_bound: entry,
+        stride,
+        dwords: 8,
+        user_data: 0,
+        slot,
+    };
+    let bits = |used: &[xiaohu_shader::UsedResource], slot_views: &[(u8, u32)]| {
+        let mut host = dense(xiaohu_shader::HwStage::Cs, 8);
+        host.slot_views = slot_views.to_vec();
+        let translated = super::super::Translated {
+            code: super::super::Code::take(&mut host),
+            host,
+            replaced: false,
+            plan: std::sync::OnceLock::new(),
+        };
+        let meta = super::super::NativeMeta {
+            used: used.to_vec(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+        };
+        let plan = super::Plan::of(&translated, &meta);
+        let mut entries: Vec<(u8, usize)> = Vec::new();
+        for table in &plan.tables {
+            assert!(!table.every_slot);
+            for (at, word) in table.slot_bits.iter().enumerate() {
+                entries.extend((0..64).filter(|k| word & 1 << k != 0).map(|k| (table.slot, at * 64 + k)));
+            }
+        }
+        entries
+    };
+    let lookup = [
+        list(Srv, 2, 7, 64),
+        list(Srv, 2, 13, 4),
+        list(Srv, 2, 28, 116),
+        list(Srv, 2, 29, 68),
+        list(Srv, 2, 70, 64),
+        list(Uav, 2, 31, 64),
+        list(Srv, 3, 5, 64),
+    ];
+    assert_eq!(bits(&lookup, &[]), [(2, 7), (2, 70), (3, 5)]);
+    // The entries the program itself takes as slots stay beside them.
+    assert_eq!(bits(&lookup, &[(2, 13), (2, 7)]), [(2, 7), (2, 13), (2, 70), (3, 5)]);
+    // Without one of the two lists the program looks no hit up, though it reads the same paint.
+    for left_out in [2, 3] {
+        let mut draw = lookup.to_vec();
+        draw.remove(left_out);
+        assert_eq!(bits(&draw, &[]), []);
+        assert_eq!(bits(&draw, &[(2, 13)]), [(2, 13)]);
+    }
+    // A written list of the right size is not one of the scene's.
+    let mut written = lookup;
+    written[2].kind = Uav;
+    assert_eq!(bits(&written, &[]), []);
+}
+
 #[test]
 fn first_bind_lock_switch_defaults_off_and_honors_opt_in() {
     use super::parse_first_bind_lock;
@@ -735,4 +801,289 @@ fn entry_binds_serializes_first_bind_only_while_active() {
         });
     });
     assert_eq!(peak.load(SeqCst), 1, "entry bind and first real bind must not overlap");
+}
+
+/// The preparation (`HostPipeline::preload_meta`) and the creation (`HostPipeline::build_once`)
+/// must know a pipeline by one name: with two, the preparation can take a pipeline for ready
+/// that the game then compiles in the middle of a frame.
+mod names_of_the_preparation {
+    use std::sync::Arc;
+
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN};
+    use xiaohu_shader::HwStage;
+
+    use super::super::super::{Shader, Translated, blobs, isolated_pipeline_test};
+    use super::super::{
+        BARYCENTRIC_KIND, CABLE_MESH, HostPipeline, MeshRules, RECTANGLE_KIND, RECTANGLES,
+        cached_rect_list_gs, graphics_name, mesh_state, translation_ids,
+    };
+    use super::GraphicsState;
+
+    const OTHER_MESH: &str = "8f690b0f5dbbce02";
+    const POSITION: (&str, u32, u32) = ("SV_Position", 1, 0);
+
+    /// A DXBC container whose signature `part` has `elements` (name, system value, register) of
+    /// four floats each. No program is in it: it has a name, and no host would take it.
+    fn container(part: &[u8; 4], elements: &[(&str, u32, u32)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        let mut names = Vec::new();
+        let names_at = 8 + 32 * elements.len();
+        for word in [elements.len() as u32, 8] {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+        for &(name, system_value, register) in elements {
+            let name_at = (names_at + names.len()) as u32;
+            for word in [0, name_at, 0, system_value, 3, register, 0xf, 0] {
+                body.extend_from_slice(&u32::to_le_bytes(word));
+            }
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        body.extend_from_slice(&names);
+        body.resize(body.len().next_multiple_of(4), 0);
+        let mut out = b"DXBC".to_vec();
+        out.extend_from_slice(&[0; 16]);
+        for word in [1, 0x24 + 8 + body.len() as u32, 1, 0x24] {
+            out.extend_from_slice(&u32::to_le_bytes(word));
+        }
+        out.extend_from_slice(part);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn translated(stage: HwStage, dxil: Vec<u8>) -> Translated {
+        let mut host = super::dense(stage, 0);
+        host.dxil = dxil;
+        Translated {
+            code: super::super::super::Code::take(&mut host),
+            host,
+            replaced: false,
+            plan: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn state(topology: i32, conservative: bool) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE(topology);
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        if conservative {
+            g.rasterizer.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+        }
+        g
+    }
+
+    /// The name every pipeline had before the two shared their rules, written out: prepared
+    /// pipelines of all cards are found again.
+    #[test]
+    fn the_names_on_disk_are_those_of_before_on_every_card() {
+        let rules = |empty_pixels, conservative, rdna3| MeshRules { empty_pixels, conservative, rdna3 };
+        // Marks of: the cables with and without a pixel program, another mesh likewise. All
+        // four ask for conservative rasterization and write depth.
+        let (plain, off, empty) = ("", " conservative off", " empty pixels");
+        let both = " empty pixels conservative off";
+        for (card, rules, marks) in [
+            ("NVIDIA; RDNA 1, 2 and 4; Arc B; built-in graphics", rules(false, None, false), [plain; 4]),
+            ("RDNA 3", rules(false, None, true), [off, off, plain, plain]),
+            ("RDNA 3, kept as asked", rules(false, Some(true), true), [plain; 4]),
+            ("Arc A, Meteor and Arrow Lake", rules(true, None, false), [plain, empty, plain, empty]),
+            ("any, left out as asked", rules(false, Some(false), false), [off; 4]),
+            ("Arc A, left out as asked", rules(true, Some(false), false), [off, both, off, both]),
+        ] {
+            let g = state(3, true);
+            for (i, mark) in marks.into_iter().enumerate() {
+                let (mesh, stages) = ([CABLE_MESH, OTHER_MESH][i / 2], 2 - i % 2);
+                for (quad, quad_mark) in [(false, ""), (true, " quad mask")] {
+                    let made = mesh_state(&g, quad, mesh, stages, rules);
+                    assert_eq!(made.text, format!("{}{quad_mark}{mark}", g.describe()), "{card}: {mesh}, {stages}");
+                    assert_eq!(made.empty_pixels, mark.contains(empty), "{card}");
+                    assert_eq!(made.conservative_off, mark.contains(off), "{card}");
+                    let on = made.raster.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+                    assert_eq!(on, !made.conservative_off, "{card}");
+                }
+            }
+            // One that asks for neither has the title's state alone, everywhere.
+            let mut g = state(3, false);
+            g.depth_format = DXGI_FORMAT_UNKNOWN;
+            assert_eq!(mesh_state(&g, false, CABLE_MESH, 1, rules).text, g.describe(), "{card}");
+        }
+
+        let codes: [Arc<[u8]>; 2] = [Arc::from(&b"vs"[..]), Arc::from(&b"ps"[..])];
+        let prefix = blobs::name_prefix("graphics", b"root", &[b"vs", b"ps"]);
+        assert_eq!(
+            graphics_name(&prefix, b"root", &codes, None, "state"),
+            blobs::name_key("graphics", b"root", &[b"vs", b"ps"], "state")
+        );
+        for (kind, was) in [(RECTANGLE_KIND, "graphics rectangles"), (BARYCENTRIC_KIND, "graphics barycentrics")] {
+            assert_eq!(
+                graphics_name(&prefix, b"root", &codes, Some((kind, &b"gs"[..])), "state"),
+                blobs::name_key(was, b"root", &[b"vs", b"ps", b"gs"], "state")
+            );
+            assert_eq!(
+                graphics_name(&prefix, b"root", &codes[..1], Some((kind, &b"gs"[..])), "state"),
+                blobs::name_key(was, b"root", &[b"vs", b"", b"gs"], "state"),
+                "no pixel program: an empty part"
+            );
+        }
+    }
+
+    /// Whether a row of [`check`] is made only on a card with mesh shaders.
+    fn needs_meshes(what: &str) -> bool {
+        what.starts_with("mesh") || what.starts_with("cables")
+    }
+
+    /// Every kind of pipeline on the device here, set up as another card with `env`, `rdna3` and
+    /// `emulated` (no `SV_Barycentrics`): the name the preparation gives it is put among those on
+    /// disk, and the creation, allowed to look there only, then finds it ready or does not.
+    /// `differ`: the ones it does not find, where the card here makes them.
+    fn check(env: &[(&str, &str)], rdna3: bool, emulated: bool, differ: &[&str]) {
+        isolated_pipeline_test(env, || {
+            let Some(host) = crate::host::host() else {
+                eprintln!("skipped: no D3D12 host here");
+                return;
+            };
+            // (After the device is made, which sets both.)
+            if rdna3 {
+                crate::host::pose_as_windows_rdna3();
+            }
+            xiaohu_shader::emit::set_emulate_barycentrics(emulated);
+
+            let vertex_code = || container(b"OSG1", &[POSITION, ("TEXCOORD", 0, 1)]);
+            let shader = |stage: &'static str, hash: &str, code: Vec<u8>, quad: Option<Vec<u8>>| {
+                let hw = match stage {
+                    "vertex" => HwStage::Vs,
+                    "mesh" => HwStage::Ms,
+                    "compute" => HwStage::Cs,
+                    _ => HwStage::Ps,
+                };
+                let quad = quad.map(|code| translated(hw, code));
+                Shader::for_test_with_lean(stage, hash, translated(hw, code), quad, None, None)
+            };
+            let vs = shader("vertex", "0000000000000001", vertex_code(), None);
+            // (Other code than the other mesh program's: the name holds the code, not the hash.)
+            let cable_code = container(b"OSG1", &[POSITION, ("NORMAL", 0, 1)]);
+            let cables = shader("mesh", CABLE_MESH, cable_code, None);
+            let mesh = shader("mesh", OTHER_MESH, vertex_code(), None);
+            let ps = shader(
+                "pixel",
+                "0000000000000002",
+                container(b"ISG1", &[POSITION, ("TEXCOORD", 0, 1)]),
+                Some(container(b"ISG1", &[POSITION])),
+            );
+            let corners = [POSITION, (xiaohu_shader::emit::EMULATED_BARYCENTRICS, 0, 2)];
+            let weights = shader(
+                "pixel",
+                "0000000000000003",
+                container(b"ISG1", &corners),
+                Some(container(b"ISG1", &corners[1..])),
+            );
+            let cs = shader("compute", "0000000000000004", vec![1, 2, 3], None);
+
+            let (triangles, asks) = (state(3, false), state(3, true));
+            let mut differed = Vec::new();
+            for (what, shaders, g, quad) in [
+                ("compute", vec![&cs], None, false),
+                ("vertex", vec![&vs], Some(&triangles), false),
+                ("vertex, quad mask", vec![&vs], Some(&triangles), true),
+                ("vertex and pixel", vec![&vs, &ps], Some(&triangles), false),
+                ("vertex and pixel, quad mask", vec![&vs, &ps], Some(&triangles), true),
+                ("weights", vec![&vs, &weights], Some(&triangles), false),
+                ("weights, quad mask", vec![&vs, &weights], Some(&triangles), true),
+                ("weights, lines", vec![&vs, &weights], Some(&state(2, false)), false),
+                ("mesh", vec![&mesh, &ps], Some(&triangles), false),
+                ("mesh, depth only", vec![&mesh], Some(&triangles), false),
+                ("mesh, depth only, quad mask", vec![&mesh], Some(&triangles), true),
+                ("mesh, conservative", vec![&mesh, &ps], Some(&asks), false),
+                ("cables", vec![&cables, &ps], Some(&asks), false),
+                ("cables, quad mask", vec![&cables, &ps], Some(&asks), true),
+                ("cables, depth only", vec![&cables], Some(&asks), false),
+            ] {
+                if needs_meshes(what) && !host.mesh_shaders() {
+                    continue;
+                }
+                let shaders: Vec<Arc<Shader>> = shaders.into_iter().cloned().collect();
+                let found = || {
+                    let make = || HostPipeline::preload_one(&shaders, g, quad, "0");
+                    blobs::run_with_mode(true, true, true, true, make).1.passed
+                };
+                assert!(!found(), "{what}: ready before it was put there");
+                let meta = HostPipeline::preload_meta(&shaders, g, quad).expect(what);
+                let name = meta.blob_key.expect(what);
+                blobs::queue(name, blobs::build_record(b"ready"), false);
+                if !found() {
+                    differed.push(what);
+                }
+            }
+            let tried = |what: &&str| host.mesh_shaders() || !needs_meshes(what);
+            assert_eq!(differed, differ.iter().copied().filter(tried).collect::<Vec<_>>());
+
+            // Rectangles have two names, with their geometry stage and (refused) without: the
+            // preparation says that it does not know which, and leaves it to the creation.
+            let rectangles = state(RECTANGLES, false);
+            let meta = HostPipeline::preload_meta(&[vs.clone(), ps.clone()], Some(&rectangles), false);
+            assert!(meta.expect("rectangles").blob_key.is_none());
+        });
+    }
+
+    #[test]
+    fn are_the_creations_on_nvidia_rdna_2_and_rdna_4() {
+        check(&[], false, false, &[]);
+    }
+
+    #[test]
+    fn are_the_creations_without_barycentrics_as_on_rdna_1_and_gtx_10() {
+        check(&[], false, true, &[]);
+    }
+
+    #[test]
+    fn are_the_creations_on_rdna_3() {
+        check(&[], true, false, &[]);
+    }
+
+    #[test]
+    fn are_the_creations_on_arc_a() {
+        let env = [("XIAOHU_TEST_VENDOR", "intel"), ("XIAOHU_DEPTH_ONLY_PIXELS", "1")];
+        check(&env, false, true, &[]);
+    }
+
+    #[test]
+    fn are_the_creations_on_arc_b_and_with_shared_roots() {
+        let env = [("XIAOHU_TEST_VENDOR", "intel"), ("XIAOHU_INTEL_SHARED_ROOTS", "1")];
+        check(&env, false, false, &[]);
+    }
+
+    #[test]
+    fn are_the_creations_with_conservative_raster_kept_or_left_out() {
+        check(&[("XIAOHU_MESH_CONSERVATIVE", "0")], false, false, &[]);
+    }
+
+    /// What was named wrongly before, on RDNA 3 and without barycentrics.
+    #[test]
+    fn were_others_for_cables_and_weights_before() {
+        let differ =
+            ["weights", "weights, quad mask", "cables", "cables, quad mask", "cables, depth only"];
+        check(&[("XIAOHU_PREPARE_SAME_NAMES", "0")], true, true, &differ);
+    }
+
+    /// A shader that is let go leaves its place in memory to the next one, which must not get
+    /// what was kept for it.
+    #[test]
+    fn a_translation_in_the_place_of_another_gets_nothing_of_it() {
+        let good = container(b"OSG1", &[POSITION]);
+        let shader = Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vec![1]), None);
+        let mut slot = Box::new(translated(HwStage::Vs, vec![1, 2, 3]));
+        let place = std::ptr::from_ref::<Translated>(&slot);
+        let ids = |t: &Translated| translation_ids(&[(&shader, D3D12_SHADER_VISIBILITY_VERTEX, false, t)]);
+        let first = ids(&slot);
+        assert!(cached_rect_list_gs(&slot, &[1, 2, 3], None, None, &[]).is_none(), "no program");
+
+        *slot = translated(HwStage::Vs, good.clone());
+        assert!(std::ptr::eq(place, &*slot));
+        assert!(cached_rect_list_gs(&slot, &good, None, None, &[]).is_some(), "the answer of the one before it");
+        let second = ids(&slot);
+        assert_ne!(first.0, second.0);
+        assert_eq!((first.1, second.1), (0, 0), "no second stage");
+        assert_eq!(ids(&slot), second, "the same one keeps its number");
+    }
 }

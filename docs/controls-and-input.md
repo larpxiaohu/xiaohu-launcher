@@ -7,7 +7,7 @@
 Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. Our **Enhanced Fork (v2+)** adds Raw Input (`WM_INPUT`) mouse camera look, mouse triggers, scroll-wheel cycling, PC keyboard key-cap prompts, and customizable `controls.ini` keybinds.
 
 ### Capturing & Releasing the Mouse
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `XIAOHU_CONTROLS=mnk`).
+- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `XIAOHU_CONTROLS=mnk`). A stick or trigger that rests off centre without moving does not count as active, up to half of its way.
 - **Release mouse:** Press **`F1`** or **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 - **For another program's overlay (ReShade, Steam, Discord and the like):** press **`F6`** first, then open the overlay. The mouse then no longer turns the camera and its pointer is free. **`F6`** again, or a left click into the picture, gives it back to the game.
 

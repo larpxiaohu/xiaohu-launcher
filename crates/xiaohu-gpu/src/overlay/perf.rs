@@ -87,12 +87,29 @@ pub fn set_stats_open(on: bool) {
     }
     TOGGLES.fetch_add(1, Ordering::AcqRel);
     if !on {
-        if !pill_enabled() {
+        // Under the sampler's lock no frame puts the panel back. The pill
+        // comes with its first second counted: until then the corner is
+        // empty, not showing the closed panel.
+        if !pill_enabled() || closes_at_once() {
             super::hide_corner();
-        } else {
+        }
+        if pill_enabled() {
             sampler::reset_pill();
         }
     }
+}
+
+/// `XIAOHU_PANEL_CLOSES_AT_ONCE` (alias `VICTORY_PANEL_CLOSES_AT_ONCE`, default
+/// on): the closed F9 panel goes with the next frame. Off: it stands, with
+/// its last numbers, until the pill takes its place a second later.
+fn closes_at_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_with_alias(
+        &ON,
+        "XIAOHU_PANEL_CLOSES_AT_ONCE",
+        "VICTORY_PANEL_CLOSES_AT_ONCE",
+        "the closed F9 panel goes with the next frame",
+    )
 }
 
 /// Toggles the full performance stats panel (F9).
@@ -498,6 +515,25 @@ mod sampler {
                 vram: VramCache::default(),
             }
         }
+
+        /// A frame ended `now`. One in which a minimized window waited (`waited`) is in no
+        /// graph and no low: they would show it for a minute after the window is back.
+        fn ended(&mut self, now: Instant, waited: bool) {
+            let ms = now.duration_since(self.last).as_secs_f32() * 1000.0;
+            self.last = now;
+            if self.refreshed.is_none() || waited {
+                return;
+            }
+            self.times.push_back(ms);
+            if self.times.len() > GRAPH {
+                self.times.pop_front();
+            }
+            self.minute.push_back(ms);
+            self.minute_ms += ms;
+            while self.minute.len() > 1 && self.minute_ms - self.minute[0] >= LOWS_OVER_MS {
+                self.minute_ms -= self.minute.pop_front().unwrap_or(0.0);
+            }
+        }
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -575,19 +611,7 @@ mod sampler {
             *held = Some(Sampler::new(t, now));
         }
         let s = held.as_mut().expect("made above");
-        if s.refreshed.is_some() {
-            let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
-            s.times.push_back(ms);
-            if s.times.len() > GRAPH {
-                s.times.pop_front();
-            }
-            s.minute.push_back(ms);
-            s.minute_ms += ms;
-            while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
-                s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
-            }
-        }
-        s.last = now;
+        s.ended(now, crate::minimised::slowed());
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
             return;
         }
@@ -679,6 +703,14 @@ mod sampler {
         // Round down to whole MiB so even a small overrun stays negative.
         let left = (i128::from(budget) - i128::from(used)) >> 20;
         rows.push(line(xiaohu_core::i18n::text("perf.budget_left"), format!("{left} MB"), tone));
+        // Why there are no generated frames though a generator is on.
+        if let Some([free, need]) = crate::fgroom::waiting().filter(|_| crate::dlssfg::generated_each() != 0) {
+            rows.push(line(
+                xiaohu_core::i18n::text("perf.fg_waits"),
+                format!("{free}/{need} MB"),
+                Tone::Fixed,
+            ));
+        }
     }
 
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
@@ -1040,6 +1072,26 @@ fn show_physical_memory() -> bool {
         }
 
         #[test]
+        fn a_minimized_windows_frames_are_in_no_graph_and_no_low() {
+            use std::time::{Duration, Instant};
+            let mut now = Instant::now();
+            let mut s = super::Sampler::new(1, now);
+            s.refreshed = Some(now);
+            let mut play = |s: &mut super::Sampler, frames: u32, ms: u64, waited: bool| {
+                for _ in 0..frames {
+                    now += Duration::from_millis(ms);
+                    s.ended(now, waited);
+                }
+            };
+            play(&mut s, 100, 10, false);
+            play(&mut s, 100, 33, true);
+            play(&mut s, 1, 10, false);
+            assert_eq!(s.minute.len(), 101);
+            assert!(s.minute.iter().chain(&s.times).all(|&ms| ms < 11.0));
+            assert!((s.minute_ms - 1010.0).abs() < 1.0);
+        }
+
+        #[test]
         fn physical_memory_reports_sane_totals() {
             let mem = crate::host::physical_memory()
                 .expect("GlobalMemoryStatusEx should report physical memory");
@@ -1052,6 +1104,18 @@ fn show_physical_memory() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_the_panel_empties_the_corner_at_once() {
+        use super::super::{Panel, Place, SLOTS, show_in_corner};
+        let corner = || SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire);
+        set_stats_open(true);
+        show_in_corner(Panel { columns: 30, rows: Vec::new() });
+        assert!(corner());
+        set_stats_open(false);
+        assert!(!corner(), "the closed panel is not shown until the pill's first second is counted");
+        assert!(!stats_open());
+    }
 
     #[test]
     fn presented_more_tracks_generated_swapchain_presents() {

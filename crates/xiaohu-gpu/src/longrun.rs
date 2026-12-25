@@ -52,19 +52,21 @@ fn process_figures() -> [u64; 5] {
 }
 
 /// The line's text.
-fn text(process: [u64; 5], heap_lists: [u64; 3], overlaps: (usize, u64)) -> String {
+fn text(process: [u64; 5], heap_lists: [u64; 3], overlaps: Option<(usize, u64)>) -> String {
     let [handles, gdi, user, commit, working] = process;
     let [published, bytes, skipped] = heap_lists;
+    let overlaps = overlaps.map_or_else(
+        || "not followed (XIAOHU_POOL_OVERLAP_CHECK)".to_owned(),
+        |(told, untold)| format!("told {told} (sightings of untold pairs past the cap {untold})"),
+    );
     format!(
         "  long run: process handles {handles}, GDI objects {gdi}, USER objects {user}; private commit {} MB, working \
          set {} MB; visible descriptor heap lists published {published} ({} KB kept for the run), drops of other heaps \
-         that published none {skipped} (XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT); alias pool overlap pairs told \
-         {} (sightings of untold pairs past the cap {})",
+         that published none {skipped} (XIAOHU_SKIP_UNREGISTERED_HEAP_SNAPSHOT); alias pool overlap pairs \
+         {overlaps}",
         commit >> 20,
         working >> 20,
         bytes.div_ceil(1024),
-        overlaps.0,
-        overlaps.1,
     )
 }
 
@@ -158,12 +160,14 @@ mod tests {
 
     #[test]
     fn the_long_run_line_names_every_figure_in_its_unit() {
-        let line = text([1234, 56, 78, 9 << 30, 3 << 30], [4, 2048, 17], (170, 3));
+        let line = text([1234, 56, 78, 9 << 30, 3 << 30], [4, 2048, 17], Some((170, 3)));
         assert!(line.contains("process handles 1234, GDI objects 56, USER objects 78;"), "{line}");
         assert!(line.contains("private commit 9216 MB, working set 3072 MB;"), "{line}");
         assert!(line.contains("lists published 4 (2 KB kept for the run)"), "{line}");
         assert!(line.contains("that published none 17"), "{line}");
         assert!(line.contains("overlap pairs told 170 (sightings of untold pairs past the cap 3)"), "{line}");
+        let line = text([0; 5], [0; 3], None);
+        assert!(line.ends_with("overlap pairs not followed (XIAOHU_POOL_OVERLAP_CHECK)"), "{line}");
     }
 
     #[test]

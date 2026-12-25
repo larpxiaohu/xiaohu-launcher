@@ -7,7 +7,8 @@
 //! does that is redirected and the copy's field of view widened: the
 //! projection, culling, the upscaler's and frame generation's camera all
 //! follow from the viewport, and the title's own frame is not written, so
-//! nothing compounds. Cutscenes and cinematic cameras are left alone.
+//! nothing compounds. Cutscenes and cinematic cameras are left alone, and with
+//! `XIAOHU_FOV_PLAY_ONLY=1` the scenes of loading screens and of the main menu.
 //!
 //! A value chosen is the horizontal field of view at 16:9 that the title's
 //! normal view ([`TITLE_VERTICAL`]) becomes; other views are widened by the
@@ -15,14 +16,15 @@
 //! has zoomed in (none from [`ZOOM_VERTICAL`] down, a weapon's scope). A
 //! choice never narrows the title's view.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::cell::Cell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use xiaohu_game::settings::FovView;
 use xiaohu_loader::callhook::{self, Regs};
 
-use crate::vehicle::{self, Seat};
+use crate::vehicle::{self, GameplayState, Seat};
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -99,7 +101,7 @@ fn view_of(first_person: bool, seat: Seat) -> FovView {
 
 #[derive(Clone, Copy)]
 struct Eased {
-    /// The view in play last seen, held while a menu or pause is up.
+    /// The view in play last seen, held while a menu or pause is up over it.
     view: Option<FovView>,
     factor: f32,
     at: Option<Instant>,
@@ -124,17 +126,41 @@ thread_local! {
     static EASED: Cell<Eased> = const { Cell::new(Eased { view: None, factor: 1.0, at: None }) };
 }
 
+/// `XIAOHU_FOV_PLAY_ONLY=1` (off by default): the field of view chosen for play is
+/// not kept on loading screens and in the main menu. Off until a run has shown
+/// what the title's camera and player are there ([`vehicle::play_stands_behind`]
+/// says it in the log): let go in the middle of a scene the view would jump.
+fn play_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::on_either("XIAOHU_FOV_PLAY_ONLY", "VICTORY_FOV_PLAY_ONLY")
+    })
+}
+
 /// The view the title renders now; `None` for a cutscene or cinematic
-/// camera, or before the first tick in play.
+/// camera, before the first tick in play, or on a loading screen ([`play_only`]).
 fn current_view(held: Option<FovView>) -> Option<FovView> {
+    // (Asked either way, for the log.)
+    let behind = || vehicle::play_stands_behind() || !play_only();
     let state = vehicle::gameplay_state();
+    view_now(state, crate::firstperson::on, held, behind)
+}
+
+/// [`current_view`] of `state`. Out of play the view `held` stays as long as play
+/// stands behind what is shown (`behind`): a pause changes nothing in the picture.
+fn view_now(
+    state: GameplayState,
+    first_person: impl FnOnce() -> bool,
+    held: Option<FovView>,
+    behind: impl FnOnce() -> bool,
+) -> Option<FovView> {
     if !state.in_play {
-        return held;
+        return held.filter(|_| behind());
     }
     if state.cinematic {
         return None;
     }
-    Some(view_of(crate::firstperson::on(), state.seat))
+    Some(view_of(first_person(), state.seat))
 }
 
 fn adjusted(fov: f32) -> f32 {
@@ -250,6 +276,34 @@ mod tests {
         let next = eased.step(Some(FovView::ThirdVehicle), 2.0, 0.016);
         assert!(next > 1.5 && next < 2.0, "{next}");
         assert_eq!(eased.step(None, 1.0, 0.016), 1.0);
+    }
+
+    /// Played with a view of one's own, then paused, then a save is loaded.
+    #[test]
+    fn the_view_of_play_stays_under_a_pause_and_goes_on_a_loading_screen() {
+        let state = |in_play, cinematic| GameplayState {
+            valid: true,
+            in_play,
+            seat: Seat::None,
+            cinematic,
+        };
+        let (play, stopped) = (state(true, false), state(false, false));
+        let mut eased = Eased {
+            view: None,
+            factor: 1.0,
+            at: None,
+        };
+        let mut factor = |state, behind: bool| {
+            let view = view_now(state, || false, eased.view, || behind);
+            eased.step(view, if view.is_some() { 1.5 } else { 1.0 }, 0.016)
+        };
+        assert_eq!(factor(play, true), 1.5);
+        assert_eq!(factor(stopped, true), 1.5, "the pause menu");
+        assert_eq!(factor(stopped, false), 1.0, "the loading screen, at once");
+        // The picture behind a menu there is not of play either.
+        assert_eq!(factor(stopped, true), 1.0);
+        assert_eq!(factor(play, true), 1.5, "in play again");
+        assert_eq!(factor(state(true, true), true), 1.0);
     }
 
     #[test]

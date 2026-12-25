@@ -836,6 +836,11 @@ pub fn is_integrated_gpu(name: &str) -> bool {
     if is_known_discrete_name(&u) {
         return false;
     }
+    // A Steam Deck's chip: "AMD Custom GPU 0405" (the first) and "... 0932" (the OLED one), with
+    // "(RADV VANGOGH)" behind it on Linux, and "AMD RADV VANGOGH" from an older driver there.
+    if u.contains("VANGOGH") || u.contains("CUSTOM GPU 0405") || u.contains("CUSTOM GPU 0932") {
+        return true;
+    }
     // Plain AMD Ryzen desktop/laptop iGPU ("AMD Radeon(TM) Graphics" / "AMD Radeon Graphics").
     if u.starts_with("AMD RADEON(TM) GRAPHICS") || u.starts_with("AMD RADEON GRAPHICS") {
         return true;
@@ -1090,6 +1095,20 @@ pub fn selected_adapter() -> Option<&'static SelectedCardInfo> {
             })
         })
         .as_ref()
+}
+
+/// Whether the graphics selected for this run are a Steam Deck's.
+pub fn selected_is_steam_deck() -> bool {
+    selected_adapter().is_some_and(|c| crate::amdgen::is_steam_deck(c.vendor_id, c.device_id))
+}
+
+/// Whether the graphics selected for this run are part of the processor, by name or by number.
+pub fn selected_is_built_in() -> bool {
+    selected_adapter().is_some_and(|c| built_in(c.vendor_id, c.device_id, &c.name))
+}
+
+fn built_in(vendor_id: u32, device_id: u32, name: &str) -> bool {
+    is_integrated_gpu(name) || (vendor_id == 0x1002 && crate::amdgen::is_integrated(device_id))
 }
 
 // ============================================================================
@@ -1753,6 +1772,23 @@ mod tests {
             select_adapter(intel_hybrid, None).unwrap().name,
             "NVIDIA GeForce RTX 4070 Laptop GPU"
         );
+    }
+
+    #[test]
+    fn a_steam_deck_is_built_in_by_name_and_by_number() {
+        for name in ["AMD Custom GPU 0405 (RADV VANGOGH)", "AMD Custom GPU 0932", "AMD RADV VANGOGH"] {
+            assert!(is_integrated_gpu(name), "{name}");
+        }
+        assert!(built_in(0x1002, 0x163f, "a name nobody knows"));
+        assert!(built_in(0x1002, 0x15bf, "AMD Radeon 780M Graphics (RADV PHOENIX)"));
+        assert!(!built_in(0x10de, 0x163f, "NVIDIA GeForce RTX 4070"));
+        assert!(!built_in(0x1002, 0x747e, "AMD Radeon RX 7700 XT (RADV NAVI32)"));
+        // A card beside it goes first.
+        let docked = vec![
+            cand("AMD Custom GPU 0405 (RADV VANGOGH)", 8192, true, 0),
+            cand("AMD Radeon RX 7600 (RADV NAVI33)", 8176, false, 1),
+        ];
+        assert_eq!(select_adapter(docked, None).unwrap().name, "AMD Radeon RX 7600 (RADV NAVI33)");
     }
 
     #[test]

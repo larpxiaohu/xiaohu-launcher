@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("adapter_ids", "which vendor's card the adapter is; what depends on it is captured by `translation_settings()` and `Parts` (driver, AMD, static samplers)"),
+    ("antilag2", "its vendor number alone is read (which replacement files a card takes, chosen by name): no PSO, root signature or descriptor layout"),
     ("affinity", "runtime CPU placement of background pipeline workers"),
     ("alloc_bg", "background allocation lane (heap refills, ahead-made texture objects, spare upload buffers): runtime work, no PSO, root signature or blob name"),
     ("devloss", "device-removal diagnostics: a bind ring and a summary line, no PSO, root signature or descriptor layout"),
@@ -20,6 +21,9 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("bind_scout", "a thread that binds finished pipelines on a list never sent (XIAOHU_BIND_SCOUT): it changes no PSO, root signature or descriptor layout"),
     ("ceiling", "the priority of our own background threads while frames wait for them (XIAOHU_LOCK_CEILING, XIAOHU_TEX_LEND): no PSO, root signature or descriptor layout"),
     ("twin_late", "copies of depth twins left out by the order of the submissions (XIAOHU_DEPTH_COPY_LISTS, XIAOHU_DEPTH_UPSCALE_LAZY): no PSO, root signature or descriptor layout"),
+    ("unseen", "leaves out draws that left no sample when last looked at (XIAOHU_BRAIN_PARTS=unseen): queries of ours and a count at run time, no PSO, root signature or descriptor layout"),
+    ("tight_cull", "binds two programs of our own in the place of the title's culling of mesh groups (XIAOHU_SKIP_HIDDEN): their pipelines are its own and no blob holds them, no title PSO, root signature or blob name changes"),
+    ("tight_trial", "runs three small programs of `tight_cull` beside the title's culling until they have shown that they agree: a buffer and pipelines of its own, no title PSO, root signature or blob name changes"),
     ("vis_audit", "bench only: queries of ours round the title's draws (XIAOHU_VIS_AUDIT): no PSO, root signature or descriptor layout"),
     ("bind_watch", "diagnostics: times the calls that bind pipelines while the hitch explainer is on; it changes no PSO, root signature or descriptor layout"),
     ("discard_zero", "decides which pooled discards skip the zero-fill: runtime work, no PSO, root signature or descriptor layout"),
@@ -84,6 +88,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("mips", "streaming mip residency feedback tracking"),
     ("object", "D3D12 COM resource handle wrappers and lifetimes"),
     ("overlay", "debug overlay UI drawing and metrics"),
+    ("overlap", "runtime-only recording of direct dispatches as indirect ones on Intel; no pipeline description or shader code"),
     ("pager", "virtual texture/resource page mapping runtime"),
     ("passes", "diagnostics-only render pass boundary counters"),
     ("passrec", "diagnostics-only render pass recording trace"),

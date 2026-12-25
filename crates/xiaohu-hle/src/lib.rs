@@ -103,6 +103,7 @@ pub use xiaohu_gpu::xess;
 pub use xiaohu_gpu::sharpen;
 pub use xiaohu_gpu::slfg;
 pub use xiaohu_gpu::console;
+pub use xiaohu_gpu::overlap;
 pub use xiaohu_gpu::copyback;
 pub use xiaohu_gpu::descriptor::translate_as_host;
 pub use xiaohu_gpu::antilag2;

@@ -228,6 +228,12 @@ pub(crate) fn shader_stores() -> bool {
     STORES.get()
 }
 
+/// Says for a test of another module whether this thread's walk stores.
+#[cfg(test)]
+pub(crate) fn test_shader_stores(on: bool) {
+    STORES.set(on);
+}
+
 #[inline(always)]
 fn bump_constants_in_place(fast: bool) {
     if !fast {
@@ -3191,6 +3197,17 @@ impl Lasts {
         }
     }
 
+    /// Its bit in [`Built::has_lasts`]; none for work that stands with the list.
+    #[inline(always)]
+    fn mark(self) -> u8 {
+        match self {
+            Self::Counts => HAS_COUNTS,
+            Self::Opening => HAS_OPENING,
+            Self::Placed => HAS_PLACED,
+            Self::List => 0,
+        }
+    }
+
     fn of(entry: u32) -> Lasts {
         match entry >> LASTS_SHIFT & 3 {
             1 => Lasts::Opening,
@@ -5819,6 +5836,22 @@ impl<T> Picks<T> {
         Some((self.pass_gen, chunk))
     }
 
+    /// The worker found the title's writes `written` (sorted), with its queue
+    /// worked off: they join the writes of gathers before whose slots it left
+    /// for later (`deferred`). A write is told once; forgotten before its slot
+    /// was looked at, the slot passed for one the title had not touched, and
+    /// [`Picks::defer_taken`] left it as it was, null, until the title wrote it
+    /// again.
+    fn gathered_written(&mut self, written: &[u32]) {
+        self.deferred.sort_unstable();
+        self.deferred.dedup();
+        let deferred = &self.deferred;
+        self.work_written.retain(|slot| deferred.binary_search(slot).is_ok());
+        self.work_written.extend_from_slice(written);
+        self.work_written.sort_unstable();
+        self.work_written.dedup();
+    }
+
     /// Applies an out-of-lock pre-resolve chunk if no foreground pass ran
     /// meanwhile (`self.pass_gen == chunk_gen`). Returns `true` if applied,
     /// `false` if discarded as stale.
@@ -5840,7 +5873,9 @@ impl<T> Picks<T> {
         if !unprocessed.is_empty() {
             self.work_queue.extend_from_slice(unprocessed);
         }
-        if self.work_queue.is_empty() && self.deferred.is_empty() {
+        // (A slot of this chunk left for later is owed its look still.)
+        let owed = !deferred_out.is_empty() && crate::perf_flags::preresolve_keeps_written();
+        if self.work_queue.is_empty() && self.deferred.is_empty() && !owed {
             self.work_written.clear();
         }
         for (index, now) in resolved {
@@ -8452,6 +8487,11 @@ fn preresolve_step(
                 }
                 _ => picks.slots.extend_keys_into(&mut slots),
             }
+            let world_gate = crate::perf_flags::preresolve_world_gate();
+            let keeps_written = world_gate && crate::perf_flags::preresolve_keeps_written();
+            if keeps_written {
+                picks.gathered_written(&written_slots);
+            }
             if retry_deferred {
                 slots.extend(picks.deferred.drain(..));
                 picks.deferred_seq = seq;
@@ -8464,7 +8504,8 @@ fn preresolve_step(
                 if host.buffer_slot_held(index) {
                     return false;
                 }
-                let was_written = written_slots.binary_search(&index).is_ok();
+                let written = if keeps_written { &picks.work_written } else { &written_slots };
+                let was_written = written.binary_search(&index).is_ok();
                 let handle = (index < count).then(|| start + u64::from(index) * step);
                 !picks.defer_taken(
                     index,
@@ -8486,7 +8527,7 @@ fn preresolve_step(
                 picks.slots.reserve(slots.len().saturating_sub(picks.slots.len()));
                 picks.by_watch.reserve(slots.len().saturating_sub(picks.by_watch.len()));
             }
-            if crate::perf_flags::preresolve_world_gate() {
+            if world_gate && !keeps_written {
                 picks.work_written = written_slots;
             }
             picks.work_queue = slots;
@@ -10816,6 +10857,8 @@ struct CarryPrefix {
     entries: usize,
     byte_slots: usize,
     owed: u64,
+    /// The [`Lasts`] of its entries whose work is done ([`Built::has_lasts`]).
+    has_lasts: u8,
 }
 
 /// The caller has matched the layout, list lifetime, staged-slot generation, and heap extent.
@@ -10843,6 +10886,8 @@ fn identical_carry_prefix(built: &Built, record_at: impl Fn(u32) -> [u64; 4]) ->
         prefix.byte_slots += usize::from(was_bytes);
         if entry & OWED != 0 {
             prefix.owed |= 1 << k;
+        } else {
+            prefix.has_lasts |= Lasts::of(entry).mark();
         }
     }
     prefix
@@ -12730,7 +12775,8 @@ impl State {
                     .or_else(|| crate::bvh::structure_view(view))
             })
             .unwrap_or(0);
-        if address == 0 {
+        let no_rays = |v: &crate::descriptor::View| crate::bvh::unserved_structure(v, xiaohu_shader::emit::hw_rt());
+        if address == 0 && !view.as_ref().is_some_and(no_rays) {
             once!(slot, dword, view = ?view, "buffer view address: a shader takes it of a view that is not there, it reads 0");
         }
         if kind == USER_VIEW_ADDRESS {
@@ -13833,7 +13879,11 @@ impl State {
         if !bind_fast || crate::cardzones::is_on() {
             self.mark_draw_zone(list, p, compute);
         }
-        let active_pso = if compute && crate::perf_flags::compute_spec_active() {
+        // A closer test of the title's mesh groups, with everything bound as for its own.
+        let closer = if compute && crate::tight_cull::now() { crate::tight_cull::pipeline(p) } else { None };
+        let active_pso = if let Some(pso) = closer {
+            pso
+        } else if compute && crate::perf_flags::compute_spec_active() {
             p.compute_spec
                 .as_ref()
                 .and_then(|spec| {
@@ -16021,12 +16071,16 @@ impl State {
         };
         let workers = if opt_parallel {
             let logical = xiaohu_core::sim_pc::logical_processors(8);
-            heap_pass_workers_with_min(
+            let workers = heap_pass_workers_with_min(
                 parallel_len,
                 logical,
                 xiaohu_core::threads::hybrid_fast_cores(),
                 min_par_slots,
-            )
+            );
+            // The other ones are started for this pass, at the priority of the
+            // frame's threads, which hold the processors of a PC with few cores.
+            let few = xiaohu_core::few_cores::few(xiaohu_core::few_cores::Group::Bursts);
+            xiaohu_core::few_cores::heap_pass(few, workers)
         } else {
             1
         };
@@ -16870,9 +16924,9 @@ impl State {
                     });
                 }
             }
-            // SAFETY: an open list with everything set.
-            None => crate::bind_watch::time(crate::bind_watch::Call::Dispatch, || unsafe {
-                list.list.Dispatch(x, y, z);
+            // (As an indirect one where `XIAOHU_DISPATCH_OVERLAP` asks, on an Intel card.)
+            None => crate::bind_watch::time(crate::bind_watch::Call::Dispatch, || {
+                crate::overlap::dispatch(list, [x, y, z]);
             }),
         }
         order_compute_output(list, p);
@@ -17455,7 +17509,8 @@ impl State {
         // that read is not what the image is in when the list runs. (Nor
         // the common one it is made in: lists before this one that are not
         // sent yet have taken it out of that.)
-        let layout = list.layout_now(&copy).filter(|l| {
+        let now = list.layout_now(&copy);
+        let layout = now.filter(|l| {
             matches!(
                 *l,
                 LAYOUT_GENERIC_READ
@@ -17465,7 +17520,12 @@ impl State {
             )
         });
         let Some(layout) = layout else {
-            once!("calmer reflections: the layout of the title's last image is not known; its resolve reads ours");
+            once!(
+                layout = ?now,
+                ?target,
+                frame = crate::frame::current(),
+                "calmer reflections: the layout of the title's last image is not known; its resolve reads ours"
+            );
             return false;
         };
         let heap_key = self.heaps[0];
@@ -20242,6 +20302,7 @@ impl State {
                     inline_owing && !rebuild_mode.is_verify(),
                 );
             }
+            built.has_lasts |= prefix.has_lasts;
             if prefix.owed != 0 {
                 built.owing0 = prefix.owed;
                 built.owed = prefix.owed.count_ones();
@@ -22500,6 +22561,55 @@ impl State {
         crate::vis_audit::begins(list, crate::vis_audit::Program::of(&p), records, area)
     }
 
+    /// Right before an indirect call of `max` records is recorded into `list`,
+    /// with everything set: whether `crate::unseen` looks at it or leaves it to
+    /// the last look (`crate::unseen::ends` behind it). Only a mesh draw of one
+    /// record with no count of the title's (`counted`), outside its queries.
+    #[inline(always)]
+    fn unseen_begins(&self, list: &HostList, p: &HostPipeline, (kind, max): (u32, u32), counted: bool) -> crate::unseen::Draw {
+        if !crate::unseen::now() || kind != 10 || max != 1 || counted || list.is_compute() || list.queries().open() {
+            return crate::unseen::Draw::AsMade;
+        }
+        let geometry = crate::unseen::geometry(p, |slot| match self.graphics.get(usize::from(slot)) {
+            Some(&Root::View(address, _)) => Some(address),
+            _ => None,
+        });
+        let viewport = self.viewports.first().map_or([0; 2], |v| {
+            [(v.TopLeftX, v.TopLeftY), (v.Width, v.Height)].map(|(a, b)| (u64::from(a.to_bits()) << 32) | u64::from(b.to_bits()))
+        });
+        crate::unseen::begins(list, p, self.pipeline as u64, geometry, viewport)
+    }
+
+    /// Right before a dispatch of `p` with everything set: if it is one of the
+    /// title's culls whose closer form is on trial (`crate::tight_trial`), that has
+    /// noted the title's counts, and `Trial::after` belongs behind the call.
+    fn trial_begins(&mut self, list: &HostList, p: &HostPipeline) -> Option<crate::tight_trial::Trial> {
+        if !crate::tight_trial::now() || self.host_pipeline != p.pso.as_raw() as usize {
+            return None;
+        }
+        let (param, _) = p.stages.first()?.user_data.filter(|&(_, dwords)| dwords >= crate::tight_cull::OURS)?;
+        let heap_key = *self
+            .heaps
+            .iter()
+            .find(|&&h| h != 0 && !crate::descriptor::heap(h as This).samplers())?;
+        let heap = crate::descriptor::heap(heap_key as This).host()?;
+        let trial = crate::tight_trial::asks(list, p, crate::tight_cull::wanted)?;
+        let slot = self.single(heap_key, heap)?;
+        // The format of the title's list, as its view was made (`buffer_uav` keeps a typed
+        // view's); 0: none, or no typed view.
+        let format = match self.compute.first() {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + 32 * trial.list_entry())
+                .and_then(|view| crate::descriptor::host::buffer_view_key_fields(&view))
+                .filter(|&(unordered, raw, _, stride, _)| unordered && !raw && stride == 0)
+                .map_or(0, |(_, _, format, _, _)| format),
+            _ => 0,
+        };
+        let begun = trial.before(list, heap.cpu(slot), (param, slot), &p.pso, format);
+        // The first dwords of its user data are ours now.
+        self.sent.forget(true, param);
+        begun.then_some(trial)
+    }
+
     /// A title draw on `list`, recorded on the host if `ran`: the title's
     /// occlusion queries open there note it (`crate::query::drawn`), with
     /// the host pipeline's depth, stencil and blend state and the targets
@@ -23177,6 +23287,7 @@ impl State {
                         && max > 0
                         && !crate::cardzones::is_on()
                         && !crate::vis_audit::now()
+                        && !crate::unseen::now()
                         && !crate::host::dred_on()
                         && !indirect_refresh_guard()
                         && !(crate::indirect_gate::on() && crate::indirect_gate::mesh_on())
@@ -23400,6 +23511,7 @@ impl State {
                     && !list.queries().open()
                     && !crate::cardzones::is_on()
                     && !crate::vis_audit::now()
+                    && !crate::unseen::now()
                     && !crate::host::dred_on()
                     && !indirect_refresh_guard()
                     && self.host_pipeline == p.pso.as_raw() as usize
@@ -23450,6 +23562,7 @@ impl State {
                     false
                 };
                 if !deferred_mesh {
+                    let trial = if kind == DISPATCH && counter_slot.is_none() { self.trial_begins(list, p) } else { None };
                     let args_arc = args_slot.as_arc(&self.indirect_ranges);
                     let bounded_ref: &ID3D12Resource = owned_bounded.as_ref().unwrap_or(&args_arc.buffer);
                     let counter_buf = counter_slot.as_ref().map(|(s, _, _)| &s.as_arc(&self.indirect_ranges).buffer);
@@ -23462,6 +23575,10 @@ impl State {
                         crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
                     }
                     let audited = if kind == DISPATCH { None } else { self.audit_begins(list, Some(max)) };
+                    let unseen = self.unseen_begins(list, p, (kind, max), counter_slot.is_some());
+                    let look = crate::tight_cull::look_begins(list, (kind, max), counter_slot.is_some());
+                    let (counter_buf, counter_offset) =
+                        unseen.count().map_or((counter_buf, counter_offset), |(buffer, at)| (Some(buffer), at));
                     unsafe {
                         if let Some((base, plan, signature)) = &parts {
                             crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
@@ -23479,6 +23596,18 @@ impl State {
                             })
                         }
                     };
+                    if let Some(trial) = trial {
+                        // SAFETY: the same call with the same list, arguments and signature.
+                        trial.after(list, &p.pso, || unsafe {
+                            if let Some((base, plan, signature)) = &parts {
+                                crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
+                            } else {
+                                list.list.ExecuteIndirect(sig_ref, max, bounded_ref, at, None::<&ID3D12Resource>, 0);
+                            }
+                        });
+                    }
+                    crate::tight_cull::look_ends(list, look, (&args_arc.buffer, offset));
+                    crate::unseen::ends(list, unseen);
                     crate::vis_audit::ends(list, audited);
                 }
                 if let Some(t0) = first_mesh_t0 {
@@ -23713,6 +23842,7 @@ impl State {
             // SAFETY: an open list with everything set; the scratch buffer and
             // host copies are kept alive by the list, and the signature is cached.
             let first_mesh_t0 = first_mesh_draw.then(std::time::Instant::now);
+            let trial = if kind == DISPATCH && counter.is_none() { self.trial_begins(list, p) } else { None };
             crate::barriers::drop_covered::work(list);
             if kind == DISPATCH {
                 crate::barriers::dirty_stages::mark_compute(list);
@@ -23720,23 +23850,34 @@ impl State {
                 crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
             }
             let audited = if kind == DISPATCH { None } else { self.audit_begins(list, Some(max)) };
+            let unseen = self.unseen_begins(list, p, (kind, max), counter.is_some());
+            let look = crate::tight_cull::look_begins(list, (kind, max), counter.is_some());
+            let (counter_buf, counter_offset) = unseen.count().map_or_else(
+                || (counter.as_ref().map(|(s, _, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at, _)| s.offset(*at))),
+                |(buffer, at)| (Some(buffer), at),
+            );
             unsafe {
                 if let Some((base, plan, signature)) = &parts {
                     crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
                     self.sent.forget(true, base.0);
                 } else {
                     crate::bind_watch::time(crate::bind_watch::Call::Indirect, || {
-                        list.list.ExecuteIndirect(
-                            sig_ref,
-                            max,
-                            bounded_ref,
-                            at,
-                            counter.as_ref().map(|(s, _, _)| &s.buffer),
-                            counter.as_ref().map_or(0, |(s, at, _)| s.offset(*at)),
-                        )
+                        list.list.ExecuteIndirect(sig_ref, max, bounded_ref, at, counter_buf, counter_offset)
                     })
                 }
             };
+            if let Some(trial) = trial {
+                // SAFETY: the same call with the same list, arguments and signature.
+                trial.after(list, &p.pso, || unsafe {
+                    if let Some((base, plan, signature)) = &parts {
+                        crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
+                    } else {
+                        list.list.ExecuteIndirect(sig_ref, max, bounded_ref, at, None::<&ID3D12Resource>, 0);
+                    }
+                });
+            }
+            crate::tight_cull::look_ends(list, look, (&args.buffer, offset));
+            crate::unseen::ends(list, unseen);
             crate::vis_audit::ends(list, audited);
             if let Some(t0) = first_mesh_t0 {
                 crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
@@ -24470,6 +24611,9 @@ fn sanitize_mesh_indirect(
     };
     let constants = [stride / 4, max, args_word_offset, has_count, count_word_offset];
     list.leave_mesh();
+    // Barriers the layer holds back go first: the records and the count are
+    // read here (as in `crate::indirect`'s clamps).
+    crate::barriers::flush(list);
     crate::barriers::drop_covered::work(list);
     crate::barriers::dirty_stages::mark_compute(list);
     // SAFETY: an open direct command list; our cached compute root signature
@@ -25480,12 +25624,7 @@ impl Built {
 
     #[inline]
     fn note_resolved_lasts(&mut self, lasts: Lasts) {
-        match lasts {
-            Lasts::Counts => self.has_lasts |= HAS_COUNTS,
-            Lasts::Opening => self.has_lasts |= HAS_OPENING,
-            Lasts::Placed => self.has_lasts |= HAS_PLACED,
-            Lasts::List => {}
-        }
+        self.has_lasts |= lasts.mark();
     }
 
     #[inline]
@@ -27608,6 +27747,22 @@ mod tests {
         assert_eq!(prefix(&built), (0, 0, 0));
         built.entries[0] = 1;
         assert_eq!(prefix(&built), (0, 0, 0)); // two entries name slot 1
+        // How long the work done for the carried entries stands goes along;
+        // of an owed entry, and of one behind the prefix, nothing does.
+        built.count = 4;
+        built.entries = [Lasts::Counts, Lasts::Placed, Lasts::Opening, Lasts::Opening]
+            .into_iter()
+            .zip(0u32..)
+            .map(|(lasts, k)| k | (lasts as u32) << LASTS_SHIFT)
+            .collect();
+        built.entries[2] |= OWED;
+        built.records = (0..4).map(|k| Some([k; 4])).collect();
+        built.words = vec![0; 4];
+        built.at = vec![1, 2, 3, 4];
+        built.records[3] = None;
+        let carried = identical_carry_prefix(&built, |k| [u64::from(k); 4]);
+        assert_eq!((carried.entries, carried.owed), (3, 4));
+        assert_eq!(carried.has_lasts, HAS_COUNTS | HAS_PLACED);
     }
 
     #[test]
@@ -28179,6 +28334,11 @@ mod tests {
         assert_eq!(heap_pass_workers(40_000, 16, None), 6);
         assert_eq!(heap_pass_workers(40_000, 24, Some(6)), 5);
         assert_eq!(heap_pass_workers(40_000, 24, Some(1)), 1);
+        // `XIAOHU_FEW_CORES_BURSTS` (`few`: the processors, where they are few).
+        let with = |few, logical| xiaohu_core::few_cores::heap_pass(few, heap_pass_workers(40_000, logical, None));
+        assert_eq!([with(None, 16), with(None, 12), with(None, 6)], [6, 6, 3], "off");
+        assert_eq!([with(Some(12), 12), with(Some(8), 8), with(Some(6), 6)], [3, 2, 2]);
+        assert_eq!(xiaohu_core::few_cores::heap_pass(Some(6), heap_pass_workers(100, 6, None)), 1);
     }
 
     #[test]
@@ -28584,6 +28744,72 @@ mod tests {
         // Worker cannot pop any further chunk until another loading gap re-arms it.
         picks.work_queue = vec![999];
         assert!(picks.pop_preresolve_chunk(32).is_none());
+    }
+
+    /// A slot the title wrote during a loading gap, over memory the card owns by
+    /// now, which the worker leaves to the pass: it stays a written one until the
+    /// pass has looked at it, over later gathers of the worker and at a queue's
+    /// end. Taken for untouched it would be left null.
+    #[test]
+    fn a_written_slot_the_worker_leaves_for_later_stays_written() {
+        if !crate::perf_flags::preresolve_keeps_written() {
+            return;
+        }
+        let copy = std::sync::Arc::new(9u64);
+        let picked = |s: u64| {
+            Some(Picked {
+                window: false,
+                copy: Some((copy.clone(), s * 16, s * 16 + 16)),
+                watch: (s * 16, s * 16 + 16),
+                entry: None,
+            })
+        };
+        // The card owns all of it, and nothing is registered there.
+        let left_out = |picks: &mut Picks<u64>, slot: u32, written: bool| {
+            picks.defer_taken(slot, written, |_, _| true, |_, _| false, || false)
+        };
+        let mut picks = Picks::<u64>::with_dense(true);
+        for slot in [7u32, 8, 9] {
+            picks.update(slot, picked(u64::from(slot)));
+        }
+        picks.rearm_preresolve();
+
+        // The first gather: 7 and 8 written. 8 is made, 7 left for later, and
+        // the queue is empty.
+        picks.gathered_written(&[7, 8]);
+        picks.work_queue = vec![7, 8];
+        let (generation, chunk) = picks.pop_preresolve_chunk(256).unwrap();
+        assert_eq!(chunk, [7, 8]);
+        assert!(picks.apply_preresolve_chunk(generation, vec![(8, picked(8))], &[], vec![7]));
+        assert_eq!(picks.work_written, [7, 8]);
+
+        // The second gather, for another write: 7 is a written slot still, 8 has
+        // been looked at since its write.
+        picks.gathered_written(&[9]);
+        assert_eq!(picks.work_written, [7, 9]);
+        let written = picks.work_written.binary_search(&7).is_ok();
+        assert!(!left_out(&mut picks, 7, written));
+        picks.work_queue = vec![7, 9];
+        picks.deferred.clear();
+        let (generation, _) = picks.pop_preresolve_chunk(256).unwrap();
+        assert!(picks.apply_preresolve_chunk(generation, vec![(9, picked(9))], &[], vec![7]));
+
+        // The pass takes the slot over with its write.
+        let (mut slots, mut written) = (Vec::new(), Vec::new());
+        assert_eq!(picks.drain_preresolve_pending_with_written(&mut slots, Some(&mut written)), (0, 1));
+        assert_eq!(slots, [7]);
+        assert!(written.binary_search(&7).is_ok());
+        assert!(!left_out(&mut picks, 7, true));
+        // The control: a slot nobody wrote is left out.
+        assert!(left_out(&mut picks, 7, false));
+
+        // All of a gather made and nothing left: no write is kept.
+        picks.rearm_preresolve();
+        picks.gathered_written(&[8]);
+        picks.work_queue = vec![8];
+        let (generation, _) = picks.pop_preresolve_chunk(256).unwrap();
+        assert!(picks.apply_preresolve_chunk(generation, vec![(8, picked(8))], &[], Vec::new()));
+        assert!(picks.work_written.is_empty());
     }
 
     #[test]
