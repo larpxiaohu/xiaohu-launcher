@@ -60,21 +60,30 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     write_if_changed(&path, &prepared.bytes)?;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
-    // and no imports, so loading it runs no title code.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if module.is_null() {
-        bail!(
-            "LoadLibraryExW({}) failed: {}{}",
+    let mapped = when_free(RENAME_WAITS_MS, || {
+        // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
+        // and no imports, so loading it runs no title code.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if module.is_null() {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(module)
+        }
+    });
+    let module = match mapped {
+        Ok(module) => module,
+        Err(error) => bail!(
+            "LoadLibraryExW({}) failed: {}{}{}",
             path.display(),
-            std::io::Error::last_os_error(),
+            error,
             if prepared.info.has_relocations {
                 ""
             } else {
                 " (image has no relocations; its preferred base may be taken)"
-            }
-        );
-    }
+            },
+            refusal_advice(&error, &path)
+        ),
+    };
     let loaded = LoadedImage {
         module,
         path,
@@ -311,6 +320,48 @@ const RENAME_WAITS_MS: &[u64] = &[10, 20, 40, 80, 160, 320, 640, 1280];
 /// then is mostly a running game that has it mapped, which no wait ends.
 const RENAME_WAITS_OVER_A_FILE: usize = 3;
 
+/// Access denied, sharing violation, lock violation: what a program that has
+/// the file open, most often a virus scanner, answers with.
+fn held(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// `work`, done again after each of `waits_ms` while another program has the
+/// file open.
+fn when_free<T>(
+    waits_ms: &[u64],
+    mut work: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let mut waits = waits_ms.iter();
+    loop {
+        let error = match work() {
+            Ok(done) => return Ok(done),
+            Err(error) => error,
+        };
+        let Some(&ms) = waits.next().filter(|_| held(&error)) else {
+            return Err(error);
+        };
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
+/// What the player can do where Windows refuses the prepared copy at `path`
+/// with `error`, in the player's language; nothing for any other error.
+fn refusal_advice(error: &std::io::Error, path: &Path) -> String {
+    let key = match error.raw_os_error() {
+        Some(5 | 32 | 33) => "start.image_held",
+        // Not found though just written (the copy imports nothing, so no other
+        // file is meant), infected, removed as infected.
+        Some(2 | 126 | 225 | 226) => "start.image_taken",
+        // Blocked by a group policy, by a code integrity policy, or by what
+        // Smart App Control thinks of the file.
+        Some(1260 | 4551 | 4556..=4559 | 4580..=4582) => "start.image_blocked",
+        _ => return String::new(),
+    };
+    let dir = path.parent().unwrap_or(path);
+    format!(". {}", xiaohu_core::i18n::format(key, &[&dir.display()]))
+}
+
 /// [`publish`] with the rename given, tried again while another program has
 /// the file open.
 fn publish_with(
@@ -321,23 +372,31 @@ fn publish_with(
     remove_left_staging(path);
     let seq = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
     let tmp = staging_path(path, std::process::id(), seq);
+    // Found infected while it is written: the advice of a refused load. Any
+    // other error (a full drive, no permission) says itself what is wrong.
+    let infected = |error: &std::io::Error| match error.raw_os_error() {
+        Some(225 | 226) => refusal_advice(error, path),
+        _ => String::new(),
+    };
     let written = std::fs::write(&tmp, bytes)
-        .with_context(|| format!("writing {}", tmp.display()))
+        .map_err(|error| {
+            let why = infected(&error);
+            anyhow::Error::new(error).context(format!("writing {}{why}", tmp.display()))
+        })
         .and_then(|()| {
             let most = if path.exists() { RENAME_WAITS_OVER_A_FILE } else { RENAME_WAITS_MS.len() };
-            let mut waits = RENAME_WAITS_MS[..most].iter();
-            loop {
-                let Err(error) = rename(&tmp, path) else { return Ok(()) };
-                // Access denied, sharing violation, lock violation.
-                let held = matches!(error.raw_os_error(), Some(5 | 32 | 33));
-                let Some(&ms) = waits.next().filter(|_| held) else {
-                    return Err(error).with_context(|| {
-                        let why = if held { " (another program, most often a virus scanner, has the file open: start again)" } else { "" };
-                        format!("renaming to {}{why}", path.display())
-                    });
+            when_free(&RENAME_WAITS_MS[..most], || rename(&tmp, path)).map_err(|error| {
+                let why = if held(&error) {
+                    " (another program, most often a virus scanner, has the file open: start again)"
+                        .to_owned()
+                } else if error.raw_os_error() == Some(2) && dir_is_there(path) && !tmp.exists() {
+                    // The new file went away before it had its name.
+                    refusal_advice(&error, path)
+                } else {
+                    infected(&error)
                 };
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-            }
+                anyhow::Error::new(error).context(format!("renaming to {}{why}", path.display()))
+            })
         });
     let Err(error) = written else {
         return Ok(());
@@ -347,6 +406,10 @@ fn publish_with(
         return Ok(());
     }
     Err(error)
+}
+
+fn dir_is_there(path: &Path) -> bool {
+    path.parent().is_some_and(Path::is_dir)
 }
 
 /// Removes staging files of `path` which an earlier start could not (the
@@ -1095,7 +1158,8 @@ mod tests {
 
     use super::{
         RENAME_WAITS_OVER_A_FILE, canonical_title_dir, normalize_title_dll_name, publish, publish_with,
-        remove_left_staging, staging_path, title_dll_file, write_if_changed,
+        refusal_advice, remove_left_staging, staging_path, title_dll_file, when_free,
+        write_if_changed,
     };
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -1228,6 +1292,72 @@ mod tests {
         assert!(error.to_string().contains("virus scanner"), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), pattern(5, 64));
         assert!(tmp_siblings(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_copy_held_by_a_scanner_is_tried_again_and_only_then() {
+        for (code, want) in [(5, 3), (32, 3), (33, 3), (126, 1), (225, 1), (4551, 1)] {
+            let mut tries = 0;
+            let got = when_free(&[0, 0], || {
+                tries += 1;
+                Err::<(), _>(std::io::Error::from_raw_os_error(code))
+            });
+            assert_eq!(got.unwrap_err().raw_os_error(), Some(code));
+            assert_eq!(tries, want, "error {code}");
+        }
+        let mut tries = 0;
+        let got = when_free(&[0, 0], || {
+            tries += 1;
+            if tries < 3 {
+                Err(std::io::Error::from_raw_os_error(32))
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(got.unwrap(), 3);
+    }
+
+    #[test]
+    fn a_refused_copy_says_what_to_do_and_names_its_folder_alone() {
+        let path = Path::new(r"C:\cache\images").join("image.dll");
+        let advice = |code| refusal_advice(&std::io::Error::from_raw_os_error(code), &path);
+        for code in [5, 32, 33] {
+            let text = advice(code);
+            assert!(text.contains("Wait a minute"), "{code}: {text}");
+        }
+        for code in [2, 126, 225, 226] {
+            let text = advice(code);
+            assert!(text.contains("quarantined"), "{code}: {text}");
+        }
+        for code in [5, 126] {
+            let text = advice(code);
+            assert!(text.contains(r"this one folder: C:\cache\images"), "{text}");
+        }
+        for code in [1260, 4551, 4556] {
+            let text = advice(code);
+            assert!(text.contains("Smart App Control"), "{code}: {text}");
+        }
+        // Out of memory, drive full: the error itself says it.
+        for code in [8, 112] {
+            assert_eq!(advice(code), "");
+        }
+    }
+
+    #[test]
+    fn a_file_taken_away_before_it_has_its_name_is_explained() {
+        let dir = tmp_dir("taken");
+        let path = dir.join("image.dll");
+        let not_found = || Err(std::io::Error::from_raw_os_error(2));
+        let error = publish_with(&path, &pattern(1, 64), |from, _| {
+            std::fs::remove_file(from).unwrap();
+            not_found()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("quarantined"), "{error}");
+        // The file is still there: no scanner took it.
+        let error = publish_with(&path, &pattern(1, 64), |_, _| not_found()).unwrap_err();
+        assert!(!error.to_string().contains("quarantined"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

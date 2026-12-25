@@ -24,3 +24,5 @@ pub const FAST_DETAIL: bool = false;
 pub const ROAD_AHEAD: bool = false;
 /// "Console pace for hidden work" (`XIAOHU_CONSOLE_PACE`, `crate::console_pace`).
 pub const CONSOLE_PACE: bool = false;
+/// "Quicker controls (experimental)" (`XIAOHU_BRAIN`, `xiaohu_gpu::brain`).
+pub const ADAPTIVE_FRAME: bool = false;

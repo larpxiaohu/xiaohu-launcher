@@ -164,9 +164,9 @@ offline, and if something breaks, switch mods off first and try again.
 - **Logs:** Written per run to `%LOCALAPPDATA%\victory\logs\victory-nvidia-<date>-<time>-<pid>.log`
   (falling back automatically to `%TEMP%\victory-logs` if Controlled Folder
   Access blocks `%LOCALAPPDATA%`). You can also bundle logs via
-  `victory.exe zip-logs` or `REPORT.cmd` (common Windows and Linux profile
-  paths in text are masked; review file names and contents for personal
-  information before sharing).
+  `victory.exe zip-logs` or `REPORT.cmd` (your name, your
+  PC's name, e-mail addresses, serial numbers and what lies below your user
+  folder are taken out; look through it before sharing all the same).
 
 ---
 

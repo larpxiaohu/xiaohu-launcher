@@ -1700,9 +1700,9 @@ extern "system" fn present<const MODS: bool>(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
-    // Diagnostics: the pass recorder's frame, triggers and saves.
-    #[cfg(feature = "diagnostics")]
+    // The switches to change at this frame (`XIAOHU_AT`).
     crate::frameplan::presented(frame);
+    // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
     crate::loadwatch::presented(frame);

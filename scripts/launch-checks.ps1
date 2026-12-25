@@ -121,21 +121,192 @@ function Resolve-XiaohuExe([string]$Repo, [string]$Build = 'release') {
     return ''
 }
 
+# ---- What a start that fails says -------------------------------------------------------------------------------
+
+# launcher.start.* of locales\en.json, for a folder where no language file can be read.
+$StartEnglish = @{
+    card_refused = 'The graphics card or its driver could not be used. Install the newest graphics driver, restart the PC and try again. On a laptop, choose the strong graphics card for this program (Windows Settings, System, Display, Graphics).'
+    d3d12_missing = 'The file D3D12Core.dll beside the game program is missing or cannot be used. Open This PC in the launcher and click Get D3D12 (about 25 MB, once), or start Get-D3D12.cmd in this folder. Then try again.'
+    exe_missing = 'The game program (victory.exe) is missing. Most often a virus scanner has put it away: look in its list of quarantined files (Windows Security, Protection history), restore the file and allow this folder. Or the zip was not unpacked whole: unpack it again (Extract All).'
+    exe_missing_short = 'Game program missing'
+    folder_readonly = 'Xiaohu may not write into this folder: {0}. Close it, move the whole Xiaohu folder to a place of your own, for example C:\Games\Xiaohu (not Program Files), and start it there.'
+    game_cloud = '{0} is a cloud file (OneDrive or similar) and is not wholly on this PC. If the start stops here, right-click the game folder and choose Always keep on this device, or copy the folder to a place outside the cloud storage.'
+    game_short = '{0} is only {1} in size (about 115 MB is right): the copy was cut off. Copy the game folder again, wait until the copy has finished, then start again.'
+    no_avx2 = 'This version needs a processor with AVX2 (Intel Core from 2013 on, or AMD Ryzen). The processor of this PC cannot run it.'
+    old_runtime = 'Microsoft''s Visual C++ files on this PC are old ({0} is missing). The game can start, but DLSS and frame generation may be missing. Install the new files from {1}.'
+    prepare_stopped = 'The shaders were not prepared: {0}'
+    runtime_broken = 'Windows could not load a file the game program needs (code {0}). Install Microsoft''s Visual C++ files from {1}, then start again. If that does not help, unpack the whole zip again.'
+}
+$script:StartTexts = @{}
+
+# One of these texts in the player's language (XIAOHU_LANGUAGE in victory-settings.txt or the environment, else the one of
+# Windows), {0} and {1} filled from $With. Never throws. $Language: tests only.
+function Get-StartText([string]$Key, [object[]]$With = @(), [string]$Language = '') {
+    $text = ''
+    try {
+        $root = Split-Path $PSScriptRoot -Parent
+        if (-not $Language) { $Language = Get-NamedLine 'LANGUAGE' (Read-VictorySettingsMap (Join-Path $root 'victory-settings.txt')) }
+        $tag = "$Language".Trim() -replace '_', '-'
+        if ($tag -in '', 'auto', 'system', 'default') { $tag = [Globalization.CultureInfo]::CurrentUICulture.Name }
+        $tags = if ($tag -match '^zh-(tw|hk|mo|hant)') { 'zh-TW' } elseif ($tag -match '^zh') { 'zh-CN' } elseif ($tag -match '^pt') { 'pt-BR' } else { $tag, ($tag -split '-')[0] }
+        foreach ($t in $tags) {
+            if ($t -notmatch '^[A-Za-z-]+$') { continue }
+            if (-not $script:StartTexts.ContainsKey($t)) {
+                $file = Join-Path $root "locales\$t.json"
+                $script:StartTexts[$t] = if ([IO.File]::Exists($file)) { ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json).messages } else { $null }
+            }
+            if ($script:StartTexts[$t]) { $text = [string]$script:StartTexts[$t]."launcher.start.$Key"; break }
+        }
+    } catch { }
+    if (-not $text) { $text = [string]$StartEnglish[$Key] }
+    for ($i = 0; $i -lt $With.Count; $i++) { $text = $text.Replace("{$i}", "$($With[$i])") }
+    return $text
+}
+
+# Whether this folder is an unpacked release (its victory.exe came along) and no source tree that builds one.
+function Test-ReleaseFolder([string]$Repo) {
+    return [bool]($Repo -and (Test-Path -LiteralPath (Join-Path $Repo 'RELEASE\MANIFEST.txt') -PathType Leaf))
+}
+
+$VcRedistUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+
+# Those of $Names that Windows would not find for a program in $ExeDir. $System32: tests only.
+function Get-MissingDllNames([string[]]$Names, [string]$ExeDir, [string]$System32 = '') {
+    if (-not $System32 -and -not [Environment]::Is64BitProcess) { return @() }
+    $dirs = @($ExeDir)
+    if ($System32) { $dirs += $System32 } else { $dirs += @([Environment]::SystemDirectory) + @("$env:PATH" -split ';') }
+    return @(foreach ($n in $Names) {
+            $hit = $false
+            foreach ($d in $dirs) { if ("$d".Trim()) { try { if ([IO.File]::Exists([IO.Path]::Combine("$d".Trim().Trim('"'), $n))) { $hit = $true; break } } catch { } } }
+            if (-not $hit) { $n }
+        })
+}
+
 # Microsoft's Visual C++ runtime files victory.exe needs and does not find ('' when all are there). Without them Windows
 # ends it at once with code -1073741515 and no word about why in this window. $System32: tests only.
 function Get-MissingRuntimeLine([string]$ExeDir, [string]$System32 = '') {
     try {
-        if (-not $System32 -and -not [Environment]::Is64BitProcess) { return '' }
-        $dirs = @($ExeDir)
-        if ($System32) { $dirs += $System32 } else { $dirs += @([Environment]::SystemDirectory) + @("$env:PATH" -split ';') }
-        $missing = @(foreach ($n in 'VCRUNTIME140.dll', 'MSVCP140.dll') {
-                $hit = $false
-                foreach ($d in $dirs) { if ("$d".Trim()) { try { if ([IO.File]::Exists([IO.Path]::Combine("$d".Trim().Trim('"'), $n))) { $hit = $true; break } } catch { } } }
-                if (-not $hit) { $n }
-            })
-        if ($missing.Count) { return "Microsoft's Visual C++ files are missing on this PC ($($missing -join ', ')): the game cannot start without them. Install them from https://aka.ms/vs/17/release/vc_redist.x64.exe, then start again." }
+        $missing = @(Get-MissingDllNames @('VCRUNTIME140.dll', 'MSVCP140.dll') $ExeDir $System32)
+        if ($missing.Count) { return "Microsoft's Visual C++ files are missing on this PC ($($missing -join ', ')): the game cannot start without them. Install them from $VcRedistUrl, then start again." }
     } catch { }
     return ''
+}
+
+# The Visual C++ files of 2015-2017 are there, without VCRUNTIME140_1.dll. victory.exe does not ask for that one and starts;
+# NVIDIA's Streamline files (sl.*.dll) do, and are left out without a word. A line to show, never a reason to stop.
+function Get-OldRuntimeLine([string]$ExeDir, [string]$System32 = '') {
+    try {
+        if (@(Get-MissingDllNames @('VCRUNTIME140.dll', 'MSVCP140.dll') $ExeDir $System32).Count) { return '' }
+        $old = @(Get-MissingDllNames @('VCRUNTIME140_1.dll') $ExeDir $System32)
+        if ($old.Count) { return (Get-StartText 'old_runtime' @($old[0], $VcRedistUrl)) }
+    } catch { }
+    return ''
+}
+
+# Whether Windows lets nobody but an administrator write in $Dir (or, before it is made, in the folder it will lie in). Only
+# a refusal counts: a drive that is full or gone is another matter.
+function Test-FolderRefused([string]$Dir) {
+    try {
+        $d = $Dir
+        while ($d -and -not [IO.Directory]::Exists($d)) { $d = [IO.Path]::GetDirectoryName($d) }
+        if (-not $d) { return $false }
+        $probe = [IO.Path]::Combine($d, "xiaohu-write-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8)).tmp")
+        (New-Object IO.FileStream($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None, 16, [IO.FileOptions]::DeleteOnClose)).Dispose()
+    } catch {
+        # -2147024877: the drive is write-protected.
+        for ($e = $_.Exception; $e; $e = $e.InnerException) { if ($e -is [UnauthorizedAccessException] -or $e.HResult -eq -2147024877) { return $true } }
+    }
+    return $false
+}
+
+# What to say where files for this copy of Xiaohu cannot be put into $Dir: its folder has to go elsewhere. '' where they
+# can, and for a folder outside of it, which moving would not help.
+function Get-FolderRefusedText([string]$Dir, [string]$Repo = (Split-Path $PSScriptRoot -Parent)) {
+    $top = $Repo.TrimEnd('\')
+    $link = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory-run\' } else { '' }
+    if ($link -and $Dir.StartsWith($link, [StringComparison]::OrdinalIgnoreCase)) { $Dir = Join-Path $top $Dir.Substring($link.Length) }
+    if (-not "$($Dir.TrimEnd('\'))\".StartsWith("$top\", [StringComparison]::OrdinalIgnoreCase)) { return '' }
+    if (Test-FolderRefused $Dir) { return (Get-StartText 'folder_readonly' @($top)) }
+    return ''
+}
+
+# What is wrong with the game's program in $Dir, by its size and its marks alone: @{ Stop; Text }, Text '' for nothing. A
+# file in cloud storage is only named: Windows fetches it when it is read, and that start may go on as it did.
+function Get-GameFileNote([string]$Dir) {
+    $h = Get-GameExeHealth $Dir
+    switch ($h.State) {
+        'incomplete' { return @{ Stop = $true; Text = (Get-StartText 'game_short' @($h.Path, (Format-ShortBytes $h.Bytes))) } }
+        'cloud' { return @{ Stop = $false; Text = (Get-StartText 'game_cloud' @($h.Path)) } }
+    }
+    return @{ Stop = $false; Text = '' }
+}
+
+# The error a run of victory.exe ended with and its causes, from the lines it wrote; else its refusal of the card, which
+# stands in the log as an ERROR or bare. The many "host device:" lines of a card that works are INFO and WARN. '' when it
+# said neither.
+function Get-LastErrorText([string[]]$Lines) {
+    $why = ''; $card = ''; $open = $false
+    foreach ($raw in @($Lines)) {
+        $l = "$raw" -replace '\x1b\[[0-9;]*m', ''
+        if ($l -match '^Error:\s*(.+?)\s*$') { $why = $Matches[1]; $open = $true; continue }
+        if ($open) {
+            if (-not $l.Trim() -or $l -match '^\s*Caused by:') { continue }
+            if ($l -match '^\s+(?:\d+:\s+)?(\S.*?)\s*$') { $why += ": $($Matches[1])"; continue }
+            $open = $false
+        }
+        if ($l -match '^\S+\s+ERROR\s.*?(?<!Xiaohu )\bhost device: (.+?)\s*$' -or $l -match '^host device: ((?:no usable |the D3D12 device was made, but |unsupported GPU).+?)\s*$') { $card = $Matches[1] }
+    }
+    $said = if ($why) { $why } else { $card }
+    if ($said.Length -gt 600) { $said = $said.Substring(0, 600) + '...' }
+    return $said
+}
+
+# Whether this PC's processor is known to have AVX2, asked as scripts\cpu-check.ps1 asks. $false: it has none, or nobody
+# can tell.
+function Test-Avx2Known {
+    try {
+        $type = [Type]::GetType('System.Runtime.Intrinsics.X86.Avx2')
+        if ($type -and $type.GetProperty('IsSupported').GetValue($null)) { return $true }
+        if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { return $false }
+        if (-not ('VictoryCpu.Features' -as [type])) {
+            Add-Type -Namespace VictoryCpu -Name Features -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint feature);'
+        }
+        return [VictoryCpu.Features]::IsProcessorFeaturePresent(40)
+    } catch { return $false }
+}
+
+# What to do after victory.exe ended with $Code, '' for a code that says nothing by itself. $Lines: what it wrote.
+function Get-ExitCodeAdvice([int]$Code, [string]$ExeDir = '', [string[]]$Lines = @()) {
+    $spoke = @($Lines | Where-Object { "$_".Trim() }).Count -gt 0
+    switch ($Code) {
+        # A DLL is not there; a DLL is there but too old for what is asked of it.
+        { $_ -in -1073741515, -1073741511 } {
+            $named = Get-MissingRuntimeLine $ExeDir
+            if ($named) { return $named }
+            return (Get-StartText 'runtime_broken' @(('0x{0:X8}' -f $Code), $VcRedistUrl))
+        }
+        # An unknown instruction. Without AVX2 the program ends before its first word; anything later is a crash like others.
+        -1073741795 { if (-not $spoke -and -not (Test-Avx2Known)) { return (Get-StartText 'no_avx2') } }
+        # EXIT_UNSUPPORTED_GPU. The program says itself when it runs on a Direct3D 12 of Windows that is too old, for want
+        # of its own D3D12Core.dll; only where its words are not at hand does the file's absence count.
+        78 {
+            $old = if ($spoke) { @($Lines | Where-Object { $_ -match 'D3D12 runtime: the Direct3D 12 of this Windows is too old' }).Count -gt 0 }
+                else { $ExeDir -and -not (Test-Path -LiteralPath (Join-Path $ExeDir 'D3D12\D3D12Core.dll') -PathType Leaf) }
+            return (Get-StartText $(if ($old) { 'd3d12_missing' } else { 'card_refused' }))
+        }
+    }
+    return ''
+}
+
+# The whole text for a shader preparation that ended with $Code: what to do, and what the program said. $LastError: its
+# own "[preload] ERROR:" line, which says both.
+function Get-PrepareFailureText([int]$Code, [string[]]$Lines = @(), [string]$LastError = '', [string]$ExeDir = '') {
+    $said = if ($LastError) { $LastError } else { Get-LastErrorText $Lines }
+    $advice = Get-ExitCodeAdvice $Code $ExeDir (@($Lines) + $LastError)
+    if ($advice -and $said) { return "$advice`r`n`r`n$said" }
+    if ($advice) { return $advice }
+    if ($said) { return (Get-StartText 'prepare_stopped' @($said)) }
+    return "Shader build stopped with exit code $Code."
 }
 
 # True when XIAOHU_STABLE_PATH (or VICTORY_STABLE_PATH when XIAOHU_STABLE_PATH is unset/blank) asks for the fixed launch path.
@@ -250,6 +421,131 @@ function Get-StableExe([string]$Exe, [string]$Repo, [string]$Link = '') {
     return $Exe
 }
 
+# A folder's path in the form Windows takes at any length. A plain one ends at 260 characters where long paths are not
+# switched on in Windows (they are not by default), and is then "not there" for Windows PowerShell. $Below: how long what
+# lies below the folder can be; a save's file has up to 140 characters. Shorter paths stay as they are. (In
+# launch-checks.ps1 and play-gta6-framegen.ps1, the same.) Join-Path of Windows PowerShell cannot take this form.
+function ConvertTo-LongPath([string]$Path, [int]$Below = 160) {
+    if ($Path.Length + $Below -lt 260 -or $Path -match '^\\\\[?.]\\') { return $Path }
+    # (In that form Windows takes a path as it is written: one backslash between two names, none at the end.)
+    $plain = $Path.Replace('/', '\').TrimEnd('\')
+    if ($Path -match '^[A-Za-z]:[\\/]') { return "\\?\$($plain -replace '\\{2,}', '\')" }
+    if ($Path -match '^\\\\[^\\]') { return "\\?\UNC\$($plain.Substring(2) -replace '\\{2,}', '\')" }
+    return $Path
+}
+# A folder the player named, as a whole path; a relative one is taken from $Repo. Why: what is wrong with it, for the
+# player; empty for one that can be used, also when it is not there yet. Path is empty for one that is no path at all.
+function Resolve-NamedFolder([string]$Named, [string]$Repo) {
+    $p = "$Named".Trim().Trim('"').Trim()
+    if (-not $p) { return @{ Path = ''; Why = '' } }
+    try {
+        if (-not [IO.Path]::IsPathRooted($p) -and $Repo) { $p = [IO.Path]::Combine($Repo, $p) }
+        $full = [IO.Path]::GetFullPath($p)
+        $root = [IO.Path]::GetPathRoot($full)
+    } catch { return @{ Path = ''; Why = $_.Exception.GetBaseException().Message.Trim().TrimEnd('.') } }
+    if ($full -ne $root) { $full = $full.TrimEnd('\') }
+    if ($full.Substring($root.Length) -match '[<>:"|?*]') { return @{ Path = ''; Why = 'a folder cannot have such a name' } }
+    $why = ''
+    if ($root -match '^[A-Za-z]:\\$' -and -not [IO.Directory]::Exists($root)) { $why = "there is no drive $root" }
+    elseif ([IO.File]::Exists((ConvertTo-LongPath $full))) { $why = 'it is a file' }
+    return @{ Path = $full; Why = $why }
+}
+
+# Whether there is a file anywhere below $Dir. What cannot be read counts as one.
+function Test-AnyFileBelow([string]$Dir) {
+    $Dir = ConvertTo-LongPath $Dir
+    try {
+        if (-not $Dir -or -not [IO.Directory]::Exists($Dir)) { return $false }
+        foreach ($f in [IO.Directory]::EnumerateFiles($Dir, '*', [IO.SearchOption]::AllDirectories)) { return $true }
+        return $false
+    } catch { return $true }
+}
+
+# Whether the game has been started on the data folder $DataDir: every start holds .game-<title>-in-use in it
+# (crates\xiaohu-hle\src\one_game.rs) and copies the saves to save-backups\saves-<date>-<time>. Saves alone do not tell:
+# an import can lie in a folder nobody has played from.
+function Test-PlayedDataDir([string]$DataDir) {
+    $DataDir = ConvertTo-LongPath $DataDir
+    try {
+        if (-not [IO.Directory]::Exists($DataDir)) { return $false }
+        if ([IO.Directory]::GetFiles($DataDir, '.game-*-in-use').Count) { return $true }
+        foreach ($id in '7952987A', '00000000') {
+            $copies = "$DataDir\$id\save-backups"
+            if (-not [IO.Directory]::Exists($copies)) { continue }
+            foreach ($d in [IO.Directory]::GetDirectories($copies, 'saves-*')) { if ([IO.Path]::GetFileName($d) -match '^saves-\d{8}-\d{6}') { return $true } }
+        }
+    } catch { }
+    return $false
+}
+
+# The folder with the game's data and caches in it: XIAOHU_HOME, else VICTORY_HOME, each from victory-settings.txt ($Menu)
+# before this window, else %LOCALAPPDATA%\victory, as home_dir in crates\xiaohu-core\src\config.rs has it.
+# With one exception, for the saves: until 3.5.3 a start took no notice of XIAOHU_HOME. Where the game was never started
+# from the folder it names and the old one has saves (or prepared shaders), the old one goes on; Note says so, for the
+# player. Otherwise the saves would be out of sight from one version to the next. A relative path is taken from $Repo.
+# Why: the folder named cannot be used, and why. Nothing takes its place: a start must stop there (Get-FolderTrouble), or it
+# would begin a new game in a folder nobody named.
+function Resolve-AppHome($Menu, [string]$Repo) {
+    $named = {
+        param($key)
+        foreach ($v in $(if ($Menu) { $Menu[$key] }), [Environment]::GetEnvironmentVariable($key)) {
+            $v = "$v".Trim().Trim('"').Trim()
+            if (-not $v) { continue }
+            # The root of a drive keeps its backslash: "E:" is the folder Windows happens to be in on E:.
+            if ($v -match '^[A-Za-z]:$') { $v += '\' }
+            $r = Resolve-NamedFolder $v $Repo
+            if ($r.Path -and $r.Path -ne [IO.Path]::GetPathRoot($r.Path)) { $r.Path = $r.Path.TrimEnd('\') }
+            if ($r.Why) { $r.Why = "$key names $v, which cannot be used: $($r.Why)" }
+            return $r
+        }
+        return @{ Path = ''; Why = '' }
+    }
+    $new = & $named 'XIAOHU_HOME'
+    if ($new.Why) { return @{ Path = $new.Path; Note = ''; Why = $new.Why } }
+    $old = & $named 'VICTORY_HOME'
+    if (-not $old.Path -and -not $old.Why) {
+        $local = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+        if ($local) { $old.Path = Join-Path $local 'victory' }
+    }
+    if (-not $new.Path -or $new.Path -ieq $old.Path) { return @{ Path = $old.Path; Note = ''; Why = $old.Why } }
+    $in = { param($appHome, $rel) [IO.Path]::Combine($appHome, $rel) }
+    $oldInUse = $false
+    foreach ($rel in 'data\7952987A\saves', 'data\00000000\saves', 'cache\pipelines') {
+        if ($old.Path -and (Test-AnyFileBelow (& $in $old.Path $rel))) { $oldInUse = $true; break }
+    }
+    if ($oldInUse -and -not (Test-PlayedDataDir (& $in $new.Path 'data'))) {
+        return @{ Path = $old.Path; Why = ''; Note = "XIAOHU_HOME names $($new.Path), but the game has kept its saves and shaders in $($old.Path) so far and goes on there. To move: close the game and copy the folders data and cache from there into $($new.Path)." }
+    }
+    return @{ Path = $new.Path; Note = ''; Why = '' }
+}
+
+# Why the game cannot be started with the folders the player named for its data; empty when it can. For every start, and
+# before anything looks for saves.
+function Get-FolderTrouble($Menu, [string]$Repo) {
+    $why = ''
+    foreach ($key in 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR') {
+        $v = if ($Menu) { "$($Menu[$key])".Trim().Trim('"').Trim() } else { '' }
+        if (-not $v) { $v = "$([Environment]::GetEnvironmentVariable($key))".Trim().Trim('"').Trim() }
+        if (-not $v) { continue }
+        $r = Resolve-NamedFolder $v $Repo
+        if ($r.Why) { $why = "$key names $v, which cannot be used: $($r.Why)" }
+        break
+    }
+    if (-not $why) { $why = (Resolve-AppHome $Menu $Repo).Why }
+    if (-not $why) { return '' }
+    return "$why. The game is not started, as it would save to another folder. Connect the drive, or change that line in victory-settings.txt (or the variable in Windows), then start again."
+}
+
+# Where NVIDIA's and AMD's files may lie besides the game's own folder: each place the program's folder can be.
+function Get-SdkHomes {
+    $seen = @()
+    foreach ($d in $env:XIAOHU_HOME, $env:VICTORY_HOME, $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' })) {
+        $d = "$d".Trim().Trim('"').Trim()
+        if ($d -and $seen -notcontains $d) { $seen += $d }
+    }
+    return $seen
+}
+
 function Test-DlssFiles([string]$Dir) {
     if (-not $Dir) { return $false }
     return (Test-Path -LiteralPath (Join-Path $Dir 'nvngx_dlss.dll') -PathType Leaf) -or
@@ -264,12 +560,114 @@ function Get-DlssDir([string]$Repo, [string]$Named = '') {
     if (Test-DlssFiles $local) { return $local }
     $binDlss = Join-Path $Repo 'bin\dlss'
     if (Test-DlssFiles $binDlss) { return $binDlss }
-    $appHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
-    if ($appHome) {
+    foreach ($appHome in Get-SdkHomes) {
         $installed = Join-Path $appHome 'nvidia-sdk\Streamline\bin\x64'
         if (Test-DlssFiles $installed) { return $installed }
     }
     return $local
+}
+
+# ---- DLSS 5 with a file of the player's own (crates/xiaohu-gpu/src/dlss_nr.rs reads the same folder) ----
+# We have no such file and name no place to get one. An update of the launcher leaves nvidia-sdk alone.
+$dlss5File = 'nvngx_dlssnr.dll'
+$dlss5Folder = 'nvidia-sdk\DLSS5'
+# The first driver NVIDIA named for DLSS 5; NVIDIA's file can name a later one, which the game's log then says.
+$dlss5Driver = '616.64'
+
+# '' where Windows finds the file signed by NVIDIA and unchanged, else why not. (Read again by the game itself.)
+function Get-NotNvidiaSignedText([string]$Path) {
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        $who = if ($sig.SignerCertificate) { $sig.SignerCertificate.GetNameInfo('SimpleName', $false) } else { '' }
+        if ("$($sig.Status)" -eq 'Valid' -and $who -ceq 'NVIDIA Corporation') { return '' }
+        if ("$($sig.Status)" -eq 'Valid') { return "signed by $who" }
+        return "$($sig.Status)"
+    } catch { return "$($_.Exception.Message)" }
+}
+
+# The lines of a log that speak of DLSS 5. The game may be writing it: Windows PowerShell's Select-String would then fail.
+function Get-Dlss5LogLines([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $file = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    try {
+        $reader = New-Object IO.StreamReader($file, [Text.Encoding]::UTF8)
+        $found = @(while ($null -ne ($line = $reader.ReadLine())) { if ($line.Contains('DLSS 5: ')) { $line } })
+    } finally { $file.Dispose() }
+    return $found
+}
+
+# What the last run's log says of DLSS 5: ready / driver (with Least) / card / running / stopped (with Why); '' nothing.
+function Read-Dlss5Answer([string[]]$Lines) {
+    $said = @{ State = ''; Least = ''; Why = '' }
+    foreach ($l in $Lines) {
+        if ($l -notmatch 'DLSS 5: (.+)$') { continue }
+        $t = $Matches[1]
+        if ($t -match "^NVIDIA's answer: it can run here") { $said = @{ State = 'ready'; Least = ''; Why = '' } }
+        elseif ($t -match "^NVIDIA's answer: the driver is too old, (\d+\.\d+) or newer") { $said = @{ State = 'driver'; Least = $Matches[1]; Why = '' } }
+        elseif ($t -match "^NVIDIA's answer: this card is not supported") { $said = @{ State = 'card'; Least = ''; Why = '' } }
+        elseif ($t -match '^running, ') { $said = @{ State = 'running'; Least = ''; Why = '' } }
+        elseif ($t -match "^turned itself off, the game's own picture is shown: (.+)$") { $said = @{ State = 'stopped'; Least = ''; Why = $Matches[1] } }
+    }
+    return $said
+}
+
+# The launcher's row: State, its dot, and two texts in plain words. $Said is Read-Dlss5Answer's.
+function Get-Dlss5State([string]$Repo, [string]$DriverVersion = '', $Said = $null, [scriptblock]$NotSigned = { param($p) Get-NotNvidiaSignedText $p }) {
+    $file = Join-Path (Join-Path $Repo $dlss5Folder) $dlss5File
+    $on = 'Turn on "DLSS 5 (your own file)" in Settings, then start the game.'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        return @{ State = 'none'; Dot = 'none'; Value = 'No file (optional)'; Sub = "Needs your own $dlss5File, which does not come with this program. Click Use your own file, or put it in $dlss5Folder in this folder. RTX 50 cards so far." }
+    }
+    $why = & $NotSigned $file
+    if ($why) {
+        return @{ State = 'unsigned'; Dot = 'warn'; Value = 'File not signed by NVIDIA'; Sub = "The $dlss5File in $dlss5Folder is not used: it is not signed by NVIDIA or was changed ($why). Sorry, only NVIDIA's unchanged file works here." }
+    }
+    $least = if ($Said -and $Said.Least) { [string]$Said.Least } else { $dlss5Driver }
+    $have = ConvertTo-NvidiaDriverVersion $DriverVersion
+    $want = ConvertTo-NvidiaDriverVersion $least
+    if ($have -and $want -and $have.Value -lt $want.Value) {
+        return @{ State = 'driver'; Dot = 'warn'; Value = 'NVIDIA driver too old'; Sub = "File found, signed by NVIDIA. DLSS 5 needs driver $least or newer; this PC has $($have.Text)." }
+    }
+    $last = if ($Said) { [string]$Said.State } else { '' }
+    if ($last -eq 'card') {
+        return @{ State = 'card'; Dot = 'none'; Value = 'Card not supported yet'; Sub = "File found, signed by NVIDIA. At the last start it said that it does not support this card yet." }
+    }
+    if ($last -eq 'running') { return @{ State = 'running'; Dot = 'ok'; Value = 'Ran at the last start'; Sub = 'File found, signed by NVIDIA.' } }
+    if ($last -eq 'stopped') {
+        return @{ State = 'stopped'; Dot = 'warn'; Value = 'Turned itself off'; Sub = "At the last start it stopped, and the game showed its own picture: $($Said.Why)" }
+    }
+    return @{ State = 'file'; Dot = 'ok'; Value = 'File ready'; Sub = "Signed by NVIDIA. $on NVIDIA's file then says whether it supports this card (RTX 50 so far)." }
+}
+
+# Copies the player's file into its folder once it is found good. @{ Ok; Text }: Text is what the player reads.
+function Import-Dlss5File([string]$Source, [string]$Repo, [scriptblock]$NotSigned = { param($p) Get-NotNvidiaSignedText $p }) {
+    if (-not $Source -or -not (Test-Path -LiteralPath $Source -PathType Leaf)) { return @{ Ok = $false; Text = "There is no file $Source." } }
+    if ([IO.Path]::GetFileName($Source) -ine $dlss5File) {
+        return @{ Ok = $false; Text = "DLSS 5 needs the file called $dlss5File; this one is called $([IO.Path]::GetFileName($Source))." }
+    }
+    $why = & $NotSigned $Source
+    if ($why) { return @{ Ok = $false; Text = "This $dlss5File is not signed by NVIDIA or was changed ($why). Sorry, only NVIDIA's unchanged file works here. Nothing was copied." } }
+    $folder = Join-Path $Repo $dlss5Folder
+    $to = Join-Path $folder $dlss5File
+    $good = "$dlss5File is in $dlss5Folder and signed by NVIDIA. Turn on `"DLSS 5 (your own file)`" in Settings, then start the game."
+    $part = "$to.part"
+    # A copy keeps the mark "read only" of its source, and could then neither be written over nor taken away.
+    $free = { param($p) try { if ([IO.File]::Exists($p)) { [IO.File]::SetAttributes($p, [IO.FileAttributes]::Normal) } } catch { } }
+    try {
+        [void][IO.Directory]::CreateDirectory($folder)
+        & $free $part
+        if ([IO.Path]::GetFullPath($Source) -ine [IO.Path]::GetFullPath($to)) {
+            [IO.File]::Copy($Source, $part, $true)
+            & $free $part
+            Move-Item -LiteralPath $part -Destination $to -Force -ErrorAction Stop
+        }
+    } catch {
+        & $free $part
+        try { [IO.File]::Delete($part) } catch { }
+        return @{ Ok = $false; Text = "The file could not be copied into ${dlss5Folder}: $($_.Exception.Message) If the game is running, close it first." }
+    }
+    return @{ Ok = $true; Text = $good }
 }
 
 # Resolves the "Let the game fill the screen (recommended)" choice (default: on/$true).
@@ -336,10 +734,10 @@ function Get-Ram16CommitAdvisory([double]$TotalRamGB, [double]$CommitLimitGB) {
 }
 
 # The folder the game keeps its caches in, as crates\victory-core\src\config.rs finds it: $Named (VICTORY_CACHE_DIR as
-# this start sets it), else cache_dir in the config file (VICTORY_CONFIG, else victory.toml in $Repo), else
-# VICTORY_HOME\cache, else %LOCALAPPDATA%\victory\cache. A relative path is taken from $Repo, the folder the game is
-# started in. '' where none can be made out.
-function Get-CacheDir([string]$Named, [string]$Repo) {
+# this start sets it), else cache_dir in the config file (VICTORY_CONFIG, else victory.toml in $Repo), else cache in the
+# program's folder (Resolve-AppHome, with victory-settings.txt as $Menu). A relative path is taken from $Repo, the folder
+# the game is started in. '' where none can be made out.
+function Get-CacheDir([string]$Named, [string]$Repo, $Menu = $null) {
     $full = { param($p) if ([IO.Path]::IsPathRooted($p) -or -not $Repo) { $p } else { [IO.Path]::GetFullPath((Join-Path $Repo $p)) } }
     try {
         if ("$Named".Trim()) { return & $full "$Named".Trim() }
@@ -350,17 +748,16 @@ function Get-CacheDir([string]$Named, [string]$Repo) {
                 if ($line -match "^\s*cache_dir\s*=\s*['""]([^'""]+)['""]") { return & $full $Matches[1] }
             }
         }
-        if ($env:VICTORY_HOME) { return Join-Path (& $full $env:VICTORY_HOME) 'cache' }
-        if ($env:LOCALAPPDATA) { return Join-Path $env:LOCALAPPDATA 'victory\cache' }
+        $appHome = (Resolve-AppHome $Menu $Repo).Path
+        if ($appHome) { return Join-Path $appHome 'cache' }
     }
     catch { }
     return ''
 }
 
 # The folder the game keeps its saves in when the launcher starts it, as play-foxhound.ps1 hands it on: XIAOHU_DATA_DIR,
-# then VICTORY_DATA_DIR, each from victory-settings.txt ($Menu) before this window; else data under VICTORY_HOME; else
-# %LOCALAPPDATA%\victory\data. A relative path is taken from $Repo, the folder the game is started in. '' where none can
-# be made out.
+# then VICTORY_DATA_DIR, each from victory-settings.txt ($Menu) before this window; else data in the program's folder
+# (Resolve-AppHome). A relative path is taken from $Repo, the folder the game is started in. '' where none can be made out.
 function Get-GameDataDir($Menu, [string]$Repo) {
     $clean = { param($v) "$v".Trim().Trim('"').Trim() }
     $named = {
@@ -372,16 +769,11 @@ function Get-GameDataDir($Menu, [string]$Repo) {
         $dir = & $named 'XIAOHU_DATA_DIR'
         if (-not $dir) { $dir = & $named 'VICTORY_DATA_DIR' }
         if (-not $dir) {
-            $appHome = & $named 'VICTORY_HOME'
-            if (-not $appHome) {
-                $local = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
-                if (-not $local) { return '' }
-                $appHome = Join-Path $local 'victory'
-            }
+            $appHome = (Resolve-AppHome $Menu $Repo).Path
+            if (-not $appHome) { return '' }
             $dir = [IO.Path]::Combine($appHome, 'data')
         }
-        if (-not [IO.Path]::IsPathRooted($dir) -and $Repo) { $dir = [IO.Path]::Combine($Repo, $dir) }
-        return [IO.Path]::GetFullPath($dir)
+        return (Resolve-NamedFolder $dir $Repo).Path
     }
     catch { return '' }
 }
@@ -700,6 +1092,36 @@ function Test-CardWithoutDlss([string]$Name) {
     return $Name -match 'Radeon|\bAMD\b|Intel|GeForce GTX|GeForce GT\s'
 }
 
+# A GeForce GTX 16: it draws the whole world of the game, but has neither DLSS nor ray tracing.
+function Test-Gtx16Card([string]$Name) {
+    return [bool]($Name -match '\bGTX\s*16\d\d')
+}
+
+# Whether a GTX 16 is started as every other card that scales its picture with AMD's FSR: the render scale the player saved,
+# XeSS and frame generation (FSR 3, 2x) count there. On unless XIAOHU_GTX16_FSR (alias VICTORY_) is 0: as until 3.5.2, where
+# the saved scale became 0.5 and frame generation went off at every start. $Menu: the lines of victory-settings.txt.
+function Test-Gtx16Fsr([string]$Name, $Menu, $More) {
+    return (Test-Gtx16Card $Name) -and (Get-NamedLine 'GTX16_FSR' $Menu $More) -notin '0', 'off', 'false', 'no'
+}
+
+# Cards on which ray tracing is on where nobody chose (victory.exe's rule, hwrt_policy.rs): RTX 50 and Blackwell workstation cards.
+function Test-RtOnByItself([string]$Name) {
+    return [bool]($Name -match 'Blackwell' -or ($Name -match 'RTX 50' -and $Name -notmatch 'Quadro|RTX 5000|\bAda\b'))
+}
+
+# What a player with such a card is told at the start where its memory is tight: under 10 GB of its own, or the 12 GB profile
+# ($Card12: Series X). '' for every other card, and where its memory is not known (0).
+function Get-RtOnByItselfNote([string]$Name, [int64]$CardMB, [bool]$Card12) {
+    if (-not (Test-RtOnByItself $Name) -or $CardMB -le 0) { return '' }
+    if ($CardMB -lt $card8BelowMB) {
+        return "Ray tracing is on by itself on RTX 50 cards and takes about 430 MB of this card's $CardMB MB. If textures stay soft or the game stutters, set Ray Tracing to Off in the F1 menu or the launcher."
+    }
+    if ($Card12) {
+        return '12 GB profile note: ray tracing is on by itself on RTX 50 cards. With Series X it adds about 470 MB and may exceed a 10-10.8 GB Windows VRAM budget. If you see stutter or VRAM warnings, set Ray Tracing to Off or switch to Mode 3 (Series S).'
+    }
+    return ''
+}
+
 # An AMD Radeon card, by adapter name (Darner `8796899`, GPL-3.0-or-later).
 function Test-AmdCard([string]$Name) {
     return [bool]($Name -and ($Name -match 'Radeon|^AMD\s|\bAMD\b'))
@@ -864,9 +1286,10 @@ function Get-VfgDir([string]$Repo) {
     if ($env:VICTORY_VFG_RUNTIME) { return $env:VICTORY_VFG_RUNTIME }
     $local = Join-Path $Repo 'nvidia-sdk\vfg'
     if (Test-VfgFiles $local) { return $local }
-    $appHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-    $installed = Join-Path $appHome 'nvidia-sdk\vfg'
-    if (Test-VfgFiles $installed) { return $installed }
+    foreach ($appHome in Get-SdkHomes) {
+        $installed = Join-Path $appHome 'nvidia-sdk\vfg'
+        if (Test-VfgFiles $installed) { return $installed }
+    }
     return $local
 }
 
@@ -890,9 +1313,10 @@ function Get-FsrDir([string]$Repo, [switch]$IncludeUpscaler) {
     if (& $check $local) { return $local }
     $binFsr = Join-Path $Repo 'bin\fsr'
     if (& $check $binFsr) { return $binFsr }
-    $appHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-    $installed = Join-Path $appHome 'amd-fidelityfx'
-    if (& $check $installed) { return $installed }
+    foreach ($appHome in Get-SdkHomes) {
+        $installed = Join-Path $appHome 'amd-fidelityfx'
+        if (& $check $installed) { return $installed }
+    }
     return $local
 }
 
@@ -1263,13 +1687,27 @@ function Read-PreloadedShaderKeys([string]$PreloadedFile) {
     return @($keys)
 }
 
+# The bytes of a file that a virus scanner or a sync program may hold for a moment: asked again after short pauses, as
+# victory.exe does (crates\xiaohu-core\src\host_files.rs). Any other error, and a file held for longer, throws as before.
+function Read-HeldFile([string]$Path) {
+    foreach ($ms in 2, 4, 8, 16, 32, 64, 128, 256) {
+        try { return , [IO.File]::ReadAllBytes($Path) }
+        catch {
+            $code = $_.Exception.GetBaseException().HResult -band 0xFFFF
+            if ($code -notin 5, 32, 33) { throw }
+            Start-Sleep -Milliseconds $ms
+        }
+    }
+    return , [IO.File]::ReadAllBytes($Path)
+}
+
 # Decodes victory-settings.txt bytes safely: UTF-16LE/BE by BOM, UTF-8 BOM stripped, else plain UTF-8.
 # Avoids PowerShell 5.1 Get-Content dropping line 1 on UTF-8 BOM or mangling UTF-16 files.
 function Read-VictorySettingsText([string]$Path, [hashtable]$Info = $null) {
     if ($null -ne $Info) { $Info.Bom = $false; $Info.Exists = $false; $Info.Encoding = 'utf8' }
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
     if ($null -ne $Info) { $Info.Exists = $true }
-    $bytes = [IO.File]::ReadAllBytes($Path)
+    $bytes = Read-HeldFile $Path
     if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
         if ($null -ne $Info) { $Info.Bom = $true; $Info.Encoding = 'utf16le' }
         return [Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
@@ -1428,7 +1866,7 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
     }
     try {
         if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
-            $out.Error = 'Xiaohu engine (victory.exe) not built yet'
+            $out.Error = if (Test-ReleaseFolder $Repo) { Get-StartText 'exe_missing' } else { 'Xiaohu engine (victory.exe) not built yet' }
             return $out
         }
         $argStr = 'shader-key'
@@ -1625,8 +2063,12 @@ function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyH
 # Resolves VICTORY_CACHE_DIR / XIAOHU_CACHE_DIR from victory-settings.txt / env, resolves shader key, and returns status.
 function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [string]$CacheNamed = '', [string]$VictoryExe = '', [switch]$Ram16, [string]$GpuName = '', [switch]$EnvReady) {
     $cacheEff = $CacheNamed
-    try { $cacheEff = Get-NamedLine 'CACHE_DIR' $(if ($SettingsFile) { Read-VictorySettingsMap $SettingsFile }) @{ XIAOHU_CACHE_DIR = $CacheNamed } } catch { }
-    $cacheDir = Get-CacheDir $cacheEff $Repo
+    $said = $null
+    try {
+        if ($SettingsFile) { $said = Read-VictorySettingsMap $SettingsFile }
+        $cacheEff = Get-NamedLine 'CACHE_DIR' $said @{ XIAOHU_CACHE_DIR = $CacheNamed }
+    } catch { }
+    $cacheDir = Get-CacheDir $cacheEff $Repo $said
     $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Resolve-XiaohuExe $Repo 'release' } else { '' }
     $needProbe = [bool]$cacheDir
     $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe -Ram16:$Ram16 -GpuName $GpuName -EnvReady:$EnvReady
@@ -1840,6 +2282,8 @@ function Get-NvidiaShaderHeapStatus([string]$VictoryExe, [string]$GpuName = '', 
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+        $psi.StandardErrorEncoding = $psi.StandardOutputEncoding
         $p = [Diagnostics.Process]::Start($psi)
         $stdoutTask = $p.StandardOutput.ReadToEndAsync()
         $stderrTask = $p.StandardError.ReadToEndAsync()
@@ -2239,7 +2683,8 @@ function Test-GameCommandLine([string]$CommandLine, [switch]$IncludeBuilds) {
 
 # Checks game_scarlett_master.exe in $Dir: distinguishes 'ok' from 'missing',
 # 'cloud' (offline/recall placeholder not downloaded to this PC) and 'incomplete'
-# (under 1 MB; the real executable is ~117 MB, while a cut-short copy leaves 0 bytes).
+# (under 1 MB; the real executable is ~117 MB, while a cut-short copy leaves 0 bytes). A symbolic link has 0 bytes itself:
+# the file is opened for its size then (its length alone, nothing is read). One that cannot be opened is no short copy.
 function Get-GameExeHealth([string]$Dir) {
     try {
         if (-not $Dir) { return @{ State = 'missing'; Bytes = [int64]0; Path = '' } }
@@ -2252,10 +2697,17 @@ function Get-GameExeHealth([string]$Dir) {
         if (([int64]$item.Attributes -band (0x1000 -bor 0x40000 -bor 0x400000)) -ne 0) {
             return @{ State = 'cloud'; Bytes = [int64]$item.Length; Path = $exe }
         }
-        if ($item.Length -lt 1MB) {
-            return @{ State = 'incomplete'; Bytes = [int64]$item.Length; Path = $exe }
+        $bytes = [int64]$item.Length
+        if ($bytes -lt 1MB) {
+            try {
+                $file = New-Object IO.FileStream($exe, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 16)
+                try { $bytes = [int64]$file.Length } finally { $file.Dispose() }
+            } catch { return @{ State = 'ok'; Bytes = $bytes; Path = $exe } }
         }
-        return @{ State = 'ok'; Bytes = [int64]$item.Length; Path = $exe }
+        if ($bytes -lt 1MB) {
+            return @{ State = 'incomplete'; Bytes = $bytes; Path = $exe }
+        }
+        return @{ State = 'ok'; Bytes = $bytes; Path = $exe }
     } catch {
         return @{ State = 'missing'; Bytes = [int64]0; Path = '' }
     }
@@ -2428,6 +2880,7 @@ function Test-SaveCommitInFlight {
         [int]$FreshSeconds = 30,
         [object]$NowUtc = $null
     )
+    $SavesDir = ConvertTo-LongPath $SavesDir
     if (-not $SavesDir -or -not (Test-Path -LiteralPath $SavesDir -PathType Container)) { return $false }
     $now = if ($NowUtc -is [datetime]) { $NowUtc.ToUniversalTime() } else { [datetime]::UtcNow }
     try {

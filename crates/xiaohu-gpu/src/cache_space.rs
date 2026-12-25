@@ -12,7 +12,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -291,16 +290,6 @@ fn volume_key_and_label(dir: &Path) -> (PathBuf, String) {
     (PathBuf::from("."), "<current>".to_owned())
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetDiskFreeSpaceExW(
-        directory: *const u16,
-        free_bytes_available: *mut u64,
-        total_number_of_bytes: *mut u64,
-        total_number_of_free_bytes: *mut u64,
-    ) -> i32;
-}
-
 /// Bytes free to us on the volume of `dir` (which need not exist yet).
 pub(crate) fn free_bytes(dir: &Path) -> Option<u64> {
     query_volume_free_bytes(dir)
@@ -311,18 +300,7 @@ fn query_volume_free_bytes(dir: &Path) -> Option<u64> {
         .ancestors()
         .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
         .unwrap_or(dir);
-    let wide: Vec<u16> = probe_path.as_os_str().encode_wide().chain([0]).collect();
-    let mut free_to_caller: u64 = 0;
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `free_to_caller` is a valid out-pointer.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_to_caller,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(free_to_caller)
+    xiaohu_core::host_files::free_bytes(probe_path)
 }
 
 struct VolumeEntry {

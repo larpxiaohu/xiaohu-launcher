@@ -113,7 +113,7 @@ const NGX_INVALID_PARAMETER: u32 = 0xBAD0_0005;
 /// The most frames generated to one of the title's (up to 6x MFG on RTX 50 Blackwell).
 const MOST_GENERATED: u32 = 5;
 
-/// Dedicated VRAM threshold at or below which FSR 3 frame generation uses the
+/// Dedicated VRAM threshold at or below which FSR 3 frame generation and MVFG use the
 /// tighter `160 MiB` VRAM headroom guard (`<= 6.5 GiB` = `6,656 MiB`, covering
 /// 6 GB GPUs such as RTX 2060 6 GB without affecting 8 GB cards).
 const VRAM_6GB_MAX_MB: u64 = 6_656;
@@ -135,9 +135,10 @@ const DEFAULT_FG_VRAM_HEADROOM_MB: u64 = 0;
 const DEFAULT_FG_VRAM_HEADROOM_8GB_MB: u64 = 384;
 
 /// Default minimum free local VRAM headroom in MiB for FSR 3 frame generation
-/// on `<= 6.5 GiB` (6 GB) cards so FSR 3 can allocate/resume cleanly within
-/// tighter 6 GB budgets while still guarding against OOM.
-const DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB: u64 = 160;
+/// and MVFG (which takes less than FSR) on `<= 6.5 GiB` (6 GB) cards so they can
+/// allocate/resume cleanly within tighter 6 GB budgets while still guarding
+/// against OOM.
+const DEFAULT_FG_VRAM_HEADROOM_6GB_MB: u64 = 160;
 
 /// Critical free local VRAM floor (64 MiB) used when the opt-in VRAM guard is
 /// enabled: steady-state FG pauses only after [`VRAM_LOW_STREAK_TO_PAUSE`]
@@ -204,7 +205,7 @@ fn cap_dlssg_count(hardware_max: u32, dedicated_vram_mb: Option<u64>, allow_over
 }
 
 /// Configured FG VRAM headroom guard in bytes for `generator`: defaults to
-/// `160 MiB` for FSR 3 FG on `<= 6.5 GiB` dedicated-VRAM GPUs, `384 MiB` on
+/// `160 MiB` for FSR 3 FG and MVFG on `<= 6.5 GiB` dedicated-VRAM GPUs, `384 MiB` on
 /// other `< 8.5 GiB` GPUs (including DLSS-G and 8 GB cards), and `0` on
 /// `>= 8.5 GiB` GPUs, respecting explicit `VICTORY_FG_VRAM_HEADROOM_MB` /
 /// `XIAOHU_FG_VRAM_HEADROOM_MB` overrides (including `0`).
@@ -249,10 +250,10 @@ fn parse_headroom_mb(
         Some(mb) => mb.min(8_192),
         None => {
             let effective_dedicated = dedicated_mb.filter(|&mb| mb > 0).or(vram_budget_mb);
-            if generator == Generator::Fsr
+            if matches!(generator, Generator::Fsr | Generator::Mvfg)
                 && effective_dedicated.is_some_and(|mb| mb > 0 && mb <= VRAM_6GB_MAX_MB)
             {
-                DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB
+                DEFAULT_FG_VRAM_HEADROOM_6GB_MB
             } else if effective_dedicated.is_some_and(|mb| mb > 0 && mb < VRAM_8GB_BELOW_MB) {
                 DEFAULT_FG_VRAM_HEADROOM_8GB_MB
             } else {
@@ -432,15 +433,33 @@ fn even_show_from_values(
     said.is_some().then(|| xiaohu_core::switch::explicit_on(said))
 }
 
-/// The menu's "Even frames": 0 off, 1 on, [`EVEN_SHOW_AUTO`] never chosen there (the switch decides).
+/// The menu's "Even frames": 0 off, 1 on, [`EVEN_SHOW_AUTO`] never chosen there (the switch decides),
+/// [`EVEN_SHOW_LEFT`] chosen no more.
 static EVEN_SHOW_ASKED: AtomicU32 = AtomicU32::new(EVEN_SHOW_AUTO);
 const EVEN_SHOW_AUTO: u32 = u32::MAX;
+const EVEN_SHOW_LEFT: u32 = u32::MAX - 1;
 
 /// Asks for even-show pacing or not, taken at the title's next present
 /// ([`EvenShowPacer::take_up`]).
 pub fn ask_even_show(on: bool) {
     if EVEN_SHOW_ASKED.swap(u32::from(on), Relaxed) != u32::from(on) {
         tracing::info!(on, "frame generation: even-show pacer (XIAOHU_FG_EVEN_SHOW), as the settings have it");
+    }
+}
+
+/// Nobody has chosen any more, whatever the switch said at the start: a reset of the settings.
+pub fn leave_even_show() {
+    if EVEN_SHOW_ASKED.swap(EVEN_SHOW_LEFT, Relaxed) != EVEN_SHOW_LEFT {
+        tracing::info!("frame generation: even-show pacer (XIAOHU_FG_EVEN_SHOW) back at its default, for DLSS alone");
+    }
+}
+
+/// What the menu's choice `asked` comes to; `switch` is asked where it says nothing.
+fn even_show_of(asked: u32, switch: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    match asked {
+        EVEN_SHOW_AUTO => switch(),
+        EVEN_SHOW_LEFT => None,
+        asked => Some(asked != 0),
     }
 }
 
@@ -455,11 +474,12 @@ pub fn ask_even_show(on: bool) {
 /// from picture to picture (measured), at 3x about 5, 2 and 15 (reckoned). When
 /// enabled, every picture has its own place in the card's work ([`EvenShowPacer`]).
 fn even_show_chosen() -> Option<bool> {
+    even_show_of(EVEN_SHOW_ASKED.load(Relaxed), even_show_said)
+}
+
+/// What the switch said at the start. Read once.
+fn even_show_said() -> Option<bool> {
     static SAID: OnceLock<Option<bool>> = OnceLock::new();
-    match EVEN_SHOW_ASKED.load(Relaxed) {
-        EVEN_SHOW_AUTO => {}
-        asked => return Some(asked != 0),
-    }
     *SAID.get_or_init(|| {
         let said = even_show_from_values(
             std::env::var_os("XIAOHU_FG_EVEN_SHOW").as_deref(),
@@ -497,14 +517,131 @@ fn even_show_multi() -> bool {
     )
 }
 
-/// Whether pictures may go behind lists with V-Sync too (`XIAOHU_FG_EVEN_SHOW_VSYNC`,
-/// off by default): a present that takes the next refresh should not wait either (sync
-/// interval 0), and if it does [`SlowPresents`] ends it; not measured yet.
+/// Whether pictures may go behind lists with V-Sync too (`XIAOHU_FG_EVEN_SHOW_VSYNC`; not
+/// said: as [`EVEN_ALL`], off by default): a present that takes the next refresh should not
+/// wait either (sync interval 0), and if it does [`SlowPresents`] ends it; not measured yet.
 pub(crate) fn even_show_vsync() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool_default_off(
-        &ON, "XIAOHU_FG_EVEN_SHOW_VSYNC", "XIAOHU_FG_EVEN_SHOW places pictures behind lists with V-Sync too",
-    )
+    static SAID: OnceLock<Option<bool>> = OnceLock::new();
+    let said = *SAID.get_or_init(|| {
+        let said = even_show_from_values(std::env::var_os("XIAOHU_FG_EVEN_SHOW_VSYNC").as_deref(), None);
+        tracing::info!(?said, "XIAOHU_FG_EVEN_SHOW places pictures behind lists with V-Sync too (XIAOHU_FG_EVEN_SHOW_VSYNC)");
+        said
+    });
+    said.unwrap_or_else(|| EVEN_ALL.on())
+}
+
+/// A switch that can change while the game runs ([`ask_live`]).
+struct LiveSwitch {
+    name: &'static str,
+    alias: &'static str,
+    what: &'static str,
+    /// Where nothing is said.
+    unsaid: bool,
+    /// 0 not read yet, 1 off, 2 on.
+    state: AtomicU32,
+}
+
+impl LiveSwitch {
+    /// Off by default.
+    const fn new(name: &'static str, alias: &'static str, what: &'static str) -> Self {
+        Self { name, alias, what, unsaid: false, state: AtomicU32::new(0) }
+    }
+
+    /// On by default, for what goes with something that is off by default itself.
+    const fn new_on(name: &'static str, alias: &'static str, what: &'static str) -> Self {
+        Self { name, alias, what, unsaid: true, state: AtomicU32::new(0) }
+    }
+
+    fn on(&self) -> bool {
+        let state = self.state.load(Relaxed);
+        if state != 0 {
+            return state == 2;
+        }
+        let said = even_show_from_values(std::env::var_os(self.name).as_deref(), std::env::var_os(self.alias).as_deref());
+        let on = said.unwrap_or(self.unsaid);
+        tracing::info!(on, "frame generation: {} ({} / {})", self.what, self.name, self.alias);
+        // (What was asked for meanwhile stays.)
+        let _ = self.state.compare_exchange(0, 1 + u32::from(on), Relaxed, Relaxed);
+        self.state.load(Relaxed) == 2
+    }
+
+    fn ask(&self, on: bool) {
+        self.state.store(1 + u32::from(on), Relaxed);
+    }
+}
+
+/// `XIAOHU_FG_EVEN_ALL`: even frames for 3x as for 2x, for MVFG as for DLSS, with V-Sync as
+/// without, and every place follows each frame ([`SplitControl::follow`]). 4x and above stay
+/// with `XIAOHU_FG_EVEN_SHOW_MULTI`: Windows lets three presents wait, and there the title's
+/// submitting thread would make the fourth.
+static EVEN_ALL: LiveSwitch = LiveSwitch::new(
+    "XIAOHU_FG_EVEN_ALL", "VICTORY_FG_EVEN_ALL",
+    "even frames at 3x, with MVFG and with V-Sync too, every picture's place following each frame",
+);
+
+/// `XIAOHU_FG_EVEN_KEEP`: a single long frame costs [`EvenShowPacer`] nothing of what it knows.
+static EVEN_KEEP: LiveSwitch = LiveSwitch::new(
+    "XIAOHU_FG_EVEN_KEEP", "VICTORY_FG_EVEN_KEEP",
+    "the even-show pacer keeps what it knows over a single frame of more than 100 ms",
+);
+
+/// `XIAOHU_FG_EVEN_FOLLOW`: where 3x comes by itself (the brain, `XIAOHU_FG_AUTO`) its
+/// pictures' places follow every frame, as the one of 2x does, and not one frame in eight.
+/// (25 Dec, 1600 frames standing and 2200 walking replayed: 9.7 to 7.7 % uneven and 16.1 to 14.0:
+/// a step once in eight goes by several lists at a time, and over the edge of the heavy one
+/// that takes the card 2 ms.)
+static EVEN_FOLLOW: LiveSwitch = LiveSwitch::new_on(
+    "XIAOHU_FG_EVEN_FOLLOW", "VICTORY_FG_EVEN_FOLLOW",
+    "at 3x by itself every picture's place follows each frame",
+);
+
+/// `XIAOHU_FG_EVEN_MISSED`: at 3x a picture whose list came after its time says where it went
+/// instead, and its place goes back from there. The title pauses for 12 ms behind the list
+/// that a third of the frame lies at: once the place was a list past that, every picture went
+/// by its time, half a millisecond late, and nothing brought the place back (25 Dec, walking:
+/// 28 % of the first pictures; with [`EVEN_FOLLOW`] 14.0 to 12.6 % uneven in the replay).
+static EVEN_MISSED: LiveSwitch = LiveSwitch::new_on(
+    "XIAOHU_FG_EVEN_MISSED", "VICTORY_FG_EVEN_MISSED",
+    "at 3x a picture whose list came too late moves its place back",
+);
+
+/// The frame plan's (`XIAOHU_AT`) steps for frame generation; false: not one of them.
+pub(crate) fn ask_live(what: &str, value: &str) -> bool {
+    let on = match value {
+        "on" | "1" => true,
+        "off" | "0" => false,
+        _ => return false,
+    };
+    match what {
+        "even_all" => EVEN_ALL.ask(on),
+        "even_keep" => EVEN_KEEP.ask(on),
+        "even_follow" => EVEN_FOLLOW.ask(on),
+        "even_missed" => EVEN_MISSED.ask(on),
+        "fg_auto" => ask_auto(on),
+        _ => return false,
+    }
+    true
+}
+
+/// Whether the pictures of `generator` are shown at even times at `each` generated ones:
+/// `chosen` as [`even_show_for`] has it, `auto` with `XIAOHU_FG_AUTO`, `all` with
+/// [`EVEN_ALL`], `multi` with `XIAOHU_FG_EVEN_SHOW_MULTI`.
+fn even_show_runs(
+    chosen: Option<bool>,
+    generator: Generator,
+    each: u32,
+    (auto, all, multi): (bool, bool, bool),
+) -> bool {
+    let both = auto || all;
+    (even_show_for(chosen, generator) || (both && auto_even_show(chosen, generator)))
+        && even_show_times(each, multi || (both && each == AUTO_MOST))
+}
+
+/// [`even_show_runs`] as things stand.
+fn even_show_wanted(host: &Host, generator: Generator, each: u32, auto: bool) -> bool {
+    even_show_runs(even_show_chosen(), generator, each, (auto, EVEN_ALL.on(), even_show_multi()))
+        && !fence_spacing_enabled()
+        && !midframe_on(host)
 }
 
 /// Whether the place of the title's picture at 2x follows every frame
@@ -835,6 +972,17 @@ fn effective_dlss_generated(raw: u32) -> (u32, bool) {
     cap_dlssg_count(mfg_max, vram_mb, no_8gb_cap)
 }
 
+/// The same 2x cap for DLSS-G through Streamline (`crate::slfg`), which asks the driver itself
+/// how many frames it generates. Returns `(most, was_capped_by_8gb)`; at 2x the card is not
+/// looked at.
+pub(crate) fn cap_by_card_memory(most: u32) -> (u32, bool) {
+    if most <= 1 {
+        return (1, false);
+    }
+    let vram_mb = crate::host::host_if_initialized().and_then(dedicated_vram_mb);
+    cap_dlssg_count(most, vram_mb, no_8gb_cap_override())
+}
+
 /// When Ada MFG unlocking is requested and `nvngx_dlssg` has not yet been
 /// lazily loaded/checked (`pending_ada_unlock`), keeps `Generator::Dlss`
 /// eligible for >2x in `auto` mode (unless the 8 GB VRAM cap keeps the card at
@@ -1034,6 +1182,9 @@ pub fn status() -> String {
         );
     }
     let count = auto_count(generator, asked, asked.min(most), most);
+    if count == 0 {
+        return "Frame generation rests: the title's own frames are enough for this screen (XIAOHU_FG_AUTO).".to_owned();
+    }
     let mut said = if (running(), generated_each()) != (Some(generator), count) {
         xiaohu_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
@@ -1169,6 +1320,27 @@ pub(crate) fn planned_each() -> u32 {
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
+}
+
+/// The name of the frame generation that is live ([`is_live`]).
+pub(crate) fn live_name() -> Option<&'static str> {
+    let streamline = || crate::slfg::live() && asked_count() != 0 && !min_fps_paused();
+    live_name_of(generated_each(), running(), streamline)
+}
+
+/// [`live_name`] of what is read from any thread: a generator that is just turned on
+/// or off has its count without its name or its name without its count for a moment,
+/// and then none is said. Streamline's has neither.
+fn live_name_of(
+    each: u32,
+    running: Option<Generator>,
+    streamline: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    match (each, running) {
+        (1.., Some(generator)) => Some(generator.name()),
+        (0, None) => streamline().then_some("Streamline DLSS"),
+        _ => None,
+    }
 }
 
 /// Whether any frame generator (DLSS NGX, FSR FG, MVFG, or Streamline DLSS-G)
@@ -1982,6 +2154,10 @@ impl InputCopies {
     pub(crate) fn depth(&self) -> &ID3D12Resource {
         &self.depth
     }
+
+    pub(crate) fn vectors(&self) -> &ID3D12Resource {
+        &self.vectors
+    }
 }
 
 fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
@@ -2007,6 +2183,8 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The render thread's number of the frame (`crate::turns`).
+    begun: u64,
 }
 
 /// The most sets of copies frames take in turn ([`COPIES`]) where the swap
@@ -2945,17 +3123,22 @@ pub(crate) fn finish_streamline_present(release: u64) {
 /// (`crate::cardzones`).
 pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth and motion vectors";
 
+/// Whether frame generation, ours or Streamline's, or Frame Warp takes the
+/// frames' depth and motion vectors.
+fn generation_reads_inputs() -> bool {
+    generated_each() != 0
+        || (crate::slfg::live() && asked_count() != 0)
+        || crate::framewarp::needs_inputs()
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     crate::moment::note_camera(|| CAMERA_SOURCE.get().and_then(|read| read()));
-    // Streamline's frame generation (`crate::slfg`) and Frame Warp (`crate::framewarp`)
-    // read the same depth/camera copies.
-    if generated_each() == 0
-        && !(crate::slfg::live() && asked_count() != 0)
-        && !crate::framewarp::needs_inputs()
-    {
+    // Streamline's frame generation (`crate::slfg`), Frame Warp (`crate::framewarp`)
+    // and DLSS 5 (`crate::dlss_nr`) read the same depth/camera copies.
+    if !generation_reads_inputs() && !crate::dlss_nr::needs_inputs() {
         return;
     }
     let _zone = xiaohu_tracy::zone!("frame generation: copy the frame's inputs");
@@ -3018,6 +3201,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        begun: crate::turns::recording(),
     };
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
@@ -3068,6 +3252,7 @@ pub(crate) fn submitted(lists: &[This]) {
         let mut pending = held(&PENDING);
         for &list in lists {
             if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+                crate::dlss_nr::note_submitted(inputs.reset);
                 let mut submitted = held(&SUBMITTED);
                 // A dispatch no present took: its reset still counts.
                 inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
@@ -3571,8 +3756,8 @@ struct Pictures {
     capture: Mutex<Option<crate::capture::PendingFgCapture>>,
 }
 
-/// What a generator's feature is made for: one is made again when any of
-/// it changes.
+/// What a generator's feature is made for: one is made again when it no
+/// longer [`serves`](Made::serves) what is wanted.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Made {
     generator: Generator,
@@ -3581,6 +3766,38 @@ struct Made {
     render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]); 0 for DLSS.
     flags: u32,
+}
+
+impl Made {
+    /// Whether what is made for this does for `wanted` as well. FSR's context
+    /// and MVFG's take each frame's own render size up to the one they are
+    /// made for: a step of the dynamic resolution made them anew. NGX's is
+    /// made for one size.
+    fn serves(&self, wanted: Made) -> bool {
+        let size = match self.generator {
+            Generator::Dlss => self.render == wanted.render,
+            Generator::Fsr | Generator::Mvfg => {
+                self.render[0] >= wanted.render[0] && self.render[1] >= wanted.render[1]
+            }
+        };
+        size && Made { render: wanted.render, ..*self } == wanted
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_smaller_render_size_keeps_fsrs_and_mvfgs_context() {
+    let made = |generator, render| Made { generator, picture: (1920, 1080, 28), render, flags: 0 };
+    let full = [1280, 720];
+    for (generator, keeps) in [(Generator::Dlss, false), (Generator::Fsr, true), (Generator::Mvfg, true)] {
+        let ours = made(generator, full);
+        assert!(ours.serves(ours));
+        assert_eq!(ours.serves(made(generator, [1120, 630])), keeps, "{generator:?}");
+        assert!(!ours.serves(made(generator, [1290, 720])), "larger one way is larger");
+        assert!(!ours.serves(Made { picture: (2560, 1440, 28), ..ours }));
+        assert!(!ours.serves(Made { flags: 1, ..ours }));
+    }
+    assert!(!made(Generator::Fsr, full).serves(made(Generator::Mvfg, full)));
 }
 
 #[cfg(test)]
@@ -3841,7 +4058,7 @@ fn fsr_cadence_due(previous: Option<Instant>, entered: Instant, step: Duration) 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FsrWaitOutcome {
+pub(crate) enum FsrWaitOutcome {
     TimedOut,
     Interrupted,
     Failed,
@@ -3851,14 +4068,15 @@ enum FsrWaitOutcome {
 /// kept-frame pacing (`XIAOHU_FSR_KEPT_TIMER=1`). Uses unnamed auto-reset
 /// kernel objects so a wake signalled between lock release and wait entry is
 /// never lost, and guards waits with a bounded timeout so a stalled kernel
-/// timer degrades cleanly to the condition-variable path.
-struct FsrKeptTimer {
+/// timer degrades cleanly to the condition-variable path. (`crate::reflex::hold`
+/// has one of its own for the tick that waits.)
+pub(crate) struct FsrKeptTimer {
     timer: std::os::windows::io::OwnedHandle,
     wake: std::os::windows::io::OwnedHandle,
 }
 
 impl FsrKeptTimer {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::System::Threading::{
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW,
@@ -3885,7 +4103,7 @@ impl FsrKeptTimer {
         }
     }
 
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         use std::os::windows::io::AsRawHandle;
         // SAFETY: owned auto-reset event handle stays live for the call.
         unsafe {
@@ -3901,7 +4119,7 @@ impl FsrKeptTimer {
         }
     }
 
-    fn wait_until(&self, deadline: Instant) -> FsrWaitOutcome {
+    pub(crate) fn wait_until(&self, deadline: Instant) -> FsrWaitOutcome {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{SetWaitableTimer, WaitForMultipleObjects};
@@ -4093,6 +4311,17 @@ fn retime_batch<'a>(
         if batch == batch_id && *at > done {
             *at = done + step * place;
         }
+    }
+}
+
+/// The list of the picture at `place` of `batch_id` went to the card before it could be
+/// waited for: the picture is due `now`, if it is the next to be shown.
+fn due_behind_passed_list(front: Option<(u64, u32, &mut Instant)>, batch_id: u64, place: u32, now: Instant) {
+    if let Some((batch, at_place, at)) = front
+        && batch == batch_id
+        && at_place == place
+    {
+        *at = now;
     }
 }
 
@@ -4837,6 +5066,23 @@ fn even_show_arm_for_epoch_word<A: MidframeWord>(
     outcome
 }
 
+/// [`even_show_arm_for_epoch_word`] behind the pacer's present, with `even_show` under the
+/// lock of the presents: the title's next present can have put this frame's pictures off
+/// meanwhile, and finds nothing to disarm while the word only counts. Armed all the same, the
+/// next frame's lists would be split for a picture that is gone, and its injection would
+/// wait half a millisecond for the locks.
+fn even_show_arm_behind_present<A: MidframeWord>(
+    word: &A,
+    even_show: &EvenShowPacer,
+    (epoch, batch_id): (u32, u64),
+    target: usize,
+) -> EvenShowArm {
+    if even_show.armed_epoch != epoch || !even_show.waits_for_lists(batch_id) {
+        return EvenShowArm::Stale;
+    }
+    even_show_arm_for_epoch_word(word, epoch, target)
+}
+
 /// Atomically accounts `n_lists` graphics host command lists for the current
 /// frame. If `EVEN_SHOW_WORD` is `Armed(target)` with `prev < target <= prev + n_lists`,
 /// only the lists up to the target are accounted, it is atomically disarmed
@@ -4918,6 +5164,65 @@ impl ListsByCall {
         self.call.store(0, Relaxed);
         std::array::from_fn(|i| self.lists[i].swap(0, Relaxed).min(u32::from(u16::MAX)) as u16)
     }
+}
+
+/// What the even-show pacer knows of the card's queue, for whoever holds the title's next
+/// tick back to keep that queue short ([`queue_ahead`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueAhead {
+    /// So long after it was sent the card had the last frame's first generated picture done.
+    pub first_done_us: u32,
+    /// A frame of the title's at the card, as expected.
+    pub frame_us: u32,
+    /// Three frames in a row with less than about two thirds of this, and the pictures go by
+    /// their time instead of behind lists, until three have this much again: a hold should
+    /// aim above it.
+    pub least_us: u32,
+}
+
+/// [`QueueAhead`] in one word, 21 bits each, and the highest bit: known.
+static QUEUE_AHEAD: AtomicU64 = AtomicU64::new(0);
+
+impl QueueAhead {
+    const BITS: u32 = 21;
+    const MOST: u64 = (1 << Self::BITS) - 1;
+
+    fn pack(first_done_us: u64, frame_us: u64, least_us: u64) -> u64 {
+        (1 << 63)
+            | first_done_us.min(Self::MOST)
+            | (frame_us.min(Self::MOST) << Self::BITS)
+            | (least_us.min(Self::MOST) << (2 * Self::BITS))
+    }
+
+    fn unpack(word: u64) -> Option<Self> {
+        let at = |place: u32| ((word >> (place * Self::BITS)) & Self::MOST) as u32;
+        (word >> 63 != 0).then(|| Self { first_done_us: at(0), frame_us: at(1), least_us: at(2) })
+    }
+}
+
+/// The card's queue as the even-show pacer saw it last: one atomic load, from any thread.
+/// `None` while the pacer does not run or knows nothing yet (generation off or resting, a
+/// menu, a factor it has no places for): then nothing is to be held back for it.
+pub fn queue_ahead() -> Option<QueueAhead> {
+    QueueAhead::unpack(QUEUE_AHEAD.load(Relaxed))
+}
+
+/// Generation rests ([`rest_generation`]).
+static GENERATION_RESTS: AtomicBool = AtomicBool::new(false);
+/// Frames presented as they are because of it, since it was last said.
+static RESTED: AtomicU64 = AtomicU64::new(0);
+
+/// Whoever knows that the title's own pictures alone are to be shown (a cutscene, Photo
+/// Mode) says so here, from any thread, and says when it is over. It holds from the title's
+/// next present on, which can be of a frame or two before the one being recorded: say it is
+/// over two frames late. The generator's contexts and pictures stay made, so neither end
+/// costs a hitch; the first frame afterwards has no history and generation goes on with the
+/// second. Saying the same again costs a load.
+pub fn rest_generation(rests: bool) {
+    if GENERATION_RESTS.load(Relaxed) == rests || GENERATION_RESTS.swap(rests, Relaxed) == rests {
+        return;
+    }
+    tracing::info!(rests, frames = RESTED.swap(0, Relaxed), "frame generation: rests, by the moment (frames: shown as they are in the last rest)");
 }
 
 /// Whether an injection may be planned now. Besides what the host asks for:
@@ -5160,6 +5465,8 @@ const EVEN_SHOW_MIN_SAMPLES: usize = 7;
 /// Valid real-frame GPU interval bounds (6 ms ..= 100 ms, i.e. 10 ..= 167 real fps).
 const EVEN_SHOW_MIN_REAL_US: u64 = 6_000;
 const EVEN_SHOW_MAX_REAL_US: u64 = 100_000;
+/// So many frames over [`EVEN_SHOW_MAX_REAL_US`] in a row are no hitch any more ([`EVEN_KEEP`]).
+const EVEN_SHOW_LONG_ROW: u32 = 3;
 /// Minimum half-interval accepted from GPU completion (filters batched zero-delta pops).
 const EVEN_SHOW_MIN_HALF_US: u64 = 500;
 /// Timer error deadband (us) around 50/50 split where `bias_us` holds steady (`±0.35 ms`).
@@ -5507,11 +5814,18 @@ struct EvenShowPacer {
     on: bool,
     /// [`even_show_quick`], taken when it is switched on.
     quick: bool,
+    /// [`EVEN_ALL`] or [`EVEN_FOLLOW`]: at 3x the places follow each frame too.
+    follow_all: bool,
+    /// [`EVEN_MISSED`].
+    learn_missed: bool,
+    /// [`EVEN_KEEP`].
+    keep: bool,
     /// Pictures generated to each frame of the title.
     each: u32,
     pending: VecDeque<EvenShowPending>,
-    /// The lists in front of the title's own picture that was done last.
-    kept_list: u32,
+    /// The lists in front of the pictures behind the generated one that were done last (by
+    /// place, from 1).
+    place_lists: [u32; EVEN_SHOW_PLACES],
     armed_fence: u64,
     armed_epoch: u32,
     armed_batch_id: u64,
@@ -5560,6 +5874,8 @@ struct EvenShowPacer {
     timer_locked_err_us: i64,
     timer_lock_hold: u32,
     unstable_streak: u32,
+    /// Frames of more than [`EVEN_SHOW_MAX_REAL_US`] in a row that `keep` let pass.
+    long_row: u32,
 }
 
 impl EvenShowPacer {
@@ -5567,9 +5883,12 @@ impl EvenShowPacer {
         Self {
             on: false,
             quick: false,
+            follow_all: false,
+            learn_missed: false,
+            keep: false,
             each: 1,
             pending: VecDeque::new(),
-            kept_list: 0,
+            place_lists: [0; EVEN_SHOW_PLACES],
             armed_fence: 0,
             armed_epoch: 0,
             armed_batch_id: 0,
@@ -5611,6 +5930,7 @@ impl EvenShowPacer {
             timer_locked_err_us: 0,
             timer_lock_hold: 0,
             unstable_streak: 0,
+            long_row: 0,
         }
     }
 
@@ -5631,7 +5951,7 @@ impl EvenShowPacer {
     fn reset(&mut self) {
         disable_even_show_word();
         self.pending.clear();
-        self.kept_list = 0;
+        self.place_lists = [0; EVEN_SHOW_PLACES];
         self.armed_fence = 0;
         self.disarm();
         self.last_gpu_gen = None;
@@ -5695,6 +6015,7 @@ impl EvenShowPacer {
     }
 
     fn reset_controllers(&mut self) {
+        QUEUE_AHEAD.store(0, Relaxed);
         self.real_len = 0;
         self.real_pos = 0;
         self.last_real_us = 0;
@@ -5715,6 +6036,7 @@ impl EvenShowPacer {
             capped.split.forget_errors();
             capped.late_row = 0;
         }
+        crate::reflex::hold::pacer_needs(0);
         self.bias_us = 0;
         self.timer_err_len = 0;
         self.timer_settle = 0;
@@ -5724,6 +6046,7 @@ impl EvenShowPacer {
         self.timer_locked_err_us = 0;
         self.timer_lock_hold = 0;
         self.unstable_streak = 0;
+        self.long_row = 0;
     }
 
     fn is_locked(&self) -> bool {
@@ -5832,6 +6155,7 @@ impl EvenShowPacer {
             .min(half_us)
             .max(4_000);
         let exit_thresh = half_us.saturating_mul(2) / 5;
+        QUEUE_AHEAD.store(QueueAhead::pack(queue_depth_us, ref_real_us, enter_thresh), Relaxed);
         if queue_depth_us >= enter_thresh {
             self.deep_streak = self.deep_streak.saturating_add(1);
             self.shallow_streak = 0;
@@ -5845,6 +6169,7 @@ impl EvenShowPacer {
                 self.deep_queue = false;
             }
         }
+        crate::reflex::hold::pacer_needs(enter_thresh);
     }
 
     fn target_list_for_bps(med_lists: u32, split_bps: i64) -> usize {
@@ -6114,14 +6439,14 @@ impl EvenShowPacer {
             return;
         }
         // (Of no use without the count the picture's list was picked from.)
-        let quick = self.quick && each == 1;
+        let quick = self.quick && (each == 1 || self.follow_all);
         if quick && self.median_lists().is_none() {
             return;
         }
-        let kept_list = self.kept_list;
+        let list = self.place_lists[place.clamp(1, EVEN_SHOW_PLACES) - 1];
         let Some(split) = self.splits[each - 1][..each].get_mut(place - 1) else { return };
         let stuck = if quick {
-            split.follow(ratio_bps, med_lists, kept_list)
+            split.follow(ratio_bps, med_lists, list)
         } else {
             split.update(ratio_bps, med_lists)
         };
@@ -6261,6 +6586,7 @@ impl EvenShowPacer {
                     !(lo..=hi).contains(&total_us)
                 });
                 self.push_real_interval(total_us);
+                self.long_row = 0;
                 if is_outlier {
                     self.unstable_streak = self.unstable_streak.saturating_add(1);
                     if self.unstable_streak >= 4 {
@@ -6295,6 +6621,12 @@ impl EvenShowPacer {
                 // generated one. The lists are counted anew; the split stays.
                 self.list_len = 0;
                 self.list_pos = 0;
+            } else if self.keep && total_us > EVEN_SHOW_MAX_REAL_US && self.long_row + 1 < EVEN_SHOW_LONG_ROW {
+                // One long frame among others says nothing of the scene: the length of the
+                // frames, their lists, the depth of the queue and the places stay, and the
+                // next frame's pictures go behind their lists. (A menu gives no inputs and
+                // clears all of it, [`step_aside`].)
+                self.long_row += 1;
             } else {
                 // Menu (< 6 ms) or long stall (> 100 ms): reset cleanly so stale state
                 // cannot bias the first frames after returning to gameplay.
@@ -6367,6 +6699,7 @@ impl EvenShowPacer {
             }
             let batched = popped > 0;
             popped += 1;
+            crate::brain::note_picture(now, !batched);
             let sent_us = now
                 .saturating_duration_since(obs.sent_at)
                 .as_micros()
@@ -6393,18 +6726,24 @@ impl EvenShowPacer {
             }
             // With little queued a list that comes after the picture is due lies too far back:
             // where the picture came out instead says so, and the control goes on from there.
+            // At 3x with a deep queue the same: a place that follows goes back by a list or
+            // so a frame, also behind a stall ([`EVEN_SHOW_FOLLOW_MOST_BPS`]).
             let placed = obs.injected
                 || (obs.listed
-                    && !self.deep_queue
-                    && self.capped_place(obs.place).is_some_and(|capped| capped.by_list));
-            if obs.place == obs.each {
-                self.kept_list = obs.lists;
+                    && if self.deep_queue {
+                        self.learn_missed && self.quick && self.each > 1
+                    } else {
+                        self.capped_place(obs.place).is_some_and(|capped| capped.by_list)
+                    });
+            if let Some(list) = (obs.place as usize).checked_sub(1).and_then(|i| self.place_lists.get_mut(i)) {
+                *list = obs.lists;
             }
             if !first && obs.place < obs.each {
                 self.record_between(now, obs.place, placed, batched);
             } else if let Some((dt_g2r_us, dt_r2g_us)) =
                 self.record_gpu_completion(now, first, placed, batched)
             {
+                crate::brain::note_generated(obs.batch_id, dt_g2r_us.saturating_add(dt_r2g_us));
                 let med_lists = self.median_lists().unwrap_or(0);
                 record_even_show_pair(
                     self.each,
@@ -6480,6 +6819,8 @@ impl Drop for Presenting {
     fn drop(&mut self) {
         disable_midframe();
         disable_even_show_word();
+        QUEUE_AHEAD.store(0, Relaxed);
+        crate::reflex::hold::pacer_needs(0);
         // Never close a handle the fence may still signal.
         // SAFETY: the presenting side owns the fence until drop.
         if !self.event.is_invalid() && fence_reached(unsafe { self.fence.GetCompletedValue() }, self.sent) {
@@ -7116,6 +7457,14 @@ impl Presenting {
         } else {
             None
         };
+        // A saved frame's generated pictures (`XIAOHU_CAPTURE_FG_ALL`): the
+        // request stays for the title's own, which is shown behind them.
+        let generated_capture = match shown {
+            Shown::Generated(i) if crate::capture::generated_too() => {
+                held(&pictures.capture).as_ref().and_then(|cap| cap.frame).map(|frame| (frame, i))
+            }
+            _ => None,
+        };
         let mut async_pre = None;
         let mut async_post = None;
         let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
@@ -7176,6 +7525,16 @@ impl Presenting {
                         } else {
                             async_pre = res.record(&host.device, list, source);
                         }
+                    }
+                }
+                if let Some((frame, i)) = generated_capture
+                    && let Some(res) = crate::capture::try_reserve_generated(frame, i)
+                {
+                    if !whole || !pictures.over.is_empty() || was_warped {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        async_pre = res.record(&host.device, list, &back);
+                    } else {
+                        async_pre = res.record(&host.device, list, source);
                     }
                 }
                 if crate::overlay::shown() {
@@ -8154,6 +8513,10 @@ fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
         notify_pacer();
         return Ok(());
     };
+    // Before the wait: where the card does not answer, the presenting side is kept, and
+    // what the pacer knew of the queue would go on holding the title's ticks back
+    // ([`queue_ahead`], `crate::reflex::hold`).
+    p.even_show.reset();
     if p.wait() != Drained::Reached {
         *held(&PRESENTING) = Some(p);
         RETAINED_OFF.store(true, Release);
@@ -8191,7 +8554,7 @@ fn switch_on<const MODS: bool>(
         return current;
     }
     match presenting {
-        Some(p) if auto_target().is_some() && auto_keeps_history(current, wanted, running() == Some(generator)) => {
+        Some(p) if auto_runs() && auto_keeps_history(current, wanted, running() == Some(generator)) => {
             disable_midframe();
             p.mid.reset_for_mode_switch();
             p.even_show.change_factor();
@@ -8235,6 +8598,7 @@ fn switch_on<const MODS: bool>(
         generator.name(),
         wanted + 1
     );
+    crate::picturewatch::warn_of_rivatuner(Some(generator.name()));
     wanted
 }
 
@@ -8314,7 +8678,9 @@ pub(crate) fn present<const MODS: bool>(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let min_fps_changed = observe_min_fps_present(asked() > 0 && crate::dlss::on());
-    let mut target = if min_fps_changed { wanted() } else { admitted_target.unwrap_or_else(wanted) };
+    let auto_changed = auto_before(swap_chain, plain || GENERATION_RESTS.load(Relaxed));
+    let mut target =
+        if min_fps_changed || auto_changed { wanted() } else { admitted_target.unwrap_or_else(wanted) };
     if min_fps_paused() {
         target.1 = 0;
     }
@@ -8400,12 +8766,21 @@ pub(crate) fn present<const MODS: bool>(
         p.copy_spacing = None;
         p.even_show.reset();
     }
-    let auto = auto_target().is_some();
+    let auto = auto_runs();
     // Both factors' pictures, or none: one that comes and goes would start from nothing
     // at each change ([`EvenShowPacer::take_up`]).
     let planned = if auto { auto_planned(generator, each) } else { each };
     if auto {
         AUTO_PLANNED.store(planned, Relaxed);
+        if asked() > AUTO_MOST {
+            static SAID: Once = Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    times = asked() + 1,
+                    "frame generation: XIAOHU_FG_AUTO does nothing at 4x and above, it changes between 2x and 3x (said once)"
+                );
+            });
+        }
         if planned < AUTO_MOST {
             static SAID: Once = Once::new();
             SAID.call_once(|| {
@@ -8419,13 +8794,12 @@ pub(crate) fn present<const MODS: bool>(
         // Turned off in the menu: nothing is set aside for 3x any more, and the next time
         // starts at 2x.
         AUTO_PLANNED.store(0, Relaxed);
-        AUTO_THREE.store(false, Relaxed);
-        *held(&AUTO_FACTOR) = AutoFactor::new();
+        auto_anew();
     }
-    let use_even_show = (even_show_for(even_show_chosen(), generator) || (auto && auto_even_show(even_show_chosen(), generator)))
-        && even_show_times(each, even_show_multi() || (auto && each == AUTO_MOST))
-        && !fence_spacing_enabled()
-        && !midframe_on(host);
+    let use_even_show = even_show_wanted(host, generator, each, auto);
+    p.even_show.follow_all = EVEN_ALL.on() || (auto && EVEN_FOLLOW.on());
+    p.even_show.learn_missed = p.even_show.follow_all && EVEN_MISSED.on();
+    p.even_show.keep = EVEN_KEEP.on();
     if p.even_show.take_up(
         use_even_show,
         p.waiting.iter_mut().map(|w| &mut w.at),
@@ -8453,6 +8827,9 @@ pub(crate) fn present<const MODS: bool>(
     let inputs = held(&SUBMITTED).take();
     if plain {
         return step_aside::<MODS>(presenting, host, swap_chain, &STEPPED_ASIDE);
+    }
+    if GENERATION_RESTS.load(Relaxed) {
+        return step_aside::<MODS>(presenting, host, swap_chain, &RESTED);
     }
     let Some(inputs) = inputs else {
         return step_aside::<MODS>(presenting, host, swap_chain, &NO_INPUTS);
@@ -8510,6 +8887,24 @@ pub(crate) fn present<const MODS: bool>(
     if (p.refused.is_some() || !crate::perf_flags::fg_skip_unused_clock()) && refused_cooldown_active(p.refused, wanted, Instant::now()) {
         return step_aside::<MODS>(presenting, host, swap_chain, failed);
     }
+    // MVFG's passes are made on a thread of their own; until then the title's frames alone.
+    if generator == Generator::Mvfg && !crate::mvfg::ready() {
+        return step_aside::<MODS>(presenting, host, swap_chain, &STEPPED_ASIDE);
+    }
+    // An FSR context this frame has no use for goes before anything else is made, and before the
+    // look at the free memory, of which it has 100 MB and more. The frame is presented as it is;
+    // the wait for the card and the context's end are outside both locks, or the pacer would stand
+    // still for them.
+    let existing = p.feature.as_ref();
+    if should_release_fsr_feature_before_make(
+        crate::ffx::safe_switch(),
+        existing.is_some_and(|f| matches!(f.of, Of::Fsr(_))),
+        existing.is_some_and(|f| f.made_for.serves(wanted)),
+    ) {
+        let shown = step_aside::<MODS>(presenting, host, swap_chain, &STEPPED_ASIDE);
+        let _ = before_fsr_switch();
+        return shown;
+    }
     // (With HDR the later draw converts the colours. Without the pipeline, the
     // planes are copied: they would be missing.)
     let once = if interface_once()
@@ -8526,7 +8921,7 @@ pub(crate) fn present<const MODS: bool>(
     // debounces steady-state pressure (3 consecutive samples < 64 MiB free).
     let headroom_bytes = fg_vram_headroom_bytes(generator);
     if headroom_bytes > 0 {
-        let needs_feature = p.feature.as_ref().is_none_or(|f| f.made_for != wanted);
+        let needs_feature = p.feature.as_ref().is_none_or(|f| !f.made_for.serves(wanted));
         let over_key: Vec<_> =
             over.iter().map(|plane| over_kept(describe(&plane.0.texture).1, once)).collect();
         let needs_pictures = !p.has_free_pictures(picture, planned as usize, &over_key);
@@ -8587,16 +8982,17 @@ pub(crate) fn present<const MODS: bool>(
         }
         return step_aside::<MODS>(presenting, host, swap_chain, failed);
     };
-    if MODS {
-        pictures.title_frame.store(title_frame, Relaxed);
-    }
+    pictures.title_frame.store(title_frame, Relaxed);
+    crate::brain_marks::presented(title_frame, inputs.begun);
     pictures.tick_qpc.store(reflex.tick_qpc(), Relaxed);
     let cut = p.earlier.filter(|_| !p.anew && !inputs.reset).and_then(|earlier| cut_between(&earlier, &view));
     if let Some(jump) = cut {
         note_unflagged_cut(title_frame, jump);
         crate::turns::cut();
     }
-    let cut_reset = cut.is_some() && cut_reset_enabled();
+    // (MVFG's finer form always takes them: it has no use for a frame between.)
+    let finer = generator == Generator::Mvfg && crate::mvfg::fine_ready();
+    let cut_reset = cut.is_some() && (finer || cut_reset_enabled());
     let anew = crate::mvfg::starts_anew(p.anew, inputs.reset || cut_reset, p.earlier.is_some());
     let mut dlss_history = p.dlss_history;
     let decision = frame_reset(generator, &mut dlss_history, now, anew);
@@ -8625,31 +9021,7 @@ pub(crate) fn present<const MODS: bool>(
             None
         };
     }
-    let existing_is_fsr = p.feature.as_ref().is_some_and(|f| matches!(f.of, Of::Fsr(_)));
-    let existing_matches = p.feature.as_ref().is_some_and(|f| f.made_for == wanted);
-    if should_release_fsr_feature_before_make(
-        crate::ffx::safe_switch(),
-        wanted.generator,
-        existing_is_fsr,
-        existing_matches,
-    ) {
-        if p.wait() != Drained::Reached {
-            tracing::warn!(
-                "FSR safe switch: timed out draining GPU before replacing FSR FG context; stepping aside"
-            );
-            return step_aside::<MODS>(presenting, host, swap_chain, failed);
-        }
-        p.land();
-        p.retiring.clear();
-        drop(p.feature.take());
-        let releases = FSR_SWITCH_RELEASES.fetch_add(1, Relaxed) + 1;
-        tracing::info!(
-            releases,
-            render = format_args!("{}x{}", wanted.render[0], wanted.render[1]),
-            "FSR frame generation: released old context after GPU drain before recreate (XIAOHU_FSR_SAFE_SWITCH)"
-        );
-    }
-    let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let mut feature = p.feature.clone().filter(|f| f.made_for.serves(wanted));
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
@@ -8826,25 +9198,31 @@ pub(crate) fn present<const MODS: bool>(
                     Of::Mvfg(context) => {
                         // (With `XIAOHU_FG_AUTO` there can be one more than this frame has.)
                         let outputs = &pictures.generated[..pictures.generated.len().min(each as usize)];
-                        let pick = crate::mvfg::pick(tables_in_use, outputs.len(), false);
+                        // Where the interface is in the picture itself, the finer form generates from the
+                        // picture without it and puts it back.
+                        let bare = hudless.as_ref().filter(|h| finer && describe(h).1 == describe(&pictures.kept).1);
+                        let pick = crate::mvfg::pick(tables_in_use, outputs.len(), bare.is_some());
                         if pick == crate::mvfg::Pick::Full {
                             tables_full = true;
                         } else {
                             tables_taken = pick.tables();
+                            let bare = bare.filter(|_| pick.bare());
                             let frame = crate::mvfg::Frame {
                                 depth: &inputs.copies.depth,
                                 vectors: &inputs.copies.vectors,
-                                picture: &pictures.kept,
+                                picture: bare.unwrap_or(&pictures.kept),
                                 outputs,
                                 size,
                                 format,
-                                render: feature.made_for.render,
+                                render: wanted.render,
                                 depth_size: inputs.render,
                                 vectors_scale: inputs.vectors_scale,
                                 planes: inputs.planes,
                                 depth_inverted: inputs.depth_inverted,
                                 reset,
-                                bare: pick.bare(),
+                                jitter: inputs.jitter,
+                                fine: finer,
+                                with_interface: bare.map(|_| &pictures.kept),
                             };
                             match context.generate(list, &frame) {
                                 Ok(old) => replaced_history = old,
@@ -8874,6 +9252,9 @@ pub(crate) fn present<const MODS: bool>(
     if ran {
         let sent = p.sent;
         p.mvfg_tables.hold(sent, tables_taken);
+        // The end of the frame's own work, whichever generator made the
+        // pictures and however they are shown.
+        crate::reflex::hold::sent(&p.fence, sent);
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
@@ -8969,9 +9350,26 @@ pub(crate) fn present<const MODS: bool>(
     // in both pacing modes (the even-pace branch below returns early).
     if eval_ok {
         crate::host::frames_generated();
-        if auto && planned == AUTO_MOST {
+        crate::brain::note_step(p.step, use_even_show);
+        if auto && asked() <= AUTO_MOST {
+            // 3x without places for its pictures shows every third one 13 ms long, and looks
+            // worse than an even 2x (24 Dec): only where they go behind lists. (Without
+            // XIAOHU_FG_EVEN_PACE none do.)
+            let even = even_pace && even_show_wanted(host, generator, AUTO_MOST, true) && even_show_can_inject(host);
+            if planned == AUTO_MOST && !even {
+                static SAID: Once = Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "frame generation: XIAOHU_FG_AUTO stays at 2x while the pictures of 3x cannot be shown evenly (even frames off, V-Sync without XIAOHU_FG_EVEN_ALL=1, a composed window; said once)"
+                    );
+                });
+            }
             // Taken at the title's next present ([`wanted`]).
-            observe_auto(now, p.interval, swap_chain);
+            observe_auto(now, p.interval, swap_chain, planned == AUTO_MOST && even);
+            if crate::brain::gears() {
+                let hz = monitor_hz(swap_chain);
+                crate::brain::gear(now, p.interval, hz, planned == AUTO_MOST && even, asked() == AUTO_MOST);
+            }
         }
     }
     let interval = p.interval;
@@ -9000,6 +9398,7 @@ pub(crate) fn present<const MODS: bool>(
         let base = Instant::now();
         let batch_id = p.next_batch_id;
         p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
+        crate::brain::note_batch(batch_id, inputs.begun);
         let step = interval / (each + 1);
         if use_even_show {
             // Disarm any stale list target from the prior frame and flush what is left
@@ -9175,6 +9574,7 @@ pub(crate) fn present<const MODS: bool>(
                 let base = sent;
                 let batch_id = p.next_batch_id;
                 p.next_batch_id = p.next_batch_id.wrapping_add(1).max(1);
+                crate::brain::note_batch(batch_id, inputs.begun);
                 let step = interval / (each + 1);
                 let kept_delay = if use_even_show && each == 1 {
                     let med_lists = p.even_show.median_lists().unwrap_or(0);
@@ -9257,7 +9657,9 @@ pub(crate) fn present<const MODS: bool>(
                     each,
                     fsr_kept: use_fsr_kept_timer,
                 });
-                p.anchor = if !use_even_show && sc.is_some() && pace_made_enabled() {
+                // (FSR's timer keeps the title's picture to its own clock: moved along with
+                // the generated one it would lose the phase the next frame counts from.)
+                p.anchor = if !use_even_show && !use_fsr_kept_timer && sc.is_some() && pace_made_enabled() {
                     Some(PaceAnchor {
                         fence_value: p.sent,
                         batch_id,
@@ -9312,17 +9714,16 @@ fn should_check_input_sizes(generator: Generator, safe_switch: bool) -> bool {
 }
 
 /// Whether `present()` must drain the GPU and destroy the existing FSR FG
-/// context before calling `make_feature` for a mismatched `wanted` shape so two
-/// 4K FSR 4 ML FG contexts never coexist in VRAM and the old context is never
-/// dropped on `xiaohu-frame-pacer`.
+/// context before calling `make_feature` for a mismatched `wanted` shape or
+/// another generator, so two 4K FSR 4 ML FG contexts never coexist in VRAM and
+/// the old context is never dropped on `xiaohu-frame-pacer`.
 #[inline]
 fn should_release_fsr_feature_before_make(
     safe_switch: bool,
-    generator: Generator,
     existing_is_fsr: bool,
     existing_matches: bool,
 ) -> bool {
-    safe_switch && generator == Generator::Fsr && existing_is_fsr && !existing_matches
+    safe_switch && existing_is_fsr && !existing_matches
 }
 
 /// The swap chain's buffers are about to be made again: nothing of ours
@@ -9384,7 +9785,8 @@ fn a_drained_presenter_never_replaces_a_new_one_nor_outlives_being_turned_off() 
     assert_eq!(*held(&slot), None);
 }
 
-/// Live FSR quality / render-size change teardown (`XIAOHU_FSR_SAFE_SWITCH`):
+/// Teardown at a live change of FSR's quality or render size, or from FSR's
+/// generation to another generator (`XIAOHU_FSR_SAFE_SWITCH`):
 /// drains all in-flight FG GPU lists via [`take_for_resize`], then releases
 /// retired objects, destroys any existing `Of::Fsr` frame-generation context
 /// while the GPU is idle (preventing two simultaneous 4K FSR 4 ML FG contexts
@@ -9412,7 +9814,7 @@ pub(crate) fn before_fsr_switch() -> Option<()> {
         let releases = FSR_SWITCH_RELEASES.fetch_add(1, Relaxed) + 1;
         tracing::info!(
             releases,
-            "FSR frame generation: drained GPU, destroyed old context, and cleared stale input copies on quality switch (XIAOHU_FSR_SAFE_SWITCH)"
+            "FSR frame generation: drained GPU, destroyed old context, and cleared stale input copies on a switch (XIAOHU_FSR_SAFE_SWITCH)"
         );
     }
     put_back(drained);
@@ -9437,6 +9839,13 @@ pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option
     }
     drop(old);
     Some(())
+}
+
+/// `f`, a call on the swap chain that is no present, while the pacer makes
+/// none. Not under [`PRESENTING`].
+pub(crate) fn between_presents<T>(f: impl FnOnce() -> T) -> T {
+    let _swap = held(&SWAP_PRESENT);
+    f()
 }
 
 /// The host serializes title presents with resize and retirement. Taking
@@ -9556,6 +9965,7 @@ pub(crate) mod recreate_test {
                 fov_degrees: 60.0,
                 aspect: 16.0 / 9.0,
             }),
+            begun: 0,
         }
     }
 
@@ -10267,7 +10677,9 @@ fn pacer<const MODS: bool>() {
         // `PRESENTING`, then release `PRESENTING` BEFORE DWM `Present()`.
         let _swap = held(&SWAP_PRESENT);
         let mut skipped_gen = 0u64;
-        let mut arm_after_present: Option<(u32, usize, u64)> = None;
+        // The frame, the list, the batch and the place of the picture to arm once the
+        // present is through.
+        let mut arm_after_present: Option<(u32, usize, u64, u32)> = None;
         // Lists of the title's between the last frame's first picture and this one's.
         let mut lists_before = 0u32;
         // Those sent before a picture that goes by its time.
@@ -10345,7 +10757,7 @@ fn pacer<const MODS: bool>() {
                             }
                             if let Some(targets) = targets {
                                 p.even_show.arm(new_epoch, item.batch_id, targets);
-                                arm_after_present = Some((new_epoch, targets[0] as usize, item.batch_id));
+                                arm_after_present = Some((new_epoch, targets[0] as usize, item.batch_id, 1));
                             } else {
                                 p.even_show.disarm();
                             }
@@ -10357,7 +10769,10 @@ fn pacer<const MODS: bool>() {
                             if !p.even_show.waits_for_lists(item.batch_id) {
                                 p.even_show.disarm();
                             } else if let Some(next) = p.even_show.place_sent(place, item.each) {
-                                let _ = even_show_arm_for_epoch_word(&EVEN_SHOW_WORD, epoch, next as usize);
+                                // Behind the present, as for the first: an injection cannot
+                                // have the lock before, and gives up after half a millisecond,
+                                // and a list that went by meanwhile has to be seen.
+                                arm_after_present = Some((epoch, next as usize, item.batch_id, place + 1));
                             }
                         }
                     }
@@ -10375,7 +10790,8 @@ fn pacer<const MODS: bool>() {
                         && item.shown == Shown::Generated(0)
                         && sc.is_some()
                         && pace_made_enabled()
-                        && p.waiting.front().is_some_and(|w| w.batch_id == item.batch_id)
+                        // (Not what FSR's timer keeps to its own clock.)
+                        && p.waiting.front().is_some_and(|w| w.batch_id == item.batch_id && !w.fsr_kept)
                     {
                         p.anchor = Some(PaceAnchor {
                             fence_value: p.sent,
@@ -10423,23 +10839,16 @@ fn pacer<const MODS: bool>() {
             }
         }
         drop(_swap);
-        if let Some((epoch, target_list, batch_id)) = arm_after_present
-            && even_show_arm_for_epoch_word(&EVEN_SHOW_WORD, epoch, target_list)
-                == EvenShowArm::AlreadyPassed
-        {
+        if let Some((epoch, target_list, batch_id, place)) = arm_after_present {
             let mut presenting = held(&PRESENTING);
             let _pacer_hold = crate::framewaits::present_part(crate::framewaits::PresentPart::PacerLockHold);
             if let Some(p) = presenting.as_mut()
-                && p.even_show.armed_epoch == epoch
-                && p.even_show.waits_for_lists(batch_id)
+                && even_show_arm_behind_present(&EVEN_SHOW_WORD, &p.even_show, (epoch, batch_id), target_list)
+                    == EvenShowArm::AlreadyPassed
             {
                 // (The next one's list is waited for once this one is shown.)
-                if let Some(front) = p.waiting.front_mut()
-                    && front.batch_id == batch_id
-                    && front.place() == 1
-                {
-                    front.at = Instant::now();
-                }
+                let front = p.waiting.front_mut().map(|w| (w.batch_id, w.place(), &mut w.at));
+                due_behind_passed_list(front, batch_id, place, Instant::now());
             }
         }
     }
@@ -10603,6 +11012,8 @@ mod tests {
         assert_eq!(cap_dlssg_count(2, Some(6_144), false), (1, true));
         // RTX 4060 8 GB (hardware max 1 = 2x): already 2x, not marked capped.
         assert_eq!(cap_dlssg_count(1, Some(8_192), false), (1, false));
+        // At 2x Streamline's side does not ask for the card's memory at all.
+        assert_eq!((cap_by_card_memory(0), cap_by_card_memory(1)), ((1, false), (1, false)));
         // Explicit escape hatch VICTORY_FG_NO_8GB_CAP=1 bypasses the 8 GB cap.
         assert_eq!(cap_dlssg_count(5, Some(8_151), true), (5, false));
     }
@@ -10614,11 +11025,11 @@ mod tests {
         let budget = 7_500 * mb;
 
         // Default headroom is 0 on >= 8.5 GiB GPUs, 384 MiB on 8 GB cards and DLSS-G,
-        // 160 MiB for FSR 3 FG on <= 6.5 GiB (6 GB) cards, and explicit env overrides
+        // 160 MiB for FSR 3 FG and MVFG on <= 6.5 GiB (6 GB) cards, and explicit env overrides
         // (including "0") always win.
         assert_eq!(DEFAULT_FG_VRAM_HEADROOM_MB, 0);
         assert_eq!(DEFAULT_FG_VRAM_HEADROOM_8GB_MB, 384);
-        assert_eq!(DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB, 160);
+        assert_eq!(DEFAULT_FG_VRAM_HEADROOM_6GB_MB, 160);
         assert_eq!(parse_headroom_mb(None, None, None, Generator::Dlss), 0);
         assert_eq!(parse_headroom_mb(None, Some(11_200), Some(12_288), Generator::Dlss), 0);
         assert_eq!(parse_headroom_mb(None, Some(11_200), Some(12_288), Generator::Fsr), 0);
@@ -10631,12 +11042,13 @@ mod tests {
         assert_eq!(parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Fsr), 384);
         assert_eq!(parse_headroom_mb(None, Some(6_400), Some(8_192), Generator::Fsr), 384);
         assert_eq!(parse_headroom_mb(None, Some(8_192), None, Generator::Fsr), 384);
-        // 6 GB GPUs (<= 6.5 GiB = 6,656 MiB dedicated VRAM): FSR 3 uses 160 MiB, DLSS-G stays 384 MiB.
+        // 6 GB GPUs (<= 6.5 GiB = 6,656 MiB dedicated VRAM): FSR 3 and MVFG use 160 MiB, DLSS-G stays 384 MiB.
         assert_eq!(parse_headroom_mb(None, Some(5_300), Some(5_980), Generator::Fsr), 160);
         assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Fsr), 160);
         assert_eq!(parse_headroom_mb(None, Some(5_800), Some(6_656), Generator::Fsr), 160);
         assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Dlss), 384);
-        assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Mvfg), 384);
+        assert_eq!(parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Mvfg), 160);
+        assert_eq!(parse_headroom_mb(None, Some(7_500), Some(8_192), Generator::Mvfg), 384);
         // Explicit env overrides always take precedence.
         assert_eq!(parse_headroom_mb(Some("0"), Some(7_500), Some(8_192), Generator::Dlss), 0);
         assert_eq!(parse_headroom_mb(Some("0"), Some(5_300), Some(6_144), Generator::Fsr), 0);
@@ -10749,7 +11161,7 @@ mod tests {
         );
         assert_eq!(
             parse_headroom_mb(None, Some(5_300), Some(6_144), Generator::Fsr),
-            DEFAULT_FG_VRAM_HEADROOM_6GB_FSR_MB
+            DEFAULT_FG_VRAM_HEADROOM_6GB_MB
         );
         assert_eq!(parse_headroom_mb(Some("0"), Some(7_500), Some(8_192), Generator::Dlss), 0);
         assert_eq!(parse_headroom_mb(Some("768"), Some(16_384), Some(16_384), Generator::Dlss), 768);
@@ -11003,6 +11415,22 @@ pub(crate) fn asked_count() -> u32 {
     let upscaler_on = crate::dlss::on();
     log_stood_down_if_needed(chosen(), asked_count, upscaler_on);
     effective_asked_count(asked_count, upscaler_on)
+}
+
+#[cfg(test)]
+#[test]
+fn a_generator_between_off_and_on_is_not_taken_for_streamline_s() {
+    for generator in Generator::ALL {
+        for streamline in [false, true] {
+            assert_eq!(live_name_of(1, Some(generator), || streamline), Some(generator.name()));
+            assert_eq!(live_name_of(0, Some(generator), || streamline), None);
+        }
+    }
+    // Its count is there, its name not yet, or no more.
+    assert_eq!(live_name_of(1, None, || false), None);
+    assert_eq!(live_name_of(1, None, || true), None);
+    assert_eq!(live_name_of(0, None, || true), Some("Streamline DLSS"));
+    assert_eq!(live_name_of(0, None, || false), None);
 }
 
 /// The copies and both optional outputs survive together until the
@@ -11303,6 +11731,40 @@ fn streamline_rejections_are_named_in_check_order() {
         rejection([0, 0], [1920, 1080], [f32::NAN; 4], [0.1, 1000.0]),
         Some(StreamlineRejected::Size)
     );
+}
+
+/// The camera of the frame [`nr_inputs`] last gave.
+static NR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
+
+/// The inputs of the frame last submitted for DLSS 5 (`crate::dlss_nr`), which
+/// runs before the present takes them: they stay for frame generation. To be
+/// asked once a dispatch. `None`: none, or not of the copies' size.
+pub(crate) fn nr_inputs() -> Option<crate::dlss_nr::NrInputs> {
+    let submitted = held(&SUBMITTED);
+    let inputs = submitted.as_ref()?;
+    if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return None;
+    }
+    let view = inputs.camera.as_ref().and_then(|camera| View::of(camera, inputs));
+    let earlier = std::mem::replace(&mut *held(&NR_EARLIER), view);
+    Some(crate::dlss_nr::NrInputs {
+        copies: inputs.copies.clone(),
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        jitter: inputs.jitter,
+        depth_inverted: inputs.depth_inverted,
+        cut: earlier.zip(view).is_some_and(|(earlier, now)| cut_between(&earlier, &now).is_some()),
+    })
+}
+
+/// DLSS 5 is done with the inputs: with nothing else that reads them, their
+/// textures go.
+pub(crate) fn nr_let_go() {
+    *held(&NR_EARLIER) = None;
+    if !generation_reads_inputs() {
+        forget_inputs();
+    }
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
@@ -12517,13 +12979,22 @@ const AUTO_MOST: u32 = 2;
 /// The lowest and the highest rate `XIAOHU_FG_AUTO` takes for a target.
 const AUTO_LEAST_HZ: f64 = 40.0;
 const AUTO_HIGHEST_HZ: f64 = 1000.0;
-/// The rate of the title's frames has to be this far past the middle ([`auto_middle`]) for a
-/// change, either way. One more picture costs the card 0.3 to 0.6 ms of some 21 (measured
-/// with MVFG at 1080p), 3 %: 3x cannot bring itself back to 2x and round again.
+/// With a rate given: the title's rate has to be this far past the middle, where 2x falls as
+/// far short of it as 3x goes past it, for a change, either way. One more picture costs the
+/// card 0.3 to 0.6 ms of some 21 (measured with MVFG at 1080p), 3 %: 3x cannot bring itself
+/// back to 2x and round again.
 const AUTO_BAND: f64 = 0.05;
-/// How long it has to be past it: before 3x, and before 2x again.
-const AUTO_TO_THREE: Duration = Duration::from_millis(1500);
-const AUTO_TO_TWO: Duration = Duration::from_secs(3);
+/// By the monitor: one picture more only while all of them together stay under this part of
+/// what the screen can follow, and one less as soon as they do not fit.
+const AUTO_ROOM: f64 = 0.92;
+/// By the monitor: 3x only from this rate of the title's own frames on, and 2x again under
+/// the second: two generated pictures in a row over more than 27 ms smear what comes into view.
+const AUTO_LEAST_REAL: f64 = 40.0;
+const AUTO_LEAST_REAL_STAYS: f64 = 37.0;
+/// How long another count has to be the right one before it is taken.
+const AUTO_HOLD: Duration = Duration::from_secs(3);
+/// So long after a change no picture more is taken up. (One less is: too many are torn.)
+const AUTO_REST: Duration = Duration::from_secs(10);
 /// Time constant of the smoothed frame time, in seconds.
 const AUTO_TAU_SECS: f64 = 0.5;
 /// Longer than this between two generated frames (a menu, a load, a stall): the count of
@@ -12584,7 +13055,18 @@ fn auto_in_force(asked: u32, said: Option<AutoTarget>) -> Option<AutoTarget> {
 /// `XIAOHU_FG_AUTO`, off by default: 2x, and 3x while the scene is heavy, so that the rate
 /// of the shown pictures stays near a target.
 fn auto_target() -> Option<AutoTarget> {
+    // Never two masters: the brain's own rule (`crate::brain::gear`) goes over this one.
+    if crate::brain::gears() {
+        return None;
+    }
     auto_in_force(AUTO_ASKED.load(Relaxed), auto_said())
+}
+
+/// Whether the factor can change by itself, by `XIAOHU_FG_AUTO` or by the brain: there are
+/// pictures for 3x then, and a change keeps the history. (In a cutscene too, where the brain
+/// leaves the player's own count.)
+fn auto_runs() -> bool {
+    crate::brain::gears() || auto_target().is_some()
 }
 
 /// What the switch says. Read once.
@@ -12612,13 +13094,71 @@ fn auto_said() -> Option<AutoTarget> {
     })
 }
 
-/// The rate of the title's own frames around which 2x and 3x change places. A rate given:
-/// where 2x falls as far short of it as 3x goes past it. The monitor's: a third of it, since
-/// what 3x shows above it is torn or never seen. `None`: the monitor's rate is not known.
-fn auto_middle(target: AutoTarget, monitor_hz: impl FnOnce() -> Option<f64>) -> Option<f64> {
-    match target {
-        AutoTarget::Rate(rate) => Some(rate * 0.4),
-        AutoTarget::Monitor => monitor_hz().map(|hz| hz / 3.0),
+/// The most pictures a second that a screen of `hz` with a variable refresh rate follows one
+/// by one. Up to the screen's own rate some come too early for it, and are torn or wait: the
+/// rule of the card makers' low latency modes stays 157 of 165, 138 of 144, 116 of 120 and
+/// 59 of 60.
+pub(crate) fn screen_follows(hz: f64) -> f64 {
+    hz - hz * hz / 3600.0
+}
+
+/// At which rates of the title's own frames none, one or two are generated to each. Never
+/// three: 4 times 40 is more than a screen of 165 follows, and beyond that a fourth present
+/// waits ([`EVEN_ALL`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AutoRule {
+    /// None from this rate on, and again one under the second. 0: never any.
+    none_over: f64,
+    one_under: f64,
+    /// Two are taken up from the first of these rates to the second, and stay so.
+    two_begin: [f64; 2],
+    two_stay: [f64; 2],
+}
+
+impl AutoRule {
+    /// `None`: the monitor's rate is not known.
+    fn of(target: AutoTarget, monitor_hz: impl FnOnce() -> Option<f64>) -> Option<Self> {
+        match target {
+            AutoTarget::Rate(rate) => {
+                let middle = rate * 0.4;
+                Some(Self {
+                    none_over: f64::INFINITY,
+                    one_under: f64::INFINITY,
+                    two_begin: [0.0, middle * (1.0 - AUTO_BAND)],
+                    two_stay: [0.0, middle * (1.0 + AUTO_BAND)],
+                })
+            }
+            AutoTarget::Monitor => {
+                let most = screen_follows(monitor_hz()?);
+                let (at_2x, at_3x) = (most / 2.0, most / 3.0);
+                // (60 Hz: 2x would need the title under 30 frames.)
+                let any = at_2x >= AUTO_LEAST_REAL;
+                Some(Self {
+                    none_over: if any { at_2x } else { 0.0 },
+                    one_under: if any { at_2x * AUTO_ROOM } else { 0.0 },
+                    // (120 Hz: from 40 to 36, never.)
+                    two_begin: [AUTO_LEAST_REAL, at_3x * AUTO_ROOM],
+                    two_stay: [AUTO_LEAST_REAL_STAYS, at_3x],
+                })
+            }
+        }
+    }
+
+    /// Whether anything is generated for this screen at all.
+    const fn any(&self) -> bool {
+        self.one_under > 0.0
+    }
+
+    /// The count for `rate` frames of the title's a second while `count` are generated;
+    /// `two`: 3x can be had, and evenly shown.
+    fn count(&self, count: u32, rate: f64, two: bool) -> u32 {
+        let within = |[low, high]: [f64; 2]| low <= rate && rate <= high;
+        match count {
+            0 => u32::from(rate < self.one_under),
+            _ if rate > self.none_over => 0,
+            1 => 1 + u32::from(two && within(self.two_begin)),
+            _ => 1 + u32::from(two && within(self.two_stay)),
+        }
     }
 }
 
@@ -12639,10 +13179,21 @@ fn auto_unlocked(generator: Generator) -> bool {
 
 /// The count that runs where `count` would without `XIAOHU_FG_AUTO`.
 fn auto_count(generator: Generator, asked: u32, count: u32, most: u32) -> u32 {
-    if count == 0 || auto_target().is_none() || !auto_may(asked, most, auto_unlocked(generator)) {
+    if count != 0
+        && let Some(three) = crate::brain::three()
+        && auto_may(asked, most, auto_unlocked(generator))
+    {
+        return if three { AUTO_MOST } else { 1 };
+    }
+    if count == 0 || asked > AUTO_MOST || auto_target().is_none() {
         return count;
     }
-    if AUTO_THREE.load(Relaxed) { AUTO_MOST } else { 1 }
+    auto_or_none(AUTO_COUNT.load(Relaxed), count, auto_may(asked, most, auto_unlocked(generator)))
+}
+
+/// `auto` where 3x may be had; where not, `count` or none.
+const fn auto_or_none(auto: u32, count: u32, may: bool) -> u32 {
+    if auto == 0 || may { auto } else { count }
 }
 
 /// The generated pictures there are to be textures for while `each` are generated.
@@ -12663,84 +13214,169 @@ const fn auto_keeps_history(current: u32, wanted: u32, same_generator: bool) -> 
     same_generator && 1 <= current && current <= AUTO_MOST && 1 <= wanted && wanted <= AUTO_MOST
 }
 
-/// Which of 2x and 3x the scene asks for.
+/// How many generated pictures the scene and the screen ask for.
 struct AutoFactor {
     last: Option<Instant>,
     frame_secs: Option<f64>,
-    past_since: Option<Instant>,
-    three: bool,
+    /// Another count is the right one: which, and since when.
+    past: Option<(u32, Instant)>,
+    changed: Option<Instant>,
+    count: u32,
 }
 
 impl AutoFactor {
     const fn new() -> Self {
-        Self { last: None, frame_secs: None, past_since: None, three: false }
+        Self { last: None, frame_secs: None, past: None, changed: None, count: 1 }
     }
 
-    /// A frame of the title's was generated to at `now`, `interval` after the one before it.
-    /// `Some(rate)` if the factor changed, with the rate of the title's frames.
-    fn observe(&mut self, now: Instant, interval: Duration, middle: f64) -> Option<f64> {
+    /// The title presents at `now`, its frames `interval` apart (`None`: as they come here).
+    /// `two`: 3x can be had, and evenly shown. `still`: the player aims, or a cutscene or a
+    /// menu runs ([`auto_waits`]): the frame time is not the scene's, and a change would be
+    /// seen. True: another count from now on.
+    fn observe(&mut self, now: Instant, interval: Option<Duration>, rule: &AutoRule, two: bool, still: bool) -> bool {
         let since_last = self.last.replace(now).map(|last| now.saturating_duration_since(last));
-        if since_last.is_none_or(|gap| gap > AUTO_GAP) {
+        if still || since_last.is_none_or(|gap| gap > AUTO_GAP) {
             self.frame_secs = None;
-            self.past_since = None;
+            self.past = None;
         }
-        let secs = interval.as_secs_f64();
+        if !rule.any() {
+            // Nothing to weigh, whatever the title's rate is.
+            return self.take(0, now);
+        }
+        if still {
+            return false;
+        }
+        let Some(secs) = interval.or(since_last.filter(|gap| *gap <= AUTO_GAP)).map(|d| d.as_secs_f64()) else {
+            return false;
+        };
         let smooth = match self.frame_secs {
             Some(before) => before + (1.0 - (-secs / AUTO_TAU_SECS).exp()) * (secs - before),
             None => secs,
         };
         self.frame_secs = Some(smooth);
-        let rate = 1.0 / smooth.max(1e-6);
-        let (past, hold) = if self.three {
-            (rate > middle * (1.0 + AUTO_BAND), AUTO_TO_TWO)
-        } else {
-            (rate < middle * (1.0 - AUTO_BAND), AUTO_TO_THREE)
+        let count = rule.count(self.count, 1.0 / smooth.max(1e-6), two);
+        if count == self.count {
+            self.past = None;
+            return false;
+        }
+        // (The same way counts: between 2x and none, one frame says this and one that, and 3x
+        // would stay over what the screen follows for as long as they do.)
+        let since = match self.past {
+            Some((other, since)) if (other < self.count) == (count < self.count) => since,
+            _ => now,
         };
-        if !past {
-            self.past_since = None;
-            return None;
+        self.past = Some((count, since));
+        let long = |since: Instant, least: Duration| now.saturating_duration_since(since) >= least;
+        let rested = count < self.count || self.changed.is_none_or(|at| long(at, AUTO_REST));
+        rested && long(since, AUTO_HOLD) && self.take(count, now)
+    }
+
+    fn take(&mut self, count: u32, now: Instant) -> bool {
+        self.past = None;
+        if self.count == count {
+            return false;
         }
-        let since = *self.past_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < hold {
-            return None;
-        }
-        self.past_since = None;
-        self.three = !self.three;
-        Some(rate)
+        self.count = count;
+        self.changed = Some(now);
+        true
+    }
+
+    /// The title's frames a second as last seen; 0: not known.
+    fn rate(&self) -> f64 {
+        self.frame_secs.map_or(0.0, |secs| 1.0 / secs.max(1e-6))
     }
 }
 
 static AUTO_FACTOR: Mutex<AutoFactor> = Mutex::new(AutoFactor::new());
-/// [`AutoFactor::three`], for [`auto_count`].
-static AUTO_THREE: AtomicBool = AtomicBool::new(false);
+/// [`AutoFactor::count`], for [`auto_count`].
+static AUTO_COUNT: AtomicU32 = AtomicU32::new(1);
 /// [`auto_planned`] of the last present; 0 without `XIAOHU_FG_AUTO`.
 static AUTO_PLANNED: AtomicU32 = AtomicU32::new(0);
 
-/// Tells `XIAOHU_FG_AUTO` of a frame that was generated to.
-fn observe_auto(now: Instant, interval: Duration, swap_chain: &IDXGISwapChain3) {
-    let Some(target) = auto_target() else { return };
-    let middle = auto_middle(target, || {
-        // SAFETY: the live swap chain of the present under way.
-        let window = unsafe { swap_chain.GetHwnd() }.ok()?;
-        let rate = crate::outputrate::monitor_refresh(window.0 as usize)?;
-        Some(f64::from(rate.num) / f64::from(rate.den.max(1)))
-    });
-    let Some(middle) = middle else {
+/// `XIAOHU_FG_AUTO` starts from 2x again.
+fn auto_anew() {
+    *held(&AUTO_FACTOR) = AutoFactor::new();
+    AUTO_COUNT.store(1, Relaxed);
+}
+
+/// The rate of the monitor the swap chain's window is on.
+fn monitor_hz(swap_chain: &IDXGISwapChain3) -> Option<f64> {
+    // SAFETY: the live swap chain of the present under way.
+    let window = unsafe { swap_chain.GetHwnd() }.ok()?;
+    let rate = crate::outputrate::monitor_refresh(window.0 as usize)?;
+    Some(f64::from(rate.num) / f64::from(rate.den.max(1)))
+}
+
+/// The rule for `target` on the monitor of the swap chain's window.
+fn auto_rule(target: AutoTarget, swap_chain: &IDXGISwapChain3) -> Option<AutoRule> {
+    let rule = AutoRule::of(target, || monitor_hz(swap_chain));
+    if rule.is_none() {
         static SAID: Once = Once::new();
         SAID.call_once(|| {
             tracing::warn!("frame generation: XIAOHU_FG_AUTO does not know the monitor's rate and stays as it is; give it a rate");
         });
-        return;
-    };
+    }
+    rule
+}
+
+/// Whether the time of the frames now says nothing of the scene: the player aims, a cutscene,
+/// a menu, the map or a load. Where no moment was ever `known` it always counts.
+fn auto_waits(moment: Option<crate::moment::Moment>, known: bool) -> bool {
+    moment.map_or(known, |m| !m.playing || m.zoomed || m.cinematic)
+}
+
+/// `alone`: the title's own picture is shown alone, whatever the rate is.
+fn auto_step(now: Instant, interval: Option<Duration>, rule: &AutoRule, two: bool, alone: bool) -> bool {
+    crate::moment::want();
+    let still = alone || auto_waits(crate::moment::now(), crate::moment::known());
     let mut factor = held(&AUTO_FACTOR);
-    if let Some(rate) = factor.observe(now, interval, middle) {
-        AUTO_THREE.store(factor.three, Relaxed);
-        tracing::info!(
-            real_fps = format_args!("{rate:.1}"),
-            middle = format_args!("{middle:.1}"),
-            "frame generation: the scene asks for {}x (XIAOHU_FG_AUTO)",
-            if factor.three { AUTO_MOST + 1 } else { 2 }
-        );
+    if !factor.observe(now, interval, rule, two, still) {
+        return false;
+    }
+    AUTO_COUNT.store(factor.count, Relaxed);
+    let (count, rate) = (factor.count, factor.rate());
+    drop(factor);
+    tracing::info!(
+        real_fps = format_args!("{rate:.1}"),
+        none_over = format_args!("{:.1}", rule.none_over),
+        three_up_to = format_args!("{:.1}", rule.two_stay[1]),
+        "frame generation: the scene and the screen ask for {} (XIAOHU_FG_AUTO)",
+        match count {
+            0 => "none",
+            1 => "2x",
+            _ => "3x",
+        }
+    );
+    true
+}
+
+/// At the begin of a present of the title's, generated to or not: whether there is a count
+/// at all for this screen, and while there is none, whether one is due again. True: the
+/// count changed. `alone`: this picture is shown alone in any case.
+fn auto_before(swap_chain: &IDXGISwapChain3, alone: bool) -> bool {
+    let Some(target) = auto_target() else {
+        let changed = AUTO_COUNT.load(Relaxed) != 1;
+        if changed {
+            auto_anew();
+        }
+        return changed;
+    };
+    if !(1..=AUTO_MOST).contains(&asked()) || !crate::dlss::on() {
+        return false;
+    }
+    let Some(rule) = auto_rule(target, swap_chain) else { return false };
+    if AUTO_COUNT.load(Relaxed) != 0 && rule.any() {
+        // [`observe_auto`] sees to it, behind the generation.
+        return false;
+    }
+    auto_step(Instant::now(), None, &rule, false, alone)
+}
+
+/// Tells `XIAOHU_FG_AUTO` of a frame that was generated to.
+fn observe_auto(now: Instant, interval: Duration, swap_chain: &IDXGISwapChain3, two: bool) {
+    let Some(target) = auto_target() else { return };
+    if let Some(rule) = auto_rule(target, swap_chain) {
+        auto_step(now, Some(interval), &rule, two, false);
     }
 }
 
@@ -12748,14 +13384,33 @@ fn observe_auto(now: Instant, interval: Duration, swap_chain: &IDXGISwapChain3) 
 mod auto_tests {
     use super::*;
 
-    /// Frames of `ms` for `secs`; the rates at which the factor changed.
-    fn play(factor: &mut AutoFactor, at: &mut Instant, ms: f64, secs: f64, middle: f64) -> Vec<f64> {
+    const PANELS: [f64; 8] = [60.0, 75.0, 90.0, 120.0, 144.0, 164.0, 165.0, 240.0];
+
+    fn rule(hz: f64) -> AutoRule {
+        AutoRule::of(AutoTarget::Monitor, || Some(hz)).unwrap()
+    }
+
+    /// Frames of `ms` for `secs`; the counts it changed to.
+    fn play(factor: &mut AutoFactor, at: &mut Instant, ms: f64, secs: f64, rule: &AutoRule) -> Vec<u32> {
+        play_with(factor, at, ms, secs, rule, (true, false))
+    }
+
+    fn play_with(
+        factor: &mut AutoFactor,
+        at: &mut Instant,
+        ms: f64,
+        secs: f64,
+        rule: &AutoRule,
+        (two, still): (bool, bool),
+    ) -> Vec<u32> {
         let step = Duration::from_secs_f64(ms / 1000.0);
         let end = *at + Duration::from_secs_f64(secs);
         let mut changes = Vec::new();
         while *at < end {
             *at += step;
-            changes.extend(factor.observe(*at, step, middle));
+            if factor.observe(*at, Some(step), rule, two, still) {
+                changes.push(factor.count);
+            }
         }
         changes
     }
@@ -12786,54 +13441,187 @@ mod auto_tests {
     }
 
     #[test]
-    fn auto_three_never_shows_much_more_than_the_monitor_does() {
-        let middle = auto_middle(AutoTarget::Monitor, || Some(144.0)).unwrap();
-        assert!((middle - 48.0).abs() < 1e-9);
-        assert!(3.0 * middle * (1.0 + AUTO_BAND) <= 144.0 * 1.06);
-        assert_eq!(auto_middle(AutoTarget::Monitor, || None), None);
-        // A rate given: both miss it by the same.
-        let middle = auto_middle(AutoTarget::Rate(100.0), || None).unwrap();
+    fn auto_never_shows_more_than_the_screen_follows() {
+        for (hz, most) in [(60.0, 59.0), (120.0, 116.0), (144.0, 138.24), (165.0, 157.4375)] {
+            assert!((screen_follows(hz) - most).abs() < 1e-9, "{hz}");
+        }
+        for hz in PANELS {
+            let (rule, most) = (rule(hz), screen_follows(hz));
+            for tenths in 100..1200 {
+                let rate = f64::from(tenths) / 10.0;
+                for count in 0..=AUTO_MOST {
+                    let next = rule.count(count, rate, true);
+                    assert!(next <= AUTO_MOST, "never 4x");
+                    assert!(next == 0 || f64::from(next + 1) * rate <= most, "{hz} Hz, {rate} real: {next}");
+                }
+            }
+        }
+        assert_eq!(AutoRule::of(AutoTarget::Monitor, || None), None);
+        // A rate given: both miss it by the same at the middle, and the screen is not asked.
+        let given = AutoRule::of(AutoTarget::Rate(100.0), || None).unwrap();
+        let middle = (given.two_begin[1] + given.two_stay[1]) / 2.0;
         assert!((100.0 - 2.0 * middle - (3.0 * middle - 100.0)).abs() < 1e-9);
+        assert_eq!((given.count(1, 30.0, true), given.count(2, 200.0, true), given.count(1, 200.0, true)), (2, 1, 1));
+    }
+
+    /// The count from 2x and from 3x at whole rates of the title's, by monitor.
+    #[test]
+    fn auto_keeps_to_the_table_of_the_monitors() {
+        let counts = |hz: f64, rates: &[f64]| -> Vec<(u32, u32)> {
+            rates.iter().map(|&rate| (rule(hz).count(1, rate, true), rule(hz).count(2, rate, true))).collect()
+        };
+        assert_eq!(counts(165.0, &[36.0, 39.0, 40.0, 48.0, 49.0, 52.0, 53.0, 60.0, 78.0, 79.0]),
+            [(1, 1), (1, 2), (2, 2), (2, 2), (1, 2), (1, 2), (1, 1), (1, 1), (1, 1), (0, 0)]);
+        assert_eq!(counts(144.0, &[40.0, 42.0, 43.0, 46.0, 47.0, 60.0, 69.0, 70.0]),
+            [(2, 2), (2, 2), (1, 2), (1, 2), (1, 1), (1, 1), (1, 1), (0, 0)]);
+        for rate in [30.0, 36.0, 40.0, 46.0, 57.0] {
+            assert_eq!(rule(120.0).count(1, rate, true), 1, "120 Hz, {rate}");
+            for count in 0..=AUTO_MOST {
+                assert_eq!(rule(60.0).count(count, rate, true), 0, "60 Hz, {rate}");
+            }
+        }
+        assert!(rule(120.0).any() && !rule(60.0).any() && !rule(75.0).any());
+        // 3x that cannot be shown evenly is not taken up, and is left.
+        assert_eq!((rule(165.0).count(1, 45.0, false), rule(165.0).count(2, 45.0, false)), (1, 1));
     }
 
     #[test]
     fn auto_goes_to_3x_in_a_heavy_scene_and_back_in_a_light_one() {
         let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
-        assert!(play(&mut factor, &mut at, 19.0, 20.0, 48.0).is_empty(), "52.6 a second is light");
-        assert!(play(&mut factor, &mut at, 24.0, 1.4, 48.0).is_empty(), "a second and a half first");
-        assert_eq!(play(&mut factor, &mut at, 24.0, 3.0, 48.0).len(), 1);
-        assert!(factor.three);
-        assert!(play(&mut factor, &mut at, 19.0, 2.9, 48.0).is_empty(), "three seconds first");
-        assert_eq!(play(&mut factor, &mut at, 19.0, 3.0, 48.0).len(), 1);
-        assert!(!factor.three);
+        let rule = rule(144.0);
+        assert!(play(&mut factor, &mut at, 19.0, 20.0, &rule).is_empty(), "52.6 a second is light");
+        assert!(play(&mut factor, &mut at, 24.0, 2.9, &rule).is_empty(), "three seconds first");
+        assert_eq!(play(&mut factor, &mut at, 24.0, 3.0, &rule), [2]);
+        assert!(play(&mut factor, &mut at, 19.0, 2.9, &rule).is_empty());
+        assert_eq!(play(&mut factor, &mut at, 19.0, 3.0, &rule), [1]);
+        // One picture more again only ten seconds after a change.
+        assert!(play(&mut factor, &mut at, 24.0, 6.0, &rule).is_empty());
+        assert_eq!(play(&mut factor, &mut at, 24.0, 5.0, &rule), [2]);
+        // Too heavy for two pictures over a gap of 29 ms.
+        assert_eq!(play(&mut factor, &mut at, 29.0, 5.0, &rule), [1]);
+    }
+
+    #[test]
+    fn auto_changes_nothing_while_the_player_aims_or_a_cutscene_runs() {
+        let rule = rule(165.0);
+        let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
+        // The view narrows and the frames get longer or shorter: tapped or held.
+        for _ in 0..20 {
+            assert!(play_with(&mut factor, &mut at, 23.0, 1.0, &rule, (true, true)).is_empty());
+            assert!(play_with(&mut factor, &mut at, 18.0, 1.0, &rule, (true, false)).is_empty());
+        }
+        assert!(play_with(&mut factor, &mut at, 23.0, 30.0, &rule, (true, true)).is_empty());
+        // At 3x too.
+        assert_eq!(play(&mut factor, &mut at, 23.0, 5.0, &rule), [2]);
+        assert!(play_with(&mut factor, &mut at, 15.0, 10.0, &rule, (true, true)).is_empty());
+        assert_eq!(factor.count, 2);
+    }
+
+    #[test]
+    fn auto_counts_no_menu_no_load_and_no_picture_shown_alone() {
+        use crate::moment::Moment;
+        let walks = Moment { playing: true, ..Moment::default() };
+        assert!(!auto_waits(Some(walks), true));
+        assert!(auto_waits(Some(Moment { playing: false, ..walks }), true), "a menu");
+        assert!(auto_waits(Some(Moment { zoomed: true, ..walks }), true));
+        assert!(auto_waits(Some(Moment { cinematic: true, ..walks }), true));
+        assert!(auto_waits(None, true), "no frames in the world: a load, the front end");
+        assert!(!auto_waits(None, false), "a build without moments goes by the frames alone");
+
+        // A light scene has none; ten slow seconds of a menu bring none back.
+        let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
+        let rule = rule(120.0);
+        assert_eq!(play_with(&mut factor, &mut at, 16.1, 4.0, &rule, (true, false)), [0]);
+        assert!(play_with(&mut factor, &mut at, 25.0, 10.0, &rule, (true, true)).is_empty());
+        assert!(play_with(&mut factor, &mut at, 16.1, 10.0, &rule, (true, false)).is_empty());
+        assert_eq!(play_with(&mut factor, &mut at, 25.0, 4.0, &rule, (true, false)), [1]);
+    }
+
+    #[test]
+    fn auto_leaves_3x_where_the_rate_goes_to_and_fro_over_what_2x_can_show() {
+        // 165 Hz: 3x up to 52.5, 2x up to 78.7, and the title at 76 to 82 by turns.
+        let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
+        let rule = rule(165.0);
+        assert_eq!(play(&mut factor, &mut at, 23.0, 5.0, &rule), [2]);
+        let begun = at;
+        while factor.count == 2 && at.duration_since(begun) < Duration::from_secs(30) {
+            play(&mut factor, &mut at, 13.2, 1.5, &rule);
+            play(&mut factor, &mut at, 12.2, 1.5, &rule);
+        }
+        assert!(factor.count < 2 && at.duration_since(begun) < Duration::from_secs(8));
+        // The other way begins its own time: near 3x's lower edge nothing adds up.
+        let mut factor = AutoFactor::new();
+        for _ in 0..10 {
+            assert!(play(&mut factor, &mut at, 24.0, 1.0, &rule).is_empty());
+            assert!(play(&mut factor, &mut at, 12.2, 1.5, &rule).is_empty());
+        }
+    }
+
+    #[test]
+    fn auto_generates_none_where_the_screen_is_full_and_comes_back() {
+        // 60 Hz: at once, before a generator is made, and whatever the title's rate.
+        let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
+        assert!(factor.observe(at, None, &rule(60.0), false, false));
+        assert_eq!((factor.count, factor.rate()), (0, 0.0));
+        assert!(play(&mut factor, &mut at, 40.0, 20.0, &rule(60.0)).is_empty());
+        // 120 Hz: 62 of the title's own are more than half of what it follows.
+        let (mut factor, rule) = (AutoFactor::new(), rule(120.0));
+        assert_eq!(play(&mut factor, &mut at, 16.1, 4.0, &rule), [0]);
+        assert!(play(&mut factor, &mut at, 17.5, 20.0, &rule).is_empty(), "57 is not under 53.4");
+        // While none is generated the time between two presents is all there is.
+        let mut back = Vec::new();
+        for _ in 0..300 {
+            at += Duration::from_millis(20);
+            if factor.observe(at, None, &rule, false, false) {
+                back.push(factor.count);
+            }
+        }
+        assert_eq!(back, [1]);
+        assert_eq!((auto_or_none(0, 1, false), auto_or_none(1, 1, false), auto_or_none(2, 1, false)), (0, 1, 1));
+        assert_eq!((auto_or_none(0, 2, true), auto_or_none(1, 2, true), auto_or_none(2, 1, true)), (0, 1, 2));
     }
 
     #[test]
     fn auto_does_not_go_round_on_the_cost_of_its_own_picture() {
-        // At the edge: 3x makes the frame 0.6 ms longer, 2x shorter again.
-        let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
-        let mut changes = 0;
-        for _ in 0..600 {
-            let ms = if factor.three { 22.6 } else { 22.0 };
-            changes += play(&mut factor, &mut at, ms, 0.1, 48.0).len();
+        // At each edge: a picture more makes the frame 0.8 ms longer, one less shorter again.
+        for (hz, ms) in [(144.0, 23.6), (144.0, 21.7), (165.0, 20.7), (165.0, 19.0), (120.0, 17.2), (120.0, 18.7)] {
+            let (rule, mut factor, mut at) = (rule(hz), AutoFactor::new(), Instant::now());
+            let mut changes = 0;
+            for _ in 0..1200 {
+                let ms = ms + 0.8 * f64::from(factor.count);
+                changes += play(&mut factor, &mut at, ms - 0.8, 0.1, &rule).len();
+            }
+            assert!(changes <= 1, "{hz} Hz at {ms} ms: {changes}");
         }
-        assert_eq!(changes, 1);
         // One long frame among short ones changes nothing.
-        let mut factor = AutoFactor::new();
+        let (rule, mut factor, mut at) = (rule(144.0), AutoFactor::new(), Instant::now());
         for _ in 0..10 {
-            assert!(play(&mut factor, &mut at, 19.0, 2.0, 48.0).is_empty());
-            assert!(play(&mut factor, &mut at, 60.0, 0.01, 48.0).is_empty());
+            assert!(play(&mut factor, &mut at, 19.0, 2.0, &rule).is_empty());
+            assert!(play(&mut factor, &mut at, 60.0, 0.01, &rule).is_empty());
         }
     }
 
     #[test]
     fn auto_stays_as_it_is_over_a_menu_or_a_load() {
         let (mut factor, mut at) = (AutoFactor::new(), Instant::now());
-        assert_eq!(play(&mut factor, &mut at, 24.0, 4.0, 48.0).len(), 1);
-        assert!(play(&mut factor, &mut at, 19.0, 2.5, 48.0).is_empty());
+        let rule = rule(144.0);
+        assert_eq!(play(&mut factor, &mut at, 24.0, 4.0, &rule), [2]);
+        assert!(play(&mut factor, &mut at, 19.0, 2.5, &rule).is_empty());
         at += Duration::from_secs(8);
-        assert!(play(&mut factor, &mut at, 19.0, 2.5, 48.0).is_empty(), "the time before does not count");
-        assert!(factor.three);
+        assert!(play(&mut factor, &mut at, 19.0, 2.5, &rule).is_empty(), "the time before does not count");
+        assert_eq!(factor.count, 2);
+    }
+
+    #[test]
+    fn the_queue_ahead_goes_through_one_word() {
+        assert_eq!(QueueAhead::unpack(0), None);
+        let word = QueueAhead::pack(9_100, 22_400, 6_720);
+        assert_eq!(QueueAhead::unpack(word), Some(QueueAhead { first_done_us: 9_100, frame_us: 22_400, least_us: 6_720 }));
+        let most = (1 << 21) - 1;
+        assert_eq!(
+            QueueAhead::unpack(QueueAhead::pack(u64::MAX, 0, u64::MAX)),
+            Some(QueueAhead { first_done_us: most, frame_us: 0, least_us: most })
+        );
     }
 
     #[test]
@@ -13566,6 +14354,33 @@ mod even_show_tests {
     }
 
     #[test]
+    fn a_frame_put_off_during_the_pacers_present_is_not_armed_behind_it() {
+        let word = AtomicU64::new(0);
+        let mut pacer = EvenShowPacer::new();
+        let mut targets = [EVEN_SHOW_NO_LIST; EVEN_SHOW_PLACES];
+        targets[0] = 100;
+        for put_off in [false, true] {
+            let (_, epoch) = even_show_harvest_and_count_word(&word);
+            pacer.arm(epoch, 7, targets);
+            if put_off {
+                // The title's next present, while the word only counts.
+                assert!(!even_show_disarm_word_at(&word, None));
+                pacer.disarm();
+            }
+            let armed = even_show_arm_behind_present(&word, &pacer, (epoch, 7), 100);
+            assert_eq!(armed, if put_off { EvenShowArm::Stale } else { EvenShowArm::Armed });
+            assert_eq!(even_show_claim_split_word(&word, 120).is_some(), !put_off);
+            even_show_disarm_word_at(&word, None);
+        }
+        // Another batch's lists, and a target gone by.
+        let (_, epoch) = even_show_harvest_and_count_word(&word);
+        pacer.arm(epoch, 8, targets);
+        assert_eq!(even_show_arm_behind_present(&word, &pacer, (epoch, 7), 100), EvenShowArm::Stale);
+        assert_eq!(even_show_claim_split_word(&word, 120), None);
+        assert_eq!(even_show_arm_behind_present(&word, &pacer, (epoch, 8), 100), EvenShowArm::AlreadyPassed);
+    }
+
+    #[test]
     fn even_show_word_claim_split_and_epoch_races() {
         let word = AtomicU64::new(0);
         // Disabled initially.
@@ -14278,6 +15093,49 @@ mod even_show_tests {
         assert_eq!(even_show_harvest_and_count_word(&word).0, 200, "every list is counted once");
     }
 
+    /// 3x, the first picture behind the generated one shown by its time, and its present waits:
+    /// the title's lists go on meanwhile, past the place of the next picture.
+    #[test]
+    fn a_picture_shown_by_its_time_loses_nothing_of_the_next_ones_list() {
+        let run = |meanwhile: usize| {
+            let mut pacer = deep_pacer(22_000);
+            pacer.each = 2;
+            let targets = pacer.plan_targets(2).expect("200 lists are enough for 3x");
+            let word = AtomicU64::new(0);
+            let (_, epoch) = even_show_harvest_and_count_word(&word);
+            pacer.arm(epoch, 7, targets);
+            assert_eq!(even_show_arm_for_epoch_word(&word, epoch, targets[0] as usize), EvenShowArm::Armed);
+            assert_eq!(even_show_claim_split_word(&word, 20), None);
+            // Its time comes before its list: the pacer has the locks.
+            assert!(even_show_disarm_word_at(&word, None));
+            let next = pacer.place_sent(1, 2).expect("the title's picture waits for its own list");
+            assert_eq!(next, targets[1]);
+            // While the present waits nothing is claimed: an injection could not have the lock.
+            assert_eq!(even_show_claim_split_word(&word, meanwhile), None);
+            let armed = even_show_arm_for_epoch_word(&word, epoch, next as usize);
+            let (before, now) = (Instant::now(), Instant::now() + Duration::from_millis(9));
+            let mut at = before + Duration::from_millis(30);
+            if armed == EvenShowArm::AlreadyPassed {
+                due_behind_passed_list(Some((7, 2, &mut at)), 7, 2, now);
+            }
+            (armed, at == now, even_show_claim_split_word(&word, 200).map(|(split, ..)| split))
+        };
+        assert_eq!(run(60), (EvenShowArm::Armed, false, Some(133 - 80)), "behind its list as planned");
+        assert_eq!(run(120), (EvenShowArm::AlreadyPassed, true, None), "shown at once");
+    }
+
+    #[test]
+    fn only_the_picture_whose_list_went_by_is_due() {
+        let start = Instant::now();
+        let now = start + Duration::from_millis(5);
+        for (batch, place, due) in [(7, 2, true), (7, 1, false), (8, 2, false)] {
+            let mut at = start;
+            due_behind_passed_list(Some((batch, place, &mut at)), 7, 2, now);
+            assert_eq!(at == now, due, "{batch} {place}");
+        }
+        due_behind_passed_list(None, 7, 2, now);
+    }
+
     #[test]
     fn the_lists_are_told_apart_by_submission() {
         let calls = ListsByCall::new();
@@ -14872,7 +15730,7 @@ mod even_show_tests {
         for (ratio_bps, list, known, lists) in recorded(bytes) {
             for _ in 0..known {
                 if let Some((ratio_bps, list)) = results[heard] {
-                    pacer.kept_list = list;
+                    pacer.place_lists[0] = list;
                     pacer.update_split(1, ratio_bps as u64, 10_000);
                 }
                 heard += 1;
@@ -14981,7 +15839,7 @@ mod even_show_tests {
             let mut pacer = deep_pacer(22_000);
             pacer.quick = quick;
             pacer.each = each;
-            pacer.kept_list = 100;
+            pacer.place_lists = [100; EVEN_SHOW_PLACES];
             pacer.deep_queue = deep;
             pacer.capped[0][0].take_lists(5_000);
             for _ in 0..40 {
@@ -14994,7 +15852,7 @@ mod even_show_tests {
         assert_eq!(places(true, 1, false), places(false, 1, false), "little queued");
         // The counts begin anew after a cut to another scene: no middle until there are some.
         let mut pacer = deep_pacer(22_000);
-        (pacer.quick, pacer.kept_list, pacer.list_len) = (true, 100, 0);
+        (pacer.quick, pacer.place_lists[0], pacer.list_len) = (true, 100, 0);
         pacer.update_split(1, 9_000, 22_000);
         assert_eq!(pacer.splits[0][0].bps, 5_000);
     }
@@ -15008,7 +15866,7 @@ mod even_show_tests {
         while let Some(target) = pacer.plan_inject_target() {
             frames += 1;
             assert!(frames < 100, "stuck at list {target}");
-            pacer.kept_list = target as u32;
+            pacer.place_lists[0] = target as u32;
             pacer.update_split(1, 10_400, 33_300);
         }
         assert!(!pacer.deep_queue && frames > EVEN_SHOW_ERR_WINDOW);
@@ -15068,10 +15926,182 @@ mod even_show_tests {
             });
             pacer.drain_completed_at(fence, start + us(done_us), &mut waiting, true, true);
         }
-        assert_eq!(pacer.kept_list, 120);
+        assert_eq!(pacer.place_lists[0], 120);
         assert_eq!(pacer.splits[0][0].bps, 6_040);
         pacer.reset();
-        assert_eq!(pacer.kept_list, 0);
+        assert_eq!(pacer.place_lists[0], 0);
+    }
+
+    /// Three frames of 3x through [`EvenShowPacer::drain_completed_at`]: each picture's own
+    /// list goes to its own place, and only with [`EVEN_ALL`].
+    #[test]
+    fn at_3x_each_place_follows_the_list_of_its_own_picture() {
+        let places = |follow_all: bool| {
+            let mut pacer = deep_pacer(21_000);
+            (pacer.quick, pacer.follow_all, pacer.each) = (true, follow_all, 2);
+            let us = Duration::from_micros;
+            let start = Instant::now();
+            let mut waiting = VecDeque::new();
+            for (fence, done_us, batch_id, place, injected, lists) in [
+                (1, 20_000, 1, 0, false, 0),
+                (2, 26_300, 1, 1, true, 70),
+                (3, 35_750, 1, 2, true, 130),
+                (4, 41_000, 2, 0, false, 0),
+            ] {
+                pacer.push_pending(EvenShowPending {
+                    fence_value: fence,
+                    sent_at: start + us(done_us - 9_000),
+                    batch_id,
+                    batch_base: start + us((batch_id - 1) * 21_000),
+                    interval: us(21_000),
+                    place,
+                    each: 2,
+                    injected,
+                    lists,
+                    listed: injected,
+                });
+                pacer.drain_completed_at(fence, start + us(done_us), &mut waiting, true, true);
+            }
+            assert_eq!(pacer.place_lists[..2], [70, 130]);
+            [pacer.splits[1][0].bps, pacer.splits[1][1].bps]
+        };
+        // Done after 30 % and 75 % of the frame, behind 35 % and 65 % of the lists: the lists
+        // of a third and two thirds were a third of the error further on, 36.1 and 62.2 %, and
+        // of that way (2.5 % at most) a fifth is gone.
+        assert_eq!(places(true), [3_333 + 50, 6_666 - 50]);
+        assert_eq!(places(false), [3_333, 6_666], "without it one step in eight frames");
+        // It goes with 3x by itself unless somebody says no; the others wait to be asked.
+        assert!(EVEN_FOLLOW.unsaid && !EVEN_ALL.unsaid && !EVEN_KEEP.unsaid);
+        let switch = LiveSwitch::new_on("XIAOHU_TEST_NOT_SET_ON", "VICTORY_TEST_NOT_SET_ON", "a test");
+        assert!(switch.on());
+        switch.ask(false);
+        assert!(!switch.on());
+    }
+
+    /// The title's pause lies behind list 85 of 180: the first picture's place is two lists
+    /// past it, and its time takes it each frame.
+    #[test]
+    fn at_3x_a_place_past_the_titles_pause_comes_back_before_it() {
+        let place_after = |learn_missed: bool, each: u32, frames: u64| {
+            let mut pacer = deep_pacer(21_000);
+            (pacer.quick, pacer.follow_all, pacer.each) = (true, true, each);
+            pacer.learn_missed = learn_missed;
+            for _ in 0..EVEN_SHOW_LIST_WINDOW {
+                pacer.push_list_count(180);
+            }
+            pacer.splits[each as usize - 1][0].bps = 87 * 10_000 / 180;
+            let us = Duration::from_micros;
+            let start = Instant::now();
+            let mut waiting = VecDeque::new();
+            for frame in 0..frames {
+                let first = 20_000 + frame * 21_000;
+                let share = 21_000 / u64::from(each + 1);
+                for place in 0..=each {
+                    let fence = frame * 10 + u64::from(place) + 1;
+                    // The first of the later ones: by its time, 0.5 ms behind it.
+                    let late = place == 1;
+                    let done_us = first + share * u64::from(place) + if late { 500 } else { 0 };
+                    pacer.push_pending(EvenShowPending {
+                        fence_value: fence,
+                        sent_at: start + us(done_us - 12_000),
+                        batch_id: frame + 1,
+                        batch_base: start + us(frame * 21_000),
+                        interval: us(21_000),
+                        place,
+                        each,
+                        injected: place > 1,
+                        lists: [0, 85, 130][place as usize],
+                        listed: place > 0,
+                    });
+                    pacer.drain_completed_at(fence, start + us(done_us), &mut waiting, true, true);
+                }
+            }
+            assert!(pacer.deep_queue);
+            EvenShowPacer::target_list_for_bps(180, pacer.splits[each as usize - 1][0].bps)
+        };
+        assert_eq!(place_after(false, 2, 40), 87, "nothing brought it back");
+        assert!(place_after(true, 2, 8) <= 85);
+        // 2x stays as it was, and one stall moves the place by a list at most.
+        assert_eq!(place_after(true, 1, 40), 87);
+        assert!(place_after(true, 2, 2) >= 86);
+    }
+
+    /// One frame of 120 ms, at 2x and at 3x.
+    #[test]
+    fn one_long_frame_costs_nothing_and_three_in_a_row_all() {
+        for each in [1u32, 2] {
+            let run = |keep: bool, long: u32| {
+                let mut pacer = deep_pacer(22_000);
+                (pacer.keep, pacer.each) = (keep, each);
+                pacer.splits[each as usize - 1][0].bps = 4_200;
+                let before = (pacer.pred_real_us, pacer.median_lists(), pacer.plan_targets(each));
+                let mut t = Instant::now();
+                let _ = pacer.record_gpu_completion(t, true, false, false);
+                for _ in 0..long {
+                    t += Duration::from_millis(11);
+                    let _ = pacer.record_gpu_completion(t, false, true, false);
+                    t += Duration::from_millis(109);
+                    assert!(pacer.record_gpu_completion(t, true, false, false).is_none());
+                }
+                // The first picture behind the stall finds the card idle.
+                pacer.note_gen_queue_depth(1_500, 22_000);
+                let after = (pacer.pred_real_us, pacer.median_lists(), pacer.plan_targets(each));
+                (pacer.deep_queue && before == after, pacer, t)
+            };
+            assert!(run(true, 1).0, "{each}: the very next frame has its lists");
+            assert!(run(true, 2).0, "{each}: two are let pass too");
+            assert!(!run(true, 3).0, "{each}: this is no hitch any more");
+            assert!(!run(false, 1).0, "{each}: as it was");
+            // A frame of the usual length in between: the count begins anew.
+            let (_, mut pacer, mut t) = run(true, 2);
+            assert_eq!(pacer.long_row, 2);
+            for (wait, first) in [(11, false), (11, true), (11, false), (109, true)] {
+                t += Duration::from_millis(wait);
+                let _ = pacer.record_gpu_completion(t, first, false, false);
+            }
+            assert!(pacer.deep_queue && pacer.long_row == 1);
+        }
+    }
+
+    #[test]
+    fn a_menu_clears_the_pacer_also_where_a_long_frame_does_not() {
+        let mut pacer = deep_pacer(22_000);
+        pacer.keep = true;
+        let mut t = Instant::now();
+        let _ = pacer.record_gpu_completion(t, true, false, false);
+        for first in [false, true] {
+            t += Duration::from_micros(800);
+            let _ = pacer.record_gpu_completion(t, first, false, false);
+        }
+        assert!(!pacer.deep_queue && pacer.plan_targets(1).is_none());
+    }
+
+    #[test]
+    fn a_live_switch_is_off_until_said_and_changes_while_running() {
+        let switch = LiveSwitch::new("XIAOHU_TEST_NOT_SET_LIVE", "VICTORY_TEST_NOT_SET_LIVE", "a test");
+        assert!(!switch.on());
+        switch.ask(true);
+        assert!(switch.on());
+        switch.ask(false);
+        assert!(!switch.on());
+    }
+
+    #[test]
+    fn even_frames_for_all_take_in_3x_and_mvfg_and_leave_the_rest() {
+        let default = xiaohu_core::menu_defaults::FG_EVEN_SHOW;
+        let runs = |chosen: Option<bool>, generator: Generator, each: u32, all: bool| {
+            even_show_runs(chosen, generator, each, (false, all, false))
+        };
+        for generator in [Generator::Dlss, Generator::Mvfg] {
+            for each in [1, AUTO_MOST] {
+                assert_eq!(runs(None, generator, each, true), default, "{generator:?} {each}");
+                assert!(!runs(Some(false), generator, each, true), "turned off in the menu");
+            }
+            assert!(!runs(None, generator, AUTO_MOST, false) && !runs(None, generator, AUTO_MOST + 1, true));
+        }
+        assert_eq!(runs(None, Generator::Dlss, 1, false), default);
+        assert!(!runs(None, Generator::Mvfg, 1, false) && !runs(None, Generator::Fsr, 1, true));
+        assert!(even_show_runs(Some(true), Generator::Dlss, 3, (false, false, true)), "4x with ..._MULTI as before");
     }
 
     #[test]
@@ -15082,6 +16112,19 @@ mod even_show_tests {
         assert_eq!(even_show_from_values(Some(OsStr::new("1")), None), Some(true));
         assert_eq!(even_show_from_values(None, Some(OsStr::new("1"))), Some(true));
         assert_eq!(even_show_from_values(Some(OsStr::new("0")), Some(OsStr::new("1"))), Some(false));
+    }
+
+    #[test]
+    fn a_reset_leaves_even_frames_to_dlss_again() {
+        // Chosen in the menu, or said by the switch: for every generator.
+        assert_eq!(even_show_of(1, || panic!("the menu goes first")), Some(true));
+        assert_eq!(even_show_of(0, || panic!("the menu goes first")), Some(false));
+        assert_eq!(even_show_of(EVEN_SHOW_AUTO, || Some(true)), Some(true));
+        // After a reset neither counts.
+        let left = even_show_of(EVEN_SHOW_LEFT, || Some(true));
+        assert_eq!(left, None);
+        assert!(!even_show_for(left, Generator::Mvfg) && !even_show_for(left, Generator::Fsr));
+        assert_eq!(even_show_for(left, Generator::Dlss), xiaohu_core::menu_defaults::FG_EVEN_SHOW);
     }
 
     #[test]
@@ -15110,13 +16153,12 @@ mod even_show_tests {
         assert!(!super::should_check_input_sizes(Generator::Dlss, false));
         assert!(!super::should_check_input_sizes(Generator::Dlss, true));
 
-        // Pre-make release: only when safe_switch=true, generator=Fsr, existing=Fsr, and shape mismatched.
-        assert!(super::should_release_fsr_feature_before_make(true, Generator::Fsr, true, false));
-        assert!(!super::should_release_fsr_feature_before_make(false, Generator::Fsr, true, false));
-        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Fsr, true, true));
-        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Fsr, false, false));
-        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Dlss, true, false));
-        assert!(!super::should_release_fsr_feature_before_make(true, Generator::Mvfg, true, false));
+        // Pre-make release: only when safe_switch=true, existing=Fsr, and it does not serve what is
+        // wanted, whichever generator that is.
+        assert!(super::should_release_fsr_feature_before_make(true, true, false));
+        assert!(!super::should_release_fsr_feature_before_make(false, true, false));
+        assert!(!super::should_release_fsr_feature_before_make(true, true, true));
+        assert!(!super::should_release_fsr_feature_before_make(true, false, false));
     }
 }
 

@@ -7,6 +7,7 @@
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`console_pace`]: one switch for five that let hidden work run 30 times
 //!   a second.
+//! * [`host_files`]: files another program holds, read-only copies, long paths.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -19,7 +20,9 @@ pub mod commit;
 pub mod config;
 pub mod console_pace;
 pub mod critical_threads;
+pub mod guests;
 pub mod host_call;
+pub mod host_files;
 pub mod i18n;
 pub mod logging;
 pub mod menu_defaults;

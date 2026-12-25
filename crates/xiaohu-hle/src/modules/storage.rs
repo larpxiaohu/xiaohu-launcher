@@ -125,27 +125,10 @@ fn used_bytes_seen(dir: &Path, before: &mut dyn FnMut(&Path)) -> Result<u64, (Pa
     Ok(used)
 }
 
-/// Interprets `GetDiskFreeSpaceExW`: a failed query is unknown, not unlimited.
-fn disk_free_result(ok: i32, free: u64) -> Option<u64> {
-    (ok != 0).then_some(free)
-}
-
-/// What the host disk under `dir` has free, or `None` when it cannot be queried.
+/// What the host disk under `dir` has free, or `None` when it cannot be queried:
+/// a failed query is unknown, not unlimited.
 pub(crate) fn disk_free(dir: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0;
-    let null = std::ptr::null_mut();
-    // SAFETY: a NUL-terminated path and a valid output.
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free,
-            null,
-            null,
-        )
-    };
-    disk_free_result(ok, free)
+    xiaohu_core::host_files::free_bytes(dir)
 }
 
 fn space() -> Result<SpaceInfo, HRESULT> {
@@ -217,8 +200,10 @@ mod tests {
 
     #[test]
     fn failed_disk_space_query_is_not_reported_as_unlimited() {
-        assert_eq!(disk_free_result(0, u64::MAX), None);
-        assert_eq!(disk_free_result(1, 4096), Some(4096));
+        let dir = scratch("disk-free");
+        assert!(disk_free(&dir).is_some());
+        assert_eq!(disk_free(&dir.join("missing")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

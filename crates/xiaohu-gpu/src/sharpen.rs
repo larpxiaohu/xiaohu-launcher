@@ -32,6 +32,13 @@
 //! ours; the title's next draw or dispatch sets its own again
 //! (`crate::draw::State::after_foreign`, as after NGX).
 //!
+//! With `XIAOHU_SHARPEN_DIRECT` DLSS writes its picture into our texture
+//! itself ([`prepare`]), and NIS writes the title's output from there: the
+//! same texels go through the same pass, without the copy between. Not where
+//! anything else of ours reads or changes the output in between
+//! (`crate::stabilise`, `crate::refl_record`), nor where the output is larger
+//! than the picture, whose rest the copy brings along.
+//!
 //! The mode follows the context's FFX_HDR. With it the upscaler's output
 //! is linear and scene-referred (the title's tone mapping comes after it):
 //! NIS's linear HDR mode, which sharpens the square root of the luminance
@@ -55,7 +62,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{
+    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS, SYNC_ALL,
+};
 use crate::host::HostList;
 
 /// The strength where the settings name none: off (`0.0`), leaving the
@@ -289,21 +298,90 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-
-pub(crate) fn prewarm(device: &ID3D12Device) -> windows::core::Result<()> {
-    crate::upscaler_prewarm::publish(&PASS, || Pass::new(device).map(Some))?;
-    if let Some(Some(pass)) = PASS.get() {
-        for hdr in [false, true] {
-            crate::upscaler_prewarm::publish(&pass.pipelines[usize::from(hdr)], || pass.make(device, hdr).map(Some))?;
-        }
-    }
-    Ok(())
+/// The pass, once it is made, and who makes it.
+struct Made {
+    pass: OnceLock<Option<Pass>>,
+    /// Held by a thread that makes the pass ahead or beside the game: one at a
+    /// time, or both compile the same shader and one of the two is thrown away.
+    making: Mutex<()>,
 }
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
-        .as_ref()
+static PASS: Made = Made::new();
+
+/// Pipelines begun, by all of the process.
+#[cfg(test)]
+static MAKES: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn prewarm(device: &ID3D12Device) -> windows::core::Result<()> {
+    PASS.prewarm(device)
+}
+
+impl Made {
+    const fn new() -> Made {
+        Made { pass: OnceLock::new(), making: Mutex::new(()) }
+    }
+
+    /// Makes the pass with both pipelines; what is there already is kept. An
+    /// error leaves the first use free to try again.
+    fn prewarm(&self, device: &ID3D12Device) -> windows::core::Result<()> {
+        let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = crate::device::host_device_removed_reason(device) {
+            return Err(reason.into());
+        }
+        crate::upscaler_prewarm::publish(&self.pass, || Pass::new(device).map(Some))?;
+        if let Some(Some(pass)) = self.pass.get() {
+            for hdr in [false, true] {
+                crate::upscaler_prewarm::publish(&pass.pipelines[usize::from(hdr)], || pass.make(device, hdr).map(Some))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes the pass with the pipeline of one mode, on a thread that records
+    /// nothing. Whether both are there; nothing is made on a device that is lost.
+    fn make_beside(&self, device: &ID3D12Device, hdr: bool) -> bool {
+        let _making = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        crate::device::host_device_removed_reason(device).is_none()
+            && self.pass(device).and_then(|pass| pass.pipeline(device, hdr)).is_some()
+    }
+
+    fn pass(&self, device: &ID3D12Device) -> Option<&Pass> {
+        self.pass
+            .get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
+            .as_ref()
+    }
+
+    /// Whether the pipeline of a mode is there, or was given up with the pass.
+    fn there(&self, hdr: bool) -> bool {
+        match self.pass.get() {
+            Some(Some(pass)) => pass.pipelines[usize::from(hdr)].get().is_some(),
+            Some(None) => true,
+            None => false,
+        }
+    }
+}
+
+/// Whether the recording thread may go on to the pass: the picture is not
+/// sharpened while its pipeline is made beside the game (some 260 ms), nor on
+/// a device that was lost before it was there.
+fn may_record(device: &ID3D12Device, hdr: bool) -> bool {
+    static MADE_ASIDE: [crate::upscaler_prewarm::Aside; 2] = [const { crate::upscaler_prewarm::Aside::new() }; 2];
+    let there = PASS.there(hdr);
+    if !there && crate::device::host_device_removed_reason(device).is_some() {
+        return false;
+    }
+    let aside = crate::upscaler_prewarm::passes_aside();
+    MADE_ASIDE[usize::from(hdr)].may_go_on(aside, there, "xiaohu-sharpen", move || {
+        let Some(host) = crate::host::host() else { return };
+        let started = std::time::Instant::now();
+        let made = PASS.make_beside(&host.device, hdr);
+        tracing::info!(
+            made,
+            hdr,
+            ms = started.elapsed().as_millis() as u64,
+            "sharpening made beside the game (XIAOHU_PASSES_ASIDE; without it in the frame that wants it)"
+        );
+    })
 }
 
 fn should_reclaim_idle(strength: f32, upscaler: u32) -> bool {
@@ -319,7 +397,7 @@ pub(crate) fn reclaim_idle() {
     if !should_reclaim_idle(strength(), crate::dlss::upscaler()) {
         return;
     }
-    let Some(pass) = PASS.get().and_then(Option::as_ref) else {
+    let Some(pass) = PASS.pass.get().and_then(Option::as_ref) else {
         return;
     };
     let Ok(mut copy) = pass.copy.try_lock() else {
@@ -416,6 +494,8 @@ impl Pass {
 
     fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
+        #[cfg(test)]
+        MAKES.fetch_add(1, Relaxed);
         let code = crate::host::compile(&source(hdr), s!("main"), s!("cs_5_1"))?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
@@ -431,12 +511,14 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    /// `written`: one that shaders can write too.
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool, written: bool) -> Option<ID3D12Resource> {
+        let flags = if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
-            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
+            if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) && d.Flags.0 & flags.0 == flags.0 {
                 return Some(c.clone());
             }
         }
@@ -461,7 +543,7 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Flags: flags,
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
@@ -523,6 +605,105 @@ pub(crate) fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
+/// `XIAOHU_SHARPEN_DIRECT` (off): DLSS writes our texture, not the title's
+/// output (module comment).
+pub(crate) static DIRECT: crate::twin_late::Live = crate::twin_late::Live::new();
+
+/// Our texture, in the layout for DLSS to write, and what the pass behind it
+/// needs: it is certain to be recorded ([`Direct::record`]).
+pub(crate) struct Direct {
+    copy: ID3D12Resource,
+    pipeline: ID3D12PipelineState,
+    strength: f32,
+}
+
+/// Whether a picture of `upscale` pixels is the whole of an output of `desc`.
+fn fills(desc: &D3D12_RESOURCE_DESC, upscale: [u32; 2]) -> bool {
+    upscale[0] != 0 && upscale[1] != 0 && desc.Width == u64::from(upscale[0]) && desc.Height == upscale[1]
+}
+
+/// Our texture for DLSS to write its picture of `upscale` pixels to in place
+/// of `output`, the host texture of the title's output. None: DLSS writes the
+/// output, and [`record`] follows.
+pub(crate) fn prepare(list: &HostList, output: *mut c_void, upscale: [u32; 2], hdr: bool) -> Option<Direct> {
+    DIRECT.init(
+        "XIAOHU_SHARPEN_DIRECT",
+        "VICTORY_SHARPEN_DIRECT",
+        "DLSS's picture goes to the sharpening pass without a copy",
+    );
+    let strength = strength();
+    if !DIRECT.on()
+        || strength <= 0.0
+        || GIVEN_UP.get().is_some()
+        || crate::stabilise::mode() != crate::stabilise::Mode::Off
+        || crate::refl_record::wants()
+    {
+        return None;
+    }
+    // SAFETY: as in [`record`].
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?;
+    let host = crate::host::host()?;
+    let pass = PASS.pass(&host.device)?;
+    let pipeline = pass.pipeline(&host.device, hdr)?.clone();
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    if !fills(&desc, upscale) {
+        return None;
+    }
+    let copy = pass.copy(&host.device, &desc, hdr, true)?;
+    list.keep(&copy);
+    crate::indirect_coalesce::flush(list);
+    list.leave_mesh();
+    crate::barriers::record_textures(&list.list, &[written_by_dlss(&copy)[0]]);
+    crate::barriers::drop_covered::opaque(list);
+    crate::barriers::dirty_stages::mark_all(list);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!("sharpening: DLSS writes its texture itself, no copy (XIAOHU_SHARPEN_DIRECT)"));
+    Some(Direct { copy, pipeline, strength })
+}
+
+/// The barriers around DLSS's writing of our texture. (Which stages NGX uses
+/// is its own affair.)
+fn written_by_dlss(copy: &ID3D12Resource) -> [crate::barriers::Texture; 2] {
+    let [mut there, mut back] = crate::barriers::around(copy, FIRST, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS);
+    there.sync[1] = SYNC_ALL;
+    back.sync[0] = SYNC_ALL;
+    [there, back]
+}
+
+impl Direct {
+    /// The host texture DLSS is to write.
+    pub(crate) fn target(&self) -> *mut c_void {
+        self.copy.as_raw()
+    }
+
+    /// DLSS recorded nothing: our texture goes back to its layout.
+    pub(crate) fn leave(self, list: &HostList) {
+        crate::barriers::record_textures(&list.list, &[written_by_dlss(&self.copy)[1]]);
+        crate::barriers::drop_covered::opaque(list);
+    }
+
+    /// DLSS's evaluation was recorded: the pass from our texture into
+    /// `output` ([`record`]).
+    pub(crate) fn record(self, list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+        LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
+        HDR.store(hdr, Relaxed);
+        // SAFETY: as in [`record`].
+        let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) };
+        let (Some(output), Some(host)) = (output, crate::host::host()) else { return self.leave(list) };
+        let Some(pass) = PASS.pass(&host.device) else { return self.leave(list) };
+        let ours = Ours { texture: &self.copy, written: true };
+        sharpen(list, state, pass, &host.device, &self.pipeline, ours, output, (self.strength, hdr));
+    }
+}
+
+/// Our texture ahead of the pass: `written` by DLSS, or yet to be given a copy
+/// of the output.
+struct Ours<'a> {
+    texture: &'a ID3D12Resource,
+    written: bool,
+}
+
 /// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
 /// writing `output` (the host texture of the title's output) in linear HDR
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
@@ -539,15 +720,37 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     // title's resource is, through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
     let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
+    if !may_record(&host.device, hdr) {
+        return;
+    }
+    let Some(pass) = PASS.pass(&host.device) else { return };
     let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
-    let (width, height) = (desc.Width as u32, desc.Height);
-    if width == 0 || height == 0 {
+    let Some(copy) = pass.copy(&host.device, &desc, hdr, false) else { return };
+    if desc.Width == 0 || desc.Height == 0 {
         return;
     }
+    list.keep(&copy);
+    let ours = Ours { texture: &copy, written: false };
+    sharpen(list, state, pass, &host.device, pipeline, ours, output, (strength, hdr));
+}
+
+/// The pass from `ours` into `output`, of a size other than 0.
+#[allow(clippy::too_many_arguments)]
+fn sharpen(
+    list: &HostList,
+    state: &mut crate::draw::State,
+    pass: &Pass,
+    device: &ID3D12Device,
+    pipeline: &ID3D12PipelineState,
+    Ours { texture: copy, written }: Ours<'_>,
+    output: &ID3D12Resource,
+    (strength, hdr): (f32, bool),
+) {
+    // SAFETY: a live resource.
+    let desc = unsafe { output.GetDesc() };
+    let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
@@ -571,7 +774,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
     };
     let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    let [copy_there, copy_back] = crate::barriers::around(copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     list.leave_mesh();
     #[cfg(feature = "diagnostics")]
@@ -586,13 +789,17 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        device.CreateShaderResourceView(copy, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(copy), "as NIS's view of its copy of the upscaled picture");
+        device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
         crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        if written {
+            crate::barriers::record_textures(l, &[written_by_dlss(copy)[1]]);
+        } else {
+            crate::barriers::record_textures(l, &[output_there, copy_there]);
+            l.CopyTextureRegion(&location(copy), 0, 0, 0, &location(output), None);
+            crate::barriers::record_textures(l, &[output_back, copy_back]);
+        }
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
@@ -600,7 +807,6 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
-    list.keep(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }
@@ -650,6 +856,60 @@ mod tests {
 
     use super::*;
 
+    /// A device two threads of a test use at once.
+    struct Shared(ID3D12Device);
+
+    // SAFETY: D3D12 devices are free-threaded.
+    unsafe impl Sync for Shared {}
+
+    impl Shared {
+        fn device(&self) -> &ID3D12Device {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn made_ahead_and_beside_the_game_at_once_each_pipeline_is_made_once() {
+        // Declared first, so dropped last: after the device and all made on it.
+        let _warp_lock = crate::warp_test_lock();
+        let Some(device) = crate::stabilise::tests::device() else {
+            eprintln!("skipped: no D3D12 device, not even the software one");
+            return;
+        };
+        let shared = Shared(device);
+        let made = Made::new();
+        let together = std::sync::Barrier::new(3);
+        let before = MAKES.load(Relaxed);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                together.wait();
+                made.prewarm(shared.device()).expect("made while the world loads");
+            });
+            for hdr in [false, true] {
+                let (shared, made, together) = (&shared, &made, &together);
+                threads.spawn(move || {
+                    together.wait();
+                    assert!(made.make_beside(shared.device(), hdr), "hdr {hdr}");
+                });
+            }
+        });
+        assert!(made.there(false) && made.there(true));
+        assert_eq!(MAKES.load(Relaxed) - before, 2, "one for each mode");
+    }
+
+    #[test]
+    fn nothing_is_made_on_a_lost_device() {
+        // It answers why it was removed and ends the test at any other call.
+        let lost = crate::upscaler_prewarm::tests::lost_device();
+        let made = Made::new();
+        for hdr in [false, true] {
+            assert!(!made.make_beside(&lost, hdr));
+        }
+        assert!(made.prewarm(&lost).is_err());
+        assert!(made.pass.get().is_none(), "nor given up: the run ends with the device");
+        assert!(GIVEN_UP.get().is_none());
+    }
+
     #[test]
     fn parse_victory_nis_sharpen_values() {
         assert_eq!(parse_strength(None), 0.0);
@@ -663,6 +923,14 @@ mod tests {
         assert!((parse_strength(Some("0.35")) - 0.35).abs() < 1e-6);
         assert_eq!(parse_strength(Some("1.0")), 1.0);
         assert_eq!(parse_strength(Some("2.0")), 1.0);
+    }
+
+    #[test]
+    fn dlss_writes_our_texture_only_where_its_picture_fills_the_output() {
+        let desc = D3D12_RESOURCE_DESC { Width: 1920, Height: 1080, ..Default::default() };
+        assert!(fills(&desc, [1920, 1080]));
+        assert!(!fills(&desc, [1920, 1072]) && !fills(&desc, [1280, 1080]) && !fills(&desc, [0, 0]));
+        assert!(!fills(&D3D12_RESOURCE_DESC::default(), [0, 0]));
     }
 
     #[test]

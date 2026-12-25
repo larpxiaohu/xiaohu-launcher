@@ -32,7 +32,7 @@ thread_local! {
 /// table for. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     let raw = xiaohu_core::console_pace::said(&["XIAOHU_FACE_NET_HZ"], xiaohu_core::console_pace::HZ);
-    if raw.is_none() && !xiaohu_gpu::load_governor::on() {
+    if raw.is_none() && !xiaohu_gpu::load_governor::on() && !xiaohu_gpu::brain::asked_at_start() {
         return;
     }
     let hz = raw.as_deref().and_then(face_net::parse_hz);
@@ -71,7 +71,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     match unsafe {
         xiaohu_loader::detour(base + table.queue.rva, table.queue.entry, table.queue.rip_relative, queued as *const () as usize, &QUEUE)
     } {
-        Ok(()) => tracing::info!(?hz, "hook: the net for faces at title+{:#x}: each face at most this often a second (None: as the load governor says)", table.queue.rva),
+        Ok(()) => tracing::info!(?hz, "hook: the net for faces at title+{:#x}: each face at most this often a second (None: as the load governor or the brain says)", table.queue.rva),
         Err(e) => tracing::warn!("hook: XIAOHU_FACE_NET_HZ left out: title+{:#x} not placed: {e}", table.queue.rva),
     }
 }

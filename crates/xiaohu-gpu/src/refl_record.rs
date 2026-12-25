@@ -21,6 +21,15 @@
 //! and is used again once written. Where a stream finds no free buffer the
 //! frame is left out of it and counted; the title never waits.
 //!
+//! [`start_picture`] (`XIAOHU_AT="7100 picture=record"`) is the same for the
+//! test of the picture inside one run: one part of [`PICTURE_FRAMES`] frames,
+//! no notices, no light, and of each frame only what that test reads
+//! ([`Kind::keeps`]: depth, vectors, camera, the upscaler's output), about
+//! half the bytes. Every line of the index has `turn`, the render thread's
+//! own number of the frame (the streams are matched by it: `frame` is the
+//! count of the presents, which moves in the middle of a recording), and
+//! `brain` and `rest` (`crate::brain_marks`).
+//!
 //! At most [`MOST_BYTES`] on disk, less where the disk or the memory has
 //! less room (fewer frames then), into the folder `XIAOHU_REFL_RECORD_DIR`
 //! names or `reflections` in the data folder. Each file starts with
@@ -52,6 +61,40 @@ const DISK_SPARE: u64 = 1 << 30;
 const MEMORY_SPARE: u64 = 3 << 29;
 /// Ahead of the planes in a buffer and its file.
 const HEAD: u64 = 256;
+/// Frames of [`start_picture`] unless `XIAOHU_REFL_RECORD_FRAMES` says
+/// otherwise, and the most it may say.
+const PICTURE_FRAMES: u32 = 240;
+const PICTURE_FRAMES_MOST: u32 = 900;
+/// Left free on the disk by it: other runs need room as well.
+const PICTURE_DISK_SPARE: u64 = 40 << 30;
+
+/// What is recorded, and for whom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// All there is of the reflections, for [`crate::refl_calm`].
+    Reflections,
+    /// What the test of the picture inside one run reads.
+    Picture,
+}
+
+impl Kind {
+    /// Whether `plane` of a stream goes into the file.
+    fn keeps(self, plane: &str) -> bool {
+        self == Kind::Reflections || matches!(plane, "depth" | "vectors" | "output")
+    }
+
+    fn records(self, stream: Stream) -> bool {
+        self == Kind::Reflections || stream != Stream::Light
+    }
+}
+
+/// `XIAOHU_REFL_RECORD_FRAMES`.
+fn picture_frames(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .map_or(PICTURE_FRAMES, |n| n.clamp(LEAST, PICTURE_FRAMES_MOST))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -86,6 +129,22 @@ impl Stream {
         }
     }
 
+    /// Of a buffer the pieces that go into the file for `kind`: each with
+    /// its first byte in the buffer, its length and its first byte there.
+    fn pieces(self, size: [u32; 4], kind: Kind) -> Vec<Piece> {
+        let (_, starts) = self.layout(size);
+        let mut at = HEAD;
+        let mut pieces = Vec::new();
+        for ((name, size), from) in self.planes(size).into_iter().zip(starts) {
+            if kind.keeps(name) {
+                let len = 4 * u64::from(size[0]) * u64::from(size[1]);
+                pieces.push(Piece { name, size, from, len, at });
+                at += len;
+            }
+        }
+        pieces
+    }
+
     /// Bytes of a buffer, and the first byte of each plane.
     fn layout(self, size: [u32; 4]) -> (u64, Vec<u64>) {
         let mut at = HEAD;
@@ -100,6 +159,16 @@ impl Stream {
             .collect();
         (at, starts)
     }
+}
+
+/// A plane on its way from a buffer into a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Piece {
+    name: &'static str,
+    size: [u32; 2],
+    from: u64,
+    len: u64,
+    at: u64,
 }
 
 /// What the hooks are to do.
@@ -197,6 +266,9 @@ struct Shot {
     number: u32,
     /// The present it was recorded for.
     frame: u64,
+    /// The render thread's number of the frame, and what the brain did in it.
+    turn: u64,
+    mark: crate::brain_marks::Mark,
     buffer: Buffer,
     /// Passes that were recorded for it, each with a stamp of its own.
     passes: u32,
@@ -264,11 +336,14 @@ fn take(stream: Stream, size: [u32; 4]) -> Option<(Shot, Sender<Shot>)> {
     };
     r.left[at] -= 1;
     r.taken[at] += 1;
+    let turn = crate::turns::recording();
     let shot = Shot {
         stream,
         phase,
         number: r.taken[at],
         frame: crate::frame::current(),
+        turn,
+        mark: crate::brain_marks::of(turn),
         buffer,
         passes: 0,
         more: String::new(),
@@ -579,6 +654,30 @@ fn plan(frame: u64, disk: Option<u64>, memory: Option<u64>) -> Result<(u32, u32,
     Ok((still, frames - still, buffers))
 }
 
+/// The same for [`start_picture`]: how many of the `wanted` frames, and the
+/// buffers a stream. `buffer`: bytes of one frame's buffers of all streams;
+/// `file`: of its files.
+fn plan_picture(
+    wanted: u32,
+    buffer: u64,
+    file: u64,
+    disk: Option<u64>,
+    memory: Option<u64>,
+) -> Result<(u32, u32), &'static str> {
+    let room = disk.map_or(u64::MAX, |d| d.saturating_sub(PICTURE_DISK_SPARE));
+    let frames = (room / file.max(1)).min(u64::from(wanted)) as u32;
+    if frames < LEAST {
+        return Err("disk space");
+    }
+    let memory = memory.map_or(u64::MAX, |m| m.saturating_sub(MEMORY_SPARE));
+    // (No more than there are views for: [`make`].)
+    let buffers = (memory / buffer.max(1)).min(u64::from(frames.min(STILL + TURNING))) as u32;
+    if buffers < LEAST {
+        return Err("memory");
+    }
+    Ok((frames, buffers))
+}
+
 fn folder() -> Option<PathBuf> {
     match std::env::var_os("XIAOHU_REFL_RECORD_DIR").filter(|v| !v.is_empty()) {
         Some(named) => Some(named.into()),
@@ -602,6 +701,16 @@ fn make_folder(under: &Path) -> std::io::Result<PathBuf> {
 
 /// Starts a recording. Err: why not, for the menu.
 pub fn start() -> Result<(), String> {
+    begin(Kind::Reflections)
+}
+
+/// Starts a recording for the test of the picture inside one run, without a
+/// word on the screen.
+pub(crate) fn start_picture() -> Result<(), String> {
+    begin(Kind::Picture)
+}
+
+fn begin(kind: Kind) -> Result<(), String> {
     if !crate::refl_calm::may_run() {
         return Err("Nothing to record: ray tracing is off.".to_owned());
     }
@@ -622,7 +731,7 @@ pub fn start() -> Result<(), String> {
         });
     }
     let spawned = std::thread::Builder::new().name("xiaohu-refl-record".into()).spawn(move || {
-        let said = match record(&under, &from) {
+        let said = match record(&under, &from, kind) {
             Ok(said) => {
                 tracing::info!("{said}");
                 said
@@ -635,7 +744,9 @@ pub fn start() -> Result<(), String> {
         PHASE.store(Phase::Idle as u8, Relaxed);
         // The buffers that are free go; one a list still has goes with it.
         *recording() = None;
-        crate::overlay::show_notice(said, Duration::from_secs(12));
+        if kind == Kind::Reflections {
+            crate::overlay::show_notice(said, Duration::from_secs(12));
+        }
     });
     spawned.map(|_| ()).map_err(|error| {
         *recording() = None;
@@ -648,9 +759,11 @@ fn say(text: &str, seconds: u64) {
 }
 
 /// The recording itself, on its own thread: what came of it, in words.
-fn record(under: &Path, from: &Receiver<Shot>) -> Result<String, String> {
+fn record(under: &Path, from: &Receiver<Shot>, kind: Kind) -> Result<String, String> {
     let Some(host) = host() else { return Err("Nothing to record: no picture yet.".to_owned()) };
-    say("Recording reflections: getting ready...", 20);
+    if kind == Kind::Reflections {
+        say("Recording reflections: getting ready...", 20);
+    }
     let made = PASS.get_or_init(|| {
         make(&host.device).inspect_err(|error| tracing::warn!(%error, "the reflections' recorder could not be made")).ok()
     });
@@ -660,7 +773,7 @@ fn record(under: &Path, from: &Receiver<Shot>) -> Result<String, String> {
     PHASE.store(Phase::Measuring as u8, Relaxed);
     // All three come within a few frames where the title draws them at all.
     let begun = Instant::now();
-    let sizes = loop {
+    let mut sizes = loop {
         std::thread::sleep(Duration::from_millis(100));
         let sizes = recording().as_ref().map(|r| r.sizes).unwrap_or_default();
         let waited = begun.elapsed();
@@ -672,11 +785,34 @@ fn record(under: &Path, from: &Receiver<Shot>) -> Result<String, String> {
     if sizes[Stream::Reflections as usize].is_none() {
         return Err("Nothing recorded: no ray-traced reflections are drawn here.".to_owned());
     }
+    if kind == Kind::Picture && sizes[Stream::Upscaled as usize].is_none() {
+        return Err("Nothing recorded: no upscaler makes the picture.".to_owned());
+    }
+    for stream in Stream::ALL {
+        if !kind.records(stream) {
+            sizes[stream as usize] = None;
+            // (Then no frame of it is taken: [`take`].)
+            if let Some(r) = recording().as_mut() {
+                r.sizes[stream as usize] = None;
+            }
+        }
+    }
     let layouts = Stream::ALL.map(|s| sizes[s as usize].map(|size| s.layout(size).0));
     let frame: u64 = layouts.iter().flatten().sum();
-    let (still, turning, buffers) =
-        plan(frame, crate::cache_space::free_bytes(under), crate::host::available_physical_ram())
-            .map_err(|short| format!("Not recorded: too little free {short}."))?;
+    let (disk, memory) = (crate::cache_space::free_bytes(under), crate::host::available_physical_ram());
+    let (still, turning, buffers) = match kind {
+        Kind::Reflections => plan(frame, disk, memory),
+        Kind::Picture => {
+            let file: u64 = Stream::ALL
+                .iter()
+                .filter_map(|s| sizes[*s as usize].map(|size| s.pieces(size, kind)))
+                .map(|pieces| HEAD + pieces.iter().map(|p| p.len).sum::<u64>())
+                .sum();
+            let wanted = picture_frames(std::env::var("XIAOHU_REFL_RECORD_FRAMES").ok().as_deref());
+            plan_picture(wanted, frame, file, disk, memory).map(|(frames, buffers)| (0, frames, buffers))
+        }
+    }
+    .map_err(|short| format!("Not recorded: too little free {short}."))?;
     let dir = make_folder(under).map_err(|error| format!("Not recorded: no folder in {} ({error}).", under.display()))?;
     tracing::info!(?sizes, frame, still, turning, buffers, dir = %dir.display(), "recording the reflections");
     for (at, bytes) in layouts.iter().enumerate() {
@@ -697,14 +833,18 @@ fn record(under: &Path, from: &Receiver<Shot>) -> Result<String, String> {
             }
         }
     }
-    let mut writer = Writer { index: String::new(), dir, sizes, written: [0; STREAMS], empty: 0, bytes: 0 };
-    say("Recording: stand still...", 8);
-    std::thread::sleep(Duration::from_millis(2500));
-    take_part(Phase::Still, still, from, &mut writer)?;
-    say("Recording: now turn the camera slowly, and keep turning...", 20);
-    std::thread::sleep(Duration::from_millis(2500));
+    let mut writer = Writer { index: String::new(), dir, sizes, kind, written: [0; STREAMS], empty: 0, bytes: 0 };
+    if kind == Kind::Reflections {
+        say("Recording: stand still...", 8);
+        std::thread::sleep(Duration::from_millis(2500));
+        take_part(Phase::Still, still, from, &mut writer)?;
+        say("Recording: now turn the camera slowly, and keep turning...", 20);
+        std::thread::sleep(Duration::from_millis(2500));
+    }
     take_part(Phase::Turning, turning, from, &mut writer)?;
-    say("Recorded. Saving...", 60);
+    if kind == Kind::Reflections {
+        say("Recorded. Saving...", 60);
+    }
     // What lists still hold comes back within a few frames.
     while let Ok(shot) = from.recv_timeout(Duration::from_secs(3)) {
         writer.write(shot)?;
@@ -735,7 +875,8 @@ fn take_part(phase: Phase, frames: u32, from: &Receiver<Shot>, writer: &mut Writ
             Err(RecvTimeoutError::Disconnected) => break,
         }
         let done = recording().as_ref().is_none_or(|r| r.left.iter().all(|left| *left == 0));
-        if done || begun.elapsed() > Duration::from_secs(20) {
+        // (A frame every tenth of a second at the slowest, over 20 s.)
+        if done || begun.elapsed() > Duration::from_secs(20).max(Duration::from_millis(100) * frames) {
             break;
         }
     }
@@ -744,6 +885,7 @@ fn take_part(phase: Phase, frames: u32, from: &Receiver<Shot>, writer: &mut Writ
 }
 
 struct Writer {
+    kind: Kind,
     dir: PathBuf,
     sizes: [Option<[u32; 4]>; STREAMS],
     index: String,
@@ -760,17 +902,16 @@ impl Writer {
         let bytes = unsafe { shot.buffer.bytes() };
         if stamped(bytes, shot.number, shot.passes) {
             let name = format!("{}-{:03}.bin", shot.stream.name(), shot.number);
-            if let Err(error) = std::fs::write(self.dir.join(&name), bytes) {
+            let pieces = self.sizes[shot.stream as usize].map_or_else(Vec::new, |size| shot.stream.pieces(size, self.kind));
+            if let Err(error) = write_pieces(&self.dir.join(&name), bytes, &pieces) {
                 // (What there is of this file is of no use.)
                 let _ = std::fs::remove_file(self.dir.join(&name));
                 let _ = self.finish();
                 return Err(format!("Recording stopped: {} cannot be written ({error}).", self.dir.display()));
             }
-            self.bytes += bytes.len() as u64;
+            self.bytes += HEAD + pieces.iter().map(|p| p.len).sum::<u64>();
             self.written[shot.stream as usize] += 1;
-            if let Some(size) = self.sizes[shot.stream as usize] {
-                self.index.push_str(&line(&shot, &name, size));
-            }
+            self.index.push_str(&line(&shot, &name, &pieces));
         } else {
             self.empty += 1;
         }
@@ -786,27 +927,47 @@ impl Writer {
     }
 }
 
+/// The head and the pieces of `bytes`, one behind the other.
+fn write_pieces(path: &Path, bytes: &[u8], pieces: &[Piece]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::File::create(path)?;
+    let part = |from: u64, len: u64| {
+        bytes.get(from as usize..(from + len) as usize).ok_or(std::io::ErrorKind::UnexpectedEof)
+    };
+    file.write_all(part(0, HEAD)?)?;
+    // Neighbours go in one write: all of them do where everything is kept.
+    let mut at = 0;
+    while let Some(first) = pieces.get(at) {
+        let mut len = 0;
+        while let Some(next) = pieces.get(at).filter(|p| p.from == first.from + len) {
+            len += next.len;
+            at += 1;
+        }
+        file.write_all(part(first.from, len)?)?;
+    }
+    Ok(())
+}
+
 /// Whether the card ran all `passes` that stamp `number` into the buffer.
 fn stamped(bytes: &[u8], number: u32, passes: u32) -> bool {
     passes > 0 && bytes.chunks_exact(4).take(passes as usize).all(|word| word == number.to_le_bytes())
 }
 
 /// The shot's line of the index.
-fn line(shot: &Shot, file: &str, size: [u32; 4]) -> String {
-    let (_, starts) = shot.stream.layout(size);
-    let planes: Vec<String> = shot
-        .stream
-        .planes(size)
+fn line(shot: &Shot, file: &str, pieces: &[Piece]) -> String {
+    let planes: Vec<String> = pieces
         .iter()
-        .zip(starts)
-        .map(|((name, [w, h]), start)| format!(r#""{name}": [{start}, {w}, {h}]"#))
+        .map(|Piece { name, size: [w, h], at, .. }| format!(r#""{name}": [{at}, {w}, {h}]"#))
         .collect();
     format!(
-        "{{\"file\": \"{file}\", \"stream\": \"{}\", \"turning\": {}, \"number\": {}, \"frame\": {}, \"planes\": {{{}}}{}}}\n",
+        "{{\"file\": \"{file}\", \"stream\": \"{}\", \"turning\": {}, \"number\": {}, \"frame\": {}, \"turn\": {}, \"brain\": {}, \"rest\": {}, \"planes\": {{{}}}{}}}\n",
         shot.stream.name(),
         shot.phase == Phase::Turning,
         shot.number,
         shot.frame,
+        shot.turn,
+        u8::from(shot.mark.on),
+        shot.mark.rest,
         planes.join(", "),
         shot.more
     )
@@ -824,6 +985,60 @@ mod tests {
         assert_eq!(bytes, 580);
         assert_eq!(Stream::Upscaled.layout([4, 2, 8, 4]), (256 + 32 + 128, vec![256, 288]));
         assert_eq!(Stream::Light.layout([4, 2, 0, 0]), (320, vec![256, 288]));
+    }
+
+    #[test]
+    fn the_test_of_the_picture_gets_its_planes_and_no_others() {
+        let size = [5, 3, 0, 0];
+        let all = Stream::Reflections.pieces(size, Kind::Reflections);
+        let (bytes, starts) = Stream::Reflections.layout(size);
+        assert_eq!(all.iter().map(|p| p.at).collect::<Vec<_>>(), starts, "the file is the buffer");
+        assert_eq!(HEAD + all.iter().map(|p| p.len).sum::<u64>(), bytes);
+        let few = Stream::Reflections.pieces(size, Kind::Picture);
+        assert_eq!(few.iter().map(|p| (p.name, p.from, p.at)).collect::<Vec<_>>(), [("depth", 256, 256), ("vectors", 316, 316)]);
+        // The input ahead of the output is left out: the output moves up.
+        let out = Stream::Upscaled.pieces([4, 2, 8, 4], Kind::Picture);
+        assert_eq!(out, [Piece { name: "output", size: [8, 4], from: 288, len: 128, at: 256 }]);
+        assert!(!Kind::Picture.records(Stream::Light) && Kind::Reflections.records(Stream::Light));
+    }
+
+    #[test]
+    fn pieces_are_written_as_the_index_says() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-refl-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("piece.bin");
+        for (stream, size) in [(Stream::Reflections, [5, 3, 0, 0]), (Stream::Upscaled, [4, 2, 8, 4])] {
+            let bytes: Vec<u8> = (0..stream.layout(size).0).map(|i| (i % 251) as u8).collect();
+            for kind in [Kind::Reflections, Kind::Picture] {
+                let pieces = stream.pieces(size, kind);
+                write_pieces(&path, &bytes, &pieces).unwrap();
+                let file = std::fs::read(&path).unwrap();
+                assert_eq!(file.len() as u64, HEAD + pieces.iter().map(|p| p.len).sum::<u64>());
+                assert_eq!(file[..HEAD as usize], bytes[..HEAD as usize]);
+                for p in &pieces {
+                    let (at, from, len) = (p.at as usize, p.from as usize, p.len as usize);
+                    assert_eq!(file[at..at + len], bytes[from..from + len], "{} of {stream:?}", p.name);
+                }
+            }
+        }
+        let beyond = [Piece { name: "output", size: [8, 4], from: 288, len: 128, at: 256 }];
+        assert!(write_pieces(&path, &[0; 300], &beyond).is_err(), "no such bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_recording_of_the_picture_leaves_room_for_others() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(picture_frames(None), 240);
+        assert_eq!(picture_frames(Some(" 300 ")), 300);
+        assert_eq!(picture_frames(Some("0")), 240);
+        assert_eq!(picture_frames(Some("5")), LEAST);
+        assert_eq!(picture_frames(Some("99999")), PICTURE_FRAMES_MOST);
+        let (buffer, file) = (25_800_000, 13_900_000);
+        assert_eq!(plan_picture(240, buffer, file, Some(160 * GB), Some(12 * GB)), Ok((240, 90)), "no more than views");
+        assert_eq!(plan_picture(240, buffer, file, Some(41 * GB), Some(12 * GB)), Ok((77, 77)));
+        assert_eq!(plan_picture(240, buffer, file, Some(40 * GB), Some(12 * GB)), Err("disk space"));
+        assert_eq!(plan_picture(240, buffer, file, Some(160 * GB), Some(3 * GB / 2)), Err("memory"));
     }
 
     #[test]

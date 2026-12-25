@@ -319,8 +319,42 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
+/// Whether the pipeline is there, or was given up with the pass.
+fn there() -> bool {
+    PASS.get().is_some_and(|pass| pass.as_ref().is_none_or(|pass| pass.pipeline.get().is_some()))
+}
+
+/// Whether the recording thread may go on to the pass: DLSS's picture stays as
+/// it is while the pipeline is made beside the game, and on a device that was
+/// lost before it was there.
+fn may_record(device: &ID3D12Device) -> bool {
+    static MADE_ASIDE: crate::upscaler_prewarm::Aside = crate::upscaler_prewarm::Aside::new();
+    let there = there();
+    if !there && crate::device::host_device_removed_reason(device).is_some() {
+        return false;
+    }
+    MADE_ASIDE.may_go_on(crate::upscaler_prewarm::passes_aside(), there, "xiaohu-stabilise", || {
+        let Some(host) = crate::host::host() else { return };
+        let started = std::time::Instant::now();
+        let made = make_beside(&host.device);
+        tracing::info!(
+            made,
+            ms = started.elapsed().as_millis() as u64,
+            "stabiliser made beside the game (XIAOHU_PASSES_ASIDE; without it in the frame that wants it)"
+        );
+    })
+}
+
+/// Makes the pass on a thread that records nothing. Whether it is there;
+/// nothing is made on a device that is lost.
+fn make_beside(device: &ID3D12Device) -> bool {
+    crate::device::host_device_removed_reason(device).is_none()
+        && pass(device).and_then(|pass| pass.pipeline(device)).is_some()
+}
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
@@ -688,6 +722,9 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, frame: &Fr
     };
     let Some(host) = crate::host::host() else { return };
     let device = &host.device;
+    if !may_record(device) {
+        return;
+    }
     let Some(pass) = pass(device) else { return };
     let Some(pipeline) = pass.pipeline(device) else { return };
     // SAFETY: a live resource.
@@ -860,8 +897,17 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_is_made_on_a_lost_device() {
+        // It answers why it was removed and ends the test at any other call.
+        let lost = crate::upscaler_prewarm::tests::lost_device();
+        assert!(!make_beside(&lost));
+        assert!(PASS.get().is_none(), "nor given up: the run ends with the device");
+        assert!(GIVEN_UP.get().is_none());
+    }
 
     #[test]
     fn stabilise_hlsl_compiles_under_fxc() {
@@ -1139,7 +1185,7 @@ mod tests {
 
     /// A device: the software one where there is one (the same arithmetic
     /// on every machine), else the machine's; none where there is neither.
-    fn device() -> Option<ID3D12Device> {
+    pub(crate) fn device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
         let mut device: Option<ID3D12Device> = None;

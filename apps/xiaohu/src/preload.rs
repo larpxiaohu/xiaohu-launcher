@@ -210,28 +210,9 @@ pub fn effective_prebuild_scope(
 
 /// Returns free disk space in MiB on the volume containing `path` (walking up
 /// to the first existing ancestor).
-#[cfg(windows)]
 fn free_disk_mb(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-
-    let mut cur = path;
-    while !cur.exists() {
-        cur = cur.parent()?;
-    }
-    let mut wide: Vec<u16> = cur.as_os_str().encode_wide().collect();
-    wide.push(0);
-    let mut avail = 0u64;
-    let mut total = 0u64;
-    let mut free = 0u64;
-    // SAFETY: valid NUL-terminated UTF-16 path and output pointers.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
-    (ok != 0).then_some(avail / (1024 * 1024))
-}
-
-#[cfg(not(windows))]
-fn free_disk_mb(_path: &Path) -> Option<u64> {
-    None
+    let there = path.ancestors().find(|dir| dir.exists())?;
+    xiaohu_core::host_files::free_bytes(there).map(|free| free / (1024 * 1024))
 }
 
 fn driver_cache_root() -> Option<PathBuf> {
@@ -397,7 +378,7 @@ fn ini_ray_tracing(game_dir: Option<&Path>, cleared: bool) -> Option<String> {
     }
     let ini = settings_ini(game_dir)?;
     let value = xiaohu_hle::settings::layer_reader(&ini);
-    value("ray_tracing")
+    xiaohu_gpu::gtx::ini_choice(value("ray_tracing"))
 }
 
 /// The title's `settings.ini` that `run` reads.
@@ -439,6 +420,8 @@ fn requested_hw_rt(get: impl Fn(&str) -> Option<String>, ini_ray_tracing: Option
         ini_ray_tracing,
     )
     .enabled
+        // As `main` does at a start, whatever the file says (`keep_ray_tracing_off`).
+        && !xiaohu_gpu::gtx::rays_stay_off_here()
 }
 
 /// The variable `key` of the settings asked about: of `settings`, else of this process.
@@ -992,14 +975,7 @@ pub fn spawn_auto_stamp_after_warmup(pipelines_dir: PathBuf) {
         .map(|path| read_settings_kv(path, BTreeMap::new()))
         .map_or_else(
             || xiaohu_hle::hwrt_policy::decision().enabled,
-            |kv| {
-                xiaohu_hle::hwrt_policy::resolve_with_overrides(
-                    kv.get("XIAOHU_HW_RT").map(String::as_str),
-                    kv.get("VICTORY_HW_RT").map(String::as_str),
-                    ini.as_deref(),
-                )
-                .enabled
-            },
+            |kv| requested_hw_rt(|key| kv.get(key).cloned(), ini.as_deref()),
         );
     let runtime_rt_on = xiaohu_shader::emit::hw_rt();
     if file_rt_on != runtime_rt_on {

@@ -1018,9 +1018,8 @@ fn effective_bits(pad: &PadState) -> u32 {
 
 #[cfg(windows)]
 fn host_scan_code(vk: u8) -> u32 {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
-    // SAFETY: plain read-only Win32 key mapping query.
-    unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) }
+    use super::key_places::{scan_code, scan_layout};
+    scan_code(vk, scan_layout())
 }
 
 #[cfg(not(windows))]

@@ -171,7 +171,7 @@ impl<T: Copy> Subscription<T> {
                 release_clock(module.slot);
                 tracing::error!(
                     kind,
-                    module = module.address,
+                    module = %crate::guests::file_name_at(module.address),
                     fault,
                     reported_panic,
                     "disabled faulting mod"
@@ -315,7 +315,7 @@ impl<T: Copy> Subscribers<T> {
             {
                 tracing::warn!(
                     kind,
-                    module = entry.module.unwrap().address,
+                    module = %crate::guests::file_name_at(entry.module.unwrap().address),
                     elapsed_us,
                     "mod callback exceeded 2 ms budget"
                 );

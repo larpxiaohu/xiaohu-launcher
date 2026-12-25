@@ -713,20 +713,7 @@ pub fn decode_settings_bytes(bytes: &[u8]) -> String {
 /// real I/O errors (such as `NotFound` or permission errors) untouched so
 /// callers never mistake a read failure for an empty file.
 pub fn read_settings_text(path: &Path) -> std::io::Result<String> {
-    const RETRY_MS: [u64; 5] = [2, 4, 8, 16, 32];
-    let mut delays = RETRY_MS.into_iter();
-    let bytes = loop {
-        match std::fs::read(path) {
-            Ok(bytes) => break bytes,
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                let Some(ms) = delays.next() else {
-                    return Err(e);
-                };
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-            }
-            Err(e) => return Err(e),
-        }
-    };
+    let bytes = crate::host_files::read_held(path, crate::host_files::SHORT_WAITS_MS)?;
     Ok(decode_settings_bytes(&bytes))
 }
 
@@ -981,6 +968,8 @@ pub fn resolve_settings_updates(
         ("VICTORY_SHADER_PLAIN_BRANCH", "XIAOHU_SHADER_PLAIN_BRANCH"),
         ("VICTORY_FSR_RESOLVE_ORDER", "XIAOHU_FSR_RESOLVE_ORDER"),
         ("VICTORY_FSR_VERSION", "XIAOHU_FSR_VERSION"),
+        ("VICTORY_NGX_GTX_SKIP", "XIAOHU_NGX_GTX_SKIP"),
+        ("VICTORY_RT_CARD_CHECK", "XIAOHU_RT_CARD_CHECK"),
         ("VICTORY_INDIRECT_CLAMP_FLUSH", "XIAOHU_INDIRECT_CLAMP_FLUSH"),
         ("VICTORY_INDIRECT_OVER_EXTRA", "XIAOHU_INDIRECT_OVER_EXTRA"),
         ("VICTORY_AMD_SCALAR_CLAMP", "XIAOHU_AMD_SCALAR_CLAMP"),
@@ -1023,6 +1012,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_MNK_PRESET", "XIAOHU_MNK_PRESET"),
         ("VICTORY_AUDIO_RETRY", "XIAOHU_AUDIO_RETRY"),
         ("VICTORY_AUDIO_51", "XIAOHU_AUDIO_51"),
+        ("VICTORY_AUDIO_HELD", "XIAOHU_AUDIO_HELD"),
+        ("VICTORY_AUDIO_NULL_PACE", "XIAOHU_AUDIO_NULL_PACE"),
+        ("VICTORY_AUDIO_STAND_IN_WATCH", "XIAOHU_AUDIO_STAND_IN_WATCH"),
         ("VICTORY_DSP_SILENT_FIT", "XIAOHU_DSP_SILENT_FIT"),
         ("VICTORY_XMA_DECODER_POOL", "XIAOHU_XMA_DECODER_POOL"),
         ("VICTORY_XMA_CORES", "XIAOHU_XMA_CORES"),
@@ -1037,6 +1029,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_BORDERLESS_FOLLOW", "XIAOHU_BORDERLESS_FOLLOW"),
         ("VICTORY_BORDERLESS_FOLLOW_CORNER", "XIAOHU_BORDERLESS_FOLLOW_CORNER"),
         ("VICTORY_TEARING_REFUSALS", "XIAOHU_TEARING_REFUSALS"),
+        ("VICTORY_CLIP_REAL_PIXELS", "XIAOHU_CLIP_REAL_PIXELS"),
+        ("VICTORY_DLSS_NR", "XIAOHU_DLSS_NR"),
+        ("VICTORY_DLSS_NR_SCALE", "XIAOHU_DLSS_NR_SCALE"),
         ("VICTORY_SESSION_END", "XIAOHU_SESSION_END"),
         ("VICTORY_HYBRID_POOLS", "XIAOHU_HYBRID_POOLS"),
         ("VICTORY_HYBRID_JOB_ROOM", "XIAOHU_HYBRID_JOB_ROOM"),
@@ -1044,6 +1039,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_ANY_PROCESSOR_WRAP", "XIAOHU_ANY_PROCESSOR_WRAP"),
         ("VICTORY_ACCESS_KEYS_GUARD", "XIAOHU_ACCESS_KEYS_GUARD"),
         ("VICTORY_SAVE_ASYNC", "XIAOHU_SAVE_ASYNC"),
+        ("VICTORY_ONE_GAME", "XIAOHU_ONE_GAME"),
         ("VICTORY_CONTROLS_SAVE_SOON", "XIAOHU_CONTROLS_SAVE_SOON"),
         ("VICTORY_WINDOW_GHOST", "XIAOHU_WINDOW_GHOST"),
         ("VICTORY_WINDOW_HOLD_FEED", "XIAOHU_WINDOW_HOLD_FEED"),
@@ -1099,6 +1095,9 @@ pub fn resolve_settings_updates(
         ("VICTORY_RESET_NEXT_START", "XIAOHU_RESET_NEXT_START"),
         ("VICTORY_CARRY_CHOICES", "XIAOHU_CARRY_CHOICES"),
         ("VICTORY_UPSCALER_REST_MS", "XIAOHU_UPSCALER_REST_MS"),
+        ("VICTORY_UPSCALER_STAND_IN", "XIAOHU_UPSCALER_STAND_IN"),
+        ("VICTORY_MENU_ROWS_CHECKED", "XIAOHU_MENU_ROWS_CHECKED"),
+        ("VICTORY_PASSES_ASIDE", "XIAOHU_PASSES_ASIDE"),
         ("VICTORY_ANISO_16", "XIAOHU_ANISO_16"),
         ("VICTORY_HDR", "XIAOHU_HDR"),
         ("VICTORY_VSYNC", "XIAOHU_VSYNC"),
@@ -1111,12 +1110,29 @@ pub fn resolve_settings_updates(
         ("VICTORY_SKIP_INTRO", "XIAOHU_SKIP_INTRO"),
         ("VICTORY_LOAD_TIP", "XIAOHU_LOAD_TIP"),
         ("VICTORY_FG_AUTO", "XIAOHU_FG_AUTO"),
+        ("VICTORY_FG_EVEN_ALL", "XIAOHU_FG_EVEN_ALL"),
+        ("VICTORY_FG_EVEN_KEEP", "XIAOHU_FG_EVEN_KEEP"),
+        ("VICTORY_FG_EVEN_MISSED", "XIAOHU_FG_EVEN_MISSED"),
+        ("VICTORY_FG_EVEN_FOLLOW", "XIAOHU_FG_EVEN_FOLLOW"),
+        ("VICTORY_VIS_AUDIT", "XIAOHU_VIS_AUDIT"),
         ("VICTORY_REFLEX_FG_REST", "XIAOHU_REFLEX_FG_REST"),
+        ("VICTORY_FG_HOLD", "XIAOHU_FG_HOLD"),
         ("VICTORY_LOAD_GOVERNOR", "XIAOHU_LOAD_GOVERNOR"),
+        ("VICTORY_BRAIN", "XIAOHU_BRAIN"),
+        ("VICTORY_BRAIN_PARTS", "XIAOHU_BRAIN_PARTS"),
         ("VICTORY_FAST_DETAIL", "XIAOHU_FAST_DETAIL"),
+        ("VICTORY_MOMENT_GUARD", "XIAOHU_MOMENT_GUARD"),
+        ("VICTORY_MOMENT_PROBE", "XIAOHU_MOMENT_PROBE"),
         ("VICTORY_ROAD_AHEAD", "XIAOHU_ROAD_AHEAD"),
         ("VICTORY_BIND_SCOUT", "XIAOHU_BIND_SCOUT"),
         ("VICTORY_FENCE_WAIT_IN_HAND", "XIAOHU_FENCE_WAIT_IN_HAND"),
+        ("VICTORY_REST_SKY_CUBE", "XIAOHU_REST_SKY_CUBE"),
+        ("VICTORY_REST_SKY_AMBIENT", "XIAOHU_REST_SKY_AMBIENT"),
+        ("VICTORY_REST_LOCAL_CONTRAST", "XIAOHU_REST_LOCAL_CONTRAST"),
+        ("VICTORY_REST_COLOUR_TABLE", "XIAOHU_REST_COLOUR_TABLE"),
+        ("VICTORY_LIGHT_CACHE_SURFACE_CELLS", "XIAOHU_LIGHT_CACHE_SURFACE_CELLS"),
+        ("VICTORY_LITE_CACHE", "XIAOHU_LITE_CACHE"),
+        ("VICTORY_WIND_HZ", "XIAOHU_WIND_HZ"),
         ("VICTORY_LOADED_TEX_BG", "XIAOHU_LOADED_TEX_BG"),
         ("VICTORY_TEX_AHEAD_EARLY", "XIAOHU_TEX_AHEAD_EARLY"),
         ("VICTORY_BG_TEX_RETRY", "XIAOHU_BG_TEX_RETRY"),
@@ -1130,6 +1146,11 @@ pub fn resolve_settings_updates(
         ("VICTORY_REUSE_TITLE_IMAGE", "XIAOHU_REUSE_TITLE_IMAGE"),
         ("VICTORY_LOAD_POLLS_FIRST", "XIAOHU_LOAD_POLLS_FIRST"),
         ("VICTORY_RUMBLE_IDLE_PAD", "XIAOHU_RUMBLE_IDLE_PAD"),
+        ("VICTORY_RUMBLE_STOP_AT_EXIT", "XIAOHU_RUMBLE_STOP_AT_EXIT"),
+        ("VICTORY_PAD_FOCUS_ONLY", "XIAOHU_PAD_FOCUS_ONLY"),
+        ("VICTORY_PAD_IN_EDITORS", "XIAOHU_PAD_IN_EDITORS"),
+        ("VICTORY_DUALSENSE_BESIDE_XBOX", "XIAOHU_DUALSENSE_BESIDE_XBOX"),
+        ("VICTORY_KEY_PLACES", "XIAOHU_KEY_PLACES"),
         ("VICTORY_INPUT_LONG_FRAMES", "XIAOHU_INPUT_LONG_FRAMES"),
         ("VICTORY_INPUT_PRIORITY", "XIAOHU_INPUT_PRIORITY"),
         ("VICTORY_PAD_TAPS", "XIAOHU_PAD_TAPS"),
@@ -1356,7 +1377,14 @@ pub fn resolve_settings_updates(
             set_mapped(&mut updates, "XIAOHU_REFLEX", m.to_owned());
         }
     }
-    if let Some(boost) = effective.get("VICTORY_REFLEX_BOOST") {
+    // Not where the player does without the sleep before the tick (`XIAOHU_REFLEX_SLEEP=0`): named under
+    // `XIAOHU_REFLEX` the launcher's boost counts as the player's own choice, and `xiaohu_gpu::reflex` then keeps
+    // the low latency mode, which waits inside Present. It reads `VICTORY_REFLEX_BOOST` itself.
+    let without_sleep = ["XIAOHU_REFLEX_SLEEP", "VICTORY_REFLEX_SLEEP"]
+        .into_iter()
+        .find_map(|k| effective.get(k).filter(|v| !v.trim().is_empty()))
+        .is_some_and(|v| is_falsy(v));
+    if let Some(boost) = effective.get("VICTORY_REFLEX_BOOST").filter(|_| !without_sleep) {
         if is_truthy(boost) || boost.eq_ignore_ascii_case("boost") {
             set_mapped(&mut updates, "XIAOHU_REFLEX", "boost".to_owned());
         } else if is_falsy(boost) {
@@ -1880,6 +1908,21 @@ mod tests {
         let reflex_on = parse_settings_file("VICTORY_REFLEX=on\nVICTORY_REFLEX_BOOST=1\n");
         let u_reflex = resolve_settings_updates(&empty, &reflex_on);
         assert_eq!(u_reflex.get("XIAOHU_REFLEX").map(String::as_str), Some("on"));
+
+        // The launcher's boost is no choice of the player's where the sleep before the tick is off.
+        let reflex = |env: &[(&str, &str)], file: &str| {
+            let env = env.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
+            resolve_settings_updates(&env, &parse_settings_file(file)).get("XIAOHU_REFLEX").cloned()
+        };
+        let launcher = ("VICTORY_REFLEX_BOOST", "1");
+        assert_eq!(reflex(&[launcher], "").as_deref(), Some("boost"));
+        assert_eq!(reflex(&[launcher], "XIAOHU_REFLEX_SLEEP=1\n").as_deref(), Some("boost"));
+        for off in ["XIAOHU_REFLEX_SLEEP=0\n", "VICTORY_REFLEX_SLEEP= Off \n"] {
+            assert_eq!(reflex(&[launcher], off), None, "{off:?}");
+            assert_eq!(reflex(&[("VICTORY_REFLEX_BOOST", "0")], off), None, "{off:?}");
+            assert_eq!(reflex(&[launcher], &format!("{off}VICTORY_REFLEX=boost\n")).as_deref(), Some("boost"));
+        }
+        assert_eq!(reflex(&[launcher, ("XIAOHU_REFLEX_SLEEP", "0")], ""), None);
 
         let al2_file = parse_settings_file("VICTORY_ANTILAG2=1\n");
         let u_al2 = resolve_settings_updates(&empty, &al2_file);

@@ -9,6 +9,8 @@
 // passes: 1 prep (B's motion dilated by nearest depth), 0 clear (keys and level 0, before each generated frame),
 // 2 scatter keys (B's texels to time t, 2x2 footprint, the nearest wins), 3 scatter motion (the winners),
 // 4 pyramid down (farthest valid child), 5 pyramid up (holes take the parent), 6 resolve at the picture's size.
+//
+// MVFG_FINE is a second form of passes 0, 2, 3 and 6 (XIAOHU_MVFG_FINE); without it the code is what it was.
 
 cbuffer Constants : register(b0)
 {
@@ -22,7 +24,14 @@ cbuffer Constants : register(b0)
     uint flags;
     float nearp;    // the near and far plane distances
     float farp;
+#ifdef MVFG_FINE
+    uint tail;       // where the two counters behind the keys are
+    float2 jitterB;  // a place of the picture is this far on in B's depth and motion, render pixels
+    float2 jitterA;  // and in A's
+    float white;     // the interface's white as the pictures are stored: 1, or in HDR what its nits are there
+#else
     uint pad0;
+#endif
 };
 
 // flags
@@ -36,6 +45,7 @@ cbuffer Constants : register(b0)
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_NOFRINGE 0x80000000u
+#define F_BARE 512u    // the frames are without the title's interface, withInterface is B with it (MVFG_FINE)
 
 Texture2D<float4> frameA : register(t0);
 Texture2D<float4> frameB : register(t1);
@@ -43,6 +53,7 @@ Texture2D<float4> depthB : register(t2);
 Texture2D<float4> mvB : register(t3);
 Texture2D<float4> depthA : register(t4);
 Texture2D<float4> mvA : register(t5);
+Texture2D<float4> withInterface : register(t6);
 RWTexture2D<float4> dil : register(u0);
 RWBuffer<uint> keys : register(u1);
 RWTexture2D<float4> lvl[7] : register(u2);
@@ -66,6 +77,9 @@ float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz)
 float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
 float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
 float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
+
+// The part of a level in use: the textures can be larger, made for a larger picture before, and hold its texels there.
+uint2 level_of(uint l) { return max((rsz + (1u << l) - 1u) >> l, 1u); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -132,6 +146,13 @@ float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vsca
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
     keys[uint(o.y) * rsz.x + uint(o.x)] = 0u;
+#ifdef MVFG_FINE
+    if (all(o == int2(0, 0)))
+    {
+        keys[tail] = 0u;
+        keys[tail + 1u] = 0u;
+    }
+#endif
     lvl[0][o] = float4(0.0, 0.0, 0.0, 0.0);
 }
 #elif PASS == 2 || PASS == 3 // ---------------- scatter: B's texels to their place at time t ----------------
@@ -164,6 +185,26 @@ void splat(float2 pos, uint key, float4 v)
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+#if defined(MVFG_FINE) && PASS == 2
+    // One texel of 64: does A have B's surface where the motion says it was? (Those that were outside
+    // the frame are not asked.) Behind a cut few do, whether the title says it cut or not, and a frame between the two
+    // pictures would be a morph of both.
+    if (all((id.xy & 7u) == 3u))
+    {
+        const float2 at = float2(o) + 0.5 - jitterB, from = (at + mB(o)) / float2(rsz);
+        if (all(from >= 0.0) && all(from < 1.0))
+        {
+            uint was;
+            InterlockedAdd(keys[tail + 1u], 1u, was);
+            const float zB = meters(rzB(o)), zA = meters(rzA(int2(floor(from * float2(rszA) + jitterA))));
+            const float3 a = frameA.SampleLevel(linearClamp, from, 0.0).rgb;
+            const float3 b = frameB.SampleLevel(linearClamp, at / float2(rsz), 0.0).rgb;
+            const float3 d = abs(a - b) / max(max(a, b), 0.15);
+            if (zA > zB * 0.7 - 0.5 && zA < zB * 1.5 + 1.0 && max(d.r, max(d.g, d.b)) < 0.35)
+                InterlockedAdd(keys[tail], 1u, was);
+        }
+    }
+#endif
     const float4 v = dil[o];
     if (v.w < 0.5)
         return;
@@ -176,23 +217,31 @@ void splat(float2 pos, uint key, float4 v)
         const int q = max(int(floor((log2(v.z) + 40.0) * 3.8018)), 0); // 1 / log2(1.2)
         key = ((uint(q) << 8) | uint(255 - min(int(length(v.xy)), 255))) + 1u;
     }
+#ifdef MVFG_FINE
+    // Texels of one band and one speed had one key, and all of them wrote: which was last changed from frame to frame,
+    // and outlines shimmered. The rest of the key is the texel's own place (its low bits: two that far apart do not
+    // land together), so one wins. Never 0, which is a hole.
+    const uint band = v.z > 0.0 ? (key - 1u) >> 8 : 0u;
+    const uint slow = v.z > 0.0 ? ((key - 1u) & 255u) : 255u;
+    key = (band << 24) | (max(slow, 1u) << 16) | ((uint(o.y) & 255u) << 8) | (uint(o.x) & 255u);
+    splat(float2(o) - jitterB + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
+#else
     splat(float2(o) + (1.0 - t) * v.xy, key, float4(v.xy, v.z, 1.0));
+#endif
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint sw, sh, dw, dh;
-    lvl[level].GetDimensions(sw, sh);
-    lvl[level + 1].GetDimensions(dw, dh);
+    const uint2 finer = level_of(level), coarser = level_of(level + 1u);
     const int2 o = int2(id.xy);
-    if (o.x >= int(dw) || o.y >= int(dh))
+    if (o.x >= int(coarser.x) || o.y >= int(coarser.y))
         return;
     float4 best = float4(0.0, 0.0, 0.0, 0.0);
     float bd = 1e30;
     for (int j = 0; j < 4; ++j)
     {
         const int2 q = o * 2 + int2(j & 1, j >> 1);
-        if (q.x >= int(sw) || q.y >= int(sh))
+        if (q.x >= int(finer.x) || q.y >= int(finer.y))
             continue;
         const float4 v = lvl[level][q];
         if (v.w > 0.5 && v.z < bd)
@@ -206,15 +255,13 @@ void splat(float2 pos, uint key, float4 v)
 #elif PASS == 5 // ---------------- pyramid up: a hole takes its parent ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
-    uint fw, fh, pw, ph;
-    lvl[level].GetDimensions(fw, fh);
-    lvl[level + 1].GetDimensions(pw, ph);
+    const uint2 finer = level_of(level), coarser = level_of(level + 1u);
     const int2 o = int2(id.xy);
-    if (o.x >= int(fw) || o.y >= int(fh))
+    if (o.x >= int(finer.x) || o.y >= int(finer.y))
         return;
     if (lvl[level][o].w > 0.5)
         return;
-    const float4 p = lvl[level + 1][min(o / 2, int2(pw, ph) - 1)];
+    const float4 p = lvl[level + 1][min(o / 2, int2(coarser) - 1)];
     if (p.w > 0.5)
         lvl[level][o] = float4(p.xyz, 1.0);
 }
@@ -263,6 +310,7 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     return false;
 }
+#ifndef MVFG_FINE
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 p = int2(id.xy);
@@ -485,4 +533,373 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     outImg[p] = out_of(o.rgb, b0.a);
 }
+#else // MVFG_FINE
+// The resolve written for three pictures out of two as well as for one in the middle (crate::mvfg::fine_ready), and
+// tuned on recorded frames against the true ones between them. What differs from the form above:
+// - the frame's edge: the shares are measured against what THIS time gives A and B, not against a half and a half (at
+//   3x half the picture was a third to a half unmoved);
+// - depth and motion are read where the picture shows them: they are drawn with the frame's jitter, it is not;
+// - where a motion brings two different things from A and B, the ones around it are tried;
+// - the place itself is taken only where something is known to stand there, not where two places are plain and alike:
+//   poles before a wall and marks on a road vanished;
+// - letters keep their shape and leave none of it beside them;
+// - a sharper sample.
+#define SOFT 0.5       // of what the motion brings: a change of the place itself that a letter's soft edge may have
+#define SHARP_FROM 0.4 // a sample's share from which it is read sharply
+#define TRY_FROM 12.0  // A and B differ by this much: other motions are tried
+#define TRY_SHARE 0.35 // and taken if they leave less than this of it
+
+float largest(float3 c) { return max(c.r, max(c.g, c.b)); }
+// The texel of B's and of A's depth and motion that shows a place given in render pixels.
+int2 texelB(float2 q) { return int2(floor(q + jitterB)); }
+int2 texelA(float2 q) { return int2(floor(q + jitterA)); }
+
+// Catmull-Rom in five reads, held to what they and the bilinear sample show. A generated frame is a resampled one, and
+// beside the sharp real frames its softness was a pulse.
+float4 cubic(Texture2D<float4> s, float2 q, float4 plain)
+{
+    const float2 mid = floor(q - 0.5) + 0.5, f = q - mid;
+    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    const float2 w3 = f * f * (-0.5 + 0.5 * f);
+    const float2 w12 = w1 + w2, at12 = mid + w2 / w12;
+    float4 sum = bilinear(s, at12) * (w12.x * w12.y);
+    float total = w12.x * w12.y;
+    const float2 at[4] = { float2(at12.x, mid.y - 1.0), float2(at12.x, mid.y + 2.0), float2(mid.x - 1.0, at12.y), float2(mid.x + 2.0, at12.y) };
+    const float by[4] = { w12.x * w0.y, w12.x * w3.y, w0.x * w12.y, w3.x * w12.y };
+    float4 lo = plain, hi = plain;
+    for (int k = 0; k < 4; ++k)
+    {
+        const float4 c = bilinear(s, at[k]);
+        sum += c * by[k];
+        total += by[k];
+        lo = min(lo, c);
+        hi = max(hi, c);
+    }
+    return clamp(sum / total, lo, hi);
+}
+
+// The generated color `o` as it is written. Where the title draws its interface into the picture itself, the frames
+// given here are without it (F_BARE), and B with it tells what it adds: the least share of it that explains the change
+// (all of it for white letters, the true share for a dark or a light panel) goes over `o` as it went over B. In the
+// values as they are stored, where the title blended them.
+float4 shown(float4 o, int2 p, float4 b0)
+{
+    if ((flags & F_BARE) != 0u)
+    {
+        const float3 with_ = withInterface.Load(int3(p, 0)).rgb, b = frameB.Load(int3(p, 0)).rgb, up = with_ - b;
+        const float3 share = max(up / max(max(white, largest(with_)) - b, 1e-5), -up / max(b, 1e-5));
+        const float4 c = out_of(o.rgb, b0.a);
+        return float4(max(with_ + (c.rgb - b) * (1.0 - saturate(largest(share))), 0.0), c.a);
+    }
+    return out_of(o.rgb, b0.a);
+}
+
+// Whether something stands at this pixel of the screen that the vectors do not describe (letters, a map): detail that
+// is the same in A and B although the scene under it moved. Of a plain place that says nothing.
+bool stands(int2 q, float within)
+{
+    const float3 a = fetch(frameA, q).rgb;
+    if (largest(abs(a - fetch(frameB, q).rgb)) >= within)
+        return false;
+    float detail = 0.0;
+    for (int k = 0; k < 4; ++k)
+    {
+        const int2 n = q + (k == 0 ? int2(1, 0) : k == 1 ? int2(-1, 0) : k == 2 ? int2(0, 1) : int2(0, -1));
+        const float3 an = fetch(frameA, n).rgb;
+        if (largest(abs(an - fetch(frameB, n).rgb)) < 2.5)
+            detail = max(detail, largest(abs(an - a)));
+    }
+    return detail > 24.0;
+}
+
+// Whether the picture has nothing to do with the one before it: of the texels asked in the pass of the keys, under three
+// in five are found again, or nearly all of them come from outside the frame. (On recorded turns nine in ten are, and
+// half at most between two views of one car park.)
+bool cut()
+{
+    const uint found = keys[tail], asked = keys[tail + 1u], all_ = (rsz.x / 8u) * (rsz.y / 8u);
+    return found * 5u < asked * 3u || asked * 8u < all_;
+}
+
+bool inside(float2 q) { return all(q >= float2(0.0, 0.0)) && all(q < float2(osz)); }
+
+// How far A and B are from showing the same at the pixel centre `c` if it moves by `m` (render pixels).
+float differ(float2 c, float2 m, float2 sc)
+{
+    const float2 qA = c + t * m * sc, qB = c - (1.0 - t) * m * sc;
+    if (!inside(qA) || !inside(qB))
+        return 1e3;
+    return largest(abs(bilinear(frameA, qA).rgb - bilinear(frameB, qB).rgb));
+}
+
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(id.xy);
+    if (p.x >= int(osz.x) || p.y >= int(osz.y))
+        return;
+    if ((flags & F_SHOW_B) != 0u)
+    {
+        if ((flags & F_BARE) != 0u)
+            outImg[p] = withInterface.Load(int3(p, 0));
+        else
+            outImg[p] = frameB.Load(int3(p, 0));
+        return;
+    }
+    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
+    // Behind a cut the nearer of the two pictures, no mixture.
+    if (cut())
+    {
+        outImg[p] = shown(t < 0.5 ? a0 : b0, p, b0);
+        return;
+    }
+    const float4 still = a0 * (1.0 - t) + b0 * t;
+    const float du = largest(abs(a0.rgb - b0.rgb));
+    const float2 c = float2(p) + 0.5, lim = float2(osz);
+    const float2 sc = lim / float2(rsz), scA = lim / float2(rszA);
+    const float2 pr = c / sc; // the pixel's centre: its corner is in another texel along many edges at 0.58
+    const int2 r = clamp(int2(pr), int2(0, 0), int2(rsz) - 1);
+    float4 v = lvl[0][r];
+    if (v.w < 0.5)
+        v = float4(mB(texelB(pr)), rzB(texelB(pr)), 1.0);
+    const bool hole = keys[uint(r.y) * rsz.x + uint(r.x)] == 0u;
+    // As above: a gap because B's part has left the frame.
+    bool offB = false;
+    if (hole && (flags & F_NOCORE) == 0u)
+    {
+        float2 M = v.xy;
+        const float2 rlim = float2(rsz);
+        for (int it = 0; it < 4 && !offB; ++it)
+        {
+            const float2 d = (1.0 - t) * M;
+            float2 q = pr - d;
+            const bool out_ = !(all(q >= float2(0.0, 0.0)) && all(q < rlim));
+            if (out_)
+            {
+                float s = 1.0;
+                if (q.x < 0.5)
+                    s = min(s, (pr.x - 0.5) / max(d.x, 1e-3));
+                if (q.x > rlim.x - 0.5)
+                    s = min(s, (pr.x - (rlim.x - 0.5)) / min(d.x, -1e-3));
+                if (q.y < 0.5)
+                    s = min(s, (pr.y - 0.5) / max(d.y, 1e-3));
+                if (q.y > rlim.y - 0.5)
+                    s = min(s, (pr.y - (rlim.y - 0.5)) / min(d.y, -1e-3));
+                q = pr - max(s, 0.0) * d;
+            }
+            const int2 iq = texelB(q);
+            const float2 n = mB(iq);
+            if (out_ && length(n - M) < 0.25 * length(M) + 2.0)
+            {
+                offB = true;
+                v.xyz = float3(n, rzB(iq));
+            }
+            M = n;
+        }
+    }
+    // As above: a gap that was hidden in B.
+    if (hole && !offB && (flags & F_NOGAP) == 0u)
+    {
+        float2 cm = v.xy;
+        float3 best = v.xyz, near_ = v.xyz;
+        float best_z = -1.0, near_r = 1e30;
+        for (int it = 0; it < 5; ++it)
+        {
+            const float2 q = (pr + t * cm) * (sc / scA);
+            const bool in_ = all(q >= float2(0.0, 0.0)) && all(q < float2(rszA));
+            const int2 iq = texelA(q);
+            const float2 am = mA(iq);
+            const float ad = rzA(iq);
+            const float rr = length(am - cm);
+            if (in_ && rr < near_r)
+            {
+                near_r = rr;
+                near_ = float3(cm, ad);
+            }
+            if (in_ && rr < max(2.0, 0.25 * length(cm)) && meters(ad) > best_z)
+            {
+                best_z = meters(ad);
+                best = float3(cm, ad);
+            }
+            cm = am;
+        }
+        v.xyz = best_z >= 0.0 ? best : near_;
+    }
+    float4 cA = bilinear(frameA, c + t * v.xy * sc), cB = bilinear(frameB, c - (1.0 - t) * v.xy * sc);
+    const float first = inside(c + t * v.xy * sc) && inside(c - (1.0 - t) * v.xy * sc) ? largest(abs(cA.rgb - cB.rgb)) : 1e3;
+    // What stands on the screen, and samples that land on it: the other frame's alone.
+    bool onA = false, onB = false;
+    if (length(v.xy) * sc.x > 2.0)
+    {
+        const float soft = clamp(SOFT * first, 2.5, 60.0);
+        // (Where the motion brings the same as the place itself there is nothing to tell apart.)
+        if (du < soft && largest(abs(cA.rgb * (1.0 - t) + cB.rgb * t - still.rgb)) > 2.5 && stands(p, soft))
+        {
+            outImg[p] = shown(still, p, b0);
+            return;
+        }
+        if (first > 24.0 && first < 1e3)
+        {
+            const bool a = stands(int2(c + t * v.xy * sc), soft), b = stands(int2(c - (1.0 - t) * v.xy * sc), soft);
+            onA = a && !b;
+            onB = b && !a;
+        }
+    }
+    // Where the motion found takes A and B to different things, it is often not this place's: beside a silhouette it is
+    // the near thing's, spread by a texel or two so that its soft edge moves with it. What B and A have where the pixel
+    // comes from, and what is around, are tried, and the one A and B agree on best is kept.
+    if (!hole && !onA && !onB && first > TRY_FROM)
+    {
+        const int2 AROUND[8] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+        const int2 qb = texelB(pr - (1.0 - t) * v.xy), qa = texelA((pr + t * v.xy) * (sc / scA));
+        const float2 had = v.xy;
+        float best = first * TRY_SHARE;
+        bool moved = false;
+        for (int k = 0; k < 10; ++k)
+        {
+            float4 n;
+            if (k == 0)
+                n = float4(mB(qb), rzB(qb), 1.0);
+            else if (k == 1)
+                n = float4(mA(qa), rzA(qa), 1.0);
+            else
+                n = lvl[0][clamp(r + AROUND[k - 2], int2(0, 0), int2(rsz) - 1)];
+            if (n.w > 0.5 && length(n.xy - had) * sc.x > 0.5)
+            {
+                const float d = differ(c, n.xy, sc);
+                if (d < best)
+                {
+                    best = d;
+                    v.xyz = n.xyz;
+                    moved = true;
+                }
+            }
+        }
+        if (moved)
+        {
+            cA = bilinear(frameA, c + t * v.xy * sc);
+            cB = bilinear(frameB, c - (1.0 - t) * v.xy * sc);
+        }
+    }
+    const float2 m = v.xy * sc;
+    const float2 qA = c + t * m;
+    const float2 qB = c - (1.0 - t) * m;
+    const bool inA = inside(qA), inB = inside(qB);
+    const float zP = meters(v.z);
+    bool visA = inA && !onA;
+    float softA = 1.0;
+    float2 mA_land = float2(1e4, 1e4);
+    const bool visB0 = !hole && inB && !onB;
+    if (visA)
+    {
+        const int2 ra = texelA(qA / scA);
+        mA_land = mA(ra);
+        const float zA = meters(rzA(ra));
+        const float far_k = (flags & F_NOCORE) == 0u ? length(m) / 150.0 : 0.0;
+        visA = zA > zP * 0.97 - 0.05 && zA < zP * (1.3 + far_k) + 1.0;
+        if (visA && visB0)
+        {
+            const float lim_m = max(4.0, 0.6 * length(v.xy));
+            softA = 1.0 - saturate((length(mA_land - v.xy) - lim_m) / (0.5 * lim_m));
+        }
+    }
+    bool visB = visB0;
+    if (visA && visB && (flags & F_NOFRINGE) == 0u)
+    {
+        const bool eA = near_edge(true, texelA(qA / scA), zP);
+        const bool eB = near_edge(false, texelB(qB / sc), zP);
+        if (eA && !eB)
+            visA = false;
+        else if (eB && !eA)
+            visB = false;
+    }
+    const float dw = largest(abs(cA.rgb - cB.rgb));
+    const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;
+    const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);
+    const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
+    const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
+    const float shB = visB ? t * max(fB, 0.02) : 0.0;
+    float wA = 1.0 - t;
+    if (shA + shB > 0.0)
+        wA = shA / (shA + shB);
+    else if (inA != inB)
+        wA = inA ? 1.0 : 0.0;
+    else if (onA || onB)
+        wA = onB ? 1.0 : 0.0;
+    // Two reads of one plain place do not differ, nor does a sharper one; and of a sample that hardly counts the plain
+    // read does.
+    if (dw >= 1.0)
+    {
+        if (wA > SHARP_FROM)
+            cA = cubic(frameA, qA, cA);
+        if (1.0 - wA > SHARP_FROM)
+            cB = cubic(frameB, qB, cB);
+    }
+    float4 o = cA * wA + cB * (1.0 - wA);
+    // As above: shading that stays in place on screen while the ground under it moves.
+    if ((flags & F_NOSHADE) == 0u && !onA && !onB)
+    {
+        bool want = false;
+        float differs = 1.0, edge = 0.0;
+        if (visA && visB && wA > 0.05 && wA < 0.95 && (flags & (F_NOCORE | F_NOBOTH)) == 0u)
+        {
+            differs = saturate((dw - 10.0) / 10.0);
+            // How far the frame's edge has moved the shares from what this time gives each: 0 none, 1 one frame alone.
+            if (min(fA, fB) < 1.0)
+                edge = saturate((abs(wA - (1.0 - t)) / max(t, 1.0 - t) - 0.1) / 0.8);
+            want = max(differs, edge) > 0.0;
+        }
+        else if (wA <= 0.05 && !hole && inA && inB)
+            want = length(mA_land) * sc.x < 16.0;
+        else if (wA >= 0.95 && hole && inA)
+        {
+            want = !inB;
+            if (inB)
+            {
+                const float2 mBq = mB(texelB(qB / sc));
+                want = length(mBq - v.xy) < 0.35 * length(v.xy) + 2.0;
+                if (!want && (flags & F_NOCORE) == 0u)
+                {
+                    const float2 u = c - (1.0 - t) * mBq * sc;
+                    want = !(all(u >= float2(0.0, 0.0)) && all(u < lim));
+                }
+            }
+        }
+        if (want)
+        {
+            const float stays = largest(abs(lp5(frameA, float2(p)) - lp5(frameB, float2(p))));
+            // Only where the place stays and what the motion brings there does not: beside leaves and edges two means
+            // are alike by chance, and the unmoved picture stood among the moved one.
+            if (inA && inB && stays < 12.0)
+                differs *= saturate((largest(abs(lp5(frameA, qA) - lp5(frameB, qB))) - 2.0 * stays - 4.0) / 6.0);
+            o.rgb = lerp(o.rgb, still.rgb, max(differs, edge) * (1.0 - saturate((stays - 6.0) / 6.0)));
+        }
+    }
+    if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
+        o = still;
+    // A thin near thing (a pole, a wire) passing between its places in A and B, both of which show what is behind it
+    // here: not the place itself, at any distance.
+    const float z0 = min(meters(rzA(texelA(c / scA))), meters(rzB(texelB(pr))));
+    const bool thin = visA && visB && z0 > 1.5 && zP < z0 * 0.85;
+    if (!thin)
+    {
+        // Plain and the same in both: the inside of a panel, if the motion brings two different things here.
+        bool panel = false;
+        if (du < 2.5 && dw > 10.0 && length(m) > 2.0)
+        {
+            int ns = 0;
+            for (int k = 0; k < 4; ++k)
+            {
+                const int2 n = p + (k == 0 ? int2(2, 0) : k == 1 ? int2(-2, 0) : k == 2 ? int2(0, 2) : int2(0, -2));
+                ns += largest(abs(fetch(frameA, n).rgb - fetch(frameB, n).rgb)) < 2.5 ? 1 : 0;
+            }
+            panel = ns >= 3;
+        }
+        if (panel || (visA && visB && du < 0.25 * dw && du < 24.0 && dw > 48.0))
+            o = still;
+    }
+    outImg[p] = shown(o, p, b0);
+}
+#endif // MVFG_FINE
 #endif

@@ -151,6 +151,24 @@ function Write-AtomicUtf8File([string]$Path, [string]$Content) {
     }
 }
 
+# $Otherwise is for a source tree, which builds its victory.exe; a release brought one along, so there it was taken away.
+function Get-NoEngineText([string]$Otherwise, [switch]$Short) {
+    if (-not (Get-Command Test-ReleaseFolder -ErrorAction SilentlyContinue) -or -not (Test-ReleaseFolder $repo)) { return $Otherwise }
+    return (Get-StartText $(if ($Short) { 'exe_missing_short' } else { 'exe_missing' }))
+}
+
+# Why something could not be saved in Xiaohu's folder: that the folder may not be written, where that is it, else $Before
+# and Windows' own words.
+function Get-SaveFailureText($ErrorRecord, [string]$Before, [string]$Dir = $repo) {
+    $denied = $false
+    for ($e = $ErrorRecord.Exception; $e; $e = $e.InnerException) { if ($e -is [UnauthorizedAccessException]) { $denied = $true; break } }
+    if ($denied -and (Get-Command Get-FolderRefusedText -ErrorAction SilentlyContinue)) {
+        $text = Get-FolderRefusedText $Dir $Dir
+        if ($text) { return $text }
+    }
+    return "$Before$($ErrorRecord.Exception.Message)"
+}
+
 # game_dir.txt as play-gta6-framegen.ps1 writes it when it asks: the whole path, UTF-8 without a byte-order mark.
 function Save-GameDir([string]$Dir, [string]$Folder) {
     if ($script:ReadOnlyMode) { throw 'refusing to write game_dir.txt in read-only snapshot mode' }
@@ -900,7 +918,7 @@ function Save-Mode([string]$Dir = $script:SettingsDir, [string]$Mode = $script:M
         $h['mode'] = $Mode
         $h['mode_chosen'] = '1'
         Write-LauncherIni $Dir $h
-    } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+    } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
 }
 
 # What PLAY (or Check setup / Preload Shaders) runs: the .cmd, its cmd.exe arguments, and the render scale / flip cover / pipeline cap env values.
@@ -1414,7 +1432,12 @@ function Get-XessFileHint([string]$UpscalerId, [string]$Root) {
 
 # A hint only (no setting changes): on a card with under 10 GB of its own memory, ray tracing on takes card memory
 # that streamed textures could use. $CardMB 0 = not known yet (no hint).
-function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000, [int64]$Card6BelowMB = 7000) {
+# $OnByItself: a card on which Default means on (RTX 50).
+function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000, [int64]$Card6BelowMB = 7000, [bool]$OnByItself = $false) {
+    if ($OnByItself -and $RtId -in 'default', '') {
+        $onHint = Get-RtSmallCardHint 'on' $CardMB $BelowMB $Card6BelowMB
+        return $(if ($onHint) { "Default turns ray tracing on with RTX 50 cards. $onHint" } else { '' })
+    }
     if ($RtId -ieq 'on' -and $CardMB -gt 0 -and $CardMB -lt $BelowMB) {
         if ($CardMB -lt $Card6BelowMB) {
             return 'This 6 GB card (under 10 GB) has a tight memory budget: turn ray tracing off first (turning ray tracing off frees card memory for textures and avoids out-of-VRAM crashes), turn frame generation off, and consider Texture Detail 1 level down.'
@@ -1449,6 +1472,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         ((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $GpuName)) -or
         ($GpuName -notmatch 'NVIDIA|GeForce|Quadro|TITAN|Tesla|Radeon|\bAMD\b' -and $GpuName -match '\bIntel\b|\bArc\b')
     ))
+    # NVIDIA too, but with neither DLSS nor ray tracing.
+    $isGtx16 = [bool]($GpuName -and (Get-Command Test-Gtx16Card -ErrorAction SilentlyContinue) -and (Test-Gtx16Card $GpuName))
 
     $itemsById = @{}
     $allItems = New-Object System.Collections.ArrayList
@@ -1468,10 +1493,12 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         foreach ($s in $pageSettings) {
             $sid = [string]$s.id
             if ($isIntelGpu -and $sid -in @('reflex', 'dlss_preset', 'antilag2', 'mfg_unlocker')) { continue }
+            if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'reflection_rays')) { continue }
             $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni
             $choices = New-Object System.Collections.ArrayList
             foreach ($v in @($s.values)) {
                 $vid = [string]$v.id
+                if ($isGtx16 -and $sid -in @('upscaler', 'frame_generator', 'fg_type') -and $vid -ieq 'dlss') { continue }
                 if ($isIntelGpu) {
                     if ($sid -eq 'upscaler' -and $vid -ieq 'dlss') { continue }
                     if ($sid -in @('frame_generator', 'fg_type') -and $vid -in @('dlss', 'vfg')) { continue }
@@ -1480,7 +1507,9 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                 $lbl = Format-F1ChoiceLabel $msgs $v
                 if ($isIntelGpu -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
                     $lbl = $lbl -replace 'DLSS\s*/\s*(?:XeSS\s*/\s*)?FSR', 'XeSS / FSR'
-                } elseif ($isIntelGpu -and $sid -in @('frame_generator', 'fg_type') -and $vid -ieq 'default') {
+                } elseif ($isGtx16 -and $sid -eq 'upscaler' -and $vid -ieq 'default') {
+                    $lbl = $lbl -replace 'DLSS\s*/\s*(?:XeSS\s*/\s*)?FSR', 'FSR'
+                } elseif (($isIntelGpu -or $isGtx16) -and $sid -in @('frame_generator', 'fg_type') -and $vid -ieq 'default') {
                     $lbl = $lbl -replace 'DLSS\s*/\s*FSR', 'FSR'
                 }
                 [void]$choices.Add([pscustomobject]@{
@@ -1551,7 +1580,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         $itemsById['upscaler'].Hint = Get-XessFileHint $upCurId $XessRoot
     }
     if ($itemsById.ContainsKey('ray_tracing')) {
-        $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB
+        $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB 7000 (
+            (Get-Command Test-RtOnByItself -ErrorAction SilentlyContinue) -and (Test-RtOnByItself $GpuName))
     }
 
     return [pscustomobject]@{
@@ -1652,7 +1682,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
+    "XIAOHU_BRAIN", "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
@@ -1870,6 +1900,18 @@ function Get-SelfTestSchemaFixture {
         {"id": "90", "value": "90", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "90", "aliases": ["90"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "90"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "120", "value": "120", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "120", "aliases": ["120"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "120"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "uncapped", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
+      ]
+    },
+    {
+      "id": "adaptive_frame", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.adaptive_frame.label", "label_fallback": "Quicker controls (experimental)",
+      "about_key": "setting.adaptive_frame.about", "about_fallback": "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. Does nothing without frame generation. Changes at once.",
+      "key": "XIAOHU_BRAIN", "read_keys": ["XIAOHU_BRAIN", "VICTORY_BRAIN"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_BRAIN", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_BRAIN", "value": "1"}]}
       ]
     },
     {
@@ -2542,8 +2584,13 @@ function Install-ModFromPath([string]$SourcePath, [string]$TargetModsDir, [strin
     }
 }
 
-function Format-ModLoadError([int]$Code) {
+# The words for a mod the virus scanner blocks where no locales\*.json can be read: those of locales\en.json.
+$ModVirusEnglish = 'Windows error {0}: the virus scanner blocks this file. If you trust the mod, allow the mods folder in the scanner and start the game again.'
+
+# $Messages: the words of the player's language (Read-LocaleCatalog), for the texts that have any.
+function Format-ModLoadError([int]$Code, [hashtable]$Messages = @{}) {
     switch ($Code) {
+        { $_ -in 225, 226 } { return (Resolve-LocaleText $Messages 'launcher.mods.virus' $ModVirusEnglish).Replace('{0}', "$Code") }
         126 { return 'Windows error 126: a DLL this mod needs is missing on this PC. Put every DLL that came with the mod beside it in the mods folder, and look on its page for what else it wants (often the Microsoft Visual C++ runtime).' }
         193 { return 'Windows error 193: not a 64-bit Windows program.' }
         5   { return 'Windows error 5: blocked (check antivirus).' }
@@ -3726,6 +3773,7 @@ function Test-ShaderNameTable([string]$Root, $Table = (New-Object System.Collect
     foreach ($f in 'launch-checks.ps1', 'play-foxhound.ps1', 'play-gta6-framegen.ps1', 'prepare-shaders.ps1') { Copy-Item -LiteralPath (Join-Path $scripts $f) -Destination (Join-Path $box 'scripts') }
     foreach ($f in (Join-Path $game 'game_scarlett_master.exe'), (Join-Path $game 'shaders.rpf'), (Join-Path $box 'D3D12\D3D12Core.dll'), (Join-Path $dlss 'nvngx_dlss.dll'), (Join-Path $dlss 'sl.interposer.dll'),
         (Join-Path $fsr 'amd_fidelityfx_loader_dx12.dll'), (Join-Path $fsr 'amd_fidelityfx_upscaler_dx12.dll'), (Join-Path $fsr 'amd_fidelityfx_framegeneration_dx12.dll')) { [IO.File]::WriteAllText($f, 'x', $utf8) }
+    [IO.File]::WriteAllBytes((Join-Path $game 'game_scarlett_master.exe'), (New-Object byte[] (1MB + 64)))
     [IO.File]::WriteAllText((Join-Path $box 'scripts\cpu-check.ps1'), "exit 0`r`n", $utf8)
     [IO.File]::WriteAllText((Join-Path $box 'victory.ps1'), 'if ($args[0] -in ''preload'', ''run'') { $global:XiaohuNames.Seen = @{ __ARGS = "$args" }; Get-ChildItem Env: | ForEach-Object { $global:XiaohuNames.Seen[$_.Name] = $_.Value } }; exit 0', $utf8)
     [IO.File]::AppendAllText((Join-Path $box 'scripts\launch-checks.ps1'), @'
@@ -3939,6 +3987,25 @@ for (int i = 0; i < n; i++) a[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(p, 
         & $row "Prepare shaders now with the game in $d" ($argv -join '|') "victory.exe|preload|$d|--used|--cancel-file|C:\a b\c.flag"
     }
 
+    # The Settings page of a release whose victory.exe was taken away, and of a source tree.
+    . (& $part 'Start-F1SchemaLoad')
+    $f1Told = @{}
+    $f1Exe = $script:F1SchemaTriedExe
+    $f1Box = Join-Path $Root 'settings without a program'; New-Item -ItemType Directory -Force (Join-Path $f1Box 'RELEASE') | Out-Null
+    $f1Got = & {
+        function Resolve-VictoryBinary { '' }
+        function Show-F1Unavailable([string]$Reason) { $f1Told.Reason = $Reason }
+        $repo = $f1Box
+        Start-F1SchemaLoad; $f1Told.Reason -like '*build or extract*'
+        [IO.File]::WriteAllText((Join-Path $f1Box 'RELEASE\MANIFEST.txt'), "# Xiaohu`n", $utf8)
+        Start-F1SchemaLoad; $f1Told.Reason -ceq (Get-StartText 'exe_missing')
+    }
+    $script:F1SchemaTriedExe = $f1Exe
+    & $row 'the Settings page tells a release without victory.exe to look in the quarantine, a source tree to build' ($f1Got -join ',') 'True,True'
+    # Whatever a button saves in this folder: a refusal is told as one.
+    $raw = [regex]::Matches([IO.File]::ReadAllText($PSCommandPath), '"(?:Not saved|Not reset|Not moved|Could not save [^":$]+|Could not write [^":$]+): \$\(\$_\.Exception').Count
+    & $row 'no button that saves in this folder answers with Windows'' bare words' $raw 0
+
     # This PC: the card, the folders and the program the game is started with.
     $box = Join-Path $Root 'this pc'; $sdk = Join-Path $box 'my dlss'; $exe = Join-Path $box 'target\release\victory.exe'; $file = Join-Path $box $SettingsName
     New-Item -ItemType Directory -Force (Join-Path $box 'scripts'), (Join-Path $box 'target\release'), (Join-Path $box 'game'), (Join-Path $box 'local'), $sdk | Out-Null
@@ -3993,6 +4060,211 @@ function Get-CacheDriveSsdStatus([string]$Dir) { @{ IsSsd = $true; Reason = $Dir
     $script:ResetTexts = $wasTexts
     $fix = @($parts | Where-Object { $_.Extent.Text.StartsWith('$ui.NvHeapFixBtn.Add_Click(') })
     & $row 'the button that mends the NVIDIA profile takes the same program' ($fix.Count -eq 1 -and $fix[0].Extent.Text.Contains('(Test-StablePathEnabled -Repo $repo)')) $true
+}
+
+# ---- A controller in this window --------------------------------------------------------------------------------
+# D-pad or left stick: move. A: choose. B: back. LB and RB: the page before and after. Right stick: scroll. Read only
+# while this window is in front. Without a controller XInput is not even loaded: Windows notes at each driver how many
+# devices it has now, and only those four numbers are looked at, every 3 seconds.
+
+$PadBits = [ordered]@{ Up = 1; Down = 2; Left = 4; Right = 8; Prev = 0x100; Next = 0x200; Choose = 0x1000; Back = 0x2000; ScrollUp = 0x10000; ScrollDown = 0x20000 }
+$PadRepeats = 'Up', 'Down', 'Left', 'Right'
+$PadCode = 'using System; using System.Runtime.InteropServices; using System.Threading; public static class XiaohuPad {
+[DllImport("xinput1_4.dll")] static extern uint XInputGetState(uint slot, [In, Out] byte[] state);
+// The buttons held (XInput''s bits, the left stick past half way as the D-pad, the right one as 0x10000 and 0x20000); -1: no controller.
+public static int Held(int slot) { var s = new byte[16]; if (XInputGetState((uint)slot, s) != 0) return -1; return Bits(s); }
+public static int Bits(byte[] s) { int b = BitConverter.ToUInt16(s, 4), x = BitConverter.ToInt16(s, 8), y = BitConverter.ToInt16(s, 10), r = BitConverter.ToInt16(s, 14);
+if (y > 16384) b |= 1; else if (y < -16384) b |= 2; if (x < -16384) b |= 4; else if (x > 16384) b |= 8;
+if (r > 16384) b |= 0x10000; else if (r < -16384) b |= 0x20000; return b; }
+public static int Find() { for (int i = 0; i < 4; i++) if (Held(i) >= 0) return i; return -1; }
+// The same on a thread of the pool: XInput is slow about places without a controller. Found has the answer afterwards.
+public static volatile int Found = -1;
+public static void Look() { Found = -1; ThreadPool.QueueUserWorkItem(delegate { Found = Find(); }); } }'
+
+# XIAOHU_LAUNCHER_PAD=0 (alias VICTORY_LAUNCHER_PAD), as a Windows variable: a controller does nothing here.
+function Test-LauncherPad {
+    $said = if ("$($env:XIAOHU_LAUNCHER_PAD)".Trim()) { $env:XIAOHU_LAUNCHER_PAD } else { "$($env:VICTORY_LAUNCHER_PAD)" }
+    return $said.Trim().Trim('"') -notin '0', 'off', 'false', 'no'
+}
+
+# Whether one of Windows' drivers for controllers XInput can read has a device now: of the Xbox 360 kind (also those
+# Steam and DS4Windows make), the Xbox One kind by cable or adapter, and by Bluetooth. An adapter counts without a
+# controller too. Reads the registry alone: the key Enum is there only while the driver has a device.
+function Test-PadListed([string[]]$Drivers = @('xusb22', 'xusb21', 'xboxgip', 'xinputhid')) {
+    foreach ($driver in $Drivers) {
+        try {
+            $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$driver\Enum")
+            if (-not $key) { continue }
+            try { if ([int]$key.GetValue('Count', 0) -gt 0) { return $true } } finally { $key.Dispose() }
+        } catch { }
+    }
+    return $false
+}
+
+# One look for a controller while none is read. $Start compiles the part above, once and not on this thread, and looks
+# itself the first time. Returns the seconds until the next step.
+function Step-PadSearch($Pad, [bool]$Listed, [scriptblock]$Start) {
+    if ($Pad.Asked) {
+        $Pad.Asked = $false
+        $Pad.Slot = [int]$Pad.Api::Found
+        $Pad.State.Held = -1
+        return $(if ($Pad.Slot -ge 0) { 0.04 } else { 3 })
+    }
+    if (-not $Listed -or $Pad.Starting) { return 3 }
+    if (-not $Pad.Api) { $Pad.Starting = $true; [void](& $Start); return 3 }
+    $Pad.Api::Look()
+    $Pad.Asked = $true
+    return 0.3
+}
+
+# What was pressed since the last look: the names of $PadBits. A direction held goes on after 400 ms, every 120 ms.
+# Held = -1 as "before": all counts as held, so what is down when the window comes to the front is no press.
+function Read-PadPresses($State, [int]$Held, [datetime]$Now) {
+    $first = $State.Held -lt 0
+    $fresh = if ($first) { 0 } else { $Held -band (-bnot $State.Held) }
+    $State.Held = $Held
+    foreach ($name in $PadBits.Keys) {
+        $bit = $PadBits[$name]
+        if (-not ($Held -band $bit)) { if ($State.Repeat -eq $name) { $State.Repeat = '' }; continue }
+        if ($name -like 'Scroll*') { if (-not $first) { $name }; continue }
+        if ($fresh -band $bit) {
+            if ($PadRepeats -contains $name) { $State.Repeat = $name; $State.At = $Now.AddMilliseconds(400) }
+            $name
+        } elseif ($State.Repeat -eq $name -and $Now -ge $State.At) {
+            $State.At = $Now.AddMilliseconds(120)
+            $name
+        }
+    }
+}
+
+# Moves the focus from an element. False: there is nothing in that direction.
+function Move-PadFocus($From, [string]$Way) {
+    $ask = New-Object Windows.Input.TraversalRequest([Windows.Input.FocusNavigationDirection]$Way)
+    [void]$From.MoveFocus($ask)
+    if ([Windows.Input.Keyboard]::FocusedElement -eq $From) {
+        # A grid of cards keeps the arrow keys to itself. The Tab key leaves it, and a controller has none.
+        $kept = @()
+        try {
+            for ($at = [Windows.Media.VisualTreeHelper]::GetParent($From); $at; $at = [Windows.Media.VisualTreeHelper]::GetParent($at)) {
+                if ([Windows.Input.KeyboardNavigation]::GetDirectionalNavigation($at) -ne 'Contained') { continue }
+                $kept += $at
+                [Windows.Input.KeyboardNavigation]::SetDirectionalNavigation($at, 'Continue')
+            }
+            if ($kept.Count) { [void]$From.MoveFocus($ask) }
+        } finally { foreach ($at in $kept) { [Windows.Input.KeyboardNavigation]::SetDirectionalNavigation($at, 'Contained') } }
+    }
+    $to = [Windows.Input.Keyboard]::FocusedElement
+    if ($to -is [Windows.FrameworkElement]) { $to.BringIntoView() }
+    return $to -ne $From
+}
+
+# The drop-down list that is open around the focus, if one is.
+function Get-PadOpenList($At) {
+    if ($At -is [Windows.Controls.ComboBoxItem]) { $At = [Windows.Controls.ItemsControl]::ItemsControlFromItemContainer($At) }
+    if ($At -is [Windows.Controls.ComboBox] -and $At.IsDropDownOpen) { return $At }
+}
+
+# A key for one element of this window alone. Windows and other programs see nothing of it.
+function Send-PadKey($To, [string]$Key) {
+    $source = [Windows.PresentationSource]::FromVisual($To)
+    if (-not $source) { return }
+    $e = New-Object Windows.Input.KeyEventArgs([Windows.Input.Keyboard]::PrimaryDevice, $source, 0, [Windows.Input.Key]$Key)
+    $e.RoutedEvent = [Windows.Input.Keyboard]::KeyDownEvent
+    $To.RaiseEvent($e)
+}
+
+# One press. $Room: what the focus may not leave (the window, or the question over it). True: done here; false: the
+# caller's (B with nothing open, a page further, a scroll).
+function Invoke-PadPress([string]$Press, $Room) {
+    $at = [Windows.Input.Keyboard]::FocusedElement
+    $list = Get-PadOpenList $at
+    if ($list) {
+        $key = @{ Up = 'Up'; Down = 'Down'; Choose = 'Enter'; Back = 'Escape' }[$Press]
+        if ($key) { Send-PadKey $list $key }
+        return $true
+    }
+    if ($Press -notin 'Up', 'Down', 'Left', 'Right', 'Choose') { return $false }
+    if (-not ($at -is [Windows.UIElement]) -or -not ($at -eq $Room -or $Room.IsAncestorOf($at))) {
+        [void]$Room.MoveFocus((New-Object Windows.Input.TraversalRequest([Windows.Input.FocusNavigationDirection]::First)))
+        return $true
+    }
+    if ($Press -ne 'Choose') {
+        if ((Move-PadFocus $at $Press) -and -not $Room.IsAncestorOf([Windows.Input.Keyboard]::FocusedElement)) { [void]$at.Focus() }
+        return $true
+    }
+    if ($at -is [Windows.Controls.ComboBox]) { $at.IsDropDownOpen = $true }
+    elseif ($at -is [Windows.Controls.Primitives.ButtonBase] -and $at.IsEnabled) {
+        # What a click does, for every kind of button; the method is not public.
+        [void][Windows.Controls.Primitives.ButtonBase].GetMethod('OnClick', [Reflection.BindingFlags]'Instance, NonPublic').Invoke($at, $null)
+    }
+    return $true
+}
+
+# The self-test of the part above. Its window is never shown and takes no focus from another program.
+function Test-PadParts([scriptblock]$check) {
+    $s = @{ Held = -1; Repeat = ''; At = [datetime]::MinValue }
+    $t = [datetime]'2026-01-01'
+    $said = { param([int]$Held, [int]$Ms) @(Read-PadPresses $s $Held $t.AddMilliseconds($Ms)) -join ',' }
+    & $check (((& $said 0x1000 0), (& $said 0x1000 40), (& $said 0 80), (& $said 0x1000 120), (& $said 0x1000 900)) -join '|' -ceq '|||Choose|') 'controller: A held as the window comes to the front is no press, the next A is one, and only one'
+    & $check (((& $said 2 1000), (& $said 2 1390), (& $said 2 1400), (& $said 2 1500), (& $said 2 1520), (& $said 0 1530), (& $said 2 1540)) -join '|' -ceq 'Down||Down||Down||Down') 'controller: a direction held goes on after 400 ms, every 120 ms'
+
+    $was = $env:XIAOHU_LAUNCHER_PAD, $env:VICTORY_LAUNCHER_PAD
+    try {
+        $got = foreach ($v in @($null, $null), @('0', $null), @($null, 'off'), @('1', '0')) { $env:XIAOHU_LAUNCHER_PAD = $v[0]; $env:VICTORY_LAUNCHER_PAD = $v[1]; Test-LauncherPad }
+        & $check (($got -join ',') -eq 'True,False,False,True') 'XIAOHU_LAUNCHER_PAD=0 leaves controllers alone, unset does not'
+    } finally { $env:XIAOHU_LAUNCHER_PAD = $was[0]; $env:VICTORY_LAUNCHER_PAD = $was[1] }
+    # Every PC has a disk: the way a driver's devices are read is that of the Windows this runs on.
+    & $check ((Test-PadListed @('no such driver', 'disk')) -and -not (Test-PadListed @('no such driver'))) 'controller: Windows says of a driver whether it has a device now'
+    $listed = [Diagnostics.Stopwatch]::StartNew(); foreach ($i in 1..100) { [void](Test-PadListed) }; $listed.Stop()
+    & $check ($listed.ElapsedMilliseconds -lt 2000) "controller: a look for one takes $([Math]::Round($listed.Elapsed.TotalMilliseconds / 100, 2)) ms"
+
+    if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { Write-Host 'skipped: the controller in a window (needs -STA)'; return }
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+    if (-not ('XiaohuPad' -as [type])) { Add-Type -TypeDefinition $PadCode }
+    # From the list to the first press, with an XInput that has a controller on its third place from the second look on.
+    if (-not ('XiaohuPadTest' -as [type])) { Add-Type -TypeDefinition 'public static class XiaohuPadTest { public static int Found = -1, Looks; public static void Look() { if (++Looks > 1) Found = 2; } }' }
+    $pad = @{ Api = $null; Slot = -1; Starting = $false; Asked = $false; State = @{ Held = 5; Repeat = ''; At = $t } }
+    $started = New-Object System.Collections.ArrayList
+    $start = { $started.Add(1) }
+    $steps = @((Step-PadSearch $pad $false $start), (Step-PadSearch $pad $true $start), (Step-PadSearch $pad $true $start))
+    $pad.Api = [XiaohuPadTest]; $pad.Starting = $false
+    $steps += foreach ($i in 1..4) { Step-PadSearch $pad $true $start }
+    & $check (($steps -join ' ') -eq (@(3, 3, 3, 0.3, 3, 0.3, 0.04) -join ' ') -and $started.Count -eq 1 -and $pad.Slot -eq 2 -and $pad.State.Held -eq -1) "controller: listed, looked for and found, compiled once ($($steps -join ' '))"
+    $raw = New-Object byte[] 16
+    $raw[5] = 0x10; $raw[11] = 0x80; $raw[15] = 0x7F
+    & $check ([XiaohuPad]::Bits($raw) -eq (0x1000 -bor 2 -bor 0x10000)) 'controller: A, the left stick down and the right one up are read out of the state'
+    $source = $null
+    try {
+        $source = New-Object Windows.Interop.HwndSource((New-Object Windows.Interop.HwndSourceParameters('xiaohu pad self-test', 400, 400) -Property @{ WindowStyle = 0 }))
+        $page = [Windows.Markup.XamlReader]::Parse('<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="300" KeyboardNavigation.DirectionalNavigation="Cycle">
+<UniformGrid Name="Cards" Columns="2" KeyboardNavigation.DirectionalNavigation="Contained"><RadioButton Name="One" Content="1"/><RadioButton Name="Two" Content="2"/></UniformGrid>
+<CheckBox Name="Tick" Content="t"/><ComboBox Name="Drop"><ComboBoxItem Content="a" IsSelected="True"/><ComboBoxItem Content="b"/><ComboBoxItem Content="c"/></ComboBox>
+<StackPanel Name="Ask"><Button Name="Yes" Content="y"/><Button Name="No" Content="n"/></StackPanel></StackPanel>')
+        $source.RootVisual = $page
+        $page.UpdateLayout()
+        $el = @{}; foreach ($n in 'Cards', 'One', 'Two', 'Tick', 'Drop', 'Ask', 'Yes', 'No') { $el[$n] = $page.FindName($n) }
+        $at = { [Windows.Input.Keyboard]::FocusedElement.Name }
+        $settle = { $page.Dispatcher.Invoke([action] { }, [Windows.Threading.DispatcherPriority]::Background) }
+        $clicks = New-Object System.Collections.ArrayList
+        $el.No.Add_Click({ [void]$clicks.Add('No') })
+        [void]$el.One.Focus()
+        $way = foreach ($p in 'Right', 'Choose', 'Down', 'Choose', 'Down') { [void](Invoke-PadPress $p $page); & $at }
+        & $check (($way -join ',') -eq 'Two,Two,Tick,Tick,Drop' -and $el.Two.IsChecked -and $el.Tick.IsChecked) "controller: moves between the cards, out of their grid, and chooses ($($way -join ','))"
+        & $check ([string][Windows.Input.KeyboardNavigation]::GetDirectionalNavigation($el.Cards) -eq 'Contained') 'controller: the grid keeps the arrow keys as before'
+        [void](Invoke-PadPress 'Choose' $page); & $settle
+        $open = $el.Drop.IsDropDownOpen
+        foreach ($p in 'Down', 'Down', 'Choose') { [void](Invoke-PadPress $p $page); & $settle }
+        & $check ($open -and -not $el.Drop.IsDropDownOpen -and $el.Drop.SelectedIndex -eq 2) "controller: A opens a list, down and A pick from it (row $($el.Drop.SelectedIndex))"
+        [void](Invoke-PadPress 'Choose' $page); & $settle
+        $done = foreach ($p in 'Up', 'Back', 'Back') { Invoke-PadPress $p $page; & $settle }
+        & $check (($done -join ',') -eq 'True,True,False' -and $el.Drop.SelectedIndex -eq 2) 'controller: B closes the list and changes nothing; the next B is the window''s'
+        # A question over the page: the focus goes into it and stays there.
+        [void](Invoke-PadPress 'Down' $el.Ask)
+        $in = foreach ($p in 'Down', 'Down', 'Up', 'Up') { [void](Invoke-PadPress $p $el.Ask); & $at }
+        & $check (@($in | Where-Object { $_ -notin 'Yes', 'No' }).Count -eq 0) "controller: a question keeps the focus ($($in -join ','))"
+        [void]$el.No.Focus(); [void](Invoke-PadPress 'Choose' $el.Ask)
+        & $check ($clicks.Count -eq 1) 'controller: A presses a button once'
+    } finally { if ($source) { $source.Dispose() } }
 }
 
 function Invoke-SelfTestHeadless {
@@ -4083,6 +4355,17 @@ function Invoke-SelfTestHeadless {
         $intelFgTypeIds = @($modelIntel.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
         $intelFgTypeDefLabel = ($modelIntel.ItemsById['frame_generator'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
         & $check ((-not $modelIntel.ItemsById.ContainsKey('reflex')) -and (-not $modelIntel.ItemsById.ContainsKey('antilag2')) -and (-not $modelIntel.ItemsById.ContainsKey('mfg_unlocker')) -and ($intelUpIds -notcontains 'dlss') -and ($intelUpIds -contains 'fsr') -and ($intelUpIds -contains 'xess') -and ($intelUpDefLabel -eq 'Default (XeSS / FSR)') -and ($intelFgTypeIds -notcontains 'dlss') -and ($intelFgTypeIds -contains 'fsr') -and ($intelFgTypeIds -contains 'mvfg') -and ($intelFgTypeDefLabel -eq 'Default (FSR)') -and ($intelFgIds -notcontains '4x') -and ($intelFgIds -contains '2x')) 'Intel Arc F1 model hides NVIDIA Reflex, DLSS upscaler/frame_generator, 4x FG, MFG unlocker, and AMD Anti-Lag 2 while keeping XeSS/FSR and 2x'
+        $modelGtx = New-F1SettingsModel $schema $entries0 $locEn @{} 'NVIDIA GeForce GTX 1660 Ti'
+        $gtxUpIds = @($modelGtx.ItemsById['upscaler'].Choices | ForEach-Object { $_.Id })
+        $gtxFgIds = @($modelGtx.ItemsById['frame_generator'].Choices | ForEach-Object { $_.Id })
+        $gtxUpDefLabel = ($modelGtx.ItemsById['upscaler'].Choices | Where-Object { $_.Id -eq 'default' } | Select-Object -First 1).Label
+        $gtxShown = @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'steady_shadows', 'reflection_rays' | Where-Object { $modelGtx.ItemsById.ContainsKey($_) })
+        & $check ($gtxShown.Count -eq 0 -and $modelGtx.ItemsById.ContainsKey('reflex') -and $modelGtx.ItemsById.ContainsKey('frame_generation') -and ($gtxUpIds -notcontains 'dlss') -and ($gtxUpIds -contains 'fsr') -and ($gtxUpIds -contains 'xess') -and ($gtxUpDefLabel -eq 'Default (FSR)') -and ($gtxFgIds -notcontains 'dlss') -and ($gtxFgIds -contains 'fsr') -and ($gtxFgIds -contains 'mvfg')) "GTX 16 F1 model hides DLSS, the MFG unlocker and ray tracing, and keeps Reflex, FSR, XeSS and frame generation ($($gtxShown -join ', '))"
+        $modelRtx20 = New-F1SettingsModel $schema $entries0 $locEn @{} 'NVIDIA GeForce RTX 2060'
+        & $check ($modelRtx20.AllItems.Count -eq $model0.AllItems.Count -and $modelGtx.AllItems.Count -lt $model0.AllItems.Count -and @($modelRtx20.ItemsById['upscaler'].Choices).Count -eq @($model0.ItemsById['upscaler'].Choices).Count) 'an RTX 20 card keeps every row and choice'
+        & $check ((Test-Gtx16Fsr 'NVIDIA GeForce GTX 1650' @{} @{}) -and (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1660 SUPER' $null $null) -and
+            (-not (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1650' @{ XIAOHU_GTX16_FSR = '0' } $null)) -and (-not (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1650' $null @{ VICTORY_GTX16_FSR = 'off' })) -and
+            (-not (Test-Gtx16Fsr 'NVIDIA GeForce RTX 2060' $null $null)) -and (-not (Test-Gtx16Fsr 'NVIDIA GeForce GTX 1080' $null $null)) -and (-not (Test-Gtx16Fsr 'AMD Radeon RX 6600' $null $null))) 'a GTX 16 starts with FSR as other cards do, unless XIAOHU_GTX16_FSR=0; no other card does'
         & $check ((Resolve-LocaleTag 'it') -eq 'it' -and (Resolve-LocaleTag 'it-IT') -eq 'it') 'Resolve-LocaleTag supports Italian (it)'
         & $check ((Format-TitleCaseChoice 'xess') -ceq 'XeSS' -and (Format-TitleCaseChoice 'dlaa') -ceq 'DLAA' -and (Format-TitleCaseChoice 'native') -ceq 'Native / DLAA') 'Format-TitleCaseChoice matches Rust casing for xess, dlaa, and native'
         $fgSecIds = @($model0.Pages[0].Sections[1].Items | ForEach-Object { $_.Id })
@@ -4236,6 +4519,7 @@ function Invoke-SelfTestHeadless {
                 @('room_light', 'XIAOHU_AMBIENT_ROOM_NEAR', 'VICTORY_AMBIENT_ROOM_NEAR', 'off', 'on', $true, 'Room light (experimental)'),
                 @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'),
                 @('fg_by_load', 'XIAOHU_FG_AUTO', 'VICTORY_FG_AUTO', 'off', 'on', $false, '2x or 3x by load'),
+                @('adaptive_frame', 'XIAOHU_BRAIN', 'VICTORY_BRAIN', 'off', 'on', $false, 'Quicker controls (experimental)'),
                 @('steady_fps', 'XIAOHU_LOAD_GOVERNOR', 'VICTORY_LOAD_GOVERNOR', 'off', 'on', $true, 'Steady frame rate'),
                 @('fast_detail', 'XIAOHU_FAST_DETAIL', 'VICTORY_FAST_DETAIL', 'off', 'on', $false, 'Less detail while driving fast'),
                 @('road_ahead', 'XIAOHU_ROAD_AHEAD', 'VICTORY_ROAD_AHEAD', 'off', 'on', $true, 'Load ahead while driving'),
@@ -4390,6 +4674,18 @@ function Invoke-SelfTestHeadless {
         & $check (((Get-RtSmallCardHint 'on' 8188) -match 'ray tracing off frees card memory for textures') -and
             (-not (Get-RtSmallCardHint 'off' 8188)) -and (-not (Get-RtSmallCardHint 'on' 12282)) -and
             (-not (Get-RtSmallCardHint 'on' 0)) -and (-not (Get-RtSmallCardHint 'default' 8188))) 'ray-tracing small-card hint: on + under 10 GB only'
+        # RTX 50: Default means on, so the hint stands there too.
+        & $check (((Get-RtSmallCardHint 'default' 8151 10000 7000 $true) -match '^Default turns ray tracing on.*frees card memory') -and
+            (-not (Get-RtSmallCardHint 'default' 12010 10000 7000 $true)) -and (-not (Get-RtSmallCardHint 'off' 8151 10000 7000 $true)) -and
+            (-not (Get-RtSmallCardHint 'default' 0 10000 7000 $true))) 'ray-tracing small-card hint: Default on an RTX 50 under 10 GB says it too'
+        $rtOwn = @('NVIDIA GeForce RTX 5060', 'NVIDIA GeForce RTX 5070 Laptop GPU', 'NVIDIA GeForce RTX 5090', 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition')
+        $rtNotOwn = @('', 'NVIDIA GeForce RTX 4070', 'NVIDIA GeForce RTX 2060', 'Quadro RTX 5000', 'NVIDIA RTX 5000 Ada Generation', 'NVIDIA GeForce GTX 1660', 'AMD Radeon RX 9070')
+        $rtOwnWrong = @($rtOwn | Where-Object { -not (Test-RtOnByItself $_) }) + @($rtNotOwn | Where-Object { Test-RtOnByItself $_ })
+        & $check ($rtOwnWrong.Count -eq 0 -and
+            (Get-RtOnByItselfNote 'NVIDIA GeForce RTX 5060' 8151 $false) -match 'on by itself.*8151 MB' -and
+            (Get-RtOnByItselfNote 'NVIDIA GeForce RTX 5070' 12010 $true) -match '^12 GB profile note' -and
+            (-not (Get-RtOnByItselfNote 'NVIDIA GeForce RTX 5070' 12010 $false)) -and (-not (Get-RtOnByItselfNote 'NVIDIA GeForce RTX 5060' 0 $false)) -and
+            (-not (Get-RtOnByItselfNote 'NVIDIA GeForce RTX 4070' 12010 $true)) -and (-not (Get-RtOnByItselfNote 'NVIDIA GeForce RTX 4060' 8188 $false))) "the start tells only RTX 50 cards with little memory that ray tracing is on by itself ($($rtOwnWrong -join '; '))"
         $rtHintEntries = Read-SettingsFile (Join-Path $tmp 'rt-hint-none.txt')
         Apply-F1SettingToEntries $model0.ItemsById['ray_tracing'].Spec 'on' $rtHintEntries $model0.Header
         $rtEntriesBefore = @($rtHintEntries) | ConvertTo-Json -Compress -Depth 4
@@ -5015,7 +5311,38 @@ function Invoke-SelfTestHeadless {
                     ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'fsr'; VICTORY_UPSCALER = 'xess' } '' @($xnNone) 'AMD FSR') -eq '') -and
                     ((Get-XessMissingNote @{} '' @($xnNone) 'AMD FSR') -eq '')
 
-                @{ MemOk = $memOk; FgNamedOk = $fgNamedOk; XessNoteOk = $xessNoteOk; AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; WorkersBad = @($workersBad); FillOk = $fillOk; Utf8OutOk = $utf8OutOk; UpscalerBad = @($upscalerBad) }
+                # The last word on the upscaler: as Series S it is never left off (black screen), and what the player named stands.
+                # The way there from every saved choice: scripts\tests\saved-choices.ps1.
+                $floorRun = { param($Set, $S = $true, $NoDlss = $true, $Instead = 'fsr', $More = @{}, $EnvUp = '') $st = $Set.Clone(); Set-UpscalerFloor $st $More $S $NoDlss $Instead $EnvUp; "$($st['XIAOHU_UPSCALER'])" }
+                $savedOff = @{ VICTORY_MENU_DLSS = 'off' }
+                $floorBad = @(
+                    @('Off saved', 'fsr', (& $floorRun $savedOff)),
+                    @('Off saved, Intel with libxess.dll', 'xess', (& $floorRun $savedOff $true $true 'xess')),
+                    @('Off saved, Series X', '', (& $floorRun $savedOff $false)),
+                    @('off by name', 'fsr', (& $floorRun @{ XIAOHU_UPSCALER = 'off' })),
+                    @('RTX without its files', 'fsr', (& $floorRun $savedOff $true $false)),
+                    @('DLSS by name without DLSS', 'fsr', (& $floorRun @{ XIAOHU_UPSCALER = 'dlss' } $false)),
+                    @('DLSS by name on an RTX', 'dlss', (& $floorRun @{ XIAOHU_UPSCALER = 'dlss' } $true $false)),
+                    @('PC FSR is on', '', (& $floorRun @{ VICTORY_PC_FSR = '1' })),
+                    @('DLSS is on', '', (& $floorRun @{ VICTORY_DLSS = '1' } $true $false)),
+                    @('XeSS by name', 'xess', (& $floorRun @{ XIAOHU_UPSCALER = 'xess' })),
+                    @('off with -More', 'off', (& $floorRun @{ XIAOHU_UPSCALER = 'off' } $true $true 'fsr' @{ XIAOHU_UPSCALER = 'off' })),
+                    @('named in the environment', '', (& $floorRun $savedOff $true $true 'fsr' @{} 'off'))
+                ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" }
+                # Frame generation the player chose, from each place, in the game's own order; nothing where only the mode has it.
+                $chosenBad = @(
+                    @('nobody', '', "$(Get-ChosenFrameGen $null @{} @{} $false)"),
+                    @('environment', '0', "$(Get-ChosenFrameGen 0 @{ VICTORY_MENU_FRAMEGEN = '2' } @{} $false)"),
+                    @('menu row', '4', "$(Get-ChosenFrameGen $null @{ VICTORY_MENU_FRAMEGEN = '4' } $null $false)"),
+                    @('menu row at a 16 GB start', '', "$(Get-ChosenFrameGen $null @{ VICTORY_MENU_FRAMEGEN = '2' } $null $true)"),
+                    @('line by hand', '2', "$(Get-ChosenFrameGen $null @{ XIAOHU_FRAME_GENERATION = '2x' } $null $true)"),
+                    @('line by hand over the row', '0', "$(Get-ChosenFrameGen $null @{ XIAOHU_FRAME_GENERATION = 'off'; VICTORY_MENU_FRAMEGEN = '2' } $null $false)"),
+                    @('a number over the row', '3', "$(Get-ChosenFrameGen $null @{ VICTORY_FRAMEGEN = '3'; VICTORY_MENU_FRAMEGEN = '0' } $null $false)"),
+                    @('the row over a plain on', '0', "$(Get-ChosenFrameGen $null @{ VICTORY_FRAMEGEN = '1'; VICTORY_MENU_FRAMEGEN = '0' } $null $false)"),
+                    @('-More', '2', "$(Get-ChosenFrameGen $null @{} @{ VICTORY_FRAME_GENERATION = '2x' } $false)")
+                ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" }
+
+                @{ FloorBad = @($floorBad); ChosenBad = @($chosenBad); MemOk = $memOk; FgNamedOk = $fgNamedOk; XessNoteOk = $xessNoteOk; AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; WorkersBad = @($workersBad); FillOk = $fillOk; Utf8OutOk = $utf8OutOk; UpscalerBad = @($upscalerBad) }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
@@ -5030,6 +5357,8 @@ function Invoke-SelfTestHeadless {
             & $check ($pfTestRes.FillOk) 'first-start values are named in XIAOHU_START_FILLED, and one the player set stays'
             & $check ($pfTestRes.AmdLeaveOk) 'play-foxhound.ps1 Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into XIAOHU_LEAVE_OUT when set and honors XIAOHU_AMD_GLASS_PREPASS=1'
             & $check (@($pfTestRes.UpscalerBad).Count -eq 0) "play-foxhound.ps1 Resolve-UpscalerSettings: Default keeps PC FSR, XeSS sticks, Off and hand-set XIAOHU_UPSCALER untouched $(@($pfTestRes.UpscalerBad) -join '; ')"
+            & $check (@($pfTestRes.FloorBad).Count -eq 0) "no saved upscaler choice leaves a Series S start without one (black screen) $(@($pfTestRes.FloorBad) -join '; ')"
+            & $check (@($pfTestRes.ChosenBad).Count -eq 0) "frame generation the player chose is found in every place the game reads it from $(@($pfTestRes.ChosenBad) -join '; ')"
             & $check ($pfTestRes.XessNoteOk) 'play-foxhound.ps1 Get-XessMissingNote tells a player who chose XeSS that its file is missing, and nobody else'
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
@@ -5605,6 +5934,17 @@ function Invoke-SelfTestHeadless {
         $f193 = $parsedFails.Failures | Where-Object { $_.ErrorCode -eq 193 } | Select-Object -First 1
         $f5 = $parsedFails.Failures | Where-Object { $_.ErrorCode -eq 5 } | Select-Object -First 1
         & $check ($parsedFails.Failures.Count -eq 3 -and $f126.FileName -eq 'missing_dep.asi' -and $f126.Explanation -like '*missing*' -and $f193.FileName -eq 'wrong_arch.dll' -and $f193.Explanation -like '*64-bit*' -and $f5.FileName -eq 'blocked_one.dll' -and $f5.Explanation -like '*antivirus*') 'mod load failure log parser extracts file names and plain-English explanations for errors 126, 193, and 5'
+        # A file the virus scanner blocks (225) or has taken away (226): said as that, in every language.
+        [IO.File]::WriteAllLines($failLogPath, @('2026-12-08T04:00:01Z  WARN victory::mods: mod failed to load mod_name=held path=E:\Fake\mods\held.asi error=225'), (New-Object Text.UTF8Encoding($false)))
+        $held = @((Read-ModFailuresFromLog $failLogPath).Failures)
+        $virusBad = @(foreach ($tag in $SupportedLocales) {
+                $own = [string](([IO.File]::ReadAllText((Join-Path $repo "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages.'launcher.mods.virus')
+                foreach ($code in 225, 226) {
+                    if (-not $own.Contains('{0}') -or (Format-ModLoadError $code (Read-LocaleCatalog $repo $tag).Messages) -cne $own.Replace('{0}', "$code")) { "${tag}:$code" }
+                }
+            })
+        $virusOwn = @((Read-LocaleCatalog $repo 'en').Messages['launcher.mods.virus'])[0]
+        & $check ($held.Count -eq 1 -and $held[0].FileName -eq 'held.asi' -and $held[0].Explanation -like 'Windows error 225: the virus scanner*' -and $virusBad.Count -eq 0 -and $ModVirusEnglish -ceq $virusOwn) "a mod the virus scanner blocks (errors 225, 226) is told as that in $($SupportedLocales.Count) languages$(if ($virusBad) { ": not $($virusBad -join ', ')" })"
 
         # 11. Off-screen snapshot mode check (hidden, no window): writes non-empty valid PNGs and never touches its settings file.
         $snapDir = Join-Path $tmp 'snap-out'
@@ -5862,6 +6202,7 @@ function Invoke-SelfTestHeadless {
                 'mods\cool_mod.asi'                    = 'MY_MOD_BYTES'
                 'cache\pipelines\pipe1.bin'            = 'MY_PIPELINE_CACHE'
                 'nvidia-sdk\Streamline\nvngx_dlss.dll' = 'MY_DLSS_DLL'
+                'nvidia-sdk\DLSS5\nvngx_dlssnr.dll'    = 'MY_DLSS5_DLL'
                 'fsr\ffx_fsr3.dll'                     = 'MY_FSR_DLL'
                 'xess\libxess.dll'                     = 'MY_XESS_DLL'
                 'logs\run-1.log'                       = 'MY_LOG_DATA'
@@ -6067,16 +6408,85 @@ function Invoke-SelfTestHeadless {
             & $check ((Get-UpdateDiskErrorText (New-Object IO.IOException('x', -2147024784))) -like 'The drive is full*' -and (Get-UpdateDiskErrorText (New-Object IO.IOException('x'))) -eq '') 'a full drive is named as the reason, not the internet'
         }
 
+        # A settings file a scanner holds for a moment is read; one held for good still throws.
+        $hfPath = Join-Path $tmp 'held-settings.txt'
+        [IO.File]::WriteAllText($hfPath, "VICTORY_HW_RT=1`n")
+        $hfHeld = [IO.File]::Open($hfPath, 'Open', 'Read', 'None')
+        $hfShell = [PowerShell]::Create().AddScript({ param($held) Start-Sleep -Milliseconds 100; $held.Dispose() }).AddArgument($hfHeld)
+        try {
+            $hfRun = $hfShell.BeginInvoke()
+            $hfText = try { Read-VictorySettingsText $hfPath } catch { "not read: $_" }
+            $null = $hfShell.EndInvoke($hfRun)
+        } finally { $hfHeld.Dispose(); $hfShell.Dispose() }
+        $hfHeld = [IO.File]::Open($hfPath, 'Open', 'Read', 'None')
+        try { $hfGood = try { Read-VictorySettingsText $hfPath } catch { 'threw' } } finally { $hfHeld.Dispose() }
+        & $check ($hfText -ceq "VICTORY_HW_RT=1`n" -and $hfGood -ceq 'threw') "a settings file held for a moment is waited for (got '$hfText', '$hfGood')"
+
         # The backup before a start: from the folder the game saves to, without the game's own older copies, and
         # nothing a player has is ever deleted.
         $bkRoot = Join-Path $tmp 'save-backup'
-        $bkEnvNames = 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR', 'VICTORY_HOME', 'LOCALAPPDATA'
+        $bkEnvNames = 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR', 'XIAOHU_HOME', 'VICTORY_HOME', 'XIAOHU_CACHE_DIR', 'VICTORY_CONFIG', 'LOCALAPPDATA'
         $bkEnv = @{}
         foreach ($n in $bkEnvNames) { $bkEnv[$n] = [Environment]::GetEnvironmentVariable($n) }
         try {
-            foreach ($n in 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR', 'VICTORY_HOME') { [Environment]::SetEnvironmentVariable($n, $null) }
+            foreach ($n in $bkEnvNames) { [Environment]::SetEnvironmentVariable($n, $null) }
             $env:LOCALAPPDATA = Join-Path $bkRoot 'local'
             $bkFixed = Get-GameDataDir @{} $bkRoot
+            # XIAOHU_HOME: taken on a PC without saves, passed over (and said) while the saves are in the old folder,
+            # also when an import lies in the new one, and taken again once the game was started there.
+            $xhHome = Join-Path $bkRoot 'portable'
+            $xhAt = { "$(Get-GameDataDir $null $bkRoot)|$(Get-CacheDir '' $bkRoot)|$((Resolve-AppHome $null $bkRoot).Note -ne '')" }
+            $xhNew = "$xhHome\data|$xhHome\cache|False"
+            $xhOld = "$bkRoot\local\victory\data|$bkRoot\local\victory\cache|True"
+            $env:XIAOHU_HOME = $xhHome
+            $xhGot = @(& $xhAt)
+            foreach ($d in "$bkRoot\local\victory", $xhHome) {
+                $null = New-Item -ItemType Directory -Force -Path "$d\data\7952987A\saves\1"
+                [IO.File]::WriteAllText("$d\data\7952987A\saves\1\slot.bin", 'mine')
+                $xhGot += & $xhAt
+            }
+            [IO.File]::WriteAllText("$xhHome\data\.game-7952987A-in-use", '1')
+            $xhGot += & $xhAt
+            Remove-Item -LiteralPath "$xhHome\data\.game-7952987A-in-use"
+            $null = New-Item -ItemType Directory -Force -Path "$xhHome\data\7952987A\save-backups\saves-20261224-101010"
+            $xhGot += & $xhAt
+            # The root of a drive is a folder too, not where Windows happens to be on that drive.
+            $drive = [IO.Path]::GetPathRoot($bkRoot)
+            $rootGot = @(foreach ($k in 'XIAOHU_HOME', 'VICTORY_HOME') {
+                    foreach ($v in $drive, $drive.TrimEnd('\')) {
+                        $env:XIAOHU_HOME = $null; $env:VICTORY_HOME = $null
+                        Remove-Item -LiteralPath "$bkRoot\local" -Recurse -Force -ErrorAction SilentlyContinue
+                        [Environment]::SetEnvironmentVariable($k, $v)
+                        "$(Get-GameDataDir $null $bkRoot)|$(Get-CacheDir '' $bkRoot)|$(Get-FolderTrouble $null $bkRoot)"
+                    }
+                }) | Select-Object -Unique
+            $env:VICTORY_HOME = $null
+            # A folder that cannot be used is said, and no other takes its place.
+            $free = 'ZYXWVUTSRQPONMLKJIHG'.ToCharArray() | Where-Object { -not [IO.Directory]::Exists("${_}:\") } | Select-Object -First 1
+            $badGot = @(foreach ($k in 'XIAOHU_HOME', 'VICTORY_HOME', 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR') {
+                    foreach ($v in 'C:\so|not', $(if ($free) { "${free}:\portable" })) {
+                        if (-not $v) { continue }
+                        [Environment]::SetEnvironmentVariable($k, $v)
+                        $why = Get-FolderTrouble $null $bkRoot
+                        $dir = Get-GameDataDir $null $bkRoot
+                        if (-not $why.StartsWith("$k names $v, which cannot be used: ")) { "$k=$v was not said ($why)" }
+                        if ($dir -and -not $dir.StartsWith($v)) { "$k=$v became $dir" }
+                        [Environment]::SetEnvironmentVariable($k, $null)
+                    }
+                })
+            # A folder of 300 characters, played from, beside saves in the old one.
+            $deepHome = "$bkRoot\deep"
+            while ($deepHome.Length -lt 300) { $deepHome += '\' + ('d' * 30) }
+            $null = [IO.Directory]::CreateDirectory("\\?\$deepHome\data")
+            [IO.File]::WriteAllText("\\?\$deepHome\data\.game-7952987A-in-use", '1')
+            $null = New-Item -ItemType Directory -Force -Path "$bkRoot\local\victory\data\7952987A\saves"
+            [IO.File]::WriteAllText("$bkRoot\local\victory\data\7952987A\saves\slot.bin", 'old')
+            $env:XIAOHU_HOME = $deepHome
+            $deepGot = Get-GameDataDir $null $bkRoot
+            [IO.Directory]::Delete("\\?\$bkRoot\deep", $true)
+            $env:XIAOHU_HOME = $null
+            $xhGot += "$(Get-GameDataDir @{ XIAOHU_HOME = '"portable"'; VICTORY_HOME = 'other' } $bkRoot)|$(Get-CacheDir '' $bkRoot @{ XIAOHU_HOME = 'portable' })|False"
+            Remove-Item -LiteralPath "$bkRoot\local", $xhHome -Recurse -Force
             $env:VICTORY_HOME = Join-Path $bkRoot 'home'
             $bkHome = Get-GameDataDir @{} $bkRoot
             $env:VICTORY_DATA_DIR = '"' + (Join-Path $bkRoot 'old-name') + '"'
@@ -6087,6 +6497,14 @@ function Invoke-SelfTestHeadless {
         } finally {
             foreach ($n in $bkEnvNames) { [Environment]::SetEnvironmentVariable($n, $bkEnv[$n]) }
         }
+        & $check ((@($rootGot) -join ';') -eq "${drive}data|${drive}cache|") "the root of a drive can be the program's folder (got $(@($rootGot) -join ';'))"
+        & $check ($badGot.Count -eq 0) "a folder named for the saves that cannot be used is said, and no other takes its place$(if ($badGot.Count) { ": $($badGot -join '; ')" })"
+        & $check ($deepGot -eq "$deepHome\data") "a folder of $($deepHome.Length) characters is found again"
+        $lpShort = 'C:\' + ('a' * 96); $lpDrive = 'C:\' + ('a' * 97); $lpShare = '\\pc\share\' + ('a' * 90)
+        $lpText = foreach ($f in 'launch-checks.ps1', 'play-gta6-framegen.ps1') { [regex]::Match([IO.File]::ReadAllText((Join-Path $scripts $f)), '(?s)function ConvertTo-LongPath.*?\n\}').Value }
+        & $check ((ConvertTo-LongPath $lpShort) -ceq $lpShort -and (ConvertTo-LongPath $lpDrive) -ceq "\\?\$lpDrive" -and (ConvertTo-LongPath $lpShare) -ceq ('\\?\UNC\' + $lpShare.Substring(2)) -and (ConvertTo-LongPath "\\?\$lpDrive") -ceq "\\?\$lpDrive" -and $lpText[0] -and $lpText[0] -ceq $lpText[1]) 'long paths of drives and network folders get the form Windows takes, the same in both scripts'
+        $xhWant = @($xhNew, $xhOld, $xhOld, $xhNew, $xhNew, $xhNew)
+        & $check (($xhGot -join "`n") -eq ($xhWant -join "`n")) "XIAOHU_HOME counts for saves and shaders, and never takes the saves out of sight$(if (($xhGot -join "`n") -ne ($xhWant -join "`n")) { ": $($xhGot -join '; ')" })"
         & $check ($bkFixed -eq (Join-Path $bkRoot 'local\victory\data') -and $bkHome -eq (Join-Path $bkRoot 'home\data') -and $bkOld -eq (Join-Path $bkRoot 'old-name') -and $bkNew -eq (Join-Path $bkRoot 'new-name') -and $bkFile -eq (Join-Path $bkRoot 'from-the-file')) 'the backup looks for the saves where the start sends the game: settings file, window, old name, home, default'
 
         $bkPut = {
@@ -6120,6 +6538,37 @@ function Invoke-SelfTestHeadless {
             try { $r.log = Backup-GameSaves -DataDir (Join-Path $root 'data') -Destination (Join-Path $root 'out\b4') -KeptRoot '' } finally { $log.Dispose() }
             $save = [IO.File]::Open((Join-Path $root 'data\7952987A\saves\1\slot.bin'), 'Open', 'ReadWrite', 'None')
             try { $null = Backup-GameSaves -DataDir (Join-Path $root 'data') -Destination (Join-Path $root 'out\b5') -KeptRoot ''; $r.save = 'went on' } catch { $r.save = 'stopped' } finally { $save.Dispose() }
+            # A full drive: not begun, or taken away again. Another error leaves what was copied, under a name that says so.
+            $data = Join-Path $root 'data'
+            $r.bytes = Get-SaveBackupBytes $data
+            $broken = { param($error1) { param($From, $To) [IO.File]::WriteAllText("$To\half.bin", 'half'); throw $error1 }.GetNewClosure() }
+            $tries = @{
+                low     = @{ FreeBytes = 2 * $r.bytes + 256MB - 1 }
+                full    = @{ Copy = (& $broken (New-Object IO.IOException('full', -2147024784))) }
+                other   = @{ Copy = (& $broken (New-Object IO.IOException('held', -2147024864))) }
+                enough  = @{ FreeBytes = 2 * $r.bytes + 256MB }
+                unknown = @{ FreeBytes = -1 }
+            }
+            foreach ($t in $tries.Keys) {
+                $to = Join-Path $root "starts-$t"
+                $null = New-Item -ItemType Directory -Force -Path $to
+                $with = $tries[$t]
+                $got = New-StartBackup -DataDir $data -Root $to @with
+                $r[$t] = "$([bool]$got.Skipped)|$($got.Files)|$(@(Get-ChildItem -LiteralPath $to -Directory | Where-Object { $_.Name -like '7952987A-2*' } | ForEach-Object { $_.Name -replace '^7952987A-\d{8}-\d{6}-', '' }) -join ',')"
+            }
+            # A backup folder the player named that cannot be used is said; the next one takes the backup.
+            $file = Join-Path $root 'a-file'
+            [IO.File]::WriteAllText($file, 'x')
+            $r.root = @(Find-BackupRoot @($file, '') @((Join-Path $root 'second')) 6>&1 | ForEach-Object { "$_" })
+            $r.rootNamed = @(Find-BackupRoot @((Join-Path $root 'first')) @((Join-Path $root 'second')) 6>&1 | ForEach-Object { "$_" })
+            # Saves under a path of more than 260 characters.
+            $deep = $root
+            while ($deep.Length -lt 200) { $deep += '\' + ('d' * 30) }
+            $slot = "\\?\$deep\7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a\SARC0015-f3ad35e1a05a7da0\v1"
+            $null = [IO.Directory]::CreateDirectory($slot)
+            [IO.File]::WriteAllText("$slot\0", 'deep')
+            $r.deep = Backup-GameSaves -DataDir $deep -Destination (Join-Path $root 'out\b6') -KeptRoot (Join-Path $root 'out')
+            [IO.Directory]::Delete("\\?\$root\$($deep.Substring($root.Length + 1).Split('\')[0])", $true)
             $r
         } (Join-Path $scripts 'play-gta6-framegen.ps1') $bkRoot
         $bkRead = { param($rel) $p = Join-Path $bkRoot $rel; if (Test-Path -LiteralPath $p -PathType Leaf) { [IO.File]::ReadAllText($p) } else { '' } }
@@ -6127,6 +6576,9 @@ function Invoke-SelfTestHeadless {
         & $check (-not (Test-Path -LiteralPath (Join-Path $bkRoot 'out\b1\save-backups')) -and -not (Test-Path -LiteralPath (Join-Path $bkRoot 'out\b1\temp')) -and -not (Test-Path -LiteralPath (Join-Path $bkRoot 'out\b1\00000000\save-backups'))) 'older backups and crash dumps are not copied again'
         & $check ($bk.run1.Kept -eq 1 -and $bk.run2.Kept -eq 0 -and $bk.run3.Kept -eq 1 -and (& $bkRead 'out\7952987A-imports\saves-backup-20261220-101010.zip') -eq 'zip' -and (& $bkRead 'out\7952987A-imports\zero-id-recovery-20261224-101010\z.bin') -eq 'z' -and @(Get-ChildItem -LiteralPath (Join-Path $bkRoot 'out\7952987A-imports')).Count -eq 2) 'import zips and recovered saves are kept once, not at every start'
         & $check ($bk.run3.Files -eq 3 -and -not $bk.none) '00000000 is left out once its saves were brought over, and where there is none'
+        & $check ($bk.low -eq 'True||' -and $bk.full -eq 'True||' -and $bk.other -eq 'True||before-nvidia-incomplete' -and $bk.enough -like 'False|*|before-nvidia' -and $bk.unknown -eq $bk.enough) "a backup needs room, and leaves nothing behind on a full drive ($($bk.low); $($bk.full); $($bk.other); $($bk.enough); $($bk.unknown))"
+        & $check ($bk.root.Count -eq 2 -and $bk.root[0].Contains("$bkRoot\a-file (") -and $bk.root[0].Contains("$bkRoot\second") -and $bk.root[1] -eq "$bkRoot\second" -and ($bk.rootNamed -join '|') -eq "$bkRoot\first") "a backup folder that cannot be used is named to the player ($($bk.root -join '; '))"
+        & $check ($bk.deep.Files -eq 1 -and $bk.deep.Bad -eq 0) 'saves under a path of more than 260 characters are backed up'
         & $check ($bk.log.Bad -eq 0 -and $bk.log.Other -eq 1 -and $bk.save -eq 'stopped') 'a settings file that is held open is only named; a save that cannot be copied makes no backup'
         & $check ((& $bkRead 'out\7952987A-20261201-101010-before-nvidia\saves\1\slot.bin') -eq 'a backup of before' -and @(Get-ChildItem -LiteralPath (Join-Path $bkRoot 'data\7952987A\save-backups')).Count -eq 7) 'no backup a player has is deleted or changed'
 
@@ -6136,6 +6588,111 @@ function Invoke-SelfTestHeadless {
         $rtNone = Get-MissingRuntimeLine $rtDir $rtSys
         [IO.File]::WriteAllText((Join-Path $rtSys 'VCRUNTIME140.dll'), 'x'); [IO.File]::WriteAllText((Join-Path $rtDir 'MSVCP140.dll'), 'x')
         & $check ($rtNone -like '*VCRUNTIME140.dll, MSVCP140.dll*vc_redist*' -and (Get-MissingRuntimeLine $rtDir $rtSys) -eq '' -and (Get-MissingRuntimeLine $rtDir) -eq '') 'missing Visual C++ files are named with their download, and nothing is said when they are there'
+        $rtOld = Get-OldRuntimeLine $rtDir $rtSys
+        [IO.File]::WriteAllText((Join-Path $rtSys 'VCRUNTIME140_1.dll'), 'x')
+        & $check ($rtOld -like '*VCRUNTIME140_1.dll*vc_redist*' -and (Get-OldRuntimeLine $rtDir $rtSys) -eq '' -and (Get-OldRuntimeLine $rtDir (Join-Path $tmp 'rt-none')) -eq '') 'Visual C++ files without VCRUNTIME140_1.dll are called old, which stops nothing'
+
+        # What a start that fails says: in every language, and from this script alone where there is no language file.
+        $stGone = @(foreach ($tag in $SupportedLocales) {
+                $own = ([IO.File]::ReadAllText((Join-Path $repo "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+                foreach ($k in $StartEnglish.Keys) { if (-not $own."launcher.start.$k" -or (Get-StartText $k @() $tag) -cne $own."launcher.start.$k") { "${tag}:$k" } }
+                foreach ($k in 'game_file_bad', 'game_file_cloud', 'game_file_unreadable', 'image_blocked', 'image_held', 'image_taken') { if (-not $own."start.$k") { "${tag}:start.$k" } }
+            })
+        $stEn = @($locEn.Messages.Keys | Where-Object { $_ -like 'launcher.start.*' -and $locEn.Messages[$_] -cne $StartEnglish[$_.Substring(15)] })
+        & $check ($StartEnglish.Count -ge 11 -and $stGone.Count -eq 0 -and $stEn.Count -eq 0 -and (Get-StartText 'exe_missing_short' @() 'xx') -ceq $StartEnglish.exe_missing_short) "a failed start is explained in $($SupportedLocales.Count) languages$(if ($stGone.Count + $stEn.Count) { ": wrong $(@($stGone) + @($stEn) -join ', ')" })"
+
+        # Codes that say nothing by themselves, and the words the program ended with.
+        $exDir = Join-Path $tmp 'ended'; $exOk = Join-Path $tmp 'ended-with-d3d12'
+        [void][IO.Directory]::CreateDirectory($exDir); [void][IO.Directory]::CreateDirectory((Join-Path $exOk 'D3D12')); [IO.File]::WriteAllText((Join-Path $exOk 'D3D12\D3D12Core.dll'), 'x')
+        $exTooOld = "D3D12 runtime: the Direct3D 12 of this Windows is too old for the game. It needs Microsoft's newer one: run Get-D3D12.cmd"
+        $exNoCard = @('[preload] disk space on C:', "$([char]27)[31m2026-12-25T10:00:00Z ERROR xiaohu_gpu::host: host device: no usable D3D12 device (no enhanced barriers), so xiaohu stops here")
+        $exChain = @('Preloading 5 pipelines', 'Error: opening the game archive', '', 'Caused by:', '    0: reading D:\game\shaders.rpf', '    1: The device is not ready. (os error 21)')
+        # What a card that works writes, before anything else ends the build.
+        $exWell = @('Xiaohu host device: created on default D3D12 adapter', '2026-12-25T10:00:00Z  INFO xiaohu_gpu::host: host device: D3D12 device made', '2026-12-25T10:00:00Z  INFO xiaohu_gpu::host: host device: depth bounds test supported=true',
+            '2026-12-25T10:00:00Z  WARN xiaohu_gpu::host: host device: no native 16-bit shader operations')
+        $exSaid = {
+            param($code, $lines, $dir, $avx = $true, $last = '')
+            function Test-Avx2Known { $avx }
+            Get-PrepareFailureText $code $lines $last $dir
+        }
+        $exMissing = "$($StartEnglish.d3d12_missing.Substring(0, 30))*"; $exRefused = "$($StartEnglish.card_refused.Substring(0, 30))*"
+        $exBad = @(
+            @('Windows too old', (& $exSaid 78 (@($exTooOld) + $exNoCard) $exDir), "$exMissing*no enhanced barriers*"),
+            @('card', (& $exSaid 78 $exNoCard $exOk), "$exRefused*no enhanced barriers*"),
+            @('card, with a Windows that is new enough', (& $exSaid 78 $exNoCard $exDir), "$exRefused*no enhanced barriers*"),
+            @('unsupported card, no file', (& $exSaid 78 @('host device: unsupported GPU: it does not support mesh shaders') $exDir), "$exRefused*mesh shaders*"),
+            @('later', (& $exSaid 78 @('host device: the D3D12 device was made, but creating the copy fence failed') $exDir), "$exRefused*copy fence*"),
+            @('78 without a word, no file', (& $exSaid 78 @() $exDir), $exMissing),
+            @('78 without a word', (& $exSaid 78 @() $exOk), $exRefused),
+            @('runtime', (& $exSaid -1073741515 @() $exOk), '*Visual C++*vc_redist*'),
+            @('old runtime', (& $exSaid -1073741511 @() $exOk), '*Visual C++*vc_redist*'),
+            @('processor', (& $exSaid -1073741795 @() $exOk $false), '*AVX2*'),
+            @('a crash with AVX2', (& $exSaid -1073741795 @() $exOk $true), 'Shader build stopped with exit code -1073741795.'),
+            @('a crash later on', (& $exSaid -1073741795 $exWell $exOk $false), 'Shader build stopped with exit code -1073741795.'),
+            @('chain', (& $exSaid 1 $exChain $exOk), '*opening the game archive: reading D:\game\shaders.rpf: The device is not ready. (os error 21)'),
+            @('own words', (& $exSaid 1 $exChain $exOk $true 'Disk too full'), '*: Disk too full'),
+            @('a crash of a card that works', (& $exSaid -1073741819 $exWell $exOk), 'Shader build stopped with exit code -1073741819.')
+        ) | Where-Object { $_[1] -notlike $_[2] } | ForEach-Object { "$($_[0]): $($_[1])" }
+        & $check (@($exBad).Count -eq 0) "a shader preparation that ended says why and what to do$(if ($exBad) { ": $($exBad -join '; ')" })"
+
+        # The program's words are UTF-8: the name of an NVIDIA profile in the player's own letters.
+        $u8Dir = Join-Path $tmp 'utf8-exe'; [void][IO.Directory]::CreateDirectory($u8Dir)
+        $u8Word = -join [char[]](0x41F, 0x443, 0x442, 0x44C, 0x20, 0x4E2D)
+        [IO.File]::WriteAllText((Join-Path $u8Dir 'said.txt'), "victory.exe: profile `"$u8Word`", shader heap not set (the driver's 512 MiB)", (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText((Join-Path $u8Dir 'fake.cmd'), "@type `"%~dp0said.txt`"`r`n")
+        $u8Heap = Get-NvidiaShaderHeapStatus (Join-Path $u8Dir 'fake.cmd') 'NVIDIA GeForce RTX 4070' 12288
+        & $check ($u8Heap.ProfileName -ceq $u8Word) "the name of an NVIDIA profile keeps its letters (got '$($u8Heap.ProfileName)')"
+
+        # A release without its victory.exe was not left to be built.
+        $reDir = Join-Path $tmp 'release-without-exe'; [void][IO.Directory]::CreateDirectory((Join-Path $reDir 'RELEASE'))
+        $reTree = Get-ShaderKey '' '' $reDir
+        [IO.File]::WriteAllText((Join-Path $reDir 'RELEASE\MANIFEST.txt'), "# Xiaohu`n")
+        $reGone = Get-ShaderKey '' '' $reDir
+        $reWords = & { $repo = $reDir; Get-NoEngineText 'not built'; Get-NoEngineText 'not built' -Short }
+        & $check ($reTree.Error -like '*not built yet*' -and $reGone.Error -ceq (Get-StartText 'exe_missing') -and $reWords[0] -ceq (Get-StartText 'exe_missing') -and $reWords[1] -ceq (Get-StartText 'exe_missing_short')) 'a release without victory.exe is told to look in the quarantine, a source tree to build'
+
+        # The game's program by its size and marks.
+        $gnShort = Get-GameFileNote $fake; $gnOk = Get-GameFileNote $ghOkDir
+        [IO.File]::SetAttributes($ghCloudExe, [IO.FileAttributes]::Offline)
+        $gnCloud = Get-GameFileNote $ghCloudDir
+        [IO.File]::SetAttributes($ghCloudExe, [IO.FileAttributes]::Normal)
+        & $check ($gnShort.Stop -and $gnShort.Text -like '*game_scarlett_master.exe*0 bytes*' -and -not $gnCloud.Stop -and $gnCloud.Text -like '*game_scarlett_master.exe*' -and -not $gnOk.Stop -and $gnOk.Text -eq '') 'a cut-off copy of the game stops the start, one in cloud storage is only named'
+
+        # The program as a link, as made to keep one copy of the game on another drive. (Needs developer mode or an
+        # administrator: left out where Windows makes none.) What it leads to counts, and one that leads nowhere is no short copy.
+        $lnDirs = @{}
+        foreach ($c in @('whole', $ghOkExe), @('short', (Join-Path $fake 'game_scarlett_master.exe')), @('nowhere', (Join-Path $tmp 'gone.exe'))) {
+            $lnDirs[$c[0]] = Join-Path $tmp "link $($c[0])"; [void][IO.Directory]::CreateDirectory($lnDirs[$c[0]])
+            & $env:ComSpec /c "mklink `"$(Join-Path $lnDirs[$c[0]] 'game_scarlett_master.exe')`" `"$($c[1])`" >nul 2>nul"
+        }
+        [void](New-Item -ItemType Junction -Path (Join-Path $tmp 'link folder') -Target $ghOkDir)
+        $lnFolder = Get-GameExeHealth (Join-Path $tmp 'link folder')
+        [IO.Directory]::Delete((Join-Path $tmp 'link folder'))
+        if ((Get-Item -LiteralPath (Join-Path $lnDirs.whole 'game_scarlett_master.exe') -Force -ErrorAction SilentlyContinue).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $lnGot = @(foreach ($n in 'whole', 'short', 'nowhere') { (Get-GameExeHealth $lnDirs[$n]).State; [string](Get-GameFileNote $lnDirs[$n]).Stop }) -join ','
+            & $check ($lnGot -eq 'ok,False,incomplete,True,ok,False' -and (Get-GameExeHealth $lnDirs.whole).Bytes -eq (1MB + 64)) "the game's program as a symbolic link starts as the file it leads to (got $lnGot)"
+        } else { Write-Host 'ok: (Windows makes no symbolic links for this user: that test is left out)' }
+        & $check ($lnFolder.State -eq 'ok') 'a game folder that is a junction is the folder it leads to'
+
+        # A folder nobody may write in (Program Files): refused here for this user, and given back afterwards.
+        $nwDir = Join-Path $tmp 'no-writing'; $nwScripts = Join-Path $nwDir 'scripts'
+        [void][IO.Directory]::CreateDirectory($nwScripts)
+        foreach ($f in 'launch-checks.ps1', 'get-d3d12.ps1', 'get-amd-fsr.ps1', 'get-nvidia-sdks.ps1', 'get-intel-xess.ps1', 'get-nvidia-vfg.ps1') { Copy-Item -LiteralPath (Join-Path $scripts $f) -Destination $nwScripts }
+        $nwWho = "*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+        $nwBefore = Test-FolderRefused (Join-Path $nwDir 'not\made\yet')
+        & "$env:SystemRoot\System32\icacls.exe" $nwDir /deny "${nwWho}:(OI)(CI)(WD,AD)" | Out-Null
+        try {
+            $nwAfter = Test-FolderRefused (Join-Path $nwDir 'not\made\yet')
+            $nwText = Get-FolderRefusedText (Join-Path $nwDir 'not\made\yet') $nwDir
+            $nwLink = Get-FolderRefusedText (Join-Path $env:LOCALAPPDATA 'victory-run\target\release\D3D12') $nwDir
+            $nwSave = try { $null = Save-GameDir $nwDir $fake; 'saved' } catch { Get-SaveFailureText $_ 'raw: ' $nwDir }
+            $nwLoud = @(foreach ($f in 'get-d3d12.ps1', 'get-amd-fsr.ps1', 'get-nvidia-sdks.ps1', 'get-intel-xess.ps1', 'get-nvidia-vfg.ps1') {
+                    $said = try { & (Join-Path $nwScripts $f) 6>$null; 'went on' } catch { $_.Exception.Message }
+                    if ("$said" -cne $StartEnglish.folder_readonly.Replace('{0}', $nwDir)) { "${f}: $said" }
+                })
+        } finally { & "$env:SystemRoot\System32\icacls.exe" $nwDir /remove:d $nwWho | Out-Null }
+        & $check (-not $nwBefore -and $nwAfter -and $nwText -like "*$nwDir*" -and (Get-FolderRefusedText $nwDir (Join-Path $tmp 'elsewhere')) -eq '' -and $nwSave -ceq $nwText -and $nwLink -ceq $nwText) "a folder nobody may write in is named, with where to move it (got '$nwSave')"
+        & $check ($nwLoud.Count -eq 0) "the download scripts say so before they fetch anything$(if ($nwLoud.Count) { ": $($nwLoud -join '; ')" })"
         $globs = @(foreach ($f in @(Get-ChildItem -LiteralPath $scripts -Filter 'get-*.ps1' -File) + @(Get-Item -LiteralPath (Join-Path $scripts 'play-foxhound.ps1'))) {
                 $tk = $null; $er = $null
                 $ast = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tk, [ref]$er)
@@ -6166,6 +6723,8 @@ function Invoke-SelfTestHeadless {
     $realStampsAfter = Get-RealSettingsWatchStamps $repo
     $stampDiffs = Compare-RealSettingsWatchStamps $realStampsBefore $realStampsAfter
     & $check ($stampDiffs.Count -eq 0) ("real profile and repo settings files untouched during headless self-test" + $(if ($stampDiffs.Count) { ": $($stampDiffs -join '; ')" } else { '' }))
+
+    Test-PadParts $check
 
     if ($fails.Count) {
         Write-Host "headless self-test: $($fails.Count) FAILED"
@@ -6220,9 +6779,9 @@ try {
 
 # This PC, as the launch scripts read it. Runs in its own runspace; returns a hashtable.
 $ReadPc = {
-    param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '', [bool]$Ram16 = $false, [string]$Mode = '')
+    param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '', [bool]$Ram16 = $false, [string]$Mode = '', [string]$RunLog = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
+    $o = @{ Dlss5 = $null; Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsGtx16 = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
         Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; GameExeState = ''; GameExeBytes = [int64]0; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
@@ -6234,7 +6793,7 @@ $ReadPc = {
         $o.Card8BelowMB = $card8BelowMB
     }
     # The card and the folders the game takes: the lines in victory-settings.txt, else this window's environment.
-    $adapter = ''; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR; $simVramFile = ''; $card6File = ''
+    $said = $null; $adapter = ''; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR; $simVramFile = ''; $card6File = ''
     try {
         if ($o.Checks) {
             $said = Read-VictorySettingsMap $SettingsFile
@@ -6283,6 +6842,7 @@ $ReadPc = {
         }
         $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
         $o.AmdFsr4 = [bool](Test-AmdFsr4Card $o.GpuName)
+        $o.IsGtx16 = [bool](Test-Gtx16Card $o.GpuName)
         $o.NeedsHags = [bool](Test-NeedsHags $o.GpuName)
         $o.IsIntel = [bool]((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $o.GpuName))
         $o.VfgAuto = [bool](Test-VfgAutoCard $o.GpuName)
@@ -6337,7 +6897,7 @@ $ReadPc = {
 
     if ($o.Checks) {
         try {
-            $r = Get-LaunchReadings $o.GameDir (Get-CacheDir $cacheNamed $Repo)
+            $r = Get-LaunchReadings $o.GameDir (Get-CacheDir $cacheNamed $Repo $said)
             $o.WindowsBuild = if ($OverrideWinBuild -gt 0) { $OverrideWinBuild } else { [int]$r.WindowsBuild }
             $r.WindowsBuild = $o.WindowsBuild
             if (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue) {
@@ -6374,6 +6934,13 @@ $ReadPc = {
     $o.Dlss = if ($o.Checks -and (Get-Command Test-DlssFiles -ErrorAction SilentlyContinue)) { Test-DlssFiles $sl }
         else { (Test-Path -LiteralPath (Join-Path $sl 'nvngx_dlss.dll')) -or (Test-Path -LiteralPath (Join-Path $sl 'sl.interposer.dll')) }
     if ($o.Checks) { try { $o.Vfg = [bool](Test-VfgFiles (Get-VfgDir $Repo)) } catch { } }
+    if ($o.Checks -and -not $o.NoDlss) {
+        try {
+            $said5 = $null
+            try { $said5 = Read-Dlss5Answer (Get-Dlss5LogLines $RunLog) } catch { }
+            $o.Dlss5 = Get-Dlss5State $Repo $o.DriverVersion $said5
+        } catch { $o.Errors += "DLSS 5: $($_.Exception.Message)" }
+    }
     $o.NeedsFsr = if ($o.Checks -and $o.GpuName -and (Get-Command Test-NeedsFsrFiles -ErrorAction SilentlyContinue)) {
         [bool](Test-NeedsFsrFiles $o.GpuName 'auto')
     } else { [bool]$o.NoDlss }
@@ -6401,8 +6968,10 @@ $ReadPc = {
         $o.Built = (Get-Item -LiteralPath $exePath).LastWriteTime.ToString('d MMM yyyy, HH:mm', [Globalization.CultureInfo]::InvariantCulture)
         $o.BuiltPath = if ($exePath.StartsWith($Repo, [StringComparison]::OrdinalIgnoreCase)) { $exePath.Substring($Repo.Length).TrimStart('\') } else { [IO.Path]::GetFileName($exePath) }
     }
-    if ($o.Checks -and $exePath -and (Get-Command Get-MissingRuntimeLine -ErrorAction SilentlyContinue)) {
-        $noRuntime = Get-MissingRuntimeLine (Split-Path -Parent $exePath)
+    if ($o.Checks -and (Get-Command Get-MissingRuntimeLine -ErrorAction SilentlyContinue)) {
+        $exeDir = if ($exePath) { Split-Path -Parent $exePath } else { '' }
+        $noRuntime = Get-MissingRuntimeLine $exeDir
+        if (-not $noRuntime -and -not $o.NoDlss) { $noRuntime = Get-OldRuntimeLine $exeDir }
         if ($noRuntime) { $o.CheckLines = @($noRuntime) + @($o.CheckLines) }
     }
     if ($o.Checks -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
@@ -6438,7 +7007,7 @@ $ReadPc = {
             } elseif ($o.ShaderStatus -and $o.ShaderStatus.CacheDir) {
                 Join-Path $o.ShaderStatus.CacheDir 'pipelines'
             } else {
-                Join-Path (Get-CacheDir $cacheNamed $Repo) 'pipelines'
+                Join-Path (Get-CacheDir $cacheNamed $Repo $said) 'pipelines'
             }
             $o.CacheSsd = Get-CacheDriveSsdStatus $pipeCacheDir
         } catch { }
@@ -6485,6 +7054,11 @@ $ReadF1Schema = {
         $stdout = $outTask.Result
         $stderr = $errTask.Result
         if ($p.ExitCode -ne 0) {
+            try {
+                . (Join-Path $Repo 'scripts\launch-checks.ps1')
+                $advice = Get-ExitCodeAdvice $p.ExitCode (Split-Path -Parent $ExePath)
+                if ($advice) { return @{ Ok = $false; Json = ''; Error = $advice } }
+            } catch { }
             $why = if ($stderr -and $stderr.Trim()) { $stderr.Trim() } else { "exit code $($p.ExitCode)" }
             return @{ Ok = $false; Json = ''; Error = "victory.exe settings-schema failed ($why)." }
         }
@@ -6498,8 +7072,9 @@ $ReadF1Schema = {
 # text returned. $Extra: '-NoSave' for the self-test (no file, no clipboard).
 $RunReport = {
     param([string]$Shell, [string]$Ps1, [string]$Extra)
-    $psi = New-Object Diagnostics.ProcessStartInfo($Shell, "-NoProfile -ExecutionPolicy Bypass -File `"$Ps1`" $Extra")
+    $psi = New-Object Diagnostics.ProcessStartInfo($Shell, "-NoProfile -ExecutionPolicy Bypass -File `"$Ps1`" -Utf8 $Extra")
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
     $psi.WorkingDirectory = Split-Path (Split-Path $Ps1 -Parent) -Parent
     if (-not $env:VICTORY_REPORT_DETAILS) { $psi.EnvironmentVariables['VICTORY_REPORT_DETAILS'] = '1' }
     $p = [Diagnostics.Process]::Start($psi)
@@ -6535,6 +7110,13 @@ $RunNvHeapFix = {
     }
 }
 
+# Checks the player's DLSS 5 file and copies it into its folder (launch-checks.ps1 Import-Dlss5File).
+$RunDlss5Import = {
+    param([string]$Scripts, [string]$Repo, [string]$Source)
+    try { . (Join-Path $Scripts 'launch-checks.ps1'); return Import-Dlss5File $Source $Repo }
+    catch { return @{ Ok = $false; Text = $_.Exception.Message } }
+}
+
 # Spawns an SDK helper .cmd (Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, Get-D3D12.cmd, Get-NVIDIA-VFG.cmd)
 # in its own visible console window and waits for it to exit so This PC can refresh automatically.
 $RunSdkCmd = {
@@ -6554,7 +7136,7 @@ $RunSdkCmd = {
 
 # Runs `victory.exe import-save <chosen>` in the background and returns stdout/stderr and exit code.
 $RunImportSave = {
-    param([string]$ExePath, [string]$SourcePath, [string]$Repo, [string]$GameDir)
+    param([string]$ExePath, [string]$SourcePath, [string]$Repo, [string]$GameDir, [string]$DataDir)
     $ErrorActionPreference = 'Continue'
     try {
         $safe = "$SourcePath".TrimEnd('\')
@@ -6570,6 +7152,8 @@ $RunImportSave = {
             $psi.EnvironmentVariables['XIAOHU_GAME_DIR'] = $GameDir
             $psi.EnvironmentVariables['VICTORY_GAME_DIR'] = $GameDir
         }
+        # Into the folder a start hands to the game, also where the program by itself would take another.
+        if ($DataDir) { $psi.EnvironmentVariables['XIAOHU_DATA_DIR'] = $DataDir }
         # Paths, and the answers in the player's language.
         $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
         $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
@@ -6699,6 +7283,7 @@ $SysRows = @(
     @{ Id = 'Cpu'; Label = 'PROCESSOR (AVX2)' }
     @{ Id = 'Game'; Label = 'GAME FOLDER' }
     @{ Id = 'Dlss'; Label = 'DLSS / FSR FILES' }
+    @{ Id = 'Dlss5'; Label = 'DLSS 5 (YOUR OWN FILE)' }
     @{ Id = 'D3d12'; Label = 'D3D12 AGILITY SDK' }
     @{ Id = 'Built'; Label = $(if ($script:XiaohuVersion) { "XIAOHU v$($script:XiaohuVersion) ENGINE" } else { 'XIAOHU ENGINE' }) }
 )
@@ -6710,6 +7295,8 @@ function New-SysRowXaml($r) {
         $extra = '<WrapPanel Margin="0,8,0,0"><Button x:Name="GameBrowse" Content="Browse..." Padding="12,5" ToolTip="Pick game_scarlett_master.exe in your game folder; saved in game_dir.txt"/><Button x:Name="GameOpen" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="6,0,0,0" IsEnabled="False"/></WrapPanel>'
     } elseif ($r.Id -eq 'Dlss') {
         $extra = '<WrapPanel x:Name="SdkActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="DlssGet" Style="{StaticResource AccentBtn}" Content="Get NVIDIA DLSS" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-DLSS.cmd to download NVIDIA Streamline and DLSS files (about 70 MB, once)"/><Button x:Name="FsrGet" Style="{StaticResource AccentBtn}" Content="Get AMD FSR" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-AMD-FSR.cmd to download AMD FidelityFX FSR 3 / FSR 4 files (about 85 MB, once)"/><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
+    } elseif ($r.Id -eq 'Dlss5') {
+        $extra = '<WrapPanel x:Name="Dlss5Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="Dlss5Pick" Content="DLSS 5: use your own file..." Padding="12,5" Margin="0,0,6,6" ToolTip="Pick your own nvngx_dlssnr.dll. It is checked for NVIDIA''s signature and copied into nvidia-sdk\DLSS5 in this folder; updates of the launcher leave it there"/><Button x:Name="Dlss5Open" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="0,0,6,6" ToolTip="Open nvidia-sdk\DLSS5 in this folder"/></WrapPanel>'
     } elseif ($r.Id -eq 'D3d12') {
         $extra = '<WrapPanel x:Name="D3d12Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="D3d12Get" Style="{StaticResource AccentBtn}" Content="Get D3D12" Padding="12,5" ToolTip="Run Get-D3D12.cmd to download Microsoft Direct3D 12 Agility SDK (D3D12Core.dll, about 25 MB, once)"/></WrapPanel>'
     } elseif ($r.Id -eq 'NvHeap') {
@@ -8266,13 +8853,18 @@ function Update-ModsUi {
     $failInfo = Read-ModFailuresFromLog $ctx.LogPath
     if ($failInfo.Failures -and $failInfo.Failures.Count -gt 0) {
         $ui.ModsFailTitle.Text = "Last run ($($failInfo.LogName)): $($failInfo.Failures.Count) mod(s) failed to load"
+        $words = @{}
+        if (@($failInfo.Failures | Where-Object { $_.ErrorCode -in 225, 226 }).Count) {
+            try { $words = (Read-LocaleCatalog $repo (Get-DesiredLocaleTag (Read-SettingsFile (Get-SettingsPath)))).Messages } catch { }
+        }
         foreach ($f in $failInfo.Failures) {
+            $why = if ($f.ErrorCode -in 225, 226) { Format-ModLoadError $f.ErrorCode $words } else { $f.Explanation }
             $tb = New-Object Windows.Controls.TextBlock
             $tb.TextWrapping = 'Wrap'
             $tb.Foreground = $Brush.warnText
             $tb.FontSize = 13
             $tb.Margin = New-Object Windows.Thickness(0, 2, 0, 2)
-            $tb.Text = "$($f.FileName) -- $($f.Explanation)"
+            $tb.Text = "$($f.FileName) -- $why"
             [void]$ui.ModsFailHost.Children.Add($tb)
         }
         $ui.ModsFailBox.Visibility = 'Visible'
@@ -8316,10 +8908,16 @@ function Update-ModsUi {
 function Get-SavePaths {
     # The folder a start hands to the game, the same the backup before a start copies (launch-checks.ps1).
     $dataDir = ''
-    try { $dataDir = Get-GameDataDir (Read-VictorySettingsMap (Get-SettingsPath)) $repo } catch { }
+    $trouble = ''
+    try {
+        $said = Read-VictorySettingsMap (Get-SettingsPath)
+        $dataDir = Get-GameDataDir $said $repo
+        $trouble = Get-FolderTrouble $said $repo
+    } catch { }
     $titleDir = if ($dataDir) { Join-Path $dataDir '7952987A' } else { '' }
     return @{
         DataDir    = $dataDir
+        Trouble    = $trouble
         TitleDir   = $titleDir
         SavesDir   = if ($titleDir) { Join-Path $titleDir 'saves' } else { '' }
         BackupsDir = if ($titleDir) { Join-Path $titleDir 'save-backups' } else { '' }
@@ -8347,10 +8945,12 @@ function Update-SavesUi {
     $p = Get-SavePaths
     $ui.SavesPathText.Text = if ($p.SavesDir) { $p.SavesDir } else { '(unavailable)' }
     $ui.BackupsPathText.Text = if ($p.BackupsDir) { $p.BackupsDir } else { '(unavailable)' }
+    if ($p.Trouble) { $ui.SavesInfoText.Text = $p.Trouble; return }
+    foreach ($n in 'SavesDir', 'BackupsDir') { $p[$n] = ConvertTo-LongPath $p[$n] }
     $containers = 0
     if ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) {
         try {
-            $scidDir = Join-Path $p.SavesDir '0009000000000001\00000000-0000-0000-0000-00007952987a'
+            $scidDir = "$($p.SavesDir)\0009000000000001\00000000-0000-0000-0000-00007952987a"
             if (Test-Path -LiteralPath $scidDir -PathType Container) {
                 $containers = @(Get-ChildItem -LiteralPath $scidDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*~*' -and $_.Name -notlike 'SettingsProfileSettings*' }).Count
             }
@@ -8404,9 +9004,18 @@ function Start-SaveImport([string]$ChosenPath) {
         Set-Status $msg
         return
     }
+    # The program by itself would put them into another folder than the one named.
+    $into = Get-SavePaths
+    if ($into.Trouble -or -not $into.DataDir) {
+        $msg = "Nothing was imported. $(if ($into.Trouble) { $into.Trouble } else { 'The folder of the saves could not be made out.' })"
+        $ui.SavesStatus.Text = $msg
+        $ui.SavesStatus.Foreground = $Brush.warn
+        Set-Status $msg
+        return
+    }
     $exe = Resolve-VictoryBinary
     if (-not $exe) {
-        $msg = "$($script:XiaohuBrand) engine (victory.exe) is not built yet. Build it first, then try importing again."
+        $msg = Get-NoEngineText "$($script:XiaohuBrand) engine (victory.exe) is not built yet. Build it first, then try importing again."
         $ui.SavesStatus.Text = $msg
         $ui.SavesStatus.Foreground = $Brush.warn
         Set-Status $msg
@@ -8419,7 +9028,7 @@ function Start-SaveImport([string]$ChosenPath) {
     $ui.SavesOutput.Text = ''
     Set-Status 'Running victory.exe import-save...'
     $gameDir = if ($script:Readings -and $script:Readings.GameDir) { [string]$script:Readings.GameDir } else { '' }
-    Start-Background $RunImportSave @($exe, $ChosenPath, $repo, $gameDir) {
+    Start-Background $RunImportSave @($exe, $ChosenPath, $repo, $gameDir, [string]$into.DataDir) {
         param($res, $err)
         $ui.SavesImportFolderBtn.IsEnabled = $true
         $ui.SavesImportZipBtn.IsEnabled = $true
@@ -8550,7 +9159,7 @@ function Update-GlanceStrip {
         if ($null -eq $s) {
             $ui.GlanceShaderDot.Fill = $Brush.none
             $ui.GlanceShaderVal.Text = 'Unavailable'
-            $ui.GlanceShaderSub.Text = 'Engine not built yet'
+            $ui.GlanceShaderSub.Text = Get-NoEngineText 'Engine not built yet' -Short
         } else {
             $st = [string]$s.State
             switch ($st) {
@@ -8924,7 +9533,7 @@ function Select-RenderScale([string]$Choice) {
 }
 
 function Save-RenderScale {
-    try { $null = Set-SavedRenderScale $script:SettingsDir $script:RenderScale } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+    try { $null = Set-SavedRenderScale $script:SettingsDir $script:RenderScale } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
 }
 
 function Select-FlipCover([string]$Choice) {
@@ -8940,7 +9549,7 @@ function Select-FlipCover([string]$Choice) {
 }
 
 function Save-FlipCover {
-    try { $null = Set-SavedFlipCover $script:SettingsDir $script:FlipCover } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+    try { $null = Set-SavedFlipCover $script:SettingsDir $script:FlipCover } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
 }
 
 $script:PipelineLruCap = 'off'
@@ -8958,7 +9567,7 @@ function Select-PipelineLruCap([string]$Choice) {
 }
 
 function Save-PipelineLruCap {
-    try { $null = Set-SavedPipelineLruCap $script:SettingsDir $script:PipelineLruCap } catch { Set-Status "Could not save launcher.ini: $($_.Exception.Message)" }
+    try { $null = Set-SavedPipelineLruCap $script:SettingsDir $script:PipelineLruCap } catch { Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ') }
 }
 
 function Update-PipelineLruCapUi($Eligibility) {
@@ -9024,10 +9633,10 @@ function Show-ShaderStatus($s) {
         $ui.ShaderPillText.Text = 'UNAVAILABLE'
         $ui.ShaderHashPill.Visibility = 'Collapsed'
         $ui.ShaderTitle.Text = 'Shaders: status unavailable'
-        $ui.ShaderDetail.Text = "Build $($script:XiaohuBrand) (victory.exe) first (or press F5) to check shader cache status."
+        $ui.ShaderDetail.Text = Get-NoEngineText "Build $($script:XiaohuBrand) (victory.exe) first (or press F5) to check shader cache status."
         $ui.ShaderDetail.Visibility = 'Visible'
         $ui.SetShaderBox.Background = $Brush.cardBg; $ui.SetShaderBox.BorderBrush = $Brush.cardBd
-        $ui.SetShaderText.Text = "Shader status unavailable ($($script:XiaohuBrand) engine not built yet)."
+        $ui.SetShaderText.Text = Get-NoEngineText "Shader status unavailable ($($script:XiaohuBrand) engine not built yet)." -Short
         $ui.SetShaderText.Foreground = $Brush.muted
         $ui.PreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
         $ui.SetPreloadBtn.Style = $ui.RootBorder.FindResource('Btn')
@@ -9169,7 +9778,7 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0) {
         return
     }
     if (-not $HasExe) {
-        Set-Row 'NvHeap' 'none' 'Build engine first' "Build $($script:XiaohuBrand) (victory.exe) first, then press F5 to check or run Fix-NVIDIA-ShaderHeap.cmd."
+        Set-Row 'NvHeap' 'none' (Get-NoEngineText 'Build engine first' -Short) $(if (Get-NoEngineText '') { '' } else { "Build $($script:XiaohuBrand) (victory.exe) first, then press F5 to check or run Fix-NVIDIA-ShaderHeap.cmd." })
         $ui.NvHeapActions.Visibility = 'Collapsed'
         $ui.NvHeapFixBtn.IsEnabled = $false
         return
@@ -9186,7 +9795,7 @@ function Start-Readings {
     $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false
     $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false
     $ui.SdkActions.Visibility = 'Collapsed'; $ui.DlssGet.Visibility = 'Collapsed'; $ui.FsrGet.Visibility = 'Collapsed'; $ui.VfgGet.Visibility = 'Collapsed'
-    $ui.D3d12Actions.Visibility = 'Collapsed'
+    $ui.D3d12Actions.Visibility = 'Collapsed'; $ui.Dlss5Actions.Visibility = 'Collapsed'
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
     $ui.DriverNoticeCard.Visibility = 'Collapsed'
@@ -9196,7 +9805,8 @@ function Start-Readings {
     $ovBuild = if ($Snapshot) { $SnapshotWinBuild } else { 0 }
     $ovDrv = if ($Snapshot) { $SnapshotDriver } else { '' }
     $ovCard = if ($Snapshot) { $SnapshotCard } else { '' }
-    Start-Background $ReadPc @($scripts, $repo, (Get-SettingsPath), (Resolve-VictoryBinary), $ovBuild, $ovDrv, $ovCard, ($script:Mode -eq '16'), $(if ($script:ModeFromUser -or $script:ModeSaved) { $script:Mode } else { '' })) { param($r, $err) Show-Readings $r $err }
+    $runLog = if ($Snapshot) { $SnapshotLog } else { try { "$(Find-LatestRunLog -LocalAppData $env:LOCALAPPDATA -CheckEnvLog)" } catch { '' } }
+    Start-Background $ReadPc @($scripts, $repo, (Get-SettingsPath), (Resolve-VictoryBinary), $ovBuild, $ovDrv, $ovCard, ($script:Mode -eq '16'), $(if ($script:ModeFromUser -or $script:ModeSaved) { $script:Mode } else { '' }), $runLog) { param($r, $err) Show-Readings $r $err }
 }
 
 function Show-Readings($r, $err) {
@@ -9231,6 +9841,7 @@ function Show-Readings($r, $err) {
         $gpuSub += if ($r.HasXess) { "Intel card: runs as Series S with Intel XeSS (DLSS and Reflex off)" } else { "Intel card: runs as Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS and Reflex off)" }
     }
     elseif ($r.AmdFsr4) { $gpuSub += 'AMD card: every mode runs, with AMD FSR 3.1 / FSR 4 upscaling and frame generation up to 2x (DLSS and Reflex off)' }
+    elseif ($r.IsGtx16) { $gpuSub += 'no DLSS and no ray tracing on this card: every mode runs as Series S with AMD FSR 3.1 upscaling; frame generation (AMD FSR 3, 2x) once you choose it in Settings' }
     elseif ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
     if ($r.NoMeshAdvice) { $gpuSub = @($r.NoMeshAdvice) + $gpuSub; $gpuState = 'warn' }
     if ($r.NoRtAdvice) { $gpuSub += $r.NoRtAdvice; $gpuState = 'warn' }
@@ -9310,6 +9921,14 @@ function Show-Readings($r, $err) {
             else { 'Click Get NVIDIA DLSS below (about 70 MB, once), or fetched on first start.' }
         Set-Row 'Dlss' 'warn' 'Not installed' $subDlss
     }
+    # DLSS 5 with the player's own file
+    if ($r.Dlss5) {
+        Set-Row 'Dlss5' $r.Dlss5.Dot $r.Dlss5.Value $r.Dlss5.Sub
+        $ui.Dlss5Actions.Visibility = 'Visible'
+    } else {
+        Set-Row 'Dlss5' 'none' 'Not for this card' 'DLSS 5 needs an NVIDIA RTX card (RTX 50 so far).'
+        $ui.Dlss5Actions.Visibility = 'Collapsed'
+    }
     # Direct3D 12 Agility SDK (D3D12Core.dll, SDK 620)
     $ui.D3d12Actions.Visibility = if ($r.D3d12) { 'Collapsed' } else { 'Visible' }
     if ($r.D3d12) {
@@ -9322,6 +9941,7 @@ function Show-Readings($r, $err) {
         $bp = if ($r.BuiltPath) { $r.BuiltPath } else { 'target\release\victory.exe' }
         Set-Row 'Built' 'ok' 'Built' "$bp, $($r.Built)"
     }
+    elseif ((Get-Command Test-ReleaseFolder -ErrorAction SilentlyContinue) -and (Test-ReleaseFolder $repo)) { Set-Row 'Built' 'bad' (Get-StartText 'exe_missing_short') (Get-StartText 'exe_missing') }
     else { Set-Row 'Built' 'warn' 'Not built yet' 'Built at the first start (a few minutes; needs Rust, see README.md).' }
     # Version
     $ui.VersionText.Text = if ($r.Version) { $r.Version } else { 'version not known' }
@@ -9339,8 +9959,7 @@ function Show-Readings($r, $err) {
     $why = @(if ($script:Recommended -eq '16') {
         "Windows sees $(Format-GB $r.RamMB) of RAM. The 16 GB profile uses Series S, turns off frame generation and lowers memory caps."
     } elseif ($script:Recommended -eq '7') {
-        if ($r.GpuName -match '\bGTX\s*16\d\d') { 'GTX 16 defaults to FSR upscaling and hardware ray tracing off.' }
-        else { 'The low-spec profile reduces texture memory use.' }
+        'The low-spec profile reduces texture memory use.'
     } elseif ($script:Recommended -eq '9') {
         'This RTX card has 16 GB class VRAM and the CPU has more than six physical cores.'
     } else { 'Mode 3 uses Series S 1080p with frame generation. Mode 1 offers Series X 1440p.' })
@@ -9353,6 +9972,7 @@ function Show-Readings($r, $err) {
         $why += if ($r.HasXess) { 'This Intel card uses Series S with Intel XeSS (falls back to AMD FidelityFX FSR 3.1; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' } else { 'This Intel card uses Series S with AMD FidelityFX FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' }
     }
     elseif ($r.AmdFsr4) { $why += 'This AMD card uses AMD FSR 3.1 / FSR 4 for upscaling and frame generation (up to 2x) in every mode.' }
+    elseif ($r.IsGtx16) { $why += 'This card has no DLSS and no ray tracing: every mode runs as Series S with AMD FSR 3.1 upscaling. Frame generation (AMD FSR 3, 2x) starts once you choose it in Settings.' }
     elseif ($r.NoDlss) { $why += 'This card has no DLSS: every mode runs as Series S with the game''s own upscaling.' }
     if ($r.VfgAuto -and $r.Vfg) {
         $why += 'Optional NVIDIA VFG files are installed (selectable in F1 > Frame Gen Type).'
@@ -9790,7 +10410,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         $ui.SetStatus.Text = if ($fgHint) { "$($Item.Label) -> $ChoiceId saved to $path. $fgHint" } else { "$($Item.Label) -> $ChoiceId saved to $path." }
         Start-ShaderStatusRefresh
     } catch {
-        $ui.SetStatus.Text = "Not saved: $($_.Exception.Message)"
+        $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not saved: '
     }
     $ui.PadStatus.Text = $ui.SetStatus.Text
 }
@@ -9799,7 +10419,7 @@ function Start-F1SchemaLoad {
     $exe = Resolve-VictoryBinary
     $script:F1SchemaTriedExe = $exe
     if (-not $exe) {
-        Show-F1Unavailable "victory.exe was not found yet (build or extract $($script:XiaohuBrand) first)."
+        Show-F1Unavailable (Get-NoEngineText "victory.exe was not found yet (build or extract $($script:XiaohuBrand) first).")
         return
     }
     Start-Background $ReadF1Schema @($exe, $repo, $script:XiaohuBrand) {
@@ -9871,7 +10491,8 @@ function Invoke-SettingsChange([scriptblock]$Change) {
         Update-SettingsUi
         $ui.SetStatus.Text = "$msg Saved to $path."
         Start-ShaderStatusRefresh
-    } catch { $ui.SetStatus.Text = "Not saved: $($_.Exception.Message)" }
+        $script:SettingsSaved = $true
+    } catch { $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not saved: '; $script:SettingsSaved = $false }
 }
 
 function Show-PasteResult($p, [switch]$Added) {
@@ -10074,6 +10695,8 @@ $script:PbLastDone = 0
 $script:PbLastRate = 0.0
 $script:PbLastEtaSec = -1
 $script:PbLastError = ''
+$script:PbTail = New-Object 'System.Collections.Generic.Queue[string]'
+$script:PbExeDir = ''
 $script:PbLogger = $null
 $PbTimer = New-Object Windows.Threading.DispatcherTimer
 $PbTimer.Interval = [TimeSpan]::FromMilliseconds(250)
@@ -10153,6 +10776,21 @@ function Set-OverlayShaderEnv([Diagnostics.ProcessStartInfo]$Psi, [string]$Setti
     Set-ShaderKeyEnv $Psi $SettingsPath $repo -Ram16:($script:Mode -eq '16') -GpuName (Get-ReadGpuName)
 }
 
+# Why no shader build can run on this PC, as play-foxhound.ps1 asks before it starts one: '' to go on. From what This PC
+# has read already, so nothing waits.
+function Get-OverlayStop([string]$Exe) {
+    if (-not (Get-Command Get-StartText -ErrorAction SilentlyContinue)) { return '' }
+    if ($script:Readings -and $script:Readings.Avx2 -eq 'no') { return (Get-StartText 'no_avx2') }
+    return (Get-MissingRuntimeLine (Split-Path -Parent $Exe))
+}
+
+# A shader build that did not start or did not end well: the status line is one line high, so the text has a box too.
+function Show-PrepareFailure([string]$Text) {
+    Set-Status ($Text -replace '\s*\r?\n\s*', ' ')
+    if ($SelfTest -or $Snapshot -or $CloseAfter) { return }
+    [void][System.Windows.MessageBox]::Show($window, $Text, $script:LauncherTitle, 'OK', 'Warning')
+}
+
 # The command line of "Prepare shaders now". A backslash at the end of the folder (a game at E:\, or one typed into
 # game_dir.txt) is doubled: alone before the quote it makes the quote, and the rest of the line, part of the folder's name.
 function Get-PrepareArguments([string]$GameDir, [string]$CancelFile) {
@@ -10186,6 +10824,9 @@ function Start-PrepareShadersOverlay {
         return
     }
 
+    $stop = Get-OverlayStop $exe
+    if ($stop) { Hide-PrebuildOverlay; Show-PrepareFailure $stop; return }
+
     $st = $script:ShaderStatus
     $script:PbStandalone = $true
     $script:PbPendingChoice = 'common'
@@ -10198,6 +10839,8 @@ function Start-PrepareShadersOverlay {
     $script:PbLastRate = 0.0
     $script:PbLastEtaSec = -1
     $script:PbLastError = ''
+    $script:PbTail.Clear()
+    $script:PbExeDir = Split-Path -Parent $exe
     $dummy = ''
     while ($script:PbLines.TryDequeue([ref]$dummy)) { }
 
@@ -10219,6 +10862,8 @@ function Start-PrepareShadersOverlay {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = $psi.StandardOutputEncoding
     $settingsPath = Get-SettingsPath
     if ($settingsPath) { $psi.EnvironmentVariables['VICTORY_MENU_FILE'] = $settingsPath }
     if ($st -and $st.CacheDir) {
@@ -10242,7 +10887,7 @@ function Start-PrepareShadersOverlay {
     } catch {
         $script:PbStandalone = $false
         Hide-PrebuildOverlay
-        Set-Status "Could not start shader preparation: $($_.Exception.Message)"
+        Show-PrepareFailure "Could not start shader preparation: $($_.Exception.Message)"
         return
     }
 
@@ -10564,6 +11209,9 @@ function Start-PrebuildOverlay([string]$Choice) {
         return
     }
 
+    $stop = Get-OverlayStop $exe
+    if ($stop) { Hide-PrebuildOverlay; Show-PrepareFailure $stop; return }
+
     $wantAll = ($Choice -eq 'all')
     $script:PbStandalone = $false
     $script:PbPendingChoice = $Choice
@@ -10576,6 +11224,8 @@ function Start-PrebuildOverlay([string]$Choice) {
     $script:PbLastRate = 0.0
     $script:PbLastEtaSec = -1
     $script:PbLastError = ''
+    $script:PbTail.Clear()
+    $script:PbExeDir = Split-Path -Parent $exe
     $dummy = ''
     while ($script:PbLines.TryDequeue([ref]$dummy)) { }
 
@@ -10599,6 +11249,8 @@ function Start-PrebuildOverlay([string]$Choice) {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = $psi.StandardOutputEncoding
     $settingsPath = Get-SettingsPath
     if ($settingsPath) { $psi.EnvironmentVariables['VICTORY_MENU_FILE'] = $settingsPath }
     if ($st -and $st.CacheDir) {
@@ -10619,7 +11271,7 @@ function Start-PrebuildOverlay([string]$Choice) {
         $script:PbReads = Start-ProcessLineReads $proc
     } catch {
         Hide-PrebuildOverlay
-        Set-Status "Could not start shader build: $($_.Exception.Message)"
+        Show-PrepareFailure "Could not start shader build: $($_.Exception.Message)"
         return
     }
 
@@ -10679,6 +11331,9 @@ $PbTimer.Add_Tick({
                     Write-ShaderBuildLogLine -Logger $script:PbLogger -RawLine $line -Parsed $parsed
                 }
                 if (-not $parsed) {
+                    # Kept for Get-PrepareFailureText: why it ended lies in its last words.
+                    $script:PbTail.Enqueue($line)
+                    if ($script:PbTail.Count -gt 400) { [void]$script:PbTail.Dequeue() }
                     if ($line -match '^Preloading\s+(\d+)\s+') {
                         $script:PbLastTotal = [int]$Matches[1]
                         $ui.PbProgCount.Text = '0.0%'
@@ -10752,6 +11407,10 @@ $PbTimer.Add_Tick({
             $PbTimer.Stop()
             $rc = if ($script:PbProc) { $script:PbProc.ExitCode } else { -1 }
             if ($script:PbLogger) {
+                if ($rc -notin 0, 130 -and -not $script:PbLastError) {
+                    $said = Get-LastErrorText $script:PbTail.ToArray()
+                    if ($said) { Write-ShaderBuildLogLine -Logger $script:PbLogger -RawLine "ERROR: $said" }
+                }
                 Complete-ShaderBuildLog -Logger $script:PbLogger -ExitCode $rc -CancelRequested ([bool]$script:PbCancelSent)
                 $script:PbLogger = $null
             }
@@ -10798,8 +11457,7 @@ $PbTimer.Add_Tick({
             Set-LaunchButtonsEnabled $true
             Set-GameState 'none' 'Game not running'
             Start-ShaderStatusRefresh
-            $errMsg = if ($script:PbLastError) { $script:PbLastError } else { "Shader build stopped with exit code $rc." }
-            Set-Status $errMsg
+            Show-PrepareFailure (Get-PrepareFailureText $rc $script:PbTail.ToArray() $script:PbLastError $script:PbExeDir)
         } catch {
             Set-Status "Watching shader build: $($_.Exception.Message)"
         }
@@ -11027,7 +11685,7 @@ $ui.DriverSuppressChk.Add_Click({
             if ($dismiss) { Set-Status "Will not remind again for NVIDIA driver $ver (saved in launcher.ini)." }
             else { Set-Status "Reminder enabled again for NVIDIA driver $ver." }
         } catch {
-            Set-Status "Could not save launcher.ini: $($_.Exception.Message)"
+            Set-Status (Get-SaveFailureText $_ 'Could not save launcher.ini: ')
         }
     })
 $ui.PreloadBtn.Add_Click({ Show-PrepareShadersDialog })
@@ -11044,7 +11702,7 @@ $ui.PrebuildPrefCombo.Add_SelectionChanged({
                 Save-PrebuildChoice $script:SettingsDir $tag
                 $ui.SetStatus.Text = "Saved shader build preference ($($sel.Content)) to launcher.ini."
             } catch {
-                $ui.SetStatus.Text = "Could not save launcher.ini: $($_.Exception.Message)"
+                $ui.SetStatus.Text = Get-SaveFailureText $_ 'Could not save launcher.ini: '
             }
         }
     })
@@ -11057,7 +11715,7 @@ $ui.CloseOnPlayChk.Add_Click({
             $null = Set-SavedCloseWhilePlaying $script:SettingsDir $on
             $ui.SetStatus.Text = if ($on) { 'Saved to launcher.ini: the launcher will close once the game window opens.' } else { 'Saved to launcher.ini: the launcher will stay open while playing.' }
         } catch {
-            $ui.SetStatus.Text = "Could not save launcher.ini: $($_.Exception.Message)"
+            $ui.SetStatus.Text = Get-SaveFailureText $_ 'Could not save launcher.ini: '
         }
     })
 $ui.LastRunReportBtn.Add_Click({
@@ -11139,7 +11797,13 @@ $ui.GameBrowse.Add_Click({
         if ($start -and (Test-Path -LiteralPath $start)) { $dlg.InitialDirectory = $start }
         if ($dlg.ShowDialog($window) -eq $true) {
             $folder = [IO.Path]::GetDirectoryName($dlg.FileName)
-            $saved = Save-GameDir $repo $folder
+            try { $saved = Save-GameDir $repo $folder }
+            catch {
+                $why = Get-SaveFailureText $_ 'Could not write game_dir.txt: '
+                Set-Status $why
+                [void][System.Windows.MessageBox]::Show($window, $why, $script:LauncherTitle, 'OK', 'Warning')
+                return
+            }
             if ($saved) { Set-Status "Saved in game_dir.txt: $saved"; Start-Readings }
             else { Set-Status "No game_scarlett_master.exe with its data (shaders.rpf or MicrosoftGame.config) in $folder." }
         }
@@ -11148,6 +11812,29 @@ $ui.GameOpen.Add_Click({ if ($script:Readings -and $script:Readings.GameDir) { S
 $ui.DlssGet.Add_Click({ Start-SdkTool 'Get-NVIDIA-DLSS.cmd' 'NVIDIA DLSS' 'DlssGet' })
 $ui.FsrGet.Add_Click({ Start-SdkTool 'Get-AMD-FSR.cmd' 'AMD FSR' 'FsrGet' })
 $ui.VfgGet.Add_Click({ Start-SdkTool 'Get-NVIDIA-VFG.cmd' 'NVIDIA VFG' 'VfgGet' })
+$ui.Dlss5Pick.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = 'Pick your own nvngx_dlssnr.dll'
+        $dlg.Filter = 'DLSS 5 (nvngx_dlssnr.dll)|nvngx_dlssnr.dll'
+        if ($dlg.ShowDialog($window) -ne $true) { return }
+        $ui.Dlss5Pick.IsEnabled = $false
+        Set-Status 'Checking the file for NVIDIA''s signature...'
+        Start-Background $RunDlss5Import @($scripts, $repo, $dlg.FileName) {
+            param($res, $err)
+            $ui.Dlss5Pick.IsEnabled = $true
+            $text = if ($err) { "$err" } else { [string]$res.Text }
+            if (-not $err -and $res.Ok) { Start-Readings }
+            else { [void][System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'OK', 'Information') }
+            Set-Status $text
+        }
+    })
+$ui.Dlss5Open.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $dir = Join-Path $repo $dlss5Folder
+        try { [void][IO.Directory]::CreateDirectory($dir); Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null }
+        catch { Set-Status "Could not open ${dir}: $($_.Exception.Message)" }
+    })
 $ui.D3d12Get.Add_Click({ Start-SdkTool 'Get-D3D12.cmd' 'D3D12 Agility SDK' 'D3d12Get' })
 $ui.SavesOpenBtn.Add_Click({
         $p = Get-SavePaths
@@ -11205,12 +11892,13 @@ $ui.Card6ApplyBtn.Add_Click({
             $null = Apply-Card6ProfileToEntries $en
             'Opt-in 6 GB VRAM profile applied (Series S, RT off, frame gen off, Texture Detail -1, stream budget 2500 MB, Performance scale).'
         }
+        if (-not $script:SettingsSaved) { Set-Status $ui.SetStatus.Text; return }
         $script:ModeChangedInSession = $true
         Select-Mode '7' -FromUser
         Save-Mode
         $script:RenderScaleChangedInSession = $true
         Select-RenderScale 'medium'
-        $null = Set-SavedRenderScale $script:SettingsDir 'medium'
+        Save-RenderScale
         Set-Status '6 GB VRAM profile applied to victory-settings.txt (Mode 7 + Medium 0.58 scale). Refreshing This PC...'
         Start-Readings
     })
@@ -11323,11 +12011,11 @@ $ui.SetReset.Add_Click({
             $ui.SetStatus.Text = "Reset.$(if ($kept) { " The old choices are kept as $kept." })"
             Start-ShaderStatusRefresh
         }
-        catch { $ui.SetStatus.Text = "Not reset: $($_.Exception.Message)" }
+        catch { $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not reset: ' }
     })
 $ui.StrayMerge.Add_Click({
         try { $n = Merge-StraySettings $script:SettingsDir $script:Stray; Update-SettingsUi; $ui.SetStatus.Text = "Moved $n line(s) into $SettingsName."; Start-ShaderStatusRefresh }
-        catch { $ui.SetStatus.Text = "Not moved: $($_.Exception.Message)" }
+        catch { $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not moved: ' }
     })
 $ui.F1RetryBtn.Add_Click({ Start-F1SchemaLoad })
 $ui.F1SearchBox.Add_TextChanged({ Update-F1SearchFilter })
@@ -11343,8 +12031,9 @@ $ui.ModsLoadToggle.Add_Click({
             Set-ModsActionMessage $msg $(if ($wantOn) { 'ok' } else { 'warn' })
             Set-Status $msg
         } catch {
-            Set-ModsActionMessage "Could not save Load mods switch: $($_.Exception.Message)" 'bad'
-            Set-Status "Could not save Load mods switch: $($_.Exception.Message)"
+            $why = Get-SaveFailureText $_ 'Could not save Load mods switch: '
+            Set-ModsActionMessage $why 'bad'
+            Set-Status $why
         }
         Update-ModsUi
     })
@@ -11406,6 +12095,64 @@ $ui.RepCopy.Add_Click({
         }
         $ui.RepStatus.Text = 'The clipboard was busy: try Copy again.'
     })
+
+# The controller (its parts are above Test-PadParts). The timer runs only while this window is in front.
+$script:Pad = @{ Api = $null; Slot = -1; Starting = $false; Asked = $false; State = @{ Held = -1; Repeat = ''; At = [datetime]::MinValue } }
+$PadTimer = New-Object Windows.Threading.DispatcherTimer
+$PadTimer.Interval = [TimeSpan]::FromSeconds(3)
+$PadNav = 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp'
+
+function Invoke-PadAction([string]$Press) {
+    $asked = $ui.PrebuildOverlay.Visibility -eq 'Visible'
+    if (Invoke-PadPress $Press $(if ($asked) { $ui.PrebuildOverlay } else { $ui.RootBorder })) { return }
+    if ($asked) {
+        # As the Esc key: not while shaders are being built.
+        if ($Press -eq 'Back' -and $ui.PrebuildProgressPanel.Visibility -ne 'Visible') { Hide-PrebuildOverlay; [void]$ui.PlayBtn.Focus() }
+        return
+    }
+    $open = @($PadNav | Where-Object { $ui[$_].Visibility -eq 'Visible' -and $ui[$_].IsEnabled })
+    if (-not $open.Count) { return }
+    $at = [Math]::Max(0, [Array]::IndexOf($open, [string]@($open | Where-Object { $ui[$_].IsChecked })[0]))
+    switch -Wildcard ($Press) {
+        'Back' { [void]$ui[$open[$at]].Focus() }
+        'Prev' { $at = ($at + $open.Count - 1) % $open.Count; $ui[$open[$at]].IsChecked = $true; [void]$ui[$open[$at]].Focus() }
+        'Next' { $at = ($at + 1) % $open.Count; $ui[$open[$at]].IsChecked = $true; [void]$ui[$open[$at]].Focus() }
+        'Scroll*' {
+            $page = $ui[$open[$at] -replace '^Nav', 'Page']
+            if ($page -eq $ui.PagePlay) { $page = $ui.PlayScroll }
+            if ($page -is [Windows.Controls.ScrollViewer]) { $page.ScrollToVerticalOffset($page.VerticalOffset + $(if ($Press -eq 'ScrollUp') { -40 } else { 40 })) }
+        }
+    }
+}
+
+$PadTimer.Add_Tick({
+        $p = $script:Pad
+        if ($p.Slot -ge 0) {
+            $held = $p.Api::Held($p.Slot)
+            if ($held -ge 0) { foreach ($press in @(Read-PadPresses $p.State $held (Get-Date))) { Invoke-PadAction $press }; return }
+            $p.Slot = -1; $PadTimer.Interval = [TimeSpan]::FromSeconds(3)
+            return
+        }
+        $next = Step-PadSearch $p (Test-PadListed) {
+            Start-Background {
+                param([string]$Code)
+                if (-not ('XiaohuPad' -as [type])) { Add-Type -TypeDefinition $Code }
+                $type = 'XiaohuPad' -as [type]
+                @{ Api = $type; Slot = $type::Find() }
+            } @($PadCode) {
+                param($found, $err)
+                # Without the compiler (a PC with rules of its own) it stays at this one try.
+                if ($err -or -not $found -or -not $found.Api) { return }
+                $script:Pad.Api = $found.Api; $script:Pad.Slot = $found.Slot; $script:Pad.State.Held = -1; $script:Pad.Starting = $false
+                if ($found.Slot -ge 0) { $PadTimer.Interval = [TimeSpan]::FromMilliseconds(40) }
+            }
+        }
+        $PadTimer.Interval = [TimeSpan]::FromMilliseconds(1000 * $next)
+    })
+if ((Test-LauncherPad) -and -not $SelfTest -and -not $Snapshot) {
+    $window.Add_Activated({ $script:Pad.State.Held = -1; $PadTimer.Start() })
+    $window.Add_Deactivated({ $PadTimer.Stop() })
+}
 
 $window.Add_PreviewKeyDown({
         param($s, $e)
@@ -11487,7 +12234,7 @@ function Invoke-SelfTest {
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
-        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'D3d12Actions', 'D3d12Get',
+        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
@@ -11502,6 +12249,18 @@ function Invoke-SelfTest {
     & $check ($window.Title -eq $script:LauncherTitle -and $ui.HeaderBrandText.Text -eq $script:XiaohuBrand -and (Test-Path -LiteralPath (Join-Path $repo 'Xiaohu-Launcher.cmd'))) "$($script:LauncherTitle) branding and Xiaohu-Launcher.cmd present"
     $hardcodedScripts = @(Find-HardcodedScriptVersions $repo)
     & $check ($hardcodedScripts.Count -eq 0) "no hard-coded v3.<digit> version strings in scripts or root .cmd files$(if ($hardcodedScripts.Count) { ": $($hardcodedScripts -join '; ')" })"
+    # The controller's page buttons, once round from Play, and B in a question.
+    $wasNav = @($PadNav | Where-Object { $ui[$_].IsChecked })[0]
+    $ui.NavPlay.IsChecked = $true
+    $round = @(foreach ($press in @('Next') * $PadNav.Count) { Invoke-PadAction $press; @($PadNav | Where-Object { $ui[$_].IsChecked })[0] })
+    Invoke-PadAction 'Prev'
+    & $check ((($round -join ',') -eq ((@($PadNav[1..($PadNav.Count - 1)]) + 'NavPlay') -join ',')) -and $ui.NavHelp.IsChecked -and $ui.PageHelp.Visibility -eq 'Visible') "controller: LB and RB go through the pages ($($round -join ','))"
+    $ui.PrebuildOverlay.Visibility = 'Visible'
+    Invoke-PadAction 'Next'
+    $stays = $ui.NavHelp.IsChecked -and $ui.PrebuildOverlay.Visibility -eq 'Visible'
+    Invoke-PadAction 'Back'
+    & $check ($stays -and $ui.PrebuildOverlay.Visibility -eq 'Collapsed') 'controller: over a question only B counts, and closes it'
+    $ui[$wasNav].IsChecked = $true
     $ascii = [IO.File]::ReadAllBytes($PSCommandPath) | Where-Object { $_ -gt 127 } | Select-Object -First 1
     & $check ($null -eq $ascii) 'this file is ASCII only'
 
@@ -11521,7 +12280,7 @@ function Invoke-SelfTest {
         & $check ($c3.ScaleValue -eq '0.58' -and $c3.Env['GTA6_RENDER_SCALE'] -eq '0.58' -and $c3High.ScaleValue -eq '0.75' -and $c3High.Env['GTA6_RENDER_SCALE'] -eq '0.75') 'Get-PlayCommand hands GTA6_RENDER_SCALE=0.58 for Medium and 0.75 for High'
         & $check ((-not $c3.Env.ContainsKey('XIAOHU_FLIP_COVER')) -and $c3FcOff.Env['XIAOHU_FLIP_COVER'] -eq '0') 'Get-PlayCommand leaves XIAOHU_FLIP_COVER unset when ticked and passes 0 when unticked'
         & $check ($cp3.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 3`"") "Preload Shaders (mode 3) runs: cmd $($cp3.Arguments)"
-        & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
+        & $check ($cp16.Arguments -ceq "/c `"`"$(Join-Path $repo 'PLAY_FRAMEGEN.cmd')`" preload 16`"") "Preload Shaders (16 GB) runs: cmd $($cp16.Arguments)"
 
         # Shader cache status states & preloaded-keys.txt multi-key dedup on a TEMP cache folder.
         . (Join-Path $scripts 'launch-checks.ps1')
@@ -11754,6 +12513,33 @@ function Invoke-SelfTest {
         & $check (-not (Test-GameDir $fake)) 'an empty folder is not a game folder'
         foreach ($f in 'game_scarlett_master.exe', 'shaders.rpf') { [IO.File]::WriteAllText((Join-Path $fake $f), '') }
         $saved = Save-GameDir $tmp $fake
+        # "Prepare shaders now" with a program that ends at once: its reason comes back, in its own letters.
+        $peEnv = @{ VICTORY_EXE = $env:VICTORY_EXE; VICTORY_HOME = $env:VICTORY_HOME; XIAOHU_STABLE_PATH = $env:XIAOHU_STABLE_PATH }
+        $peWas = @($script:Readings, $script:ShaderStatus)
+        $peWord = -join [char[]](0x418, 0x433, 0x440, 0x430)
+        try {
+            $env:VICTORY_EXE = Join-Path $tmp 'ends.cmd'; $env:VICTORY_HOME = Join-Path $tmp 'home'; $env:XIAOHU_STABLE_PATH = '0'
+            [IO.File]::WriteAllText((Join-Path $tmp 'ends.txt'), "Error: opening the game archive`r`n`r`nCaused by:`r`n    reading $peWord\shaders.rpf`r`n", (New-Object Text.UTF8Encoding($false)))
+            [IO.File]::WriteAllText($env:VICTORY_EXE, "@type `"%~dp0ends.txt`" 1>&2`r`n@exit /b 1`r`n")
+            $script:ShaderStatus = @{ CacheDir = (Join-Path $tmp 'cache') }
+            $peGot = @(foreach ($avx in 'yes', 'no') {
+                    $script:Readings = @{ GameDir = $fake; Avx2 = $avx; GpuName = '' }
+                    Start-PrepareShadersOverlay
+                    $peUntil = (Get-Date).AddSeconds(20)
+                    while ($script:PbProc -and (Get-Date) -lt $peUntil) {
+                        $peFrame = New-Object Windows.Threading.DispatcherFrame
+                        $peStop = New-Object Windows.Threading.DispatcherTimer; $peStop.Interval = [TimeSpan]::FromMilliseconds(100)
+                        $peStop.Add_Tick({ $peStop.Stop(); $peFrame.Continue = $false }); $peStop.Start()
+                        [Windows.Threading.Dispatcher]::PushFrame($peFrame)
+                    }
+                    $ui.StatusText.Text
+                })
+            $peLog = @(Get-ChildItem -LiteralPath (Join-Path $env:VICTORY_HOME 'logs') -File -ErrorAction SilentlyContinue | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join ''
+        } finally {
+            foreach ($n in $peEnv.Keys) { [Environment]::SetEnvironmentVariable($n, $peEnv[$n]) }
+            $script:Readings = $peWas[0]; $script:ShaderStatus = $peWas[1]
+        }
+        & $check ($peGot[0] -like "*opening the game archive: reading $peWord\shaders.rpf" -and $peGot[1] -ceq (Get-StartText 'no_avx2') -and $peLog -like '*opening the game archive*' -and $ui.PrebuildOverlay.Visibility -eq 'Collapsed') "a shader preparation that fails says why in the window and in its log (got '$($peGot -join "' / '")')"
         $gd = [IO.File]::ReadAllBytes((Join-Path $tmp 'game_dir.txt'))
         & $check ($saved -eq $fake -and [Text.Encoding]::UTF8.GetString($gd) -ceq $fake -and $gd[0] -ne 0xEF) 'Browse saves game_dir.txt as play-gta6-framegen.ps1 does (the path, UTF-8, no BOM)'
         # (Gone before the real readings: the drive search would find it, as PowerShell 7 has a Temp: drive.)
@@ -12227,7 +13013,7 @@ if ($SelfTest) { Invoke-SelfTest }
 
 $ErrorActionPreference = 'Continue'
 # Something unexpected in a button: said in the status bar, the window stays.
-$window.Dispatcher.Add_UnhandledException({ param($s, $e) $e.Handled = $true; Set-Status "Something went wrong: $($e.Exception.Message)" })
+$window.Dispatcher.Add_UnhandledException({ param($s, $e) $e.Handled = $true; Set-Status (Get-SaveFailureText $e 'Something went wrong: ') })
 $window.Add_ContentRendered({ Update-Layout; [void]$ui.PlayBtn.Focus() })
 if ($CloseAfter -gt 0) {
     $window.WindowStartupLocation = 'Manual'; $window.Left = -30000; $window.Top = -30000

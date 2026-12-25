@@ -220,11 +220,11 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
 }
 
 /// What the title records on this thread now, when lists take timestamps
-/// (none otherwise): for a call translated later on another thread
-/// (`XIAOHU_THIN_LISTS`).
+/// or their draws are counted (`crate::vis_audit`; none otherwise): for a
+/// call translated later on another thread (`XIAOHU_THIN_LISTS`).
 #[inline]
 pub(crate) fn recording_scope() -> Option<&'static str> {
-    if on() { SCOPE.get() } else { None }
+    if on() || crate::vis_audit::configured() { SCOPE.get() } else { None }
 }
 
 /// The timestamps of a list and where they are read.
@@ -1458,6 +1458,13 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        if full() && crate::vis_audit::configured() {
+            for (&phase, programs) in &phase_programs {
+                for (&program, sum) in programs {
+                    crate::vis_audit::card_time(phase, program, ms(sum.ticks) / frames);
+                }
+            }
+        }
         if full() && !phase_programs.is_empty() {
             collect_phase_program_reports(&phase_sums, phase_programs, tag, hz, frames, &mut phase_program_reports);
         }

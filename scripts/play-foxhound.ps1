@@ -342,6 +342,37 @@ function Set-IntelXessDefault([hashtable]$Settings, [bool]$IntelXess, [string]$D
     }
     $Settings['XIAOHU_UPSCALER'] = 'xess'
 }
+# The last word on the upscaler. As Series S the game shows a black screen where victory.exe leaves its upscaler alone: it
+# does so for XIAOHU_UPSCALER=off, and for VICTORY_MENU_DLSS=off with neither VICTORY_DLSS=1 nor VICTORY_PC_FSR=1 beside it.
+# That is what a saved "Upscaler: Off" comes to on AMD, Intel and GTX 16 cards (it empties VICTORY_PC_FSR), what a line
+# XIAOHU_UPSCALER=off in victory-settings.txt comes to (the game reads that file too), and what an RTX card without NVIDIA's
+# files starts with. $Instead upscales there then: fsr, or xess on an Intel card that has its file. A card without DLSS
+# ($NoDlss) that is told to use it by name gets $Instead as well: victory.exe would take the game's own upscaler, and frame
+# generation needs another. What -More or this window's environment names holds for this start as it is.
+function Set-UpscalerFloor([hashtable]$Settings, [hashtable]$More, [bool]$SeriesS, [bool]$NoDlss, [string]$Instead = 'fsr', [string]$EnvUpscaler = '') {
+    if ($EnvUpscaler.Trim() -or ($More -and "$($More['XIAOHU_UPSCALER'])".Trim())) { return }
+    $up = "$($Settings['XIAOHU_UPSCALER'])".Trim()
+    if ($NoDlss -and $up -in 'dlss', '1') { $Settings['XIAOHU_UPSCALER'] = $Instead; return }
+    if (-not $SeriesS -or ($up -and $up -notin 'off', '0')) { return }
+    if ("$($Settings['VICTORY_PC_FSR'])".Trim() -eq '1' -or "$($Settings['VICTORY_DLSS'])".Trim() -eq '1') { return }
+    $Settings['XIAOHU_UPSCALER'] = $Instead
+}
+# Frame generation as the player chose it, not as the mode has it: 0 off, 2 to 6, $null where nobody chose. $Named: named in
+# the environment (Read-NamedFrameGen). Then the lines of victory-settings.txt or -More, in the order victory.exe takes them
+# (config.rs): a number under VICTORY_FRAMEGEN wins over the row of the F1 menu, a plain on or off does not. $IgnoreRow: a
+# 16 GB start, which leaves that row out.
+function Get-ChosenFrameGen($Named, $Menu, [hashtable]$More, [bool]$IgnoreRow) {
+    if ($null -ne $Named) { return $Named }
+    $said = { param($name) foreach ($from in @($Menu, $More)) { if ($from) { $v = "$($from[$name])".Trim(); if ($v) { return $v } } } }
+    $plain = "$(& $said 'VICTORY_FRAMEGEN')"
+    $order = @("$(& $said 'XIAOHU_FRAME_GENERATION')", "$(& $said 'VICTORY_FRAMEGEN_X')", $(if ($plain -match '^[2-6]x?$') { $plain }),
+        $(if (-not $IgnoreRow) { "$(& $said 'VICTORY_MENU_FRAMEGEN')" }), $plain, "$(& $said 'VICTORY_FRAME_GENERATION')")
+    foreach ($v in $order) {
+        $rate = (Read-NamedFrameGen "$v" '').Rate
+        if ($null -ne $rate) { return $rate }
+    }
+    return $null
+}
 # What a player who chose XeSS is told when its file is not there; '' when it is, or when another upscaler is chosen.
 # $Folders: where victory.exe looks too, each itself and its xess and bin folders. $Instead: what upscales then.
 function Get-XessMissingNote([hashtable]$Settings, [string]$EnvUpscaler, [string[]]$Folders, [string]$Instead) {
@@ -902,6 +933,7 @@ $realMB = if ($simVramMB -gt 0) { [int64]0 } elseif ($selectedCard) { [int64]$se
 $vramUnder8500 = -not $NoCard8GB -and $cardMB -gt 0 -and $cardMB -lt $vram8gbBelowMB
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
 $intelCard = if ($checks -and (Get-Command Test-IntelCard -ErrorAction SilentlyContinue)) { Test-IntelCard $gpuName } else { [bool]($gpuName -and ($gpuName -match '\bIntel\b')) }
+$gtx16Fsr = $checks -and (Test-Gtx16Fsr $gpuName $menu $More)
 $xessDir = if ($env:XIAOHU_XESS_PATH) { $env:XIAOHU_XESS_PATH } elseif ($env:VICTORY_XESS_PATH) { $env:VICTORY_XESS_PATH } else { Join-Path $repo 'xess' }
 $hasIntelXess = $intelCard -and (Test-Path -LiteralPath (Join-Path $xessDir 'libxess.dll') -PathType Leaf)
 $amdCard = $checks -and (Test-AmdCard $gpuName)
@@ -917,9 +949,11 @@ $fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
 # and falls back to native AMD FSR 3 on stock RTX 20/30. On AMD RDNA 2/3/3.5/4 cards, `auto` and `fsr` upgrade
 # to AMD PC FidelityFX FSR 4/3.1 (`fsr4`). On Intel cards, DLSS/DLSS-G/VFG are unavailable: `auto`/`dlss`/`vfg`
 # route to PC FidelityFX FSR 3.1 upscaling and analytical FSR 3 frame generation (2X max), or MVFG if selected.
+# A GTX 16 has no DLSS either: the same FSR 3, or MVFG if selected.
 # NVIDIA VFG only ships Ada/Blackwell models, so `auto` never hijacks RTX 20/30 to VFG; explicit `-FgType vfg` / F1 stays available on NVIDIA.
 $effectiveFgType = if ($amdFsr4 -and $FgType -in 'auto', 'fsr') { 'fsr4' }
     elseif ($intelCard -and $FgType -in 'auto', 'dlss', 'fsr4', 'vfg') { 'fsr' }
+    elseif ($gtx16Fsr -and $FgType -in 'auto', 'dlss', 'fsr4') { 'fsr' }
     else { $FgType }
 $isMvfg = $effectiveFgType -in 'mvfg', 'vfg'
 if ($amdFsr4 -and $FgType -eq 'fsr') {
@@ -928,7 +962,28 @@ if ($amdFsr4 -and $FgType -eq 'fsr') {
 if ($intelCard -and $FgType -in 'dlss', 'vfg') {
     Write-Host 'Intel card: DLSS / NVIDIA VFG are unavailable; AMD FSR 3 (2X max) is used.'
 }
-$pcFsr = ($effectiveFgType -eq 'fsr4') -or ($intelCard -and -not $isMvfg)
+$pcFsr = ($effectiveFgType -eq 'fsr4') -or (($intelCard -or $gtx16Fsr) -and -not $isMvfg)
+if ($gtx16Fsr -and $pcFsr) {
+    Write-Host "$gpuName has no DLSS: AMD FSR 3.1 upscales (XIAOHU_GTX16_FSR=0: as until version 3.5.2)."
+    # Nobody has measured frame generation on these cards: the player's own choice turns it on, the mode alone does not.
+    $fgChosen = Get-ChosenFrameGen $fgNamed.Rate $menu $More $ignoreSavedFgForRam16
+    $fgOfMode = [bool]$FrameGen
+    $FrameGen = $null -ne $fgChosen -and $fgChosen -ge 2
+    if ($FrameGen) { $timesWanted = $fgChosen }
+    $fgAsked = $FrameGen -or ($FrameGenReady -and -not $NoFrameGenReady)
+    if ($fgOfMode -and $null -eq $fgChosen) {
+        Write-Host 'Frame generation stays off until you choose it (Frame Generation 2x, in the F1 menu or the launcher): AMD FSR 3 then makes it.'
+    }
+    if (-not $SeriesS) {
+        Write-Host 'Series X modes 1, 2, 4 and 6 need DLSS. Switching this run to Series S.'
+        $SeriesS = $true
+        if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES']) { $Res = '1080' }
+    }
+    if ($reportDetails) { $launchReasons += "Card without DLSS: Series S with AMD FSR 3.1 upscaling, frame generation $(if ($FrameGen) { 'by AMD FSR 3' } else { 'off' })." }
+}
+# The upscaler saved as off: FSR upscales all the same (Series S has no picture without it), from this size. A GTX 16 keeps
+# the half size it always had there.
+$fsrWhenOff = if ($gtx16Fsr) { 'performance' } else { 'quality' }
 if (($pcFsr -or ($intelCard -and $effectiveFgType -eq 'fsr')) -and $FrameGen -and $timesWanted -gt 2) {
     $timesWanted = 2
     Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
@@ -992,7 +1047,7 @@ if ($pcFsr) {
     }
     if (Test-Path -LiteralPath $fx) { $fx = (Resolve-Path -LiteralPath $fx).ProviderPath }
     $settings.VICTORY_PC_FSR = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fx
-    $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { 'quality' } else { $Dlss }
+    $settings.VICTORY_DLSS_MODE = if ($Dlss -eq 'off') { $fsrWhenOff } else { $Dlss }
     if ($intelCard) {
         if (-not $hasIntelXess -and -not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER) {
             $settings.XIAOHU_UPSCALER = 'fsr'
@@ -1130,7 +1185,7 @@ if ($checks) {
     $gameDir = try { Split-Path -Parent (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath } catch { '' }
     $cacheNamed = Get-NamedLine 'CACHE_DIR' $menu $More
     try {
-        $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo)
+        $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo $menu)
         if (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue) {
             $gpuDrv = if ($selectedCard) { [string]$selectedCard.DriverVersion } else { '' }
             $readings.DriverAdvice = Get-NvidiaDriverAdvice $readings.WindowsBuild $gpuName $gpuDrv
@@ -1146,7 +1201,7 @@ if ($checks) {
 $libDir = $null
 try {
     if ($checks) {
-        $cacheDir = Get-CacheDir $cacheNamed $repo
+        $cacheDir = Get-CacheDir $cacheNamed $repo $menu
         if ($cacheDir) { $libDir = Get-PipelinesDir $cacheDir $menu $More }
     }
 } catch { }
@@ -1190,8 +1245,18 @@ Set-HwRtDefaults $settings $menu $More
 # - VICTORY_MNK=1: wire VICTORY_MNK_BINDINGS & XIAOHU_CONTROLS_INI to bindings.ini (seeded if absent)
 # - VICTORY_MNK=foxhound | mapper: use FoxHound controls.txt backend; NEVER leak bindings.ini
 # - VICTORY_MNK=0 | off: off / controller-only; NEVER leak bindings.ini (unset = 1 since 3.1.12)
-$mnkHome = if ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-$mnkFile = Join-Path $mnkHome 'bindings.ini'
+# The program's folder: with the key bindings here, and below with the game's data and caches.
+$localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
+if ($checks -and (Get-Command Get-FolderTrouble -ErrorAction SilentlyContinue)) {
+    $trouble = Get-FolderTrouble $settings $repo
+    if ($trouble) { Write-Host $trouble; exit 1 }
+    $note = (Resolve-AppHome $settings $repo).Note
+    if ($note -and -not (Get-NamedLine 'DATA_DIR' $settings)) { Write-Host $note }
+}
+$victoryHome = if ($checks -and (Get-Command Resolve-AppHome -ErrorAction SilentlyContinue)) { (Resolve-AppHome $settings $repo).Path }
+    elseif ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($localAppData) { Join-Path $localAppData 'victory' } else { '' }
+$mnkFile = Join-Path $victoryHome 'bindings.ini'
+$mnkAt = if ($checks -and (Get-Command ConvertTo-LongPath -ErrorAction SilentlyContinue)) { ConvertTo-LongPath $mnkFile 30 } else { $mnkFile }
 $mnkMode = if ($null -ne $settings['VICTORY_MNK']) {
     "$($settings['VICTORY_MNK'])".Trim().ToLowerInvariant()
 } elseif ($env:VICTORY_MNK) {
@@ -1212,12 +1277,12 @@ $mnkPreset = if ($null -ne $settings['XIAOHU_MNK_PRESET'] -and "$($settings['XIA
 }
 if ($mnkMode -eq '1') {
     if (-not $settings['VICTORY_MNK_BINDINGS']) {
-        if (-not (Test-Path -LiteralPath $mnkFile -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $mnkAt -PathType Leaf)) {
             try {
-                New-Item -ItemType Directory -Force $mnkHome | Out-Null
+                $null = [IO.Directory]::CreateDirectory($mnkAt.Substring(0, $mnkAt.LastIndexOf('\')))
                 $repoBindings = Join-Path $repo 'bindings.ini'
                 if (Test-Path -LiteralPath $repoBindings -PathType Leaf) {
-                    Copy-Item -LiteralPath $repoBindings -Destination $mnkFile -Force
+                    Copy-Item -LiteralPath $repoBindings -Destination $mnkAt -Force
                 } else {
                     $defaultBindings = @(
                         '# Edit while the game is closed, or save for your next launch.',
@@ -1246,19 +1311,19 @@ if ($mnkMode -eq '1') {
                         'DpadLeft = Left',
                         'DpadRight = Right'
                     ) -join "`r`n"
-                    $mnkTmp = "$mnkFile.$PID.tmp"
+                    $mnkTmp = "$mnkAt.$PID.tmp"
                     try {
                         $mnkBytes = (New-Object Text.UTF8Encoding($false)).GetBytes($defaultBindings + "`r`n")
                         $mnkFs = New-Object IO.FileStream($mnkTmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
                         try { $mnkFs.Write($mnkBytes, 0, $mnkBytes.Length); $mnkFs.Flush($true) } finally { $mnkFs.Dispose() }
-                        [IO.File]::Move($mnkTmp, $mnkFile)
+                        [IO.File]::Move($mnkTmp, $mnkAt)
                     } finally {
                         if (Test-Path -LiteralPath $mnkTmp -PathType Leaf) { Remove-Item -LiteralPath $mnkTmp -Force -ErrorAction SilentlyContinue }
                     }
                 }
             } catch { }
         }
-        if (Test-Path -LiteralPath $mnkFile -PathType Leaf) {
+        if (Test-Path -LiteralPath $mnkAt -PathType Leaf) {
             if ($mnkPreset) {
                 Write-Host "mouse/keyboard on (preset=$mnkPreset): keys and sensitivity in $mnkFile"
             } else {
@@ -1280,7 +1345,7 @@ if ($mnkMode -eq '1') {
     } elseif ($env:VICTORY_CONTROLS_FILE) {
         $env:VICTORY_CONTROLS_FILE
     } else {
-        Join-Path $mnkHome 'controls.txt'
+        Join-Path $victoryHome 'controls.txt'
     }
     if ($mnkMode -eq 'mapper') {
         Write-Host "mouse/keyboard (mapper -> FoxHound): live controls in $controlsFile"
@@ -1302,8 +1367,7 @@ if ($effectiveFgType -in 'dlss', 'fsr' -and -not ($More -and $More.ContainsKey('
 # MFG Unlocker external DLL (opt-in, RTX 20/30 only): RTX 40/50 use the built-in unlocker without downloading an external DLL.
 $isAdaOrBlackwell = $gpuName -match '(?i)RTX\s*[45]0\d\d|\bAda\b|\bBlackwell\b|\bL40'
 if (($settings.VICTORY_MFG_UNLOCKER -eq '1' -or $settings.XIAOHU_MFG_UNLOCKER -eq '1') -and $settings.VICTORY_DLSS -eq '1' -and -not $settings.VICTORY_MFG_UNLOCKER_DLL -and -not $isAdaOrBlackwell) {
-    $mfgHome = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }
-    $mfgDir = Join-Path $mfgHome 'mfg-unlocker'
+    $mfgDir = Join-Path $victoryHome 'mfg-unlocker'
     $mfgDll = Join-Path $mfgDir 'MFGUnlocker.dll'
     if (-not (Test-Path -LiteralPath $mfgDll -PathType Leaf)) {
         $mfgScript = Join-Path $PSScriptRoot 'get-mfg-unlocker.ps1'
@@ -1336,6 +1400,7 @@ if ($pcFsr) {
     if (-not ($More -and $More.ContainsKey('VICTORY_VFG_X'))) {
         $settings.Remove('VICTORY_VFG_X')
     }
+    if ($gtx16Fsr) { $settings.Remove('VICTORY_NATIVE_1440P') }
 }
 if ($isMvfg -and $settings.VICTORY_DLSS -ne '1') {
     if (-not $SeriesS) { Write-Host 'MVFG without DLSS uses the Series S profile with FSR upscaling.' }
@@ -1350,7 +1415,7 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (VICTORY_MENU_ARGS below, once the game's path is whole).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
-$settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } elseif ($settings.VICTORY_PC_FSR -eq '1') { if ($Dlss -eq 'off') { 'quality' } else { $Dlss } } else { 'off' }
+$settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } elseif ($settings.VICTORY_PC_FSR -eq '1') { if ($Dlss -eq 'off') { $fsrWhenOff } else { $Dlss } } elseif ($gtx16Fsr) { $dlssAsked } else { 'off' }
 $settings.VICTORY_MENU_FRAMEGEN = if ($isMvfg) {
     if ($FrameGen) { [string]$timesWanted } else { '0' }
 } elseif ($settings.VICTORY_FRAMEGEN -eq '1' -or $settings.VICTORY_FSR_FRAMEGEN -in '1', '4') {
@@ -1399,6 +1464,24 @@ if (-not $victory -or -not (Test-Path -LiteralPath $victory -PathType Leaf)) {
 if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; exit 1 }
 $noRuntime = if ($checks -and (Get-Command Get-MissingRuntimeLine -ErrorAction SilentlyContinue)) { Get-MissingRuntimeLine (Split-Path -Parent $victory) } else { '' }
 if ($noRuntime) { Write-Host $noRuntime; exit 1 }
+$oldRuntime = if ($checks -and -not $noDlss -and (Get-Command Get-OldRuntimeLine -ErrorAction SilentlyContinue)) { Get-OldRuntimeLine (Split-Path -Parent $victory) } else { '' }
+if ($oldRuntime) { Write-Host $oldRuntime }
+# A program of the game that was cut off while it was copied: said here, not by a parser's words. A shader build does not
+# read that file and goes on.
+if (-not $PreloadOnly -and $checks -and [IO.Path]::GetFileName($Exe) -ieq 'game_scarlett_master.exe' -and (Get-Command Get-GameFileNote -ErrorAction SilentlyContinue)) {
+    $gameNote = Get-GameFileNote ([IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $Exe).ProviderPath))
+    if ($gameNote.Stop) { Write-Host $gameNote.Text; exit 1 }
+}
+# After victory.exe ended with a code that has a plain reason: what to do about it.
+function Write-ExitCodeAdvice([int]$Code) {
+    if (-not $checks -or -not (Get-Command Get-ExitCodeAdvice -ErrorAction SilentlyContinue)) { return }
+    # Its words from the start of this run's log, for the two codes they matter to. Our own lines begin with #.
+    $words = @(if ($Code -in 78, -1073741795 -and $log) {
+            Get-Content -LiteralPath $log -TotalCount 2000 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { $_ -replace '^# preload: ', '' } | Where-Object { $_ -notmatch '^#' }
+        })
+    $advice = Get-ExitCodeAdvice $Code (Split-Path -Parent $victory) $words
+    if ($advice) { Write-Host $advice }
+}
 # VICTORY_PRELOAD_AUTO=1: whether the shaders need rebuilding before this start, read from the stamps beside the
 # library alone (no card open here).
 function Get-ShaderPreloadNeed([string]$LibDir, [string]$Victory) {
@@ -1492,8 +1575,6 @@ $given.Exe = $Exe
 $settings.VICTORY_MENU_ARGS = Format-RestartArgs $given $More
 
 # Auto-wire Xiaohu (XIAOHU_*) paths & SDKs while preserving full VICTORY_* and %LOCALAPPDATA%\victory compatibility.
-$localAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [Environment]::GetFolderPath('LocalApplicationData') }
-$victoryHome = if ($settings['VICTORY_HOME']) { $settings['VICTORY_HOME'] } elseif ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($localAppData) { Join-Path $localAppData 'victory' } else { '' }
 if (-not $settings['XIAOHU_GAME_DIR'] -and -not $env:XIAOHU_GAME_DIR) { $settings['XIAOHU_GAME_DIR'] = $exeParentDir }
 if (-not $settings['XIAOHU_DATA_DIR'] -and -not $env:XIAOHU_DATA_DIR) {
     if ($settings['VICTORY_DATA_DIR']) { $settings['XIAOHU_DATA_DIR'] = $settings['VICTORY_DATA_DIR'] }
@@ -1541,6 +1622,7 @@ if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER -and $Dlss 
         $settings['XIAOHU_UPSCALER'] = 'off'
     }
 }
+Set-UpscalerFloor $settings $More ([bool]$SeriesS) ([bool]$noDlss) $(if ($hasIntelXess) { 'xess' } else { 'fsr' }) "$env:XIAOHU_UPSCALER"
 if ($settings['VICTORY_MFG_UNLOCKER'] -eq '1' -and -not $settings['XIAOHU_MFG_UNLOCKER'] -and -not $env:XIAOHU_MFG_UNLOCKER) {
     $settings['XIAOHU_MFG_UNLOCKER'] = '1'
 }
@@ -1589,6 +1671,12 @@ if ($ignoreSavedFgForRam16 -and -not $explicitHwRt) {
 }
 if ($settings['VICTORY_HW_RT'] -in '0', '1' -and -not $settings['XIAOHU_HW_RT'] -and -not $env:XIAOHU_HW_RT) {
     $settings['XIAOHU_HW_RT'] = $settings['VICTORY_HW_RT']
+}
+$rtDefaultOff = "$(if ($checks) { Get-NamedLine 'HW_RT_DEFAULT' $settings $null })" -in '0', 'off', 'false', 'no'
+$rtNote = if ($checks -and -not $explicitHwRt -and -not $rtDefaultOff) { Get-RtOnByItselfNote $gpuName $cardMB $card12On } else { '' }
+if ($rtNote) {
+    Write-Host $rtNote
+    if ($reportDetails) { $launchReasons += $rtNote }
 }
 if ($card12On -and ($settings['XIAOHU_HW_RT'] -eq '1' -or $settings['VICTORY_HW_RT'] -eq '1' -or $env:XIAOHU_HW_RT -eq '1' -or $env:VICTORY_HW_RT -eq '1')) {
     Write-Host '12 GB profile note: Series X + Ray Tracing adds ~470 MB of RT acceleration structures and may exceed a 10-10.8 GB Windows VRAM budget. If you see stutter or VRAM warnings, turn Ray Tracing off or switch to Mode 3 (Series S).'
@@ -1800,6 +1888,7 @@ try {
         $how = if ($preloadCode -eq 0) { 'done' } elseif ($preloadCode -eq 130) { 'canceled (partial cache kept)' } else { "ended with code $preloadCode" }
         $said = 'Preload {0} after {1:N1} min.' -f $how, ((Get-Date) - $began).TotalMinutes
         Write-RunLog "# $said"; Write-Host $said
+        Write-ExitCodeAdvice $preloadCode
         Close-RunLog
         exit $preloadCode
     }
@@ -1909,6 +1998,7 @@ try {
                 }
                 if ($preloadCode -ne 0) {
                     Write-Host "Shader build stopped with code $preloadCode."
+                    Write-ExitCodeAdvice $preloadCode
                     Write-RunLog "# preload: failed with code $preloadCode"
                     Close-RunLog
                     exit $preloadCode
@@ -2016,6 +2106,7 @@ if (-not $menuRestarted -and $lastRunDir) {
 }
 if ($code -ne 0 -and -not $menuRestarted) {
     Write-Host ''
+    if ($null -ne $code) { Write-ExitCodeAdvice $code }
     Write-Host "$xiaohuBrand ended with code $code. Bundling the logs for a bug report:"
     try {
         & $victory zip-logs

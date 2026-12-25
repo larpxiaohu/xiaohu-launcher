@@ -202,15 +202,29 @@ fn fallback_without_xess(is_ready: impl Fn(u32) -> bool) -> u32 {
 }
 
 /// Pure upscaler selection policy given what was asked, the GPU vendor ID,
-/// and which backends are ready.
+/// and which backends are ready. The title's own answers where it was asked
+/// for, and where none of ours is there: DLSS or FSR asked for and not there
+/// have the card's default in their place, else XeSS. (With the title's own
+/// the picture is made anew at another size, and frame generation ends.)
 fn resolve_upscaler(asked: u32, vendor_id: u32, is_ready: impl Fn(u32) -> bool) -> u32 {
+    let order = default_order_for(vendor_id);
     match asked {
-        DEFAULT => default_order_for(vendor_id).into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
+        DEFAULT => order.into_iter().find(|&u| is_ready(u)).unwrap_or(OWN),
         XESS if is_ready(XESS) => XESS,
         XESS => fallback_without_xess(is_ready),
+        OWN => OWN,
         u if is_ready(u) => u,
-        _ => OWN,
+        _ => order.into_iter().chain([XESS]).find(|&u| is_ready(u)).unwrap_or(OWN),
     }
+}
+
+/// `XIAOHU_UPSCALER_STAND_IN` (alias `VICTORY_UPSCALER_STAND_IN`, default on):
+/// another upscaler of ours stands in for DLSS or FSR that is not there.
+fn stands_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_UPSCALER_STAND_IN", "VICTORY_UPSCALER_STAND_IN").unwrap_or(true)
+    })
 }
 
 /// The vendor the default upscaler goes by: the one DXGI names, as whether DLSS is asked for at
@@ -231,23 +245,31 @@ fn upscaler_of(taken: u64) -> u32 {
 
 /// The upscaler asked for, as it can answer: on Intel (`0x8086`) the default is
 /// XeSS where ready, else FSR; on all other cards DLSS where ready, else FSR.
-/// If XeSS was explicitly requested but is missing or refused the device, logs
-/// once and falls back cleanly to the upscaler the card would have had. Asked
+/// If one was explicitly requested but is missing (or XeSS refused the device),
+/// logs once and falls back to another of ours ([`resolve_upscaler`]). Asked
 /// before the upscalers were looked for, nothing is said: none is ready then,
 /// and the log called XeSS missing in runs it went on to upscale.
 fn asked_upscaler() -> u32 {
     let asked = ASKED_UPSCALER.load(Relaxed);
-    let chosen = resolve_upscaler(asked, active_vendor_id(), ready);
-    if asked == XESS && chosen != XESS {
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.load(Relaxed)
-            && let Some(why) = crate::xess::why_not()
-            && !SAID.swap(true, Relaxed)
-        {
-            tracing::warn!(
-                "XeSS was chosen but is not there ({why}); in its place upscales: {}",
-                name(chosen)
-            );
+    let chosen = if matches!(asked, DLSS | FSR) && !ready(asked) && !stands_in() {
+        OWN
+    } else {
+        resolve_upscaler(asked, active_vendor_id(), ready)
+    };
+    if matches!(asked, DLSS | FSR | XESS) && chosen != asked {
+        static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+        let said = &SAID[asked as usize - 1];
+        if !said.load(Relaxed) {
+            let why = if asked == XESS { crate::xess::why_not() } else { why_missing(asked).map(str::to_owned) };
+            if let Some(why) = why
+                && !said.swap(true, Relaxed)
+            {
+                tracing::warn!(
+                    "{} was chosen but is not there ({why}); in its place upscales: {}",
+                    name(asked),
+                    name(chosen)
+                );
+            }
         }
     }
     chosen
@@ -617,6 +639,8 @@ pub fn resetting_scope() -> ResetScope {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    crate::turns::cut();
+    crate::guard::note(crate::guard::sign::RESET);
     crate::slotfree::frame_reset();
     LAST_RENDER_OUTPUT_W.store(0, Relaxed);
     crate::discard_zero::on_frame_reset();
@@ -886,8 +910,9 @@ const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_*` constants (`nvsdk_ngx_defs.h`).
 /// Preset M (13, Transformer Gen 2) is the default on RTX 30/40/50 while
 /// Turing RTX 20 GPUs auto-default to CNN Preset E (5); Preset K (11), CNN
-/// Presets E (5) / F (6), J (10), L (12), and Auto/Default (0) are selectable
-/// via `VICTORY_DLSS_PRESET=m|k|e|f|j|l|auto` (or `XIAOHU_DLSS_PRESET`).
+/// Presets E (5) / F (6), J (10), L (12), and NGX's own default (0) are selectable
+/// via `VICTORY_DLSS_PRESET=m|k|e|f|j|l|0` (or `XIAOHU_DLSS_PRESET`); `auto` is the
+/// card's default.
 pub const PRESET_AUTO: u32 = 0;
 pub const PRESET_E: u32 = 5;
 pub const PRESET_F: u32 = 6;
@@ -1614,6 +1639,103 @@ pub(crate) struct Ngx {
     negate_jitter: bool,
 }
 
+/// Whether Windows takes `path` for a file signed by NVIDIA and not changed
+/// since, without a window and without asking the network; `Err`: why not.
+pub(crate) fn verify_nvidia_signed(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_CONTEXT, CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+    };
+    use windows_sys::Win32::Security::WinTrust::*;
+
+    #[repr(C)]
+    struct CryptProviderCert {
+        cb_struct: u32,
+        p_cert: *const CERT_CONTEXT,
+    }
+
+    #[link(name = "wintrust")]
+    unsafe extern "system" {
+        fn WTHelperProvDataFromStateData(h_state_data: *mut c_void) -> *mut c_void;
+        fn WTHelperGetProvSignerFromChain(
+            p_prov_data: *mut c_void,
+            idx_signer: u32,
+            f_counter_signer: i32,
+            idx_counter_signer: u32,
+        ) -> *mut c_void;
+        fn WTHelperGetProvCertFromChain(
+            p_sgnr: *mut c_void,
+            idx_cert: u32,
+        ) -> *const CryptProviderCert;
+    }
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: file.as_ptr(),
+        hFile: std::ptr::null_mut(),
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `info`, `file`, and `data` live through both WinVerifyTrust calls.
+    let code = unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    let signer_check = if code == 0 {
+        // SAFETY: `data.hWVTStateData` is valid between VERIFY and CLOSE.
+        unsafe {
+            let prov = WTHelperProvDataFromStateData(data.hWVTStateData);
+            let signer = if prov.is_null() {
+                std::ptr::null_mut()
+            } else {
+                WTHelperGetProvSignerFromChain(prov, 0, 0, 0)
+            };
+            let cert = if signer.is_null() {
+                std::ptr::null()
+            } else {
+                WTHelperGetProvCertFromChain(signer, 0)
+            };
+            if cert.is_null() || (*cert).p_cert.is_null() {
+                Err("the signature names no signer".to_owned())
+            } else {
+                let mut buf = [0u16; 256];
+                let len = CertGetNameStringW(
+                    (*cert).p_cert,
+                    CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                    0,
+                    std::ptr::null(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                );
+                let name = if len > 1 {
+                    String::from_utf16_lossy(&buf[..(len as usize - 1)])
+                } else {
+                    String::new()
+                };
+                if name == "NVIDIA Corporation" {
+                    Ok(())
+                } else {
+                    Err(format!("signed by {name:?}"))
+                }
+            }
+        }
+    } else {
+        Err(format!("Windows finds no valid signature, {:#x}", code as u32))
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closes the trust state opened above.
+    unsafe { WinVerifyTrust(std::ptr::null_mut(), &mut action, (&raw mut data).cast()) };
+    signer_check
+}
+
 // SAFETY: function pointers into the core, and plain values.
 unsafe impl Send for Ngx {}
 // SAFETY: as above; calls into NGX go under [`LOCK`].
@@ -1820,18 +1942,18 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// Parses an optional DLSS render preset environment value (`auto`/`default`,
-/// letter `A..=O` -> `1..=15`, or numeric `0..=15` where `0` is NGX's default).
-/// Unset or blank returns `Ok(None)`; any unrecognised non-empty value returns
-/// `Err(trimmed)` so the caller can log one warning and fall back to the
-/// card's default preset.
+/// Parses an optional DLSS render preset environment value (letter `A..=O` ->
+/// `1..=15`, or numeric `0..=15` where `0` is NGX's default). Unset, blank and
+/// `auto`/`default`, the menu's word for the card's default, return `Ok(None)`;
+/// any unrecognised non-empty value returns `Err(trimmed)` so the caller can log
+/// one warning and fall back to the card's default preset.
 fn parse_preset_checked(value: Option<&str>) -> Result<Option<u32>, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
         return Ok(None);
     }
     if v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
-        return Ok(Some(PRESET_AUTO));
+        return Ok(None);
     }
     match v.parse::<u32>() {
         Ok(n @ 0..=15) => Ok(Some(n)),
@@ -1843,8 +1965,8 @@ fn parse_preset_checked(value: Option<&str>) -> Result<Option<u32>, &str> {
     }
 }
 
-/// Parses a DLSS render preset string (`auto`/`default`, `e`, `f`, `j`, `k`,
-/// `l`, `m`, any letter `A..=O`, or numeric `0..=15`).
+/// Parses a DLSS render preset string (`e`, `f`, `j`, `k`, `l`, `m`, any letter
+/// `A..=O`, or numeric `0..=15`); `None` for `auto`/`default` and what is no preset.
 fn parse_preset(raw: &str) -> Option<u32> {
     parse_preset_checked(Some(raw)).ok().flatten()
 }
@@ -1983,7 +2105,7 @@ pub fn prepare_ahead() {
         return;
     }
     // Made here, on the thread that would have made it, not on the new one.
-    if crate::host::host().is_none() || !crate::device::is_discrete_nvidia() {
+    if crate::host::host().is_none() || !crate::device::is_discrete_nvidia() || card_without_dlss().is_some() {
         return;
     }
     let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -2019,6 +2141,19 @@ pub fn prepare() -> Result<String, String> {
     }
 }
 
+/// The card's name where it is one of NVIDIA's without tensor cores (GeForce GTX): NGX has
+/// nothing for it, and starting its core only to hear that starts NVIDIA's updater and telemetry
+/// too (1.7 s on the cards measured, which have DLSS). By what DXGI names, as in
+/// [`crate::device::is_discrete_nvidia`]: a player whose DLL names another card has it answer
+/// for NGX. `XIAOHU_NGX_GTX_SKIP=0` asks NGX as before.
+fn card_without_dlss() -> Option<&'static str> {
+    let (vendor, device) = crate::device::told_adapter_ids();
+    let name = crate::device::active_adapter().map(|a| a.name.as_str());
+    (crate::gtx::no_tensor_cores(vendor, device, name)
+        && xiaohu_core::switch::asked_either("XIAOHU_NGX_GTX_SKIP", "VICTORY_NGX_GTX_SKIP").unwrap_or(true))
+    .then(|| name.unwrap_or("GeForce GTX"))
+}
+
 fn prepare_now() -> Result<String, String> {
     let _zone = xiaohu_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
@@ -2036,6 +2171,12 @@ fn prepare_now() -> Result<String, String> {
         return Err(format!(
             "host adapter is not a discrete NVIDIA GPU ({adapter}, vendor {vendor:#06x}); skipping NGX"
         ));
+    }
+    if let Some(card) = card_without_dlss() {
+        let why = format!("{card} has no tensor cores, which DLSS needs; NGX not started (XIAOHU_NGX_GTX_SKIP)");
+        crate::dlss_rr::note_unavailable(&why);
+        tracing::info!("DLSS: {why}");
+        return Err(why);
     }
     let (module, core) = match load_core() {
         Ok(found) => found,
@@ -2075,7 +2216,8 @@ fn prepare_now() -> Result<String, String> {
         )
     };
     // The model folders: explicit env vars + Xiaohu `nvidia-sdk\` + Xiaohu defaults.
-    let model_paths = discover_model_paths();
+    let mut model_paths = discover_model_paths();
+    crate::dlss_nr::before_ngx(&mut model_paths);
     let model_summary = if model_paths.is_empty() {
         None
     } else {
@@ -2149,6 +2291,7 @@ fn prepare_now() -> Result<String, String> {
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
     let rr_note = crate::dlss_rr::probe_ngx(map, &model_paths);
+    crate::dlss_nr::after_ngx(map);
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -3865,6 +4008,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let reset = read::<u8>(desc, 0x198) != 0 || force_reset;
     if reset {
         crate::turns::cut();
+        crate::guard::note(crate::guard::sign::RESET);
     }
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && is_dlss {
@@ -4225,6 +4369,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let color = sanitized_color.as_ref().map_or(color_res.as_raw(), Interface::as_raw);
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        let hdr = ctx.flags & FFX_HDR != 0;
+        // (`XIAOHU_SHARPEN_DIRECT`: the sharpening pass's texture in place of the title's output.)
+        let direct = crate::sharpen::prepare(list, out, upscale, hdr);
+        let written = direct.as_ref().map_or(out, crate::sharpen::Direct::target);
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         let exposure_raw = effective_exposure(feature.auto_exposure, exposure);
         let fast = fast_record();
@@ -4258,7 +4406,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if fast {
                 let now_eval = LastEvalParams::from_frame(
                     color as usize,
-                    out as usize,
+                    written as usize,
                     depth as usize,
                     vectors as usize,
                     exposure_raw as usize,
@@ -4276,7 +4424,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"Color", color);
                 }
                 if prev.is_none_or(|p| p.out != now_eval.out) {
-                    map.set_resource(c"Output", out);
+                    map.set_resource(c"Output", written);
                 }
                 if prev.is_none_or(|p| p.depth != now_eval.depth) {
                     map.set_resource(c"Depth", depth);
@@ -4326,7 +4474,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 *prev_slot = Some(now_eval);
             } else {
                 map.set_resource(c"Color", color);
-                map.set_resource(c"Output", out);
+                map.set_resource(c"Output", written);
                 map.set_resource(c"Depth", depth);
                 map.set_resource(c"MotionVectors", vectors);
                 map.set_resource(c"ExposureTexture", exposure_raw);
@@ -4359,8 +4507,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            let hdr = ctx.flags & FFX_HDR != 0;
-            if crate::refl_record::wants() {
+            // (Either of these two turned on since `direct` was made begins with the next frame.)
+            if direct.is_none() && crate::refl_record::wants() {
                 crate::refl_record::upscaled(
                     list,
                     state,
@@ -4377,22 +4525,27 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     },
                 );
             }
-            crate::stabilise::record(
-                list,
-                state,
-                &crate::stabilise::Frame {
-                    output: out,
-                    vectors,
-                    render,
-                    upscale,
-                    vectors_scale: mv_scale,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    hdr,
-                    reset,
-                },
-            );
-            crate::sharpen::record(list, state, out, hdr);
+            if direct.is_none() {
+                crate::stabilise::record(
+                    list,
+                    state,
+                    &crate::stabilise::Frame {
+                        output: out,
+                        vectors,
+                        render,
+                        upscale,
+                        vectors_scale: mv_scale,
+                        vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                        vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                        hdr,
+                        reset,
+                    },
+                );
+            }
+            match direct {
+                Some(direct) => direct.record(list, state, out, hdr),
+                None => crate::sharpen::record(list, state, out, hdr),
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -4414,6 +4567,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
         } else {
+            if let Some(direct) = direct {
+                direct.leave(list);
+            }
             once_failed("evaluating", result);
         }
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
@@ -4568,8 +4724,8 @@ mod tests {
         assert_eq!(parse_preset("j"), Some(PRESET_J));
         assert_eq!(parse_preset("l"), Some(PRESET_L));
         assert_eq!(parse_preset("m"), Some(PRESET_M));
-        assert_eq!(parse_preset("auto"), Some(PRESET_AUTO));
-        assert_eq!(parse_preset("default"), Some(PRESET_AUTO));
+        assert_eq!(parse_preset("auto"), None);
+        assert_eq!(parse_preset("default"), None);
         assert_eq!(parse_preset("0"), Some(PRESET_AUTO));
         assert_eq!(parse_preset("11"), Some(PRESET_K));
         assert_eq!(parse_preset("16"), None);
@@ -4591,8 +4747,9 @@ mod tests {
         assert_eq!(parse_preset_checked(Some("13")), Ok(Some(13)));
         assert_eq!(parse_preset_checked(Some("0")), Ok(Some(0)));
         assert_eq!(parse_preset_checked(Some("15")), Ok(Some(15)));
-        assert_eq!(parse_preset_checked(Some("auto")), Ok(Some(PRESET_AUTO)));
-        assert_eq!(parse_preset_checked(Some("default")), Ok(Some(PRESET_AUTO)));
+        // The menu's word for the card's default, as if nothing were set.
+        assert_eq!(parse_preset_checked(Some("auto")), Ok(None));
+        assert_eq!(parse_preset_checked(Some(" Default ")), Ok(None));
         // Refused, returning the trimmed value for the warning.
         assert_eq!(parse_preset_checked(Some("Z")), Err("Z"));
         assert_eq!(parse_preset_checked(Some(" z ")), Err("z"));
@@ -4810,9 +4967,27 @@ mod tests {
             PRESET_E
         );
         assert_eq!(
-            default_preset_for(Some("auto"), PCI_VENDOR_NVIDIA, 0x2F04, Some("NVIDIA GeForce RTX 5070")).0,
+            default_preset_for(Some("0"), PCI_VENDOR_NVIDIA, 0x2F04, Some("NVIDIA GeForce RTX 5070")).0,
             PRESET_AUTO
         );
+    }
+
+    #[test]
+    fn the_word_auto_is_the_cards_own_preset() {
+        for (device, name) in [
+            (0x1F08, "NVIDIA GeForce RTX 2060"),
+            (0x2484, "NVIDIA GeForce RTX 3070"),
+            (0x2786, "NVIDIA GeForce RTX 4070"),
+            (0x2F04, "NVIDIA GeForce RTX 5070"),
+        ] {
+            for word in ["auto", "AUTO", "default"] {
+                assert_eq!(
+                    default_preset_for(Some(word), PCI_VENDOR_NVIDIA, device, Some(name)),
+                    default_preset_for(None, PCI_VENDOR_NVIDIA, device, Some(name)),
+                    "{name} {word}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4850,6 +5025,36 @@ mod tests {
         assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| matches!(u, DLSS | FSR)), DLSS);
         assert_eq!(resolve_upscaler(XESS, NVIDIA, |u| u == FSR), FSR);
         assert_eq!(resolve_upscaler(XESS, INTEL, |_| false), OWN);
+    }
+
+    #[test]
+    fn an_upscaler_that_is_not_there_leaves_the_cards_own_in_place() {
+        const INTEL: u32 = crate::xess::PCI_VENDOR_INTEL;
+        const AMD: u32 = 0x1002;
+        const NVIDIA: u32 = PCI_VENDOR_NVIDIA;
+
+        // A step onto one that is not there asks for what the card runs by default: no frame reset, and
+        // frame generation keeps its upscaler.
+        let cards: [(u32, &[u32]); 5] =
+            [(AMD, &[FSR]), (AMD, &[FSR, XESS]), (INTEL, &[XESS, FSR]), (INTEL, &[FSR]), (NVIDIA, &[FSR])];
+        for (vendor, there) in cards {
+            let by_default = resolve_upscaler(DEFAULT, vendor, |u| there.contains(&u));
+            assert_ne!(by_default, OWN, "{vendor:#x} {there:?}");
+            assert_eq!(resolve_upscaler(DLSS, vendor, |u| there.contains(&u)), by_default, "{vendor:#x} {there:?}");
+        }
+        assert_eq!(resolve_upscaler(FSR, NVIDIA, |u| u == DLSS), DLSS);
+        assert_eq!(resolve_upscaler(FSR, INTEL, |u| u == XESS), XESS);
+        // XeSS alone is there: better than none, though no other maker's card has it by default.
+        assert_eq!(resolve_upscaler(DLSS, AMD, |u| u == XESS), XESS);
+
+        // What is there is taken, off stays off, and with none of ours the title's own answers.
+        for asked in [DLSS, FSR, XESS] {
+            assert_eq!(resolve_upscaler(asked, NVIDIA, |_| true), asked);
+            assert_eq!(resolve_upscaler(asked, NVIDIA, |_| false), OWN);
+        }
+        for vendor in [INTEL, AMD, NVIDIA] {
+            assert_eq!(resolve_upscaler(OWN, vendor, |_| true), OWN);
+        }
     }
 
     #[test]

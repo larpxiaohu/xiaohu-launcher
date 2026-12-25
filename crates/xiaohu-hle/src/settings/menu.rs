@@ -38,6 +38,33 @@ const JUMP_RESTART_VK: u8 = b'R';
 /// Gamepad button (`Y` on Xbox / `Triangle` on PlayStation; matches `gameinput::Y`) that jumps
 /// selection to Save & Restart while a main settings page is open.
 const JUMP_RESTART_PAD_BUTTON: u32 = 0x20;
+/// Pad `B`/`Circle`: leaves the wait for a new key in the Controls editor.
+const CANCEL_PAD_BUTTON: u32 = 0x8;
+/// Pad `X`/`Square`: clears the selected binding, as Delete does on the keyboard.
+const CLEAR_PAD_BUTTON: u32 = 0x10;
+
+/// `XIAOHU_PAD_IN_EDITORS` (alias `VICTORY_PAD_IN_EDITORS`, default on): the two
+/// buttons above work in the binding editors.
+fn pad_in_editors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PAD_IN_EDITORS", "VICTORY_PAD_IN_EDITORS").unwrap_or(true)
+    })
+}
+
+/// `XIAOHU_MENU_ROWS_CHECKED` (alias `VICTORY_MENU_ROWS_CHECKED`, default on):
+/// - the frame generation rows say so where NVIDIA's Streamline makes the frames
+///   and they do nothing;
+/// - Left and Right turn an off/on row over, as Enter does;
+/// - "Reset to Defaults" ends what runs by a value only the environment had, a
+///   panel opened with F9 and "Even frames" chosen for every generator, and
+///   leaves the language.
+pub(super) fn rows_checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_MENU_ROWS_CHECKED", "VICTORY_MENU_ROWS_CHECKED").unwrap_or(true)
+    })
+}
 
 static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -235,6 +262,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("dlss_preset"),
     Page0Item::Opt("upscaler_stabilise"),
     Page0Item::Opt("reflection_calm"),
+    Page0Item::Opt("dlss_nr"),
     Page0Item::Opt("upscaler_sharpening"),
     Page0Item::Opt("resolution"),
     Page0Item::Extra("ray_tracing"),
@@ -258,6 +286,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("antilag2"),
     Page0Item::Opt("frame_warp"),
     Page0Item::Opt("frame_rate"),
+    Page0Item::Extra("adaptive_frame"),
     Page0Item::Extra("steady_fps"),
     Page0Item::Extra("fast_detail"),
     Page0Item::Extra("road_ahead"),
@@ -471,6 +500,9 @@ pub(super) struct Menu {
     /// The session and total minutes shown last (the menu is shown again when
     /// they change while it is open).
     playtime: Option<crate::playtime::Minutes>,
+    /// Whether Windows' HDR was on when it was last looked at (the menu is
+    /// shown again when that changes under it: Win+Alt+B).
+    windows_hdr: Option<bool>,
     /// 0 = Xiaohu curated F1 page, 1 = Picture (all Xiaohu Picture opts), 2 = Untested,
     /// [`PAGE_PAD`] = the controller's.
     page: usize,
@@ -535,9 +567,20 @@ pub(super) fn opt_offered(key: &str) -> bool {
 
 /// Why the row `key` does nothing as things stand (a message's key), if so:
 /// ray tracing is the run's; frame generation the menu's, and `generated` what
-/// runs: 3x chosen runs at 2x with FSR and on 8 GB cards.
-fn idle_note(key: &str, ray_tracing: bool, frame_generation: Option<f64>, generated: u32) -> Option<&'static str> {
+/// runs: 3x chosen runs at 2x with FSR and on 8 GB cards. `maker`: Streamline
+/// makes frames in its own way, whatever the rows of the layer's say.
+fn idle_note(
+    key: &str,
+    ray_tracing: bool,
+    frame_generation: Option<f64>,
+    generated: u32,
+    maker: super::FrameMaker,
+) -> Option<&'static str> {
+    use super::FrameMaker;
     match key {
+        "even_frames" | "fg_by_load" if maker != FrameMaker::Ours => Some("status.streamline_makes_frames"),
+        // (Where a start changes it, the row says that: `Opt::when`.)
+        "frame_generator" if maker == FrameMaker::StreamlineAlways => Some("status.streamline_makes_frames"),
         "steady_shadows" | "reflection_rays" if !ray_tracing => Some("status.refl_calm_no_rt"),
         "room_light" if ray_tracing => Some("status.only_without_rt"),
         // One generated to each frame: 2x.
@@ -715,16 +758,21 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 /// (`InputTake::All`), only a specific mask of still-held closing keys/buttons
 /// (`InputTake::Swallow`), or nothing (`InputTake::None`).
 pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTake {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else {
-        return InputTake::None;
-    };
+    match state().as_mut() {
+        Some(s) => take_in(s, held, pad_buttons, raw_vks),
+        None => InputTake::None,
+    }
+}
+
+fn take_in(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTake {
     let now = Instant::now();
     if s.menu.upscaler_hold_until.is_some_and(|due| now >= due) {
         give_rested(s);
         // The row says what the upscaler does now.
         show(s);
     }
+    // The pad's fresh presses, for the binding editors alone.
+    let pad_pressed = if pad_in_editors() { pad_buttons & !s.menu.last_pad_buttons } else { 0 };
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
@@ -813,7 +861,7 @@ pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTa
         .as_ref()
         .is_some_and(|e| e.capturing.is_some())
     {
-        if poll_controls_capture(s, raw_vks, &newly_pressed_vks) {
+        if poll_controls_capture(s, raw_vks, &newly_pressed_vks, pad_pressed & CANCEL_PAD_BUTTON != 0) {
             show(s);
         }
         return InputTake::All;
@@ -835,18 +883,21 @@ pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTa
         return InputTake::All;
     }
 
-    // Backspace/Delete on a binding row inside ControlsEditor clears that binding.
+    let clear_pressed = pad_pressed & CLEAR_PAD_BUTTON != 0
+        || newly_pressed_vks.iter().any(|&vk| vk == 0x2E /* Del */ || vk == 0x08 /* Backspace */);
+
+    // Backspace/Delete, or the pad's X, on a binding row inside ControlsEditor clears that binding.
     if s.menu.controls_editor.is_some()
-        && newly_pressed_vks.iter().any(|&vk| vk == 0x2E /* Del */ || vk == 0x08 /* Backspace */)
+        && clear_pressed
         && try_clear_selected_control(s)
     {
         show(s);
         return InputTake::All;
     }
 
-    // Backspace/Delete on a binding row inside PadBindingsEditor resets that button to Default.
+    // The same on a binding row inside PadBindingsEditor resets that button to Default.
     if s.menu.pad_bindings_editor.is_some()
-        && newly_pressed_vks.iter().any(|&vk| vk == 0x2E /* Del */ || vk == 0x08 /* Backspace */)
+        && clear_pressed
         && try_clear_selected_pad_binding(s)
     {
         show(s);
@@ -874,6 +925,10 @@ pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTa
     let minutes = crate::playtime::minutes(now);
     let minute_passed = s.menu.playtime != minutes;
     s.menu.playtime = minutes;
+    // (The HDR row is on the first page. This asks Windows once a second at most.)
+    let windows_hdr =
+        if main_page_open && s.menu.page == 0 { xiaohu_gpu::hdr::windows_hdr_on() } else { s.menu.windows_hdr };
+    let hdr_turned = std::mem::replace(&mut s.menu.windows_hdr, windows_hdr) != windows_hdr;
     if act != 0 {
         let list = |s: &State| {
             (
@@ -894,7 +949,7 @@ pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTa
         if s.menu.open {
             show(s);
         }
-    } else if input_changed || (minute_passed && s.menu.open) {
+    } else if input_changed || hdr_turned || (minute_passed && s.menu.open) {
         show(s);
     }
     InputTake::All
@@ -1078,7 +1133,14 @@ fn control_on_off_label(on: bool) -> &'static str {
     xiaohu_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" })
 }
 
-fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]) -> bool {
+/// `pad_cancels`: the pad's `B` was pressed just now. No pad button can be bound
+/// here, so for a player without a keyboard at hand it is the way back.
+fn poll_controls_capture(
+    s: &mut State,
+    raw_vks: &[u8],
+    newly_pressed_vks: &[u8],
+    pad_cancels: bool,
+) -> bool {
     use crate::modules::gameinput::mouse;
     let Some(ed) = s.menu.controls_editor.as_mut() else {
         return false;
@@ -1088,6 +1150,13 @@ fn poll_controls_capture(s: &mut State, raw_vks: &[u8], newly_pressed_vks: &[u8]
     };
     // Drop ignored keys once released.
     ed.capture_ignore.retain(|vk| raw_vks.contains(vk));
+
+    if pad_cancels {
+        mouse::set_capturing_rebind(false);
+        ed.capturing = None;
+        s.menu.note = Some(xiaohu_core::i18n::text("controls.note.rebind_cancelled").to_owned());
+        return true;
+    }
 
     if let Some(mouse_vk) = mouse::take_rebind_mouse_vk() {
         mouse::set_capturing_rebind(false);
@@ -1710,8 +1779,13 @@ fn act_on_import_picker(s: &mut State, act: u32) {
 
 fn step_entry(s: &mut State, current: Entry, delta: isize) {
     match current {
+        // Shown as off or on, so there is no third place to step to: "not chosen" looks like one of the two, and a
+        // step onto it, or from it onto the one it looks like, changed nothing.
+        Entry::Opt(o) if rows_checked() && s.opts[o].is_toggle() => {
+            let to = usize::from(!s.opts[o].toggle_on());
+            change_opt(s, o, Some(to));
+        }
         Entry::Opt(o) => {
-            s.opts[o].env = None;
             let n = s.opts[o].def.choices.len() + 1;
             let cur = index(s.opts[o].wanted);
             let next = ((cur as isize + delta).rem_euclid(n as isize)) as usize;
@@ -1790,12 +1864,16 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "VICTORY_MFG_UNLOCKER",
     "XIAOHU_FRAME_WARP",
     "VICTORY_FRAME_WARP",
+    "XIAOHU_DLSS_NR",
+    "VICTORY_DLSS_NR",
     "XIAOHU_ANISO_16",
     "VICTORY_ANISO_16",
     "XIAOHU_SKIP_INTRO",
     "VICTORY_SKIP_INTRO",
     "XIAOHU_LOAD_TIP",
     "VICTORY_LOAD_TIP",
+    "XIAOHU_BRAIN",
+    "VICTORY_BRAIN",
 ];
 
 /// The variables cleared before the F1 "Save & Restart" shell starts:
@@ -1970,11 +2048,24 @@ fn is_own_work(def: &super::ExtraDef) -> bool {
     file::victory_txt::is_controller_line(def.victory_var)
 }
 
+/// Whether the row or the line of the settings file is the language of the texts. It is no matter of how the game
+/// runs, and a player who reads one language and has Windows in another would face a menu they cannot read.
+fn is_language(name: &str) -> bool {
+    name == "language" || file::victory_txt::is_language_line(name)
+}
+
+/// The lines of `victory-settings.txt` a reset takes away.
+fn reset_lines(checked: bool) -> Vec<String> {
+    let mut keys = super::schema::all_reset_keys();
+    keys.retain(|key| !(checked && is_language(key)));
+    keys
+}
+
 /// Sets every row's value in `settings.ini` to its default. A row can stand on its default over an older choice
 /// there: the launcher empties the row's line in `victory-settings.txt`, and with that line gone the older choice
 /// would be back at the next start. The caller saves the file.
 fn forget_saved_choices(s: &mut State) {
-    for o in &s.opts {
+    for o in s.opts.iter().filter(|o| !(rows_checked() && is_language(o.def.key))) {
         if s.file.get(o.def.key).is_some_and(|v| !v.eq_ignore_ascii_case("default")) {
             s.file.set(o.def.key, "default", o.def.page);
         }
@@ -1997,11 +2088,19 @@ enum Files {
 /// Every row to its default. Each file is written once, at the end: one row's change writes both, each write waits for
 /// the drive, and the title's main thread may wait for these settings meanwhile (`super::asking`).
 /// What the player made by hand stays: the controller ([`is_own_work`], and the buttons' actions, which the controller
-/// page resets), the keys in `controls.ini`, folders and other lines of `victory-settings.txt` that are no row's.
+/// page resets), the keys in `controls.ini`, folders and other lines of `victory-settings.txt` that are no row's. So
+/// does the language ([`is_language`]).
 fn reset_all_settings(s: &mut State) {
+    let checked = rows_checked();
     for i in 0..s.opts.len() {
-        s.opts[i].env = None;
-        if s.opts[i].wanted.is_some() {
+        if checked && is_language(s.opts[i].def.key) {
+            continue;
+        }
+        if !checked {
+            s.opts[i].env = None;
+        }
+        // A value only the environment had (a size or a rate that is no choice of the row's) runs as well.
+        if s.opts[i].wanted.is_some() || s.opts[i].env.is_some() {
             set_opt(s, i, None, Files::Leave);
         }
     }
@@ -2015,8 +2114,16 @@ fn reset_all_settings(s: &mut State) {
         // it is not the default either.
         let old_window = s.extras[i].def.key == "display_mode"
             && (s.extras[i].current_live_idx() != def_idx || super::window_of_old(s.file.get("display_mode"), &[]));
-        if s.extras[i].wanted != def_idx || old_window {
+        // A key of its own turned it on or off since (F9 and the panel): the row shows that, and it is no choice.
+        let turned = checked && s.extras[i].def.live && s.extras[i].current_live_idx() != def_idx;
+        if s.extras[i].wanted != def_idx || old_window || turned {
             set_extra(s, i, def_idx, Files::Leave);
+        }
+        // Its default is on with DLSS alone, and "on" once chosen is for every generator: the row shows both alike.
+        if checked && s.extras[i].def.key == "even_frames" {
+            xiaohu_gpu::dlssfg::leave_even_show();
+            s.file.remove("even_frames");
+            s.extras[i].source = super::Source::Default;
         }
     }
     forget_saved_choices(s);
@@ -2026,7 +2133,7 @@ fn reset_all_settings(s: &mut State) {
         tracing::warn!("settings: reset: {} not saved ({e})", s.path.display());
     }
     // The rows' own lines and their aliases all go, whatever stood in them.
-    let managed = super::schema::all_reset_keys();
+    let managed = reset_lines(checked);
     let managed_refs: Vec<&str> = managed.iter().map(String::as_str).collect();
     if let Err(e) = file::victory_txt::remove_keys(&managed_refs) {
         tracing::warn!("settings: reset: victory-settings.txt not saved ({e})");
@@ -2144,7 +2251,6 @@ fn act_on(s: &mut State, act: u32) {
             Entry::Opt(o) => {
                 s.menu.confirm_action = None;
                 s.menu.note = None;
-                s.opts[o].env = None;
                 if s.opts[o].is_toggle() {
                     let next_on = !s.opts[o].toggle_on();
                     change_opt(s, o, Some(usize::from(next_on)));
@@ -2497,6 +2603,8 @@ fn give_or_rest(s: &mut State, o: usize, rest: Duration, now: Instant) -> bool {
         return true;
     }
     opt.running = opt.wanted;
+    // Whatever the environment had at the start is in force no more.
+    opt.running_env = None;
     super::ours(opt.def.target, opt.wanted.map(|i| opt.def.choices[i].value));
     false
 }
@@ -2532,11 +2640,12 @@ fn set_opt(s: &mut State, o: usize, to: Pick, files: Files) {
     let same_inherited_gradient = s.opts[o].def.key == "screen_gradient"
         && super::legacy_screen_gradient_pick(&s.file, &s.opts).is_some();
     let opt = &mut s.opts[o];
-    opt.env = None;
-    if opt.wanted == to && !same_inherited_gradient {
+    // What the environment held is in force, whatever the row's own choice is. Taken here alone: the log says what was.
+    let held = opt.env.take();
+    if opt.wanted == to && held.is_none() && !same_inherited_gradient {
         return;
     }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let (was, def) = (held.map_or_else(|| opt.text(opt.wanted), |(text, _)| text), opt.def);
     opt.wanted = to;
     opt.source = super::Source::F1Menu;
     let pick_text = to.map(|i| def.choices[i].text);
@@ -2911,7 +3020,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
     match key {
         "upscaler" => MenuIcon::Monitor,
         "upscaler_mode" => MenuIcon::Eye,
-        "upscaler_stabilise" | "reflection_calm" => MenuIcon::Spark,
+        "upscaler_stabilise" | "reflection_calm" | "dlss_nr" => MenuIcon::Spark,
         "upscaler_sharpening" => MenuIcon::Spark,
         "resolution" => MenuIcon::Monitor,
         "exposure" => MenuIcon::Spark,
@@ -2946,7 +3055,7 @@ fn extra_icon(key: &str) -> MenuIcon {
         "dlss_preset" => MenuIcon::Cube,
         "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
-        "even_frames" | "fg_by_load" => MenuIcon::Wave,
+        "even_frames" | "fg_by_load" | "adaptive_frame" => MenuIcon::Wave,
         "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" => MenuIcon::Bolt,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
@@ -3497,18 +3606,25 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
 
     let info_text = s.menu.note.clone().unwrap_or_else(|| match ed.cursor {
         0 => "Switch between Suggested (default; an alternative layout many players prefer), Modern PC, Classic PC, or Custom. Switching away from Custom backs it up to controls.custom.bak.ini.".to_owned(),
-        1 => "Adjust mouse look sensitivity live (also '[' / ']' in-game). Saved atomically.".to_owned(),
+        1 => {
+            let [less, more] = mouse::sensitivity_keys();
+            format!("Adjust mouse look sensitivity live (also '{less}' / '{more}' in-game). Saved atomically.")
+        }
         2 => "Invert vertical mouse look on both direct 1:1 camera and right-stick fallback.".to_owned(),
         3 => "Reverse scroll wheel direction for weapon / radio cycling.".to_owned(),
         4 => "Vehicle follow camera auto-center: On (stock), Auto (1.5 s hold after mouse move), or Off. F8 cycles live.".to_owned(),
-        5 => "Driver seat: W/S gas & brake, Shift/Ctrl lean, Space handbrake (yields to Auto Drive in cinematic cam), LMB car fire. F5 overrides.".to_owned(),
+        5 => format!(
+            "Driver seat: {} / {} gas & brake, Shift/Ctrl lean, Space handbrake (yields to Auto Drive in cinematic cam), LMB car fire. F5 overrides.",
+            mouse::format_binding("move_up"),
+            mouse::format_binding("move_down")
+        ),
         6 => "On foot and unarmed, Left Mouse Button also presses X (melee).".to_owned(),
         7 => "Sensitivity multiplier while aiming a weapon on foot (1.00x = unchanged).".to_owned(),
         8 => "While driving with Keyboard driving on (and radial wheel closed), Right Mouse Button presses LB (vehicle aim).".to_owned(),
         9 => "Emulated right-stick look curve (when direct camera is off or inactive): Default velocity filter or Smooth EMA with deadzone floor.".to_owned(),
         10 => "Hold mouse position on the weapon/radio radial wheel using a persistent virtual cursor instead of centering after idle.".to_owned(),
         11 => "Mouse wheel action: D-pad Left/Right on foot (Default), or LT/RT variant cycling inside the radial wheel (Suggested).".to_owned(),
-        12 => "Scale WASD left-stick speed on the world map and in menus (0.50x in Suggested, 1.00x full speed in Default).".to_owned(),
+        12 => "Scale the walk keys' left-stick speed on the world map and in menus (0.50x in Suggested, 1.00x full speed in Default).".to_owned(),
         r if r >= CTRL_OPT_ROWS && r < reset_row => {
             let meta = &mouse::CONTROLS[r - CTRL_OPT_ROWS];
             let about = control_bind_about(meta.key, meta.about);
@@ -3519,6 +3635,7 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         _ => "Return to main Xiaohu settings menu.".to_owned(),
     });
     let info_amber = ed.capturing.is_some() || ed.confirm_reset || s.menu.note.is_some();
+    let keys = editor_keys(current_prompt_style(s.menu.last_input));
 
     MenuView {
         brand: brand_header(),
@@ -3540,13 +3657,35 @@ fn build_controls_editor_view(s: &State, ed: &ControlsEditor) -> MenuView {
         total_rows: total,
         info_text,
         info_amber,
-        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
-        footer_change: ("L/R / DEL".to_owned(), "CHANGE / CLEAR".to_owned()),
+        footer_move: (keys.pick.to_owned(), "MOVE".to_owned()),
+        footer_change: (keys.change.to_owned(), "CHANGE / CLEAR".to_owned()),
         footer_page: None,
         footer_restart: None,
-        footer_apply: ("Enter".to_owned(), "ENTER".to_owned(), "REBIND".to_owned()),
-        footer_close: ("ESC".to_owned(), "BACK".to_owned()),
+        footer_apply: (keys.enter.0.to_owned(), keys.enter.1.to_owned(), "REBIND".to_owned()),
+        footer_close: (keys.back.to_owned(), "BACK".to_owned()),
         restart_legend: None,
+    }
+}
+
+/// The keys or buttons the binding editors' footer names.
+struct EditorKeys {
+    pick: &'static str,
+    change: &'static str,
+    enter: (&'static str, &'static str),
+    back: &'static str,
+}
+
+/// Those of the device in use; without [`pad_in_editors`] the keyboard's, as
+/// the pad's cannot clear then.
+fn editor_keys(style: MenuPromptStyle) -> EditorKeys {
+    match style {
+        MenuPromptStyle::Xbox if pad_in_editors() => {
+            EditorKeys { pick: "D-PAD", change: "L/R / X", enter: ("A", ""), back: "B" }
+        }
+        MenuPromptStyle::PlayStation if pad_in_editors() => {
+            EditorKeys { pick: "D-PAD", change: "L/R / Square", enter: ("Cross", ""), back: "Circle" }
+        }
+        _ => EditorKeys { pick: "UP/DOWN", change: "L/R / DEL", enter: ("Enter", "ENTER"), back: "ESC" },
     }
 }
 
@@ -3672,6 +3811,7 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
         }
     });
     let info_amber = ed.finding || ed.confirm_reset || s.menu.note.is_some();
+    let keys = editor_keys(current_prompt_style(s.menu.last_input));
 
     MenuView {
         brand: brand_header(),
@@ -3693,19 +3833,19 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
         total_rows: total,
         info_text,
         info_amber,
-        footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+        footer_move: (keys.pick.to_owned(), "MOVE".to_owned()),
         footer_change: (
-            "L/R / DEL".to_owned(),
+            keys.change.to_owned(),
             xiaohu_core::i18n::text("pad_bind.menu.footer_change").to_owned(),
         ),
         footer_page: None,
         footer_restart: None,
         footer_apply: (
-            "Enter".to_owned(),
-            "ENTER".to_owned(),
+            keys.enter.0.to_owned(),
+            keys.enter.1.to_owned(),
             xiaohu_core::i18n::text("pad_bind.menu.footer_find").to_owned(),
         ),
-        footer_close: ("ESC".to_owned(), "BACK".to_owned()),
+        footer_close: (keys.back.to_owned(), "BACK".to_owned()),
         restart_legend: None,
     }
 }
@@ -3954,7 +4094,13 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                             || s.opts.iter().find(|x| x.def.key == "upscaler").is_some_and(|x| {
                                 x.wanted.is_some_and(|i| x.def.choices[i].text == "off")
                             }));
-                    let status = if fg_needs_upscaler {
+                    let maker = super::frame_maker();
+                    let status = if let Some(idle) = idle_note(opt.def.key, false, None, 0, maker) {
+                        xiaohu_core::i18n::text(idle).to_owned()
+                    } else if opt.def.target == Target::FrameGenerator && maker != super::FrameMaker::Ours {
+                        // When a choice counts, and why; what runs is said by the row of the count.
+                        String::new()
+                    } else if fg_needs_upscaler {
                         xiaohu_core::i18n::text("status.fg_needs_upscaler").to_owned()
                     } else if native_clamped {
                         let base_status = super::ours_status(opt.def.target);
@@ -4015,11 +4161,11 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                     let ray_tracing = xiaohu_gpu::hwrt_policy::decision().enabled;
                     let about = extra_about(ex.def);
                     let generated = xiaohu_gpu::dlssfg::generated_each();
-                    let idle = if ex.def.key == "fg_by_load" {
-                        (!xiaohu_gpu::dlssfg::auto_possible()).then_some("status.fg_by_load_idle")
-                    } else {
-                        idle_note(ex.def.key, ray_tracing, frame_generation, generated)
-                    };
+                    let idle = idle_note(ex.def.key, ray_tracing, frame_generation, generated, super::frame_maker())
+                        .or_else(|| {
+                            (ex.def.key == "fg_by_load" && !xiaohu_gpu::dlssfg::auto_possible())
+                                .then_some("status.fg_by_load_idle")
+                        });
                     match idle {
                         Some(note) => (format!("{about} {}", xiaohu_core::i18n::text(note)), false),
                         None => (about.to_owned(), false),
@@ -5617,6 +5763,54 @@ mod tests {
     }
 
     #[test]
+    fn a_pad_alone_leaves_the_wait_for_a_key_and_clears_a_binding() {
+        use crate::modules::gameinput::bindings::{self, TargetAction};
+        const A_BUTTON: u32 = 0x4;
+
+        let _i18n_lock = crate::settings::I18N_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _mouse_lock = crate::modules::gameinput::mouse::test_lock();
+        let _bind_lock = bindings::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let _home = xiaohu_core::test_home::TestHome::new("pad-alone");
+        bindings::reset_all();
+
+        // A on a key's row waits for a key; B, pressed anew, leaves the wait and
+        // not the editor.
+        let mut s = sample_state();
+        s.menu.open = true;
+        s.menu.controls_editor = Some(ControlsEditor { cursor: CTRL_OPT_ROWS, ..Default::default() });
+        let waits = |s: &State| s.menu.controls_editor.as_ref().expect("the editor is open").capturing.is_some();
+        take_in(&mut s, CONFIRM, A_BUTTON, &[]);
+        assert!(waits(&s));
+        take_in(&mut s, 0, 0, &[]);
+        assert!(waits(&s));
+        take_in(&mut s, BACK, CANCEL_PAD_BUTTON, &[]);
+        assert!(!waits(&s));
+        take_in(&mut s, BACK, CANCEL_PAD_BUTTON, &[]);
+        take_in(&mut s, 0, 0, &[]);
+        assert!(s.menu.controls_editor.is_some());
+        // The next B goes back from the editor.
+        take_in(&mut s, BACK, CANCEL_PAD_BUTTON, &[]);
+        assert!(s.menu.controls_editor.is_none());
+
+        // X on a button's row takes its action away.
+        s.menu.pad_bindings_editor = Some(PadBindingsEditor { cursor: 1, ..Default::default() });
+        take_in(&mut s, RIGHT, 0, &[]);
+        assert_eq!(bindings::action_for_button(0), TargetAction::Disabled);
+        take_in(&mut s, 0, 0, &[]);
+        take_in(&mut s, 0, CLEAR_PAD_BUTTON, &[]);
+        assert_eq!(bindings::action_for_button(0), TargetAction::Default);
+        assert_eq!(editor_keys(MenuPromptStyle::Xbox).change, "L/R / X");
+        assert_eq!(editor_keys(MenuPromptStyle::Keyboard).back, "ESC");
+        bindings::reset_all();
+        overlay::hide();
+    }
+
+    #[test]
     fn pad_bindings_editor_cycles_clears_finds_and_resets() {
         use crate::modules::gameinput::bindings::{self, PADDLE_R1_BIT, TargetAction};
 
@@ -6386,6 +6580,10 @@ mod swallow_tests {
 
     #[test]
     fn a_row_says_when_it_does_nothing() {
+        use super::super::FrameMaker;
+        let idle_note = |key: &str, ray_tracing: bool, frame_generation: Option<f64>, generated: u32| {
+            super::idle_note(key, ray_tracing, frame_generation, generated, FrameMaker::Ours)
+        };
         for key in ["steady_shadows", "reflection_rays"] {
             assert_eq!(idle_note(key, false, None, 0), Some("status.refl_calm_no_rt"));
             assert_eq!(idle_note(key, true, None, 0), None);
@@ -6399,6 +6597,212 @@ mod swallow_tests {
         assert_eq!(idle_note("even_frames", true, Some(2.0), 1), None);
         assert!(idle_note("even_frames", true, Some(2.0), 2).is_some());
         assert_eq!(idle_note("skip_intro", false, None, 0), None);
+        assert_eq!(idle_note("frame_generator", true, Some(1.0), 1), None);
+
+        // Streamline makes the frames: at 2x too, the rows of our own do nothing.
+        let note = "status.streamline_makes_frames";
+        assert!(xiaohu_core::i18n::lookup(note).is_some());
+        for maker in [FrameMaker::Streamline, FrameMaker::StreamlineAlways] {
+            for key in ["even_frames", "fg_by_load"] {
+                assert_eq!(super::idle_note(key, true, Some(1.0), 0, maker), Some(note), "{key} {maker:?}");
+            }
+            // The count, the cap and the rest go on working.
+            for key in ["frame_generation", "frame_rate", "reflex", "fast_detail"] {
+                assert_eq!(super::idle_note(key, true, Some(1.0), 0, maker), None, "{key} {maker:?}");
+            }
+        }
+        // The generator's row waits for a start where that helps, and does nothing where it does not.
+        assert_eq!(super::idle_note("frame_generator", true, Some(1.0), 0, FrameMaker::Streamline), None);
+        assert_eq!(super::idle_note("frame_generator", true, Some(1.0), 0, FrameMaker::StreamlineAlways), Some(note));
+    }
+
+    /// The selection on a row of the first page, or of its own page.
+    fn select(s: &mut State, o: usize) {
+        for page in 0..PAGE_COUNT {
+            let entries = entries_for_page(s, page);
+            if let Some(row) = selectable_rows(&entries).iter().position(|&r| entries[r] == Entry::Opt(o)) {
+                (s.menu.page, s.menu.cursor[page]) = (page, row);
+                s.menu.on_pending_restart = [false; PAGE_COUNT];
+                return;
+            }
+        }
+        panic!("no row for {}", s.opts[o].def.key);
+    }
+
+    #[test]
+    fn one_press_to_either_side_turns_an_off_on_row_over() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-toggle-sides");
+        let queued = QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut s = sample_state();
+        let rows: Vec<usize> =
+            (0..s.opts.len()).filter(|&o| s.opts[o].is_toggle() && opt_offered(s.opts[o].def.key)).collect();
+        assert!(rows.len() > 10, "{}", rows.len());
+        for o in rows {
+            let def = s.opts[o].def;
+            // The title's switches hold either value while nobody has chosen.
+            let titles: &[Option<f64>] = if def.target.in_block() { &[Some(0.0), Some(1.0)] } else { &[None] };
+            for &title in titles {
+                for side in [LEFT, RIGHT] {
+                    (s.opts[o].wanted, s.opts[o].running, s.opts[o].title) = (None, None, title);
+                    select(&mut s, o);
+                    let mut on = s.opts[o].toggle_on();
+                    for press in 1..=2 {
+                        act_on(&mut s, side);
+                        on = !on;
+                        assert_eq!(s.opts[o].toggle_on(), on, "{} title {title:?} side {side:#x} press {press}", def.key);
+                    }
+                }
+            }
+            // As the process had it.
+            if !def.target.in_block() {
+                super::super::ours(def.target, None);
+            }
+        }
+        QUEUED.store(queued, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The lines of the log one thread writes.
+    struct Lines(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Lines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::INFO
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Message(String);
+            impl tracing::field::Visit for Message {
+                fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut message = Message(String::new());
+            event.record(&mut message);
+            self.0.lock().unwrap().push(message.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// `XIAOHU_SHARPENING=0.35` is no choice of the row's: every way out of it names it as what was.
+    #[test]
+    fn a_press_on_a_value_of_the_environment_says_what_it_was() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("menu-from-env");
+        let queued = QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut s = sample_state();
+        let toggle = (0..s.opts.len())
+            .find(|&o| s.opts[o].is_toggle() && s.opts[o].def.target.in_block() && opt_offered(s.opts[o].def.key))
+            .expect("an off/on row of the title");
+        let sharpening = find_opt(&s, "upscaler_sharpening").unwrap();
+        for o in [sharpening, toggle] {
+            for press in [LEFT, RIGHT, CONFIRM] {
+                (s.opts[o].wanted, s.opts[o].running) = (None, None);
+                s.opts[o].env = Some(("0.35".to_owned(), 0.35));
+                select(&mut s, o);
+                let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                tracing::subscriber::with_default(Lines(lines.clone()), || act_on(&mut s, press));
+                let (key, lines) = (s.opts[o].def.key, lines.lock().unwrap());
+                let said = lines.iter().find(|l| l.contains(&format!("changed: key={key};")));
+                assert!(said.is_some_and(|l| l.contains("was=0.35;")), "{key} press {press:#x}: {lines:?}");
+                assert!(s.opts[o].env.is_none() && s.opts[o].wanted.is_some(), "{key} press {press:#x}");
+            }
+        }
+        QUEUED.store(queued, std::sync::atomic::Ordering::Relaxed);
+        super::super::ours(Target::Sharpening, None);
+    }
+
+    #[test]
+    fn a_reset_ends_what_the_environment_and_f9_turned_on() {
+        let _guard = crate::settings::test_globals();
+        let _bind_lock = crate::modules::gameinput::bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _home = xiaohu_core::test_home::TestHome::new("reset-env-and-f9");
+        let queued = QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        let mut s = sample_state();
+        for o in &mut s.opts {
+            (o.wanted, o.running) = (None, None);
+        }
+        // `XIAOHU_SHARPENING=0.35`: no choice of the row's, so it stays the environment's, and runs.
+        let row = find_opt(&s, "upscaler_sharpening").unwrap();
+        s.opts[row].env = Some(("0.35".to_owned(), 0.35));
+        s.opts[row].running_env = s.opts[row].env.clone();
+        super::super::ours(Target::Sharpening, Some(0.35));
+        super::super::ours(Target::Sharpening, Some(0.35));
+        assert!((xiaohu_gpu::sharpen::strength() - 0.35).abs() < 1e-6);
+        // F9 opened the panel: no choice of the row's either.
+        let panel = find_extra(&s, "perf_panel").unwrap();
+        xiaohu_gpu::overlay::perf::set_stats_open(true);
+        assert_eq!((s.extras[panel].wanted, s.extras[panel].current_live_idx()), (0, 1));
+        // "Even frames" turned off and on again: for every generator, until the reset.
+        let even = find_extra(&s, "even_frames").unwrap();
+        s.file.set_in_section("even_frames", "on", "xiaohu");
+        s.extras[even].source = super::super::Source::F1Menu;
+
+        reset_all_settings(&mut s);
+        QUEUED.store(queued, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(xiaohu_gpu::sharpen::strength(), xiaohu_gpu::sharpen::DEFAULT as f32);
+        assert!(s.opts[row].env.is_none() && s.opts[row].wanted.is_none());
+        assert!(s.opts[row].running_env.is_none(), "{} is in effect no more", s.opts[row].in_effect_canonical());
+        assert!(!xiaohu_gpu::overlay::perf::stats_open());
+        assert_eq!(s.file.get("even_frames"), None, "\"on\" there would be a choice at the next start");
+        assert_eq!(s.extras[even].source, super::super::Source::Default);
+        assert!(!super::super::applied_at_start(s.extras[even].def, s.extras[even].source));
+    }
+
+    #[test]
+    fn a_reset_in_a_new_folder_takes_the_language_over_from_the_older_file() {
+        let older = "# old\r\nXIAOHU_LANGUAGE=pl\r\nvictory_language=pl\r\nXIAOHU_EXPOSURE=0.5\r\nXIAOHU_PAD_BIND_A=pad:b\r\n";
+        let lines = |checked: bool| {
+            let keys = reset_lines(checked);
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            let text = file::victory_txt::own_text(older, &keys);
+            text.lines().skip(1).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(lines(true), ["XIAOHU_LANGUAGE=pl", "victory_language=pl", "XIAOHU_PAD_BIND_A=pad:b"]);
+        // `XIAOHU_MENU_ROWS_CHECKED=0`: the language is a row like the others.
+        assert_eq!(lines(false), ["XIAOHU_PAD_BIND_A=pad:b"]);
+    }
+
+    #[test]
+    fn a_reset_leaves_the_language() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _bind_lock = crate::modules::gameinput::bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = xiaohu_core::test_home::TestHome::new("reset-language");
+        let queued = QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        xiaohu_core::i18n::set_language(Some("pl"));
+        std::fs::write(home.victory_settings(), "XIAOHU_LANGUAGE=pl\r\nXIAOHU_EXPOSURE=0.5\r\n").unwrap();
+        let mut s = sample_state();
+        s.path = home.path().join("settings.ini");
+        s.file = crate::settings::file::File::parse("[picture]\nlanguage = pl\nexposure = 0.5\n");
+        let language = find_opt(&s, "language").unwrap();
+        let polish = s.opts[language].def.choices.iter().position(|c| c.text == "pl");
+        (s.opts[language].wanted, s.opts[language].running) = (polish, polish);
+
+        reset_all_settings(&mut s);
+        QUEUED.store(queued, std::sync::atomic::Ordering::Relaxed);
+        let speaks = xiaohu_core::i18n::text("menu.choice.off") == {
+            xiaohu_core::i18n::set_language(Some("pl"));
+            xiaohu_core::i18n::text("menu.choice.off")
+        };
+        xiaohu_core::i18n::set_language(Some("en"));
+
+        assert!(speaks, "the texts are Polish still");
+        assert_eq!(s.opts[language].wanted, polish);
+        let ini = std::fs::read_to_string(&s.path).unwrap();
+        assert!(ini.lines().any(|l| l == "language = pl") && !ini.contains("exposure = 0.5"), "{ini:?}");
+        let lines = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(lines.contains("XIAOHU_LANGUAGE=pl") && !lines.contains("EXPOSURE"), "{lines:?}");
     }
 
     #[test]

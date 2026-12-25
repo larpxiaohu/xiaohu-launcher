@@ -169,6 +169,13 @@ pub fn init(data_dir: &Path) -> DredAfterHangOutcome {
     state.outcome
 }
 
+/// The data folder of this run, however it was started. `None` when `init` was
+/// not called. (Tests have a folder of their own each.)
+#[cfg(not(test))]
+pub(crate) fn data_dir() -> Option<&'static Path> {
+    STATE.get().map(|s| s.data_dir.as_path())
+}
+
 /// Whether this run auto-enabled DRED because the previous run ended in device
 /// removal.
 pub(crate) fn auto_dred_armed() -> bool {

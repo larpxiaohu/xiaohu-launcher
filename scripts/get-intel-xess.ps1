@@ -48,8 +48,6 @@ function Get-File([string]$Url, [string]$OutPath) {
 }
 
 Write-Host "Intel XeSS runtime (XeSS SDK $verNum), from github.com/intel/xess:"
-New-Item -ItemType Directory -Force $dest | Out-Null
-
 $allPresent = $true
 foreach ($name in $dlls.Keys) {
     $target = Join-Path $dest $name
@@ -71,6 +69,15 @@ if ($allPresent) {
     exit 0
 }
 
+# Unpacked into a folder like Program Files: said in plain words before anything is fetched.
+$refused = try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FolderRefusedText $args[0] } $dest } catch { '' }
+if ($refused) {
+    # A start script that called this one says it in its own words and goes on.
+    if ($MyInvocation.ScriptName) { throw $refused }
+    Write-Host $refused
+    exit 1
+}
+New-Item -ItemType Directory -Force $dest | Out-Null
 $url = "https://github.com/intel/xess/releases/download/$tag/XeSS_SDK_$verNum.zip"
 $zipTemp = Join-Path $dest "XeSS_SDK_$verNum.zip"
 $part = Get-File $url $zipTemp

@@ -30,6 +30,7 @@ use xiaohu_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode, ControlsMode};
 use crate::modules::gameinput::{self, LastInput};
+use crate::process_memory::peek;
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -57,6 +58,31 @@ const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
 /// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not rendering`).
 const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
 const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
+/// The directors that draw this frame, blended in or not, made anew each frame
+/// of all of them (`0xc6c630`; the dominant one is taken from it): how many
+/// (u32), and from the second place on 16 bytes for each, the director's
+/// pointer first. It has room for eight. Among those that can be in it, by the
+/// names the title makes them with: `camGameplayDirector`,
+/// `camCinematicDirector`, `camScriptDirector` and three `camAnimSceneDirector`.
+const CAM_DRAWING_COUNT: usize = 0x098c_14f4;
+const CAM_DRAWING: usize = 0x098c_14f8;
+const CAM_DRAWING_STRIDE: usize = 16;
+const CAM_DRAWING_MOST: usize = 8;
+/// The flags of the camera's frame; with one of `CAM_CUT` the title's own
+/// `IsCameraCut` (`0x4dacd70`) says yes.
+const CAM_FRAME_FLAGS: usize = 0x0a02_cfe4;
+const CAM_CUT: u8 = 0xc;
+/// The camera's fader (`0x73d690`): which fade runs or holds the picture
+/// covered (i32, -1 none), how much of the picture it covers (f32, 0 to 1), and
+/// the same as the title draws it (copied at `0x49f4af`).
+const FADE_RUNS: usize = 0x098c_1420;
+const FADE_COVERS: usize = 0x098c_143c;
+const FADE_DRAWN: usize = 0x098c_144c;
+/// The state of the title's scenes with animated cameras, at most six of them
+/// (`0x227bd80` makes it anew each frame): the bit is set while one plays. The
+/// title gives full object detail by the same bit (`0x45f460`).
+const SCENES: usize = 0x0ab4_4324;
+const SCENE_PLAYS: u32 = 1 << 1;
 /// In `auto` mode, hold the vehicle camera free for 1.5 s after mouse motion,
 /// then let the title smoothly auto-center behind the vehicle.
 const AUTO_CENTER_IDLE_DELAY_US: u64 = 1_500_000;
@@ -450,7 +476,7 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
 }
 
 /// The title is in play: no front end, pause, shop menu or map, and a local player.
-fn in_play(base: usize) -> bool {
+pub(crate) fn in_play(base: usize) -> bool {
     if crate::mapmouse::is_map_active() || crate::mousehook::is_menu_or_paused() {
         return false;
     }
@@ -464,6 +490,68 @@ fn in_play(base: usize) -> bool {
     }
 }
 
+/// What stops the title's play, each by itself: the front end, the player's
+/// pause, a menu's pause, the system's pause, no local player.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn stops(base: usize) -> [bool; 5] {
+    // SAFETY: `.data` globals of that image; the title writes them meanwhile.
+    unsafe {
+        let set = |at: usize| ((base + at) as *const u8).read_volatile() != 0;
+        [
+            set(UI_FRONTEND_ACTIVE),
+            set(USER_PAUSE),
+            set(MENU_PAUSE),
+            set(SYS_PAUSE),
+            ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0,
+        ]
+    }
+}
+
+/// Whether another camera than the one of play draws, alone or blended with
+/// it: a cutscene, a scripted or a cinematic one. Also where none is known to
+/// draw. From the image's own data, no pointer is followed.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn other_camera_draws(base: usize) -> bool {
+    // SAFETY: `.data` globals of that image; the title writes them meanwhile.
+    unsafe {
+        let pointer = |at: usize| ((base + at) as *const u64).read_volatile();
+        let play = pointer(CAM_GAMEPLAY_DIRECTOR);
+        let count = ((base + CAM_DRAWING_COUNT) as *const u32).read_volatile() as usize;
+        !ptr_ok(play)
+            || pointer(CAM_DOMINANT_DIRECTOR) != play
+            || !(1..=CAM_DRAWING_MOST).contains(&count)
+            || (0..count).any(|i| pointer(CAM_DRAWING + i * CAM_DRAWING_STRIDE) != play)
+    }
+}
+
+/// What the title says of the picture itself: one of its scenes plays, the
+/// camera has cut, a fade covers something. From the image's own data.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn picture_signs(base: usize) -> [bool; 3] {
+    // SAFETY: `.data` globals of that image; the title writes them meanwhile.
+    unsafe {
+        let scenes = ((base + SCENES) as *const u32).read_volatile();
+        let flags = ((base + CAM_FRAME_FLAGS) as *const u8).read_volatile();
+        let fade = ((base + FADE_RUNS) as *const i32).read_volatile();
+        let covers = |at: usize| {
+            // (No number is no "nothing covered" either.)
+            let part = ((base + at) as *const f32).read_volatile();
+            part.is_nan() || part > 0.0
+        };
+        [
+            scenes & SCENE_PLAYS != 0,
+            flags & CAM_CUT != 0,
+            fade >= 0 || covers(FADE_COVERS) || covers(FADE_DRAWN),
+        ]
+    }
+}
+
 unsafe fn seat_in(base: usize) -> Seat {
     // SAFETY: the 1.0.2.1 image's local player, then its entity state,
     // each pointer checked before it is read through.
@@ -473,10 +561,10 @@ unsafe fn seat_in(base: usize) -> Seat {
             Seat::None
         } else {
             let handle = ((player + 0x9c) as *const u32).read_unaligned();
-            match vehicle_ped_is_in(base, player, handle) {
+            match vehicle_ped_is_in::<false>(base, player, handle) {
                 None => Seat::None,
-                Some(veh) if is_driver_of(base, veh, player) => {
-                    classify_driver_seat(vehicle_model_type(veh))
+                Some(veh) if is_driver_of::<false>(base, veh, player) => {
+                    classify_driver_seat(vehicle_model_type::<false>(veh))
                 }
                 Some(_) => Seat::Passenger,
             }
@@ -545,7 +633,7 @@ pub(crate) unsafe fn player_on_foot_at(base: usize) -> Option<[f64; 3]> {
             return None;
         }
         let handle = ((player + 0x9c) as *const u32).read_unaligned();
-        if vehicle_ped_is_in(base, player, handle).is_some() {
+        if vehicle_ped_is_in::<false>(base, player, handle).is_some() {
             return None;
         }
         unpack_place(((player + ENTITY_PLACE_OFF) as *const [f32; 4]).read_unaligned())
@@ -558,32 +646,42 @@ pub(crate) fn knows_build(blake3_hex: &str) -> bool {
 }
 
 /// What the title's frame says of the player (`xiaohu_gpu::moment`): in a
-/// vehicle the vehicle's place, else the player's own.
+/// vehicle the vehicle's place, else the player's own. `playing`: no menu, map
+/// or pause, as the caller found it. The title may be letting go of the player
+/// or the vehicle on another thread, so all of it is read with care.
 ///
 /// # Safety
 /// `base` is the mapped 1.0.2.1 image.
-pub(crate) unsafe fn moment_input(base: usize) -> xiaohu_gpu::moment::Input {
+pub(crate) unsafe fn moment_input(base: usize, playing: bool) -> xiaohu_gpu::moment::Input {
     use xiaohu_gpu::moment::{Input, Ride};
-    if !in_play(base) {
+    if !playing {
         return Input::default();
     }
-    // SAFETY: the 1.0.2.1 image's local player and vehicle, each checked before
-    // it is read through; the place as in `player_on_foot_at`.
+    // SAFETY: the 1.0.2.1 image's local player and vehicle, read through the
+    // kernel; the place as in `player_on_foot_at`.
     unsafe {
-        let cinematic = cinematic_camera_active_in(base).0;
+        let cinematic = other_camera_draws(base);
         let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+        if !ptr_ok(player) || peek::<true, u8>(player + 0x30) != Some(ENTITY_TYPE_PED) {
             return Input::default();
         }
-        let handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let vehicle = vehicle_ped_is_in(base, player, handle);
+        let Some(handle) = peek::<true, u32>(player + 0x9c) else {
+            return Input::default();
+        };
+        let vehicle = vehicle_ped_is_in::<true>(base, player, handle);
         let ride = vehicle.map_or(Ride::Foot, |veh| Ride::Vehicle {
-            drives: is_driver_of(base, veh, player),
-            aircraft: classify_driver_seat(vehicle_model_type(veh)) == Seat::AircraftPilot,
+            drives: is_driver_of::<true>(base, veh, player),
+            aircraft: classify_driver_seat(vehicle_model_type::<true>(veh)) == Seat::AircraftPilot,
         });
         let entity = vehicle.unwrap_or(player);
-        let place = unpack_place(((entity + ENTITY_PLACE_OFF) as *const [f32; 4]).read_unaligned());
-        Input { playing: true, cinematic, ride, place }
+        let place = peek::<true, [f32; 4]>(entity + ENTITY_PLACE_OFF).and_then(unpack_place);
+        Input {
+            playing: true,
+            cinematic,
+            ride,
+            aims: false,
+            place,
+        }
     }
 }
 
@@ -615,15 +713,15 @@ pub fn seat() -> Seat {
                 Seat::None
             } else {
                 ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, ped_handle) {
+                match vehicle_ped_is_in::<false>(base, player, ped_handle) {
                     None => {
                         reason = "no_vehicle_component_or_invalid_ped_handle";
                         Seat::None
                     }
                     Some(veh) => {
                         vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-                        veh_type = vehicle_model_type(veh);
-                        if is_driver_of(base, veh, player) {
+                        veh_type = vehicle_model_type::<false>(veh);
+                        if is_driver_of::<false>(base, veh, player) {
                             reason = "driver";
                             classify_driver_seat(veh_type)
                         } else {
@@ -660,12 +758,14 @@ unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     if dir == dominant {
         return true;
     }
-    // SAFETY: `dir` is a pointer-checked `camBaseDirector*` from `.data`.
-    unsafe {
-        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
-        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
-        paused == 0 && render_state < 3
-    }
+    // SAFETY: a `camBaseDirector*` from `.data`, read through the kernel: this
+    // runs on our threads, and the title lets its directors go at an end.
+    let Some(state) = (unsafe { peek::<true, [u8; 8]>(dir + CAM_DIR_RENDER_STATE_OFF) }) else {
+        return false;
+    };
+    let render_state = u32::from_le_bytes([state[0], state[1], state[2], state[3]]);
+    let paused = state[(CAM_DIR_PAUSED_OFF - CAM_DIR_RENDER_STATE_OFF) as usize];
+    paused == 0 && render_state < 3
 }
 
 unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
@@ -708,9 +808,12 @@ pub fn is_cinematic_camera_active() -> bool {
     active
 }
 
+/// (`SAFE`, here and in what follows: how the title's memory is read, see
+/// [`peek`].)
+///
 /// # Safety
 /// `map` and `pools` may be any values.
-unsafe fn ecs_slot_ptr_with_size(
+unsafe fn ecs_slot_ptr_with_size<const SAFE: bool>(
     ent_idx: usize,
     stride: usize,
     map: u64,
@@ -727,14 +830,11 @@ unsafe fn ecs_slot_ptr_with_size(
     }
     // SAFETY: pointer-shaped tables, the component below the stride.
     unsafe {
-        let slot = (map as *const u16)
-            .add(ent_idx * stride + comp_id)
-            .read_unaligned();
+        let slot = peek::<SAFE, u16>(map + ((ent_idx * stride + comp_id) * 2) as u64)?;
         if slot == 0xffff {
             return None;
         }
-        let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
-        let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
+        let [pool_base, elem_size] = peek::<SAFE, [u64; 2]>(pools + (comp_id * 16) as u64)?;
         if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
             return None;
         }
@@ -745,7 +845,7 @@ unsafe fn ecs_slot_ptr_with_size(
 
 /// # Safety
 /// `map` and `pools` may be any values.
-unsafe fn ecs_slot_ptr(
+unsafe fn ecs_slot_ptr<const SAFE: bool>(
     ent_idx: usize,
     stride: usize,
     map: u64,
@@ -753,12 +853,18 @@ unsafe fn ecs_slot_ptr(
     comp_id: usize,
 ) -> Option<u64> {
     // SAFETY: forwarded to `ecs_slot_ptr_with_size`.
-    unsafe { ecs_slot_ptr_with_size(ent_idx, stride, map, pools, comp_id).map(|(ptr, _)| ptr) }
+    unsafe {
+        ecs_slot_ptr_with_size::<SAFE>(ent_idx, stride, map, pools, comp_id).map(|(ptr, _)| ptr)
+    }
 }
 
 /// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Option<(u64, u64)> {
+unsafe fn ped_comp_with_size<const SAFE: bool>(
+    base: usize,
+    ped_handle: u32,
+    comp_id: usize,
+) -> Option<(u64, u64)> {
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
@@ -767,7 +873,7 @@ unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Op
         let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
         let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
         let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
-        ecs_slot_ptr_with_size(
+        ecs_slot_ptr_with_size::<SAFE>(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
             map,
@@ -779,14 +885,14 @@ unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Op
 
 /// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
+unsafe fn ped_comp<const SAFE: bool>(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
     // SAFETY: forwarded to `ped_comp_with_size`.
-    unsafe { ped_comp_with_size(base, ped_handle, comp_id).map(|(ptr, _)| ptr) }
+    unsafe { ped_comp_with_size::<SAFE>(base, ped_handle, comp_id).map(|(ptr, _)| ptr) }
 }
 
 /// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
+unsafe fn ped_from_pool_ref<const SAFE: bool>(base: usize, ped_ref: u32) -> Option<u64> {
     let idx = ped_ref & INVALID_HANDLE_IDX;
     if idx == INVALID_HANDLE_IDX {
         return None;
@@ -800,10 +906,10 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
         if !ptr_ok(pool) {
             return None;
         }
-        let storage = (pool as *const u64).read_unaligned();
-        let elem_size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
-        let flags_ptr = ((pool + 0x28) as *const u64).read_unaligned();
-        let occ_mask = ((pool + 0x30) as *const u32).read_unaligned();
+        let storage = peek::<SAFE, u64>(pool)?;
+        let elem_size = u64::from(peek::<SAFE, u32>(pool + 0x08)?);
+        let flags_ptr = peek::<SAFE, u64>(pool + 0x28)?;
+        let occ_mask = peek::<SAFE, u32>(pool + 0x30)?;
         if !ptr_ok(storage)
             || !ptr_ok(flags_ptr)
             || occ_mask == 0
@@ -811,40 +917,42 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
         {
             return None;
         }
-        let flag = ((flags_ptr + u64::from(idx) * 4) as *const u32).read_unaligned();
+        let flag = peek::<SAFE, u32>(flags_ptr + u64::from(idx) * 4)?;
         if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
             return None;
         }
         let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
-        (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+        (ptr_ok(ped) && peek::<SAFE, u8>(ped + 0x30)? == ENTITY_TYPE_PED).then_some(ped)
     }
 }
 
 /// # Safety
 /// `base` is the 1.0.2.1 image; `player` a checked pointer.
-unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
+unsafe fn vehicle_ped_is_in<const SAFE: bool>(
+    base: usize,
+    player: u64,
+    ped_handle: u32,
+) -> Option<u64> {
     // SAFETY: the player checked a ped, then its vehicle components.
     unsafe {
-        if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+        if peek::<SAFE, u8>(player + 0x30)? != ENTITY_TYPE_PED {
             return None;
         }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEHICLE) {
-            let flags = ((comp + 0x10) as *const u32).read_unaligned();
-            let veh = ((comp + 0x898) as *const u64).read_unaligned();
-            if flags & PED_IN_VEHICLE_BIT != 0
-                && ptr_ok(veh)
-                && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
-            {
-                return Some(veh);
-            }
-        }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEH_ALT)
-            && ((comp + 0xdb2) as *const u8).read() & 1 != 0
+        let vehicle = |at: u64| {
+            peek::<SAFE, u64>(at).filter(|&veh| {
+                ptr_ok(veh) && peek::<SAFE, u8>(veh + 0x30) == Some(ENTITY_TYPE_VEHICLE)
+            })
+        };
+        if let Some(comp) = ped_comp::<SAFE>(base, ped_handle, PED_COMP_VEHICLE)
+            && peek::<SAFE, u32>(comp + 0x10)? & PED_IN_VEHICLE_BIT != 0
+            && let Some(veh) = vehicle(comp + 0x898)
         {
-            let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-            if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
-                return Some(veh);
-            }
+            return Some(veh);
+        }
+        if let Some(comp) = ped_comp::<SAFE>(base, ped_handle, PED_COMP_VEH_ALT)
+            && peek::<SAFE, u8>(comp + 0xdb2)? & 1 != 0
+        {
+            return vehicle(comp + 0xda0);
         }
         None
     }
@@ -852,7 +960,7 @@ unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option
 
 /// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
+unsafe fn veh_seat_comp<const SAFE: bool>(base: usize, veh_handle: u32) -> Option<u64> {
     if (veh_handle & 0x003e_0000) != 0x0004_0000 {
         return None;
     }
@@ -868,27 +976,25 @@ unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
         }
         let map = ((reg + 0x20) as *const u64).read_unaligned();
         let pools = ((reg + 0x30) as *const u64).read_unaligned();
-        ecs_slot_ptr(ent_idx, stride, map, pools, comp_slot)
+        ecs_slot_ptr::<SAFE>(ent_idx, stride, map, pools, comp_slot)
     }
 }
 
 /// # Safety
 /// `base` is the 1.0.2.1 image; `veh` a checked vehicle.
-unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
+unsafe fn is_driver_of<const SAFE: bool>(base: usize, veh: u64, player: u64) -> bool {
     // SAFETY: the vehicle's seat manager (`seat_comp + 0x40`) and its driver's ped.
-    unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        let Some(seat_comp) = veh_seat_comp(base, veh_handle) else {
-            return false;
-        };
-        let seat_mgr = seat_comp + 0x40;
-        let driver_seat = (seat_mgr as *const u8).read() as usize;
+    let driver = || unsafe {
+        let veh_handle = peek::<SAFE, u32>(veh + 0x9c)?;
+        let seat_mgr = veh_seat_comp::<SAFE>(base, veh_handle)? + 0x40;
+        let driver_seat = u64::from(peek::<SAFE, u8>(seat_mgr)?);
         if driver_seat > 0x0f {
-            return false;
+            return None;
         }
-        let ped_ref = ((seat_mgr + 0x44 + (driver_seat * 4) as u64) as *const u32).read_unaligned();
-        ped_from_pool_ref(base, ped_ref) == Some(player)
-    }
+        let ped_ref = peek::<SAFE, u32>(seat_mgr + 0x44 + driver_seat * 4)?;
+        ped_from_pool_ref::<SAFE>(base, ped_ref)
+    };
+    driver() == Some(player)
 }
 
 fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
@@ -901,20 +1007,20 @@ fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
 
 /// # Safety
 /// `veh` may be any value.
-unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
+unsafe fn vehicle_model_type<const SAFE: bool>(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
         return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
-        let model_info = ((veh + 0x20) as *const u64).read_unaligned();
+        let model_info = peek::<SAFE, u64>(veh + 0x20)?;
         if !ptr_ok(model_info)
-            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
+            || peek::<SAFE, u8>(model_info + 0x99)? & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
             return None;
         }
-        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
+        peek::<SAFE, u32>(model_info + VEH_MODEL_TYPE_OFF)
     }
 }
 
@@ -930,7 +1036,7 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
             return None;
         }
         let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON)?;
+        let (comp, elem_size) = ped_comp_with_size::<false>(base, ped_handle, PED_COMP_WEAPON)?;
         if elem_size < PED_WEAPON_HASH_OFF + 4 {
             return None;
         }
@@ -956,7 +1062,7 @@ pub(crate) fn binoculars_equipped() -> bool {
         let player = ptr((base + LOCAL_PLAYER) as u64)?;
         let handle = u32::from_le_bytes(read(player + 0x9c)?);
         // SAFETY: BASE is published only for the validated title build.
-        let (comp, size) = unsafe { ped_comp_with_size(base, handle, 0x19) }?;
+        let (comp, size) = unsafe { ped_comp_with_size::<true>(base, handle, 0x19) }?;
         if size < 0x90 {
             return None;
         }
@@ -1031,8 +1137,12 @@ mod tests {
         for (vehicle_type, aircraft) in [(0, false), (1, true), (5, true), (6, true), (9, false)] {
             model[VEH_MODEL_TYPE_OFF as usize / 4] = vehicle_type;
             // SAFETY: vehicle and model cover the offsets read by vehicle_model_type.
-            let seat = classify_driver_seat(unsafe { vehicle_model_type(vehicle.0.as_ptr() as u64) });
-            assert_eq!(seat == Seat::AircraftPilot, aircraft);
+            let kinds = unsafe {
+                let at = vehicle.0.as_ptr() as u64;
+                [vehicle_model_type::<false>(at), vehicle_model_type::<true>(at)]
+            };
+            assert_eq!(kinds[0], kinds[1], "read as it is and with care");
+            assert_eq!(classify_driver_seat(kinds[0]) == Seat::AircraftPilot, aircraft);
         }
     }
 
@@ -1150,6 +1260,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_pause_is_read_by_itself() {
+        // (Zeroed memory: only the pages touched are ever there.)
+        let mut arena = vec![0u8; MENU_PAUSE + 16];
+        let base = arena.as_ptr() as usize;
+        // SAFETY: `arena` reaches past the last of the five.
+        let read = || unsafe { stops(base) };
+        assert_eq!(read(), [false, false, false, false, true], "no player");
+        write_u64(&mut arena, LOCAL_PLAYER, 0x10_0000);
+        assert_eq!(read(), [false; 5]);
+        for (i, at) in [UI_FRONTEND_ACTIVE, USER_PAUSE, MENU_PAUSE, SYS_PAUSE].into_iter().enumerate() {
+            arena[at] = 1;
+            assert_eq!(read(), std::array::from_fn(|k| k == i));
+            arena[at] = 0;
+        }
+    }
+
+    /// The list of the directors that draw, as the title writes it: play alone
+    /// is no sign; any other in it is one, from its first frame of a blend to
+    /// its last, whichever is the dominant one.
+    #[test]
+    fn a_camera_that_blends_in_is_another_camera_from_its_first_frame() {
+        const PLAY: u64 = 0x10_0000;
+        const SCENE: u64 = 0x20_0000;
+        let mut arena = vec![0u8; CAM_GAMEPLAY_DIRECTOR + 16];
+        let base = arena.as_ptr() as usize;
+        let mut other = |play: u64, dominant: u64, drawing: &[u64]| {
+            write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, play);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dominant);
+            write_u32(&mut arena, CAM_DRAWING_COUNT, drawing.len() as u32);
+            for (i, dir) in drawing.iter().take(CAM_DRAWING_MOST).enumerate() {
+                write_u64(&mut arena, CAM_DRAWING + i * CAM_DRAWING_STRIDE, *dir);
+            }
+            // SAFETY: `arena` reaches past the last of the slots.
+            unsafe { other_camera_draws(base) }
+        };
+        assert!(!other(PLAY, PLAY, &[PLAY]), "walking, driving, aiming");
+        assert!(other(PLAY, PLAY, &[PLAY, SCENE]), "it blends in");
+        assert!(other(PLAY, SCENE, &[PLAY, SCENE]));
+        assert!(other(PLAY, SCENE, &[SCENE]));
+        assert!(other(PLAY, PLAY, &[SCENE, PLAY]), "it blends out");
+        // Nothing known is no play.
+        assert!(other(0, 0, &[]) && other(PLAY, 0, &[PLAY]) && other(PLAY, PLAY, &[]));
+        assert!(other(PLAY, PLAY, &[PLAY; CAM_DRAWING_MOST + 1]), "no such list");
+    }
+
+    #[test]
+    fn a_scene_a_cut_and_a_fade_are_read_by_themselves() {
+        let mut arena = vec![0u8; SCENES + 16];
+        write_u32(&mut arena, FADE_RUNS, u32::MAX);
+        let base = arena.as_ptr() as usize;
+        // SAFETY: `arena` reaches past the last of them.
+        let read = || unsafe { picture_signs(base) };
+        assert_eq!(read(), [false; 3], "play: no fade runs, nothing is covered");
+        // A scene that is there and does not play.
+        write_u32(&mut arena, SCENES, 1);
+        assert_eq!(read(), [false; 3]);
+        write_u32(&mut arena, SCENES, 1 | SCENE_PLAYS);
+        assert_eq!(read(), [true, false, false]);
+        write_u32(&mut arena, SCENES, 0);
+        for flag in [4, 8] {
+            arena[CAM_FRAME_FLAGS] = flag;
+            assert_eq!(read(), [false, true, false]);
+        }
+        arena[CAM_FRAME_FLAGS] = 0x33;
+        assert_eq!(read(), [false; 3], "other flags of the camera's frame");
+        // A fade from its first frame, held black, and what is still drawn of it.
+        write_u32(&mut arena, FADE_RUNS, 0);
+        assert_eq!(read(), [false, false, true]);
+        write_u32(&mut arena, FADE_RUNS, u32::MAX);
+        for at in [FADE_COVERS, FADE_DRAWN] {
+            for part in [0.01f32, 1.0, f32::NAN] {
+                write_u32(&mut arena, at, part.to_bits());
+                assert_eq!(read(), [false, false, true], "{part}");
+            }
+            write_u32(&mut arena, at, 0);
+        }
+        assert_eq!(read(), [false; 3]);
+    }
+
+    /// The player's memory goes away while it is read: no input, no fault.
+    #[cfg(windows)]
+    #[test]
+    fn a_player_that_is_gone_is_no_player() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let base = arena.as_ptr() as usize;
+        // SAFETY: `arena` covers the globals; what they point to is read
+        // through the kernel.
+        let playing = || unsafe { moment_input(base, true) }.playing;
+        // None, and the end of the address space, where nothing is ever mapped.
+        for player in [0u64, 0x7fff_ffff_0000] {
+            write_u64(&mut arena, LOCAL_PLAYER, player);
+            assert!(!playing(), "{player:#x}");
+        }
+        let mut ped = vec![0u8; 0x100];
+        ped[0x30] = ENTITY_TYPE_PED;
+        write_u64(&mut arena, LOCAL_PLAYER, ped.as_ptr() as u64);
+        assert!(playing(), "on foot, without a vehicle's component");
     }
 
     #[test]

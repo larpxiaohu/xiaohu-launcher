@@ -1718,7 +1718,8 @@ pub fn capture_full() -> bool {
 static CAPTURE_ASYNC: OnceLock<bool> = OnceLock::new();
 
 /// Resolve `XIAOHU_CAPTURE_ASYNC` (alias `VICTORY_CAPTURE_ASYNC`) on the
-/// startup thread (default off until it shows a measured gain; `1` turns it on).
+/// startup thread (on by default: read back beside the frame, a picture cost
+/// the present thread 39 to 62 ms; every measuring run since 14 Dec used it).
 ///
 /// When on, presented-frame captures (`XIAOHU_CAPTURE=<folder>`) and Photo
 /// Mode screenshots record their readback copy on the frame being shown,
@@ -1726,7 +1727,7 @@ static CAPTURE_ASYNC: OnceLock<bool> = OnceLock::new();
 /// thread so the present/relay thread never drains the GPU or stalls on PNG
 /// encoding. Set `0` to restore the previous synchronous readback path.
 pub fn init_capture_async() {
-    env_bool_default_off_with_alias(
+    env_bool_with_alias(
         &CAPTURE_ASYNC,
         "XIAOHU_CAPTURE_ASYNC",
         "VICTORY_CAPTURE_ASYNC",
@@ -3557,7 +3558,7 @@ fn capture_async_startup_thread_and_alias() {
     if std::env::var(CHILD).as_deref() != Ok("1") {
         let test = std::thread::current().name().unwrap().to_owned();
         let cases: [(Option<&str>, Option<&str>, bool); 5] = [
-            (None, None, false),
+            (None, None, true),
             (Some("0"), None, false),
             (Some("1"), None, true),
             (None, Some("0"), false),

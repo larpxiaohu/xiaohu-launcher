@@ -1027,6 +1027,8 @@ impl std::hash::Hash for ByteViewKey {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// Work left out of this frame whose other half comes later in the list.
+    rests_behind: crate::rests::Behind,
     pairs: crate::drawpairs::History,
     /// Title command list type (`Direct` / `Compute`) for `crate::devloss` ring tracking.
     list_type: crate::devloss::ListType,
@@ -10934,6 +10936,7 @@ impl State {
     /// `XIAOHU_SKIP_FRESH_STATE_CLEAR=verify` and unit tests).
     fn first_dirty_field(&self) -> Option<&'static str> {
         let State {
+            rests_behind,
             pairs: _,
             list_type: _,
             pipeline,
@@ -11038,6 +11041,7 @@ impl State {
             recorder_counts: _,
         } = self;
         if *pipeline != 0 { return Some("pipeline"); }
+        if !rests_behind.is_clear() { return Some("rests_behind"); }
         if *heaps != [0; 2] { return Some("heaps"); }
         if !graphics.is_empty() { return Some("graphics"); }
         if !compute.is_empty() { return Some("compute"); }
@@ -11189,6 +11193,7 @@ impl State {
     /// metadata are intentionally excluded.
     pub(crate) fn estimated_payload_bytes(&self) -> usize {
         let State {
+            rests_behind: _,
             pairs: _,
             list_type: _,
             pipeline: _,
@@ -11417,6 +11422,7 @@ impl State {
         self.flush_bind_counts();
         use crate::host::Reuse;
         let State {
+            rests_behind,
             pairs: _,
             list_type: _,
             pipeline,
@@ -11582,6 +11588,7 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *host_rests = 0;
+        *rests_behind = Default::default();
         *heap_tables = [(0, [0; 2], 0); 2];
         *heap_tables_epoch = 0;
         dynamic.reuse();
@@ -12371,6 +12378,7 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        list.depth_target(self.depth as This);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -16710,6 +16718,12 @@ impl State {
             }
         };
         let p: &HostPipeline = &p_ref;
+        // Work that rests in this frame: nothing to record.
+        if crate::rests::any(&self.rests_behind)
+            && p.stages.first().is_some_and(|s| crate::rests::left_out(&self.rests_behind, &s.shader.hash))
+        {
+            return;
+        }
         let sent_flags = self.sent.flags();
         let dispatch_fast = sent_flags & SENT_FLAG_DISPATCH_FAST != 0;
         let static_meta_on = sent_flags & SENT_FLAG_STATIC_META != 0;
@@ -16786,6 +16800,11 @@ impl State {
         {
             list.draw_counts.dispatched();
             return;
+        }
+        if crate::twin_late::upscale()
+            && p.stages.first().is_some_and(|s| crate::twin_late::is_depth_upscale(&s.shader.hash))
+        {
+            self.note_depth_upscale();
         }
         if !self.bind::<CAMERA>(list, p, true, crate::devloss::DrawKind::Dispatch) {
             list.draw_counts.dropped();
@@ -17375,6 +17394,18 @@ impl State {
         list.depth_copied(source as This, dest as This, groups)
     }
 
+    /// Notes the depth texture `CS_DepthUpscale` is about to write
+    /// (`crate::twin_late`): the view at root 1, offset 8.
+    fn note_depth_upscale(&self) {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else { return };
+        let Some(raw) = crate::descriptor::view(table + 8 * 4) else { return };
+        if let View::Unordered(dest, ..) = crate::descriptor::host::placed_texture(&raw).unwrap_or(raw)
+            && let Some((copy, Some(_))) = crate::resource::host_side(dest as This)
+        {
+            crate::twin_late::note_upscaled(copy.serial);
+        }
+    }
+
     /// The view at `(slot, offset)` of the compute tables as the title bound
     /// them, whether the current program reads it or not: its texture, that
     /// one's description, and a handle to the view in `host_heap`.
@@ -17463,6 +17494,93 @@ impl State {
         let ran = crate::refl_calm::restore(list, host_heap, target, &copy.texture, layout, slots);
         list.hold(Box::new(copy));
         ran
+    }
+
+    /// Ahead of the title's check of one of its light caches: half of its
+    /// cells are left for the next frame ([`crate::lite_cache`]). False if it
+    /// recorded nothing: anything not as expected is the title's own way.
+    fn lite_cache_with(&mut self, list: &HostList, cache: crate::lite_cache::Cache, arguments: u64) -> bool {
+        use crate::lite_cache::{ARGS_BYTES, Buffers, CELLS, COUNTS, COUNTS_BYTES, GRID, GRID_BYTES, SLOTS, fits_format, room};
+        type Held = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+        if !xiaohu_shader::emit::hw_rt() || !crate::lite_cache::ready() {
+            return false;
+        }
+        let view = |(slot, offset): (u8, u32)| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else { return None };
+            crate::descriptor::view(table + u64::from(offset) * 4)
+        };
+        let buffer = |at, lists: bool| -> Option<Held> {
+            let raw = view(at)?;
+            let format = match &raw {
+                View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words)) => words[0],
+                View::Placed(_, _, words) => words[0],
+                _ => return None,
+            };
+            if lists && !fits_format(crate::resource::pc_format(format)) {
+                once!(format, "light caches: a list of the title's has another format; it checks all cells");
+                return None;
+            }
+            let (copy, address, len) = crate::descriptor::host::buffer_copy(&raw)?;
+            Some((copy.shared(), address, len))
+        };
+        let grid = match view(GRID) {
+            Some(View::Constant(address, size)) if u64::from(size) >= GRID_BYTES => {
+                crate::descriptor::host::find_in_list(address, u64::from(size)).map(|copy| (copy, address, GRID_BYTES))
+            }
+            _ => None,
+        };
+        let args = crate::descriptor::host::find_in_list(arguments, ARGS_BYTES).map(|copy| (copy, arguments, ARGS_BYTES));
+        let (Some(cells), Some(slots), Some(counts), Some(args), Some(grid)) =
+            (buffer(CELLS, true), buffer(SLOTS, true), buffer(COUNTS, false), args, grid)
+        else {
+            once!("light caches: a buffer of the title's check is not where it is looked for; it checks all cells");
+            return false;
+        };
+        let Some(room) = room(cells.2, slots.2).filter(|_| counts.2 >= COUNTS_BYTES) else {
+            once!(cells = cells.2, slots = slots.2, counts = counts.2, "light caches: lists of another size; the title checks all cells");
+            return false;
+        };
+        // What the dispatches write is the title's own: only in memory the
+        // GPU owns, where nothing brings an older copy back.
+        let writable = |(copy, address, len): &Held| {
+            const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+            copy.only_held()
+                && !copy.uploaded()
+                && copy.host_shape().1.0 & UNORDERED != 0
+                && address.is_multiple_of(4)
+                && copy.offset_in(*address).is_some()
+                && copy.left(*address) >= *len
+        };
+        let readable = |(copy, address, len): &Held| {
+            address.is_multiple_of(4) && copy.offset_in(*address).is_some() && copy.left(*address) >= *len
+        };
+        if ![&cells, &slots, &counts, &args].into_iter().all(writable) || !readable(&grid) {
+            once!("light caches: a buffer of the title's check is not in memory the GPU owns; it checks all cells");
+            return false;
+        }
+        for (held, who, writes) in [
+            (&cells, Who::TableUav, true),
+            (&slots, Who::TableUav, true),
+            (&counts, Who::TableUav, false),
+            (&args, Who::Indirect, true),
+            (&grid, Who::TableCbv, false),
+        ] {
+            let (copy, address, len) = held;
+            copy.refresh(list, *address, *len, Ask::sized(who, *len));
+            if writes {
+                copy.gpu_writes(list, *address, *len);
+            }
+        }
+        let gpu = |(copy, address, _): &Held| copy.gpu(*address);
+        let at = Buffers {
+            cells: gpu(&cells),
+            slots: gpu(&slots),
+            counts: gpu(&counts),
+            args: gpu(&args),
+            grid: gpu(&grid),
+            room,
+        };
+        crate::lite_cache::before_check(list, cache, at)
     }
 
     /// The camera's constants as the title's table names them.
@@ -18869,6 +18987,7 @@ impl State {
                     }
                     crate::barriers::drop_covered::work(list);
                     crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
+                    let audited = self.audit_begins(list, None);
                     if first_mesh_draw {
                         let t0 = std::time::Instant::now();
                         // SAFETY: an open list with everything set; D3D12 caps mesh
@@ -18884,6 +19003,7 @@ impl State {
                             l6.DispatchMesh(x.min(crate::indirect::PART), 1, 1);
                         });
                     }
+                    crate::vis_audit::ends(list, audited);
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -18908,18 +19028,17 @@ impl State {
         }
     }
 
-    /// Lowers the budget of the bound light cache schedule to what is due in
-    /// a frame of this length ([`crate::cache_turns`]). Some(slot, place) if
-    /// it did: the title's own is to be put back behind the dispatch.
-    fn fewer_turns(&mut self, hz: u32) -> Option<(u32, u32)> {
+    /// Lowers the budget of the bound light cache schedule to `cells`
+    /// ([`crate::cache_turns::cells_for`]). Some(slot, place) if it did: the
+    /// title's own is to be put back behind the dispatch.
+    fn fewer_turns(&mut self, cells: u32) -> Option<(u32, u32)> {
+        if cells >= crate::cache_turns::BUDGET {
+            return None;
+        }
         let Some((slot, at)) = crate::cache_turns::budget_at(self.compute.iter().map(Root::words)) else {
             once!("light caches: the title's budget is not where it is looked for; it stays as it is");
             return None;
         };
-        let cells = crate::cache_turns::budget(hz);
-        if cells >= crate::cache_turns::BUDGET {
-            return None;
-        }
         once!(cells, slot, at, "light caches: fewer cells by turns in a frame (first time)");
         self.set_constants(true, slot, &[cells], at);
         Some((slot, at))
@@ -22330,11 +22449,13 @@ impl State {
             // SAFETY: an open list with everything set.
             crate::barriers::drop_covered::work(list);
             crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
+            let audited = self.audit_begins(list, None);
             unsafe {
                 crate::bind_watch::time(crate::bind_watch::Call::Draw, || {
                     list.list.DrawInstanced(count, instances, from, first_instance);
                 })
             };
+            crate::vis_audit::ends(list, audited);
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -22364,6 +22485,19 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Right before one draw call is recorded into `list`, with everything
+    /// set: in a frame `crate::vis_audit` counts, the call's queries begin
+    /// (`crate::vis_audit::ends` behind it). `records`: an indirect one's.
+    #[inline(always)]
+    fn audit_begins(&self, list: &HostList, records: Option<u32>) -> Option<u32> {
+        if !crate::vis_audit::now() {
+            return None;
+        }
+        let p = crate::pipeline::peek_host_pipeline(self.pipeline as This)?;
+        let area = self.viewports.first().map_or(0, |v| v.Width as u64 * v.Height.abs() as u64);
+        crate::vis_audit::begins(list, crate::vis_audit::Program::of(&p), records, area)
     }
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
@@ -22542,11 +22676,13 @@ impl State {
             // SAFETY: an open list with everything set.
             crate::barriers::drop_covered::work(list);
             crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
+            let audited = self.audit_begins(list, None);
             unsafe {
                 crate::bind_watch::time(crate::bind_watch::Call::Draw, || {
                     list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance);
                 })
             };
+            crate::vis_audit::ends(list, audited);
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -22711,11 +22847,16 @@ impl State {
             crate::pipeline::ResolvedPipeline::Ready(p) if kind != DISPATCH && self.masked_out_with(&p) => {
                 (Err(DrawSkip::Masked), IndirectOutcome::Ran)
             }
-            // A check of the light caches that is not due: nothing to record.
+            // A check of the light caches that is not due, or work that rests
+            // in this frame: nothing to record.
             crate::pipeline::ResolvedPipeline::Ready(p)
                 if kind == DISPATCH
                     && (max, count) == (1, None)
-                    && p.stages.first().is_some_and(|s| crate::light_check::left_out(&s.shader.hash)) =>
+                    && p.stages.first().is_some_and(|s| {
+                        crate::light_check::left_out(&s.shader.hash)
+                            || (crate::rests::any(&self.rests_behind)
+                                && crate::rests::left_out(&self.rests_behind, &s.shader.hash))
+                    }) =>
             {
                 (Err(DrawSkip::Masked), IndirectOutcome::Ran)
             }
@@ -22730,12 +22871,24 @@ impl State {
                     self.host_roots[1] = 0;
                     self.sent.begin(true);
                 }
+                // Of the check, half of the cells.
+                if kind == DISPATCH
+                    && crate::lite_cache::on()
+                    && !list.is_compute()
+                    && (max, count) == (1, None)
+                    && let Some(cache) = p.stages.first().and_then(|s| crate::lite_cache::check_of(&s.shader.hash))
+                    && crate::rests::open()
+                    && self.lite_cache_with(list, cache, arguments)
+                {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                    self.sent.begin(true);
+                }
                 // The title's budget of light cache cells, for this one dispatch.
                 let turns = if kind == DISPATCH
-                    && let Some(hz) = crate::cache_turns::hz()
-                    && p.stages.first().is_some_and(|s| crate::cache_turns::is_schedule(&s.shader.hash))
+                    && let Some(cells) = p.stages.first().and_then(|s| crate::cache_turns::cells_for(&s.shader.hash))
                 {
-                    self.fewer_turns(hz)
+                    self.fewer_turns(cells)
                 } else {
                     None
                 };
@@ -23023,6 +23176,7 @@ impl State {
                         && count.is_none()
                         && max > 0
                         && !crate::cardzones::is_on()
+                        && !crate::vis_audit::now()
                         && !crate::host::dred_on()
                         && !indirect_refresh_guard()
                         && !(crate::indirect_gate::on() && crate::indirect_gate::mesh_on())
@@ -23245,6 +23399,7 @@ impl State {
                     && !first_mesh_draw
                     && !list.queries().open()
                     && !crate::cardzones::is_on()
+                    && !crate::vis_audit::now()
                     && !crate::host::dred_on()
                     && !indirect_refresh_guard()
                     && self.host_pipeline == p.pso.as_raw() as usize
@@ -23306,6 +23461,7 @@ impl State {
                     } else {
                         crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
                     }
+                    let audited = if kind == DISPATCH { None } else { self.audit_begins(list, Some(max)) };
                     unsafe {
                         if let Some((base, plan, signature)) = &parts {
                             crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
@@ -23323,6 +23479,7 @@ impl State {
                             })
                         }
                     };
+                    crate::vis_audit::ends(list, audited);
                 }
                 if let Some(t0) = first_mesh_t0 {
                     crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
@@ -23562,6 +23719,7 @@ impl State {
             } else {
                 crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
             }
+            let audited = if kind == DISPATCH { None } else { self.audit_begins(list, Some(max)) };
             unsafe {
                 if let Some((base, plan, signature)) = &parts {
                     crate::indirect::execute_split(list, signature, (bounded_ref, at), *base, *plan);
@@ -23579,6 +23737,7 @@ impl State {
                     })
                 }
             };
+            crate::vis_audit::ends(list, audited);
             if let Some(t0) = first_mesh_t0 {
                 crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
             }
@@ -23868,6 +24027,7 @@ impl State {
             } else {
                 crate::barriers::dirty_stages::mark_gfx(list, !self.targets.is_empty(), self.depth != 0);
             }
+            let audited = if kind == DISPATCH { None } else { self.audit_begins(list, Some(max)) };
             unsafe {
                 if let Some((base, plan, signature)) = &parts {
                     crate::indirect::execute_split(list, signature, (&bounded, at), *base, *plan);
@@ -23885,6 +24045,7 @@ impl State {
                     })
                 }
             };
+            crate::vis_audit::ends(list, audited);
             if let Some(t0) = first_mesh_t0 {
                 crate::pipeline::note_first_mesh_draw(t0.elapsed().as_nanos() as u64);
             }

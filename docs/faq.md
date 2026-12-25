@@ -79,6 +79,15 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 ### 11. Why does Xiaohu refuse to start when started from another launcher?
 `victory.exe` checks for the launcher token set by `Xiaohu-Launcher.cmd`, `PLAY_FRAMEGEN.cmd`, and `PLAY_16GB.cmd` because starting `victory.exe` directly from another launcher skips card/RAM profiles, upscaler and frame-generation routing, and shader preparation. Start the game with `Xiaohu-Launcher.cmd` (or `PLAY_FRAMEGEN.cmd` / `PLAY_16GB.cmd`) inside its folder. Advanced users and scripts that intentionally start `victory.exe` directly can pass `--direct` or set `XIAOHU_ALLOW_DIRECT_START=1`.
 
+### Can I use DLSS 5?
+Yes, with a file of your own, `nvngx_dlssnr.dll`. It does not come with Xiaohu, and we cannot help you get one. Only NVIDIA's unchanged, signed file works, and that file decides which cards it runs on: RTX 50 so far, with driver 616.64 or newer.
+
+1. In the launcher, open **This PC** and click **DLSS 5: use your own file...**. The file is checked and copied into `nvidia-sdk\DLSS5` in the launcher's folder. You can also put it there yourself. Updates leave it alone.
+2. Under **Settings**, turn on **DLSS 5 (your own file)**. DLSS, FSR or XeSS must be the upscaler.
+3. Start the game. The same row in the `F1` menu says whether it runs, or why not: no file, not signed by NVIDIA, driver too old, card not supported yet.
+
+It is untested by us, as we have no such card. If it fails, it turns itself off and you see the game's own picture. Please run `REPORT.cmd` after a try and send us the text: its `DLSS 5:` line says what happened.
+
 ### How do I change screen effects?
 
 On game build 1.0.2.1, the Picture page and settings.ini offer `vignette`, `screen_gradient`, `film_grain`, and `lens_flares`. Each defaults to on (in older settings.ini files without `screen_gradient`, Screen gradient follows `vignette` until set explicitly). Set an effect to off to remove it. Film grain and lens flares are experimental. The existing `motion_blur` setting uses the title’s own value by default.

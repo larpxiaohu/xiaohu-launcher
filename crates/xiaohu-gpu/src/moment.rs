@@ -12,9 +12,12 @@
 //! - The card's time is the title's frame time times the card's busy share of
 //!   the last second ([`note_card_share`]); without that count it is the whole
 //!   frame time.
-//! - "Zoomed" is a field of view well below the usual one of the last seconds:
-//!   aiming, a scope, binoculars. We know of no place where the title says that
-//!   the player aims.
+//! - "Zoomed" is the title's own input context for aiming or for its lock-on
+//!   ([`Input::aims`]), or a field of view well below the usual one of the last
+//!   seconds: a scope, binoculars, aiming where no context says so.
+//!
+//! Whether work may rest in the frame being recorded says [`guard`], from
+//! `crate::guard`; the same [`want`] starts it.
 //!
 //! [`Ramp`] is the way a value should follow: slow enough not to be seen.
 
@@ -168,6 +171,8 @@ pub struct Input {
     pub playing: bool,
     pub cinematic: bool,
     pub ride: Ride,
+    /// The title's input contexts say that the player aims or has locked on.
+    pub aims: bool,
     /// The vehicle's place, or the player's on foot, in metres.
     pub place: Option<[f64; 3]>,
 }
@@ -222,7 +227,7 @@ impl Estimator {
         let jumped = self.moved(input, dt);
         let speed = dot(self.velocity, self.velocity).sqrt();
         self.turned(view, input.cinematic, dt);
-        let zoomed = self.zoomed(input, view, dt);
+        let zoomed = self.zoomed(input, view, dt) || (input.playing && !input.cinematic && input.aims);
         self.ride = input.ride;
         self.view = view;
         if dt <= LONGEST_FRAME_SECONDS {
@@ -261,6 +266,13 @@ impl Estimator {
     /// Into or out of a vehicle in this frame.
     fn changed_ride(&self, input: Input) -> bool {
         (self.ride == Ride::Foot) != (input.ride == Ride::Foot)
+    }
+
+    /// What the guard is to know of the frame with `input`, before its step:
+    /// the camera goes from one seat to another then, and the title may place
+    /// what is around it anew.
+    fn signs_before(&self, input: Input) -> u32 {
+        if input.playing && self.changed_ride(input) { crate::guard::sign::RIDE } else { 0 }
     }
 
     /// Takes the velocity on; whether the place jumped.
@@ -346,6 +358,13 @@ impl Ramp {
         self.now
     }
 
+    /// To the top at once: the picture is another one now, or nothing moves.
+    pub fn snap_high(&mut self) -> f32 {
+        self.now = self.high;
+        self.moving = false;
+        self.now
+    }
+
     /// `dt` seconds on towards `want`. A frame longer than a tenth of a second
     /// counts as that, so that no hitch becomes a step.
     pub fn step(&mut self, want: f32, dt: f32) -> f32 {
@@ -408,6 +427,12 @@ pub fn now() -> Option<Moment> {
     fresh(MADE.load(Relaxed)).then(|| Moment::unpack(SNAPSHOT.load(Relaxed)))
 }
 
+/// Whether there has been a moment at all: then none [`now`] means that the title makes no
+/// frames in the world (a menu, a load), not that nobody can say.
+pub(crate) fn known() -> bool {
+    MADE.load(Relaxed) != 0
+}
+
 fn target_of(value: Option<&str>) -> f32 {
     value
         .and_then(|v| v.trim().parse::<f32>().ok())
@@ -428,6 +453,11 @@ pub(crate) fn note_card_share(percent: Option<f64>) {
     CARD_SHARE.store(share.to_bits(), Relaxed);
 }
 
+/// The card's busy share of the last second, 0 to 1; 1 when it was not counted.
+pub(crate) fn card_share() -> f32 {
+    f32::from_bits(CARD_SHARE.load(Relaxed)).clamp(0.0, 1.0)
+}
+
 fn pack_view(view: View) -> u64 {
     let [x, y, z] = view.forward.map(|v| u64::from((v * 32767.0).round() as i16 as u16));
     let fov = u64::from((view.fov * 100.0).round() as u16);
@@ -440,13 +470,29 @@ fn unpack_view(v: u64) -> Option<View> {
     (v != 0).then(|| View { forward: [at(0), at(16), at(32)], fov })
 }
 
+/// Why nothing may rest in the frame being recorded: bits of
+/// `crate::guard::sign`, 0 when it may. `None` when nothing feeds the moment
+/// (nobody called [`want`], a build without the hook at the frame's begin):
+/// then the guard is closed too. Settled once a frame, before anything of it is
+/// recorded; one atomic load.
+pub fn guard() -> Option<u32> {
+    crate::guard::mask()
+}
+
 /// The title's camera of the frame being recorded, from the thread that
 /// records its upscaler dispatch.
 pub(crate) fn note_camera(camera: impl FnOnce() -> Option<crate::dlssfg::Camera>) {
-    if !wanted() {
+    if !crate::guard::wanted() {
         return;
     }
     let Some(camera) = camera() else { return };
+    crate::guard::note_drawn(&camera);
+    note_view(&camera);
+}
+
+/// The title's camera as its render thread begins a frame (`crate::guard`) or
+/// records its upscaler: with the first of them the moment needs no upscaler.
+pub(crate) fn note_view(camera: &crate::dlssfg::Camera) {
     let back = camera.matrix[2];
     let Some(forward) = unit([-back[0], -back[1], -back[2]]) else { return };
     VIEW.store(pack_view(View { forward, fov: camera.fov_degrees }), Relaxed);
@@ -466,7 +512,12 @@ pub fn sample(input: Input) {
     let (estimator, last) = state.get_or_insert((Estimator::default(), at));
     let dt = at.duration_since(std::mem::replace(last, at)).as_secs_f32();
     let view = if fresh(VIEW_MADE.load(Relaxed)) { unpack_view(VIEW.load(Relaxed)) } else { None };
+    let signs = estimator.signs_before(input);
     let moment = estimator.step(input, view, f32::from_bits(CARD_SHARE.load(Relaxed)), dt);
+    let signs = signs | if moment.jumped { crate::guard::sign::TELEPORT } else { 0 };
+    if signs != 0 {
+        crate::guard::note(signs);
+    }
     SNAPSHOT.store(moment.pack(), Relaxed);
     MADE.store(ms(), Relaxed);
 }
@@ -479,7 +530,7 @@ mod tests {
     const CAR: Ride = Ride::Vehicle { drives: true, aircraft: false };
 
     fn at(x: f64, ride: Ride) -> Input {
-        Input { playing: true, cinematic: false, ride, place: Some([x, 0.0, 0.0]) }
+        Input { playing: true, cinematic: false, ride, aims: false, place: Some([x, 0.0, 0.0]) }
     }
 
     fn looking(degrees: f32, fov: f32) -> Option<View> {
@@ -558,6 +609,22 @@ mod tests {
     }
 
     #[test]
+    fn getting_in_and_out_is_a_sign_for_one_frame_and_driving_is_none() {
+        let mut e = Estimator::default();
+        let mut signs = |ride: Ride| {
+            let input = at(0.0, ride);
+            let signs = e.signs_before(input);
+            e.step(input, None, 1.0, DT);
+            signs
+        };
+        const RIDE: u32 = crate::guard::sign::RIDE;
+        let passenger = Ride::Vehicle { drives: false, aircraft: false };
+        let said = [Ride::Foot, Ride::Foot, CAR, CAR, passenger, CAR, Ride::Foot, Ride::Foot].map(&mut signs);
+        assert_eq!(said, [0, 0, RIDE, 0, 0, 0, RIDE, 0]);
+        assert_eq!(Estimator::default().signs_before(Input { playing: false, ..at(0.0, CAR) }), 0);
+    }
+
+    #[test]
     fn a_pause_lets_the_speed_go() {
         let mut e = Estimator::default();
         let (x, _) = drive(&mut e, 0.0, 30.0, 120, None);
@@ -594,6 +661,28 @@ mod tests {
         assert!(!m.zoomed);
         let (_, m) = drive(&mut e, x, 10.0, 80, looking(0.0, 50.0));
         assert!(!m.zoomed);
+    }
+
+    #[test]
+    fn the_titles_own_word_for_aiming_counts_at_once() {
+        let mut e = Estimator::default();
+        let (x, _) = drive(&mut e, 0.0, 20.0, 80, looking(0.0, 50.0));
+        let aims = Input { aims: true, ..at(x, CAR) };
+        assert!(e.step(aims, looking(0.0, 50.0), 1.0, DT).zoomed);
+        assert!(!e.step(at(x, CAR), looking(0.0, 50.0), 1.0, DT).zoomed);
+        assert!(e.step(aims, None, 1.0, DT).zoomed, "without a camera too");
+        assert!(!e.step(Input { cinematic: true, ..aims }, None, 1.0, DT).zoomed);
+    }
+
+    #[test]
+    fn a_ramp_can_be_at_the_top_at_once_and_goes_down_from_there() {
+        let mut r = Ramp::new(0.7, 1.0, 1.0, 3.0, 0.03);
+        for _ in 0..60 {
+            r.step(0.7, DT);
+        }
+        assert_eq!(r.now(), 0.7);
+        assert_eq!(r.snap_high(), 1.0);
+        assert!((1.0 - r.step(0.7, DT) - 0.3 * DT).abs() < 1e-5);
     }
 
     #[test]

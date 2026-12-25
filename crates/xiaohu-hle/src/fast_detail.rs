@@ -39,8 +39,8 @@ const ASIDE_DEGREES: f32 = 45.0;
 const DOWN_SECONDS: f32 = 1.5;
 const UP_SECONDS: f32 = 3.0;
 const DEAD: f32 = 0.05;
-/// So many times faster back up when the player aims, a cutscene begins or the
-/// title pauses (photo mode).
+/// So many times faster back up when the player aims. (In a cutscene, a menu or
+/// Photo Mode it is back at once: [`stepped`].)
 const HURRY: f32 = 3.0;
 /// As the settings menu's own limits for the two values.
 const DETAIL_LIMITS: [f32; 2] = [0.15, 4.0];
@@ -67,25 +67,27 @@ const NOT_ASKED: u8 = u8::MAX;
 /// Where the two values are, once [`install`] knows.
 static KNOWN: OnceLock<(usize, usize)> = OnceLock::new();
 
-/// What the switch says, read once.
-fn said() -> u8 {
-    static SAID: OnceLock<u8> = OnceLock::new();
-    *SAID.get_or_init(|| match std::env::var(SWITCH).ok().filter(|v| !v.trim().is_empty()) {
-        Some(value) => level_of(Some(value.as_str())),
-        None => u8::from(xiaohu_core::menu_defaults::FAST_DETAIL),
+/// What the switch says, read once; `None`: nothing.
+fn said() -> Option<u8> {
+    static SAID: OnceLock<Option<u8>> = OnceLock::new();
+    *SAID.get_or_init(|| {
+        std::env::var(SWITCH).ok().filter(|v| !v.trim().is_empty()).map(|value| level_of(Some(value.as_str())))
     })
 }
 
 /// The level in force: the menu's, and 2 stays 2 when it is turned on there.
+/// While the brain wants less detail (`xiaohu_gpu::brain`) it is on, unless the
+/// player himself has turned it off, there or by the switch.
 fn level() -> u8 {
-    in_force(ASKED.load(Ordering::Relaxed), said())
+    in_force(ASKED.load(Ordering::Relaxed), said(), xiaohu_gpu::brain::cuts_detail())
 }
 
-fn in_force(asked: u8, said: u8) -> u8 {
-    match asked {
-        NOT_ASKED => said,
-        0 => 0,
-        _ => said.max(1),
+fn in_force(asked: u8, said: Option<u8>, brain: bool) -> u8 {
+    match (asked, said) {
+        (NOT_ASKED, Some(said)) => said,
+        (NOT_ASKED, None) => u8::from(brain || xiaohu_core::menu_defaults::FAST_DETAIL),
+        (0, _) => 0,
+        (_, said) => said.unwrap_or(0).max(1),
     }
 }
 
@@ -136,6 +138,9 @@ pub fn install(detail_at: usize, small_at: usize, each_frame: bool) {
 /// Whether [`frame`] holds the title's object detail distance: from the first
 /// time the switch is on, for the rest of the run.
 pub(crate) fn on() -> bool {
+    if DETAIL_AT.load(Ordering::Relaxed) == 0 && xiaohu_gpu::brain::cuts_detail() && level() != 0 {
+        start();
+    }
     DETAIL_AT.load(Ordering::Relaxed) != 0
 }
 
@@ -155,6 +160,12 @@ fn wanted(moment: Option<Moment>) -> f32 {
 /// Whether full detail is wanted soon rather than unseen.
 fn hurries(moment: Option<Moment>) -> bool {
     moment.is_some_and(|m| m.zoomed || m.cinematic || !m.playing)
+}
+
+/// The part of the usual detail for this frame. Whole at once where the title
+/// is left to its own way (`xiaohu_gpu::guard`): a cutscene, a menu, Photo Mode.
+fn stepped(ramp: &mut Ramp, own_way: bool, goal: f32, dt: f32) -> f32 {
+    if own_way { ramp.snap_high() } else { ramp.step(goal, dt) }
 }
 
 /// One value of the title's that is held at a part of what it would be.
@@ -215,6 +226,8 @@ impl Held {
 
 struct State {
     ramp: Ramp,
+    /// The usual distance the layer's options asked for in the last frame.
+    asked: Option<f32>,
     detail: Held,
     small: Held,
     last: Option<Instant>,
@@ -223,27 +236,68 @@ struct State {
     said: u32,
 }
 
+impl State {
+    const fn new() -> Self {
+        State {
+            ramp: Ramp::new(LOWEST, 1.0, DOWN_SECONDS, UP_SECONDS, DEAD),
+            asked: None,
+            detail: Held { usual: 0.0, wrote: None },
+            small: Held { usual: 0.0, wrote: None },
+            last: None,
+            lowered: false,
+            lowest: 1.0,
+            said: 0,
+        }
+    }
+
+    /// Writes the usual values back where ours stand; whether any did.
+    ///
+    /// # Safety
+    /// Each place is a `f32` global of the title's, or 0 for none.
+    unsafe fn give_back(&mut self, detail_at: usize, small_at: usize) -> bool {
+        if self.detail.wrote.is_none() && self.small.wrote.is_none() {
+            return false;
+        }
+        self.ramp.snap_high();
+        // SAFETY: the caller's.
+        unsafe {
+            self.detail.hold(detail_at, self.asked, 1.0, DETAIL_LIMITS);
+            self.small.hold(small_at, None, 1.0, SMALL_LIMITS);
+        }
+        true
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State::new());
+
+/// Gives the usual values back now, from the thread that asks: for a pause or
+/// Photo Mode in which the title's frame does not call [`frame`].
+pub(crate) fn give_back() {
+    let detail_at = DETAIL_AT.load(Ordering::Acquire);
+    if detail_at == 0 {
+        return;
+    }
+    // Taken: the title's frame is in [`frame`], which does the same.
+    let Ok(mut state) = STATE.try_lock() else { return };
+    // SAFETY: `install` got the addresses from the table of this very build.
+    if unsafe { state.give_back(detail_at, SMALL_AT.load(Ordering::Relaxed)) } {
+        xiaohu_gpu::brain::note_detail(1.0);
+    }
+}
+
 /// One frame of the title, while [`on`]: `asked` is the object detail distance
 /// the layer's own options ask for (`None`: the title's).
 pub(crate) fn frame(asked: Option<f32>) {
-    static STATE: Mutex<State> = Mutex::new(State {
-        ramp: Ramp::new(LOWEST, 1.0, DOWN_SECONDS, UP_SECONDS, DEAD),
-        detail: Held { usual: 0.0, wrote: None },
-        small: Held { usual: 0.0, wrote: None },
-        last: None,
-        lowered: false,
-        lowest: 1.0,
-        said: 0,
-    });
     // Two frames at once do not happen; if they did, one is enough.
     let Ok(mut state) = STATE.try_lock() else { return };
     let state = &mut *state;
+    state.asked = asked;
     let at = Instant::now();
     let dt = state.last.replace(at).map_or(0.0, |last| at.duration_since(last).as_secs_f32());
     let moment = moment::now();
     let dt = if hurries(moment) { dt.min(0.1 / HURRY) * HURRY } else { dt };
     let goal = if level() == 0 { 1.0 } else { wanted(moment) };
-    let factor = state.ramp.step(goal, dt);
+    let factor = stepped(&mut state.ramp, xiaohu_gpu::guard::own_way_in_tick(), goal, dt);
     // SAFETY: `install` got the addresses from the table of this very build.
     unsafe {
         // The load governor's part of the same value: the lower one counts.
@@ -251,6 +305,7 @@ pub(crate) fn frame(asked: Option<f32>) {
         state.detail.hold(DETAIL_AT.load(Ordering::Acquire), asked, part, DETAIL_LIMITS);
         state.small.hold(SMALL_AT.load(Ordering::Relaxed), None, 1.0 / factor, SMALL_LIMITS);
     }
+    xiaohu_gpu::brain::note_detail(factor);
     state.lowest = state.lowest.min(factor);
     let lowered = factor < 1.0;
     if lowered != state.lowered {
@@ -297,11 +352,24 @@ mod tests {
 
     #[test]
     fn the_menu_goes_over_the_switch_and_keeps_its_second_level() {
-        for said in 0..=2 {
-            assert_eq!(in_force(NOT_ASKED, said), said);
-            assert_eq!(in_force(0, said), 0);
+        for brain in [false, true] {
+            for said in 0..=2 {
+                assert_eq!(in_force(NOT_ASKED, Some(said), brain), said);
+                assert_eq!(in_force(0, Some(said), brain), 0);
+            }
+            assert_eq!(in_force(0, None, brain), 0, "turned off in the menu");
+            assert_eq!([0, 1, 2].map(|said| in_force(1, Some(said), brain)), [1, 1, 2]);
+            assert_eq!(in_force(1, None, brain), 1);
         }
-        assert_eq!([0, 1, 2].map(|said| in_force(1, said)), [1, 1, 2]);
+    }
+
+    /// The brain (`xiaohu_gpu::brain`) has it only where the player said nothing.
+    #[test]
+    fn a_chosen_off_wins_over_the_brain() {
+        assert_eq!(in_force(NOT_ASKED, None, true), 1);
+        assert_eq!(in_force(NOT_ASKED, None, false), u8::from(xiaohu_core::menu_defaults::FAST_DETAIL));
+        assert_eq!(in_force(NOT_ASKED, Some(0), true), 0);
+        assert_eq!(in_force(0, None, true), 0);
     }
 
     #[test]
@@ -360,6 +428,24 @@ mod tests {
         }
     }
 
+    /// One frame of a cutscene, a menu or Photo Mode and three: whole detail in
+    /// each, and behind them down again as slowly as ever.
+    #[test]
+    fn a_cutscene_has_whole_detail_from_its_first_frame() {
+        for trip in [1, 3] {
+            let mut ramp = Ramp::new(LOWEST, 1.0, DOWN_SECONDS, UP_SECONDS, DEAD);
+            for _ in 0..100 {
+                stepped(&mut ramp, false, wanted(Some(at(130.0))), 0.025);
+            }
+            assert_eq!(ramp.now(), LOWEST);
+            for _ in 0..trip {
+                assert_eq!(stepped(&mut ramp, true, wanted(Some(at(130.0))), 0.025), 1.0);
+            }
+            let next = stepped(&mut ramp, false, wanted(Some(at(130.0))), 0.025);
+            assert!(next < 1.0 && next > 0.99, "{next}");
+        }
+    }
+
     #[test]
     fn the_usual_value_is_kept_and_given_back() {
         let mut held = Held::default();
@@ -379,6 +465,33 @@ mod tests {
         assert_eq!(held.next(0.0, None, 0.7, DETAIL_LIMITS), None);
         // A value beyond the limits is not pulled to them.
         assert_eq!(held.next(0.125, None, 0.5, DETAIL_LIMITS), None);
+    }
+
+    /// A pause or Photo Mode in which the title's frame stands still: the
+    /// render thread gives the usual values back, once, and the next drive
+    /// goes down from there.
+    #[test]
+    fn lowered_values_go_back_without_a_frame_of_the_title() {
+        let mut cells = [1.0f32, 0.2];
+        let [detail, small] = [0, 1].map(|i: usize| std::ptr::addr_of_mut!(cells[i]));
+        // SAFETY: two f32 of this test.
+        let read = || unsafe { [detail.read_volatile(), small.read_volatile()] };
+        let mut state = State::new();
+        // SAFETY: as above.
+        unsafe {
+            assert!(!state.give_back(detail as usize, small as usize), "nothing of ours there");
+            assert_eq!(read(), [1.0, 0.2]);
+            for asked in [None, Some(0.8)] {
+                state.asked = asked;
+                state.detail.hold(detail as usize, asked, 0.5, DETAIL_LIMITS);
+                state.small.hold(small as usize, None, 2.0, SMALL_LIMITS);
+                assert_eq!(read(), [asked.unwrap_or(1.0) * 0.5, 0.4]);
+                assert!(state.give_back(detail as usize, small as usize));
+                assert_eq!(read(), [asked.unwrap_or(1.0), 0.2]);
+                assert_eq!(state.ramp.now(), 1.0);
+                assert!(!state.give_back(detail as usize, small as usize));
+            }
+        }
     }
 
     #[test]

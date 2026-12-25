@@ -274,6 +274,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "the weather cycle is patched once before the title runs" => "setting.start_reason.weather",
+        super::STREAMLINE_MAKES_FRAMES => "setting.start_reason.streamline",
         _ => return None,
     };
     Some(key)
@@ -562,14 +563,24 @@ pub(super) mod victory_txt {
         ["XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR"].iter().any(|name| key.eq_ignore_ascii_case(name))
     }
 
-    /// What a reset writes where the launcher's folder has no file yet and an
-    /// `older` one counted: the header, the older file's controller lines and
-    /// its folder of compiled pipelines, as the launcher's reset does
-    /// (`Get-OwnSettingLines`).
-    pub(crate) fn controller_text(older: &str) -> String {
+    /// Whether `key` is the language of the texts, which a reset leaves too.
+    pub(crate) fn is_language_line(key: &str) -> bool {
+        [xiaohu_core::i18n::LANGUAGE, "VICTORY_LANGUAGE"].iter().any(|name| key.eq_ignore_ascii_case(name))
+    }
+
+    /// What a reset of `keys` writes where the launcher's folder has no file yet
+    /// and an `older` one counted: the header, the older file's controller lines
+    /// and its folder of compiled pipelines, as the launcher's reset does
+    /// (`Get-OwnSettingLines`), and its language unless that is among `keys`.
+    pub(crate) fn own_text(older: &str, keys: &[&str]) -> String {
+        let stays = |key: &str| {
+            is_controller_line(key)
+                || is_pipelines_folder_line(key)
+                || (is_language_line(key) && !keys.iter().any(|k| k.eq_ignore_ascii_case(key)))
+        };
         let mut text = format!("{}\r\n", header());
         for line in older.strip_prefix('\u{FEFF}').unwrap_or(older).lines() {
-            if parse_kv(line).is_some_and(|(k, _)| is_controller_line(k) || is_pipelines_folder_line(k)) {
+            if parse_kv(line).is_some_and(|(k, _)| stays(k)) {
                 text.push_str(line.trim_end_matches('\r'));
                 text.push_str("\r\n");
             }
@@ -614,7 +625,7 @@ pub(super) mod victory_txt {
     /// its header alone if need be: without one in the launcher's folder the
     /// next start takes an older one (`%LOCALAPPDATA%\victory`), whose choices
     /// would be back. Where there is none yet and such an older one counted at
-    /// this start, one is written for the same reason ([`controller_text`]).
+    /// this start, one is written for the same reason ([`own_text`]).
     pub(crate) fn remove_keys(keys: &[&str]) -> std::io::Result<Option<PathBuf>> {
         let Some(p) = path() else {
             return Ok(None);
@@ -625,7 +636,7 @@ pub(super) mod victory_txt {
                 let Some(older) = xiaohu_core::config::loaded_settings_file().filter(|older| *older != p) else {
                     return Ok(None);
                 };
-                controller_text(&read_existing_for_write(&older)?.unwrap_or_default())
+                own_text(&read_existing_for_write(&older)?.unwrap_or_default(), keys)
             }
         };
         if let Some(dir) = p.parent() {
@@ -889,13 +900,13 @@ mod tests {
         // The folder of the saves is this start's, named by the launcher: an old line must not send the player elsewhere.
         let older = "\u{FEFF}# old\r\nVICTORY_HW_RT=1\r\nXIAOHU_PAD_BIND_A=pad:b\r\nXIAOHU_DATA_DIR=D:\\old\r\nXIAOHU_PIPELINE_CACHE_DIR=E:\\my pipelines\r\nXIAOHU_CACHE_DIR=E:\\old\r\nXIAOHU_PAD_LEFT_DEADZONE=10";
         assert_eq!(
-            victory_txt::controller_text(older),
+            victory_txt::own_text(older, &["VICTORY_HW_RT"]),
             format!(
                 "{}\r\nXIAOHU_PAD_BIND_A=pad:b\r\nXIAOHU_PIPELINE_CACHE_DIR=E:\\my pipelines\r\nXIAOHU_PAD_LEFT_DEADZONE=10\r\n",
                 victory_txt::header()
             )
         );
-        assert_eq!(victory_txt::controller_text(""), format!("{}\r\n", victory_txt::header()));
+        assert_eq!(victory_txt::own_text("", &[]), format!("{}\r\n", victory_txt::header()));
     }
 
     #[test]
@@ -956,10 +967,11 @@ mod tests {
     /// a list of pairs, this catches a new When::Start row automatically.
     #[test]
     fn every_start_reason_in_the_table_has_a_localised_sentence() {
-        for setting in SETTINGS {
-            let When::Start(why) = setting.when else {
-                continue;
-            };
+        let in_the_table = SETTINGS.iter().filter_map(|setting| match setting.when {
+            When::Start(why) => Some(why),
+            _ => None,
+        });
+        for why in in_the_table.chain([super::super::STREAMLINE_MAKES_FRAMES]) {
             let key = start_reason_key(why).unwrap_or_else(|| panic!("no locale key for start reason: {why}"));
             assert!(
                 xiaohu_core::i18n::lookup(key).is_some(),

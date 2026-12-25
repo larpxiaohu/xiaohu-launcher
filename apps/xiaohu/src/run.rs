@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use xiaohu_core::host_files::{free_bytes, remove_dir_all};
 
 use crate::{Console, HardwareSummary, Unimplemented};
 
@@ -10,6 +11,41 @@ pub(crate) fn start_banner() -> String {
         "{}    Xbox Series native runtime for Windows",
         xiaohu_core::version::brand()
     )
+}
+
+/// `error` of reading the game's program, with what the player can do about it.
+fn unreadable_game_file(exe: &Path, error: std::io::Error) -> anyhow::Error {
+    let advice = match error.raw_os_error() {
+        // ERROR_CLOUD_FILE_*: the storage's program is not running, was
+        // stopped, has no network, or did not answer in time.
+        Some(362 | 386..=398 | 404 | 426 | 475 | 523) => "start.game_file_cloud",
+        // No such file or folder: the path beside it says enough.
+        Some(2 | 3) => {
+            return anyhow::Error::new(error).context(format!("reading {}", exe.display()));
+        }
+        _ => "start.game_file_unreadable",
+    };
+    let advice = xiaohu_core::i18n::text(advice);
+    anyhow::Error::new(error).context(format!("reading {}. {advice}", exe.display()))
+}
+
+#[cfg(test)]
+#[test]
+fn a_game_file_that_cannot_be_read_says_what_to_do() {
+    let said = |code| {
+        let error = std::io::Error::from_raw_os_error(code);
+        unreadable_game_file(Path::new("game.exe"), error).to_string()
+    };
+    assert_eq!(said(2), "reading game.exe");
+    for code in [362, 388, 395, 426] {
+        let text = said(code);
+        assert!(text.contains("cloud storage"), "{code}: {text}");
+    }
+    for code in [5, 23, 32, 1117, 1392] {
+        let text = said(code);
+        assert!(text.starts_with("reading game.exe. "), "{code}: {text}");
+        assert!(text.contains("another drive"), "{code}: {text}");
+    }
 }
 
 pub fn run(
@@ -53,7 +89,7 @@ pub fn run(
     crate::outln!("console        {}", xiaohu_hle::console::current().name());
     xiaohu_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let cfg = xiaohu_core::Config::load()?;
-    let mut original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
+    let mut original = std::fs::read(exe).map_err(|error| unreadable_game_file(exe, error))?;
     let exe_bytes = original.len();
     let exe_label = exe
         .file_name()
@@ -69,7 +105,10 @@ pub fn run(
     } else {
         xiaohu_loader::prepare(&original)
     }
-    .with_context(|| format!("preparing {exe_label} ({exe_bytes} bytes)"))?;
+    .with_context(|| {
+        let advice = xiaohu_core::i18n::text("start.game_file_bad");
+        format!("preparing {exe_label} ({exe_bytes} bytes). {advice}")
+    })?;
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
     let build = xiaohu_game::identify(&hash);
@@ -81,16 +120,19 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     xiaohu_gpu::pipeline::set_game_dir(title_dir.to_path_buf());
     let (mut title, id_from_config) = load_title(title_dir, build);
-    // Held until the title ends: an import made by hand meanwhile is refused.
+    // Held until the title ends: a second game on these saves is refused, and an import
+    // made by hand meanwhile.
     let _saves_in_use = if execute {
-        let held = xiaohu_hle::settings::save_share::play_with_saves(
+        let held = hold_the_saves(
             &cfg.data_dir,
+            title.id,
+            xiaohu_hle::one_game::Waits::AT_START,
             std::time::Duration::from_secs(30),
         )
         .map_err(|why| stop_for_the_saves(&why))?;
         put_saves_back_first(&cfg.data_dir, title.id, id_from_config)
             .map_err(|why| stop_for_the_saves(&why))?;
-        held
+        Some(held)
     } else {
         None
     };
@@ -157,7 +199,7 @@ pub fn run(
     let ini_ray_tracing = if rt_cleared_in_file {
         None
     } else {
-        layer_value("ray_tracing")
+        xiaohu_gpu::gtx::ini_choice(layer_value("ray_tracing"))
     };
     let rt_decision = xiaohu_hle::hwrt_policy::init(ini_ray_tracing.as_deref());
     crate::outln!(
@@ -360,10 +402,7 @@ pub fn run(
 
         let mut live_installed = false;
         if live_prompts_on && asked == PromptsAsked::Auto {
-            if xiaohu_hle::modules::gameinput::mouse::mnk_enabled() {
-                use xiaohu_hle::modules::gameinput::mouse;
-                xiaohu_game::prompts::use_bound_keys(mouse::binding_revision, mouse::prompt_keys);
-            }
+            use_prompt_keys();
             let initial = xiaohu_game::prompts::PromptLook::from_style(style);
             let initial_label = match initial {
                 xiaohu_game::prompts::PromptLook::Xbox => "Xbox",
@@ -419,11 +458,8 @@ pub fn run(
                 xiaohu_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
 
-            if style == xiaohu_game::prompts::Style::KeyCaps
-                && xiaohu_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                use xiaohu_hle::modules::gameinput::mouse;
-                xiaohu_game::prompts::use_bound_keys(mouse::binding_revision, mouse::prompt_keys);
+            if style == xiaohu_game::prompts::Style::KeyCaps {
+                use_prompt_keys();
             }
 
             // The outcome also goes to the log file, so a player's report shows why
@@ -492,14 +528,19 @@ pub fn run(
         if uses_native_ultrawide(res) {
             // SAFETY: the mapped image is live and no title thread has started.
             unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res)? };
-            xiaohu_gpu::enable_native_scene_fallback();
+            let whole_scene = crate::native_scene::whole_scene_at(series_s);
+            if whole_scene {
+                xiaohu_gpu::enable_native_scene_fallback();
+            }
             let _ = xiaohu_core::NATIVE_OUTPUT.set(res);
             tracing::info!(
                 width = res.0,
                 height = res.1,
                 aspect,
                 native_ultrawide = true,
-                "resolution: explicit output size applied via native SDR display profile"
+                whole_scene,
+                "resolution: explicit output size applied via native SDR display profile (whole_scene: the title's own \
+                 upscaler renders all of it; false: two thirds, as on the console)"
             );
             crate::outln!("resolution     native SDR display mode {}x{} ({aspect})", res.0, res.1);
         } else {
@@ -528,7 +569,8 @@ pub fn run(
         PANIC_PAD_RELEASE.call_once(|| {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                xiaohu_hle::modules::gameinput::stop_rumble();
+                // Not for good: a panic may be caught, and the game goes on.
+                xiaohu_hle::modules::gameinput::stop_rumble_after_panic();
                 prev(info);
             }));
         });
@@ -622,9 +664,12 @@ pub fn run(
     unsafe { xiaohu_hle::fov::install(&hash, image.base()) };
     // XIAOHU_LOAD_GOVERNOR: before what gives it the moment and what it governs.
     xiaohu_gpu::load_governor::init();
+    // XIAOHU_BRAIN, for the same reason.
+    xiaohu_gpu::brain::init();
     // What the title knows of the player, for the switches that ask how fast and how hard the moment is.
     // SAFETY: the mapped title image.
     unsafe { xiaohu_hle::moment_feed::install(&hash, image.base()) };
+    crate::hooks::viewports(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     let _sun_shadow_status =
@@ -633,6 +678,8 @@ pub fn run(
     crate::face_net::install(&hash, image.base());
     crate::road_ahead::install(&hash, image.base());
     crate::puddle_map::install(&hash, image.base());
+    crate::bvh_batch::install(&hash, image.base(), image.info().size_of_image as usize);
+    crate::wind_grid::install(&hash, image.base());
     #[cfg(windows)]
     let _mod_image = crate::mod_api::attach(&hash, image.base(), image.info().size_of_image as usize, _tick_ready);
     // Game time against wall time (`XIAOHU_GAME_CLOCK_LOG` opt-in, `XIAOHU_REAL_GAME_TIME` default on).
@@ -1557,6 +1604,19 @@ enum PromptsAsked {
     Forced(xiaohu_game::prompts::Style),
 }
 
+/// Tells the key caps which keys to show: the ones bound for mouse and keyboard,
+/// or with `XIAOHU_MNK=0` those of the pad the keyboard stands in for.
+fn use_prompt_keys() {
+    use xiaohu_game::prompts::use_bound_keys;
+    use xiaohu_hle::modules::gameinput::{self, mouse};
+    if mouse::mnk_enabled() {
+        use_bound_keys(mouse::binding_revision, mouse::prompt_keys);
+    } else {
+        gameinput::stand_in_prompts_begin();
+        use_bound_keys(gameinput::stand_in_prompt_revision, gameinput::stand_in_prompt_keys);
+    }
+}
+
 /// `XIAOHU_PROMPTS`, as [`xiaohu_core::switch::word`] reads it.
 fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     use xiaohu_game::prompts::Style;
@@ -1811,6 +1871,28 @@ mod prompt_style_tests {
     }
 }
 
+/// What a start holds of the saves until its process ends.
+type HeldSaves = (
+    Option<xiaohu_hle::one_game::OnlyGame>,
+    Option<xiaohu_hle::settings::save_share::SavesInUse>,
+);
+
+/// Before a start touches the saves of `title_id` (the ID it was found under, also where it
+/// then plays on in `00000000`): this game alone, and no import under way. Waits for a game that
+/// is closing and for an import to end; the error is a text for the player.
+fn hold_the_saves(
+    data_dir: &Path,
+    title_id: u32,
+    game: xiaohu_hle::one_game::Waits,
+    import: std::time::Duration,
+) -> Result<HeldSaves, String> {
+    let alone = xiaohu_hle::one_game::hold(data_dir, title_id, game, |text| {
+        tracing::info!("saves: {text}");
+        crate::outln!("saves          {text}");
+    })?;
+    Ok((alone, xiaohu_hle::settings::save_share::play_with_saves(data_dir, import)?))
+}
+
 /// Tells the player why the title does not start for the sake of the saves; the error to end with.
 fn stop_for_the_saves(why: &str) -> anyhow::Error {
     let why = format!("Xiaohu did not start the game, to keep your saves safe. {why}.");
@@ -1902,17 +1984,6 @@ fn dir_tree_bytes(dir: &Path) -> u64 {
     total
 }
 
-fn disk_free_bytes(dir: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
-    let mut free = 0u64;
-    let null = std::ptr::null_mut();
-    // SAFETY: NUL-terminated path and valid output pointer.
-    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null, null) };
-    (ok != 0).then_some(free)
-}
-
 fn is_pid_alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
     use windows_sys::Win32::System::Threading::{
@@ -1995,7 +2066,7 @@ where
             .is_some_and(|age| age >= max_age);
         let dead_pid = maybe_pid.is_some_and(|pid| pid != my_pid && !is_alive(pid));
         if stale || dead_pid {
-            if std::fs::remove_dir_all(entry.path()).is_ok() {
+            if remove_dir_all(&entry.path()).is_ok() {
                 removed += 1;
             }
         }
@@ -2095,7 +2166,7 @@ fn backup_saves_before_start(
         MAX_PRE_START_SAVE_BACKUP_BYTES,
         MIN_FREE_DISK_HEADROOM_BYTES,
         STALE_TMP_BACKUP_AGE,
-        disk_free_bytes,
+        free_bytes,
         is_pid_alive,
         copy_tree_for_backup,
     )
@@ -2118,7 +2189,7 @@ where
         MAX_PRE_START_SAVE_BACKUP_BYTES,
         MIN_FREE_DISK_HEADROOM_BYTES,
         STALE_TMP_BACKUP_AGE,
-        disk_free_bytes,
+        free_bytes,
         is_pid_alive,
         copy_fn,
     )
@@ -2206,7 +2277,7 @@ where
     }
     let tmp = backups_dir.join(format!(".tmp-{dest_name}-{}", std::process::id()));
     if tmp.exists() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = remove_dir_all(&tmp);
     }
     let staged = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&tmp)?;
@@ -2217,7 +2288,7 @@ where
         Ok(())
     })();
     if let Err(err) = staged {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = remove_dir_all(&tmp);
         return Err(err);
     }
     let mut kept: Vec<((String, String, u32), std::path::PathBuf)> =
@@ -2236,7 +2307,7 @@ where
     kept.sort_by(|a, b| a.0.cmp(&b.0));
     while kept.len() > MAX_PRE_START_SAVE_BACKUPS {
         let (_, oldest) = kept.remove(0);
-        let _ = std::fs::remove_dir_all(oldest);
+        let _ = remove_dir_all(&oldest);
     }
     Ok(Some(dest))
 }
@@ -2576,7 +2647,7 @@ where
 {
     let stage = stage_parent.join(format!(".tmp-{stage_prefix}-{}", std::process::id()));
     if stage.exists() {
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = remove_dir_all(&stage);
     }
     let mut staged_files = 0u64;
     let mut staged_scid = 0u64;
@@ -2593,7 +2664,7 @@ where
         copy_file,
     );
     if let Err(err) = staged_res {
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = remove_dir_all(&stage);
         return Err(err);
     }
 
@@ -2603,7 +2674,7 @@ where
     };
     if dest_missing {
         if let Err(err) = std::fs::rename(&stage, to) {
-            let _ = std::fs::remove_dir_all(&stage);
+            let _ = remove_dir_all(&stage);
             return Err(err);
         }
         *files_copied += staged_files;
@@ -2616,7 +2687,7 @@ where
     // kill or power cut can never leave a half-copied destination tree that
     // permanently blocks future recovery.
     if dest_dir_is_occupied(to) {
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = remove_dir_all(&stage);
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "recovery destination became occupied before publish",
@@ -2624,18 +2695,18 @@ where
     }
     let aside = stage_parent.join(format!(".tmp-zero-id-empty-{stage_prefix}-{}", std::process::id()));
     if aside.exists() {
-        let _ = std::fs::remove_dir_all(&aside);
+        let _ = remove_dir_all(&aside);
     }
     if let Err(err) = std::fs::rename(to, &aside) {
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = remove_dir_all(&stage);
         return Err(err);
     }
     if let Err(err) = std::fs::rename(&stage, to) {
         let _ = std::fs::rename(&aside, to);
-        let _ = std::fs::remove_dir_all(&stage);
+        let _ = remove_dir_all(&stage);
         return Err(err);
     }
-    let _ = std::fs::remove_dir_all(&aside);
+    let _ = remove_dir_all(&aside);
     *files_copied += staged_files;
     *scid_remapped += staged_scid;
     Ok(())
@@ -2712,7 +2783,7 @@ where
         .fold(0u64, u64::saturating_add);
     if let Err(reason) = check_save_backup_budget(
         total_bytes,
-        disk_free_bytes(&backups_dir),
+        free_bytes(&backups_dir),
         MAX_PRE_START_SAVE_BACKUP_BYTES,
         MIN_FREE_DISK_HEADROOM_BYTES,
     ) {
@@ -2743,7 +2814,7 @@ where
     }
     let tmp = backups_dir.join(format!(".tmp-{backup_name}-{}", std::process::id()));
     if tmp.exists() {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = remove_dir_all(&tmp);
     }
     let staged = (|| -> std::io::Result<()> {
         std::fs::create_dir_all(&tmp)?;
@@ -2758,7 +2829,7 @@ where
         Ok(())
     })();
     if let Err(err) = staged {
-        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = remove_dir_all(&tmp);
         return Err(err);
     }
 
@@ -2830,6 +2901,33 @@ where
         settings_copied,
         backup_name,
     }))
+}
+
+#[cfg(test)]
+mod hold_the_saves_tests {
+    use super::hold_the_saves;
+    use std::time::Duration;
+    use xiaohu_hle::one_game::Waits;
+
+    #[test]
+    fn a_second_start_on_the_same_saves_is_refused_until_the_first_has_ended() {
+        let root = std::env::temp_dir().join(format!("xiaohu-hold-saves-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let start = |data: &str| {
+            let none = Waits { open: Duration::ZERO, closing: Duration::ZERO };
+            hold_the_saves(&root.join(data), 0x7952_987A, none, Duration::ZERO)
+        };
+        let first = start("data").unwrap();
+        assert!(first.0.is_some() && first.1.is_some());
+        assert!(start("data").is_err());
+        // A test run on a data folder of its own goes beside it.
+        let beside = start("other").unwrap();
+        assert!(beside.0.is_some());
+        drop(first);
+        assert!(start("data").unwrap().0.is_some());
+        drop(beside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

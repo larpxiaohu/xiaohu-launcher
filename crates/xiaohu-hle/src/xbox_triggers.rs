@@ -17,8 +17,8 @@
 //! - Strength scale switch (`XIAOHU_XBOX_TRIGGER_SCALE`, default `1.0`, range `0.0..=2.0`) plus
 //!   sub-threshold cut-off (`< 0.02` -> exact `0.0`).
 //! - Watchdog TTLs (500 ms) on both title trigger levels and vehicle readings, plus immediate
-//!   hard zero on F1 menu open, window focus loss, pad disconnect, and process exit / Ctrl+C /
-//!   panic via [`stop`].
+//!   hard zero on F1 menu open, window focus loss, pad disconnect, and process exit / Ctrl+C
+//!   via [`stop`]; a panic, which the game may outlive, has them rest ([`rest`]).
 
 use std::cell::RefCell;
 use std::f32::consts::TAU;
@@ -94,6 +94,8 @@ static AFTER_STUB: AtomicUsize = AtomicUsize::new(0);
 static SCRIPT_HOOKED: AtomicBool = AtomicBool::new(false);
 static OWNS_SLOT0: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Until then ([`clock_ms`]) every motor is kept at zero ([`rest`]).
+static REST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static FOCUSED: AtomicBool = AtomicBool::new(true);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -228,13 +230,13 @@ pub(crate) fn note_context(focused: bool, menu_open: bool) {
     MENU_OPEN.store(menu_open, Ordering::Relaxed);
 }
 
-/// Immediately hard-zeroes all four motors and shuts down the output loop (called on exit,
-/// panic, or Ctrl+C). No-op when the switch is off.
+/// Immediately hard-zeroes all four motors and shuts down the output loop for good (called on
+/// exit or Ctrl+C). Touches no pad when the switch is off.
 pub fn stop() {
+    STOPPED.store(true, Ordering::Release);
     if !enabled() {
         return;
     }
-    STOPPED.store(true, Ordering::Release);
     let was_owning = OWNS_SLOT0.swap(false, Ordering::AcqRel);
     TITLE_LT.store(0, Ordering::Relaxed);
     TITLE_RT.store(0, Ordering::Relaxed);
@@ -244,6 +246,29 @@ pub fn stop() {
     if was_owning {
         hard_zero_pad();
     }
+}
+
+/// [`stop`] for a panic, which the process may outlive: all four motors are at zero for `rest`,
+/// then the output loop goes on with what the title asks for.
+pub(crate) fn rest(rest: Duration) {
+    if !enabled() {
+        return;
+    }
+    REST_UNTIL_MS.fetch_max(clock_ms() + rest.as_millis() as u64, Ordering::Relaxed);
+    if OWNS_SLOT0.load(Ordering::Acquire) {
+        hard_zero_pad();
+    }
+}
+
+/// Whether [`stop`] ended the output loop.
+#[cfg(test)]
+pub(crate) fn stopped() -> bool {
+    STOPPED.load(Ordering::Acquire)
+}
+
+/// Whether the motors are to be at zero at `now_ms`.
+fn still(now_ms: u64) -> bool {
+    STOPPED.load(Ordering::Acquire) || now_ms < REST_UNTIL_MS.load(Ordering::Relaxed)
 }
 
 /// Installs the optional build 1.0.2.1 script-update vehicle hook and starts the WGI output
@@ -638,6 +663,14 @@ fn hard_zero_pad() {}
 
 #[cfg(windows)]
 fn output_thread() {
+    /// Hands the grips back to XInput, also where this thread ends by a panic.
+    struct HandBack;
+    impl Drop for HandBack {
+        fn drop(&mut self) {
+            OWNS_SLOT0.store(false, Ordering::Release);
+        }
+    }
+    let _hand_back = HandBack;
     let mut active_pad: Option<windows::Gaming::Input::Gamepad> = None;
     let mut last_scan = Instant::now()
         .checked_sub(RESCAN_PERIOD)
@@ -693,12 +726,12 @@ fn output_thread() {
         };
 
         let now = clock_ms();
-        let levels = if test_mode && !STOPPED.load(Ordering::Acquire) {
+        let levels = if test_mode && !still(now) {
             test_cycle_levels(now, scale)
         } else {
             let grip = GRIP_MOTORS.load(Ordering::Relaxed);
             let snap = OutputSnapshot {
-                stopped: STOPPED.load(Ordering::Acquire),
+                stopped: still(now),
                 focused: FOCUSED.load(Ordering::Relaxed),
                 menu_open: MENU_OPEN.load(Ordering::Relaxed),
                 grip_low: f32::from((grip >> 16) as u16) / 65535.0,
@@ -722,7 +755,6 @@ fn output_thread() {
         }
     }
 
-    OWNS_SLOT0.store(false, Ordering::Release);
     if let Some(pad) = active_pad.as_ref() {
         write_vibration(pad, [0.0; 4]);
     }
@@ -1230,6 +1262,26 @@ mod tests {
             ),
             [0.0; 4]
         );
+    }
+
+    #[test]
+    fn after_a_panic_the_motors_rest_and_the_output_goes_on() {
+        let levels = |now| {
+            let asked = OutputSnapshot {
+                stopped: still(now),
+                focused: true,
+                grip_low: 0.5,
+                title_rt: 1.0,
+                title_ts_ms: now,
+                ..OutputSnapshot::default()
+            };
+            resolve_output_levels(&asked, now, 1.0)
+        };
+        assert_eq!(levels(9_000), [0.5, 0.0, 0.0, 1.0]);
+        REST_UNTIL_MS.store(10_000, Ordering::Relaxed);
+        assert_eq!(levels(9_999), [0.0; 4]);
+        assert_eq!(levels(10_000), [0.5, 0.0, 0.0, 1.0]);
+        REST_UNTIL_MS.store(0, Ordering::Relaxed);
     }
 
     #[test]

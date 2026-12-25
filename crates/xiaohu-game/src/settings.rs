@@ -39,6 +39,9 @@ pub enum Target {
     /// Opt-in NVIDIA Reflex 2 Frame Warp (`xiaohu_gpu::framewarp`):
     /// 0 off (default), 1 on.
     FrameWarp,
+    /// NVIDIA's DLSS 5 with a file of the player's own (`xiaohu_gpu::dlss_nr`):
+    /// 0 off (default), 1 on.
+    DlssNr,
     /// What answers the title's upscaler (`xiaohu_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR, 3 Intel XeSS.
     Upscaler,
@@ -123,6 +126,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
             Target::FrameWarp => Some("off"),
+            Target::DlssNr => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::MfgUnlocker => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
@@ -148,6 +152,7 @@ impl Target {
             | Target::Reflex
             | Target::AntiLag2
             | Target::FrameWarp
+            | Target::DlssNr
             | Target::Upscaler
             | Target::Sharpening
             | Target::ShadowSharpness
@@ -708,6 +713,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("XIAOHU_FRAME_WARP"),
+    },
+    Setting {
+        key: "dlss_nr",
+        page: Page::Picture,
+        label: "DLSS 5 (your own file)",
+        about: "NVIDIA's 3D-guided neural rendering: redraws the light and the materials of the finished picture. It needs a file of your own, nvngx_dlssnr.dll, in the folder nvidia-sdk\\DLSS5 beside the launcher; it does not come with this program. Only NVIDIA's unchanged, signed file works, and NVIDIA's file decides which cards it runs on (RTX 50 so far, driver 616.64 or newer). Needs DLSS, FSR or XeSS as the upscaler. Costs frames and card memory. Off by default; turned on, it starts with the next start of the game.",
+        target: Target::DlssNr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("XIAOHU_DLSS_NR"),
     },
     Setting {
         key: "texture_detail",

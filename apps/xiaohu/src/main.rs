@@ -26,6 +26,7 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod amd_try;
+mod bvh_batch;
 mod census;
 mod console_mode;
 mod copyback;
@@ -58,6 +59,7 @@ mod own_log;
 mod p1_ops;
 mod pieces;
 mod preload;
+mod privacy;
 mod process_priority;
 mod puddle_map;
 mod record_room;
@@ -74,6 +76,7 @@ mod sunshadow;
 mod tdr_cmd;
 mod translate;
 mod water_rest;
+mod wind_grid;
 mod ziplogs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1159,6 +1162,36 @@ unsafe fn prepare_hardware_profile(
     }
 }
 
+/// Whether a variable, or `victory-settings.txt` through one, asks for ray tracing.
+fn ray_tracing_asked(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
+    use xiaohu_gpu::hwrt_policy::parse_explicit_choice;
+    parse_explicit_choice(xiaohu).or_else(|| parse_explicit_choice(victory)) == Some(true)
+}
+
+/// Turns ray tracing off (`XIAOHU_HW_RT=0`) where it is asked for on a card that cannot do it
+/// ([`xiaohu_gpu::gtx::rays_stay_off`]), before anything reads it: the shaders, their cache and
+/// what stands in for the rays then all agree. The card's name if so. `hardware`: what this
+/// start has read already.
+///
+/// # Safety
+/// Must be called on the main thread before spawning worker threads.
+unsafe fn keep_ray_tracing_off(hardware: Option<&HardwareSummary>) -> Option<String> {
+    const SWITCH: &str = "XIAOHU_HW_RT";
+    let set = |name: &str| std::env::var(name).ok();
+    if !ray_tracing_asked(set(SWITCH).as_deref(), set("VICTORY_HW_RT").as_deref()) {
+        return None;
+    }
+    let card = match hardware {
+        Some(summary) => summary.info.gpu_name.clone(),
+        None => xiaohu_gpu::dxgi::selected_card().map(|(name, _)| name),
+    };
+    let card = card.filter(|name| xiaohu_gpu::gtx::rays_stay_off(Some(name.as_str())))?;
+    // SAFETY: caller guarantees single-threaded startup before threads exist.
+    unsafe { std::env::set_var(SWITCH, "0") };
+    xiaohu_core::config::record_profile_env_keys([SWITCH.to_owned()]);
+    Some(card)
+}
+
 /// Prepares `%LOCALAPPDATA%\victory\logs\xiaohu-v3-<stamp>-<pid>.log` when
 /// executing a title and no explicit log file env var was set.
 ///
@@ -1274,6 +1307,42 @@ fn run_cli() -> Result<()> {
     let mut amd_try: Option<amd_try::Applied> = None;
 
     match &cli.command {
+        Command::Play {
+            dlss,
+            framegen,
+            fg_type,
+            fps,
+            set,
+            ..
+        } => {
+            // SAFETY: single-threaded startup before logging or worker threads start.
+            unsafe {
+                apply_play_cli_overrides(
+                    dlss.as_deref(),
+                    *framegen,
+                    fg_type.as_deref(),
+                    *fps,
+                    set,
+                )?;
+            }
+        }
+        #[cfg(windows)]
+        Command::ReplayCompute { set, .. } => {
+            // Apply `--set NAME=VALUE` before logging and any OnceLock shader/GPU switch reads.
+            // SAFETY: single-threaded startup before worker threads exist.
+            unsafe {
+                apply_play_cli_overrides(None, None, None, None, set)?;
+            }
+        }
+        _ => {}
+    }
+    // After the switches it reads and before the first look at the card (in the
+    // hardware profile and the ray tracing check below): that asks DXGI, and a
+    // tool's `dxgi.dll` beside the program may load `d3d12.dll` then, which
+    // reads the version at once.
+    agility::choose();
+
+    match &cli.command {
         Command::Run {
             execute: true,
             stream_budget,
@@ -1308,11 +1377,6 @@ fn run_cli() -> Result<()> {
             active_log_path = unsafe { prepare_run_log_env() };
         }
         Command::Play {
-            dlss,
-            framegen,
-            fg_type,
-            fps,
-            set,
             stream_budget,
             ram_16gb,
             no_ram_16gb,
@@ -1322,16 +1386,6 @@ fn run_cli() -> Result<()> {
             no_card_12gb,
             ..
         } => {
-            // SAFETY: single-threaded startup before logging or worker threads start.
-            unsafe {
-                apply_play_cli_overrides(
-                    dlss.as_deref(),
-                    *framegen,
-                    fg_type.as_deref(),
-                    *fps,
-                    set,
-                )?;
-            }
             if *no_card_12gb {
                 // SAFETY: single-threaded startup before logging or worker threads start.
                 unsafe { std::env::set_var("XIAOHU_CARD12_PROFILE", "0") };
@@ -1353,21 +1407,28 @@ fn run_cli() -> Result<()> {
             });
             active_log_path = unsafe { prepare_run_log_env() };
         }
-        #[cfg(windows)]
-        Command::ReplayCompute { set, .. } => {
-            // Apply `--set NAME=VALUE` before logging and any OnceLock shader/GPU switch reads.
-            // SAFETY: single-threaded startup before worker threads exist.
-            unsafe {
-                apply_play_cli_overrides(None, None, None, None, set)?;
-            }
-        }
         _ => {}
     }
+    let decides_rays = matches!(
+        cli.command,
+        Command::Run { execute: true, .. } | Command::Play { .. } | Command::Preload { .. }
+    );
+    let rays_kept_off = if decides_rays {
+        // SAFETY: single-threaded startup before logging or worker threads start.
+        unsafe { keep_ray_tracing_off(hardware_summary.as_ref()) }
+    } else {
+        None
+    };
 
-    agility::choose();
     xiaohu_core::logging::init();
     if let Some(applied) = &amd_try {
         applied.report();
+    }
+    if let Some(card) = &rays_kept_off {
+        tracing::warn!(
+            card,
+            "ray tracing: asked for, but this card has none of the kind the game's rays need (DirectX ray tracing tier 1.1): it stays off (XIAOHU_RT_CARD_CHECK=0 leaves it as chosen)"
+        );
     }
     if let RelaunchState::Unconfirmed { disabled_zone_trace } = relaunch_state {
         if disabled_zone_trace {
@@ -1697,7 +1758,11 @@ fn run_cli() -> Result<()> {
             let exe = resolve_play_exe(exe)?;
             let console = resolve_play_console(console, series_s);
             // The log's first lines: which xiaohu this is and what it runs on.
-            header::print(&run_options(unimplemented, strict, true, Some(console), stream_budget, card_budget, title_args.len()));
+            // (By its own path: `host_name::apply` above may have given the program another name.)
+            header::print_for(
+                own_exe.as_deref(),
+                &run_options(unimplemented, strict, true, Some(console), stream_budget, card_budget, title_args.len()),
+            );
             advisor::check(
                 read.as_ref(),
                 own_exe.as_deref(),
@@ -2572,7 +2637,8 @@ mod view_limit_tests {
 #[cfg(test)]
 mod budget_tests {
     use super::{
-        Cli, RelaunchState, parse_budget_mb, prepare_relaunch, resolve_stream_budget_from_env,
+        Cli, RelaunchState, parse_budget_mb, prepare_relaunch, ray_tracing_asked,
+        resolve_stream_budget_from_env,
     };
     use clap::Parser;
 
@@ -2823,6 +2889,17 @@ mod budget_tests {
         assert!(json.contains("\"version\": 1"));
         assert!(json.contains("\"id\": \"upscaler\""));
         assert!(json.contains("\"id\": \"ray_tracing\""));
+    }
+
+    #[test]
+    fn ray_tracing_is_asked_for_by_an_on_word_alone() {
+        assert!(ray_tracing_asked(Some("1"), None));
+        assert!(ray_tracing_asked(None, Some(" On ")));
+        assert!(ray_tracing_asked(Some(""), Some("1")), "an empty line leaves it to the other name");
+        assert!(ray_tracing_asked(Some("default"), Some("1")));
+        assert!(!ray_tracing_asked(Some("0"), Some("1")), "XIAOHU_ goes first");
+        assert!(!ray_tracing_asked(Some("auto"), None));
+        assert!(!ray_tracing_asked(None, None));
     }
 
     #[test]

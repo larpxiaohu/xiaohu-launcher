@@ -10,7 +10,9 @@
 //!   on (`apps/xiaohu/src/keepawake.rs`), does not stop a screen saver. The window in front is asked first
 //!   (`SC_SCREENSAVE`) and says no, under the same switch (`XIAOHU_KEEP_AWAKE=0`: left to Windows).
 
-use std::sync::{Mutex, OnceLock, TryLockError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 
 /// The largest of the three structures (`FILTERKEYS`), in words: its size, its flags, and what else it has.
 const WORDS: usize = 6;
@@ -119,9 +121,30 @@ impl Front {
             }
         }
     }
+
+    /// [`Front::put_back`] for a panic. True if a window was in front, which has the shortcuts wait again once the
+    /// process has outlived it.
+    fn rests(&mut self, keyboard: &impl Keyboard) -> bool {
+        let in_front = self.window != 0;
+        self.put_back(keyboard);
+        in_front
+    }
 }
 
 static FRONT: Mutex<Front> = Mutex::new(Front::new());
+
+/// When the shortcuts are set aside again after a panic, by [`now_ms`]; 0: nothing to do.
+static AGAIN_AT: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_millis() as u64 + 1
+}
+
+/// Whether the time `at` ([`AGAIN_AT`]) has come. The clock is read only where something waits for it.
+fn again(at: u64, now: impl FnOnce() -> u64) -> bool {
+    at != 0 && now() >= at
+}
 
 fn guard_keys() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -137,14 +160,30 @@ fn refuse_screen_saver() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::asked_either("XIAOHU_KEEP_AWAKE", "VICTORY_KEEP_AWAKE").unwrap_or(true))
 }
 
+/// [`FRONT`] if nobody has it: the end of the process waits for no lock.
+fn front_now() -> Option<MutexGuard<'static, Front>> {
+    match FRONT.try_lock() {
+        Ok(front) => Some(front),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Puts the shortcuts back before the process ends, a crash included: waits for nobody.
 pub(crate) fn ends() {
-    let mut front = match FRONT.try_lock() {
-        Ok(front) => front,
-        Err(TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(TryLockError::WouldBlock) => return,
-    };
-    front.put_back(&host::Windows);
+    AGAIN_AT.store(0, Ordering::Relaxed);
+    if let Some(mut front) = front_now() {
+        front.put_back(&host::Windows);
+    }
+}
+
+/// [`ends`] for a panic, which the process may outlive: the shortcuts are back at once, in case it does not, and
+/// `rest` later the first message of the window in front has them wait again. (Nothing else would before the
+/// player leaves the window and comes back.)
+pub(crate) fn rests(rest: Duration) {
+    if front_now().is_some_and(|mut front| front.rests(&host::Windows)) {
+        AGAIN_AT.store(now_ms() + rest.as_millis() as u64, Ordering::Relaxed);
+    }
 }
 
 pub(crate) use host::{made, message};
@@ -173,8 +212,11 @@ fn says(message: u32, wparam: usize) -> Says {
 }
 
 mod host {
-    use super::{FRONT, Feature, Keyboard, Says, Settings, guard_keys, refuse_screen_saver, says};
+    use super::{
+        AGAIN_AT, FRONT, Feature, Keyboard, Says, Settings, again, guard_keys, now_ms, refuse_screen_saver, says,
+    };
     use std::sync::Once;
+    use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -234,13 +276,14 @@ mod host {
         }
     }
 
-    fn came(hwnd: HWND) {
+    /// True if `hwnd` is in the window in front.
+    fn came(hwnd: HWND) -> bool {
         // The focus may go to a child: what is left later is the window around it. A thread behind another
         // program may give a window of its own the focus too: that one is not in front.
         // SAFETY: plain questions about windows.
         let (root, front) = unsafe { (wm::GetAncestor(hwnd, wm::GA_ROOT), wm::GetForegroundWindow()) };
         if root.is_null() || root != front {
-            return;
+            return false;
         }
         let any = FRONT.lock().unwrap_or_else(|e| e.into_inner()).came(&Windows, root as usize);
         static SAID: Once = Once::new();
@@ -252,6 +295,7 @@ mod host {
                 );
             });
         }
+        true
     }
 
     /// For a window just made: one made in front had its first messages before we saw any.
@@ -263,6 +307,9 @@ mod host {
 
     /// Looks at a message of one of the game's windows. True if it goes no further.
     pub(crate) fn message(hwnd: HWND, message: u32, wparam: usize) -> bool {
+        if again(AGAIN_AT.load(Ordering::Relaxed), now_ms) && guard_keys() && came(hwnd) {
+            AGAIN_AT.store(0, Ordering::Relaxed);
+        }
         match says(message, wparam) {
             Says::ScreenSaver if refuse_screen_saver() => {
                 static SAID: Once = Once::new();
@@ -274,7 +321,9 @@ mod host {
                 });
                 return true;
             }
-            Says::Came if guard_keys() => came(hwnd),
+            Says::Came if guard_keys() => {
+                came(hwnd);
+            }
             Says::Left if guard_keys() => {
                 FRONT.lock().unwrap_or_else(|e| e.into_inner()).left(&Windows, hwnd as usize);
             }
@@ -386,6 +435,25 @@ mod tests {
         let now = [8, QUIET[0], 0, 0, 0, 0];
         assert_eq!(to_put_back(now, Some(NEW[0] & !0x10)), None, "more than the shortcut differs: not ours");
         assert_eq!(to_put_back(now, None), None);
+    }
+
+    #[test]
+    fn after_a_panic_that_was_caught_the_shortcuts_wait_again() {
+        let (pc, mut front) = (a_pc(NEW, NEW), Front::new());
+        front.came(&pc, 1);
+        assert!(front.rests(&pc), "a window is in front");
+        assert_eq!(pc.flags(), NEW, "back at once: the process may end here");
+        assert!(!front.rests(&pc), "a second panic meanwhile leaves the time of the first");
+        // The rest is over: any message of the window will do.
+        assert!(front.came(&pc, 1));
+        assert_eq!(pc.flags(), QUIET);
+        front.left(&pc, 1);
+        assert_eq!(pc.flags(), NEW);
+        assert!(!front.rests(&pc), "none of ours in front");
+
+        assert!(!again(0, || panic!("the clock is not asked for at every message")));
+        assert!(!again(1_000, || 999));
+        assert!(again(1_000, || 1_000));
     }
 
     #[test]

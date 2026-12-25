@@ -10,7 +10,7 @@
 //! display behind it.
 //!
 //! **Bands.** Filters and overlays that change the finished picture load into the game's
-//! process. Those that are there are named, once.
+//! process. Those that are there are named, each once ([`say_layers`]).
 //!
 //! Cost: one byte tested at a direct indexed draw; for the eight or so draws a frame that are
 //! lights a clock read and a lock nobody else holds.
@@ -228,48 +228,69 @@ pub(crate) fn drawn(what: Lights, list: usize, indices: u32, instances: u32) {
     let line = WATCH.lock().unwrap_or_else(|e| e.into_inner()).drawn(what, list, frame, now, lights);
     if let Some(line) = line {
         tracing::info!("the title's lights, as it draws them: {line}");
-        say_layers();
+        // Not on this thread, which records the frame.
+        look_aside(say_layers);
     }
 }
 
-/// Says once which modules that change or hook the finished picture are in this process.
+/// The first look at the modules ([`say_layers`]), asked for where a swap chain is made: the
+/// presenter's lock is held there and Windows' loader may be busy, so on a thread of its own, and
+/// once in a run. Later looks come with the lines of the lights.
+pub(crate) fn say_layers_at_the_swap_chain() {
+    static ASKED: std::sync::Once = std::sync::Once::new();
+    look_aside_once(&ASKED, say_layers);
+}
+
+fn look_aside_once(asked: &std::sync::Once, look: impl FnOnce() + Send + 'static) {
+    asked.call_once(|| look_aside(look));
+}
+
+fn look_aside(look: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name("xiaohu-layer-look".into()).spawn(look);
+}
+
+/// Says which modules of other programs that hook or change the picture are in this process
+/// ([`xiaohu_core::guests`]): all at the first look, when the swap chain is made, and later those
+/// that came since. RivaTuner's beside frame generation that runs gets a warning. It asks Windows'
+/// loader for every module: only through [`look_aside`].
 fn say_layers() {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        let found = layers();
-        if found.is_empty() {
-            tracing::info!("the picture: no filter or overlay module this layer knows is in the process");
-        } else {
-            tracing::info!(
-                modules = %found.join(", "),
-                "the picture: filter or overlay modules are in the process; colours in bands or bright edges can be \
-                 theirs: look once without them"
-            );
-        }
-    });
+    if let Some(line) = xiaohu_core::guests::look() {
+        tracing::info!("{line}");
+    }
+    warn_of_rivatuner(crate::dlssfg::live_name());
 }
 
-fn layers() -> Vec<&'static str> {
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::core::{PCWSTR, w};
-    let known: [(PCWSTR, &'static str); 8] = [
-        (w!("NvCamera64.dll"), "NvCamera64.dll"),
-        (w!("nvngx_truehdr.dll"), "nvngx_truehdr.dll"),
-        (w!("nvspcap64.dll"), "nvspcap64.dll"),
-        (w!("ReShade64.dll"), "ReShade64.dll"),
-        (w!("SpecialK64.dll"), "SpecialK64.dll"),
-        (w!("RTSSHooks64.dll"), "RTSSHooks64.dll"),
-        (w!("graphics-hook64.dll"), "graphics-hook64.dll"),
-        (w!("GameOverlayRenderer64.dll"), "GameOverlayRenderer64.dll"),
-    ];
-    let mut found = Vec::new();
-    for (module, name) in known {
-        // SAFETY: a plain query with a literal name; no reference is taken.
-        if unsafe { GetModuleHandleW(module) }.is_ok() {
-            found.push(name);
-        }
+/// Warns, once in a run, of RivaTuner's hook beside frame generation by `generator` (`None`: none
+/// runs, nothing is said).
+pub(crate) fn warn_of_rivatuner(generator: Option<&str>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if generator.is_none() || SAID.load(Ordering::Relaxed) {
+        return;
     }
-    found
+    if let Some(line) = rivatuner_note(rivatuner_inside(), generator)
+        && !SAID.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!("{line}");
+    }
+}
+
+fn rivatuner_inside() -> bool {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let name = windows::core::HSTRING::from(xiaohu_core::guests::RTSS_HOOKS);
+    // SAFETY: a plain query with a name that lives through it; no reference is taken.
+    unsafe { GetModuleHandleW(&name) }.is_ok()
+}
+
+/// The warning. It holds for every generator: each presents more often than the title does, from a
+/// thread that keeps the pictures' times, and RivaTuner's hook and frame limit sit in every present.
+fn rivatuner_note(inside: bool, generator: Option<&str>) -> Option<String> {
+    let generator = generator.filter(|_| inside)?;
+    Some(format!(
+        "RTSSHooks64.dll (RivaTuner Statistics Server, also used by MSI Afterburner) is in the game's process beside \
+         {generator} frame generation: its hook and its frame limit can hold up, stall or crash the generated frames. \
+         If they come unevenly or stop, set its frame limit for victory.exe to 0 or its detection level to None"
+    ))
 }
 
 #[cfg(test)]
@@ -354,6 +375,36 @@ mod tests {
         assert!(line.ends_with("; no glows drawn"), "{line}");
         assert_eq!(w.volumes.told, NOTHING);
         assert_eq!(w.drawn(Lights::Volumes, 1, 3, FIRST_US + FRAME_US, 10), None);
+    }
+
+    /// Whoever makes the swap chain does not wait for the look, and one is enough.
+    #[test]
+    fn the_look_at_the_swap_chain_is_made_aside_and_once() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let asked = std::sync::Once::new();
+        let (go, wait) = channel::<()>();
+        let (done, looked) = channel();
+        let again = done.clone();
+        look_aside_once(&asked, move || {
+            wait.recv_timeout(Duration::from_secs(20)).expect("the caller went on meanwhile");
+            done.send(std::thread::current().id()).expect("the test waits");
+        });
+        look_aside_once(&asked, move || again.send(std::thread::current().id()).expect("the test waits"));
+        go.send(()).expect("the look still waits");
+        assert_ne!(looked.recv().expect("one look"), std::thread::current().id());
+        assert!(looked.recv().is_err(), "a second look was made");
+    }
+
+    #[test]
+    fn rivatuner_is_warned_of_beside_every_generator_and_only_then() {
+        use crate::dlssfg::Generator;
+        for generator in [Generator::Dlss, Generator::Fsr, Generator::Mvfg] {
+            let line = rivatuner_note(true, Some(generator.name())).expect(generator.name());
+            assert!(line.contains(&format!("beside {} frame generation", generator.name())), "{line}");
+            assert_eq!(rivatuner_note(false, Some(generator.name())), None);
+        }
+        assert_eq!(rivatuner_note(true, None), None);
     }
 
     #[test]

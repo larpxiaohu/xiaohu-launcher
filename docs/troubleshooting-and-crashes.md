@@ -93,7 +93,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
-- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`).
+- **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_scale = 1.0`): the title has no room for render targets of that size. Up to version 3.5.2 the same was asked of it with the Upscaler off at an output of another shape (1920x1200, 2560x1600, 3440x1440); now two thirds are rendered there (`XIAOHU_SERIES_S_SCENE_GUARD`).
 - **Fix:** Open `%LOCALAPPDATA%\victory\data\7952987A\settings.ini` and change `upscaler_scale` to `quality` (`0.67`) or `performance` (`0.5`), or select Mode 1 (Series X) in the launcher.
 
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
@@ -148,7 +148,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **GTX 10-Series (Pascal, e.g., GTX 1080 Ti) / Older GPUs Without Mesh Shaders or Enhanced Barriers:**
   - Hardware ray tracing (`DXR`) is off by default on non-RTX 50 cards and is not required to start. What blocks startup (exit code `78`) is missing D3D12 Enhanced Barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`). GPUs without mesh shaders (GTX 10 and older, RX 5000 and older) are not supported: the launcher and the log warn, and most of the world stays undrawn (`XIAOHU_REFUSE_UNSUPPORTED_GPU=1` refuses the start instead). GPUs lacking only `SV_Barycentrics` use automatic emulation (`XIAOHU_EMULATE_BARYCENTRICS`) in pipelines with a vertex shader; a pipeline with a mesh shader whose pixel shader reads barycentrics is still refused there.
 - **Windows Warns About Low Commit Headroom During Play:**
-  - If `play.log` (or `xiaohu-v3-*.log`) says `Windows commit headroom fell below 4 GiB` or `Windows commit headroom is low`, Xiaohu has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. Run **`REPORT.cmd`** to see the processes using the most commit memory, or open Task Manager → **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
+  - If `play.log` (or `xiaohu-v3-*.log`) says `Windows commit headroom fell below 4 GiB` or `Windows commit headroom is low`, Xiaohu has stopped retaining additional drawn pipelines and quad mask variants because Windows is close to its system-wide commit limit. Run **`REPORT.cmd`** to see the processes using the most commit memory (their names stand below the report, in its window alone), or open Task Manager → **Performance → Memory** and compare the two **Committed** numbers (in use / limit). Under **Details**, right-click a column heading, choose **Select columns → Commit size**, then sort that column largest first. Compare readings over time to see which process is growing.
   - After a crash, check **Event Viewer → Windows Logs → System** around the warning. Convert timestamps ending in `Z` in the log from UTC to Event Viewer's local time. If Windows recorded **Resource-Exhaustion-Detector** event **2004**, its message names the largest consumers at that moment (for example, a background or peripheral utility can commit tens of GB alongside Xiaohu). Check for a growing background process before changing the page file.
 - **Pipelines That Were Compiled Before Hitch on First Use Again (Suspect Warm Manifest):**
   - Startup skips pipelines whose compiled blob is already on disk using per-identity `warm-map-<16hex>.bin` files (up to 16 retained, with read fallback from legacy `warm-map.bin`) under `cache\pipelines\` (or `XIAOHU_PIPELINE_CACHE_DIR`). Each build, driver, static sampler table, view heap limit, or replacement shader identity keeps its own file. If you suspect stale entries, close the game and delete just the `warm-map*.bin` files (or run with `XIAOHU_WARM_MANIFEST=0`); do not delete the rest of `cache\`.
@@ -159,7 +159,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ## 5. How to Report a Bug Properly (`xiaohu zip-logs`)
 
-If your issue isn't solved above, bundle your logs with the following steps. The tool masks common Windows and Linux profile paths in text. Review file names and contents for personal information before sharing.
+If your issue isn't solved above, bundle your logs with the following steps. Your name, your PC's name, e-mail addresses, serial numbers and what lies below your user folder are taken out of every text. Look through it before sharing all the same.
 
 1. Open **PowerShell** in the extracted release folder and run:
    ```powershell
@@ -173,7 +173,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 
 The play launchers (`Xiaohu-Launcher.cmd`, `PLAY_FRAMEGEN.cmd`, `PLAY_16GB.cmd`) run `victory.exe zip-logs` automatically when the game ends with a code other than `0`, and print the zip's path before the window closes.
 
-**What the zip holds:** every `*.log` and `*.txt` in `%LOCALAPPDATA%\victory\logs\`, `logs\`, and `bin\logs\`, `victory-settings.txt`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+**What the zip holds:** every `*.log` and `*.txt` of this program in `%LOCALAPPDATA%\victory\logs\`, `logs\`, and `bin\logs\`, `victory-settings.txt`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, `stalls.log` and the two marker files of a lost graphics card (`device-removed.marker`, `gpu-hang-seen.marker`) from the data folder, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, `compiling.txt`, `compile-crashes.txt`, `warm-bad.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
 
 ### What the first lines of `victory-nvidia-*.log` say
 

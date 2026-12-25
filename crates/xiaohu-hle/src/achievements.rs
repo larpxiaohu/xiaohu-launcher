@@ -406,7 +406,8 @@ pub(crate) fn merge(kept: &mut Progress, update: &Progress) -> Vec<(u32, u8)> {
 /// or UTF-8, as the settings are read. An error for a file that cannot be
 /// read or has no valid line.
 pub(crate) fn read_file(path: &Path) -> std::io::Result<Progress> {
-    let bytes = match std::fs::read(path) {
+    use xiaohu_core::host_files::{SHORT_WAITS_MS, read_held};
+    let bytes = match read_held(path, SHORT_WAITS_MS) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Progress::new()),
         Err(e) => return Err(e),
@@ -420,22 +421,15 @@ pub(crate) fn read_file(path: &Path) -> std::io::Result<Progress> {
     Ok(progress)
 }
 
-/// Writes `progress` to `path` whole: to a file beside it, then renamed
-/// over it, so that a crash while writing leaves the old file.
+/// Writes `progress` to `path` whole: to a file beside it, flushed and then
+/// renamed over it, so that a crash or a power cut leaves the old file or the new.
 pub(crate) fn write_file(path: &Path, progress: &Progress) -> std::io::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
         std::fs::create_dir_all(dir)?;
     }
-    let mut new = path.as_os_str().to_owned();
-    new.push(".new");
-    let written =
-        std::fs::write(&new, format_file(progress)).and_then(|()| std::fs::rename(&new, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&new);
-    }
-    written
+    crate::settings::save_ini_with(path, &format_file(progress), |new, path| std::fs::rename(new, path))
 }
 
 pub(crate) fn enabled() -> bool {
@@ -822,6 +816,31 @@ mod tests {
         let leftovers = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(leftovers, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_held_for_a_moment_is_read_and_written() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = temp_dir("held");
+        let path = dir.join(FILE);
+        write_file(&path, &p(&[(1, 40)])).unwrap();
+        let held_for_a_moment = || {
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(held);
+            })
+        };
+        let release = held_for_a_moment();
+        assert_eq!(read_file(&path).unwrap(), p(&[(1, 40)]));
+        release.join().unwrap();
+        let release = held_for_a_moment();
+        write_file(&path, &p(&[(1, 100)])).unwrap();
+        release.join().unwrap();
+        assert_eq!(read_file(&path).unwrap(), p(&[(1, 100)]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

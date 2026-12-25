@@ -58,6 +58,7 @@ pub mod title_limits;
 pub mod title_presets;
 mod host;
 pub mod moment_feed;
+pub mod one_game;
 pub mod mousehook;
 #[cfg(windows)]
 pub mod mod_audio;

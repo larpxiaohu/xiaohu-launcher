@@ -309,12 +309,12 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             "2 levels down" => push_unique_str(&mut aliases, "2"),
             _ => {}
         },
-        "first_person" | "nvapi_cvv" | "aniso_16" | "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker" => match choice_text {
+        "first_person" | "nvapi_cvv" | "aniso_16" | "antilag2" | "frame_warp" | "dlss_nr" | "vsync" | "mfg_unlocker" => match choice_text {
             "off" => {
                 for a in ["0", "false", "no"] {
                     push_unique_str(&mut aliases, a);
                 }
-                if matches!(def.key, "vsync" | "mfg_unlocker" | "frame_warp" | "aniso_16") {
+                if matches!(def.key, "vsync" | "mfg_unlocker" | "frame_warp" | "dlss_nr" | "aniso_16") {
                     push_unique_str(&mut aliases, "");
                     push_unique_str(&mut aliases, "default");
                 }
@@ -391,7 +391,7 @@ fn build_opt_spec(
         None => "Default".to_owned(),
     };
 
-    let is_toggle_opt = matches!(def.key, "antilag2" | "frame_warp" | "vsync" | "mfg_unlocker" | "aniso_16");
+    let is_toggle_opt = matches!(def.key, "antilag2" | "frame_warp" | "dlss_nr" | "vsync" | "mfg_unlocker" | "aniso_16");
     let mut values = Vec::with_capacity(def.choices.len() + usize::from(!is_toggle_opt));
     if !is_toggle_opt {
         values.push(ValueSpec {
@@ -1570,6 +1570,7 @@ mod tests {
             ("room_light", "XIAOHU_AMBIENT_ROOM_NEAR", "VICTORY_AMBIENT_ROOM_NEAR", "visual", false, defaults::AMBIENT_ROOM_NEAR),
             ("even_frames", "XIAOHU_FG_EVEN_SHOW", "VICTORY_FG_EVEN_SHOW", "framegen", true, defaults::FG_EVEN_SHOW),
             ("fg_by_load", "XIAOHU_FG_AUTO", "VICTORY_FG_AUTO", "framegen", true, defaults::FG_BY_LOAD),
+            ("adaptive_frame", "XIAOHU_BRAIN", "VICTORY_BRAIN", "framegen", true, defaults::ADAPTIVE_FRAME),
             ("steady_fps", "XIAOHU_LOAD_GOVERNOR", "VICTORY_LOAD_GOVERNOR", "framegen", false, defaults::LOAD_GOVERNOR),
             ("fast_detail", "XIAOHU_FAST_DETAIL", "VICTORY_FAST_DETAIL", "framegen", true, defaults::FAST_DETAIL),
             ("road_ahead", "XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD", "framegen", false, defaults::ROAD_AHEAD),
@@ -1644,6 +1645,29 @@ mod tests {
         assert!(row.values.iter().any(|v| v.id == "mvfg"));
         assert!(row.about_fallback.contains("MVFG is lighter on the card than DLSS"));
         assert!(!row.restart_needed);
+    }
+
+    #[test]
+    fn dlss_nr_exports_as_an_off_toggle_that_names_the_players_folder() {
+        let schema = build_schema();
+        let row = schema
+            .settings
+            .iter()
+            .find(|s| s.id == "dlss_nr" && s.page == "xiaohu")
+            .expect("dlss_nr in xiaohu page schema");
+        assert_eq!(row.kind, "toggle");
+        assert_eq!(row.default_id, "off");
+        assert_eq!(row.key, "XIAOHU_DLSS_NR");
+        assert!(!row.restart_needed);
+        for (id, value) in [("on", "1"), ("off", "0")] {
+            let choice = row.values.iter().find(|v| v.id == id).expect(id);
+            for key in ["XIAOHU_DLSS_NR", "VICTORY_DLSS_NR"] {
+                assert!(choice.writes.iter().any(|w| w.key == key && w.value == value), "{id} {key}");
+                assert!(schema.managed_keys.contains(key), "{key}");
+            }
+        }
+        let def = xiaohu_game::settings::SETTINGS.iter().find(|s| s.key == "dlss_nr").expect("the setting");
+        assert!(def.about.contains(r"nvidia-sdk\DLSS5") && def.about.contains("616.64"), "{}", def.about);
     }
 
     #[test]

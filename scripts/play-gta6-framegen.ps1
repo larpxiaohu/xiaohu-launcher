@@ -254,6 +254,18 @@ function Invoke-SaveBackupMaintenance {
     }
 }
 
+# A folder's path in the form Windows takes at any length. A plain one ends at 260 characters where long paths are not
+# switched on in Windows (they are not by default), and is then "not there" for Windows PowerShell. $Below: how long what
+# lies below the folder can be; a save's file has up to 140 characters. Shorter paths stay as they are. (In
+# launch-checks.ps1 and play-gta6-framegen.ps1, the same.) Join-Path of Windows PowerShell cannot take this form.
+function ConvertTo-LongPath([string]$Path, [int]$Below = 160) {
+    if ($Path.Length + $Below -lt 260 -or $Path -match '^\\\\[?.]\\') { return $Path }
+    # (In that form Windows takes a path as it is written: one backslash between two names, none at the end.)
+    $plain = $Path.Replace('/', '\').TrimEnd('\')
+    if ($Path -match '^[A-Za-z]:[\\/]') { return "\\?\$($plain -replace '\\{2,}', '\')" }
+    if ($Path -match '^\\\\[^\\]') { return "\\?\UNC\$($plain.Substring(2) -replace '\\{2,}', '\')" }
+    return $Path
+}
 # Whether the game may still play from 00000000, where earlier versions kept the saves of a player whose game folder
 # names no title ID: it holds saves, and they were not brought over to $TitleId yet (as plays_on_zero_id in
 # apps\xiaohu\src\run.rs decides it). Once they were, 00000000 is an old copy that never changes.
@@ -264,12 +276,55 @@ function Test-ZeroIdSaves([string]$DataDir, [string]$TitleId = '7952987A') {
         foreach ($f in [IO.Directory]::EnumerateFiles($d, '*', [IO.SearchOption]::AllDirectories)) { return $true }
         return $false
     }
+    $DataDir = (ConvertTo-LongPath $DataDir).TrimEnd('\')
     try {
-        if (-not (& $anyFile (Join-Path $DataDir '00000000\saves'))) { return $false }
-        $title = Join-Path $DataDir $TitleId
-        if (-not (& $anyFile (Join-Path $title 'saves'))) { return $true }
-        return @(Get-ChildItem -LiteralPath (Join-Path $title 'save-backups') -Filter 'zero-id-recovery-*' -ErrorAction SilentlyContinue).Count -eq 0
+        if (-not (& $anyFile "$DataDir\00000000\saves")) { return $false }
+        $title = "$DataDir\$TitleId"
+        if (-not (& $anyFile "$title\saves")) { return $true }
+        return @(Get-ChildItem -LiteralPath "$title\save-backups" -Filter 'zero-id-recovery-*' -ErrorAction SilentlyContinue).Count -eq 0
     } catch { return $true }
+}
+
+
+# What a backup leaves out of a title's folder: the title's scratch drive, half-done imports and the game's own older copies.
+function Test-LeftOutOfBackup($Part) {
+    return $Part.PSIsContainer -and ($Part.Name -in 'temp', 'save-backups' -or $Part.Name -like '.tmp-*' -or $Part.Name -like '.import-apply-*' -or $Part.Name -like 'import-not-applied-*')
+}
+
+# Whether Backup-GameSaves has a file to copy. The first start makes empty folders before the game saves anything: those
+# are no saves. A folder that cannot be read counts as one with files, so that it is not passed over without a word.
+function Test-AnyToBackUp([string]$DataDir, [string]$TitleId = '7952987A') {
+    $DataDir = (ConvertTo-LongPath $DataDir).TrimEnd('\')
+    if (Test-ZeroIdSaves $DataDir $TitleId) { return $true }
+    $title = "$DataDir\$TitleId"
+    if (-not [IO.Directory]::Exists($title)) { return $false }
+    try {
+        foreach ($part in @(Get-ChildItem -LiteralPath $title -Force -ErrorAction Stop)) {
+            if (Test-LeftOutOfBackup $part) { continue }
+            if (-not $part.PSIsContainer) { return $true }
+            foreach ($f in [IO.Directory]::EnumerateFiles($part.FullName, '*', [IO.SearchOption]::AllDirectories)) { return $true }
+        }
+        return $false
+    } catch { return $true }
+}
+
+# The bytes Backup-GameSaves would copy, without the older zips it keeps once. What cannot be read counts as nothing.
+function Get-SaveBackupBytes([string]$DataDir, [string]$TitleId = '7952987A') {
+    $DataDir = (ConvertTo-LongPath $DataDir).TrimEnd('\')
+    $sum = [int64]0
+    foreach ($title in @("$DataDir\$TitleId") + @(if (Test-ZeroIdSaves $DataDir $TitleId) { "$DataDir\00000000" })) {
+        foreach ($part in @(Get-ChildItem -LiteralPath $title -Force -ErrorAction SilentlyContinue)) {
+            if (Test-LeftOutOfBackup $part) { continue }
+            foreach ($f in @(if ($part.PSIsContainer) { Get-ChildItem -LiteralPath $part.FullName -Recurse -File -Force -ErrorAction SilentlyContinue } else { $part })) { $sum += $f.Length }
+        }
+    }
+    return $sum
+}
+
+# What the drive of $Dir has free; -1 where that cannot be told (a network folder).
+function Get-FolderFreeBytes([string]$Dir) {
+    if ($Dir -notmatch '^(?:\\\\\?\\)?([A-Za-z]:\\)') { return [int64]-1 }
+    try { return [int64](New-Object IO.DriveInfo($Matches[1])).AvailableFreeSpace } catch { return [int64]-1 }
 }
 
 # Copies what the game saved under $DataDir into the new folder $Destination and compares every file by its hash.
@@ -286,15 +341,17 @@ function Backup-GameSaves {
         [string]$TitleId = '7952987A'
     )
     $out = @{ Files = 0; Bad = 0; Other = 0; Kept = 0 }
-    $title = Join-Path $DataDir $TitleId
+    $DataDir = (ConvertTo-LongPath $DataDir).TrimEnd('\')
+    $Destination = (ConvertTo-LongPath $Destination).TrimEnd('\')
+    $title = "$DataDir\$TitleId"
     $sets = @()
     if (Test-Path -LiteralPath $title -PathType Container) { $sets += @{ From = $title; To = $Destination } }
-    if (Test-ZeroIdSaves $DataDir $TitleId) { $sets += @{ From = (Join-Path $DataDir '00000000'); To = (Join-Path $Destination '00000000') } }
+    if (Test-ZeroIdSaves $DataDir $TitleId) { $sets += @{ From = "$DataDir\00000000"; To = "$Destination\00000000" } }
     foreach ($set in $sets) {
         $null = New-Item -ItemType Directory -Force -Path $set.To -ErrorAction Stop
         $base = (Get-Item -LiteralPath $set.From -Force -ErrorAction Stop).FullName.TrimEnd('\')
         foreach ($part in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction Stop)) {
-            if ($part.PSIsContainer -and ($part.Name -in 'temp', 'save-backups' -or $part.Name -like '.tmp-*' -or $part.Name -like '.import-apply-*' -or $part.Name -like 'import-not-applied-*')) { continue }
+            if (Test-LeftOutOfBackup $part) { continue }
             $vital = $part.PSIsContainer -and $part.Name -in 'saves', 'storage'
             try { Copy-Item -LiteralPath $part.FullName -Destination $set.To -Recurse -Force -ErrorAction Stop }
             catch {
@@ -306,7 +363,7 @@ function Backup-GameSaves {
             foreach ($f in $files) {
                 $same = $false
                 try {
-                    $copy = Join-Path $set.To $f.FullName.Substring($base.Length)
+                    $copy = "$($set.To)$($f.FullName.Substring($base.Length))"
                     $same = (Test-Path -LiteralPath $copy) -and (Get-FileHash -LiteralPath $f.FullName -ErrorAction Stop).Hash -eq (Get-FileHash -LiteralPath $copy -ErrorAction Stop).Hash
                 } catch { }
                 $out.Files++
@@ -314,25 +371,104 @@ function Backup-GameSaves {
             }
         }
     }
-    $older = Join-Path $title 'save-backups'
+    $older = "$title\save-backups"
     if ($KeptRoot -and (Test-Path -LiteralPath $older -PathType Container)) {
-        $keptDir = Join-Path $KeptRoot "$TitleId-imports"
+        $keptDir = ConvertTo-LongPath "$($KeptRoot.TrimEnd('\'))\$TitleId-imports" 190
         foreach ($item in @(Get-ChildItem -LiteralPath $older -Force -ErrorAction SilentlyContinue)) {
             # The game's own copies, which it renews; half-done ones; and this launcher's, if its folder is this one.
             if ($item.Name -match '^saves-\d{8}-\d{6}(-[1-9]\d*)?$' -or $item.Name -like '.tmp-*' -or $item.Name -like "$TitleId-*") { continue }
-            $to = Join-Path $keptDir $item.Name
+            $to = "$keptDir\$($item.Name)"
             if (Test-Path -LiteralPath $to) { continue }
+            # Under another name until it is whole.
+            $half = "$to.half-$PID-$([DateTime]::Now.Ticks)"
             try {
                 $null = New-Item -ItemType Directory -Force -Path $keptDir -ErrorAction Stop
-                # Under another name until it is whole.
-                $half = "$to.half-$PID-$([DateTime]::Now.Ticks)"
                 Copy-Item -LiteralPath $item.FullName -Destination $half -Recurse -Force -ErrorAction Stop
                 Move-Item -LiteralPath $half -Destination $to -ErrorAction Stop
                 $out.Kept++
-            } catch { $out.Other++ }
+            } catch {
+                $out.Other++
+                if (Test-Path -LiteralPath $half) { Remove-Item -LiteralPath $half -Recurse -Force -ErrorAction SilentlyContinue }
+            }
         }
     }
     return $out
+}
+
+# The backup before a start, in a new folder under $Root: what Backup-GameSaves returns, with Folder; or Skipped, why there
+# is none. Not begun without room for it twice and 256 MB more, the game's own rule (check_save_backup_budget in
+# apps\xiaohu\src\run.rs): it would take the room the next save needs. One that meets a full drive all the same is taken
+# away again; one that stops for another reason stays, named -incomplete, so that it does not pass for a whole one. One
+# without a file in it is none, whatever the reason: it is not told as one, and its empty folder goes.
+# $FreeBytes and $Copy: for the self test.
+function New-StartBackup {
+    param(
+        [Parameter(Mandatory)][string]$DataDir,
+        [Parameter(Mandatory)][string]$Root,
+        [string]$TitleId = '7952987A',
+        $FreeBytes = $null,
+        [scriptblock]$Copy = { param($From, $To, $Kept, $Id) Backup-GameSaves -DataDir $From -Destination $To -KeptRoot $Kept -TitleId $Id }
+    )
+    $need = 2 * (Get-SaveBackupBytes $DataDir $TitleId) + 256MB
+    $free = if ($null -ne $FreeBytes) { [int64]$FreeBytes } else { Get-FolderFreeBytes $Root }
+    if ($free -ge 0 -and $free -lt $need) {
+        return @{ Skipped = "the drive of $Root has only $(Format-BackupByteSize $free) free, $(Format-BackupByteSize $need) are needed" }
+    }
+    $dst = "$($Root.TrimEnd('\'))\$('{0}-{1:yyyyMMdd-HHmmss}-before-nvidia' -f $TitleId, (Get-Date))"
+    $made = $false
+    try {
+        $null = New-Item -ItemType Directory -Path (ConvertTo-LongPath $dst) -ErrorAction Stop
+        $made = $true
+        $copied = & $Copy $DataDir $dst $Root $TitleId
+        if (-not $copied.Files) {
+            # Only empty folders are taken away with it.
+            try {
+                $dstLong = ConvertTo-LongPath $dst
+                $any = $false
+                foreach ($f in [IO.Directory]::EnumerateFiles($dstLong, '*', [IO.SearchOption]::AllDirectories)) { $any = $true; break }
+                if (-not $any) { [IO.Directory]::Delete($dstLong, $true); $made = $false }
+            } catch { }
+            throw "no file was found to copy in $($DataDir.TrimEnd('\'))\$TitleId"
+        }
+        $copied.Folder = $dst
+        return $copied
+    } catch {
+        $why = $_.Exception.Message
+        $full = $false
+        for ($e = $_.Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [IO.IOException] -and ($e.HResult -band 0xFFFF) -in 39, 112) { $full = $true } }
+        if ($made -and $full) {
+            try { Remove-Item -LiteralPath (ConvertTo-LongPath $dst) -Recurse -Force -ErrorAction Stop; $made = $false } catch { }
+        }
+        if ($made) { try { Rename-Item -LiteralPath (ConvertTo-LongPath $dst) -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { } }
+        return @{ Skipped = $why }
+    }
+}
+
+# The first of $Roots, the folders a backup may go to, that can be written; '' for none. One the player named ($Named) that
+# cannot be used is said, and where the backup goes instead. As a whole path, also where a relative one was named.
+function Find-BackupRoot([string[]]$Named = @(), [string[]]$Roots = @()) {
+    $passed = @()
+    $left = @($Named).Count
+    foreach ($c in @($Named) + @($Roots)) {
+        $byPlayer = $left-- -gt 0
+        $c = "$c".Trim().Trim('"').Trim()
+        if (-not $c) { continue }
+        # The root of a drive keeps its backslash: "E:" is the folder Windows happens to be in on E:.
+        if ($c -match '^[A-Za-z]:$') { $c += '\' }
+        try {
+            $full = [IO.Path]::GetFullPath($c)
+            if ($full -ne [IO.Path]::GetPathRoot($full)) { $full = $full.TrimEnd('\') }
+            $at = ConvertTo-LongPath $full
+            $null = [IO.Directory]::CreateDirectory($at)
+            $probe = "$($at.TrimEnd('\'))\.write-test-$PID"
+            [IO.File]::WriteAllText($probe, 'x')
+            [IO.File]::Delete($probe)
+            foreach ($p in $passed) { Write-Host "The backup folder you named cannot be used: $p. This backup goes to $full." }
+            return $full
+        } catch { if ($byPlayer) { $passed += "$c ($($_.Exception.GetBaseException().Message.Trim().TrimEnd('.')))" } }
+    }
+    foreach ($p in $passed) { Write-Host "The backup folder you named cannot be used: $p." }
+    return ''
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -450,6 +586,13 @@ if (-not $victory) {
     $v2 = Join-Path $repo 'target\release\victory.exe'
     $victory = if (Test-Path -LiteralPath $v1) { $v1 } elseif (Test-Path -LiteralPath $v2) { $v2 } else { '' }
 }
+# A cut-off copy of the game's program, before anything is backed up or downloaded for it. One in cloud storage is named, and
+# the start goes on: Windows fetches the file when it is read.
+$gameNote = if (-not $RecommendedMenuMode -and $checks -and (Get-Command Get-GameFileNote -ErrorAction SilentlyContinue)) { Get-GameFileNote $GameDir } else { $null }
+if ($gameNote -and $gameNote.Text -and -not $Check) {
+    Write-Host $gameNote.Text
+    if ($gameNote.Stop) { exit 1 }
+}
 if (-not $slCustom -and $checks -and (Get-Command Get-DlssDir -ErrorAction SilentlyContinue)) { $sl = Get-DlssDir $repo }
 $savedFgType = ''
 $savedScaleOverride = ''
@@ -542,8 +685,10 @@ $amdFsr4 = $checks -and (Test-AmdFsr4Card $gpuName)
 $intelCard = if ($checks -and (Get-Command Test-IntelCard -ErrorAction SilentlyContinue)) { Test-IntelCard $gpuName } else { [bool]($gpuName -and ($gpuName -match '\bIntel\b')) }
 $xessDir = if ($env:XIAOHU_XESS_PATH) { $env:XIAOHU_XESS_PATH } elseif ($env:VICTORY_XESS_PATH) { $env:VICTORY_XESS_PATH } else { Join-Path $repo 'xess' }
 $hasIntelXess = $intelCard -and (Test-Path -LiteralPath (Join-Path $xessDir 'libxess.dll') -PathType Leaf)
+$gtx16Fsr = $checks -and (Test-Gtx16Fsr $gpuName (Read-VictorySettingsMap $menuFile))
 if ($hasIntelXess) { $what = "$what (Intel XeSS)" }
 elseif ($intelCard) { $what = "$what (AMD FSR 3.1)" }
+elseif ($gtx16Fsr) { $what = 'Series S 1080p, AMD FSR 3.1 upscaling, frame generation only where you chose it' }
 elseif ($noDlss -and -not $amdFsr4) { $what = 'Series S, PC FSR upscaling, no frame generation' }
 elseif ($amdFsr4) { $what = "$what (AMD FSR 3.1/4)" }
 $hags = if ($checks) { Get-HagsState } else { '' }
@@ -563,6 +708,7 @@ if ($Check) {
         (Test-Path -LiteralPath (Join-Path $repo 'bin\D3D12\D3D12Core.dll'))
     Write-Host "repo:    $repo"
     Write-Host "game:    $gameExe"
+    if ($gameNote -and $gameNote.Text) { Write-Host "         $($gameNote.Text)" }
     Write-Host "mode:    $(if ($Ram16) { '16gb' } else { $Mode }) ($what)"
     $upscalerKind = if ($amdFsr4) { 'AMD FSR 3.1/4' } elseif ($hasIntelXess) { 'Intel XeSS' } elseif ($intelCard) { 'AMD FSR 3.1' } elseif ($noDlss) { 'PC FSR' } else { 'DLSS' }
     $scaleEnvNote = if ($savedScaleOverride) {
@@ -588,6 +734,9 @@ if ($Check) {
     } elseif ($intelCard) {
         $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
         Write-Host "AMD FSR: PC FidelityFX FSR 3.1 upscaler and FSR 3 frame generation files $fsrState (DLSS and Reflex off on Intel)."
+    } elseif ($gtx16Fsr) {
+        $fsrState = if (Test-PcFsrFiles (Get-FsrDir $repo -IncludeUpscaler)) { 'present' } else { 'downloaded on first start (~85 MB)' }
+        Write-Host "AMD FSR: PC FidelityFX FSR 3.1 upscaler and FSR 3 frame generation (2x) files $fsrState (no DLSS and no ray tracing on this card)."
     } elseif ($noDlss) {
         $fsrState = if (Test-FsrFiles (Get-FsrDir $repo)) { 'present' } else { 'downloaded on first start' }
         Write-Host "FSR 3:   files $fsrState. Frame generation needs DLSS and stays off on this card."
@@ -600,7 +749,7 @@ if ($Check) {
         $ErrorActionPreference = 'Continue'
         try {
             $cardMB = if ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
-            $r = Get-LaunchReadings $GameDir (Get-CacheDir $env:VICTORY_CACHE_DIR $repo)
+            $r = Get-LaunchReadings $GameDir (Get-CacheDir $env:VICTORY_CACHE_DIR $repo (Read-VictorySettingsMap $menuFile))
             $r.DriverAdvice = $driverAdvice
             $small = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
             $found = @(Format-LaunchChecks $r ([bool]$opts.FrameGen -and -not $noDlss) $cardMB $small '(the launcher turns it on; -NoCard8GB there turns it off)' $false (Test-NeedsHags $gpuName $(if ($savedFgType) { $savedFgType } else { 'auto' })))
@@ -642,6 +791,12 @@ if ($driverAdvice -and $env:VICTORY_DRIVER_ADVICE_SHOWN -ne '1' -and (Get-Comman
     $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
 }
 
+# A folder the player named for the saves that cannot be used: said before anything looks for saves elsewhere.
+if ($checks -and (Get-Command Get-FolderTrouble -ErrorAction SilentlyContinue)) {
+    $trouble = Get-FolderTrouble (Read-VictorySettingsMap $menuFile) $repo
+    if ($trouble) { Write-Host $trouble; exit 1 }
+}
+
 # 2. Saves backup, verified file by file.
 # Where: XIAOHU_SAVE_BACKUPS (or VICTORY_SAVE_BACKUPS) when set; else a backup folder an earlier version already made (the root of D: or the
 # user's folder); else %LOCALAPPDATA%\victory\save-backups. A folder that cannot be written is passed over (a D:
@@ -657,39 +812,23 @@ if (-not $NoBackup) {
     if ($checks -and (Get-Command Get-GameDataDir -ErrorAction SilentlyContinue)) { $dataDir = Get-GameDataDir (Read-VictorySettingsMap $menuFile) $repo }
     if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'victory\data' }
     $src = Join-Path $dataDir '7952987A'
-    if (-not (Test-Path -LiteralPath $src) -and -not (Test-ZeroIdSaves $dataDir)) {
+    if (-not (Test-AnyToBackUp $dataDir)) {
         Write-Host "No saves yet in $dataDir (normal before the first start): nothing to back up."
     } else {
         $roots = @()
-        foreach ($named in @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS)) { if ($named) { $roots += $named } }
+
         foreach ($old in @('D:\victory-save-backups', (Join-Path $env:USERPROFILE 'victory-save-backups'))) {
             if (Test-Path -LiteralPath $old -PathType Container) { $roots += $old }
         }
         $roots += (Join-Path $env:LOCALAPPDATA 'victory\save-backups')
-        $root = ''
-        foreach ($c in $roots) {
-            try {
-                New-Item -ItemType Directory -Force -Path $c -ErrorAction Stop | Out-Null
-                $probe = Join-Path $c ('.write-test-' + $PID)
-                [IO.File]::WriteAllText($probe, 'x')
-                Remove-Item -LiteralPath $probe -Force -ErrorAction Stop
-                $root = $c
-                break
-            } catch { }
-        }
+        $root = Find-BackupRoot @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS) $roots
         $copied = $null
-        $dst = ''
         if ($root) {
-            $dst = Join-Path $root ('7952987A-{0:yyyyMMdd-HHmmss}-before-nvidia' -f (Get-Date))
-            try {
-                New-Item -ItemType Directory -Path $dst -ErrorAction Stop | Out-Null
-                $copied = Backup-GameSaves -DataDir $dataDir -Destination $dst -KeptRoot $root
-            }
-            catch {
-                Write-Host "Saves NOT backed up this time ($($_.Exception.Message)). Starting anyway."
-                # What was copied so far must not pass for a whole backup.
-                try { Rename-Item -LiteralPath $dst -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { }
-            }
+            $copied = New-StartBackup -DataDir $dataDir -Root $root
+            if ($copied.Skipped) {
+                Write-Host "Saves NOT backed up this time ($($copied.Skipped)). Starting anyway."
+                $copied = $null
+            } else { $dst = $copied.Folder }
         } else {
             Write-Host 'Saves NOT backed up this time: no backup folder could be written. Starting anyway.'
             Write-Host '  (To choose a folder: set XIAOHU_SAVE_BACKUPS=<folder> before starting.)'
@@ -697,7 +836,7 @@ if (-not $NoBackup) {
         if ($copied) {
             if ($copied.Bad) {
                 Write-Host "Save backup check failed ($($copied.Bad) of $($copied.Files) files). Not starting."
-                try { Rename-Item -LiteralPath $dst -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { }
+                try { Rename-Item -LiteralPath (ConvertTo-LongPath $dst) -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { }
                 exit 1
             }
             Write-Host "Saves backed up and checked: $dst ($($copied.Files) files)"

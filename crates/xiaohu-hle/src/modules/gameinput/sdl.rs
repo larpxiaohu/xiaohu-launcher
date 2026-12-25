@@ -592,6 +592,13 @@ impl Raw {
         }
     }
 
+    /// [`Self::state`] as the title gets it: a PlayStation pad's triggers are
+    /// fully pressed a little short of their end, as over HID.
+    fn title_state(&self, playstation: bool) -> PadState {
+        let state = self.state();
+        if playstation { super::playstation::from_sdl(state) } else { state }
+    }
+
     /// What is down, in [`Packets`]' layout: XInput's button bits, the
     /// triggers past half way above them.
     fn down(&self) -> u32 {
@@ -790,7 +797,7 @@ impl Thread<'_> {
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
-                state: raw.state(),
+                state: raw.title_state(playstation),
                 down: raw.down(),
                 changes: self.changes[slot],
                 playstation,
@@ -818,7 +825,7 @@ impl Thread<'_> {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
-                    state: raw.state(),
+                    state: raw.title_state(pad.playstation),
                     down: raw.down(),
                     changes: self.changes[slot],
                     playstation: pad.playstation,
@@ -900,6 +907,27 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playstation_trigger_short_of_its_end_is_a_full_press_as_over_hid() {
+        // Unless this machine's own setting says to leave SDL alone.
+        if std::env::var_os("XIAOHU_DUALSENSE_HID_WITH_SDL").is_some()
+            || std::env::var_os("VICTORY_DUALSENSE_HID_WITH_SDL").is_some()
+        {
+            return;
+        }
+        let raw = Raw { buttons: A, axes: [100, -200, 0, 0, 31_200, 15_000] };
+        let (sony, other) = (raw.title_state(true), raw.title_state(false));
+        assert_eq!(other, raw.state(), "another pad as SDL gives it");
+        assert_eq!(sony.left_trigger, 1.0);
+        assert!(other.left_trigger < 0.96);
+        assert!((sony.right_trigger - other.right_trigger / 0.95).abs() < 1e-6);
+        assert_eq!(PadState { left_trigger: 0.0, right_trigger: 0.0, ..sony }, PadState {
+            left_trigger: 0.0,
+            right_trigger: 0.0,
+            ..other
+        });
+    }
 
     #[test]
     fn plug_scan_starts_immediately_then_waits_eight_ms() {

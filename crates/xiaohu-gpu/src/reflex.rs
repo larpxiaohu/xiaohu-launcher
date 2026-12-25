@@ -79,6 +79,7 @@ use windows::core::Interface;
 
 pub(crate) mod band;
 pub(crate) mod feed;
+pub(crate) mod hold;
 pub(crate) mod rest;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
@@ -280,17 +281,20 @@ fn wanted_now() -> u8 {
 }
 
 fn wanted_effective() -> (u8, u32) {
-    let mut mode = effective_mode(wanted_now(), env_boost(), EXPLICIT.load(Relaxed));
-    if mode == Mode::On as u8 {
-        static FORCED: OnceLock<bool> = OnceLock::new();
-        mode = on_mode(sleep_enabled(), || {
+    let explicit = EXPLICIT.load(Relaxed);
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    let mode = mode_without_sleep(
+        effective_mode(wanted_now(), env_boost(), explicit),
+        explicit,
+        sleep_enabled(),
+        || {
             *FORCED.get_or_init(|| forced_on(env_var("VICTORY_REFLEX", "XIAOHU_REFLEX").as_deref()))
                 || crate::slfg::reflex_ready()
                 || crate::slfg::live()
                 || crate::dlssfg::asked_count() != 0
                 || crate::dlssfg::generated_each() != 0
-        });
-    }
+        },
+    );
     let interval_us = if mode == Mode::Off as u8 || mode == MARKERS_ONLY {
         0
     } else {
@@ -301,6 +305,25 @@ fn wanted_effective() -> (u8, u32) {
 
 fn on_mode(sleep: bool, requires_low_latency: impl FnOnce() -> bool) -> u8 {
     if sleep || requires_low_latency() { Mode::On as u8 } else { MARKERS_ONLY }
+}
+
+/// `mode` as it goes to the driver. Without our sleep before the tick ([`sleep_enabled`]) the
+/// driver's low latency mode moves its wait into Present (frames of a constant 33 or 67 ms), so
+/// only the markers stay, unless `requires_low_latency`. Also for the boost that
+/// `VICTORY_REFLEX_BOOST=1` made of a plain "on": the launcher sets that at every start, and
+/// `XIAOHU_REFLEX_SLEEP=0` never came to this through it. A boost chosen in the menu stays.
+fn mode_without_sleep(
+    mode: u8,
+    explicit: bool,
+    sleep: bool,
+    requires_low_latency: impl FnOnce() -> bool,
+) -> u8 {
+    let made_by_us = mode == Mode::Boost as u8 && !explicit;
+    if (mode == Mode::On as u8 || made_by_us) && on_mode(sleep, requires_low_latency) == MARKERS_ONLY {
+        MARKERS_ONLY
+    } else {
+        mode
+    }
 }
 
 fn forced_on(value: Option<&str>) -> bool {
@@ -838,7 +861,18 @@ pub fn tick_begin() {
         let _ = sync_cpu_pause(api);
     }
     // (The token holds the mode until the marker is out.)
-    let Some(token) = Token::tick(&SUBMITTING, |frame| driver_sleep(frame, pacing)) else { return };
+    let waited = std::cell::Cell::new(false);
+    let token = Token::tick(&SUBMITTING, |frame| {
+        let slept = driver_sleep(frame, pacing);
+        // Ahead of the simulation's start: the input is read behind it.
+        hold::before_tick(slept);
+        waited.set(true);
+    });
+    if !waited.get() {
+        // Without Reflex (other cards, or turned off) all the same.
+        hold::before_tick(0);
+    }
+    let Some(token) = token else { return };
     mark(token.frame, Kind::SimulationStart);
     if crate::present_trace::enabled() {
         note_tick(&TICKS, token.frame, crate::present_trace::qpc_now());
@@ -864,12 +898,12 @@ fn tick_at(ticks: &Ticks, frame: u64) -> i64 {
 }
 
 /// The driver's sleep, unless it is turned off; `frame`: the tick's number,
-/// which Streamline's takes.
-fn driver_sleep(frame: u64, pacing: TickPacing) {
+/// which Streamline's takes. Back: how long it took, in microseconds.
+fn driver_sleep(frame: u64, pacing: TickPacing) -> u64 {
     if sleep_enabled() && let Some(Ok(api)) = API.get() {
         if matches!(pacing, TickPacing::CpuPause) && !api.streamline && PAUSE_SYNC.paused_live.load(Relaxed) {
             CPU_PAUSE_UNSLEPT.fetch_add(1, Relaxed);
-            return;
+            return 0;
         }
         let _zone = xiaohu_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let _hitch = crate::hitch::Kind::ReflexSleep.enter();
@@ -886,8 +920,11 @@ fn driver_sleep(frame: u64, pacing: TickPacing) {
         if let TickPacing::Feed(plan) = pacing && !api.streamline {
             feed::finish(plan, before, refused);
         }
-        slept(before.elapsed().as_micros() as u64);
+        let us = before.elapsed().as_micros() as u64;
+        slept(us);
+        return us;
     }
+    0
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -916,6 +953,7 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     crate::framewarp::on_frame_built();
+    hold::frame_built();
     let harden = crate::perf_flags::reflex_harden();
     let end_sim = {
         let mut frames = submitting();
@@ -948,6 +986,7 @@ pub fn frame_built() {
 pub fn frame_posted(token: u64) {
     crate::hitch_more::title_thread(crate::hitch_more::Role::Render);
     crate::framewarp::on_frame_posted(token);
+    hold::frame_posted(token);
     if token != 0 {
         crate::frame::REPEATED.fetch_add(1, Relaxed);
     }
@@ -968,6 +1007,7 @@ pub fn frame_posted(token: u64) {
 /// with its first work ([`submit_started`]).
 pub(crate) fn submit_begin() {
     crate::framewarp::on_submit_begin();
+    hold::submit_begin();
     apply_mode();
     submitting().begin_submission();
 }
@@ -978,6 +1018,7 @@ pub(crate) fn submit_begin() {
 /// call of a frame marks. Any thread, with the host's submission lock held or
 /// not (order: that lock, then the frame lock, then the mode's).
 pub(crate) fn submit_started() {
+    hold::submit_started();
     start_submission(&SUBMITTING, &mark);
 }
 
@@ -1559,6 +1600,7 @@ pub(crate) fn line() {
     if feed::enabled() {
         feed::line(slept, sleeps);
     }
+    hold::line();
     if !submitting().active {
         return;
     }
@@ -3888,6 +3930,41 @@ mod tests {
         let boost = sleep_mode(Mode::Boost as u8, false, 0, false);
         assert_eq!((boost.low_latency, boost.boost), (1, 1));
         assert_eq!(sleep_mode(Mode::Off as u8, false, 0, false).low_latency, 0);
+    }
+
+    #[test]
+    fn without_our_sleep_the_launchers_boost_keeps_the_markers_alone() {
+        const ON: u8 = Mode::On as u8;
+        const BOOST: u8 = Mode::Boost as u8;
+        const OFF: u8 = Mode::Off as u8;
+        // The mode, whether the player chose it, our sleep, whether low latency must stay.
+        for (mode, explicit, sleep, required, expected) in [
+            // With our sleep, the default, nothing changes.
+            (ON, false, true, false, ON),
+            (BOOST, false, true, false, BOOST),
+            (BOOST, true, true, false, BOOST),
+            // Without it: the default, plain or with the launcher's boost, and "on" of the menu.
+            (ON, false, false, false, MARKERS_ONLY),
+            (BOOST, false, false, false, MARKERS_ONLY),
+            (ON, true, false, false, MARKERS_ONLY),
+            // A boost the player chose stays, and so does all where low latency is required.
+            (BOOST, true, false, false, BOOST),
+            (ON, false, false, true, ON),
+            (BOOST, false, false, true, BOOST),
+            (OFF, false, false, false, OFF),
+            (OFF, true, false, true, OFF),
+        ] {
+            assert_eq!(
+                mode_without_sleep(mode, explicit, sleep, || required),
+                expected,
+                "{mode} {explicit} {sleep} {required}"
+            );
+        }
+        // Through the promotion, as a start from the launcher does it.
+        let promoted = effective_mode(ON, true, false);
+        assert_eq!(promoted, BOOST);
+        let given = sleep_mode(mode_without_sleep(promoted, false, false, || false), false, 0, false);
+        assert_eq!((given.low_latency, given.boost, given.use_markers), (0, 0, 1));
     }
 
     #[test]

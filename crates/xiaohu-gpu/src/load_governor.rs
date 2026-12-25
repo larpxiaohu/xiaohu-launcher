@@ -29,6 +29,11 @@
 //! What one could see change (steps 3 to 5) moves only while the camera moves.
 //! We cannot tell what stands near it, so a camera at rest counts as one that
 //! looks at something near: detail then stays as it is, up or down.
+//!
+//! In a cutscene, a menu and Photo Mode (`crate::guard`) none of it holds, from
+//! their first frame: every rate is the one asked for, the detail is whole, and
+//! the waiting starts anew. Behind it the step is the one from before, and the
+//! detail goes down again at its slow pace.
 
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -193,7 +198,8 @@ fn asked() -> Option<Option<f64>> {
     })
 }
 
-/// Whether the switch is on.
+/// Whether the switch is on. (With the brain on it stands back all the same:
+/// [`frame`].)
 pub fn on() -> bool {
     asked().is_some()
 }
@@ -222,7 +228,7 @@ pub fn detail() -> f32 {
 
 /// Whether work of no use to the picture is left out now, asked for or not.
 pub fn spares() -> bool {
-    LEVEL.load(Relaxed) > 0
+    (LEVEL.load(Relaxed) > 0 && !crate::guard::own_way()) || crate::brain::rests()
 }
 
 fn rate_at(level: usize, who: Work, asked: Option<u32>) -> Option<u32> {
@@ -243,8 +249,20 @@ fn told_off(who: Work) -> bool {
 /// How often a second `who` runs now, where its own switch `asked` for this;
 /// `None`: every frame.
 pub fn rate(who: Work, asked: Option<u32>) -> Option<u32> {
+    // The brain's rate, unless the player's own switch says anything.
+    if asked.is_none()
+        && let Some(hz) = crate::brain::rate(who)
+        && !told_off(who)
+    {
+        return Some(hz);
+    }
     let level = LEVEL.load(Relaxed);
     if level == 0 || (asked.is_none() && told_off(who)) {
+        return asked;
+    }
+    // The faces are queued in the game tick, ahead of the frame they are in.
+    let own_way = if who == Work::Faces { crate::guard::own_way_in_tick() } else { crate::guard::own_way() };
+    if own_way {
         return asked;
     }
     rate_at(usize::from(level), who, asked)
@@ -263,6 +281,15 @@ struct Said {
     held: f32,
 }
 
+/// The part of the detail distance after this frame; `None`: as it is.
+fn detail_now(ramp: &mut Ramp, own_way: bool, moves: bool, goal: f32, dt: f32) -> Option<f32> {
+    if own_way {
+        return Some(ramp.snap_high());
+    }
+    // A way half gone waits too while the camera rests.
+    moves.then(|| ramp.step(goal, dt))
+}
+
 struct State {
     governor: Governor,
     detail: Ramp,
@@ -275,6 +302,16 @@ pub fn frame() {
     let Some(fps) = asked() else { return };
     static STATE: Mutex<Option<State>> = Mutex::new(None);
     let Ok(mut state) = STATE.try_lock() else { return };
+    if crate::brain::governs() {
+        // Never two masters: everything goes home at once, and it begins anew
+        // when the brain is turned off.
+        if state.take().is_some() {
+            LEVEL.store(0, Relaxed);
+            DETAIL.store(1.0f32.to_bits(), Relaxed);
+            tracing::info!("load governor: stands back, the brain is on (XIAOHU_BRAIN)");
+        }
+        return;
+    }
     let at = Instant::now();
     let state = state.get_or_insert_with(|| State {
         governor: Governor::new(),
@@ -285,7 +322,8 @@ pub fn frame() {
     });
     let dt = at.duration_since(std::mem::replace(&mut state.last, at)).as_secs_f32().min(0.1);
     let target = target_ms(fps, crate::frame::asked_fps());
-    let look = crate::moment::now().filter(|m| m.playing && !m.jumped && m.card_ms > 0.0).map(|m| Look {
+    let own_way = crate::guard::own_way_in_tick();
+    let look = crate::moment::now().filter(|m| !own_way && m.playing && !m.jumped && m.card_ms > 0.0).map(|m| Look {
         card_ms: m.card_ms,
         target_ms: target,
         moves: !m.cinematic && !m.zoomed && (m.speed >= MOVES_SPEED || m.turn >= MOVES_TURN),
@@ -295,9 +333,9 @@ pub fn frame() {
     if step != 0 {
         LEVEL.store(level as u8, Relaxed);
     }
-    // A way half gone waits too while the camera rests.
-    if look.is_some_and(|l| l.moves) {
-        DETAIL.store(state.detail.step(LEVELS[level].detail, dt).to_bits(), Relaxed);
+    let moves = look.is_some_and(|l| l.moves);
+    if let Some(detail) = detail_now(&mut state.detail, own_way, moves, LEVELS[level].detail, dt) {
+        DETAIL.store(detail.to_bits(), Relaxed);
     }
     let said = &mut state.said;
     said.seconds += dt;
@@ -451,6 +489,25 @@ mod tests {
             run(&mut g, 0.1, |_| None);
         }
         assert_eq!(g.level, 0);
+    }
+
+    /// A cutscene, a menu or Photo Mode of one frame and of three: whole detail
+    /// from the first on, though the camera rests, and slowly down behind it.
+    #[test]
+    fn detail_is_whole_from_the_first_frame_of_the_titles_own_way() {
+        for trip in [1, 3] {
+            let mut ramp = Ramp::new(LEAST_DETAIL, 1.0, 3.0, 9.0, 0.005);
+            for _ in 0..200 {
+                detail_now(&mut ramp, false, true, LEAST_DETAIL, DT);
+            }
+            assert_eq!(ramp.now(), LEAST_DETAIL);
+            assert_eq!(detail_now(&mut ramp, false, false, 1.0, DT), None, "as before while the camera rests");
+            for _ in 0..trip {
+                assert_eq!(detail_now(&mut ramp, true, false, LEAST_DETAIL, DT), Some(1.0));
+            }
+            let next = detail_now(&mut ramp, false, true, LEAST_DETAIL, DT).unwrap();
+            assert!(next < 1.0 && next > 0.99, "{next}");
+        }
     }
 
     #[test]

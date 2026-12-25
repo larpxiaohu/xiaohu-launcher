@@ -454,7 +454,10 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
         xiaohu_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
         xiaohu_loader::patch(copy, &stock_copy, &jump)?;
         xiaohu_loader::patch(mode, &stock_mode, &new_mode)?;
-        xiaohu_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        // A Series S keeps the two thirds: it has no room for a scene of the output's size.
+        if crate::native_scene::whole_scene_at(series_s) {
+            xiaohu_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        }
         xiaohu_loader::patch(pool, &stock_pool, &new_pool)?;
     }
     Ok(())
@@ -2437,10 +2440,10 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// GPU time by render phase: detours the title's call of a render phase in
 /// the image at `base`, if it is a build we have it for, so the zones of
 /// the card's time are grouped by the phase whose work they are. Also when
-/// `XIAOHU_THIN_LISTS` names phases, whose lists our threads translate. Call
-/// before the title runs.
+/// `XIAOHU_THIN_LISTS` names phases, whose lists our threads translate, or
+/// `XIAOHU_VIS_AUDIT` counts the phases' draws. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !xiaohu_hle::cardzones::on() && !xiaohu_gpu::list::deferred_by_phase() {
+    if !xiaohu_hle::cardzones::on() && !xiaohu_gpu::list::deferred_by_phase() && !xiaohu_gpu::vis_audit::configured() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and no list is \
@@ -2552,7 +2555,9 @@ static RT_SHADOW_PRODUCT_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// calls as it begins a frame: the frame takes its number
 /// (`xiaohu_gpu::reflex`), a change of upscaler not yet taken asks for the
 /// title's frame reset (`xiaohu_gpu::dlss` `render_frame_begins`), the
-/// frame is counted (`xiaohu_gpu::turns`), then the function, which posts the item the submit thread runs.
+/// what is known of the moment is settled for the frame
+/// (`xiaohu_hle::moment_feed`), the frame is counted (`xiaohu_gpu::turns`,
+/// which goes by that), then the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     use xiaohu_hle::modules::placement::{CriticalFrameRole, hint_critical_frame_role};
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
@@ -2562,7 +2567,9 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     xiaohu_hle::reflex::frame_posted(token);
     xiaohu_hle::xell::frame_posted(token);
     xiaohu_hle::dlss::render_frame_begins();
+    xiaohu_hle::moment_feed::render_frame_begins(cameras_at_begin);
     xiaohu_gpu::turns::frame_begins();
+    xiaohu_gpu::vis_audit::frame_begins();
     if RT_SHADOW_PRODUCT_INSTALLED.load(Ordering::Relaxed) {
         xiaohu_game::rt_local_shadows::on_render_frame_begin();
     }
@@ -3459,19 +3466,44 @@ fn camera() -> Option<xiaohu_hle::dlssfg::Camera> {
         }
         let flags = ((block + v.thread_flags) as *const u32).read_unaligned();
         let index = ((base + v.index[usize::from(flags & v.thread_mask != 0)]) as *const i32).read_volatile();
-        if !(0..16).contains(&index) {
-            return None;
-        }
-        let record = base + v.table + index as usize * v.record;
+        camera_of(v, *base, index)
+    }
+}
+
+/// The camera in the title's viewport record `index`; `None` past the table.
+///
+/// # Safety
+/// `v` is the table of the image mapped at `base`.
+unsafe fn camera_of(v: &xiaohu_game::hooks::Viewports, base: usize, index: i32) -> Option<xiaohu_hle::dlssfg::Camera> {
+    if !(0..16).contains(&index) {
+        return None;
+    }
+    let record = base + v.table + index as usize * v.record;
+    // SAFETY: the title's globals in its mapped image, the record inside the
+    // table by the check above.
+    unsafe {
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
         Some(xiaohu_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
     }
 }
 
-/// Gives frame generation the title's camera, if this build's viewport
-/// records are known; false if not. Call before the title runs.
-pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
+/// The two camera records as the render thread begins a frame: the one the
+/// threads that draw use now, and the other. The title has two and changes
+/// from one to the other (`1 - index`, at `0x511AD0`).
+fn cameras_at_begin() -> [Option<xiaohu_hle::dlssfg::Camera>; 2] {
+    let Some((v, base, _)) = VIEWPORTS.get() else { return [None; 2] };
+    // SAFETY: the table is for this image; the index is checked in `camera_of`.
+    unsafe {
+        let index = ((base + v.index[1]) as *const i32).read_volatile();
+        [index, 1i32.wrapping_sub(index)].map(|index| camera_of(v, *base, index))
+    }
+}
+
+/// Keeps where this build's viewport records are, for whoever asks for the
+/// camera, with or without an upscaler of the layer; false if not known.
+/// Reads nothing. Call before the title runs.
+pub fn viewports(blake3_hex: &str, base: usize) -> bool {
     let Some(viewports) = xiaohu_game::hooks::hooks(blake3_hex).and_then(|h| h.viewports) else {
         return false;
     };
@@ -3479,6 +3511,15 @@ pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
         return false;
     };
     let _ = VIEWPORTS.set((viewports, base, tls_index));
+    true
+}
+
+/// Gives frame generation the title's camera, if this build's viewport
+/// records are known; false if not. Call before the title runs.
+pub fn camera_source(blake3_hex: &str, base: usize) -> bool {
+    if !viewports(blake3_hex, base) {
+        return false;
+    }
     xiaohu_hle::dlssfg::set_camera_source(camera);
     true
 }

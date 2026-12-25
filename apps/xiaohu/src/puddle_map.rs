@@ -24,7 +24,8 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 pub fn install(blake3_hex: &str, base: usize) {
     let said = xiaohu_core::console_pace::said(&["XIAOHU_PUDDLE_MAP_HOLD"], xiaohu_core::console_pace::HOLD);
     let on = said.as_deref().is_some_and(puddle_map::parse_on);
-    if !on && (said.is_some() || !xiaohu_gpu::load_governor::on()) {
+    let others = xiaohu_gpu::load_governor::on() || xiaohu_gpu::brain::asked_at_start();
+    if !on && (said.is_some() || !others) {
         return;
     }
     let Some(table) = puddle_map::build(blake3_hex) else {

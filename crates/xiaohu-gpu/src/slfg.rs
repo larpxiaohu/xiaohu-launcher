@@ -51,7 +51,7 @@ pub(crate) mod abi;
 use std::any::Any;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -966,7 +966,7 @@ pub fn backend_streamline() -> bool {
         if on {
             tracing::info!("frame generation: Streamline backend asked for (XIAOHU_FG_BACKEND=streamline)");
         }
-        on || PREFERRED.load(Acquire)
+        on || PREFERRED.load(Acquire) != NOT_PREFERRED
     })
 }
 
@@ -978,16 +978,29 @@ fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
     matches!(backend, Some("streamline" | "sl"))
 }
 
-/// [`prefer`] was called.
-static PREFERRED: AtomicBool = AtomicBool::new(false);
+/// How [`prefer`] was called.
+static PREFERRED: AtomicU8 = AtomicU8::new(NOT_PREFERRED);
+const NOT_PREFERRED: u8 = 0;
+/// For DLSS alone: a start with another generator chosen goes without Streamline.
+const FOR_DLSS: u8 = 1;
+/// Whatever generator is chosen.
+const FOR_ANY: u8 = 2;
 
 /// Picks the Streamline backend without `XIAOHU_FG_BACKEND`: `xiaohu run` does
 /// when MFG Unlocker is asked for, the variable is not set and
 /// [`find_runtime`] found Streamline (the unlocker lets DLSS frame
 /// generation through only after Streamline's start). Call before the host
-/// device is made; later it changes nothing.
-pub fn prefer() {
-    PREFERRED.store(true, Release);
+/// device is made; later it changes nothing. `any_generator`: it would be
+/// picked with FSR or MVFG chosen as well.
+pub fn prefer(any_generator: bool) {
+    PREFERRED.fetch_max(if any_generator { FOR_ANY } else { FOR_DLSS }, AcqRel);
+}
+
+/// Whether a start with FSR or MVFG chosen as the frame generator goes without
+/// Streamline, which makes this run's frames ([`live`]) and knows DLSS alone.
+/// Not where the user named it (`XIAOHU_FG_BACKEND`): nothing calls [`prefer`] then.
+pub fn ends_with_another_generator() -> bool {
+    PREFERRED.load(Acquire) == FOR_DLSS
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -1454,8 +1467,8 @@ fn stamp_present(signalled: u64) {
 }
 
 /// Frame generation through Streamline can run: device and swap chain are
-/// its proxies.
-pub(crate) fn live() -> bool {
+/// its proxies. The layer's own generators then make nothing in this run.
+pub fn live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
 }
 
@@ -3424,6 +3437,13 @@ fn switch(
     );
 }
 
+/// The most frames to generate to one of the title's where the driver names `native`: what the
+/// multi frame generation unlocker makes of it, and 2x on cards with less than 8.5 GiB of their
+/// own memory, as through NGX. And whether that last rule cut it.
+fn most_generated(native: u32) -> (u32, bool) {
+    crate::dlssfg::cap_by_card_memory(crate::mfg::effective_max_generated(native).clamp(1, 5))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn switch_with_policy(
     functions: &Functions,
@@ -3463,10 +3483,17 @@ fn switch_with_policy(
         }
         let native_most = if accepted(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
-        state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
-        tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+        let (most, capped_by_8gb) = most_generated(native_most);
+        state.most = most;
+        tracing::info!(
+            most,
+            native_most,
+            capped_by_8gb,
+            code,
+            "Streamline: DLSS Frame Generation: most frames generated to each on this card (with less than 8.5 GiB of its own memory 2x; VICTORY_FG_NO_8GB_CAP=1 lifts that)"
+        );
     } else if on && state.native_most != 0 && !state.stepped_down {
-        let refreshed = crate::mfg::effective_max_generated(state.native_most).clamp(1, 5);
+        let refreshed = most_generated(state.native_most).0;
         if refreshed != state.most {
             state.most = refreshed;
         }
@@ -3547,7 +3574,7 @@ fn switch_with_policy(
                 }
                 if on && !crate::mfg::gate_patched() {
                     crate::mfg::try_unlock_loaded_providers();
-                    let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
+                    let unlocked = most_generated(state.native_most.max(1)).0;
                     if unlocked > state.most {
                         state.most = unlocked;
                         tracing::info!(most = state.most, "Streamline: DLSS Frame Generation: Ada MFG gate unlocked after provider load");

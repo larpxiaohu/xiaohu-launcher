@@ -11,6 +11,8 @@
 //!   Set `XIAOHU_NO_MODS=1` to disable. When a recognized script-hook plugin host DLL
 //!   ([`ASI_HOSTS`]) is present and loads, `.asi` files beside it are left to that host; if the
 //!   host fails to load, xiaohu loads them as without it.
+//! - With OptiScaler or MFG Unlocker as an `.asi` in a mods folder and its switch off, a plugin
+//!   host beside it stays out too (it would load that `.asi` itself), and the log says so.
 //! - A `winmm.dll` proxy beside `victory.exe`: `victory.exe` imports `winmm.dll`, so Windows has
 //!   loaded the proxy before the program's first line, whatever the switches say (the log and
 //!   the run summary say which `winmm.dll` was loaded and from where).
@@ -248,6 +250,13 @@ fn fg_choice(unlocker: bool, backend_named: bool, streamline: bool, proxy: bool)
     }
 }
 
+/// [`fg_choice`] with another generator than DLSS chosen (`other`): Streamline
+/// is not picked, and nothing of it is missed. Also with the unlocker's
+/// `winmm.dll` beside the program, which Windows has loaded already.
+fn for_generator(choice: FgChoice, other: Option<&str>) -> FgChoice {
+    if other.is_some() { FgChoice { streamline: false, warn: None } } else { choice }
+}
+
 fn folders(paths: &[PathBuf]) -> String {
     let shown: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     if shown.is_empty() { "no folder".to_owned() } else { shown.join(", ") }
@@ -315,10 +324,10 @@ pub fn load_mfg() {
         .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
         || std::env::var_os("VICTORY_FG_BACKEND")
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    if !backend_named
-        && beside_proxy.is_none()
-        && !mfg_any_generator()
-        && let Some(generator) = generator_not_dlss()
+    let any_generator = mfg_any_generator();
+    let other = (!backend_named && !any_generator).then(generator_not_dlss).flatten();
+    if beside_proxy.is_none()
+        && let Some(generator) = other
     {
         tracing::info!(
             generator,
@@ -328,7 +337,13 @@ pub fn load_mfg() {
     }
     let streamline = xiaohu_hle::slfg::find_runtime();
     let has_proxy = dll.is_some() || beside_proxy.is_some();
-    let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
+    let choice = for_generator(fg_choice(true, backend_named, streamline.is_ok(), has_proxy), other);
+    if let Some(generator) = other {
+        tracing::info!(
+            generator,
+            "Streamline not picked: the frame generator is {generator}, which Streamline does not run (XIAOHU_MFG_ANY_GENERATOR=1 picks it anyway)"
+        );
+    }
     if let Some(missing) = choice.warn {
         tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
     }
@@ -348,7 +363,7 @@ pub fn load_mfg() {
         if choice.streamline
             && let Ok(dir) = &streamline
         {
-            xiaohu_hle::slfg::prefer();
+            xiaohu_hle::slfg::prefer(any_generator);
             tracing::info!(
                 streamline = %dir.display(),
                 "frame generation: Streamline backend picked for MFG Unlocker (XIAOHU_FG_BACKEND is not set)"
@@ -360,6 +375,9 @@ pub fn load_mfg() {
         );
         eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
         warn_ampere_external_unlocker_dlss();
+        return;
+    }
+    if other.is_some() {
         return;
     }
     let Some(dll) = dll else { return };
@@ -379,7 +397,7 @@ pub fn load_mfg() {
             if choice.streamline
                 && let Ok(dir) = &streamline
             {
-                xiaohu_hle::slfg::prefer();
+                xiaohu_hle::slfg::prefer(any_generator);
                 tracing::info!(
                     streamline = %dir.display(),
                     "frame generation: Streamline backend picked for MFG Unlocker (XIAOHU_FG_BACKEND is not set)"
@@ -434,7 +452,8 @@ fn note_fg_tools() {
         }
     }
     if plan.streamline {
-        xiaohu_hle::slfg::prefer();
+        // For OptiScaler, whatever the frame generator's row says.
+        xiaohu_hle::slfg::prefer(true);
     }
     if let Some(note) = plan.note {
         xiaohu_hle::mfg::set_optiscaler(note, plan.external_frames);
@@ -502,17 +521,36 @@ fn vendor_allowed(path: &Path, mfg: bool, optiscaler: bool) -> bool {
     }
 }
 
-fn filter_vendor_mods(files: &mut Vec<PathBuf>, mfg: bool, optiscaler: bool) {
-    let mut blocked_asi = false;
+/// Takes the tools whose own switch is off out of a folder's mods. With one
+/// that is an `.asi`, a plugin host ([`ASI_HOSTS`]) beside it goes too, as it
+/// loads every `.asi` of its folder itself: the warning that says so.
+fn filter_vendor_mods(files: &mut Vec<PathBuf>, mfg: bool, optiscaler: bool) -> Option<String> {
+    let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let mut blocked_asi = None;
     files.retain(|p| {
         let allowed = vendor_allowed(p, mfg, optiscaler);
-        blocked_asi |= !allowed && has_ext(p, "asi");
+        if !allowed && blocked_asi.is_none() && has_ext(p, "asi") {
+            blocked_asi = Some(name(p));
+        }
         allowed
     });
-    if blocked_asi {
-        // This host enumerates sibling ASIs itself, outside our candidate list.
-        files.retain(|p| !ASI_HOSTS.iter().any(|host| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(host))));
-    }
+    let blocked = blocked_asi?;
+    let mut host = None;
+    files.retain(|p| {
+        let file = name(p);
+        let keep = !is_asi_host(&file);
+        if !keep {
+            host = Some(file);
+        }
+        keep
+    });
+    let host = host?;
+    Some(format!(
+        "{host} is not loaded: {blocked} lies beside it and is not switched on, and {host} would load it all the \
+         same. The other .asi mods of this folder are loaded without {host}; those that need it fail (Windows error \
+         126). Take {blocked} out of the folder, or switch it on (OptiScaler: XIAOHU_OPTISCALER=1, MFG Unlocker: \
+         XIAOHU_MFG_UNLOCKER=1)"
+    ))
 }
 
 /// Loads the mods of `folders` (each one's `.dll` and `.asi` files, the
@@ -616,7 +654,10 @@ pub fn load_mods() {
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
                 .collect();
-            filter_vendor_mods(&mut files, mfg, optiscaler);
+            if let Some(warning) = filter_vendor_mods(&mut files, mfg, optiscaler) {
+                tracing::warn!("mods: {warning}");
+                eprintln!("Mods: {warning}.");
+            }
             files
         })
         .collect();
@@ -839,12 +880,30 @@ mod load_folders_tests {
         let candidates = paths(&["mfgunlocker.DLL", "OptiScaler.asi", ASI_HOSTS[0], "ordinary.dll"]);
         for (mfg, opti) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut files = candidates.clone();
-            filter_vendor_mods(&mut files, mfg, opti);
+            let warning = filter_vendor_mods(&mut files, mfg, opti);
+            assert_eq!(warning.is_none(), opti, "{warning:?}");
             let (loaded, events) = run(vec![files], &[]);
             assert_eq!(loaded.contains(&candidates[0]), mfg);
             assert_eq!(loaded.contains(&candidates[2]), opti);
             assert_eq!(events.iter().any(|e| matches!(e, ModEvent::LeftToHost { asi, .. } if asi == &candidates[1])), opti);
             assert!(loaded.contains(&candidates[3]));
+        }
+    }
+
+    #[test]
+    fn a_host_left_out_for_a_tool_beside_it_is_told_with_both_names() {
+        let host = ASI_HOSTS[0];
+        let mut files = folder(r"C:\Jane Example\mods", &["OptiScaler.asi", "trainer.asi", host]);
+        let told = filter_vendor_mods(&mut files, false, false).expect("the host is left out");
+        assert_eq!(files, folder(r"C:\Jane Example\mods", &["trainer.asi"]));
+        assert!(told.starts_with(&format!("{host} is not loaded: OptiScaler.asi ")), "{told}");
+        assert!(told.contains("126") && told.contains("XIAOHU_OPTISCALER=1"), "{told}");
+        assert!(!told.contains("Jane"), "file names only: {told}");
+        // No host there, a tool that is no .asi, or nothing blocked: nothing to say.
+        for (names, optiscaler) in
+            [(["OptiScaler.asi", "a.asi"], false), (["OptiScaler.dll", host], false), (["OptiScaler.asi", host], true)]
+        {
+            assert_eq!(filter_vendor_mods(&mut folder(r"C:\mods", &names), false, optiscaler), None, "{names:?}");
         }
     }
 
@@ -1062,6 +1121,19 @@ mod fg_choice_tests {
         }
         for g in [None, Some(""), Some("auto"), Some("dlss"), Some("1"), Some("other")] {
             assert_eq!(not_dlss(g), None, "{g:?}");
+        }
+    }
+
+    #[test]
+    fn with_fsr_or_mvfg_chosen_streamline_is_not_picked_nor_missed() {
+        for bits in 0..8u32 {
+            let on = |bit: u32| bits & (1 << bit) != 0;
+            let choice = fg_choice(true, on(0), on(1), on(2));
+            for generator in ["fsr", "mvfg"] {
+                assert_eq!(for_generator(choice, not_dlss(Some(generator))), LEFT, "{bits:03b} {generator}");
+            }
+            assert_eq!(for_generator(choice, not_dlss(Some("dlss"))), choice, "{bits:03b}");
+            assert_eq!(for_generator(choice, not_dlss(None)), choice, "{bits:03b}");
         }
     }
 

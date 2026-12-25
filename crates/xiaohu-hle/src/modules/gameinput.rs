@@ -29,9 +29,11 @@ pub mod bindings;
 pub mod foxhound;
 pub(crate) mod fox_input;
 pub(crate) mod feel;
+mod front_only;
 mod generic;
 pub mod hook_keys;
 mod idle_pad;
+mod key_places;
 pub mod mouse;
 mod pedals;
 mod drop_pause;
@@ -323,12 +325,54 @@ pub fn dualsense_triggers_or_trace_enabled() -> bool {
 /// Stops motors and cleanly releases any active DualSense adaptive-trigger
 /// effects on all open PlayStation HID pads (waiting briefly for `effect_off()`
 /// `0x05` reports to flush before exit or restart) and hard-zeroes Xbox impulse
-/// triggers when enabled. Every way the process ends comes through here, so Windows' keyboard shortcuts that
+/// triggers when enabled. Every other pad's motors are stopped for good
+/// ([`Hub::motors_off`]): Windows lets a pad go on as it was told last, with
+/// nobody left to stop it. Every way the process ends comes through here, so Windows' keyboard shortcuts that
 /// [`super::front`] set aside are put back here too.
 pub fn stop_rumble() {
-    super::front::ends();
-    crate::xbox_triggers::stop();
-    playstation::stop_rumble_and_wait();
+    stop_pads(u64::MAX);
+}
+
+/// [`stop_rumble`] for a panic, which the process may outlive: the motors rest
+/// for a second, then do again what the title asks for, the PlayStation pads
+/// are read on, and Windows' keyboard shortcuts wait again.
+pub fn stop_rumble_after_panic() {
+    stop_pads(now() + PANIC_REST_US);
+}
+
+/// How long the motors rest after a panic, in microseconds.
+const PANIC_REST_US: u64 = 1_000_000;
+/// The longest an end of the process waits for the motors to be stopped.
+const MOTORS_OFF_WAIT: Duration = Duration::from_millis(200);
+
+fn stop_pads(until: u64) {
+    let for_good = until == u64::MAX;
+    if for_good {
+        super::front::ends();
+        crate::xbox_triggers::stop();
+    } else {
+        let rest = Duration::from_micros(PANIC_REST_US);
+        super::front::rests(rest);
+        crate::xbox_triggers::rest(rest);
+    }
+    // Never makes the hub: without one no motor was ever set.
+    if let Some(hub) = STARTED.get().filter(|_| rumble_stops_at_exit()) {
+        hub.motors_off(until, MOTORS_OFF_WAIT);
+    }
+    if for_good {
+        playstation::stop_rumble_and_wait();
+    } else {
+        playstation::rest();
+    }
+}
+
+/// `XIAOHU_RUMBLE_STOP_AT_EXIT` (alias `VICTORY_RUMBLE_STOP_AT_EXIT`, default
+/// on): every pad's motors are stopped when the process ends.
+fn rumble_stops_at_exit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_RUMBLE_STOP_AT_EXIT", "VICTORY_RUMBLE_STOP_AT_EXIT").unwrap_or(true)
+    })
 }
 
 /// Whether host pad slot 0 is currently occupied by a PlayStation HID pad.
@@ -628,7 +672,8 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        if pad.pressed() {
+        let used = pad.pressed() && !front_only::away();
+        if used {
             note_input(if playstation {
                 LastInput::PlayStationPad
             } else {
@@ -639,7 +684,7 @@ impl Packets {
                 xiaohu_game::prompts::note_pad_input(playstation);
             }
         }
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
+        if used && !HOST_PAD_USED.load(Ordering::Relaxed) {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: a host pad is in use, the keyboard no longer presses the pads");
         }
@@ -671,6 +716,11 @@ trait Source: Send {
     fn steam_pads(&self) -> [Option<playstation::Sony>; PADS] {
         [None; PADS]
     }
+    /// The ids of the pads in the slots just read, by which one is known again on
+    /// another slot; [`idle_pad::OF_THE_SLOT`] for one that never changes it.
+    fn owners(&self) -> [u64; PADS] {
+        [idle_pad::OF_THE_SLOT; PADS]
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -690,7 +740,9 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 fn fixed_fallback(keys: &[KeyState]) -> PadState {
+    // The letters by their place on the keyboard in use, as a preset's.
     let on = |vk: u8| {
+        let vk = key_places::stand_in(vk);
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
         } else {
@@ -709,6 +761,33 @@ fn fixed_fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+/// The keys the button prompts show while nothing else binds any
+/// (`XIAOHU_MNK=0`): those of [`fixed_fallback`], the letters by their place.
+/// For `xiaohu_game::prompts::use_bound_keys`.
+pub fn stand_in_prompt_keys(_revision: u64) -> Vec<(xiaohu_core::pad::PadControl, Vec<xiaohu_game::prompts::PromptKey>)> {
+    use xiaohu_core::pad::{PadControl, fallback_key};
+    use xiaohu_game::prompts::PromptKey;
+    PadControl::ALL
+        .iter()
+        .map(|&control| (control, vec![PromptKey::Virtual(key_places::stand_in(fallback_key(control)))]))
+        .collect()
+}
+
+/// Looks the keyboard's layout up for [`stand_in_prompt_keys`]: nobody else does
+/// with `XIAOHU_MNK=0` before the window first comes to the front.
+pub fn stand_in_prompts_begin() {
+    let _ = key_places::look_up();
+}
+
+/// Another number once the keyboard's layout has other letters at the places
+/// of [`stand_in_prompt_keys`].
+pub fn stand_in_prompt_revision() -> u64 {
+    use xiaohu_core::pad::{PadControl, fallback_key};
+    PadControl::ALL
+        .iter()
+        .fold(0u64, |all, &control| all.wrapping_mul(31).wrapping_add(u64::from(key_places::stand_in(fallback_key(control)))))
 }
 
 /// Two pads merged as one: buttons ORed, each trigger and stick axis taking
@@ -1327,6 +1406,21 @@ pub struct Hub {
     /// Bitmask of the host slots whose pad had something pressed or held at
     /// the last poll, before any remapping.
     held_pads: AtomicU8,
+    /// When each pad was last played with ([`idle_pad`]); the poll's alone.
+    used_pads: Mutex<idle_pad::Used>,
+    /// What that said at the last poll: the pads left lying, a bit each.
+    lying_pads: AtomicU8,
+    /// The pads rest: another window is in front ([`front_only`]).
+    away: std::sync::atomic::AtomicBool,
+    /// The poll's alone; used with `XIAOHU_PAD_FOCUS_ONLY`.
+    front_only: Mutex<front_only::FrontOnly>,
+    /// Until this time (of [`now`]) every motor is kept still ([`Hub::motors_off`]).
+    motors_off_until: AtomicU64,
+    /// By which of the rumble thread's looks they stand for good; `u64::MAX`
+    /// while the process does not end.
+    motors_off_by: AtomicU64,
+    /// The rumble thread's looks so far.
+    rumble_looks: AtomicU64,
     /// The vibration's strength in per cent the host was told last: the levels
     /// are set again when the player changes it.
     rumble_percent: AtomicU32,
@@ -1428,6 +1522,13 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             motors: Mutex::default(),
             held_pads: AtomicU8::new(0),
+            used_pads: Mutex::default(),
+            lying_pads: AtomicU8::new(0),
+            away: std::sync::atomic::AtomicBool::new(false),
+            front_only: Mutex::default(),
+            motors_off_until: AtomicU64::new(0),
+            motors_off_by: AtomicU64::new(u64::MAX),
+            rumble_looks: AtomicU64::new(0),
             rumble_percent: AtomicU32::new(100),
             connected_pads: AtomicU8::new(0),
             one_pad,
@@ -1460,6 +1561,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
+        let _ = STARTED.set(hub);
         xiaohu_gpu::on_every_report(stats::report);
         xiaohu_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -1477,10 +1579,50 @@ impl Hub {
             xiaohu_tracy::thread_name("gameinput: rumble");
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble(idle_pad::now(hub.held_pads.load(Ordering::Relaxed)));
+                hub.rumble_look();
             }
         });
         hub
+    }
+
+    /// One look of the rumble thread.
+    fn rumble_look(&self) {
+        let still = now() < self.motors_off_until.load(Ordering::SeqCst) || self.away.load(Ordering::Relaxed);
+        self.rumble(if still {
+            idle_pad::ALL
+        } else {
+            idle_pad::now(self.held_pads.load(Ordering::Relaxed), self.lying_pads.load(Ordering::Relaxed))
+        });
+        self.rumble_looks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Has the rumble thread stop every motor and keep it still until `until`
+    /// (of [`now`]), and waits for that, `most` at the longest. The thread does
+    /// it, not the caller: a speed it is just setting could land after a stop
+    /// from here, and the host's call may block, which a crash must not wait
+    /// for. Returns whether it was done in time.
+    fn motors_off(&self, until: u64, most: Duration) -> bool {
+        self.motors_off_until.fetch_max(until, Ordering::SeqCst);
+        if self.connected_pads.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        // The look under way may not know yet, the next one stops them, and one
+        // more leaves SDL's own thread, which takes the speeds from there, its time.
+        let mut by = self.rumble_looks.load(Ordering::SeqCst) + 3;
+        if until == u64::MAX {
+            // An end of the process passes here more than once, on several
+            // threads at a time too: whoever comes later waits for the same look,
+            // and not at all once that is done.
+            by = by.min(self.motors_off_by.fetch_min(by, Ordering::SeqCst));
+        }
+        let deadline = Instant::now() + most;
+        while self.rumble_looks.load(Ordering::SeqCst) < by {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// Sets on the host the motor levels the title asked for since the last
@@ -1522,11 +1664,17 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let (pads, owners, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            // Before anything looks at the buttons, the trainer's page too.
+            if front_only::on() {
+                let front = host::focused();
+                lock(&self.front_only).poll(&mut pads, front);
+                self.away.store(!front, Ordering::Relaxed);
+            }
             // `XIAOHU_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons) & !bindings::PRIVATE_BITS;
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1538,11 +1686,21 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            (pads, source.owners(), keys)
         };
         let (mut pads, mut keys) = (pads, keys);
         let held = pads.iter().enumerate().filter(|(_, p)| p.is_some_and(|p| p.pressed())).fold(0u8, |all, (i, _)| all | 1 << i);
         self.held_pads.store(held, Ordering::Relaxed);
+        let mask = pads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.is_some().then_some(1u8 << i))
+            .fold(0u8, |a, b| a | b);
+        let came = mask & !self.connected_pads.swap(mask, Ordering::Relaxed);
+        // Without `one_pad` the title sets each pad's motors for itself.
+        let lying = if self.one_pad { lock(&self.used_pads).poll(&pads, owners, now()) } else { 0 };
+        self.lying_pads.store(lying, Ordering::Relaxed);
+        self.start_still(came);
         let from_host = keys.len();
         let pad_menu_actions = if bindings::enabled() {
             // The pad's own buttons for the menu, and until the one that
@@ -1561,13 +1719,6 @@ impl Hub {
         let bound: Vec<u8> = keys[from_host..].iter().map(|k| k.virtual_key).collect();
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let mask = pads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| p.is_some().then_some(1u8 << i))
-            .fold(0u8, |a, b| a | b);
-        let before = self.connected_pads.swap(mask, Ordering::Relaxed);
-        self.start_still(mask & !before);
         let (mut pads, keys) = held_at_menu(menu_input(pads, perf_key(keys), pad_menu_actions));
         // Our own menu has read the sticks as they are.
         feel::shape(&mut pads);
@@ -1858,6 +2009,11 @@ fn host() -> Box<dyn Source> {
                 );
                 Box::new(PlayStationSource::new(sdl))
             } else {
+                if playstation::enabled() {
+                    tracing::info!(
+                        "host pads: SDL3.dll reads the DualSense and cannot set its adaptive triggers: take the DLL away, or set XIAOHU_DUALSENSE_HID_WITH_SDL=1 (not beside DS4Windows: each press would count twice)"
+                    );
+                }
                 sdl
             }
         }
@@ -2015,6 +2171,10 @@ impl Source for PlayStationSource {
         )
     }
 
+    fn owners(&self) -> [u64; PADS] {
+        std::array::from_fn(host::ps_slot_id)
+    }
+
     fn keys(&mut self) -> Vec<KeyState> {
         self.inner.keys()
     }
@@ -2050,6 +2210,8 @@ fn no_sdl_note_names_the_hid_pads_only_when_they_are_read() {
     assert!(off.ends_with(": SDL3.dll not loaded from X"));
 }
 
+/// The title's hub once it runs, for [`stop_rumble`].
+static STARTED: std::sync::OnceLock<&'static Hub> = std::sync::OnceLock::new();
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
 
 type This = *const Object;
@@ -2742,8 +2904,7 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_DELETE, VK_DOWN, VK_INSERT,
-        VK_PRIOR, VK_RETURN,
+        GetAsyncKeyState, VK_DELETE, VK_DOWN, VK_INSERT, VK_PRIOR, VK_RETURN,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2768,6 +2929,42 @@ mod host {
     /// A trigger pressed past this counts as down in the edge lines.
     const TRIGGER_DOWN: u8 = 128;
 
+    /// Per host slot with a pad: it is a Microsoft pad that no program makes
+    /// ([`super::playstation::is_microsofts_own`]).
+    static OWN_PAD: [std::sync::atomic::AtomicBool; PADS] = [const { std::sync::atomic::AtomicBool::new(false) }; PADS];
+
+    /// The vendor and product id of the pad on `slot`, where this Windows
+    /// tells: `XInputGetCapabilitiesEx`, the library's export 108, which has
+    /// no name.
+    fn pad_ids(slot: usize) -> Option<(u16, u16)> {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_sys::Win32::UI::Input::XboxController::XINPUT_CAPABILITIES;
+
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct CapabilitiesEx {
+            known: XINPUT_CAPABILITIES,
+            vendor: u16,
+            product: u16,
+            /// The version and what is not known, with room to spare.
+            rest: [u32; 8],
+        }
+        type Ask = unsafe extern "system" fn(u32, u32, u32, *mut CapabilitiesEx) -> u32;
+        static ASK: std::sync::OnceLock<Option<Ask>> = std::sync::OnceLock::new();
+        let ask = (*ASK.get_or_init(|| {
+            let name: Vec<u16> = "xinput1_4.dll".encode_utf16().chain([0]).collect();
+            // SAFETY: a terminated name of a library this process has loaded
+            // already, and an ordinal in place of the export's name.
+            let export = unsafe { GetProcAddress(LoadLibraryW(name.as_ptr()), 108usize as *const u8) }?;
+            // SAFETY: the export's signature.
+            Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, Ask>(export) })
+        }))?;
+        // SAFETY: plain numbers, for which all zeros is a value.
+        let mut told: CapabilitiesEx = unsafe { std::mem::zeroed() };
+        // SAFETY: room for the answer and more; the first argument is always 1.
+        (unsafe { ask(1, slot as u32, 0, &mut told) } == 0).then_some((told.vendor, told.product))
+    }
+
     /// Asks XInput about every slot that had no pad when last asked.
     fn empty_slots() {
         for (slot, connected) in CONNECTED.iter().enumerate() {
@@ -2779,7 +2976,18 @@ mod host {
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
             stats::get_state(asked.elapsed(), false);
-            connected.store(found, Ordering::Relaxed);
+            if found && super::playstation::beside_xbox() {
+                let ids = pad_ids(slot);
+                let own = ids.is_some_and(|(vendor, product)| super::playstation::is_microsofts_own(vendor, product));
+                tracing::info!(
+                    slot,
+                    ids = %ids.map_or_else(|| "not told".to_owned(), |(vendor, product)| format!("{vendor:04x}:{product:04x}")),
+                    own,
+                    "host pads: XInput has a pad"
+                );
+                OWN_PAD[slot].store(own, Ordering::Relaxed);
+            }
+            connected.store(found, Ordering::Release);
         }
     }
 
@@ -2867,7 +3075,7 @@ mod host {
             if slot == 0 {
                 let mut xinput = [None; PADS];
                 for (i, out) in xinput.iter_mut().enumerate() {
-                    if !CONNECTED[i].load(Ordering::Relaxed) {
+                    if !CONNECTED[i].load(Ordering::Acquire) {
                         continue;
                     }
                     let mut state = XINPUT_STATE::default();
@@ -2887,8 +3095,9 @@ mod host {
                         self.packets.gone(i);
                     }
                 }
+                let own = std::array::from_fn(|i| xinput[i].map(|_| OWN_PAD[i].load(Ordering::Relaxed)));
                 self.merged = super::playstation::slots(
-                    super::playstation::mode(),
+                    super::playstation::mode_beside(super::playstation::mode(), own),
                     xinput,
                     &mut self.hid_slots,
                     super::playstation::pads,
@@ -2946,6 +3155,16 @@ mod host {
                 }
             }
             self.merged[slot]
+        }
+
+        fn owners(&self) -> [u64; PADS] {
+            // The generic pads' ids are counted apart from the PlayStation ones'.
+            const GENERIC: u64 = 1 << 63;
+            std::array::from_fn(|slot| {
+                self.hid_slots[slot]
+                    .or(self.generic_slots[slot].map(|id| id | GENERIC))
+                    .unwrap_or(super::idle_pad::OF_THE_SLOT)
+            })
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -3235,9 +3454,11 @@ mod host {
 
         fn key_states(&self, held: impl Iterator<Item = u8>) -> Vec<KeyState> {
             let mut keys = Vec::new();
+            // Looked up once a poll, and only with a key held.
+            let mut layout = None;
             for vk in held {
-                // SAFETY: plain layout query.
-                let scan = scan_for(vk, unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) });
+                let layout = *layout.get_or_insert_with(super::key_places::scan_layout);
+                let scan = scan_for(vk, super::key_places::scan_code(vk, layout));
                 let key = |scan_code| KeyState {
                     scan_code,
                     virtual_key: vk,
@@ -3248,7 +3469,7 @@ mod host {
                     keys.push(key(scan));
                     continue;
                 }
-                // MapVirtualKeyW can return the keypad scan for either key.
+                // The layout can name the keypad's scan code for either key.
                 let sides = self.sides(vk);
                 let base = scan & 0xFF;
                 if sides.plain {
@@ -4155,6 +4376,209 @@ mod connection_tests {
         assert!(lock(&sent).is_empty());
         hub.rumble(0);
         assert_eq!(*lock(&sent), [(0, u16::MAX, 0)]);
+    }
+
+    /// What the host was told: slot, low, high.
+    type Told = std::sync::Arc<Mutex<Vec<(usize, u16, u16)>>>;
+
+    /// The same pads at every poll, and what their motors are told.
+    struct Still([Option<PadState>; PADS], Told);
+    impl Source for Still {
+        fn pad(&mut self, slot: usize) -> Option<PadState> {
+            self.0[slot]
+        }
+        fn keys(&mut self) -> Vec<KeyState> {
+            Vec::new()
+        }
+        fn rumbler(&self) -> Rumbler {
+            let told = self.1.clone();
+            Box::new(move |slot, low, high| lock(&told).push((slot, low, high)))
+        }
+    }
+
+    /// Held: such a pad is idle for nobody, whatever other tests play with.
+    const HELD: Option<PadState> = Some(PadState {
+        buttons: A,
+        left_trigger: 0.0,
+        right_trigger: 0.0,
+        left_x: 0.0,
+        left_y: 0.0,
+        right_x: 0.0,
+        right_y: 0.0,
+    });
+    const REST: Option<PadState> = Some(PadState { buttons: 0, ..HELD.unwrap() });
+    const SHOT: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+
+    #[test]
+    fn at_the_end_every_pad_is_stopped_and_none_starts_again() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let told = Told::default();
+        let hub = Hub::new(Box::new(Still([HELD, HELD, None, None], told.clone())), true);
+        hub.poll();
+        hub.rumble_look();
+        lock(&told).clear();
+        set_rumble(&hub.devices[FALLBACK], &SHOT);
+        hub.rumble_look();
+        let max = u16::MAX;
+        assert_eq!(std::mem::take(&mut *lock(&told)), [(0, max, max), (1, max, max)]);
+
+        // The end of the process, beside a thread that looks as in play, and a
+        // title that goes on shooting.
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    set_rumble(&hub.devices[FALLBACK], &SHOT);
+                    hub.rumble_look();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let done = hub.motors_off(u64::MAX, Duration::from_secs(10));
+            lock(&told).push((9, 9, 9));
+            std::thread::sleep(Duration::from_millis(20));
+            over.store(true, Ordering::Relaxed);
+            assert!(done);
+        });
+        let told = lock(&told);
+        assert_eq!(told[told.len() - 3..], [(0, 0, 0), (1, 0, 0), (9, 9, 9)]);
+        // A second way out finds it done.
+        assert!(hub.motors_off(u64::MAX, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_second_end_waits_for_the_motors_as_the_first_does() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let hub = Hub::new(Box::new(Still([HELD, None, None, None], Told::default())), true);
+        hub.poll();
+        hub.rumble_look();
+        // Ctrl+C has just asked, and the title ends itself on another thread:
+        // nothing has been stopped yet for either.
+        assert!(!hub.motors_off(u64::MAX, Duration::ZERO));
+        assert!(!hub.motors_off(u64::MAX, Duration::ZERO));
+        hub.rumble_look();
+        hub.rumble_look();
+        assert!(!hub.motors_off(u64::MAX, Duration::ZERO));
+        // Both wait for the same look, which whoever comes later finds done.
+        hub.rumble_look();
+        assert!(hub.motors_off(u64::MAX, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_panic_leaves_the_threads_of_the_pads_running() {
+        // What the panic hook calls, with no hub and no pad.
+        stop_rumble_after_panic();
+        assert!(!playstation::stopping());
+        assert!(!crate::xbox_triggers::stopped());
+    }
+
+    #[test]
+    fn with_a_pad_each_the_title_alone_says_which_one_shakes() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        for (one_pad, lying) in [(true, 0b0001), (false, 0)] {
+            let hub = Hub::new(Box::new(Still([REST, REST, None, None], Told::default())), one_pad);
+            // The one on slot 1 was played with, ten seconds after the other.
+            let ids = [idle_pad::OF_THE_SLOT; PADS];
+            lock(&hub.used_pads).poll(&[REST, REST, None, None], ids, now());
+            lock(&hub.used_pads).poll(&[REST, HELD, None, None], ids, now() + 10_000_000);
+            hub.poll();
+            assert_eq!(hub.lying_pads.load(Ordering::Relaxed), lying, "XIAOHU_ONE_PAD: {one_pad}");
+        }
+    }
+
+    #[test]
+    fn after_a_panic_that_was_caught_the_motors_do_again_what_the_title_asks() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let told = Told::default();
+        let hub = Hub::new(Box::new(Still([HELD, None, None, None], told.clone())), true);
+        hub.poll();
+        set_rumble(&hub.devices[FALLBACK], &SHOT);
+        hub.rumble_look();
+        lock(&told).clear();
+        // Nobody looks here, so the wait runs out; the rest holds all the same.
+        assert!(!hub.motors_off(now() + 200_000, Duration::ZERO));
+        hub.rumble_look();
+        assert_eq!(*lock(&told), [(0, 0, 0)]);
+        std::thread::sleep(Duration::from_millis(250));
+        hub.rumble_look();
+        assert_eq!(*lock(&told), [(0, 0, 0), (0, u16::MAX, u16::MAX)]);
+    }
+
+    #[test]
+    fn a_shot_shakes_the_pad_in_the_hand_and_not_the_one_on_the_desk() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let told = Told::default();
+        let hub = Hub::new(Box::new(Still([REST, HELD, None, None], told.clone())), true);
+        hub.poll();
+        hub.rumble(0);
+        lock(&told).clear();
+        let ids = [idle_pad::OF_THE_SLOT; PADS];
+        let lying = lock(&hub.used_pads).poll(&[REST, HELD, None, None], ids, now() + 10_000_000);
+        set_rumble(&hub.devices[FALLBACK], &SHOT);
+        let held = hub.held_pads.load(Ordering::Relaxed);
+        hub.rumble(idle_pad::idle(Some(LastInput::Pad), held, lying));
+        assert_eq!(*lock(&told), [(1, u16::MAX, u16::MAX)]);
+    }
+
+    #[test]
+    fn a_pad_pressed_behind_another_window_is_not_the_device_used_last() {
+        let _guard = mouse::test_lock();
+        assert!(!host::focused());
+        front_only::tests::ON.set(Some(true));
+        note_input(LastInput::KeyboardMouse);
+        Packets::default().read(0, 1, 0, &HELD.unwrap());
+        let last = last_input();
+        front_only::tests::ON.set(None);
+        assert_eq!(last, Some(LastInput::KeyboardMouse));
+    }
+
+    #[test]
+    fn the_prompts_of_the_stand_in_pad_show_the_letters_it_reads() {
+        use super::key_places::tests::{LETTERS, azerty};
+        use xiaohu_core::pad::{PadControl, fallback_key};
+        use xiaohu_game::prompts::PromptKey;
+        let us = LETTERS.get();
+        let key = |control: PadControl| stand_in_prompt_keys(0).into_iter().find(|(c, _)| *c == control).map(|(_, keys)| keys);
+        for &control in PadControl::ALL {
+            assert_eq!(key(control), Some(vec![PromptKey::Virtual(fallback_key(control))]), "{control:?}");
+        }
+        let before = stand_in_prompt_revision();
+        LETTERS.set(azerty());
+        let (up, menu, after) = (key(PadControl::LeftStickUp), key(PadControl::Menu), stand_in_prompt_revision());
+        LETTERS.set(us);
+        assert_eq!(up, Some(vec![PromptKey::Virtual(b'Z')]));
+        assert_eq!(menu, Some(vec![PromptKey::Virtual(fallback_key(PadControl::Menu))]));
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn behind_another_window_a_pad_plays_on_unless_the_switch_says_no() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        // No window of this process is in front.
+        assert!(!host::focused());
+        for (switch, pad, speeds) in [(false, HELD, u16::MAX), (true, REST, 0)] {
+            front_only::tests::ON.set(Some(switch));
+            let told = Told::default();
+            let hub = Hub::new(Box::new(Still([HELD, None, None, None], told.clone())), false);
+            hub.poll();
+            let read = match &hub.state().slots[0].history.back().expect("a reading").value {
+                Value::Pad(pad) => *pad,
+                Value::Keys(_) => panic!("a pad's reading"),
+            };
+            assert_eq!(Some(read), pad, "XIAOHU_PAD_FOCUS_ONLY: {switch}");
+            hub.rumble_look();
+            lock(&told).clear();
+            set_rumble(&hub.devices[0], &SHOT);
+            hub.rumble_look();
+            let sum: u32 = lock(&told).iter().map(|&(_, low, _)| u32::from(low)).sum();
+            assert_eq!(sum, u32::from(speeds), "XIAOHU_PAD_FOCUS_ONLY: {switch}");
+        }
+        front_only::tests::ON.set(None);
     }
 
     #[cfg(windows)]

@@ -124,12 +124,13 @@ pub(super) struct ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 9] = [
+pub(super) const SWITCH_ROWS: [&str; 10] = [
     "steady_shadows",
     "reflection_rays",
     "room_light",
     "even_frames",
     "fg_by_load",
+    "adaptive_frame",
     "steady_fps",
     "fast_detail",
     "road_ahead",
@@ -276,6 +277,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "Frame generation runs at 2x, and at 3x while the game's own frame rate stays low, so that the picture stays near your monitor's rate. At 3x the picture reacts a little later, and more of what you see is generated. Needs frame generation at 2x or 3x, with MVFG as the generator or a card that offers 3x by itself. Not tested much yet. Changes at once.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::FG_BY_LOAD as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "adaptive_frame",
+        victory_var: "XIAOHU_BRAIN",
+        xiaohu_var: Some("VICTORY_BRAIN"),
+        label_key: "setting.adaptive_frame.label",
+        label_fallback: "Quicker controls (experimental)",
+        about_key: "setting.adaptive_frame.about",
+        about_fallback: "With frame generation, the game reads your controls later, closer to the picture they appear in: less delay between hand and screen, at the same frame rate. Cutscenes, menus and photo mode run as always. Does nothing without frame generation. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::ADAPTIVE_FRAME as usize,
         live: true,
         is_toggle: true,
     },
@@ -960,7 +974,10 @@ impl ExtraOpt {
             None => disp.to_owned(),
         };
         if self.def.key == "hdr" {
-            return hdr_display(&text, xiaohu_gpu::hdr::windows_hdr_on());
+            let row = hdr_display(&text, xiaohu_gpu::hdr::windows_hdr_on());
+            // Turned on in Windows while the game ran: the title was told at its start that there is none.
+            let later = idx == self.running && idx == self.wanted && xiaohu_gpu::hdr::waits_for_a_start();
+            return if later { xiaohu_core::i18n::format("menu.hdr.after_restart", &[&row]) } else { row };
         }
         text
     }
@@ -986,7 +1003,18 @@ impl ExtraOpt {
             return ray_tracing_effective_on(self.wanted, card_default_on)
                 != ray_tracing_effective_on(self.running, card_default_on);
         }
-        self.wanted != self.running
+        self.wanted != self.in_effect_idx()
+    }
+
+    /// The choice that runs. HDR that was asked for and that the title found none of at its start does not:
+    /// whoever turns it off then has nothing to restart for.
+    fn in_effect_idx(&self) -> usize {
+        self.in_effect_idx_with(xiaohu_gpu::hdr::asked_and_not_there)
+    }
+
+    fn in_effect_idx_with(&self, no_hdr: impl FnOnce() -> bool) -> usize {
+        const OFF: usize = 0;
+        if self.def.key == "hdr" && self.wanted != self.running && no_hdr() { OFF } else { self.running }
     }
 
     pub(super) fn pending_restart(&self) -> bool {
@@ -1005,7 +1033,7 @@ impl ExtraOpt {
                 xiaohu_gpu::hwrt_policy::decision().card_default_on,
             );
         }
-        self.display_idx(self.running)
+        self.display_idx(self.in_effect_idx())
     }
 
     pub(super) fn saved_display(&self) -> String {
@@ -1025,7 +1053,7 @@ impl ExtraOpt {
                 xiaohu_gpu::hwrt_policy::decision().card_default_on,
             );
         }
-        self.def.choices[self.running.min(self.def.choices.len() - 1)].0
+        self.def.choices[self.in_effect_idx().min(self.def.choices.len() - 1)].0
     }
 
     pub(super) fn saved_canonical(&self) -> &'static str {
@@ -1213,10 +1241,10 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
 
 /// Whether the row's value is handed on at the start. "Even frames" that nobody has chosen is not: its default is
 /// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator. Nor are the
-/// two whose switches know their default themselves: a value the row does not understand is left to them. The light
+/// three whose switches know their default themselves: a value the row does not understand is left to them. The light
 /// bar's is one as well: a colour typed as `RRGGBB` is none of the row's.
 fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
-    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "fast_detail" | "ds_light") && source == Source::Default)
+    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "adaptive_frame" | "fast_detail" | "ds_light") && source == Source::Default)
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -1241,6 +1269,7 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "even_frames" => xiaohu_gpu::dlssfg::ask_even_show(idx != 0),
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
         "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
+        "adaptive_frame" => xiaohu_gpu::brain::ask(idx != 0),
         "fast_detail" => crate::fast_detail::ask(idx != 0),
         "ds_light" => crate::modules::gameinput::ask_light(def.choices[idx].0),
         row => {
@@ -1266,6 +1295,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "reflex" => "VICTORY_REFLEX".to_owned(),
         "antilag2" => "VICTORY_ANTILAG2".to_owned(),
         "frame_warp" => "XIAOHU_FRAME_WARP".to_owned(),
+        "dlss_nr" => "XIAOHU_DLSS_NR".to_owned(),
         "exposure" => "XIAOHU_EXPOSURE".to_owned(),
         "texture_detail" => "XIAOHU_TEXTURE_DETAIL".to_owned(),
         "aniso_16" => "XIAOHU_ANISO_16".to_owned(),
@@ -1404,6 +1434,17 @@ pub(super) fn victory_writes_for_opt(key: &str, pick_text: Option<&str>) -> Vec<
                 ("VICTORY_FRAME_WARP".to_owned(), v.to_owned()),
             ]
         }
+        "dlss_nr" => {
+            let v = match pick_text {
+                Some("on") => "1",
+                Some("off") => "0",
+                _ => "",
+            };
+            vec![
+                ("XIAOHU_DLSS_NR".to_owned(), v.to_owned()),
+                ("VICTORY_DLSS_NR".to_owned(), v.to_owned()),
+            ]
+        }
         "aniso_16" => {
             let v = match pick_text {
                 Some("on") => "1",
@@ -1528,6 +1569,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_REFLEX" => Some("VICTORY_REFLEX"),
         "XIAOHU_ANTILAG2" => Some("VICTORY_ANTILAG2"),
         "XIAOHU_FRAME_WARP" => Some("VICTORY_FRAME_WARP"),
+        "XIAOHU_DLSS_NR" => Some("VICTORY_DLSS_NR"),
         "XIAOHU_TEXTURE_DETAIL" => Some("VICTORY_TEXTURE_DETAIL"),
         "XIAOHU_ANISO_16" => Some("VICTORY_ANISO_16"),
         "XIAOHU_DRAW_SCALE" => Some("VICTORY_DRAW_SCALE"),
@@ -1592,6 +1634,32 @@ fn reset_wait() -> ResetWait {
     reset_wait_for(asked.as_deref(), xiaohu_gpu::is_intel())
 }
 
+/// Who makes frame generation's frames in this run, for the menu's rows of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameMaker {
+    /// The layer: its generators and their pacing change while the title runs.
+    Ours,
+    /// NVIDIA's Streamline (`xiaohu_gpu::slfg`), with DLSS alone and at times of
+    /// its own; a start with another generator chosen goes without it.
+    Streamline,
+    /// Streamline, and at every start as this one was made: the player named it
+    /// (`XIAOHU_FG_BACKEND`), or it is there for another program's generator.
+    StreamlineAlways,
+}
+
+fn frame_maker() -> FrameMaker {
+    if !menu::rows_checked() || !xiaohu_gpu::slfg::live() {
+        FrameMaker::Ours
+    } else if xiaohu_gpu::slfg::ends_with_another_generator() {
+        FrameMaker::Streamline
+    } else {
+        FrameMaker::StreamlineAlways
+    }
+}
+
+/// Why "Frame generator" waits for the next start with [`FrameMaker::Streamline`].
+const STREAMLINE_MAKES_FRAMES: &str = "NVIDIA's Streamline makes the frames in this run, with DLSS alone";
+
 impl Opt {
     fn written(&self) -> Option<f64> {
         self.env
@@ -1601,7 +1669,14 @@ impl Opt {
     }
 
     fn when(&self, live: bool) -> When {
+        self.when_with(live, frame_maker())
+    }
+
+    fn when_with(&self, live: bool, maker: FrameMaker) -> When {
         match self.def.when {
+            _ if self.def.target == Target::FrameGenerator && maker == FrameMaker::Streamline => {
+                When::Start(STREAMLINE_MAKES_FRAMES)
+            }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
@@ -1709,10 +1784,16 @@ impl Opt {
             .layer_default()
             .and_then(|d| parse(self.def, d).flatten())
             .map(|i| self.def.choices[i].value)
+            // It waits for a start only where Streamline runs DLSS ([`FrameMaker`]): that is what its default is there.
+            .or_else(|| (self.def.target == Target::FrameGenerator).then_some(1.0))
     }
 
     pub(super) fn pending_restart(&self, live: bool) -> bool {
-        if !self.is_restart_only(live) || self.env.is_some() {
+        self.pending_at(self.when(live))
+    }
+
+    fn pending_at(&self, when: When) -> bool {
+        if !matches!(when, When::Start(_)) || self.env.is_some() {
             return false;
         }
         if self.running_env.is_none() && self.wanted == self.running {
@@ -2243,7 +2324,7 @@ fn env_with(
             xiaohu_game::weather::WeatherMode::Story => 1.0,
             xiaohu_game::weather::WeatherMode::Varied => 2.0,
         }),
-        Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker => {
+        Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::DlssNr | Target::MfgUnlocker => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -2318,7 +2399,7 @@ fn env_values(s: &Setting) -> String {
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::MfgUnlocker | Target::Vsync => {
+        Target::NvapiCvv | Target::Aniso16 | Target::AntiLag2 | Target::FrameWarp | Target::DlssNr | Target::MfgUnlocker | Target::Vsync => {
             "on, off, 1, 0, true, false, yes, no".to_owned()
         }
         Target::Language => format!("auto, system, {}", names()),
@@ -2376,6 +2457,7 @@ fn ours(target: Target, value: Option<f64>) {
         },
         Target::AntiLag2 => xiaohu_gpu::antilag2::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FrameWarp => xiaohu_gpu::framewarp::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::DlssNr => xiaohu_gpu::dlss_nr::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FrameGeneration => {
             xiaohu_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -2463,6 +2545,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => xiaohu_gpu::reflex::status(),
         Target::AntiLag2 => xiaohu_gpu::antilag2::status(),
         Target::FrameWarp => xiaohu_gpu::framewarp::status(),
+        Target::DlssNr => xiaohu_gpu::dlss_nr::status(),
         Target::FrameGeneration => xiaohu_gpu::dlssfg::status(),
         Target::MfgUnlocker => xiaohu_gpu::mfg::status(),
         Target::Upscaler | Target::UpscalerScale => xiaohu_gpu::dlss::status(),
@@ -2493,8 +2576,13 @@ fn ours_status(target: Target) -> String {
 /// replaced, and without a leading byte order mark. Read as strict UTF-8,
 /// such a file was refused whole: none of its values was used, and the
 /// menu's next change wrote it anew from what it had, nothing.
+///
+/// Read at a start only, and waited for there: with the file held by a virus
+/// scanner at that moment every choice in it was lost for the session, the
+/// pipeline cache's folder with them, and no change in the menu could be saved.
 fn read_text(path: &Path) -> std::io::Result<String> {
-    let text = crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path)?);
+    use xiaohu_core::host_files::{START_WAITS_MS, read_held};
+    let text = crate::modules::gameinput::mouse::decode_controls(&read_held(path, START_WAITS_MS)?);
     Ok(match text.strip_prefix('\u{FEFF}') {
         Some(rest) => rest.to_owned(),
         None => text,
@@ -2624,6 +2712,26 @@ mod layer_tests {
             assert!(SETTINGS.iter().all(|s| s.key != *key), "{key} is also an option");
             assert_eq!(layer_value_in(&text, key).as_deref(), Some("default"), "{key}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_settings_file_held_at_the_start_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("xiaohu-settings-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        std::fs::write(&settings, "pipeline_cache_dir = D:/cache\n").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&settings).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+        });
+        let value = super::layer_reader(&settings)("pipeline_cache_dir");
+        release.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(value.as_deref(), Some("D:/cache"));
     }
 
     #[test]
@@ -3025,11 +3133,11 @@ pub fn load(path: PathBuf) {
     let mut old_window = false;
     for ex in &mut extras {
         if ex.def.key == "ray_tracing" {
-            let ini_val = file
-                .entries()
-                .filter(|e| e.key == "ray_tracing")
-                .map(|e| e.value)
-                .last();
+            // As the start takes it (run.rs): "on" is nothing on a card where the rays stay off.
+            let ini_val = xiaohu_gpu::gtx::ini_choice(
+                file.entries().filter(|e| e.key == "ray_tracing").map(|e| e.value.to_owned()).last(),
+            );
+            let ini_val = ini_val.as_deref();
             let vic_val = victory_map
                 .iter()
                 .rev()
@@ -3713,6 +3821,29 @@ pub fn lod_scale_once() {
         );
     }
 }
+
+/// Puts the usual world LOD scale back now, if a part of it stands there: what
+/// lowers it is worked out in the title's frame ([`lod_scale_once`]), and a
+/// pause or Photo Mode may stop that while the picture goes on. For the render
+/// thread, in each of its frames that is the title's own way.
+pub(crate) fn detail_home() {
+    crate::fast_detail::give_back();
+    lod_home(
+        &LOD_OWN,
+        LOD_WANT.load(Ordering::Relaxed),
+        LOD_SCALE_AT.load(Ordering::Relaxed),
+    );
+}
+
+/// The load governor's part of it ([`lod_governed`]): the option's value goes
+/// back, else the title's own that was `kept`.
+fn lod_home(kept: &AtomicU32, want: u32, at: usize) {
+    let own = kept.swap(0, Ordering::Relaxed);
+    if own != 0 {
+        lod_hold(if want != 0 { want } else { own }, at);
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 mod count {
     use std::sync::OnceLock;
@@ -3825,6 +3956,7 @@ pub(crate) unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::AntiLag2
             | Target::FrameWarp
+            | Target::DlssNr
             | Target::Upscaler
             | Target::Sharpening
             | Target::ShadowSharpness
@@ -3865,6 +3997,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::AntiLag2
             | Target::FrameWarp
+            | Target::DlssNr
             | Target::Upscaler
             | Target::Sharpening
             | Target::ShadowSharpness
@@ -4209,6 +4342,8 @@ pub unsafe fn asking(manager: usize) {
             continue;
         }
         o.running = pick;
+        // Whatever the environment had at the start is in force no more.
+        o.running_env = None;
         if o.def.key == "scaling_mode" {
             // Also where the title takes no change (1/1 and the console
             // default leave its block alike) and so runs no apply
@@ -5102,7 +5237,7 @@ pub mod save_share {
     impl Drop for WorkDir {
         fn drop(&mut self) {
             if !self.keep {
-                let _ = std::fs::remove_dir_all(&self.path);
+                let _ = xiaohu_core::host_files::remove_dir_all(&self.path);
             }
         }
     }
@@ -5167,7 +5302,7 @@ pub mod save_share {
             back.push(part);
             // Nothing of the player's is left in it once `previous` is empty.
             if works_in(title_dir)?.len() == 1 && std::fs::remove_dir(&newest.previous).is_ok() {
-                let _ = std::fs::remove_dir_all(&newest.work);
+                let _ = xiaohu_core::host_files::remove_dir_all(&newest.work);
             }
         }
         Ok(back)
@@ -5368,9 +5503,8 @@ pub mod save_share {
     /// from is removed once the import is in place, and the power may go right
     /// after.
     fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-        std::fs::copy(from, to)?;
-        // The copy is whole here. A file marked read-only is copied with its
-        // mark and cannot be opened for the flush.
+        xiaohu_core::host_files::copy_writable(from, to)?;
+        // The copy is whole here, also where it cannot be opened for the flush.
         match std::fs::OpenOptions::new().write(true).open(to) {
             Ok(file) => file.sync_all(),
             Err(_) => Ok(()),
@@ -5577,7 +5711,7 @@ pub mod save_share {
                 let check = |e: io::Error| format!("check the import: {e}");
                 damaged = damaged_in(&next_ours).map_err(check)?;
                 for name in &damaged {
-                    std::fs::remove_dir_all(next_ours.join(name)).map_err(check)?;
+                    xiaohu_core::host_files::remove_dir_all(&next_ours.join(name)).map_err(check)?;
                 }
                 taken = containers_in(&next_ours).map_err(check)?;
                 if taken.is_empty() {
@@ -5960,7 +6094,7 @@ pub mod save_share {
         }
         let _ = work.into_kept_path();
         if let Some(old_path) = prev {
-            let _ = std::fs::remove_dir_all(&old_path);
+            let _ = xiaohu_core::host_files::remove_dir_all(&old_path);
         }
         Ok(pending)
     }
@@ -7178,6 +7312,7 @@ mod tests {
 
     use super::{
         EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, TEST_STATE_LOCK,
+        FrameMaker, STREAMLINE_MAKES_FRAMES, When,
         alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
         env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_now, lod_want_value,
         menu, parse, put, reflection_rays_raise, render_scale, scaled_draw_value, state,
@@ -7206,6 +7341,27 @@ mod tests {
         }
         let known = SETTINGS.iter().any(|s| s.when == super::When::Start(RESET_AT_START));
         assert!(known, "the sentence is the one of a setting in the table");
+    }
+
+    // Streamline makes frames with DLSS alone: another choice in the row counts at the next start.
+    #[test]
+    fn a_generator_chosen_while_streamline_makes_the_frames_waits_for_a_start() {
+        let mut row = field_opt("frame_generator", None, None);
+        assert_eq!(row.when_with(true, FrameMaker::Ours), When::Now);
+        let waits = row.when_with(true, FrameMaker::Streamline);
+        assert_eq!(waits, When::Start(STREAMLINE_MAKES_FRAMES));
+        assert_ne!(file::when_localized(waits), file::when_localized(When::Now));
+        // A start would change nothing where the player named Streamline: no restart is asked for.
+        assert_eq!(row.when_with(true, FrameMaker::StreamlineAlways), When::Now);
+        // The row of the count works with Streamline.
+        assert_eq!(field_opt("frame_generation", None, None).when_with(true, FrameMaker::Streamline), When::Now);
+
+        // FSR and MVFG wait; DLSS and the default are what runs.
+        for (choice, pending) in [(None, false), (Some(0), false), (Some(1), true), (Some(2), true)] {
+            row.wanted = choice;
+            assert_eq!(row.pending_at(waits), pending, "{choice:?}");
+            assert!(!row.pending_at(When::Now), "{choice:?}");
+        }
     }
 
     // More reflection rays: the title's low and medium become high, what is as high or higher
@@ -7476,6 +7632,28 @@ mod tests {
         // A title that has not started its LOD is left alone.
         assert_eq!(lod_governed(0, 0.5, 0, 0), (0, 0));
         assert_eq!(lod_governed(0, 0.5, 0, bits(f32::NAN)), (0, 0));
+    }
+
+    #[test]
+    fn a_governed_scale_goes_home_without_a_frame_of_the_title() {
+        let bits = f32::to_bits;
+        for (want, title, home) in [(0.0f32, 1.0f32, 1.0f32), (2.0, 2.0, 2.0)] {
+            let want = if want == 0.0 { 0 } else { bits(want) };
+            let (governed, own) = super::lod_governed(want, 0.76, 0, bits(title));
+            let mut cell = governed;
+            let at = std::ptr::addr_of_mut!(cell);
+            let kept = std::sync::atomic::AtomicU32::new(own);
+            super::lod_home(&kept, want, at as usize);
+            // SAFETY: the cell of this test.
+            assert_eq!(f32::from_bits(unsafe { at.read_volatile() }), home);
+            assert_eq!(kept.load(Ordering::Relaxed), 0);
+            // Nothing of ours there any more: what the title writes stays.
+            // SAFETY: as above.
+            unsafe { at.write_volatile(bits(0.5)) };
+            super::lod_home(&kept, want, at as usize);
+            // SAFETY: as above.
+            assert_eq!(unsafe { at.read_volatile() }, bits(0.5));
+        }
     }
 
     #[test]
@@ -8800,10 +8978,13 @@ mod tests {
             let mut guard = state();
             let scale = &mut guard.as_mut().unwrap().opts[3];
             scale.queued = Some(Some(draw_scale_choice("50%")));
+            // The start's own came from the environment and is no choice of the row's.
+            scale.running_env = Some(("0.62".to_owned(), 0.62));
         }
         QUEUED.store(true, Ordering::Release);
         // SAFETY: fake manager has the layout above and is not busy.
         unsafe { asking(at) };
+        assert!(state().as_ref().unwrap().opts[3].running_env.is_none(), "the row's choice is in effect now");
 
         let current = (at + 16) as *mut u8;
         // SAFETY: the fake manager's current settings block is readable.
@@ -8948,7 +9129,7 @@ mod hdr_settings_tests {
         for source in [super::Source::SettingsIni, super::Source::VictorySettings, super::Source::EnvOrLauncher] {
             assert!(super::applied_at_start(even, source), "{source:?}");
         }
-        for key in ["fg_by_load", "fast_detail"] {
+        for key in ["fg_by_load", "adaptive_frame", "fast_detail"] {
             assert!(!super::applied_at_start(row(key), super::Source::Default), "{key}");
             assert!(super::applied_at_start(row(key), super::Source::VictorySettings), "{key}");
         }
@@ -9364,6 +9545,22 @@ mod menu_audit_tests {
         for def in EXTRAS {
             assert!(parse_extra(def, "default").is_none_or(|idx| idx == def.default_idx), "{} = default", def.key);
         }
+    }
+
+    /// Windows' HDR was off at the start: the title draws SDR, whatever the row was on.
+    #[test]
+    fn hdr_that_never_came_up_is_turned_off_without_a_restart() {
+        let mut rows = rows_from_ini(&[("hdr", "on")]);
+        let row = rows.iter_mut().find(|row| row.def.key == "hdr").unwrap();
+        assert_eq!(row.in_effect_idx_with(|| true), row.wanted, "left on, it is what the next start takes");
+        row.wanted = 0;
+        assert_eq!(row.in_effect_idx_with(|| true), 0);
+        assert_eq!(row.def.choices[0].0, "off");
+        assert_eq!(row.in_effect_idx_with(|| false), row.running, "HDR is shown: off waits for a restart");
+        let mut peak = rows_from_ini(&[("hdr_peak", "1000")]);
+        let peak = peak.iter_mut().find(|row| row.def.key == "hdr_peak").unwrap();
+        peak.wanted = 0;
+        assert_eq!(peak.in_effect_idx_with(|| panic!("asked for the HDR row alone")), peak.running);
     }
 
     #[test]

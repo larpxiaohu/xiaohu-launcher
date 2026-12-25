@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    RIGHT_STICK, UP, VIEW, X, Y, key_places,
 };
 use crate::vehicle::Seat;
 
@@ -1431,6 +1431,133 @@ struct Bindings {
     explicit_mouse_binds: bool,
 }
 
+impl Bindings {
+    /// Turns every key into the one `to` gives for it; the walk keys only with
+    /// `walk` (they may come from `XIAOHU_WALK_KEY`, which is the player's own).
+    fn turn_keys(&mut self, walk: bool, to: impl Fn(u8) -> u8) {
+        for (vk, _) in &mut self.buttons {
+            *vk = to(*vk);
+        }
+        for zoom in &mut self.binocular_zoom {
+            if let ZoomInput::Key(vk) = zoom {
+                *vk = to(*vk);
+            }
+        }
+        let flight = &mut self.flight;
+        for vks in [
+            &mut self.focus_vks,
+            &mut self.left_trigger_vks,
+            &mut self.right_trigger_vks,
+            &mut self.move_up,
+            &mut self.move_down,
+            &mut self.move_left,
+            &mut self.move_right,
+            &mut self.right_stick_up,
+            &mut self.right_stick_down,
+            &mut self.right_stick_left,
+            &mut self.right_stick_right,
+            &mut self.soft_trigger_vks,
+            &mut self.horn_vks,
+            &mut self.radio_vks,
+            &mut self.headlights_vks,
+            &mut self.left_drag_vks,
+            &mut self.right_drag_vks,
+            &mut flight.throttle_up,
+            &mut flight.throttle_down,
+            &mut flight.yaw_left,
+            &mut flight.yaw_right,
+            &mut flight.pitch_down,
+            &mut flight.pitch_up,
+            &mut flight.roll_left,
+            &mut flight.roll_right,
+            &mut flight.fire,
+            &mut flight.gear,
+        ] {
+            for vk in vks {
+                *vk = to(*vk);
+            }
+        }
+        self.handbrake_vk = to(self.handbrake_vk);
+        self.right_stick_mouse_vk = to(self.right_stick_mouse_vk);
+        if walk {
+            for vk in &mut self.walk_vks {
+                *vk = to(*vk);
+            }
+        }
+    }
+}
+
+/// [`build_bindings`] as they are played with: a preset's letters by their
+/// place on the keyboard in use ([`key_places`]).
+fn live_bindings(
+    entries: &HashMap<String, String>,
+    is_victory_bindings: bool,
+    base_sens: f32,
+    victory_sens_override: Option<f32>,
+) -> (Bindings, f32, bool) {
+    let mut built = build_bindings(entries, is_victory_bindings, base_sens, victory_sens_override);
+    if key_places::by_place(entries) {
+        built.0.turn_keys(entries.contains_key("walk"), key_places::here);
+    }
+    built
+}
+
+/// Before the player's first own key goes into controls whose letters are read
+/// by their place: writes the letters out as the keyboard in use prints them,
+/// and takes the line that said so away. Keys the controls leave to the
+/// built-in defaults are written where their letter is another one here.
+fn write_letters_out(raw_text: &mut String, entries: &mut HashMap<String, String>) {
+    if !key_places::marked(entries) {
+        return;
+    }
+    if key_places::by_place(entries) {
+        // `None`: the same keys as before.
+        let turned = |value: &str| {
+            let mut other = false;
+            let keys: Vec<String> = value
+                .split(',')
+                .map(|name| match parse_vk(name) {
+                    Some(vk) if key_places::here(vk) != vk => {
+                        other = true;
+                        vk_name(key_places::here(vk))
+                    }
+                    _ => name.trim().to_owned(),
+                })
+                .collect();
+            other.then(|| keys.join(", "))
+        };
+        let names = binding_key_names();
+        let mut changed: Vec<(String, String)> = entries
+            .iter()
+            .filter(|(key, _)| names.contains(&key.as_str()))
+            .filter_map(|(key, value)| Some((key.clone(), turned(value)?)))
+            .collect();
+        changed.extend(
+            CONTROLS
+                .iter()
+                .filter(|meta| !has_binding(entries, meta.key))
+                .filter_map(|meta| Some((meta.key.to_owned(), turned(meta.default_text)?))),
+        );
+        changed.sort();
+        for (key, value) in changed {
+            *raw_text = upsert_ini_key(raw_text, &key, &[], &value);
+            entries.insert(key, value);
+        }
+    }
+    entries.remove(key_places::KEY);
+    *raw_text = remove_ini_keys(raw_text, &[key_places::KEY]);
+}
+
+/// The keyboard layout may be another one now (the window came to the front, or
+/// the player switched it): the keys read by their place follow it, and the
+/// button prompts with them.
+#[cfg(windows)]
+fn follow_layout() {
+    if key_places::look_up() && STORE_INIT.load(Ordering::Acquire) {
+        drop(mutate(|_| {}));
+    }
+}
+
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(
         vk,
@@ -1745,8 +1872,11 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
     }
 }
 
+/// Waits a moment for a file another program holds: passed over, the next place
+/// (or the default keys) would take its part.
 fn read_controls(path: &Path) -> Option<String> {
-    std::fs::read(path)
+    use xiaohu_core::host_files::{SHORT_WAITS_MS, read_held};
+    read_held(path, SHORT_WAITS_MS)
         .ok()
         .map(|bytes| decode_controls(&bytes))
 }
@@ -1772,7 +1902,7 @@ fn parse_ini_text(text: &str) -> HashMap<String, String> {
 /// Updates `key = value` inside an INI text in place while preserving comments,
 /// sections, and unrelated lines. Removes duplicate `aliases` so old alias keys
 /// cannot shadow a newly edited value.
-fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
+pub(super) fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
     let matches_target = |k: &str| -> bool {
         k.eq_ignore_ascii_case(key) || aliases.iter().any(|a| k.eq_ignore_ascii_case(a))
     };
@@ -3382,6 +3512,7 @@ fn store() -> &'static Mutex<LiveStore> {
                     "XIAOHU_MNK_PRESET applied (in-memory; existing controls file unchanged)"
                 );
             }
+            key_places::mark(&mut raw_text, &mut custom);
         }
 
         if let Some(v) = custom.get("invert_y") {
@@ -3521,7 +3652,8 @@ fn store() -> &'static Mutex<LiveStore> {
             Some(p) => p,
             None => load_profile(&mut raw_text, &mut custom, is_victory_bindings),
         };
-        let (bindings, sens, use_bindings_scale) = build_bindings(
+        key_places::look_up();
+        let (bindings, sens, use_bindings_scale) = live_bindings(
             &custom,
             is_victory_bindings,
             base_sens,
@@ -3639,7 +3771,7 @@ fn load_config() -> Arc<Bindings> {
 fn mutate(f: impl FnOnce(&mut LiveStore)) -> MutexGuard<'static, LiveStore> {
     let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard);
-    let (bindings, _, _) = build_bindings(
+    let (bindings, _, _) = live_bindings(
         &guard.entries,
         guard.is_victory_bindings,
         guard.base_sens,
@@ -4021,6 +4153,15 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     let lookup = std::iter::once(meta.key)
         .chain(meta.aliases.iter().copied())
         .find_map(|k| guard.entries.get(k));
+    let by_place = key_places::by_place(&guard.entries);
+    let here = |vk: u8| if by_place { key_places::here(vk) } else { vk };
+    let by_default = || {
+        let shown = |name: &str| match parse_vk(name) {
+            Some(vk) if here(vk) != vk => binding_display_name(here(vk)),
+            _ => shown_key(name),
+        };
+        meta.default_text.split(", ").map(shown).collect::<Vec<_>>().join(", ")
+    };
     match lookup {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -4029,10 +4170,10 @@ pub(crate) fn format_binding(control_key: &str) -> String {
             } else {
                 let names: Vec<String> = trimmed
                     .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(binding_display_name))
+                    .filter_map(|p| parse_vk(p.trim()).map(|vk| binding_display_name(here(vk))))
                     .collect();
                 if names.is_empty() {
-                    meta.default_text.split(", ").map(shown_key).collect::<Vec<_>>().join(", ")
+                    by_default()
                 } else {
                     names.join(", ")
                 }
@@ -4048,8 +4189,14 @@ pub(crate) fn format_binding(control_key: &str) -> String {
         }
         None if guard.is_victory_bindings && meta.key == "focus" => "(unbound)".to_owned(),
         None if meta.default_text == "none" => "(unbound)".to_owned(),
-        None => meta.default_text.split(", ").map(shown_key).collect::<Vec<_>>().join(", "),
+        None => by_default(),
     }
+}
+
+/// The two keys that change the mouse sensitivity in the game, as this
+/// keyboard prints them (`[` and `]` on a US one, `ß` and `´` on a German one).
+pub(crate) fn sensitivity_keys() -> [String; 2] {
+    [0xDB, 0xDD].map(binding_display_name)
 }
 
 fn mark_custom(s: &mut LiveStore) {
@@ -4104,6 +4251,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
     let vk = normalize_rebind_vk(raw_vk);
     let name = vk_name(vk);
     let path = mutate_and_save(|s| {
+        write_letters_out(&mut s.raw_text, &mut s.entries);
         let write_key = write_key_for(meta, s.is_victory_bindings);
         s.entries.remove(meta.key);
         for &alias in meta.aliases {
@@ -4125,6 +4273,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     mutate_and_save(|s| {
+        write_letters_out(&mut s.raw_text, &mut s.entries);
         let write_key = write_key_for(meta, s.is_victory_bindings);
         s.entries.remove(meta.key);
         for &alias in meta.aliases {
@@ -4212,6 +4361,9 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
                 }
             }
             apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+            if p != Profile::Custom {
+                key_places::mark(&mut s.raw_text, &mut s.entries);
+            }
         }
         let behavior = BehaviorSettings::from_entries(&s.entries);
         s.keyboard_driving = behavior.keyboard_driving;
@@ -4227,7 +4379,7 @@ pub(crate) fn set_profile(p: Profile) -> Result<(PathBuf, Option<PathBuf>), Stri
         s.menu_stick_scale = behavior.menu_stick_scale;
         s.profile = p;
         s.profile_source = ProfileSource::Chosen;
-        let (bindings, _, _) = build_bindings(
+        let (bindings, _, _) = live_bindings(
             &s.entries,
             s.is_victory_bindings,
             s.base_sens,
@@ -4271,6 +4423,7 @@ fn reset_controls_text() -> (String, HashMap<String, String>) {
     let mut text = default_controls_ini_text(BehaviorSettings::default().keyboard_driving);
     let mut entries = parse_ini_text(&text);
     apply_profile_to(&mut text, &mut entries, DEFAULT_PROFILE);
+    key_places::mark(&mut text, &mut entries);
     (text, entries)
 }
 
@@ -5435,19 +5588,36 @@ fn picture_center_in_client(w: i32, h: i32, pic: [f32; 4]) -> (i32, i32) {
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-    let Some(clip) = centre_clip(hwnd) else {
-        return false;
-    };
-    // SAFETY: plain calls with a local rectangle.
-    unsafe {
-        let _ = wm::SetCursorPos(clip.left, clip.top);
-        wm::ClipCursor(&clip) != 0
-    }
+    in_clip_pixels(|| {
+        let Some(clip) = centre_clip(hwnd) else {
+            return false;
+        };
+        // SAFETY: plain calls with a local rectangle.
+        unsafe {
+            let _ = wm::SetCursorPos(clip.left, clip.top);
+            wm::ClipCursor(&clip) != 0
+        }
+    })
+}
+
+/// `f`, which sets the cursor's clip or compares it, in the pixels of the screens
+/// (`XIAOHU_CLIP_REAL_PIXELS`, on; `0`: as before, in what Windows makes of them for a
+/// program that knows nothing of a screen's scaling). At 150 % those are divided by 1.5
+/// and rounded, both when the clip is set and when it is read back, so the one pixel
+/// that was read need not be the one that was set, and was taken for another program's
+/// clip and set again at every look. At 100 % the two are the same.
+#[cfg(windows)]
+fn in_clip_pixels<T>(f: impl FnOnce() -> T) -> T {
+    static REAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let real = *REAL.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_CLIP_REAL_PIXELS", "VICTORY_CLIP_REAL_PIXELS").unwrap_or(true)
+    });
+    if real { xiaohu_gpu::with_per_monitor_dpi(f) } else { f() }
 }
 
 /// The 1x1 clip on screen at the picture's centre in the window's client
 /// area, where a captured cursor is kept ([`clip_cursor_to_client_center`]);
-/// `None` for an empty client area (a minimized window).
+/// `None` for an empty client area (a minimized window). Called [`in_clip_pixels`].
 #[cfg(windows)]
 fn centre_clip(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -5524,14 +5694,16 @@ fn clip_strayed(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     if unsafe { GetForegroundWindow() } != hwnd {
         return false;
     }
-    let Some(want) = centre_clip(hwnd) else {
-        return false;
-    };
-    let mut clip = RECT::default();
-    // SAFETY: a local out value.
-    let same = unsafe { GetClipCursor(&mut clip) } != 0
-        && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
-    !same
+    in_clip_pixels(|| {
+        let Some(want) = centre_clip(hwnd) else {
+            return false;
+        };
+        let mut clip = RECT::default();
+        // SAFETY: a local out value.
+        let same = unsafe { GetClipCursor(&mut clip) } != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        !same
+    })
 }
 
 /// When the raw-input thread last asked the window to let go for the map (us).
@@ -6208,6 +6380,9 @@ pub(crate) fn handle_window_message(
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     super::host::keyboard_message(message, wparam, lparam);
+    if matches!(message, wm::WM_SETFOCUS | wm::WM_INPUTLANGCHANGE) {
+        follow_layout();
+    }
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
@@ -8815,6 +8990,26 @@ mod tests {
         }
         assert_eq!(read_controls(&dir.join("missing.ini")), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_controls_ini_held_for_a_moment_is_not_passed_over() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("xiaohu-controls-held-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let (own, other) = (dir.join("bindings.ini"), dir.join("controls.ini"));
+        std::fs::write(&own, "jump = E\n").expect("file written");
+        std::fs::write(&other, "jump = Q\n").expect("file written");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&own).expect("held");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(held);
+        });
+        let (found, _) = first_controls(&[(own.clone(), true), (other, false)]);
+        release.join().expect("released");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some((own, true, "jump = E\n".to_owned())));
     }
 
     #[test]
@@ -12754,6 +12949,93 @@ mod tests {
         assert_eq!(back.get("profile").map(String::as_str), Some("suggested"));
         assert_eq!(infer_profile(&back, false), Profile::Suggested);
         assert_eq!(back.get("sensitivity").map(String::as_str), Some("1.00"));
+    }
+
+    #[test]
+    fn a_presets_letters_lie_where_they_do_on_a_us_keyboard_and_written_ones_stay() {
+        use key_places::tests::{LETTERS, azerty, qwertz};
+        let us = LETTERS.get();
+        let live = |entries: &HashMap<String, String>| live_bindings(entries, false, 1.0, None).0;
+        for p in [Profile::Suggested, Profile::Modern, Profile::Classic] {
+            let mut text = String::new();
+            let mut entries = HashMap::new();
+            apply_profile_to(&mut text, &mut entries, p);
+            let unmarked = entries.clone();
+            let as_written = build_bindings(&unmarked, false, 1.0, None).0;
+            key_places::mark(&mut text, &mut entries);
+            assert_eq!(parse_ini_text(&text), entries, "{p:?}: the file reads back");
+            assert_eq!(infer_profile(&entries, false), p, "the line is no edit");
+
+            LETTERS.set(us);
+            assert_eq!(live(&entries), as_written, "{p:?}: a US keyboard changes nothing");
+            LETTERS.set(azerty());
+            let b = live(&entries);
+            let walk = [&b.move_up, &b.move_left, &b.move_down, &b.move_right].map(|keys| keys[0]);
+            assert_eq!(walk, *b"ZQSD", "{p:?}");
+            assert!(b.buttons.contains(&(b'A', RIGHT_SHOULDER)), "{p:?}: cover, left of Z");
+            assert!(b.left_trigger_vks.contains(&b'W'), "{p:?}: aim, left of X");
+            assert!(!b.left_trigger_vks.contains(&b'Z'));
+            assert_eq!(live(&unmarked), as_written, "{p:?}: a file without the line is as written");
+            LETTERS.set(qwertz());
+            let b = live(&entries);
+            assert_eq!([b.move_up[0], b.move_left[0]], *b"WA");
+            assert!(b.left_trigger_vks.contains(&b'Y') && !b.left_trigger_vks.contains(&b'Z'));
+
+            // Written out, the same keys without the line, whatever comes after.
+            for letters in [azerty(), qwertz(), us] {
+                LETTERS.set(letters);
+                let (mut text, mut entries) = (text.clone(), entries.clone());
+                let before = live(&entries);
+                write_letters_out(&mut text, &mut entries);
+                assert_eq!(parse_ini_text(&text), entries);
+                assert!(!key_places::marked(&entries));
+                LETTERS.set(us);
+                assert_eq!(live(&entries), before, "{p:?}");
+            }
+        }
+        LETTERS.set(us);
+    }
+
+    /// The store itself, on an AZERTY keyboard and without a controls file: the
+    /// keys, their names, the file a first change saves and the one the first
+    /// own key does.
+    #[test]
+    fn the_first_own_key_on_azerty_keeps_the_others_where_they_were() {
+        if !alone("the_first_own_key_on_azerty_keeps_the_others_where_they_were", &[]) {
+            return;
+        }
+        use xiaohu_core::pad::PadControl;
+        let _home = xiaohu_core::test_home::TestHome::new("azerty");
+        key_places::tests::LETTERS.set(key_places::tests::azerty());
+        let walks = || {
+            let bound = bound_keys_of(&load_config());
+            [PadControl::LeftStickUp, PadControl::LeftStickLeft].map(|control| {
+                bound.iter().find(|(c, _)| *c == control).expect("a walk control").1.clone()
+            })
+        };
+        assert_eq!(walks(), [vec![b'Z'], vec![b'Q']], "what the button prompts show");
+        let name = |vk: u8| binding_display_name(vk);
+        assert_eq!(format_binding("move_up"), name(b'Z'), "and the F1 menu");
+        assert_eq!(format_binding("cover"), name(b'A'));
+
+        let file = set_invert_y(true).unwrap();
+        let read = || parse_ini_text(&std::fs::read_to_string(&file).unwrap());
+        let saved = read();
+        assert_eq!(saved.get("letters").map(String::as_str), Some("place"));
+        assert_eq!(saved.get("move_up").map(String::as_str), Some("W"));
+
+        rebind_control("jump", b'J').unwrap();
+        let saved = read();
+        assert_eq!(saved.get("letters"), None);
+        for (key, value) in [("jump", "J"), ("move_up", "Z"), ("move_left", "Q"), ("cover", "A"), ("aim_key", "MOUSE2, W")] {
+            assert_eq!(saved.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        assert_eq!(walks(), [vec![b'Z'], vec![b'Q']]);
+        assert_eq!(format_binding("move_up"), name(b'Z'));
+        // A preset picked afterwards lies by place again.
+        set_profile(Profile::Modern).unwrap();
+        assert_eq!(format_binding("move_up"), name(b'Z'));
+        assert_eq!(format_binding("aim_key"), name(b'W'));
     }
 
     #[test]

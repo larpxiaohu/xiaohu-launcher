@@ -17,7 +17,7 @@
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -33,10 +33,10 @@ pub(crate) const MOST: u32 = 5;
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
+/// Descriptors in one generated frame's table: t0-t6, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
 /// u9 (the output).
-const TABLE: u32 = 16;
-const SRVS: u32 = 6;
+const TABLE: u32 = 17;
+const SRVS: u32 = 7;
 
 /// Tables per ring. A depth pass uses the corresponding slot in the second ring so that
 /// adding one never shortens the lifetime of a generated frame's descriptors.
@@ -238,7 +238,7 @@ mod ledger_tests {
 }
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 16;
+const CONSTANTS: u32 = 21;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -278,6 +278,10 @@ fn display_motion_depth_pass_compiles() {
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_BARE: u32 = 512;
+
+/// Words behind the keys: texels found again in the frame before and those asked, by which the finer form knows a cut.
+const COUNTERS: u32 = 2;
 
 /// Parses a comma-separated list of MVFG rule overrides (`XIAOHU_MVFG_OFF` / `VICTORY_MVFG_OFF`).
 fn parse_switches(list: &str) -> u32 {
@@ -370,7 +374,11 @@ struct Constants {
     flags: u32,
     near: f32,
     far: f32,
-    pad: u32,
+    /// Where the counters are in the keys. (This and the rest are read by the finer form alone.)
+    tail: u32,
+    jitter_b: [f32; 2],
+    jitter_a: [f32; 2],
+    white: f32,
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -393,9 +401,101 @@ pub(crate) struct Frame<'a> {
     pub planes: [f32; 2],
     pub depth_inverted: bool,
     pub reset: bool,
-    /// `picture` is without the interface (`crate::hudless`), which is put
-    /// back over the generated frames when an interface pass runs.
-    pub bare: bool,
+    /// Render pixels that depth and motion are drawn beside the picture.
+    pub jitter: [f32; 2],
+    /// The finer form of the passes ([`fine_ready`]).
+    pub fine: bool,
+    /// `picture` is without the interface (`crate::hudless`), and this is it
+    /// with: the finer form puts over the generated frames what it adds. In
+    /// `picture`'s size, format and state.
+    pub with_interface: Option<&'a ID3D12Resource>,
+}
+
+/// The interface's white of `nits` as a picture of `format` stores it, for the
+/// share the interface has in a picture ([`Frame::with_interface`]): 1, or in
+/// HDR far less (150 nits of the 10,000 that 1 is there), which taken for 1
+/// left letters nearly clear.
+fn interface_white(format: DXGI_FORMAT, hdr10: bool, nits: f32) -> f32 {
+    match read_format(format) {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => nits / 80.0,
+        DXGI_FORMAT_R10G10B10A2_UNORM if hdr10 => crate::hdrshot::nits_to_pq(nits),
+        _ => 1.0,
+    }
+}
+
+/// A frame's jitter on the motion grid `grid`. Vectors as large as the
+/// output are not drawn with it, and the depth is brought to their grid by
+/// whole texels: 0 there, as ever.
+fn jitter_on_grid(jitter: [f32; 2], grid: [u32; 2], depth: [u32; 2]) -> [f32; 2] {
+    if grid != depth || jitter.iter().any(|j| !j.is_finite() || j.abs() > 1.0) { [0.0; 2] } else { jitter }
+}
+
+/// The finer form of the passes, those that differ: the resolve written for
+/// 3x as well as for 2x, one winner a texel in the scatter, and the cut
+/// check (`mvfg.hlsl`, `MVFG_FINE`).
+struct Fine([Option<ID3D12PipelineState>; PASSES]);
+const FINE_PASSES: [usize; 4] = [CLEAR, KEYS, SCATTER, RESOLVE];
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Fine {}
+// SAFETY: as above.
+unsafe impl Sync for Fine {}
+
+/// The finer form once made; None inside if it could not be.
+static FINE: OnceLock<Option<Fine>> = OnceLock::new();
+
+/// Neither form asked for: what `XIAOHU_MVFG_FINE` says.
+const AUTO: u8 = 255;
+static ASKED_FINE: AtomicU8 = AtomicU8::new(AUTO);
+
+/// The finer form or the one before it, from the next frame on that finds it
+/// made (`crate::frameplan`).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn ask_fine(on: bool) {
+    ASKED_FINE.store(u8::from(on), Relaxed);
+}
+
+fn chosen(asked: u8, switch: impl FnOnce() -> bool) -> bool {
+    if asked == AUTO { switch() } else { asked != 0 }
+}
+
+/// `XIAOHU_MVFG_FINE=1` (or `VICTORY_MVFG_FINE=1`; off by default), unless
+/// asked otherwise since.
+fn fine_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    chosen(ASKED_FINE.load(Relaxed), || {
+        crate::perf_flags::env_bool_default_off_with_alias(
+            &ON,
+            "XIAOHU_MVFG_FINE",
+            "VICTORY_MVFG_FINE",
+            "MVFG frame generation in its finer form",
+        )
+    })
+}
+
+/// Whether the next frame can be generated in the finer form: it is asked
+/// for and made. Asked for while the title runs, it is made on a thread of
+/// its own, and the frames until then are generated as before.
+pub(crate) fn fine_ready() -> bool {
+    if !fine_asked() {
+        return false;
+    }
+    if let Some(made) = FINE.get() {
+        return made.is_some();
+    }
+    // (Asked for at the start, it is made with the plain form.)
+    let Some(Ok(_)) = SHARED.get() else { return false };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new().name("xiaohu-mvfg-fine".into()).spawn(|| {
+            let (Some(host), Some(Ok(shared))) = (crate::host::host(), SHARED.get()) else { return };
+            FINE.get_or_init(|| Fine::new(&host.device, &shared.root));
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "MVFG frame generation: no thread to make the finer form; the plain one stays");
+        }
+    });
+    false
 }
 
 /// The root signatures, the pipelines and the heap, made once for the run.
@@ -422,8 +522,74 @@ pub(crate) fn prewarm(device: &ID3D12Device) -> Result<(), String> {
     crate::upscaler_prewarm::publish(&SHARED, || Shared::new(device).map(Ok))
 }
 
+/// Whether the passes are made, or could not be (then [`Context::make`] says
+/// why). Where not, a thread of its own makes them, the finer form with them
+/// if it is asked for: compiling the 8 to 12 shaders takes some tenths of a
+/// second, and on the presenting thread that was one long frame.
+pub(crate) fn ready() -> bool {
+    if SHARED.get().is_some() {
+        return true;
+    }
+    static MAKING: OnceLock<bool> = OnceLock::new();
+    let making = *MAKING.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("xiaohu-mvfg-make".into()).spawn(|| {
+            if let Some(host) = crate::host::host() {
+                let _ = shared(&host.device);
+            }
+        });
+        spawned.inspect_err(|error| tracing::warn!(%error, "MVFG frame generation: no thread to make its passes")).is_ok()
+    });
+    // Without the thread they are made where they are first used.
+    !making
+}
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+}
+
+/// The shader's text for a pass of either form.
+fn source_of(pass: usize, exact_splat: bool, fine: bool) -> String {
+    let splat = if exact_splat { "#define MVFG_EXACT_SPLAT 1\n" } else { "" };
+    let fine = if fine { "#define MVFG_FINE 1\n" } else { "" };
+    format!("#define PASS {pass}\n{splat}{fine}{SOURCE}")
+}
+
+fn exact_splat() -> bool {
+    std::env::var("XIAOHU_MVFG_EXACT_SPLAT").as_deref() == Ok("1")
+}
+
+fn make_pass(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str, pass: usize) -> Result<ID3D12PipelineState, String> {
+    let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+    let _igc = crate::intelgen::igc_lock();
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+}
+
+impl Fine {
+    /// None, said in the log, if a pass cannot be made: the plain form stays.
+    fn new(device: &ID3D12Device, root: &ID3D12RootSignature) -> Option<Fine> {
+        let started = std::time::Instant::now();
+        let mut passes = [const { None }; PASSES];
+        for pass in FINE_PASSES {
+            match make_pass(device, root, &source_of(pass, exact_splat(), true), pass) {
+                Ok(made) => passes[pass] = Some(made),
+                Err(why) => {
+                    tracing::warn!("MVFG frame generation: no finer form, {why}; the plain one stays");
+                    return None;
+                }
+            }
+        }
+        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: the finer form is made (XIAOHU_MVFG_FINE)");
+        Some(Fine(passes))
+    }
 }
 
 const fn ranges(srvs: u32, uavs: u32) -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -537,30 +703,19 @@ impl Shared {
         };
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
-        let exact_splat = std::env::var("XIAOHU_MVFG_EXACT_SPLAT").as_deref() == Ok("1");
+        let exact_splat = exact_splat();
         tracing::info!(exact_splat, "MVFG frame generation: scatter footprint");
-        let define = if exact_splat { "#define MVFG_EXACT_SPLAT 1\n" } else { "" };
         for pass in 0..PASSES {
-            let (source, signature) = if pass == SCALE_DEPTH {
-                (SCALE_DEPTH_SOURCE.to_owned(), &depth_root)
+            pipelines.push(if pass == SCALE_DEPTH {
+                make_pass(device, &depth_root, SCALE_DEPTH_SOURCE, pass)?
             } else {
-                (format!("#define PASS {pass}\n{define}{SOURCE}"), &root)
-            };
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let _igc = crate::intelgen::igc_lock();
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(signature),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+                make_pass(device, &root, &source_of(pass, exact_splat, false), pass)?
+            });
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        if fine_asked() {
+            FINE.get_or_init(|| Fine::new(device, &root));
+        }
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -586,7 +741,9 @@ struct History<T = ID3D12Resource> {
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
-    /// `picture` was without the interface ([`Frame::bare`]).
+    /// [`Frame::jitter`] of it, on its motion grid.
+    jitter: [f32; 2],
+    /// `picture` was without the interface ([`Frame::with_interface`]).
     bare: bool,
 }
 
@@ -691,6 +848,7 @@ fn replaced_inputs_live_until_the_list_retires() {
         render: [1280, 720],
         vectors_scale: [1.0; 2],
         valid: true,
+        jitter: [0.0; 2],
         bare: false,
     };
     let retired = history.replace_inputs(Arc::new(3), Arc::new(4));
@@ -710,6 +868,7 @@ fn a_frame_between_a_picture_with_the_interface_and_one_without_is_not_generated
         render: [1, 1],
         vectors_scale: [1.0; 2],
         valid: true,
+        jitter: [0.0; 2],
         bare: true,
     };
     assert!(!history.mixes_pictures(true));
@@ -742,6 +901,7 @@ mod history_tests {
             render: GRID,
             vectors_scale: [1.0; 2],
             valid: true,
+            jitter: [0.0; 2],
             bare: false,
         }
     }
@@ -771,6 +931,7 @@ mod history_tests {
             render: GRID,
             vectors_scale: [1.0; 2],
             valid: false,
+            jitter: [0.0; 2],
             bare: false,
         };
         let (mut anew, mut earlier) = (true, None::<()>);
@@ -928,6 +1089,13 @@ fn scaled_depth_retries_after_allocation_failure_and_reuses_success() {
     assert_eq!(scaled_depth(&slot, || panic!("already allocated")), Ok(&42));
 }
 
+/// The part of pyramid level `l` in use for motion of `render` texels: a
+/// context's textures can be larger ([`Context::make`]). As `level_of` in the
+/// shader.
+fn level_size(render: [u32; 2], l: usize) -> [u32; 2] {
+    render.map(|n| n.div_ceil(1 << l).max(1))
+}
+
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
     view_owner: Option<u64>,
@@ -938,7 +1106,6 @@ pub(crate) struct Context {
     dilated: ID3D12Resource,
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
-    level_size: Vec<[u32; 2]>,
     history: Mutex<History>,
     base_memory: u64,
 }
@@ -1040,7 +1207,7 @@ impl Context {
         let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: elements * 4,
+            Width: (elements + u64::from(COUNTERS)) * 4,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -1052,14 +1219,9 @@ impl Context {
         };
         let keys = make_resource(&keys_desc, D3D12_RESOURCE_STATE_COMMON, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
-        let mut level_size = Vec::with_capacity(LEVELS + 1);
-        let mut s = render;
         for l in 0..=LEVELS {
-            if l > 0 {
-                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
-            }
+            let s = level_size(render, l);
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
-            level_size.push(s);
         }
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
         let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
@@ -1072,13 +1234,13 @@ impl Context {
             dilated,
             keys,
             levels,
-            level_size,
             history: Mutex::new(History {
                 picture,
                 inputs: None,
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
+                jitter: [0.0; 2],
                 bare: false,
             }),
             base_memory: memory,
@@ -1123,12 +1285,18 @@ impl Context {
             f.depth
         };
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        let fine = if f.fine { FINE.get().and_then(Option::as_ref) } else { None };
+        // Only the finer form puts the interface back.
+        let bare = f.with_interface.is_some();
+        if bare && fine.is_none() {
+            return Err("a picture without its interface and no pass to put it back".to_owned());
+        }
         // SAFETY: the frame and context keep the resources alive throughout generation.
         let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
         let (replaced, show_b, _mixed) = history.prepare_inputs(
             [describe(depth), describe(f.vectors)],
             f.reset,
-            f.bare,
+            bare,
             describe,
             |desc, what| make_resource(desc, HISTORY_REST, what),
         )?;
@@ -1145,11 +1313,15 @@ impl Context {
         if show_b {
             flags |= F_SHOW_B;
         }
+        if bare {
+            flags |= F_BARE;
+        }
         let vscale = f.vectors_scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 });
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { vscale };
         // The shader compares A and B motion in B's render-pixel units.
         let a_scale = motion_scale_to_render_grid(a_scale, a_render, f.render);
+        let jitter = jitter_on_grid(f.jitter, f.render, f.depth_size);
         let base = Constants {
             rsz: f.render,
             rsz_a: a_render,
@@ -1161,7 +1333,10 @@ impl Context {
             flags,
             near: f.planes[0],
             far: f.planes[1],
-            pad: 0,
+            tail: self.render[0].max(1) * self.render[1].max(1),
+            jitter_b: jitter,
+            jitter_a: if history.valid { history.jitter } else { jitter },
+            white: interface_white(f.format, crate::hdr::hdr_active(), crate::hdr::paper_white()),
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -1203,27 +1378,28 @@ impl Context {
             srv(f.vectors, format_of(f.vectors), cpu(3));
             srv(depth_a, format_of(depth_a), cpu(4));
             srv(vectors_a, format_of(vectors_a), cpu(5));
+            srv(f.with_interface.unwrap_or(f.picture), f.format, cpu(6));
             fill_context_views(&shared.owners[table as usize], self.view_owner, || {
                 srv(&history.picture, f.format, cpu(0));
-                uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
+                uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS));
                 let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_UINT,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D12_BUFFER_UAV {
                             FirstElement: 0,
-                            NumElements: self.render[0].max(1) * self.render[1].max(1),
+                            NumElements: self.render[0].max(1) * self.render[1].max(1) + COUNTERS,
                             ..Default::default()
                         },
                     },
                 };
                 // SAFETY: a live buffer and a slot of our heap.
-                unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+                unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
                 for (l, level) in self.levels.iter().enumerate() {
-                    uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+                    uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
                 }
             });
-            uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
+            uav_tex(&f.outputs[k], write_format(f.format), cpu(TABLE - 1));
             tables.push(gpu_at(slot));
         }
 
@@ -1244,7 +1420,8 @@ impl Context {
             let mut last_table = None;
             let mut dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
                 if !reuse_bindings || last_pass != Some(pass) {
-                    list.SetPipelineState(&shared.pipelines[pass]);
+                    let finer = fine.and_then(|fine| fine.0[pass].as_ref());
+                    list.SetPipelineState(finer.unwrap_or(&shared.pipelines[pass]));
                     last_pass = Some(pass);
                 }
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
@@ -1286,11 +1463,11 @@ impl Context {
                     dispatch(SCATTER, table, &c, f.render);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                        dispatch(DOWN, table, &c, level_size(f.render, l + 1));
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, level_size(f.render, l));
                     }
                     c.level = 0;
                 }
@@ -1328,7 +1505,8 @@ impl Context {
             };
             copy(f.vectors, vectors_a, region);
         }
-        history.recorded(f.render, vscale, f.bare);
+        history.recorded(f.render, vscale, bare);
+        history.jitter = jitter;
         Ok(replaced)
     }
 }
@@ -1356,6 +1534,70 @@ mod tests {
         assert_eq!(motion_scale_to_render_grid([0.5, 2.0], [1280, 720], [2560, 720]), [1.0, 2.0]);
         assert_eq!(motion_scale_to_render_grid([1.5, 1.5], [1920, 1080], [1280, 720]), [1.0, 1.0]);
         assert_eq!(motion_scale_to_render_grid([1.25, 0.5], [1920, 1080], [1920, 1080]), [1.25, 0.5]);
+    }
+
+    #[test]
+    fn every_pass_of_both_forms_compiles_and_the_finer_ones_differ() {
+        let compile = |pass, exact, fine| {
+            crate::host::compile(&source_of(pass, exact, fine), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("pass {pass}, exact splat {exact}, fine {fine}: {e}"))
+        };
+        for exact in [false, true] {
+            for pass in CLEAR..=RESOLVE {
+                let plain = compile(pass, exact, false);
+                if FINE_PASSES.contains(&pass) {
+                    assert_ne!(plain, compile(pass, exact, true), "pass {pass}, exact splat {exact}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_level_in_use_is_half_the_one_before_and_fits_a_larger_contexts_textures() {
+        for render in [[1120, 624], [1083, 601], [1, 1], [1920, 1080]] {
+            assert_eq!(level_size(render, 0), render);
+            for l in 0..LEVELS {
+                let [finer, coarser] = [level_size(render, l), level_size(render, l + 1)];
+                assert_eq!(coarser, finer.map(|n| n.div_ceil(2)));
+                let made = level_size([2560, 1440], l);
+                assert!(finer[0] <= made[0] && finer[1] <= made[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_asked_while_the_title_runs_wins_over_the_switch() {
+        assert!(chosen(AUTO, || true));
+        assert!(!chosen(AUTO, || false));
+        assert!(chosen(1, || panic!("asked already")));
+        assert!(!chosen(0, || panic!("asked already")));
+    }
+
+    #[test]
+    fn jitter_is_used_on_the_grid_it_belongs_to_only() {
+        let render = [1120, 624];
+        assert_eq!(jitter_on_grid([0.25, -0.4], render, render), [0.25, -0.4]);
+        assert_eq!(jitter_on_grid([0.25, -0.4], [1920, 1080], render), [0.0; 2], "vectors at the output's size");
+        assert_eq!(jitter_on_grid([f32::NAN, 0.0], render, render), [0.0; 2]);
+        assert_eq!(jitter_on_grid([3.0, 0.0], render, render), [0.0; 2], "no jitter is that large");
+    }
+
+    #[test]
+    fn the_constants_lie_as_the_shader_reads_them() {
+        assert_eq!(std::mem::offset_of!(Constants, t), 40);
+        assert_eq!(std::mem::offset_of!(Constants, tail), 60);
+        assert_eq!(std::mem::offset_of!(Constants, jitter_b), 64, "a register of its own: no float2 crosses one");
+        assert_eq!(std::mem::offset_of!(Constants, jitter_a), 72);
+        assert_eq!(std::mem::offset_of!(Constants, white), 80);
+    }
+
+    #[test]
+    fn the_white_of_the_interface_is_far_below_one_in_hdr() {
+        let hdr10 = interface_white(DXGI_FORMAT_R10G10B10A2_UNORM, true, 150.0);
+        assert!((0.5..0.6).contains(&hdr10), "{hdr10}");
+        assert_eq!(interface_white(DXGI_FORMAT_R10G10B10A2_UNORM, false, 150.0), 1.0, "ten bits without HDR");
+        assert_eq!(interface_white(DXGI_FORMAT_R8G8B8A8_UNORM, true, 150.0), 1.0);
+        assert_eq!(interface_white(DXGI_FORMAT_R16G16B16A16_FLOAT, false, 160.0), 2.0, "80 nits are 1");
     }
 
     #[test]

@@ -1,17 +1,36 @@
-//! Diagnostics: things switched at given frames, so that one run compares
-//! them on the same scene (`XIAOHU_AT`).
+//! Things switched at given frames, so that one run compares them on the same
+//! scene (`XIAOHU_AT`). In every build: the released one is what is measured.
 //!
 //! `XIAOHU_AT="7100 stabilise=on, 7200 stabilise=strong, 7300 stabilise=off"`:
 //! each step is taken once, at the first present at or after its frame.
+//! `7100-9000/250 brain=1|0` stands for a step every 250 frames from 7100 to
+//! 9000, the values by turns. `picture=record` starts a recording for the test
+//! of the picture inside one run (`crate::refl_record::start_picture`).
 //! What a step can set: `stabilise` (off, notch, temporal, on, strong),
+//! `fg_hold` (`crate::reflex::hold`: 0 off, 1 on, or a target in ms),
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
 //! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
 //! the same), `light` (`crate::gi_fresh`: 0 off, 1 on, 2 for longer),
+//! `even_all`, `even_keep`, `even_follow`, `even_missed` and `fg_auto` (on,
+//! off: `XIAOHU_FG_EVEN_ALL` and so on, and `XIAOHU_FG_AUTO`,
+//! `crate::dlssfg::ask_live`),
+//! `mvfg` (0, 1: `crate::mvfg`'s finer form, `XIAOHU_MVFG_FINE`),
 //! `reflections` (record: the menu's Record Reflections,
-//! `crate::refl_record`) and `record` (on, off: the pass recorder's
-//! continuous recording, `crate::passrec`).
+//! `crate::refl_record`), `record` (on, off: the pass recorder's
+//! continuous recording, `crate::passrec`) and `vis_audit` (on, off: the
+//! count of draws nobody sees, `crate::vis_audit`, if its switch was set).
+//! For `XIAOHU_BRAIN` (`crate::brain`): `brain` and its parts `rest`, `hold`,
+//! `gear` and `detail` (0, 1), `three` (2 or 3 pictures shown to a frame, 0 by
+//! its rule) and `block` (a block's name: that one alone sits out; `none`).
+//! `calm_fast`, `light` and `record`
+//! are there in diagnostics builds only; elsewhere the log says `known=false`.
+//! Work left out of single frames (`crate::rests`): `rest_sky_cube`,
+//! `rest_sky_ambient`, `rest_local_contrast`, `rest_colour_table` (0, 1) and
+//! `surface_cells` (`crate::cache_turns`: 24 to 255, 0 off); `litecache`
+//! (on, off: `crate::lite_cache`).
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 struct Step {
     frame: u64,
@@ -19,14 +38,28 @@ struct Step {
     value: String,
 }
 
+/// Steps one repeated part may stand for.
+const MOST_REPEATED: usize = 10_000;
+
 fn parse(text: &str) -> Vec<Step> {
     let mut steps: Vec<Step> = text
         .split([',', ';'])
         .filter_map(|part| {
-            let (frame, rest) = part.trim().split_once(' ')?;
+            let (when, rest) = part.trim().split_once(' ')?;
             let (what, value) = rest.trim().split_once('=')?;
-            Some(Step { frame: frame.trim().parse().ok()?, what: what.trim().to_owned(), value: value.trim().to_owned() })
+            let step = |frame, value: &str| Step { frame, what: what.trim().to_owned(), value: value.trim().to_owned() };
+            let Some((from, rest)) = when.split_once('-') else {
+                return Some(vec![step(when.parse().ok()?, value)]);
+            };
+            let (to, every) = rest.split_once('/')?;
+            let (from, to, every): (u64, u64, u64) = (from.parse().ok()?, to.parse().ok()?, every.parse().ok()?);
+            if every == 0 {
+                return None;
+            }
+            let frames = (from..=to).step_by(usize::try_from(every).ok()?).take(MOST_REPEATED);
+            Some(frames.zip(value.split('|').cycle()).map(|(frame, value)| step(frame, value)).collect())
         })
+        .flatten()
         .collect();
     // Taken from the end.
     steps.sort_by_key(|s| std::cmp::Reverse(s.frame));
@@ -34,9 +67,14 @@ fn parse(text: &str) -> Vec<Step> {
 }
 
 static STEPS: Mutex<Option<Vec<Step>>> = Mutex::new(None);
+/// No step is left: a present costs one load.
+static DONE: AtomicBool = AtomicBool::new(false);
 
 /// At the title's present of `frame`: the steps due.
 pub(crate) fn presented(frame: u64) {
+    if DONE.load(Relaxed) {
+        return;
+    }
     let mut steps = STEPS.lock().unwrap_or_else(|e| e.into_inner());
     let steps = steps.get_or_insert_with(|| parse(&std::env::var("XIAOHU_AT").unwrap_or_default()));
     while steps.last().is_some_and(|s| s.frame <= frame) {
@@ -44,30 +82,55 @@ pub(crate) fn presented(frame: u64) {
         let known = take(&step.what, &step.value);
         tracing::info!(frame, asked = step.frame, known, "frame plan (XIAOHU_AT): {}={}", step.what, step.value);
     }
+    if steps.is_empty() {
+        DONE.store(true, Relaxed);
+    }
 }
 
 fn take(what: &str, value: &str) -> bool {
     use crate::stabilise::Mode;
     match what {
+        "picture" => {
+            if value != "record" {
+                return false;
+            }
+            let started = crate::refl_record::start_picture();
+            if let Err(why) = &started {
+                tracing::warn!("frame plan: {why}");
+            }
+            started.is_ok()
+        }
         "stabilise" => {
             let modes = [Mode::Off, Mode::Notch, Mode::Temporal, Mode::On, Mode::Strong];
             let Some(mode) = modes.into_iter().find(|m| m.name() == value) else { return false };
             crate::stabilise::ask(mode);
             true
         }
+        "fg_hold" => crate::reflex::hold::ask(value),
         "calm" => {
             let Ok(mode @ 0..=9) = value.parse() else { return false };
             crate::refl_calm::ask_number(mode);
             true
         }
+        #[cfg(feature = "diagnostics")]
         "calm_fast" => {
             let Ok(quick @ 0..=1) = value.parse::<u8>() else { return false };
             crate::refl_calm::ask_quick(quick != 0);
             true
         }
+        #[cfg(feature = "diagnostics")]
         "light" => {
             let Ok(mode @ 0..=2) = value.parse() else { return false };
             crate::gi_fresh::ask(mode);
+            true
+        }
+        "litecache" => {
+            crate::lite_cache::ask(matches!(value, "on" | "1"));
+            true
+        }
+        "mvfg" => {
+            let Ok(fine @ 0..=1) = value.parse::<u8>() else { return false };
+            crate::mvfg::ask_fine(fine != 0);
             true
         }
         "reflections" => {
@@ -77,11 +140,21 @@ fn take(what: &str, value: &str) -> bool {
             }
             started.is_ok()
         }
+        #[cfg(feature = "diagnostics")]
         "record" => {
             crate::passrec::ask(value == "on");
             true
         }
-        _ => false,
+        "even_all" | "even_keep" | "even_missed" | "even_follow" | "fg_auto" => crate::dlssfg::ask_live(what, value),
+        "brain" | "rest" | "hold" | "gear" | "detail" | "three" | "block" => {
+            crate::brain::ask_word(what, value)
+        }
+        "vis_audit" => crate::vis_audit::ask(value == "on"),
+        "surface_cells" => {
+            let Ok(cells) = value.parse() else { return false };
+            crate::cache_turns::ask_surface_cells(cells)
+        }
+        _ => crate::rests::ask_by_word(what, value) || crate::twin_late::ask_live(what, value),
     }
 }
 
@@ -97,5 +170,22 @@ mod tests {
         assert_eq!(next(&mut steps), Some((7200, "stabilise".into(), "strong".into())));
         assert_eq!(next(&mut steps), Some((7300, "record".into(), "off".into())));
         assert_eq!(next(&mut steps), None);
+    }
+
+    #[test]
+    fn a_repeated_step_goes_by_turns() {
+        let steps = |text: &str| -> Vec<(u64, String)> {
+            parse(text).into_iter().rev().map(|s| (s.frame, format!("{}={}", s.what, s.value))).collect()
+        };
+        let got = steps("100-700/250 brain=1|0, 200 picture=record");
+        let want = [(100, "brain=1"), (200, "picture=record"), (350, "brain=0"), (600, "brain=1")];
+        assert_eq!(got, want.map(|(frame, step)| (frame, step.to_owned())));
+        assert_eq!(steps("5-7/1 three=2|3|0").iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["three=2", "three=3", "three=0"]);
+        // One value: said again and again. Nonsense: left out, without an end to nothing.
+        assert_eq!(steps("10-20/10 rest=1").len(), 2);
+        for bad in ["10-20 rest=1", "10-20/0 rest=1", "10-x/5 rest=1", "-20/5 rest=1"] {
+            assert!(steps(bad).is_empty(), "{bad}");
+        }
+        assert_eq!(steps("1-999999999/1 rest=1|0").len(), super::MOST_REPEATED);
     }
 }

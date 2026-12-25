@@ -25,6 +25,35 @@ const NATIVE_SCALE: f32 = 1.0;
 /// Largest 16:9 output covered by this patch (`3840x2160`, Series X default).
 const MAX_OUTPUT: (u32, u32) = (3840, 2160);
 
+/// Whether an output size outside the title's own five
+/// ([`crate::hooks::ultrawide_output`]) also has the title's own upscaler render
+/// the whole of it, instead of two thirds.
+///
+/// The constant is that upscaler's alone (its object's slot 0x48 stores it, slot
+/// 0x50 multiplies the output by it), so it counts only with the upscaler off or
+/// not ready; DLSS, FSR and XeSS render at the size of `xiaohu_hle::dlss`. A
+/// Series S has no room for a scene as large as its output: at 1920x1080 a
+/// render target finds its heap full at the start (title+0x2219650, 0x882000
+/// bytes). [`decide`] and the clamp of the render scale keep it from that; an
+/// output of 1920x1200, 2560x1600 or 3440x1440 went past both.
+/// `XIAOHU_SERIES_S_SCENE_GUARD=0`: the whole of it, as until 3.5.2.
+pub fn whole_scene_at(series_s: bool) -> bool {
+    static GUARD: OnceLock<bool> = OnceLock::new();
+    whole_scene_for(series_s, || {
+        *GUARD.get_or_init(|| {
+            xiaohu_core::switch::asked_either(
+                "XIAOHU_SERIES_S_SCENE_GUARD",
+                "VICTORY_SERIES_S_SCENE_GUARD",
+            )
+            .unwrap_or(true)
+        })
+    })
+}
+
+fn whole_scene_for(series_s: bool, guard: impl FnOnce() -> bool) -> bool {
+    !series_s || !guard()
+}
+
 /// Inputs evaluated at startup before any title thread runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Context {
@@ -199,7 +228,7 @@ pub unsafe fn apply(
 mod tests {
     use super::{
         Context, Decision, MAX_OUTPUT, NATIVE_SCALE, STOCK_SCALE, decide, is_supported_16_9,
-        parse_switch, rewrite_scale,
+        parse_switch, rewrite_scale, whole_scene_for,
     };
 
     fn base_ctx() -> Context {
@@ -211,6 +240,24 @@ mod tests {
             already_ultrawide: false,
             layer_upscaler_active: false,
         }
+    }
+
+    #[test]
+    fn a_series_s_keeps_two_thirds_at_every_output_size() {
+        // As `XIAOHU_NATIVE_SCENE` has it at the title's own sizes.
+        assert!(!whole_scene_for(true, || true));
+        assert!(matches!(
+            decide(Context {
+                series_x: false,
+                ..base_ctx()
+            }),
+            Decision::Skip(_)
+        ));
+        // The switch, and a Series X, which is not asked.
+        assert!(whole_scene_for(true, || false));
+        assert!(whole_scene_for(false, || panic!(
+            "a Series X renders the whole of it"
+        )));
     }
 
     #[test]

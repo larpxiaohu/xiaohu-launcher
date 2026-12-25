@@ -93,6 +93,14 @@ if (-not $missing) {
     exit 0
 }
 
+# Unpacked into a folder like Program Files: said in plain words before anything is fetched.
+$refused = try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FolderRefusedText $args[0] } $dest } catch { '' }
+if ($refused) {
+    # A start script that called this one says it in its own words and goes on.
+    if ($MyInvocation.ScriptName) { throw $refused }
+    Write-Host $refused
+    exit 1
+}
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("victory-vfg-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {

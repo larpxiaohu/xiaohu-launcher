@@ -354,6 +354,11 @@ function Get-FrameGenTimes($Pc, $Map, [string]$Mode) {
     $type = Get-Setting $Map @('VICTORY_MENU_FG_TYPE')
     if ($type -eq 'vfg') { return 0 }
     # Older cards: the launcher leaves frame generation out.
+    # A GTX 16: only what the player chose, never the mode's.
+    if (Test-Gtx16Fsr $Pc.CardName $Map) {
+        $own = Get-Setting $Map @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAMEGEN_X', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAMEGEN', 'VICTORY_FRAME_GENERATION')
+        return $(if ($own -match '^([1-6]x?|on|true|yes)$') { 2 } else { 0 })
+    }
     if ((Test-CardWithoutDlss $Pc.CardName) -and $Pc.Card -ne 'intel' -and -not (Test-AmdFsr4Card $Pc.CardName)) { return 0 }
     $x = if ($Mode -eq '2') { 0 } else { 2 }
     if ($x -and $type -notin 'fsr', 'fsr4' -and $Pc.CardName -match 'RTX\s*50\d\d' -and ($Pc.CardMB -le 0 -or $Pc.CardMB -ge 8704)) { $x = 4 }
@@ -679,13 +684,11 @@ function Ask-Questions([int]$Number) {
 
 # ---- The logs, without private things ---------------------------------------------------------------------------
 
-# Protect-Text changes nothing in a line without a slash, an at sign, a name or one of its own words: such lines go
+# Protect-Text changes nothing in a line without a slash, an at sign, a name or one of its own words ($ctx.Look): such lines go
 # straight through (a log has 20,000 lines and more).
 function New-Cleaner([string]$GameDir) {
     $ctx = New-PrivacyContext @($GameDir) @()
-    $names = @($ctx.Names | ForEach-Object { [regex]::Escape($_) })
-    $re = '[\\/@]|in effect: |settings: |^Layer:|^Tail: |Error: preparing' + $(if ($names.Count) { '|' + ($names -join '|') } else { '' })
-    return @{ Ctx = $ctx; Look = (New-Object regex($re, ([Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled'))) }
+    return @{ Ctx = $ctx; Look = (New-Object regex($ctx.Look, ([Text.RegularExpressions.RegexOptions]'IgnoreCase, Compiled'))) }
 }
 # Two things REPORT shows the player and we need not have: the name of the headphones ("Sam's AirPods"), and the names
 # of the other programs that use the most memory (their sizes stay).

@@ -28,7 +28,7 @@ static SECOND_QUEUE: AtomicU64 = AtomicU64::new(0);
 /// table for. Call before the title runs.
 pub fn install(blake3_hex: &str, base: usize) {
     let raw = xiaohu_core::console_pace::said(&["XIAOHU_WATER_UNSEEN_HZ"], xiaohu_core::console_pace::HZ);
-    if raw.is_none() && !xiaohu_gpu::load_governor::on() {
+    if raw.is_none() && !xiaohu_gpu::load_governor::on() && !xiaohu_gpu::brain::asked_at_start() {
         return;
     }
     let hz = raw.as_deref().and_then(water_rest::parse_hz);
@@ -68,7 +68,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         Ok(()) => {
             tracing::info!(
                 ?hz,
-                "hook: the water's simulation at title+{:#x}: this often a second while none is in the picture (None: as the load governor says)",
+                "hook: the water's simulation at title+{:#x}: this often a second while none is in the picture (None: as the load governor or the brain says)",
                 table.simulate.rva
             );
         }

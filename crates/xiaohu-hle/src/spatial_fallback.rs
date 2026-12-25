@@ -16,7 +16,10 @@
 //! device is looked at again after 5, 15 and 60 s, and once it answers the title
 //! is told what Windows tells it at a change of device, so it opens its sound
 //! anew (`XIAOHU_AUDIO_RETRY`, on; `0` leaves the device at its first failure and
-//! does not look again).
+//! does not look again). While another program holds the default device for itself
+//! alone, every read-only question says it is ready: a look then tries to open it
+//! beside that program, and goes on every 15 s until it is free
+//! (`XIAOHU_AUDIO_HELD`, on).
 //!
 //! The title sets its headphones flag when ANY active output is a headset or
 //! headphones, and then gives a default device of six channels two. Such a
@@ -27,15 +30,18 @@
 //!    naming the failing read-only COM step and `HRESULT` when
 //!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
 //!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
-//!    explicitly notes that failure occurred later during stream activation
-//!    (`hresult = unavailable`) when all read-only probes succeed.
+//!    gives the error of the stream itself (`ActivateSpatialAudioStream`) when all
+//!    read-only probes succeed (`hresult = unavailable` where no stream was asked
+//!    for).
 //! 2. If the device passed `Activate(ISpatialAudioClient)` and reported
 //!    `GetCount() > 0`, retries once on the same device with `*force_stereo = 1`
 //!    (restoring the previous byte on failure).
 //! 3. Otherwise enumerates active render endpoints, ranks working spatial
 //!    physical endpoints (headphones/headsets, speakers, other physical outputs,
 //!    then unknown, then virtual ones) and retries the
-//!    title's initializer on each viable candidate until one succeeds.
+//!    title's initializer on each viable candidate until one succeeds. The title
+//!    gets it inside our own device object, so that its streams are watched as
+//!    those of the default device are (`XIAOHU_AUDIO_STAND_IN_WATCH`, on).
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
@@ -85,6 +91,10 @@ pub unsafe fn install(
 const TITLE_TRIES: Duration = Duration::from_secs(2);
 /// When the default device is looked at again after a fallback.
 const LOOKS: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60)];
+/// How often a default device another program holds is looked at.
+const HELD_LOOK: Duration = Duration::from_secs(15);
+/// `AUDCLNT_E_DEVICE_IN_USE`: another program holds the device for itself alone.
+const DEVICE_IN_USE: u32 = 0x8889_000A;
 /// How long an initialization counts as the answer to our own request.
 const ASK_HOLDS: Duration = Duration::from_secs(5);
 
@@ -100,6 +110,26 @@ fn audio_51() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::asked_either("XIAOHU_AUDIO_51", "VICTORY_AUDIO_51").unwrap_or(true))
 }
 
+/// `XIAOHU_AUDIO_HELD` (default on).
+fn audio_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_AUDIO_HELD", "VICTORY_AUDIO_HELD").unwrap_or(true)
+    })
+}
+
+/// `XIAOHU_AUDIO_STAND_IN_WATCH` (default on).
+fn stand_in_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either(
+            "XIAOHU_AUDIO_STAND_IN_WATCH",
+            "VICTORY_AUDIO_STAND_IN_WATCH",
+        )
+        .unwrap_or(true)
+    })
+}
+
 /// What to do about a failed initialization of the default device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OnFailure {
@@ -107,6 +137,17 @@ enum OnFailure {
     TitleTries { first: bool },
     /// Look for another device now.
     Recover,
+}
+
+/// What a look at the default device came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Look {
+    /// Another program holds it: look again after [`HELD_LOOK`].
+    Held,
+    /// Not worth an interruption now.
+    Leave,
+    /// Have the title open its sound anew.
+    Ask,
 }
 
 /// How the default playback device has done in this session.
@@ -170,6 +211,20 @@ impl DefaultDevice {
             return None;
         }
         LOOKS.get(self.looks).copied()
+    }
+
+    /// One look. A device that is `held` cannot be opened however ready it seems,
+    /// so nothing is interrupted, and the look is not used up: it costs no sound.
+    fn look(&mut self, ready: bool, held: bool, was_ready: bool) -> Look {
+        if held {
+            return Look::Held;
+        }
+        self.looks += 1;
+        if self.worth_asking(ready, was_ready) {
+            Look::Ask
+        } else {
+            Look::Leave
+        }
     }
 
     /// Whether a default device that is `ready` is worth an interruption. One that
@@ -331,6 +386,9 @@ unsafe extern "system" fn hook_spatial_init(
     #[cfg(windows)]
     // SAFETY: `device` is the title's live `IMMDevice*`, or null.
     let flag = unsafe { win_probe::flag_for_default(device, headphones) };
+    #[cfg(windows)]
+    // An older one is no answer to this call.
+    let _ = crate::modules::wasapi::take_stream_error();
     #[cfg(not(windows))]
     let flag = headphones;
     // Fast path (99% of users): run the title's initializer untouched.
@@ -421,6 +479,19 @@ impl SpatialStep {
         }
     }
 
+    /// [`Self::summary`] with the error of the stream the title asked for, which
+    /// says more than that every question before it was answered well.
+    fn summary_with(&self, stream_error: Option<u32>) -> (&'static str, Option<u32>, u32) {
+        match (*self, stream_error) {
+            (Self::PostFormatStage { format_count }, Some(hr)) => (
+                "ISpatialAudioClient::ActivateSpatialAudioStream",
+                Some(hr),
+                format_count,
+            ),
+            _ => self.summary(),
+        }
+    }
+
     fn ready(&self) -> bool {
         matches!(self, Self::PostFormatStage { format_count } if *format_count > 0)
     }
@@ -443,7 +514,7 @@ mod win_probe {
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
+        AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
         MMDeviceEnumerator, eConsole, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -455,9 +526,10 @@ mod win_probe {
     use windows::core::{GUID, Interface};
 
     use super::{
-        CandidateInfo, DefaultDevice, FORCE_STEREO_ADDR, OnFailure, SpatialInitFn, SpatialStep, audio_51,
-        audio_retry, default_headphones_flag, headphones_flag_for_form_factor, rank_fallback_candidates,
-        retry_with_force_stereo,
+        CandidateInfo, DEVICE_IN_USE, DefaultDevice, FORCE_STEREO_ADDR, HELD_LOOK, Look, OnFailure,
+        SpatialInitFn, SpatialStep, audio_51, audio_held, audio_retry, default_headphones_flag,
+        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
+        stand_in_watch,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -494,6 +566,10 @@ mod win_probe {
         bus: Option<String>,
         mix_format: Option<MixFormatInfo>,
         spatial: SpatialStep,
+        /// The error of the stream the title asked this device for.
+        stream_error: Option<u32>,
+        /// Another program holds it for itself alone.
+        held: bool,
     }
 
     struct LastWarning {
@@ -601,7 +677,8 @@ mod win_probe {
 
     struct Fallback {
         id: Option<String>,
-        /// The default device passed every probe and failed all the same.
+        /// The default device passed every probe and failed all the same, and not
+        /// because another program held it.
         default_was_ready: bool,
     }
 
@@ -642,12 +719,14 @@ mod win_probe {
 
     /// Looks at the default device at the times of `LOOKS` and has the title open
     /// its sound anew when it is ready. Ends with the next outcome. Needs COM.
-    fn look_at_default(outcome: u64, callback: usize, used: Option<&str>, was_ready: bool) {
+    fn look_at_default(outcome: u64, callback: usize, used: Option<&str>, mut was_ready: bool) {
         let start = Instant::now();
+        // Set once the device was found held: the times of `LOOKS` are over then.
+        let mut later: Option<Duration> = None;
         loop {
             // Its own statement: the lock must not stay over the wait.
             let next = default_device().next_look(outcome);
-            let Some(at) = next else {
+            let Some(at) = next.map(|at| later.unwrap_or(at)) else {
                 return;
             };
             let left = at.saturating_sub(start.elapsed());
@@ -661,8 +740,16 @@ mod win_probe {
                 CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .and_then(|e| e.GetDefaultAudioEndpoint(eRender, eConsole))
                     .ok()
-                    .map(|device| probe_device(&device))
+                    .map(|device| {
+                        let probe = probe_device(&device);
+                        let held = audio_held()
+                            && probe.spatial.ready()
+                            && probe.id.as_deref() != used
+                            && held_by_another(&device);
+                        (probe, held)
+                    })
             };
+            let (probe, held) = probe.map_or((None, false), |(probe, held)| (Some(probe), held));
             if let Some(probe) = &probe
                 && probe.id.is_some()
                 && probe.id.as_deref() == used
@@ -671,16 +758,29 @@ mod win_probe {
                 return;
             }
             let ready = probe.as_ref().is_some_and(|p| p.spatial.ready());
-            {
+            let look = {
                 let mut state = default_device();
                 if state.outcome != outcome {
                     return;
                 }
-                state.looks += 1;
-                if !state.worth_asking(ready, was_ready) {
-                    continue;
+                let look = state.look(ready, held, was_ready);
+                if look == Look::Ask {
+                    state.asked = Some(Instant::now());
                 }
-                state.asked = Some(Instant::now());
+                look
+            };
+            if look == Look::Held && later.is_none() {
+                say_held(probe.as_ref().and_then(|p| p.friendly_name.as_deref()));
+            }
+            if look == Look::Held || later.is_some() {
+                later = Some(start.elapsed() + HELD_LOOK);
+            }
+            if look == Look::Held {
+                // It failed for that, not for a fault of its own.
+                was_ready = false;
+            }
+            if look != Look::Ask {
+                continue;
             }
             let (name, id) = probe.map(|p| (p.friendly_name, p.id)).unwrap_or_default();
             if crate::modules::wasapi::tell_default_changed(callback, id.as_deref().unwrap_or_default()) {
@@ -700,7 +800,7 @@ mod win_probe {
         let Some(attempts) = DEFAULT_WARNINGS.count(probe, Instant::now()) else {
             return;
         };
-        let (failing_step, hr, fmt_count) = probe.spatial.summary();
+        let (failing_step, hr, fmt_count) = probe.spatial.summary_with(probe.stream_error);
         let mix_desc = match probe.mix_format {
             Some(m) => format!(
                 "{}ch {}Hz {}bit tag=0x{:04x}",
@@ -723,6 +823,39 @@ mod win_probe {
             attempts_since_report = attempts,
             "audio: spatial init failed on default endpoint"
         );
+        if probe.held || hr == Some(DEVICE_IN_USE) {
+            say_held(probe.friendly_name.as_deref());
+        }
+    }
+
+    fn say_held(endpoint: Option<&str>) {
+        tracing::warn!(
+            endpoint = endpoint.unwrap_or("<unknown>"),
+            "audio: another program holds the default playback device for itself alone (exclusive mode); close it, or switch exclusive use off for this device in Windows, and the game's sound can go there"
+        );
+    }
+
+    /// Whether another program holds the device for itself alone: only an attempt
+    /// to open it tells. Nothing is played, and it is closed again at once.
+    ///
+    /// # Safety
+    /// `device` must be a valid COM `IMMDevice` interface pointer.
+    unsafe fn held_by_another(device: &IMMDevice) -> bool {
+        // SAFETY: a client of our own; the format is freed after its last use.
+        unsafe {
+            let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) else {
+                return false;
+            };
+            let Ok(format) = client.GetMixFormat() else {
+                return false;
+            };
+            if format.is_null() {
+                return false;
+            }
+            let opened = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 0, 0, format, None);
+            CoTaskMemFree(Some(format as *const c_void));
+            opened.is_err_and(|err| err.code() == AUDCLNT_E_DEVICE_IN_USE)
+        }
     }
 
     #[derive(Default)]
@@ -854,7 +987,67 @@ mod win_probe {
             bus: props.bus,
             mix_format,
             spatial,
+            stream_error: None,
+            held: false,
         }
+    }
+
+    /// A default device that did not come back at once.
+    struct FailedDefault {
+        id: Option<String>,
+        /// [`Fallback::default_was_ready`].
+        was_ready: bool,
+    }
+
+    /// Says why the default device failed and tries it once more in stereo, unless
+    /// another program holds it: then no stream of ours can open it, and the title
+    /// would be left in stereo if the other let go just then.
+    ///
+    /// # Safety
+    /// `device` is a live `IMMDevice*`, the rest what the title gave its
+    /// initializer; `force_stereo_ptr` as for [`retry_with_force_stereo`].
+    unsafe fn recover_default(
+        orig: SpatialInitFn,
+        this: *mut c_void,
+        device: *mut c_void,
+        headphones: u32,
+        device_changed: u32,
+        config: *const c_void,
+        force_stereo_ptr: *mut u8,
+    ) -> Result<u32, FailedDefault> {
+        // SAFETY: `device` is a live `IMMDevice*` owned by the caller;
+        // `ManuallyDrop` guarantees we never call `Release` on it.
+        let borrowed: ManuallyDrop<IMMDevice> =
+            ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
+        // SAFETY: a valid interface, as above.
+        let mut probe = unsafe { probe_device(&borrowed) };
+        probe.stream_error = crate::modules::wasapi::take_stream_error();
+        // The error of a spatial stream need not say so, an ordinary one's does.
+        // SAFETY: a valid interface, as above.
+        probe.held = audio_held()
+            && probe.spatial.ready()
+            && (probe.stream_error == Some(DEVICE_IN_USE) || unsafe { held_by_another(&borrowed) });
+        warn_default_failure(&probe);
+
+        if probe.spatial.ready() && !probe.held {
+            // SAFETY: the title's own arguments, and its flag byte or null.
+            let ret = unsafe {
+                retry_with_force_stereo(force_stereo_ptr, || {
+                    orig(this, device, headphones, device_changed, config)
+                })
+            };
+            if ret & 0xFF != 0 {
+                tracing::info!(
+                    endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+                    "audio: recovered spatial audio on default endpoint with force_stereo=1"
+                );
+                return Ok(ret);
+            }
+        }
+        Err(FailedDefault {
+            was_ready: probe.spatial.ready() && !probe.held,
+            id: probe.id,
+        })
     }
 
     /// Diagnoses the failed default endpoint and attempts recovery via
@@ -876,31 +1069,31 @@ mod win_probe {
 
         // (a) Probe the failed device without altering the title's COM refcount.
         if !device.is_null() {
-            // SAFETY: `device` is a live `IMMDevice*` owned by the caller;
-            // `ManuallyDrop` guarantees we never call `Release` on it.
-            let borrowed: ManuallyDrop<IMMDevice> =
-                ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
-            let probe = unsafe { probe_device(&borrowed) };
-            warn_default_failure(&probe);
-
             // (b) Same-device stereo retry if ISpatialAudioClient itself works.
-            if probe.spatial.ready() {
-                let ret = unsafe {
-                    retry_with_force_stereo(force_stereo_ptr, || {
-                        orig(this, device, headphones, device_changed, config)
-                    })
-                };
-                if ret & 0xFF != 0 {
-                    tracing::info!(
-                        endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                        "audio: recovered spatial audio on default endpoint with force_stereo=1"
-                    );
-                    return Recovered { ret, fallback: None };
+            // SAFETY: the title's live arguments, by this function's contract.
+            let tried = unsafe {
+                recover_default(
+                    orig,
+                    this,
+                    device,
+                    headphones,
+                    device_changed,
+                    config,
+                    force_stereo_ptr,
+                )
+            };
+            match tried {
+                Ok(ret) => {
+                    return Recovered {
+                        ret,
+                        fallback: None,
+                    };
+                }
+                Err(failed) => {
+                    default_was_ready = failed.was_ready;
+                    failed_id = failed.id;
                 }
             }
-
-            default_was_ready = probe.spatial.ready();
-            failed_id = probe.id;
         } else {
             tracing::warn!("audio: spatial init failed with null IMMDevice");
         }
@@ -954,9 +1147,17 @@ mod win_probe {
             };
             let fallback_headphones =
                 headphones_flag_for_form_factor(info.form_factor, headphones);
-            let raw = dev.as_raw();
-            // SAFETY: `dev` stays alive for the duration of `orig`; if the
-            // title retains it, COM AddRef owns its reference.
+            // SAFETY: `dev` stays alive for the duration of `orig`, and so does
+            // this; if the title retains it, COM AddRef owns its reference.
+            let given = unsafe {
+                crate::modules::wasapi::StandInDevice::new(
+                    dev.as_raw(),
+                    info.friendly_name.as_deref(),
+                    stand_in_watch(),
+                )
+            };
+            let raw = given.as_raw();
+            // SAFETY: a live `IMMDevice*`, as above.
             let ret = unsafe { orig(this, raw, fallback_headphones, device_changed, config) };
             if ret & 0xFF != 0 {
                 tracing::info!(
@@ -1005,6 +1206,8 @@ mod win_probe {
                 bus: None,
                 mix_format: None,
                 spatial: SpatialStep::PostFormatStage { format_count: 1 },
+                stream_error: None,
+                held: false,
             };
             assert_eq!(warnings.count(&probe, start), Some(1));
             let before = start + Duration::from_secs(29);
@@ -1033,6 +1236,191 @@ mod win_probe {
             assert_eq!(warnings.count(&probe, later), None);
             assert_eq!(warnings.finish_init(0x101), 0x101);
             assert_eq!(warnings.count(&probe, later), Some(1));
+        }
+
+        /// A default device whose every read-only question is answered well, but
+        /// whose spatial stream was refused with an error that says nothing.
+        /// Held by another program (only an ordinary stream tells): no try in
+        /// stereo, and it is worth asking for once it is free. Not held: as ever.
+        #[test]
+        fn a_held_default_device_is_known_when_its_stream_is_refused() {
+            use std::sync::atomic::{AtomicBool, AtomicU32};
+            use windows::Win32::Media::Audio::WAVEFORMATEX;
+            use windows::Win32::System::Com::CoTaskMemAlloc;
+
+            const S_OK: i32 = 0;
+            const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+            static HELD: AtomicBool = AtomicBool::new(true);
+            static TRIES: AtomicU32 = AtomicU32::new(0);
+
+            #[repr(C)]
+            struct Table([*const c_void; 9]);
+            // SAFETY: functions only, never written to.
+            unsafe impl Sync for Table {}
+            #[repr(C)]
+            struct Object(&'static Table);
+
+            static FORMAT: WAVEFORMATEX = WAVEFORMATEX {
+                wFormatTag: 3,
+                nChannels: 6,
+                nSamplesPerSec: 48_000,
+                nAvgBytesPerSec: 1_152_000,
+                nBlockAlign: 24,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+
+            extern "system" fn refs(_: *mut c_void) -> u32 {
+                1
+            }
+            extern "system" fn ok(_: *mut c_void) -> i32 {
+                S_OK
+            }
+            extern "system" fn fail(_: *mut c_void) -> i32 {
+                E_FAIL
+            }
+            extern "system" fn count(_: *mut c_void, count: *mut u32) -> i32 {
+                // SAFETY: the caller's local.
+                unsafe { count.write(1) };
+                S_OK
+            }
+            extern "system" fn format(
+                _: *mut c_void,
+                _: u32,
+                out: *mut *const WAVEFORMATEX,
+            ) -> i32 {
+                // SAFETY: the caller's local.
+                unsafe { out.write(&raw const FORMAT) };
+                S_OK
+            }
+            extern "system" fn formats(_: *mut c_void, out: *mut *const c_void) -> i32 {
+                static TABLE: Table = Table([
+                    fail as *const c_void,
+                    refs as *const c_void,
+                    refs as *const c_void,
+                    count as *const c_void,
+                    format as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                ]);
+                static FORMATS: Object = Object(&TABLE);
+                // SAFETY: the caller's local.
+                unsafe { out.write((&raw const FORMATS).cast()) };
+                S_OK
+            }
+            extern "system" fn mix_format(_: *mut c_void, out: *mut *mut WAVEFORMATEX) -> i32 {
+                // SAFETY: the caller frees it with `CoTaskMemFree`, as Windows says.
+                unsafe {
+                    let own = CoTaskMemAlloc(size_of::<WAVEFORMATEX>()).cast::<WAVEFORMATEX>();
+                    if own.is_null() {
+                        return E_FAIL;
+                    }
+                    own.write_unaligned(FORMAT);
+                    out.write(own);
+                }
+                S_OK
+            }
+            extern "system" fn initialize(_: *mut c_void) -> i32 {
+                if HELD.load(Ordering::Relaxed) {
+                    DEVICE_IN_USE as i32
+                } else {
+                    S_OK
+                }
+            }
+            extern "system" fn activate(
+                _: *mut c_void,
+                iid: *const GUID,
+                _: u32,
+                _: *const c_void,
+                out: *mut *const c_void,
+            ) -> i32 {
+                static SPATIAL_TABLE: Table = Table([
+                    fail as *const c_void,
+                    refs as *const c_void,
+                    refs as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    formats as *const c_void,
+                    fail as *const c_void,
+                    ok as *const c_void,
+                ]);
+                static SPATIAL: Object = Object(&SPATIAL_TABLE);
+                static CLIENT_TABLE: Table = Table([
+                    fail as *const c_void,
+                    refs as *const c_void,
+                    refs as *const c_void,
+                    initialize as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    fail as *const c_void,
+                    mix_format as *const c_void,
+                ]);
+                static CLIENT: Object = Object(&CLIENT_TABLE);
+                // SAFETY: the caller's locals.
+                unsafe {
+                    let object = if *iid == ISpatialAudioClient::IID {
+                        &raw const SPATIAL
+                    } else if *iid == IAudioClient::IID {
+                        &raw const CLIENT
+                    } else {
+                        return E_FAIL;
+                    };
+                    out.write(object.cast());
+                }
+                S_OK
+            }
+            static DEVICE_TABLE: Table = Table([
+                fail as *const c_void,
+                refs as *const c_void,
+                refs as *const c_void,
+                activate as *const c_void,
+                fail as *const c_void,
+                fail as *const c_void,
+                fail as *const c_void,
+                fail as *const c_void,
+                fail as *const c_void,
+            ]);
+            static DEVICE: Object = Object(&DEVICE_TABLE);
+            unsafe extern "system" fn title_init(
+                _: *mut c_void,
+                _: *mut c_void,
+                _: u32,
+                _: u32,
+                _: *const c_void,
+            ) -> u32 {
+                TRIES.fetch_add(1, Ordering::Relaxed);
+                0
+            }
+
+            for held in [true, false] {
+                HELD.store(held, Ordering::Relaxed);
+                TRIES.store(0, Ordering::Relaxed);
+                let mut force_stereo = 0u8;
+                // SAFETY: an object with the functions of an `IMMDevice`, an
+                // initializer that reads nothing, and a local for its flag.
+                let tried = unsafe {
+                    recover_default(
+                        title_init,
+                        std::ptr::null_mut(),
+                        (&raw const DEVICE).cast_mut().cast(),
+                        0,
+                        0,
+                        std::ptr::null(),
+                        &mut force_stereo,
+                    )
+                };
+                let Err(failed) = tried else {
+                    panic!("the title's initializer never succeeds here");
+                };
+                assert_eq!(failed.was_ready, !held);
+                assert_eq!(TRIES.load(Ordering::Relaxed), u32::from(!held), "held: {held}");
+                // Never worked before: only a held one is asked for when it is free.
+                assert_eq!(DefaultDevice::new().worth_asking(true, failed.was_ready), held);
+            }
         }
 
         #[test]
@@ -1150,6 +1538,56 @@ mod tests {
         d.works();
         assert!(d.worth_asking(true, true));
         assert!(!d.worth_asking(false, true));
+    }
+
+    /// Another program holds the default device: however long, the sound that
+    /// plays is not interrupted, and the device is used once it is free.
+    #[test]
+    fn a_held_default_device_costs_no_interruption_and_is_taken_when_free() {
+        let t0 = Instant::now();
+        for worked in [false, true] {
+            let mut d = DefaultDevice {
+                worked,
+                ..DefaultDevice::new()
+            };
+            let outcome = d.fell_back();
+            for _ in 0..200 {
+                assert_eq!(d.look(true, true, false), Look::Held);
+            }
+            assert_eq!(d.next_look(outcome), Some(LOOKS[0]), "no look is used up");
+            assert_eq!(d.look(true, false, false), Look::Ask);
+            assert_eq!(d.looks, 1);
+            // One that only seems free cannot cut the sound for ever.
+            for _ in 1..LOOKS.len() {
+                d.asked = Some(t0);
+                assert_eq!(d.failed(t0), OnFailure::Recover);
+                d.fell_back();
+                assert_eq!(d.look(true, false, false), Look::Ask);
+            }
+            d.asked = Some(t0);
+            d.failed(t0);
+            let last = d.fell_back();
+            assert_eq!(d.next_look(last), None);
+        }
+        let mut d = DefaultDevice::new();
+        assert_eq!(
+            d.look(true, false, true),
+            Look::Leave,
+            "as ready as when it failed"
+        );
+        assert_eq!(d.look(false, false, false), Look::Leave);
+    }
+
+    #[test]
+    fn the_log_names_the_error_of_the_stream_itself() {
+        let ready = SpatialStep::PostFormatStage { format_count: 4 };
+        let (step, hr, count) = ready.summary_with(Some(DEVICE_IN_USE));
+        assert!(step.ends_with("ActivateSpatialAudioStream"));
+        assert_eq!((hr, count), (Some(DEVICE_IN_USE), 4));
+        assert_eq!(ready.summary_with(None), ready.summary());
+        // A question that failed before the stream comes first.
+        let early = SpatialStep::ActivateFailed(1);
+        assert_eq!(early.summary_with(Some(DEVICE_IN_USE)), early.summary());
     }
 
     #[test]

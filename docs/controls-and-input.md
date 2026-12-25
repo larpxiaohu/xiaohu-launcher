@@ -9,6 +9,7 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 ### Capturing & Releasing the Mouse
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `XIAOHU_CONTROLS=mnk`).
 - **Release mouse:** Press **`F1`** or **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **For another program's overlay (ReShade, Steam, Discord and the like):** press **`F6`** first, then open the overlay. The mouse then no longer turns the camera and its pointer is free. **`F6`** again, or a left click into the picture, gives it back to the game.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -46,6 +47,8 @@ Stock `xiaohu` only supported keyboard-as-gamepad buttons with no mouse input. O
 - **Modern PC**: the built-in layout above (the ini names follow Xbox buttons: `sprint` is A, `jump` is X, `crouch` is L3). Pick it in `F1` → Controls (saved as `profile = modern`, kept from then on) or set `XIAOHU_MNK_PRESET=modern`.
 - **Classic PC**: maps traditional PC action-game keys onto the title's Default pad scheme so the in-game *effects* match: `Shift` runs (L3, not A), `Space` jumps (A, not X), `Ctrl` crouches (B, not L3), `F`/`E` interact or enter (Y), `Q` takes cover (RB), `Tab` is the loadout (LB), `C` looks behind (R3), `Caps Lock` is Focus, `Mouse3`/`B` melee (X), `V`/`M` the map (View), `T` the phone, and — in a vehicle — `G` horn (L3), `Q` radio / vehicle menu (D-pad Left), `H` headlights (B), `Space` handbrake (A); in an aircraft's pilot seat the flight keys (below); `Mouse4` / `Mouse5` held for the puzzle drag (below). A `profile = classic` file written before those keys existed stays Classic PC and takes them at the next start.
 - **Custom**: any binding or behaviour edit you make in `F1` → Controls is saved as **Custom** and never overwritten silently. Switching away from Custom backs up your custom file to `controls.custom.bak.ini` in the same settings folder, and switching back to Custom restores it.
+
+**AZERTY, QWERTZ and the like.** The letters in the tables here are those of a US keyboard. On a layout that has them in another order, a preset's keys lie at the same places: `Z` `Q` `S` `D` walk, `A` takes cover and `W` aims on AZERTY, and `Y` aims on QWERTZ. `F1` → Controls and the button prompts show the letters your keyboard prints. The controls file of such a preset says so with the line `letters = place`; the first key you bind yourself writes the letters out as your keyboard prints them and takes the line away. Files saved before this are read as they are written: to get the new places, choose the preset again in `F1` → Controls. `XIAOHU_KEY_PLACES=0` turns it off.
 
 ### Suggested layout
 
@@ -132,6 +135,12 @@ The launcher's **Controller** tab and **F1 > Controller** have the same rows and
 - **Buttons**: another button, a key, a menu action or nothing for every button and paddle. In the F1 menu they are under **Controller Bindings**, which also has the `Create +` combinations of PlayStation controllers and finds a button when you press it. The paddles, Share and Guide of an **Xbox controller** cannot be set here: Windows does not pass them on to games. Give the paddles and Share a job in the **Xbox Accessories** app instead.
 
 With every row at its default the game gets the controller exactly as it is.
+
+**The launcher with a controller.** While the launcher's window is in front, a controller Windows knows as an Xbox one works in it: D-pad or left stick moves, **A** chooses, **B** goes back, **LB** / **RB** turn the pages, the right stick scrolls. Windows' own question boxes and folder windows need a mouse or keyboard. A DualSense works there only through Steam or DS4Windows. `XIAOHU_LAUNCHER_PAD=0` (as a Windows variable) turns it off.
+
+**Two controllers.** Only the one you play with vibrates; one left untouched for a few seconds meanwhile stays still (`XIAOHU_RUMBLE_IDLE_PAD=1`: both). A DualSense is not read while an Xbox controller is connected, since it may be the same one, passed on by Steam or DS4Windows. If you really have both, set **PlayStation controller** to direct.
+
+**While another window is in front** the controller goes on playing, for those who play on a television. `XIAOHU_PAD_FOCUS_ONLY=1` stops that.
 
 ---
 

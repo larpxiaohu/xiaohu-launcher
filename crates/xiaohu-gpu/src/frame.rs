@@ -501,6 +501,12 @@ pub(crate) fn wait_for_cap_target(target: Instant) -> Instant {
     }
 }
 
+/// Waits until `target` on the calling thread's own timer of high resolution,
+/// whatever `XIAOHU_FRAME_WAITABLE_TIMER` says; only the last 0.6 ms are spun.
+pub(crate) fn wait_finely(target: Instant) -> Instant {
+    timer::wait_until_deadline(target, Duration::from_millis(1)).wake
+}
+
 /// Runtime F1-menu override for frame pacing:
 /// - `0`: not overridden by menu (env overrides / title interval apply)
 /// - `1`: uncapped (`Duration::ZERO`, removes frame-rate cap live)

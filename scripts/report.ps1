@@ -1,6 +1,7 @@
 # Xiaohu v3 run report: REPORT.cmd, Xiaohu-Launcher.cmd and PLAY_FRAMEGEN.cmd report show this report, save victory-report.txt and copy it to the clipboard.
-# Both launchers enable VICTORY_REPORT_DETAILS=1 unless explicitly set. Up to 30 extra lines for an unfinished
+# Both launchers enable VICTORY_REPORT_DETAILS=1 unless explicitly set. Up to about 30 extra lines for an unfinished
 # start or a failed run: startup progress, current SDK files, Application crash records and the final log lines.
+# They are never cut: where a report is too long, lines above them go (Limit-ReportLines).
 #
 # Set XIAOHU_REPORT_DIAGNOSTICS=1 before running this report to include switch overrides,
 # startup topology (XIAOHU_DIAG_TOPOLOGY=1 during play) and hitch timing (XIAOHU_HITCH_EXPLAIN=1 during play).
@@ -11,7 +12,8 @@
 # stopped responding (Display 4101) and unclean restarts (Kernel-Power 41, EventLog 6008) from the run's start
 # to 30 minutes after its end, or to the first line of the next run's log if that came sooner.
 #
-# Privacy: no user name, no computer name, no e-mail address, no full path (the profile folder shows as
+# Privacy: no user name, no computer name, no e-mail address, no serial number or network name, no name of a sound
+# device or of the other programs that run (but known overlays), no full path (the profile folder shows as
 # %USERPROFILE%, the game's folder as its drive and <game folder>, any other path as its drive and <path>), and
 # nothing from the game's own files. Every line goes through Protect-Text last. -SelfTest checks that.
 #
@@ -30,8 +32,12 @@ param(
     [switch]$NoSave,
     [switch]$SelfTest,
     # With -SelfTest: optional injected temporary root for all self-test writes (defaults to [IO.Path]::GetTempPath()).
-    [string]$SelfTestTempRoot = ''
+    [string]$SelfTestTempRoot = '',
+    # The report in UTF-8, for a reader that reads it so (the launcher's window). Without it a pipe gets the console's
+    # code page, as every program expects that does not ask.
+    [switch]$Utf8
 )
+if ($Utf8) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { } }
 $ErrorActionPreference = 'Continue'
 $repo = Split-Path $PSScriptRoot -Parent
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -70,17 +76,41 @@ function New-PrivacyContext([string[]]$GameDirs, [string[]]$Extra = @()) {
     }
     catch { }
     try { if ($env:USERPROFILE) { & $add (Split-Path $env:USERPROFILE -Leaf) } } catch { }
-    # The account's full name (a real name), whole and each word of 4 letters or more.
+    # The account's full name (a real name), whole and each word of 3 letters or more.
     try {
         $u = "$env:USERNAME" -replace "'", "''"
         $acct = Get-CimInstance Win32_UserAccount -Filter "Name='$u' AND LocalAccount=True" -OperationTimeoutSec 3 -ErrorAction Stop | Select-Object -First 1
         if ($acct -and "$($acct.FullName)".Trim()) {
             & $add $acct.FullName
-            foreach ($w in ("$($acct.FullName)" -split '\s+')) { if ($w.Length -ge 4) { & $add $w } }
+            foreach ($w in ("$($acct.FullName)" -split '\s+')) { if ($w.Length -ge 3) { & $add $w } }
         }
     }
     catch { }
+    # The name the last sign-in was shown with, and an online account's part before the @.
+    try {
+        $lo = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\LogonUI' -ErrorAction Stop
+        foreach ($n in @($lo.LastLoggedOnDisplayName, (("$($lo.LastLoggedOnUser)" -split '\\')[-1] -split '@')[0])) {
+            & $add $n
+            foreach ($w in ("$n" -split '\s+')) { if ($w.Length -ge 3) { & $add $w } }
+        }
+    } catch { }
+    try { & $add ([Net.Dns]::GetHostName()) } catch { }
     foreach ($n in $Extra) { & $add $n }
+    # As a name with a space, or a long one, can stand elsewhere: Jane%20Doe, JANEDO~1.
+    foreach ($n in @($names)) {
+        if ($n -match ' ') { & $add ($n -replace ' ', '%20') }
+        $short = $n -replace '[^A-Za-z0-9]', ''
+        if ($short.Length -ge 6 -and ($n.Length -gt 8 -or $n -match ' ')) { foreach ($i in 1..4) { & $add "$($short.Substring(0, 6))~$i" } }
+    }
+    # Words our own lines are full of, some of which are names too ("Max", "Mark"): taken out only as a name is
+    # written, with a capital, for the report has to stay readable.
+    $words = 'admin administrator all alt amd an and any app are as at auto base be bill bin bit box buffer build by cache call can card chance chase child cl cold compute copy cpu dan data date day debug default desktop dev device dir disk display do dx end err error fast file fps frame free from game gamer gb gen gpu grant guest guard hash heap home host id in info input intel is it kb key la lane laptop last lee light line list load local lock log long low main make mark mask max may mb me mean media memory menu min mode ms my name new no none not nvidia of off old on one or out own owner page pass pat path pc pipeline play player pool power present public queue radeon ram ray read ready render rest rich rob root run save scale set shader short size slow start steam step stream system table temp test texture the thread tick time title to total trace true uma unit up update upload use user users value version view wait warm warn wave wide will win window windows with work worker world write xbox xiaohu victory yes' -split ' '
+    # People are called by some of them: with a capital these go also where Windows has the name without one.
+    foreach ($n in @($names)) {
+        if ($n -in 'bill', 'bin', 'chance', 'chase', 'dan', 'grant', 'lee', 'mark', 'max', 'may', 'pat', 'ram', 'ray', 'rich', 'rob', 'uma', 'will') {
+            & $add ($n.Substring(0, 1).ToUpperInvariant() + $n.Substring(1).ToLowerInvariant())
+        }
+    }
     # Folders, the longest first (a folder inside another is replaced before it).
     $folders = New-Object System.Collections.Generic.List[object]
     $addDir = { param($p, $as) $p = "$p".Trim().Trim('"').TrimEnd('\'); if ($p.Length -ge 3) { $folders.Add([pscustomobject]@{ Path = $p; As = $as }) } }
@@ -96,21 +126,63 @@ function New-PrivacyContext([string[]]$GameDirs, [string[]]$Extra = @()) {
     & $addDir $env:TEMP '%TEMP%'
     & $addDir $env:USERPROFILE '%USERPROFILE%'
     $sorted = @($folders | Sort-Object { $_.Path.Length } -Descending)
-    return @{ Names = @($names | Sort-Object Length -Descending); Folders = $sorted }
+    $byLength = @($names | Sort-Object Length -Descending)
+    # What the line of a log must hold for Protect-Text to change anything in it (scripts\tester.ps1).
+    $look = '[\\/@\x1b]|in effect: |settings: |^Layer:|^Tail: |Error: preparing|endpoint|wasapi|audio: |host pads: |\{0\.0\.|dev_|largest now: |event 2004: |serial|ssid|gamertag|xuid|account|hostname|(?:user|computer|machine|network|host)[ _]?name|e-?mail|mac[ _]address|(?:[0-9a-f]{2}[:-]){5}|(?:desktop|laptop|win)-'
+    foreach ($n in $byLength) { $look += '|' + ([regex]::Escape($n) -replace '[^\x00-\x7F]+', '[^\x00-\x7F?]+') }
+    return @{ Names = $byLength; Folders = $sorted; Words = $words; Look = $look }
 }
 
 # One line with the private parts taken out (see the top). Never throws: a line it cannot clean is dropped.
+# (scripts\tester.ps1 takes this function and New-PrivacyContext out of this file: they use nothing else of it.)
 function Protect-Text([string]$Text, $Ctx) {
     try {
         $t = "$Text"
         if ($t -match 'in effect: (?:unknown_settings|switches|changed):|settings: .* line \d+: unknown key ') {
             return '<see settings summary>'
         }
+        # (A colour code's last letter would stand before a name as if it were of the same word.)
+        if ($t.IndexOf([char]27) -ge 0) { $t = $t -replace '\x1b\[[0-9;]*[^0-9;]?', '' }
+        # What tells one device from another of its kind, the names of sound devices ("Sam's AirPods") and of the
+        # programs that use the most memory (their sizes stay).
+        $t = [regex]::Replace($t, '(?i)((?:pid[_&]|subsys_)[^\s\\/#"'',]*(?:[\\/]+|#))(?![<{])[^\s\\/#"'',]+', '$1<device>')
+        $t = [regex]::Replace($t, '(?i)(dev_)[0-9a-f]{12}(?![0-9a-f])', '$1<device>')
+        $t = [regex]::Replace($t, '\{0\.0\.[^{}]*\}\.\{[^{}]*\}', '<device>')
+        # (The fields our sound code tells a device's name under, in quotes or not: wasapi.rs, spatial_fallback.rs.)
+        if ($t -match '(?i)endpoint|wasapi|audio: ') {
+            $t = [regex]::Replace($t, '(?i)(?<=\s(?:name|endpoint)=)(?=\S)(?!<|"<unknown>")(?:"(?:[^"\\]|\\.)*(?:"|$))?.*?(?=\s[A-Za-z_]\w{2,}=|$)', '<sound device>')
+        }
+        # A pad's name stays where it says no more than the kind of pad ("Sam's pad" does).
+        $t = [regex]::Replace($t, '(?i)(host pads: (?:dis)?connected: )(?=\S)(?!<)(.+?)(?=\s[A-Za-z_]\w{2,}=|$)', { param($m)
+                $own = @($m.Groups[2].Value -split '[^\p{L}\p{N}]+' | Where-Object { $_ -notmatch '^(?:[A-Za-z]?|\d+|8bitdo|adaptive|bluetooth|controller|deck|dualsense|dualshock|edge|elite|f[37]10|for|gamepad|hid|joystick|logitech|microsoft|nintendo|one|playstation|pro|ps[345]|series|sony|steam|switch|usb|virtual|windows|wireless|xbox|xinput)$' })
+                if ($own.Count) { $m.Groups[1].Value + '<pad>' } else { $m.Value }
+            })
+        if ($t -match 'largest now: |event 2004: ') {
+            $size = { param($p) if ($p -match '^(?:victory|xiaohu) ') { $p } elseif ($p -match ' (\d[\d.,]* [KMGT]B(?: \(at [\d:]+\))?)$') { "another program $($Matches[1])" } else { 'another program' } }
+            $t = [regex]::Replace($t, '(largest now: |event 2004: )([^;]*)', { param($m) $m.Groups[1].Value + (@($m.Groups[2].Value -split ', ' | ForEach-Object { & $size $_ }) -join ', ') })
+        }
+        # Fields about the player or one device of theirs. (A short number is a counter of ours.)
+        $field = '(?i)(?<![\w-])((?:[a-z0-9-]*_)?(?:serial|serialnumber|serial_number|ssid|bssid|gamertag|xuid|username|user_name|account|account_name|accountname|hostname|computername|computer_name|machine_name|email|e-mail|mac_address)' +
+            '|serial number|mac address|(?:user|account|computer|machine|network|host) name)(["'']*\s*[=:]\s*)(?:"([^"]*)"|''([^'']*)''|([^,;"]*?)(?=\s[A-Za-z_]\w{2,}=|[,;"]|$))'
+        $t = [regex]::Replace($t, $field, { param($m)
+                $v = ($m.Groups[3].Value + $m.Groups[4].Value + $m.Groups[5].Value).Trim()
+                if ($v -match '^(?:\d{0,5}|true|false|none|yes|no|on|off|unknown|<.*)$') { return $m.Value }
+                $m.Groups[1].Value + $m.Groups[2].Value + '<left out>'
+            })
+        # A slash that is left once the paths are out may be of a path that begins with any folder's name. What is not:
+        # masked paths, " / " between two things, and numbers, units, switches and words of our own beside each other
+        # (12/40, draws/frame, done/count, speakers/headphones). The lines of errors have to stay readable.
+        $slashLeft = {
+            param($s)
+            $s = $s -replace '(?i)(?<![\w.)\]])[\\/]+(?:Users|home)[\\/]+<user>(?:[\\/]+<path>)?', '' -replace '[\\/]+<(?:path|game folder)>', '' -replace '(?<=^|\s)/(?=\s|$)', ''
+            $w = '(?:0x[0-9a-f]+|[?\d][\d.,]*[a-z%]{0,3}|(?:xiaohu|victory)_\w+(?:=\w+)?|[kmgt]?i?b|a|alpha|and|all|arrays|auto|barrier|bytes|calls?|card|clamp|clear|commit|compute|copies|count|cpu|crash|d3d|default|defaults|depth|disable|disabled|dlaa|dlss|done|draws?|driver|ds4|dualsense|dxvk-nvapi|env|environment|errors|evict|f|failed|format|frames?|fsr|gpu|graphics|h|hang|headphones|heap|i|index|inf|init|inline|intrusive|km|lists?|longest|max|mean|median|memory|mesh|min|mode|ms|n|nan|native|none|ns|o|off|on|oom|opaque|or|paging|partial|passe?s?|peak|pipeline|plane|presents|probe|proton|read|refused|render|s|same|sample|scattering|second|sent|shader|skip|speakers|sum|table|total|trail|uav|unknown|unorm|upscaler?|urgent|us|volumes|warnings|watch|windows|wine|write|xess)'
+            ($s -replace "(?i)(?<![\w\\/.-])$w(?:/$w)+(?![\w\\/-])", '') -match '[\\/]'
+        }
         # Scrub exception detail separately so a path cannot consume its closing bracket.
         if ($t.StartsWith('Layer:') -and $t -match '^(Layer: +0x[\da-f]{8} at .+?) ([(\[])(.*)([)\]])$') {
             $prefix = $Matches[1]; $open = $Matches[2]; $inside = $Matches[3]; $close = $Matches[4]
             $inside = Protect-Text $inside $Ctx
-            if (($inside -replace '(?:\\+|/)<(?:path|game folder)>', '') -match '[\\/]') { $inside = '<path in detail>' }
+            if (& $slashLeft $inside) { $inside = '<path in detail>' }
             $t = "$prefix $open$inside$close"
         }
         # Older loader errors printed the full path. Keep the DLL leaf through masking.
@@ -124,19 +196,31 @@ function Protect-Text([string]$Text, $Ctx) {
         # Nothing of what is in the game's folder (its files' names), nor of any other path: quoted paths whole,
         # then an unquoted one from its start to the end of the line or to the first ": " (a colon cannot be in a
         # file name; folder names hold spaces). The drive or variable stays.
-        # (A closing quote is one not followed by a letter or another quote: "Sam's Saves" stays inside.)
-        $t = [regex]::Replace($t, "(['""])([A-Za-z]:\\<game folder>)[\\/][^'""]*\1(?![\w'""])", '$1$2\<path>$1')
+        # (A closing quote is one not followed by a letter or another quote, nor by more of the path and one more such
+        # quote: "Sam's Saves" and "the Sams' Saves\x" stay inside.)
+        $shut = '\1(?![\w\x27\x22])(?![^\x27\x22]*[\\/][^\x27\x22]*\1)'
+        $t = [regex]::Replace($t, "(['""])([A-Za-z]:\\<game folder>)[\\/][^'""]*$shut", '$1$2\<path>$1')
         $t = [regex]::Replace($t, "(<game folder>)[\\/](?!<)(?:(?!: ).)*", '$1\<path>')
-        $t = [regex]::Replace($t, "(['""])((?:[A-Za-z]:|%[A-Za-z_]+%)[\\/]|\\\\|//)(?!<)[^'""]+\1(?![\w'""])", '$1$2<path>$1')
+        $t = [regex]::Replace($t, "(['""])((?:[A-Za-z]:|%[A-Za-z_]+%)[\\/]|\\\\|//)(?!<)[^'""]+$shut", '$1$2<path>$1')
         $t = [regex]::Replace($t, "(?<![A-Za-z])([A-Za-z]:|%[A-Za-z_]+%)[\\/](?!<)(?:(?!: ).)*", '$1\<path>')
         $t = [regex]::Replace($t, "(?<![\w:\\/])(?:\\\\|//)(?!<)(?:(?!: ).)*", '\\<path>')
+        $t = [regex]::Replace($t, '(?<=\b(?:file|smb):)//(?![</])(?:(?!: ).)*', '//<path>')
         # Paths without a drive: \Device\..., \Users\..., .\ and ..\ (two levels at least, so a lone \n stays).
         $t = [regex]::Replace($t, "(?<![\w<>%:\\/.])(?:\.{1,2}\\|\\(?=[^\s\\'""<>|:]+\\))(?![<\\])(?:(?!: ).)*", '\<path>')
         # A launcher-relative tail or a POSIX path must not expose its remaining folders.
         $t = [regex]::Replace($t, '(<launcher folder>)[\\/](?:(?!: ).)*', '$1\<path>')
+        # Below a user's folder without a drive before it: /home/<name>/..., quoted or up to the end or a ": " with no
+        # further folder behind it.
+        $t = [regex]::Replace($t, '([\x22\x27\x60])([^\x22\x27\x60]*?[\\/]+(?:Users|home)[\\/]+)(?!<)[^\x22\x27\x60]*' + $shut, '$1$2<user>/<path>$1', 'IgnoreCase')
+        $t = [regex]::Replace($t, '([\\/]+(?:Users|home)[\\/]+)(?!<)[^\\/]*?([\\/].*?)?(?=: (?!.*[\\/])|$)', { param($m) $m.Groups[1].Value + $(if ($m.Groups[2].Success) { '<user>/<path>' } else { '<user>' }) }, 'IgnoreCase')
+        # An error's or a warning's own text with such a slash left in it is not told.
+        if ($t -match '^( {11}(?:\d+x )?[\w:]+: |Pipeline (?:warning|detail): )(.+)$') {
+            $lead = $Matches[1]
+            if (& $slashLeft $Matches[2]) { $t = $lead + '<path in message>' }
+        }
         if ($t.StartsWith('Layer:')) {
             $t = $t -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]', ' '
-            if (($t -replace '(?:\\+|/)<(?:path|game folder)>', '') -match '[\\/]') {
+            if (& $slashLeft $t) {
                 $t = $t -replace '((?:VIctory|xiaohu|Xiaohu): host GPU failure).*', '$1: <path in message>'
             }
             if ($t.Length -gt 300 -and $t -match '^Layer:.*(?:VIctory|xiaohu|Xiaohu): host GPU failure') { $t = $t.Substring(0,297) + '...' }
@@ -145,17 +229,28 @@ function Protect-Text([string]$Text, $Ctx) {
             $t = $t -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]', ' '
             # A relative path may start with a private folder containing spaces. Its beginning is ambiguous.
             # Keep the timestamp/target and redact the message if any path delimiters survived the known patterns.
-            $probe = $t -replace '(?:\\+|/)<(?:path|game folder)>', '' -replace '\b(draws|ms|bytes)/frame\b', ''
-            if ($probe -match '[\\/]') {
+            if (& $slashLeft $t) {
                 $prefix = if ($t -match '^(Tail: \S+Z\s+(?:INFO|WARN|ERROR|DEBUG|TRACE)\s+[\w:]+: )') { $Matches[1] } else { 'Tail: ' }
                 $t = $prefix + '<path in message>'
             }
         }
-        $t = [regex]::Replace($t, '(?i)/(?:Users|home)/[^/\s]+', '/<user>')
-        $t = [regex]::Replace($t, '[\w.+-]+@[\w-]+(?:\.[\w-]+)+', '<e-mail>')
+        $t = [regex]::Replace($t, '[\w.+%-]+@[\w-]+(?:\.[\w-]+)+', '<e-mail>')
+        $t = [regex]::Replace($t, '(?<![\p{L}\p{N}])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![\p{L}\p{N}]|\1)', '<address>')
+        # The names Windows makes up for a PC, this one or another.
+        $t = [regex]::Replace($t, '(?<![\p{L}\p{N}])(?:DESKTOP|LAPTOP|WIN)-[A-Z0-9]{7,11}(?![A-Z0-9])', '<computer>', 'IgnoreCase')
         foreach ($n in $Ctx.Names) {
             $as = if ($n -eq $env:COMPUTERNAME -or $n -eq [Environment]::MachineName) { '<computer>' } else { '<user>' }
-            $t = [regex]::Replace($t, '(?<![A-Za-z0-9])' + [regex]::Escape($n) + '(?![A-Za-z0-9])', $as, 'IgnoreCase')
+            # Whole words only; Chinese, Japanese and Korean are written without spaces around a name.
+            $of = '[\p{L}\p{N}-[\u2E80-\uFFFF]]'
+            $pat = [regex]::Escape($n)
+            # Read with a wrong code page, letters beyond ASCII stand as others or as question marks.
+            if ($n -match '[^\x00-\x7F]' -and ($n -replace '[^A-Za-z0-9]', '').Length -ge 3) { $pat = $pat -replace '[^\x00-\x7F]', '(?:[^\x00-\x7F]|\?){1,4}' }
+            if ([int]$n[0] -lt 0x2E80) { $pat = "(?<!$of)$pat" }
+            if ([int]$n[-1] -lt 0x2E80) { $pat += "(?!$of)" }
+            if ($Ctx.Words -contains $n) {
+                if ($n -cmatch '[A-Z]' -and $n -cmatch '[a-z]') { $t = [regex]::Replace($t, $pat, $as) }
+            }
+            else { $t = [regex]::Replace($t, $pat, $as, 'IgnoreCase') }
         }
         return $t
     }
@@ -582,25 +677,73 @@ function Add-LayerCompiling($Note, [string]$Line) {
     if ($parsed -and $Note.Compiling -notcontains $parsed) { $Note.Compiling += $parsed }
 }
 
-# Each timestamp introduces exactly one entry, including panics which this report does not use.
-function Find-LayerNote($From, $To, [string]$Path) {
-    if (-not $From -or -not $To) { return }
+# An error of our own program that stopped one of its threads (a Rust panic), from its line in crashes.log or in the
+# run's log; nothing for any other line. Only the thread's name, the source file and the line are taken from it.
+function Read-PanicNote([string]$Line, $At) {
+    if ($Line -notmatch '^(?:(?:VIctory|xiaohu|Xiaohu): panic on thread "(?<thread>[^"]*)": |thread ''(?<thread>[^'']*)'' (?:\(\d+\) )?)panicked at (?<file>.+?):(?<line>\d+):\d+:?\s*$') { return }
+    $thread = $Matches['thread']; $file = ($Matches['file'] -split '[\\/]')[-1]; $row = $Matches['line']
+    if ($file -notmatch '^[\w.-]+\.rs$') { $file = 'unknown file' }
+    if ($thread -notmatch '^[\w .#-]{1,40}$') { $thread = '?' }
+    return @{ At = $At; Thread = $thread; Place = "${file}:$row"; Text = '' }
+}
+
+# What a panic said, the line under its first one. Quoted text can be a file's or a player's name, and a message with a
+# path or an address in it is not told at all.
+function Add-PanicText($Note, [string]$Line) {
+    $text = ($Line -replace '[\x00-\x1f\x7f-\x9f\u2028\u2029]', ' ').Trim()
+    if (-not $text -or $Line.StartsWith('  ')) { return }
+    $text = $text -replace '(?<!\w)(["''`]).*?(?:\1(?!\w)|$)', '<text>'
+    if ($text -match '[\\/@"]') { $text = '<message with a path or an address left out>' }
+    # (Cut to length after Protect-Text, in Invoke-Report.)
+    $Note.Text = $text
+}
+
+# The crash logs a run of the game can have written: the one of its title ID, of 00000000 (a game whose files name none)
+# and of any other, in the data folder named in victory-settings.txt or this window, the usual ones, and the one beside
+# the program.
+function Get-CrashLogPaths {
+    $dirs = @()
     try {
-        $paths = @()
-        if ($Path) {
-            $paths += $Path
-        } else {
-            $vRoot = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
-            $lRoot = if ($env:XIAOHU_HOME) { $env:XIAOHU_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'xiaohu' } else { '' }
-            if ($vRoot) { $paths += (Join-Path $vRoot 'data\7952987A\crashes.log') }
-            if ($lRoot) { $paths += (Join-Path $lRoot 'data\7952987A\crashes.log') }
+        if (Get-Command Get-GameDataDir -ErrorAction SilentlyContinue) {
+            $menu = try { Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt') } catch { $null }
+            $dirs += Get-GameDataDir $menu $repo
         }
+    } catch { }
+    foreach ($named in $env:XIAOHU_DATA_DIR, $env:VICTORY_DATA_DIR) { $dirs += "$named".Trim().Trim('"').Trim() }
+    $vRoot = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' } else { '' }
+    $lRoot = if ($env:XIAOHU_HOME) { $env:XIAOHU_HOME } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'xiaohu' } else { '' }
+    foreach ($root in $vRoot, $lRoot, $repo) { if ($root) { $dirs += Join-Path $root 'data' } }
+    $paths = foreach ($dir in ($dirs | Where-Object { $_ } | Select-Object -Unique)) {
+        try {
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+            foreach ($title in (Get-ChildItem -LiteralPath $dir -Directory -ErrorAction Stop | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}$' })) {
+                Join-Path $title.FullName 'crashes.log'
+            }
+        } catch { }
+    }
+    return @($paths | Select-Object -Unique)
+}
+
+function Find-LayerNote($From, $To, [string]$Path, $NextStart) { return (Read-CrashHistory $From $To $Path $NextStart).Layer }
+
+# What crashes.log holds of the run from $From to $To: the last crash (Layer) and the panics, oldest first. Each
+# timestamp introduces exactly one entry. Not what the next run wrote.
+function Read-CrashHistory($From, $To, [string]$Path, $NextStart) {
+    $found = @{ Layer = $null; Panics = @() }
+    if (-not $From -or -not $To) { return $found }
+    try {
+        $paths = if ($Path) { @($Path) } else { @(Get-CrashLogPaths) }
         $start = $From.ToUniversalTime(); $end = $To.ToUniversalTime().AddMinutes(2)
+        if ($NextStart -and $NextStart.ToUniversalTime() -le $end) { $end = $NextStart.ToUniversalTime().AddTicks(-1) }
         $last = $null
-        foreach ($cand in ($paths | Select-Object -Unique)) {
+        foreach ($cand in $paths) {
             if (-not $cand -or -not (Test-Path -LiteralPath $cand -PathType Leaf -ErrorAction SilentlyContinue)) { continue }
-            $at = $null; $entry = $null
+            $at = $null; $entry = $null; $panic = $null
             foreach ($line in [IO.File]::ReadLines($cand)) {
+                if ($panic) {
+                    if (-not $line.StartsWith('unix time ')) { Add-PanicText $panic $line }
+                    $panic = $null
+                }
                 if ($line.StartsWith('unix time ')) {
                     $entry = $null; $at = $null
                     if ($line -match '^unix time (\d{1,11}), process \d+$') {
@@ -609,7 +752,11 @@ function Find-LayerNote($From, $To, [string]$Path) {
                     }
                 } elseif ($at) {
                     if ($line -match $layerHead) {
-                        $entry = Read-LayerNote $line $at; $last = $entry
+                        $entry = Read-LayerNote $line $at
+                        if (-not $last -or $entry.At -ge $last.At) { $last = $entry }
+                    } else {
+                        $panic = Read-PanicNote $line $at
+                        if ($panic) { $found.Panics += $panic }
                     }
                     $at = $null
                 } elseif ($entry -and $line.StartsWith('  #')) { Add-LayerFrame $entry $line }
@@ -617,10 +764,11 @@ function Find-LayerNote($From, $To, [string]$Path) {
                 elseif ($entry -and $line.StartsWith('  calling: ')) { Add-LayerCalling $entry $line }
                 # (Other lines of an entry, such as "  known cause: ", may stand before its frames: skipped, not its end.)
             }
-            if ($last) { break }
         }
-        return $last
-    } catch { return }
+        $found.Layer = $last
+        $found.Panics = @($found.Panics | Sort-Object { $_.At })
+    } catch { }
+    return $found
 }
 
 function Format-HitchCause([string]$Msg, [double]$WallMs) {
@@ -946,6 +1094,18 @@ function Get-MatchingOverlays([string[]]$ProcessNames) {
     return @($hits)
 }
 
+# The DLLs of other programs a run's log names inside the game's process, as crates\xiaohu-core\src\guests.rs writes them
+# there. Only a name of this list comes out, never another word of the log.
+$script:guestNames = @(
+    'GameOverlayRenderer64.dll', 'DiscordHook64.dll', 'EOSOVH-Win64-Shipping.dll', 'igo64.dll', 'OWClient.dll', 'medal-hook64.dll',
+    'graphics-hook64.dll', 'nvspcap64.dll', 'amdihk64.dll', 'fraps64.dll', 'bdcap64.dll', 'mumble_ol_x64.dll', 'RTSSHooks64.dll',
+    'SpecialK64.dll', 'NvCamera64.dll', 'nvngx_truehdr.dll', 'ReShade64.dll', 'OptiScaler.dll', 'NahimicOSD.dll', 'Nahimic2OSD.dll',
+    'SS2OSD.dll', "dxgi.dll (not Windows' own)", "d3d12.dll (not Windows' own)")
+function Read-GuestNames([string]$Msg) {
+    if ($Msg -notmatch "^other programs' modules in the game's process: ([^;]+);") { return }
+    foreach ($name in ($Matches[1] -split ', ')) { if ($script:guestNames -ccontains $name) { $name } }
+}
+
 # Reads Windows Game Mode, active power plan name, and Defender Controlled Folder Access without elevation.
 function Get-WindowsGameEnv {
     $res = @{ GameMode = ''; PowerPlan = ''; DefenderCfa = '' }
@@ -969,7 +1129,8 @@ function Get-WindowsGameEnv {
             } else {
                 $fn = "$((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$guid" -ErrorAction SilentlyContinue).FriendlyName)".Trim()
                 if ($fn -match '^@.*,\s*(.+)$') { $fn = $Matches[1].Trim() }
-                if ($fn -and $fn -notmatch '[\\/]') { $res.PowerPlan = $fn }
+                # (A plan of the player's own has the name they gave it.)
+                if ($fn) { $res.PowerPlan = if ($fn -match '^(?:AMD Ryzen\S* (?:Balanced|High Performance|Power Saver)|Bitsum Highest Performance)$') { $fn } else { 'of another name' } }
             }
         }
     } catch { }
@@ -1044,6 +1205,7 @@ $script:newsTargets = @{ 'victory_hle::modules::wasapi' = $true; 'victory_hle::m
 foreach ($n in 'cardclock', 'reflex', 'long_frames', 'screenpath', 'picturewatch', 'upload_reserve', 'pager', 'loadwatch', 'device', 'host', 'draw', 'descriptor::host', 'descriptor::stage') {
     $script:newsTargets["victory_gpu::$n"] = $true
 }
+$script:newsTargets['victory_gpu::dlss_nr'] = $true
 
 function Get-RunNews($Run) {
     if (-not $Run.News) {
@@ -1167,6 +1329,7 @@ function Read-NewsLine($Run, [string]$Target, [string]$Msg, $At) {
             if ($Msg -match '\bwaited=(\d+) presents=(\d+)') { $w.Waited += [int]$Matches[1]; $w.Presents += [int]$Matches[2] }
         }
         'victory_gpu::picturewatch' {
+            foreach ($guest in @(Read-GuestNames $Msg)) { if ($Run.Guests -cnotcontains $guest) { $Run.Guests += $guest } }
             if ($Msg -notmatch "^the title's lights, as it draws them: (.+)$") { return }
             $w = Get-RunNews $Run
             $w.LightLines++
@@ -1200,6 +1363,14 @@ function Read-NewsLine($Run, [string]$Target, [string]$Msg, $At) {
             if ($Run.SpeedLooks.Count -and $Msg -match 'Reflex: \d+ sleeps before a game tick since the last line, ([\d.]+) ms on average') {
                 $Run.SpeedLooks[$Run.SpeedLooks.Count - 1].Sleep = & $num $Matches[1]
             }
+        }
+        'victory_gpu::dlss_nr' {
+            # DLSS 5 with the player's own file: the last line of each kind (crates\xiaohu-gpu\src\dlss_nr.rs).
+            if ($Msg -notmatch '^DLSS 5: (.+)$') { return }
+            $t = $Matches[1]
+            $kind = if ($t -match '^nvngx_dlssnr|^no nvngx_dlssnr') { 'file' } elseif ($t.StartsWith("NVIDIA's answer")) { 'answer' } elseif ($t.StartsWith('the feature was')) { 'made' }
+                elseif ($t.StartsWith('running')) { 'first' } elseif ($t.StartsWith('the last minute')) { 'minute' } else { 'stopped' }
+            $Run.Dlss5[$kind] = $t.Trim()
         }
         'victory_gpu::cardclock' {
             if ($Msg -notmatch '^card clock: (\d+) looks: (\d+) of (\d+) MHz in the middle, lowest \d+; power (\d+|\?) of (\d+|\?) W allowed; (\d+|\?) C at most; state P(\d+|\?); held back by power (\d+), heat (\d+), the power supply (\d+), set clocks (\d+), nothing to do (\d+); link generation (\d+|\?) x(\d+|\?)$') { return }
@@ -1291,7 +1462,7 @@ function Read-RunLog([string]$Path) {
     $r = @{ Header = ''; First = $null; Last = $null; World = $null; Fps = (New-Object Collections.Generic.List[double]); HostFps = (New-Object Collections.Generic.List[double]); Shown = (New-Object Collections.Generic.List[double]); FgOn = $false; Over50 = 0; Over100 = 0; Over33 = 0; Micro33To50 = 0; HasHealth = $false; HasFrameTimeCounts = $false
         MedianMs = (New-Object Collections.Generic.List[double]); P95Ms = (New-Object Collections.Generic.List[double]); P99Ms = (New-Object Collections.Generic.List[double])
         StepMedianMs = (New-Object Collections.Generic.List[double]); StepP95Ms = (New-Object Collections.Generic.List[double]); StepMaxMs = 0.0
-        Longest = 0.0; Budget = 0; Oom = 0; Dropped = (New-Object Collections.Generic.List[double]); DroppedIndirect = (New-Object Collections.Generic.List[double]); Errors = 0; FirstErrors = @(); Warnings = 0; UniqueWarnings = 0; LastWarnings = @(); Stall = 0; NoProgress = 0
+        Longest = 0.0; Budget = 0; Oom = 0; Dropped = (New-Object Collections.Generic.List[double]); RaylessOut = $false; DroppedIndirect = (New-Object Collections.Generic.List[double]); Errors = 0; FirstErrors = @(); Warnings = 0; UniqueWarnings = 0; LastWarnings = @(); Stall = 0; NoProgress = 0
         Adapter = ''; Driver = ''; ExeArg = ''; Lines = 0; InfoLines = 0; WarnLines = 0; LogLevelHint = ''; HeaderAdapter = ''; TextureNoRoom = 0
         Stage = 0; HostCard = ''; Model = ''; Rejected = $false; Closed = $false; Card12Profile = ''
         Making = (New-Object Collections.Generic.List[object]); PipelineDiag = @(); PipelineWarnings = [ordered]@{}; Library = ''
@@ -1369,7 +1540,9 @@ function Read-RunLog([string]$Path) {
         # What versions from 3.4.8 on say (Read-NewsLine), and the lines of it that older ones write too
         News = $null; LoadSecs = 0.0; LoadDrive = ''; LoadDrivePct = 0; ViewHighest = [int64]0; ViewLimit = [int64]0; ViewsPast = [int64]0; ViewsRefused = [int64]0; ViewsStagedFull = $false
         # Every five-second look at the world (Read-SpeedLook), and what the driver says of the card's clock (cardclock.rs)
-        SpeedLooks = (New-Object System.Collections.Generic.List[object]); SpeedLookOpen = $false; CardClock = $null }
+        SpeedLooks = (New-Object System.Collections.Generic.List[object]); SpeedLookOpen = $false; CardClock = $null; Dlss5 = @{}
+        # Other programs' DLLs inside the game (Read-GuestNames)
+        Guests = @() }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
     $ansi = [regex]'\x1b\[[0-9;]*m'
     # v2.3 host.rs 5-second line: "<fps> fps, ..., <draws> draws/frame, dropped <n> without a host pipeline (<m> being made) and <k> indirect"
@@ -1523,6 +1696,7 @@ function Read-RunLog([string]$Path) {
         elseif ($past -eq 2) { $null = $keptSeconds.Add($m.Groups[1].Value.Substring(0, 19)) }
         $level = $m.Groups[2].Value; $target = $m.Groups[3].Value; $msg = $m.Groups[4].Value
         $nt = $target -replace '^(?:xiaohu|xiaohu)(_gpu|_hle)?(?=$|::)', 'victory$1'
+        if ($nt -eq 'victory_gpu::rayless_hits' -and $msg.Contains('neither made nor run')) { $r.RaylessOut = $true }
         if ($testerDiagnostics -and $nt -eq 'victory_gpu::hitch' -and $msg.Contains('hitch explainer:')) {
             $fields = [ordered]@{}
             foreach ($field in [regex]::Matches($msg, '(?:^|\s)(frame|frame_us|heap_pass_us|pipeline_us|allocation_us|paging_api_us|file_read_us|thin_settle_us|dxgi_present_us)=([0-9]{1,20})(?=\s|$)')) {
@@ -1761,15 +1935,15 @@ function Read-RunLog([string]$Path) {
             if (-not $r.LastSubmission -and $msg -match 'last submission: ([^;]+)') { $r.LastSubmission = $Matches[1].Trim() }
             # Distinct texts (numbers aside) with how often each came; cut to length only after Protect-Text.
             $r.Errors++
-            $s = "$target`: $msg"; if ($s.Length -gt 400) { $s = $s.Substring(0, 400) }
-            $key = $s -replace '\d+', '#'
+            $s = "$target`: $msg"
+            $key = $s.Substring(0, [math]::Min(400, $s.Length)) -replace '\d+', '#'
             if ($errorKinds.Contains($key)) { $errorKinds[$key].N++ }
             elseif ($errorKinds.Count -lt 5) { $errorKinds[$key] = @{ Text = $s; N = 1 } }
         } elseif ($level -eq 'WARN') {
             $r.Warnings++
             $wMsg = ($msg -replace '^\[[0-9-]+\]\[streamline\]\[(?:warn|error|info)\]\[tid:\d+\]\[[^\]]+\]', '').Trim()
-            $s = "$target`: $wMsg"; if ($s.Length -gt 400) { $s = $s.Substring(0, 400) }
-            $key = ($s -replace '0x[0-9a-fA-F]+', '0x#') -replace '\d+', '#'
+            $s = "$target`: $wMsg"
+            $key = ($s.Substring(0, [math]::Min(400, $s.Length)) -replace '0x[0-9a-fA-F]+', '0x#') -replace '\d+', '#'
             $warnSeq++
             if ($warnKinds.Contains($key)) { $warnKinds[$key].N++; $warnKinds[$key].Seq = $warnSeq; $warnKinds[$key].Text = $s }
             else { $warnKinds[$key] = @{ Text = $s; N = 1; Seq = $warnSeq } }
@@ -2891,7 +3065,7 @@ function Get-RunCrash($From, $To, $NextStart) {
     return $result
 }
 
-function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From, $To) {
+function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From, $To, $NextStart) {
     $tail = @($Run.Tail.ToArray())
     $terminal = ($tail -join [Environment]::NewLine)
     $errorEnd = $terminal -match '(?m)^(?:\S+Z\s+ERROR\s|Error:|thread .*panicked at|fatal error:)'
@@ -2899,7 +3073,21 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         ($Run.ExitCode -eq '0' -or (-not $Run.ExitCode -and (-not $errorEnd -or $Run.Closed)))) { return }
 
     $layer = $Run.Layer
-    if (-not $layer) { $layer = Find-LayerNote $From $To }
+    $history = Read-CrashHistory $From $To '' $NextStart
+    if (-not $layer) { $layer = $history.Layer }
+    # Errors of our own that stopped a thread: from crashes.log, else from the run's last lines.
+    $panics = @($history.Panics)
+    if (-not $panics.Count) {
+        for ($n = 0; $n -lt $tail.Count; $n++) {
+            $panic = Read-PanicNote $tail[$n] $null
+            if (-not $panic) { continue }
+            if ($n + 1 -lt $tail.Count) { Add-PanicText $panic $tail[$n + 1] }
+            $panics += $panic
+        }
+    }
+    # The one the run may have ended with: not one a thread got over long before.
+    $lastPanic = if ($panics.Count) { $panics[-1] } else { $null }
+    if ($lastPanic -and $lastPanic.At -and $lastPanic.At -lt $To.ToUniversalTime().AddMinutes(-1)) { $lastPanic = $null }
     $hdrSw = Get-HeaderSwitches $Run.Header
     $switches = [ordered]@{}
     $amdMap = [ordered]@{
@@ -2989,6 +3177,10 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         if ($layer.Calling.Count) { 'Calling:   ' + ($layer.Calling -join '; ') }
     } elseif ($Run.LastCompiling -and ($Crash.Records.Count -or $Run.ExitCode -in @('-1073740791', '3', '-1073741819'))) {
         "Compiling: $($Run.LastCompiling) (last logged)"
+    }
+    foreach ($panic in ($panics | Select-Object -Last 2)) {
+        $when = if ($panic.At) { "$($panic.At.ToLocalTime().ToString('HH:mm:ss', $inv)) " } else { '' }
+        "Panic:     ${when}thread $($panic.Thread) at $($panic.Place)$(if ($panic.Text) { ": $($panic.Text)" })"
     }
     $cleanExit = ($Run.ExitCode -eq '0') -or ($Run.Closed -and -not $Crash.Records.Count -and -not $layer -and -not $Run.DeviceRemoved)
     if ($Run.LastCreation -and -not $cleanExit) {
@@ -3109,6 +3301,9 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         }
         elseif ($record -and $record.Code -eq '0x8007000E') { 'ran out of memory (0x8007000E)' }
         elseif ($layer.Code) { "$appName crashed ($($layer.Code))" }
+        elseif ($lastPanic -and -not $gpuRemovedText -and $(if ($record) { $record.Code -eq '0xC0000409' } else { -not $Run.Closed })) {
+            "an error of our own stopped the program ($($lastPanic.Place)): send this report"
+        }
         elseif ($record) { "$appName crashed in $($record.Module) ($($record.Code))" }
         elseif ($gpuRemovedText -match '0x887A0006|DXGI_ERROR_DEVICE_HUNG') { 'GPU device hung / TDR (DXGI_ERROR_DEVICE_HUNG 0x887A0006)' }
         elseif ($gpuRemovedText -match '0x887A0005|DXGI_ERROR_DEVICE_REMOVED') { 'GPU device removed (DXGI_ERROR_DEVICE_REMOVED 0x887A0005)' }
@@ -3122,7 +3317,7 @@ function Get-FailureLines($Run, $Crash, [string]$Build, [string]$Windows, $From,
         elseif ($infoSuppressed -and $Run.Stage -ge 6 -and $Run.Oom -gt 0) { 'pipeline out of memory (0x8007000E) during run; INFO logging was suppressed (remove VICTORY_LOG=warn for full telemetry)' }
         elseif ($infoSuppressed -and $Run.Stage -ge 6) { 'rendering ran with INFO logging suppressed (remove VICTORY_LOG=warn for FPS, GPU and world telemetry)' }
         elseif ($Run.LowFpsCapWarning) { "absurdly low frame-rate cap in force ($($Run.LowFpsCapWarning); check Settings line and victory-settings.txt)" }
-        elseif ($Run.AudioStalled -and -not $Run.AudioFallback) { "Windows default audio device stalled ($(if ($Run.AudioEndpoint) { $Run.AudioEndpoint } else { 'unknown' }); pick active speakers/headphones in Windows Sound settings)" }
+        elseif ($Run.AudioStalled -and -not $Run.AudioFallback) { "Windows default audio device stalled ($(Format-SoundDevice $Run.AudioEndpoint); pick active speakers/headphones in Windows Sound settings)" }
         else { 'not known: send this report' }
     "Verdict:   $verdict"
     foreach ($line in $tail) {
@@ -3444,7 +3639,7 @@ function Format-WeatherLine($Run) {
 }
 
 # Public report vocabulary. Copied logs can contain personal text even in key names.
-$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance|0x7c3f7b63)$'
+$reportSafeSwitchValue = '^(?:0|off|false|no|none|1|true|yes|on|auto|2|rt|safe(?:,(?:here|\d{1,2}/\d{1,2}))*|fast|hybrid|title|free|legacy|pcore-first|soft|wide|halves|all|quality|balanced|performance|0x7c3f7b63|(?:rest|hold|gear|detail)(?:,(?:rest|hold|gear|detail)){0,3})$'
 $reportSwitchNames = 'VICTORY_ADAPTER VICTORY_DLSS VICTORY_DLSS_MODE VICTORY_FLICKER_TRACE VICTORY_FPS_CAP
 VICTORY_FRAMEGEN VICTORY_FRAMEGEN_X VICTORY_FRAME_INTERVAL_MS VICTORY_FRAME_INTERVAL_US
 VICTORY_FRAME_RATE VICTORY_FSR_FRAMEGEN VICTORY_GAME_DIR VICTORY_HOME VICTORY_HW_RT VICTORY_LOG
@@ -3458,20 +3653,20 @@ XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LI
 XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_TRY XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
 XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_HYBRID_ANY_PROCESSOR XIAOHU_ANY_PROCESSOR_WRAP XIAOHU_KEEP_LIGHT_PRIORITY XIAOHU_KEEP_ONE_SHOT_YIELD XIAOHU_MAP_LOCK_CEILING XIAOHU_DSTORAGE_LOAD_PRIORITY XIAOHU_CONSOLE_QUICK_EDIT XIAOHU_HYBRID_PIN_ROOM XIAOHU_KEEP_PRIORITY_BOOST XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
 XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
-XIAOHU_CONSOLE_PACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD
-XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH
+XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_CONSOLE_PACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD
+XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_ALL XIAOHU_FG_EVEN_KEEP XIAOHU_FG_EVEN_MISSED XIAOHU_FG_EVEN_FOLLOW XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH
 XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
-XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
+XIAOHU_VIS_AUDIT XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
 XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
 XIAOHU_HITCH_EXPLAIN XIAOHU_HOME XIAOHU_HW_RT XIAOHU_HYBRID_JOB_ROOM XIAOHU_INTEL_CMD_SIG_UNLOCK XIAOHU_INTEL_COPY_GUARD
 XIAOHU_INTEL_IGC_LOCK XIAOHU_INTEL_MAX_CS_DXIL_KB XIAOHU_INTEL_MESH_REST
-XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END
+XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_CLIP_REAL_PIXELS XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
 XIAOHU_INTEL_NO_BACKGROUND_WORK XIAOHU_INTEL_SINGLE_SUBMIT XIAOHU_LOG XIAOHU_LOG_FILE
 XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING
 XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VSYNC' -split '\s+'
-$reportSettingNames = 'aniso_16 display_mode dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
+$reportSettingNames = 'aniso_16 display_mode dlss_nr dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
 even_frames steady_shadows reflection_rays room_light
-graphics_preset fg_by_load steady_fps fast_detail road_ahead console_pace
+graphics_preset fg_by_load adaptive_frame steady_fps fast_detail road_ahead console_pace
 performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise vignette
 alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
 decoration_texture_shift deepsurface_quality desired_fps directional_screen_space_shadow_quality
@@ -3565,6 +3760,22 @@ function Format-TitleLine($Run) {
     }
     if ($Run.InferredTitleHash) { return "image $($Run.InferredTitleHash) (inferred)" }
     return ''
+}
+
+# A sound device by its kind: its name can be the player's ("Sam's AirPods").
+function Format-SoundDevice([string]$Name) {
+    if (-not $Name) { return 'unknown' }
+    if ($Name -match '(?i)virtual|vb-audio|voicemeeter|steam streaming|sonar') { return 'a virtual sound device' }
+    if ($Name -match '(?i)^(speakers|headphones|headset)\b') { return $Matches[1].ToLowerInvariant() }
+    if ($Name -match '(?i)nvidia high definition|amd high definition|hdmi|displayport') { return 'the sound of a screen' }
+    return 'a sound device'
+}
+
+# The part of a graphics driver's text we know: it can name a program or its window.
+function Format-DriverText([string]$Text) {
+    $known = @([regex]::Matches($Text, '(?:Reset|Resetting|Restarting) TDR occurred on GPUID:[0-9a-fA-F]{1,8}|Error occurred on GPUID: ?[0-9a-fA-F]{1,8}|Graphics (?:SM |FECS |GPC )?(?:Warp |Global )?Exception(?: on)?(?: \(GPC \d+, TPC \d+(?:, SM \d+)?\))?(?:: (?:ESR 0x[0-9a-fA-F]+=0x[0-9a-fA-F]+|[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+){0,4}))?|CMDre(?: [0-9a-fA-F]{8}){1,6}|^(?:nvlddmkm|amdwddmg|amdkmdag|igdkmd\w{0,12})$') | ForEach-Object { $_.Value })
+    if ($known.Count) { return $known -join '; ' }
+    return '<text of the driver left out>'
 }
 
 function Format-CommitSize([int64]$MB) {
@@ -4129,6 +4340,10 @@ function Format-NewsNumbers($Run, $Link = $null) {
     }
     $c = $Run.CardClock
     if ($c) { $out.Add("  card clock: $([int](Get-Median $c.Mhz)) of $($c.Max) MHz; $($c.Watts) of $($c.Limit) W; $($c.Heat) C at most; of $($c.Looks) looks held by power $($c.Power), heat $($c.Hot), supply $($c.Supply), set clocks $($c.Set), idle $($c.Idle); link $($c.Link)") }
+    if ($Run.Dlss5 -and $Run.Dlss5.Count) {
+        $said5 = foreach ($kind in 'file', 'answer', 'made', 'first', 'minute', 'stopped') { if ($Run.Dlss5[$kind]) { $Run.Dlss5[$kind] } }
+        $out.Add("  DLSS 5: $($said5 -join ' | ')")
+    }
     if ($w.Long) {
         $l = $w.Long
         $out.Add("  long frames: $($l.N) in $(& $f1 (Get-WorldMinutes $Run)) min, $($l.Ms) ms lost: others $($l.Others) ($($l.OthersMs)), card $($l.Card) ($($l.CardMs)), made $($l.Made) ($($l.MadeMs)), unnamed $($l.Unnamed) ($($l.UnnamedMs))")
@@ -4316,6 +4531,7 @@ function Format-CoresLine($Cores) {
 
 function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild = 0, [string]$OverrideCardName = '', [string]$OverrideDriver = '', [string]$OverrideShaderBuildDir = '') {
     $out = New-Object System.Collections.Generic.List[string]
+    $script:ReportEndLines = 0
     $say = { param($s) if ($s) { $out.Add($s) } }
     $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', $inv) }
     & $say "Xiaohu v3 run report, made $((Get-Date).ToString('yyyy-MM-dd HH:mm', $inv)) (no names or paths in it)"
@@ -4508,6 +4724,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     try {
         $overlays = @(Get-MatchingOverlays @(Get-Process -ErrorAction SilentlyContinue | ForEach-Object { $_.ProcessName }))
         if ($overlays.Count -gt 0) { & $say "Overlays:  $($overlays -join ', ')" }
+        if ($run -and $run.Guests) { & $say "In game:   other programs' DLLs in the game's process: $($run.Guests -join ', ')" }
     } catch { }
     try {
         $ver = Get-ForkVersion
@@ -4634,7 +4851,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
     } catch { }
     try {
         if ($run.AudioEndpoint -or $run.AudioStalled) {
-            $aName = if ($run.AudioEndpoint) { $run.AudioEndpoint } else { 'unknown' }
+            $aName = Format-SoundDevice $run.AudioEndpoint
             $aState = if ($run.AudioFallback) { 'STALLED -> switched to null sink (select active speakers/headphones in Windows)' }
                 elseif ($run.AudioStalled) { 'STALLED (0 frames consumed; select active speakers/headphones in Windows)' }
                 elseif ($run.AudioCameBack -gt 0) { "ok; stood still $($run.AudioCameBack)x and came back" }
@@ -4679,7 +4896,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         catch { }
         try {
             $d = Get-Median $run.Dropped; $di = Get-Median $run.DroppedIndirect
-            if ($null -ne $d) { & $say "Dropped:   draws a frame without a pipeline: median $($d.ToString('0.#', $inv)), the most $(([double]($run.Dropped | Measure-Object -Maximum).Maximum).ToString('0.#', $inv)); indirect: median $(([double]$di).ToString('0.#', $inv))" }
+            if ($null -ne $d) { & $say "Dropped:   draws a frame without a pipeline: median $($d.ToString('0.#', $inv)), the most $(([double]($run.Dropped | Measure-Object -Maximum).Maximum).ToString('0.#', $inv)); indirect: median $(([double]$di).ToString('0.#', $inv))$(if ($run.RaylessOut) { ' (nothing is missing: with ray tracing off this card leaves out the programs for what rays hit, and they are counted here)' })" }
         }
         catch { }
     }
@@ -4923,8 +5140,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
                 }
                 elseif ($first.Id -eq 41) { $text = @('the PC restarted without shutting down cleanly') }
                 elseif ($first.Id -eq 6008) { $text = @('the previous shutdown was unexpected') }
-                # (A driver's text can name the program: no .exe names, no name= or pid=.)
-                $clean = if ($text) { (($text[0] -replace '\S+\.exe\b', '<program>') -replace '(?i)\b(name|process|pid)=\S+', '$1=<left out>') -replace '\s+', ' ' } else { '' }
+                $clean = if (-not $text) { '' } elseif ($first.ProviderName -in @('nvlddmkm', 'Display')) { Format-DriverText (($text[0] -replace '\s+', ' ').Trim()) } else { $text[0] }
                 $short = @{ 'nvlddmkm' = 'nvlddmkm'; 'Display' = 'Display'; 'Microsoft-Windows-Kernel-Power' = 'Kernel-Power'; 'EventLog' = 'EventLog' }
                 $ids = ($ev | Group-Object ProviderName, Id | ForEach-Object { "$($short[$_.Group[0].ProviderName]) $($_.Group[0].Id) x$($_.Count)" }) -join ', '
                 & $say "Driver:    $(if ($full) { '200 or more' } else { $ev.Count }) graphics driver errors or unclean restarts (System log) $span`: $ids; the first at $($first.TimeCreated.ToString('HH:mm:ss', $inv))$(if ($clean) { ": $clean" })"
@@ -4933,14 +5149,16 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         }
     }
     catch { }
+    $endFrom = $out.Count
     if ($details) {
         $crash = Get-RunCrash $from $to $next
-        foreach ($line in (Get-FailureLines $run $crash $build $prod $from $to)) { & $say $line }
+        foreach ($line in (Get-FailureLines $run $crash $build $prod $from $to $next)) { & $say $line }
     }
     try {
         $hintsLine = Get-VerdictHints $run $folderFlags $overlays $progFree $cacheFree
         if ($hintsLine) { & $say "Verdict hints: $hintsLine" }
     } catch { }
+    $script:ReportEndLines = $out.Count - $endFrom
     try {
         $barOff = "$($run.HostCard)" -match 'RTX [345]0\d0' -and (Format-Bar1Tail $run.Bar1Note $run.Bar1CvvRefused $winDesc) -like '*turn on Resizable BAR*'
         $plainCauses = if (Test-NewsLog $run) {
@@ -4951,6 +5169,16 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         }
     } catch { }
     return $out
+}
+
+# At most $Most lines and the $End last ones, which say how the run failed (its crash, the verdict, the log's own last
+# lines): those are never cut, the lines before them are.
+function Limit-ReportLines([string[]]$Lines, [int]$Most, [int]$End) {
+    $body = $Lines.Count - $End
+    if ($body -le $Most) { return $Lines }
+    $Lines | Select-Object -First ($Most - 1)
+    "           ($($body - $Most + 1) lines left out here)"
+    $Lines | Select-Object -Last $End
 }
 
 function Invoke-Report {
@@ -4978,13 +5206,18 @@ function Invoke-Report {
     $made = @(Get-ReportLines $path "$game")
     # (The findings and their numbers come on top of the lines a report always had.)
     $most = if ($made -contains 'Numbers for us:') { 90 } else { 70 }
-    $lines = @($made | ForEach-Object {
+    $lines = @(Limit-ReportLines $made $most $script:ReportEndLines | ForEach-Object {
             $p = Protect-Text $_ $ctx
-            if ($p -match '^(Tail: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
+            if ($p -match '^(Tail: |Panic: |Launcher: |Library: |Pipeline warning: |Pipeline detail: )' -and $p.Length -gt 160) { $p.Substring(0,157) + '...' }
             elseif ($p -match '^(GPU fault: |Config: |Commit: |Hitches: |FrameWait: |Compiling: |Calling: |Last creation: )' -and $p.Length -gt 240) { $p.Substring(0,237) + '...' }
             elseif ($p -and $p.StartsWith('           ') -and $p.Length -gt 120) { $p.Substring(0, 117) + '...' } else { $p }
-        } | Where-Object { $null -ne $_ } | Select-Object -First $most)
+        } | Where-Object { $null -ne $_ })
     $lines | ForEach-Object { Write-Host $_ }
+    # The names of the programs, for the player's eyes alone: in this window, not in the text that is sent.
+    try {
+        $most = "$(@($made -like 'Commit:*largest now: *')[0])" -replace '^.*largest now: ([^;]*).*$', '$1'
+        if ($most -and -not $SelfTest -and -not [Console]::IsOutputRedirected) { Write-Host ''; Write-Host "(Only here, not in the report: the most memory now is used by $most)" }
+    } catch { }
     if (-not $NoSave) {
         $text = ($lines -join "`r`n") + "`r`n"
         try {
@@ -5127,6 +5360,224 @@ function Test-RunEventWindow([string]$Dir) {
         foreach ($w in $not) { if ($text.IndexOf($w) -ge 0) { throw "Windows' events, $($case.Name): '$w' is in the report" } }
     }
     Write-Host 'ok: the report holds what Windows wrote about the run, and nothing of the next run'
+}
+
+# A report that is too long loses lines above how the run failed, never the verdict or the log's last lines.
+function Test-ReportKeepsItsEnd([string]$Dir) {
+    New-Item -ItemType Directory -Force $Dir | Out-Null
+    $at = [datetime]::UtcNow.AddMinutes(-30)
+    $st = { param($s) $at.AddSeconds($s).ToString('yyyy-MM-ddTHH:mm:ss.ffffff', $inv) + 'Z' }
+    $rows = @('# console=series-s build=release preload=False switches: VICTORY_DLSS=1')
+    foreach ($n in 1..60) { $rows += "$(& $st $n)  WARN xiaohu_gpu::pipeline::host: kind $n no host pipeline: made-up reason $n" }
+    foreach ($n in 61..70) { $rows += "$(& $st $n) ERROR xiaohu_gpu::kind${n}: made-up error of kind $n" }
+    $rows += "$(& $st 80) ERROR xiaohu_gpu::host: the very last line of the log"
+    $rows += '# xiaohu exit code: -1073741819'
+    $path = Join-Path $Dir 'victory-nvidia-20260101-120000-7.log'
+    [IO.File]::WriteAllLines($path, [string[]]$rows)
+    $saved = $script:Log, $script:GameDir, $script:NoSave
+    try {
+        $script:Log = $path; $script:GameDir = ''; $script:NoSave = $true
+        $body = @(1..40 | ForEach-Object { "Pipeline warning: filler $_" })
+        # Get-ReportLines is the shipped one, with more lines in front of the failure than a report has room for.
+        $made = @(Get-ReportLines $path '')
+        $end = $script:ReportEndLines
+        if ($end -lt 15 -or $end -gt 35) { throw "a failed run's last part has $end lines" }
+        $long = @($made[0]) + $body + $body + @($made | Select-Object -Skip 1)
+        $kept = @(Limit-ReportLines $long 70 $end)
+        if ($kept.Count -ne 70 + $end) { throw "a cut report has $($kept.Count) lines" }
+        if ($kept[0] -ne $long[0] -or $kept[69] -notmatch '^ +\(\d+ lines left out here\)$') { throw 'a cut report does not say where it was cut' }
+        if ($kept[-1] -ne $made[-1] -or -not ($kept -like 'Verdict:*') -or -not ($kept -like 'Tail:*the very last line of the log')) { throw 'a cut report lost its verdict or its last lines' }
+        if ((@(Limit-ReportLines $made 500 $end) -join "`n") -cne ($made -join "`n")) { throw 'a short report was cut' }
+        # The whole way through, with a cap this log goes over.
+        function Get-ReportLines([string]$LogPath, [string]$Game) { $script:ReportEndLines = $end; $long }
+        $told = @(Invoke-Report 6>$null)
+        if (-not ($told -like 'Verdict:*') -or -not ($told -like 'Tail:*the very last line of the log')) { throw 'REPORT.cmd cut the verdict or the last lines off' }
+    } finally { $script:Log, $script:GameDir, $script:NoSave = $saved }
+    Write-Host 'ok: a long report keeps its verdict and the last lines of the log'
+}
+
+# An error of our own that stopped a thread is told, wherever the game keeps its data, without a name or a path.
+function Test-PanicNotes([string]$Dir) {
+    $saved = @{}
+    foreach ($name in 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR', 'VICTORY_HOME', 'XIAOHU_HOME') { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+    try {
+        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $null) }
+        $env:VICTORY_HOME = Join-Path $Dir 'home'
+        $env:XIAOHU_HOME = Join-Path $Dir 'home2'
+        $epoch = [DateTimeOffset]::FromUnixTimeSeconds(1800000000).UtcDateTime
+        $ctx = New-PrivacyContext @() @('Jane Example')
+        $none = @{ Records = @(); Status = '' }
+        $fast = @{ Records = @(@{ App = 'victory.exe'; Module = 'victory.exe'; Code = '0xC0000409'; Offset = '0x1'; Provider = 'Application Error'; At = $epoch.AddSeconds(61) }); Status = '' }
+        $emptyLog = Join-Path $Dir 'empty.log'
+        New-Item -ItemType Directory -Force $Dir | Out-Null
+        [IO.File]::WriteAllText($emptyLog, '')
+        $panic = @('unix time 1800000060, process 2',
+            'xiaohu: panic on thread "title-main": panicked at C:\Users\Jane Example\src\crates\xiaohu-gpu\src\watch.rs:1597:13:',
+            'journal certificate disagrees with locked answer', '  being made: thread 3 [compute be6ce5d849d51127]')
+        $tell = { param($crash, $run, $next) @(Get-FailureLines $run $crash 'release' '' $epoch $epoch.AddSeconds(60) $next | ForEach-Object { Protect-Text $_ $ctx }) }
+        $write = { param($folder, $lines) New-Item -ItemType Directory -Force $folder | Out-Null; [IO.File]::WriteAllLines((Join-Path $folder 'crashes.log'), [string[]]$lines) }
+        $line = '*thread title-main at watch.rs:1597: journal certificate disagrees with locked answer'
+        $verdict = 'Verdict:   an error of our own stopped the program (watch.rs:1597): send this report'
+        # The data folder: the usual one, one of its own by either name, and a game whose files name no title ID.
+        foreach ($place in @(@('VICTORY_HOME', 'home\data\7952987A'), @('XIAOHU_DATA_DIR', 'own\00000000'), @('VICTORY_DATA_DIR', 'old name\00000000'), @('XIAOHU_HOME', 'home2\data\00000000'))) {
+            foreach ($name in 'XIAOHU_DATA_DIR', 'VICTORY_DATA_DIR') { [Environment]::SetEnvironmentVariable($name, $null) }
+            $folder = Join-Path $Dir $place[1]
+            if ($place[0] -like '*_DATA_DIR') { [Environment]::SetEnvironmentVariable($place[0], (Split-Path $folder)) }
+            & $write $folder $panic
+            $got = & $tell $fast (Read-RunLog $emptyLog)
+            if (-not ($got -like "Panic:*$line") -or $got -notcontains $verdict) { throw "a panic is not told from the crash log of $($place[0]): $($got -join ' | ')" }
+            if ($got -match 'Jane|Users|crates') { throw 'a panic told a path' }
+            Remove-Item -LiteralPath (Join-Path $folder 'crashes.log')
+        }
+        $env:VICTORY_DATA_DIR = ''
+        $folder = Join-Path $Dir 'home\data\7952987A'
+        # The next run's is not this one's; a crash in the card's driver stays the verdict; one long before the end is told, not blamed.
+        & $write $folder $panic
+        if ((& $tell $none (Read-RunLog $emptyLog) $epoch.AddSeconds(30)) -like 'Panic:*') { throw "the next run's panic was told" }
+        $driver = @{ Records = @(@{ App = 'victory.exe'; Module = 'amdxc64.dll'; Code = '0xC0000005'; Offset = '0x1'; Provider = 'Application Error'; At = $epoch }); Status = '' }
+        if ((& $tell $driver (Read-RunLog $emptyLog)) -notcontains "Verdict:   the shader compiler of the card's driver crashed (amdxc64.dll)") { throw 'a panic hid a crash of the driver' }
+        $long = @(Get-FailureLines (Read-RunLog $emptyLog) $none 'release' '' $epoch $epoch.AddMinutes(30))
+        if (-not ($long -like "Panic:*$line") -or $long -contains $verdict) { throw 'a panic a thread got over long before was blamed' }
+        # A crash beside it stays the Layer line.
+        & $write $folder ($panic + @('unix time 1800000061, process 2', 'xiaohu: host GPU failure: the thread that sends submissions panicked'))
+        $both = & $tell $none (Read-RunLog $emptyLog)
+        if (-not ($both -like 'Layer:*host GPU failure*') -or -not ($both -like "Panic:*$line")) { throw 'a panic and the failure after it are not both told' }
+        # What a message can hold.
+        foreach ($case in @(
+                @('could not open "Jane Example.sav"', 'could not open <text>'),
+                @('no such file: D:\Saves\Jane Example', '<message with a path or an address left out>'),
+                @('mail to jane.example@example.com', '<message with a path or an address left out>'),
+                @('owner Jane Example is unknown', 'owner <user> is unknown'),
+                @('  title said: a line of the game', ''), @('', ''))) {
+            & $write $folder @($panic[0], $panic[1], $case[0])
+            $got = @((& $tell $none (Read-RunLog $emptyLog)) -like 'Panic:*')
+            $want = 'thread title-main at watch.rs:1597' + $(if ($case[1]) { ": $($case[1])" })
+            if ($got.Count -ne 1 -or -not $got[0].EndsWith($want)) { throw "a panic's message came out as: $($got -join ' | ')" }
+        }
+        # Without a crash log: from the run's own log.
+        Remove-Item -LiteralPath (Join-Path $folder 'crashes.log')
+        [IO.File]::WriteAllLines($emptyLog, [string[]]@("thread 'xiaohu-stall' panicked at crates\xiaohu-gpu\src\stall.rs:12:5:", 'index out of bounds: the len is 3 but the index is 5'))
+        $got = & $tell $none (Read-RunLog $emptyLog)
+        if ($got -notcontains 'Panic:     thread xiaohu-stall at stall.rs:12: index out of bounds: the len is 3 but the index is 5' -or -not ($got -like 'Verdict:*(stall.rs:12)*')) { throw "a panic in the run's log is not told: $($got -join ' | ')" }
+    } finally { foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) } }
+    Write-Host 'ok: an error of our own that stopped a thread is told, from every place the crash log can be in'
+}
+
+# Lines made up to get past the mask: none of these words may come out of one. What a reader needs has to stay.
+# (apps\xiaohu\src\privacy.rs has the same for the zip of the logs.)
+function Test-PrivacyMask([string]$Dir) {
+    $apos = "'"; $esc = [string][char]27
+    $ctx = New-PrivacyContext @() @('Jane Doe', 'Jane', 'Rosebud', "M$([char]0xE1)ria", "$([char]0x738B)$([char]0x4F1F)", 'Max', 'user', 'al')
+    $private = 'jane', 'doe', 'rosebud', 'secret', 'contoso', 'sam', 'placeholder', 'bob', 'airpods', '30242f7f', 'a1b2c3', 'home net', '4f2a', 'nas\', 'nas/', 'peripheral', 'diary'
+    $lines = @(
+        'dir=C:\Users\Bob\Desktop\secret plans\x.txt entries=42', 'open path="C:\Users\Bob\my secret\a b.txt" failed',
+        "'C:\Users\Bob\Sam's secret\slot one.dat' refused", "'C:\Users\Bob\the Sams' secret\slot one.dat' refused",
+        '\\?\C:\Users\Bob\secret.bin', 'path=\Device\HarddiskVolume3\Users\Bob\Documents\secret.dat',
+        '\??\C:\Users\Bob\secret.bin and \\.\C:\Users\Bob\secret', 'C:\My Games\Users\Bob\secret',
+        '{"path":"C:\\Users\\Bob\\secret\\file"}', '/home/bob/secret/a.txt: No such file', 'open /home/bob/12:30 notes/a: b/secret',
+        '"/home/bob/secret/a b.txt" refused', 'Z:\home\bob\secret\a b c', 'file:///C:/Users/Sam Placeholder/secret/x',
+        'c:/users/BOB\secret mix=C:/Users/Bob/secret', '%USERPROFILE%\secret and %LocalAppData%\secret',
+        'C:\Documents and Settings\Bob\secret.txt', 'C:\Users\Sam Placeholder: access denied', '\\NAS\share\secret file', '//nas/share/secret',
+        'open \\rosebud\C$\Users\Bob\x', 'device lost on Rosebud.', 'host rosebud.local:80', "account Jane Doe, JANE DOE; jane_save.dat (Jane)",
+        'D:/JANEDO~1/x Jane%20Doe', "$esc[3mJane$esc[0m=$esc[2mROSEBUD$esc[0m", 'mail jane.doe+x@mail.example.org, or <sam@example.com>',
+        'serial=30242f7f0a1b size=3', '{"Serial Number": "30242F7F", "ssid" : "Home Net 5G"}', 'pad_serial=30242f7f', 'SSID: Home Net',
+        'adapter A1:B2:C3:D4:E5:F6 up, a1-b2-c3-d4-e5-f6 down', 'on USB\VID_054C&PID_0CE6\30242F7F',
+        'pad path=\\?\hid#vid_054c&pid_0ce6&mi_03#a&30242f7f&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}', 'BTHENUM\Dev_A1B2C3D4E5F6\8&1',
+        "audio: WASAPI endpoint opened name=Headphones (Sam's AirPods Pro) flow=0 role=0", 'audio: WASAPI endpoint stalled name="Sam''s AirPods"',
+        'endpoint {0.0.0.00000000}.{4f2a0000-1111-2222-3333-444455556666} gone', 'on DESKTOP-A1B2C3D and laptop-a1b2c3d4',
+        # The lines of spatial_fallback.rs and wasapi.rs, and of the pads.
+        'audio: the default playback device is ready again; the title is asked to go back to it (XIAOHU_AUDIO_RETRY) endpoint="Headphones (Sam''s AirPods Pro)" after_s=2',
+        'audio: spatial init failed on default endpoint endpoint="Sam''s \"best\" buds abc=1 (Bob)" endpoint_id="{0.0.0.00000000}.{4f2a0000-1111-2222-3333-444455556666}" form_factor=Some(3)',
+        'audio: another program holds the default playback device for itself alone (exclusive mode) endpoint="Sam''s AirPods"',
+        "audio: the device ran dry (heard as crackle or a dropout) name=Sam's AirPods holes=2",
+        "host pads: connected: Sam's Xbox Controller slot=0", 'host pads: disconnected: Bob slot=1',
+        # An apostrophe as the launcher writes it, twice, and the long forms of a path on the network.
+        "VICTORY_MENU_ARGS=-Exe 'C:\Users\Sam''Bob\secret\game.exe' -Build release", "-Exe 'C:\Users\Bob\Sam''s secret\game.exe' VICTORY_DLSS=1",
+        '\\?\UNC\NAS\share\secret\file', "copy '\\?\UNC\NAS\Sam''s secret\x' refused", '\\.\UNC\NAS\secret and \??\UNC\NAS\secret',
+        '\Device\Mup\NAS\share\secret', 'no answer from \\NAS\secret', 'file://nas/share/secret',
+        'Commit:    3.0 GB free; largest now: peripheral_hub 4.0 GB, my diary 3.0 GB; Windows event 2004: peripheral_hub 29.9 GB, victory 22.8 GB (at 12:00:00)',
+        '           xiaohu_gpu::x: could not read Sam Placeholder/secret/x', '           3x xiaohu_gpu::x: /home/bob/secret: denied',
+        'Pipeline warning: Sam Placeholder/secret refused', 'Tail: opening Sam Placeholder/secret/x',
+        "for M$([char]0xC3)$([char]0xA1)ria jane", 'for M?ria jane')
+    foreach ($line in $lines) {
+        foreach ($form in $line, "Tail: $line", "           xiaohu_hle::x: $line") {
+            $o = Protect-Text $form $ctx
+            $through = @($private | Where-Object { "$o".IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+            if ($null -eq $o -or $through.Count -or $o -match '^for M(?!\w*<)' ) { throw "came past the mask ($($through -join ', ')): $form -> $o" }
+            if (-not [regex]::IsMatch($form, $ctx.Look, 'IgnoreCase') -and $o -cne $form) { throw "the tester's look does not see: $form" }
+        }
+    }
+    foreach ($same in @('60.0 fps, 16.6 ms/frame; 3500 draws/frame', 'max=43.1 the MAX of a user, USER objects 41', '           xiaohu_gpu::host: 3 draws/frame, 2/5 and/or 7',
+            'driver=32.0.16.2147 hash=b99f876b74d4a77f fence_serial=12 user=Cull', 'janet, doeskin and rosebuds; total and usual', 'Memory:    8200/11242 MB; 0 pipelines refused')) {
+        $o = Protect-Text $same $ctx
+        if ($o -cne $same) { throw "the mask spoiled a line: $same -> $o" }
+    }
+    # The errors and warnings of our own that have slashes in them, as the report and the end of the log tell them.
+    foreach ($said in @('device removed (0x887A0006); breadcrumbs (done/count, list) ["12/40 Some(3)", "0/7 None"]; DRED device state 3',
+            'audio: WASAPI endpoint stalled (spatial stream: 0 frames consumed / EventHandle not signaled; likely an inactive virtual or disconnected audio device - pick active speakers/headphones in Windows Sound settings) name=<sound device> stalled_ms=3000',
+            'VICTORY_VRAM_BUDGET_MB / XIAOHU_VRAM_BUDGET_MB is not a number', 'VICTORY_DLSS=1 / VICTORY_PC_FSR=1: neither runs here',
+            'XIAOHU_DLSS_PRESET / VICTORY_DLSS_PRESET="Q" is not known (auto/default)', 'XIAOHU_STREAM_BUDGET_LOAN: 1/on, 0/off, 1/skip/uav',
+            'the card/driver refused it: OOM/paging, 120.5/512M, 88/96%', 'at /home/<user>/<path>: denied', 'about ~1.5 ms')) {
+        foreach ($lead in 'Tail: 2026-12-25T10:00:00.000000Z  WARN xiaohu_hle::x: ', '           xiaohu_hle::x: ', '           3x xiaohu_gpu::host: ', 'Pipeline warning: ') {
+            $o = Protect-Text "$lead$said" $ctx
+            if ($o -cne "$lead$said") { throw "an error's text was spoiled: $lead$said -> $o" }
+        }
+    }
+    foreach ($said in 'done/count Sam Placeholder/secret', 'Sam Placeholder/home/bob/secret', '12/40 secret/12', 'auto/Sam and draws/frame', 'draws/frame/Sam', 'Sam/auto/default') {
+        foreach ($lead in 'Tail: 2026-12-25T10:00:00.000000Z  WARN xiaohu_hle::x: ', '           xiaohu_hle::x: ', 'Pipeline detail: ') {
+            $o = Protect-Text "$lead$said" $ctx
+            if ($o -cne "$lead<path in message>") { throw "a path that begins with any folder came past the mask: $lead$said -> $o" }
+        }
+    }
+    foreach ($same in 'host pads: connected: Xbox Series X Controller slot=0', 'host pads: disconnected: DualSense Wireless Controller slot=1', 'audio: spatial init failed on default endpoint endpoint="<unknown>" attempts_since_report=1') {
+        $o = Protect-Text $same $ctx
+        if ($o -cne $same) { throw "the mask spoiled a line: $same -> $o" }
+    }
+    # The account has the word without its capital; a name in other letters has no short form (~1).
+    $o = Protect-Text 'for Max: max=43.1 MAX_FRAMES=2' (New-PrivacyContext @() @('max'))
+    if ($o -cne 'for <user>: max=43.1 MAX_FRAMES=2') { throw "a name that is a word of ours too: $o" }
+    $ivan = -join [char[]](0x418, 0x432, 0x430, 0x43D, 0x20, 0x41F, 0x435, 0x442, 0x440, 0x43E, 0x432)
+    $o = Protect-Text 'about ~1.5 ms, ~2, ~3 and ~4' (New-PrivacyContext @() @($ivan))
+    if ($o -cne 'about ~1.5 ms, ~2, ~3 and ~4') { throw "numbers taken for a short name: $o" }
+    foreach ($pair in @(@("Max's PC", "<user>'s PC"), @('al: total', '<user>: total'), @("for M$([char]0xE1)RIA.", 'for <user>.'), @("$([char]0x7528)$([char]0x738B)$([char]0x4F1F)$([char]0x7684)", "$([char]0x7528)<user>$([char]0x7684)"),
+            @('/home/bob: denied', '/home/<user>: denied'), @('serial=30242f7f0a1b size=3', 'serial=<left out> size=3'))) {
+        $o = Protect-Text $pair[0] $ctx
+        if ($o -cne $pair[1]) { throw "masked wrongly: $($pair[0]) -> $o" }
+    }
+    # A driver's own text, and sound devices, by what we know of them alone.
+    foreach ($pair in @(@('Restarting TDR occurred on GPUID:100', 'Restarting TDR occurred on GPUID:100'), @("Graphics Exception: ESR 0x404600=0x80000002 in Sam's diary.exe", 'Graphics Exception: ESR 0x404600=0x80000002'),
+            @('nvlddmkm', 'nvlddmkm'), @("Sam's diary - Notepad caused an error", '<text of the driver left out>'))) {
+        if ((Format-DriverText $pair[0]) -cne $pair[1]) { throw "a driver's text: $($pair[0]) -> $(Format-DriverText $pair[0])" }
+    }
+    foreach ($pair in @(@("Headphones (Sam's AirPods)", 'headphones'), @("Sam's AirPods", 'a sound device'), @('CABLE Input (VB-Audio Virtual Cable)', 'a virtual sound device'), @('', 'unknown'))) {
+        if ((Format-SoundDevice $pair[0]) -cne $pair[1]) { throw "a sound device: $($pair[0]) -> $(Format-SoundDevice $pair[0])" }
+    }
+    # Nothing is cut before it is masked: a name that the cut would have gone through, in every kind of line that is cut.
+    New-Item -ItemType Directory -Force $Dir | Out-Null
+    $path = Join-Path $Dir 'victory-nvidia-20260101-120000-7.log'
+    $savedLog = $script:Log; $savedNames = $script:ExtraNames; $savedDir = $script:GameDir
+    try {
+        $script:Log = $path; $script:GameDir = ''; $script:ExtraNames = @('Rosebudgarden')
+        foreach ($at in 70..170 + 330..420 | Where-Object { $_ % 5 -eq 0 }) {
+            $text = ('x ' * 300).Substring(0, $at) + ' Rosebudgarden y'
+            $rows = @('2026-01-01T12:00:00.000000Z  INFO xiaohu_gpu::dxgi: a line', "2026-01-01T12:00:01.000000Z ERROR xiaohu_gpu::a: $text", "2026-01-01T12:00:02.000000Z  WARN xiaohu_gpu::b: $text",
+                "thread 'title-main' panicked at crates\xiaohu-gpu\src\watch.rs:1:2:", $text)
+            [IO.File]::WriteAllLines($path, [string[]]$rows)
+            $run = Read-RunLog $path
+            $ctxCut = New-PrivacyContext @() $script:ExtraNames
+            $all = @(@($run.FirstErrors) + @($run.LastWarnings) + @(Get-FailureLines $run @{ Records = @(); Status = '' } 'release' '') | ForEach-Object { Protect-Text "$_" $ctxCut }) -join "`n"
+            if ($all -match 'Rose') { throw "a name was cut before it was masked (at $at)" }
+        }
+        # For a reader that reads UTF-8: a letter of another language comes out of the pipe as it is.
+        $word = "$([char]0xD6)ffnen-$([char]0x738B)"
+        [IO.File]::WriteAllLines($path, [string[]]@('2026-01-01T12:00:00.000000Z  INFO xiaohu_gpu::dxgi: a line', "2026-01-01T12:00:01.000000Z ERROR xiaohu_gpu::a: $word"))
+        $psi = New-Object Diagnostics.ProcessStartInfo((Get-Process -Id $PID).Path, "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $repo 'scripts\report.ps1')`" -Log `"$path`" -NoSave -Utf8")
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+        $p = [Diagnostics.Process]::Start($psi)
+        $said = $p.StandardOutput.ReadToEnd(); $p.WaitForExit()
+        if ($said.IndexOf($word, [StringComparison]::Ordinal) -lt 0) { throw 'the report in UTF-8 garbles a letter' }
+    } finally { $script:Log = $savedLog; $script:ExtraNames = $savedNames; $script:GameDir = $savedDir }
+    Write-Host "ok: $($lines.Count) lines made up to get a name, a path or a serial number past the mask do not"
 }
 
 function Invoke-SelfTest {
@@ -5507,6 +5958,9 @@ function Invoke-SelfTest {
         }
         if ($denied.Status -ne 'access denied') { throw 'Application log denial not reported' }
         Test-RunEventWindow (Join-Path $dir 'event-window')
+        Test-ReportKeepsItsEnd (Join-Path $dir 'long-report')
+        Test-PanicNotes (Join-Path $dir 'panics')
+        Test-PrivacyMask (Join-Path $dir 'mask')
         if ($report.Count -gt 70 -or @($report -like 'Tail:*' | Where-Object Length -gt 160).Count) { throw 'report length exceeded' }
 
         # Extended v2.3 diagnostics & privacy self-test: startup header, health 10s, long_frames attribution,
@@ -5888,8 +6342,8 @@ function Invoke-SelfTest {
         $script:Log = $audioStallLog; $script:GameDir = ''; $script:NoSave = $true
         $audioStallRep = (@(Invoke-Report)) -join "`n"
         foreach ($needAudio in @(
-            'Audio:     Oculus Virtual Audio Device (STALLED (0 frames consumed; select active speakers/headphones in Windows))',
-            'Verdict:   Windows default audio device stalled (Oculus Virtual Audio Device; pick active speakers/headphones in Windows Sound settings)'
+            'Audio:     a virtual sound device (STALLED (0 frames consumed; select active speakers/headphones in Windows))',
+            'Verdict:   Windows default audio device stalled (a virtual sound device; pick active speakers/headphones in Windows Sound settings)'
         )) {
             if ($audioStallRep.IndexOf($needAudio) -lt 0) { $bad++; Write-Host "MISSING in audio-stall report: $needAudio`n$audioStallRep" }
         }
@@ -5905,7 +6359,7 @@ function Invoke-SelfTest {
         [IO.File]::WriteAllLines($audioBackLog, $audioBackRows, (New-Object Text.UTF8Encoding($false)))
         $script:Log = $audioBackLog; $script:GameDir = ''; $script:NoSave = $true
         $audioBackRep = (@(Invoke-Report)) -join "`n"
-        if ($audioBackRep.IndexOf('Audio:     Speakers (USB DAC) (ok; stood still 1x and came back)') -lt 0 -or $audioBackRep.IndexOf('audio device stalled') -ge 0) {
+        if ($audioBackRep.IndexOf('Audio:     speakers (ok; stood still 1x and came back)') -lt 0 -or $audioBackRep.IndexOf('audio device stalled') -ge 0) {
             $bad++; Write-Host "a sound device that came back is reported as stalled:`n$audioBackRep"
         }
         # A device that ran dry: counts add up, the cause is that of the longest hole.
@@ -5922,7 +6376,7 @@ function Invoke-SelfTest {
         [IO.File]::WriteAllLines($audioDryLog, $audioDryRows, (New-Object Text.UTF8Encoding($false)))
         $script:Log = $audioDryLog; $script:GameDir = ''; $script:NoSave = $true
         $audioDryRep = (@(Invoke-Report)) -join "`n"
-        if ($audioDryRep.IndexOf('Audio:     Speakers (USB DAC) (ok; ran dry 3x, 100 ms in all; the longest: all processors were taken; decoder late 7x; single sounds cut 2x)') -lt 0) {
+        if ($audioDryRep.IndexOf('Audio:     speakers (ok; ran dry 3x, 100 ms in all; the longest: all processors were taken; decoder late 7x; single sounds cut 2x)') -lt 0) {
             $bad++; Write-Host "a sound device that ran dry is not reported:`n$audioDryRep"
         }
         # Unquoted tracing Display (%name) format emitted by wasapi.rs on real runs.
@@ -6778,6 +7232,10 @@ function Invoke-SelfTest {
             @{ Name = 'a card held back'; Rows = @(& $nwRow 300 'INFO xiaohu_gpu::cardclock: card clock: 6 looks: 905 of 3105 MHz in the middle, lowest 870; power 59 of 60 W allowed; 75 C at most; state P0; held back by power 3, heat 1, the power supply 1, set clocks 0, nothing to do 1; link generation 4 x8'); Fps = '13.0'; Busy = 97
                 Want = @('1. The graphics card ran at only 905 of its 3105 MHz, because of its power limit (60 W).*performance mode*'); Numbers = @('  card clock: 905 of 3105 MHz; 59 of 60 W; 75 C at most; of 6 looks held by power 3, heat 1, supply 1, set clocks 0, idle 1; link generation 4 x8') }
             @{ Name = 'a card at its power limit and fast'; Rows = @(& $nwRow 300 'INFO xiaohu_gpu::cardclock: card clock: 6 looks: 2610 of 3105 MHz in the middle, lowest 2550; power 199 of 200 W allowed; 64 C at most; state P2; held back by power 6, heat 0, the power supply 0, set clocks 0, nothing to do 0; link generation 4 x16'); Want = @() }
+            @{ Name = 'DLSS 5 with a file of the player'; Rows = @((& $nwRow 300 'INFO xiaohu_gpu::dlss_nr: DLSS 5: nvngx_dlssnr.dll found, signed by NVIDIA version="310.9.16.0" ms=900')
+                    (& $nwRow 301 "INFO xiaohu_gpu::dlss_nr: DLSS 5: NVIDIA's answer: it can run here available=Some(1) driver=`"621.47`"")
+                    (& $nwRow 302 'INFO xiaohu_gpu::dlss_nr: DLSS 5: the last minute pictures=100 card_ms=9.00'); (& $nwRow 303 'INFO xiaohu_gpu::dlss_nr: DLSS 5: the last minute pictures=3000 card_ms=8.10')); Want = @()
+                Numbers = @("  DLSS 5: nvngx_dlssnr.dll found, signed by NVIDIA version=`"310.9.16.0`" ms=900 | NVIDIA's answer: it can run here available=Some(1) driver=`"621.47`" | the last minute pictures=3000 card_ms=8.10") }
             @{ Name = 'no resizable bar'; Rows = @(); Fps = '30.0'; Busy = 97; Bar = $true; Want = @('1. The graphics card sets the pace*at 30 rendered*', '2. Resizable BAR is off.*BIOS*') }
             @{ Name = 'over the budget, slower then'; Rows = @(& $nwSwing); Want = @("1. The graphics card's memory was full*A frame took 25% longer then than at other times of this run*smaller output size*") }
             @{ Name = 'our own long frames'; Rows = @(& $nwLong @(0, 0, 2, 40) @(5.0, 1.5, 8.7, 1.3) '0.0' '0.0' '9.0'); Want = @('1. The game had 42 long frames*nothing on your PC explains most of them. Many textures were loaded during them. You need not change anything*') }
@@ -6847,6 +7305,15 @@ function Invoke-SelfTest {
         if ($nwRep[1] -ne 'What we found (the most important first):' -or $nwRep[2] -notlike '1. *' -or $nwRep -notcontains 'Numbers for us:') { $nwBad++; Write-Host ('report of a new log: ' + (($nwRep | Select-Object -First 6) -join ' | ')) }
         $nwOld = @(Get-ReportLines (& $nwWrite 'report-old' @() '3.4.7' '24.0') '')
         if ($nwOld[1] -ne 'What we found (known causes, in plain words):' -or $nwOld[2] -notlike '- Graphics card at 100%:*' -or $nwOld -contains 'Numbers for us:') { $nwBad++; Write-Host ('report of an old log: ' + (($nwOld | Select-Object -First 6) -join ' | ')) }
+        # Other programs' DLLs in the game: those of the list, once each, and nothing else a line may hold.
+        $nwHead = "INFO xiaohu_gpu::picturewatch: other programs' modules in the game's process:"
+        $nwIn = @(Get-ReportLines (& $nwWrite 'report-guests' @(
+                    (& $nwRow 5 "$nwHead RTSSHooks64.dll, dxgi.dll (not Windows' own); colours in bands can be theirs"),
+                    (& $nwRow 70 "$nwHead DiscordHook64.dll, RTSSHooks64.dll, Jane Example.dll, C:\Jane\x.dll; loaded since the look before"))) '')
+        $nwWant = "In game:   other programs' DLLs in the game's process: RTSSHooks64.dll, dxgi.dll (not Windows' own), DiscordHook64.dll"
+        if ($nwIn -cnotcontains $nwWant -or ($nwIn -join ' ') -match 'Jane') { $nwBad++; Write-Host ('DLLs in the game: ' + (($nwIn | Where-Object { $_ -match 'In game|Jane' }) -join ' | ')) }
+        $nwIn = @(Get-ReportLines (& $nwWrite 'report-no-guests' @(& $nwRow 5 "$nwHead none of the overlays and filters this program knows")) '')
+        if ($nwIn -match '^In game:') { $nwBad++; Write-Host 'DLLs in the game: a line without any' }
         if ($nwBad) { $bad++; Write-Host "what the log proves: $nwBad wrong" } else { Write-Host "ok: what the log proves, for the player and for us ($($nwCases.Count) made-up logs; the healthy one brings no advice)" }
     }
     catch { $bad++; Write-Host "what-the-log-proves self-test failed: $($_.Exception.Message) at line $($_.InvocationInfo.ScriptLineNumber)" }

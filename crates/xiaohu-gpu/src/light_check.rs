@@ -101,6 +101,10 @@ impl Rate {
 pub(crate) fn left_out(hash: &str) -> bool {
     let Some(hz) = hz() else { return false };
     let Some(cache) = cache_of(hash) else { return false };
+    // Half of its cells already rest, in every frame.
+    if crate::lite_cache::on() {
+        return false;
+    }
     static START: OnceLock<Instant> = OnceLock::new();
     static RATES: [Mutex<Rate>; 2] = [const { Mutex::new(Rate::new()) }; 2];
     let now_us = START.get_or_init(Instant::now).elapsed().as_micros() as u64;

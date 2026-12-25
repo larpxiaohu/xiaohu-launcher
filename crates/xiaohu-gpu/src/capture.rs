@@ -54,6 +54,19 @@ fn parse_capture_frames(value: Option<&str>) -> u64 {
 mod tests {
     use super::parse_capture_frames;
 
+    #[test]
+    fn generated_pictures_have_names_of_their_own_and_room_for_a_burst() {
+        use super::{async_in_flight_limit, generated_name};
+        assert_eq!(generated_name(7156, 0), "frame-7156-g0");
+        assert_eq!(generated_name(7156, 1), "frame-7156-g1");
+        // A player's Photo Mode keeps what it had.
+        assert_eq!(async_in_flight_limit(false, false), 4);
+        assert_eq!(async_in_flight_limit(false, true), 4);
+        // Eight frames in a row; with two generated pictures each.
+        assert!(async_in_flight_limit(true, false) >= 8);
+        assert!(async_in_flight_limit(true, true) >= 8 * 3);
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn target_dumps_follow_demand_only_when_unset() {
@@ -443,6 +456,12 @@ static PENDING_SCREENSHOT: PendingScreenshot = PendingScreenshot::new();
 /// (which may be the presenting thread) never blocks.
 pub fn request_screenshot(path: PathBuf) {
     PENDING_SCREENSHOT.request(path);
+}
+
+/// Whether a Photo Mode screenshot is asked for and not taken yet. Leaves it
+/// where it is.
+pub(crate) fn screenshot_pending() -> bool {
+    PENDING_SCREENSHOT.pending.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Consumes any queued Photo Mode screenshot path. Costs a single atomic load
@@ -1581,11 +1600,29 @@ pub(crate) fn save_read_back(
 }
 
 /// Whether asynchronous presented-frame and Photo Mode screenshot readback is
-/// enabled (`XIAOHU_CAPTURE_ASYNC`, default off; `1` turns it on, off uses the
-/// synchronous path).
+/// enabled (`XIAOHU_CAPTURE_ASYNC`, on by default; `0` uses the synchronous path).
+/// [`generated_too`] needs it, so it turns it on as well: a frame read back at
+/// once is shown without generated ones.
 #[inline]
 pub(crate) fn async_enabled() -> bool {
-    crate::perf_flags::capture_async()
+    crate::perf_flags::capture_async() || generated_too()
+}
+
+/// `XIAOHU_CAPTURE_FG_ALL` (alias `VICTORY_CAPTURE_FG_ALL`, default off): with
+/// a capture folder, a saved frame's generated pictures are saved too, as
+/// they are shown, before the layer's own panel ([`generated_name`]).
+pub(crate) fn generated_too() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        folder().is_some() && xiaohu_core::switch::on_either("XIAOHU_CAPTURE_FG_ALL", "VICTORY_CAPTURE_FG_ALL")
+    })
+}
+
+/// The file name (without its ending) of the `i`-th generated picture of
+/// `frame`, from 0: shown between the title's pictures `frame - 1` and
+/// `frame`, the latter being `frame-<n>`.
+fn generated_name(frame: u64, i: usize) -> String {
+    format!("frame-{frame}-g{i}")
 }
 
 /// Maximum number of asynchronous GPU readback + PNG encode captures kept in
@@ -1593,6 +1630,19 @@ pub(crate) fn async_enabled() -> bool {
 /// capture requests beyond this bound are dropped with a warning log so the
 /// present/relay thread never blocks or accumulates unbounded memory.
 const MAX_ASYNC_IN_FLIGHT: usize = 4;
+/// The same with a capture folder: a burst of eight frames in a row is saved
+/// whole. A picture of 1920x1080 is 8 MB here and 6 MB more while it is packed.
+const MAX_ASYNC_IN_FLIGHT_FOLDER: usize = 12;
+/// And where the generated pictures are saved too: eight frames at 3x.
+const MAX_ASYNC_IN_FLIGHT_GENERATED: usize = 24;
+
+fn async_in_flight_limit(folder: bool, generated: bool) -> usize {
+    match (folder, generated) {
+        (true, true) => MAX_ASYNC_IN_FLIGHT_GENERATED,
+        (true, false) => MAX_ASYNC_IN_FLIGHT_FOLDER,
+        (false, _) => MAX_ASYNC_IN_FLIGHT,
+    }
+}
 
 /// Safety timeout per fence wait on the background capture worker thread so a
 /// hung/TDR GPU cannot strand the worker permanently.
@@ -1771,7 +1821,7 @@ enum PreparedFrame {
 #[allow(clippy::too_many_arguments)]
 fn prepare_frame_pngs(
     folder: &std::path::Path,
-    frame: u64,
+    name: String,
     format: DXGI_FORMAT,
     width: u32,
     height: u32,
@@ -1786,7 +1836,6 @@ fn prepare_frame_pngs(
         );
         return None;
     };
-    let name = format!("frame-{frame}");
     let plan = resolve_capture_plan(
         width,
         height,
@@ -2099,6 +2148,7 @@ struct AsyncCaptureJob {
     copy_total: u64,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     targets: AsyncCaptureTargets,
+    generated: Option<usize>,
     snapshot: CaptureSnapshot,
     pool: std::sync::Arc<ReadbackPool>,
     fence: ID3D12Fence,
@@ -2157,6 +2207,7 @@ impl AsyncCaptureQueue {
                 queue: self,
                 permit,
                 targets,
+                generated: None,
                 snapshot,
             }),
             Err(in_flight) => {
@@ -2183,6 +2234,8 @@ pub(crate) struct AsyncCaptureReservation<'a> {
     queue: &'a AsyncCaptureQueue,
     permit: AsyncPermit,
     targets: AsyncCaptureTargets,
+    /// Which generated picture of the frame it is; none: the title's own.
+    generated: Option<usize>,
     snapshot: CaptureSnapshot,
 }
 
@@ -2240,6 +2293,7 @@ impl<'a> AsyncCaptureReservation<'a> {
             copy_total: total,
             footprint,
             targets: self.targets,
+            generated: self.generated,
             snapshot: self.snapshot,
         })
     }
@@ -2257,6 +2311,7 @@ pub(crate) struct AsyncReadback<'a> {
     copy_total: u64,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     targets: AsyncCaptureTargets,
+    generated: Option<usize>,
     snapshot: CaptureSnapshot,
 }
 
@@ -2276,6 +2331,7 @@ impl AsyncReadback<'_> {
             copy_total: self.copy_total,
             footprint: self.footprint,
             targets: self.targets,
+            generated: self.generated,
             snapshot: self.snapshot,
             pool: std::sync::Arc::clone(&self.queue.pool),
             fence: fence.clone(),
@@ -2374,6 +2430,7 @@ fn async_capture_worker(rx: std::sync::mpsc::Receiver<AsyncCaptureJob>) {
             copy_total,
             footprint,
             targets,
+            generated,
             snapshot,
             pool,
             ..
@@ -2423,7 +2480,7 @@ fn async_capture_worker(rx: std::sync::mpsc::Receiver<AsyncCaptureJob>) {
                 let folder = snapshot.folder.as_deref()?;
                 prepare_frame_pngs(
                     folder,
-                    frame,
+                    generated.map_or_else(|| format!("frame-{frame}"), |i| generated_name(frame, i)),
                     f.Format,
                     f.Width,
                     f.Height,
@@ -2459,16 +2516,24 @@ fn async_capture_worker(rx: std::sync::mpsc::Receiver<AsyncCaptureJob>) {
 static ASYNC_CAPTURE_QUEUE: std::sync::OnceLock<AsyncCaptureQueue> = std::sync::OnceLock::new();
 
 fn global_async_queue() -> &'static AsyncCaptureQueue {
-    ASYNC_CAPTURE_QUEUE.get_or_init(|| AsyncCaptureQueue::new(MAX_ASYNC_IN_FLIGHT))
+    ASYNC_CAPTURE_QUEUE
+        .get_or_init(|| AsyncCaptureQueue::new(async_in_flight_limit(folder().is_some(), generated_too())))
 }
 
 /// Reserves a slot in the bounded asynchronous capture pipeline before any
 /// command-list barrier or copy is recorded. Returns `None` (with a warning
-/// log) if `MAX_ASYNC_IN_FLIGHT` captures are already in flight.
+/// log) if as many as [`async_in_flight_limit`] allows are already in flight.
 pub(crate) fn try_reserve_async(
     targets: AsyncCaptureTargets,
 ) -> Option<AsyncCaptureReservation<'static>> {
     global_async_queue().try_reserve(targets, CaptureSnapshot::live())
+}
+
+/// The same for the `i`-th generated picture of `frame` ([`generated_too`]).
+pub(crate) fn try_reserve_generated(frame: u64, i: usize) -> Option<AsyncCaptureReservation<'static>> {
+    let mut reservation = try_reserve_async(AsyncCaptureTargets { screenshot: None, frame: Some(frame) })?;
+    reservation.generated = Some(i);
+    Some(reservation)
 }
 
 /// Waits up to `timeout` for any in-flight asynchronous captures to finish
@@ -4961,7 +5026,7 @@ mod async_capture_tests {
                 };
                 let prepared = prepare_frame_pngs(
                     &async_dir,
-                    frame,
+                    format!("frame-{frame}"),
                     *format,
                     *w,
                     *h,

@@ -160,14 +160,28 @@ fn lines(build: &str, commit: &str, exe: Option<(u64, [u8; 32])>, system: &Syste
 /// Says the header, and keeps the build's line for the summary of a run
 /// that crashes. `options` are `xiaohu run`'s own, in words.
 pub fn print(options: &str) {
-    let exe = std::env::current_exe().ok();
+    print_for(None, options);
+}
+
+/// [`print`] with the program's own file, `own`, where the caller read its
+/// path before the main module took another name (`host_name::apply`): asked
+/// for after that, it is a file that is not there.
+pub fn print_for(own: Option<&Path>, options: &str) {
     let env: Vec<(String, String)> = std::env::vars_os()
         .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
         .collect();
     let system = system();
     xiaohu_core::runinfo::set("xiaohu", format!("build {} ({}), commit {}", build_name(), flavor(build_name()), commit()));
-    for line in lines(build_name(), commit(), exe.as_deref().and_then(hash_file), &system, options, &env) {
+    for line in lines(build_name(), commit(), own_file(own), &system, options, &env) {
         crate::outln!("{line}");
+    }
+}
+
+/// Size and SHA-256 of the program's file: `own`, else the one Windows names.
+fn own_file(own: Option<&Path>) -> Option<(u64, [u8; 32])> {
+    match own {
+        Some(own) => hash_file(own),
+        None => hash_file(&std::env::current_exe().ok()?),
     }
 }
 
@@ -395,6 +409,19 @@ mod tests {
         assert_eq!(hex(sha256(&[b'a'; 55])), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
         assert_eq!(hex(sha256(&[b'a'; 56])), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
         assert_eq!(hex(sha256(&[b'a'; 64])), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
+    }
+
+    /// `play` shows the main module under another name before it prints the
+    /// header: the file it was started from is hashed, not the one named then.
+    #[test]
+    fn the_program_s_file_is_the_one_the_caller_read_before_the_name_changed() {
+        let file = std::env::temp_dir().join(format!("xiaohu-header-own-{}.bin", std::process::id()));
+        std::fs::write(&file, b"abc").expect("a file of our own");
+        let own = own_file(Some(&file));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(own, Some((3, sha256(b"abc"))));
+        assert_eq!(own_file(Some(&file)), None, "gone: no other file's sum in its place");
+        assert!(own_file(None).is_some_and(|(bytes, _)| bytes > 3), "else this program's");
     }
 
     #[test]

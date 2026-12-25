@@ -42,12 +42,19 @@ function Get-File([string]$Url, [string]$To) {
 }
 
 Write-Host "AMD FSR 3 / FSR 4 frame generation and FSR 3.1 / FSR 4 upscaler (FidelityFX SDK $Tag), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 85 MB):"
-New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in $files.Keys) {
     $to = Join-Path $bin $name
     if ((Test-Path -LiteralPath $to) -and (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash -eq $files[$name]) {
         Write-Host "  $name already there"
         continue
+    }
+    # Unpacked into a folder like Program Files: said in plain words before anything is fetched.
+    $refused = try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FolderRefusedText $args[0] } $bin } catch { '' }
+    if ($refused) {
+        # A start script that called this one says it in its own words and goes on.
+        if ($MyInvocation.ScriptName) { throw $refused }
+        Write-Host $refused
+        exit 1
     }
     $part = Get-File "$base/signedbin/$name" $to
     $hash = (Get-FileHash -LiteralPath $part -Algorithm SHA256).Hash

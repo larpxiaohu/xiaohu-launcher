@@ -157,7 +157,7 @@ pub(crate) const LAYOUT_COMMON: u32 = 0;
 pub(crate) const LAYOUT_GENERIC_READ: u32 = 1;
 pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
-const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+pub(crate) const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
 pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
@@ -322,7 +322,7 @@ pub(crate) struct Texture {
     pub(crate) layout: [u32; 2],
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
-    flags: u32,
+    pub(crate) flags: u32,
 }
 
 /// Both layouts allow shader reads, but only the direct one allows depth reads.
@@ -1196,6 +1196,47 @@ pub(crate) fn depth_copied(texture: &crate::resource::HostTexture) -> Texture {
         resource: texture.texture.as_raw(),
         sub: WHOLE,
         flags: 0,
+    }
+}
+
+/// The barriers around a copy into (`into`) or out of the whole of a depth
+/// texture between a list's commands or ahead of them (`crate::twin_late`): it
+/// stands in the common layout, or (`target`) in that of depth targets, and is
+/// taken to the common one for the copy.
+pub(crate) fn around_depth_copy(texture: &crate::resource::HostTexture, target: bool, into: bool) -> [Texture; 2] {
+    use windows::core::Interface;
+    around_depth_copy_raw(texture.texture.as_raw(), target, into)
+}
+
+fn around_depth_copy_raw(resource: *mut core::ffi::c_void, target: bool, into: bool) -> [Texture; 2] {
+    let copy = if into { ACCESS_COPY_DEST } else { ACCESS_COPY_SOURCE };
+    let (layout, sync, access) = if target {
+        // (Draws may only test against it, and read it then.)
+        (LAYOUT_DEPTH_STENCIL_WRITE, SYNC_ALL, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ)
+    } else {
+        (LAYOUT_COMMON, SYNC_ALL, ACCESS_COMMON)
+    };
+    let barrier = |sync, access, layout| Texture { sync, access, layout, resource, sub: WHOLE, flags: 0 };
+    [
+        barrier([sync, SYNC_COPY], [access, copy], [layout, LAYOUT_COMMON]),
+        barrier([SYNC_COPY, sync], [copy, access], [LAYOUT_COMMON, layout]),
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn a_late_twin_copy_puts_the_depth_texture_back() {
+    for target in [false, true] {
+        for into in [false, true] {
+            let [there, back] = around_depth_copy_raw(std::ptr::null_mut(), target, into);
+            assert_eq!(there.layout, [back.layout[1], back.layout[0]]);
+            assert_eq!(there.sync, [back.sync[1], back.sync[0]]);
+            assert_eq!(there.access, [back.access[1], back.access[0]]);
+            assert_eq!(there.layout, [if target { LAYOUT_DEPTH_STENCIL_WRITE } else { LAYOUT_COMMON }, LAYOUT_COMMON]);
+            // Any draw behind it waits for the copy, one that only tests the depth too.
+            let seen_by = if target { ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ } else { ACCESS_COMMON };
+            assert_eq!((back.sync[1], back.access[1]), (SYNC_ALL, seen_by));
+        }
     }
 }
 
@@ -5221,6 +5262,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         } else {
             Vec::new()
         };
+        // (Before the list has these barriers noted: `crate::twin_late`.)
+        if list.watches_owed() {
+            for (texture, &(at, _, _)) in read.textures.iter().zip(&read.says) {
+                list.owed_barrier(&read.copies[at], texture);
+            }
+        }
         if mode == SwitchMode::On {
             if !read.textures.is_empty() {
                 if read.twins.is_empty()

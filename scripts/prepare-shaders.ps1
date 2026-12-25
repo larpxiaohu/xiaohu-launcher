@@ -93,7 +93,7 @@ if ($checks -and (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyConti
 
 $effectiveCacheNamed = if ($CacheDir) { $CacheDir } elseif ($checks -and (Get-Command Get-NamedLine -ErrorAction SilentlyContinue)) { Get-NamedLine 'CACHE_DIR' $settingsMap } else { '' }
 $resolvedCacheDir = if ($checks -and (Get-Command Get-CacheDir -ErrorAction SilentlyContinue)) {
-    Get-CacheDir $effectiveCacheNamed $repo
+    Get-CacheDir $effectiveCacheNamed $repo $settingsMap
 } elseif ($effectiveCacheNamed) {
     $effectiveCacheNamed
 } else {

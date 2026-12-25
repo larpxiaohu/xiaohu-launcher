@@ -41,9 +41,10 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
             let name = std::thread::current().name().unwrap_or("?").to_owned();
             let backtrace = std::backtrace::Backtrace::capture();
             let mut report = format!(
-                "xiaohu: panic on thread {name:?}: {info}\n{}{}",
+                "xiaohu: panic on thread {name:?}: {info}\n{}{}{}",
                 in_flight_block(Some(current_thread_id())),
-                title_output()
+                title_output(),
+                xiaohu_core::guests::remembered_crash_line()
             );
             let mut stderr = format!("thread '{name}' {info}");
             if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
@@ -76,9 +77,10 @@ fn write_stderr_best_effort(text: &str) {
 pub fn log_crash(text: &str) {
     xiaohu_core::logging::flush_on_termination();
     let text = format!(
-        "{text}\n{}{}",
+        "{text}\n{}{}{}",
         in_flight_block(Some(current_thread_id())),
-        title_output()
+        title_output(),
+        xiaohu_core::guests::remembered_crash_line()
     );
     append_to_log(&text);
     write_stderr_best_effort(&text);
@@ -935,12 +937,27 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         }
     }
     if to_file {
-        let said = title_output();
-        if let Some(f) = &mut file {
-            let _ = std::io::Write::write_all(f, format!("{said}\n").as_bytes());
-        }
-        eprint!("{text}{said}");
+        // What earlier looks found of other programs' modules: a look now would
+        // ask Windows' loader, which a hung thread may hold, and never return.
+        let ending = format!("{}{}", title_output(), xiaohu_core::guests::remembered_crash_line());
+        end_report(file.as_mut(), &text, &ending, write_stderr_best_effort);
     }
+}
+
+/// Ends a crash report whose lines `text` are in the `file` already: the
+/// `ending` and the empty line after a record go there first, and only then
+/// is all of it given to `print`. A console that is full, or whose lock the
+/// thread that faulted holds, may never come back.
+fn end_report(
+    file: Option<&mut impl std::io::Write>,
+    text: &str,
+    ending: &str,
+    print: impl FnOnce(&str),
+) {
+    if let Some(file) = file {
+        write_best_effort(file, &format!("{ending}\n"));
+    }
+    print(&format!("{text}{ending}"));
 }
 
 /// Words listed below and in all around a register's value ([`words_near`]).
@@ -1940,7 +1957,32 @@ mod path_name_tests {
 
 #[cfg(test)]
 mod stderr_tests {
-    use super::write_best_effort;
+    use super::{end_report, write_best_effort};
+
+    /// The record is whole in the file when the console is asked, which may
+    /// never come back; and the report goes to the console alone without one.
+    #[test]
+    fn a_crash_record_is_whole_in_the_file_before_the_console_is_asked() {
+        struct File<'a>(&'a std::cell::RefCell<Vec<u8>>);
+        impl std::io::Write for File<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let written = std::cell::RefCell::new(b"head\n".to_vec());
+        let ending = "  title said: x\n  other programs' modules in the process: y\n";
+        let mut printed = String::new();
+        end_report(Some(&mut File(&written)), "head\n", ending, |report| {
+            assert_eq!(*written.borrow(), format!("head\n{ending}\n").into_bytes());
+            printed = report.to_owned();
+        });
+        assert_eq!(printed, format!("head\n{ending}"));
+        end_report(None::<&mut File<'_>>, "head\n", "", |report| assert_eq!(report, "head\n"));
+    }
 
     struct FullDisk {
         attempted: bool,

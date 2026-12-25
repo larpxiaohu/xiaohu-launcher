@@ -3,6 +3,7 @@
 //! offsets or byte-pattern signatures).
 
 pub mod face_net;
+pub mod bvh_batch;
 pub mod hooks;
 pub mod manifest;
 pub mod mips;
@@ -16,6 +17,7 @@ pub mod subrender;
 pub mod sun_shadow;
 pub mod water_rest;
 pub mod weather;
+pub mod wind_grid;
 
 /// Checked byte patch applied to the mapped title image before execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1503,6 +1503,23 @@ pub(super) fn reset_triggers() {
         .reset();
 }
 
+/// [`reset_triggers`] where the thread that panicked may hold the lock itself.
+#[cfg(windows)]
+fn let_triggers_go() {
+    use std::sync::TryLockError;
+    match ENGINE.try_lock() {
+        Ok(mut engine) => engine.reset(),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().reset(),
+        Err(TryLockError::WouldBlock) => {}
+    }
+}
+
+/// Whether the readers were told that the process ends.
+#[cfg(test)]
+pub(super) fn stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
+
 /// The desired trigger effects right now from the state machine.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn triggers() -> Triggers {
@@ -2218,7 +2235,7 @@ pub(super) fn rumble_report_with_lightbar(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads, pads_into, rumble, stop_rumble_and_wait};
+pub(super) use host::{hid_paths, pads, pads_into, rest, rumble, stop_rumble_and_wait};
 #[cfg(all(windows, test))]
 pub(super) use host::test_states;
 
@@ -2229,27 +2246,52 @@ pub(super) enum Mode {
     Both,
 }
 
-/// `XIAOHU_DUALSENSE_HID_WITH_SDL` (alias `VICTORY_DUALSENSE_HID_WITH_SDL`, default OFF):
-/// when enabled, tells SDL3 to ignore Sony PlayStation controllers and wraps SDL with
-/// PlayStation HID routing so native HID owns DualSense/DS4 alongside `SDL3.dll`.
+/// What `XIAOHU_DUALSENSE_HID_WITH_SDL` (alias `VICTORY_DUALSENSE_HID_WITH_SDL`)
+/// says, `None` when it says nothing.
+#[cfg(windows)]
+fn hid_with_sdl_asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_DUALSENSE_HID_WITH_SDL", "VICTORY_DUALSENSE_HID_WITH_SDL")
+    })
+}
+
+/// `XIAOHU_DUALSENSE_HID_WITH_SDL`: when on, tells SDL3 to ignore Sony PlayStation
+/// controllers and wraps SDL with PlayStation HID routing so native HID owns
+/// DualSense/DS4 alongside `SDL3.dll`. Off unless asked for, though SDL cannot
+/// set the adaptive triggers: a pad that DS4Windows makes of the same DualSense
+/// is SDL's then, and nothing tells the two apart, so each press would count twice.
 #[cfg(windows)]
 pub(super) fn hid_with_sdl_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = first_env(&[
-            "XIAOHU_DUALSENSE_HID_WITH_SDL",
-            "VICTORY_DUALSENSE_HID_WITH_SDL",
-        ]);
-        let on = raw
-            .as_deref()
-            .is_some_and(|v| xiaohu_core::switch::explicit_on(Some(std::ffi::OsStr::new(v))));
-        tracing::info!(
-            enabled = on,
-            "XIAOHU_DUALSENSE_HID_WITH_SDL: {}",
-            if on { "on" } else { "off (default)" }
-        );
+        let asked = hid_with_sdl_asked();
+        let on = if_asked(asked);
+        tracing::info!(enabled = on, ?asked, "XIAOHU_DUALSENSE_HID_WITH_SDL");
         on
     })
+}
+
+/// A second way to read PlayStation pads, beside another source that may have the
+/// same pad already, is the player's choice alone: a press that counts twice is
+/// worse than a pad, or its triggers, left out.
+#[cfg(any(windows, test))]
+fn if_asked(asked: Option<bool>) -> bool {
+    asked.unwrap_or(false)
+}
+
+/// A PlayStation pad's state as SDL has it, with the triggers' full press where
+/// the HID reader puts it ([`full_press_short_of_end`]). As SDL gives it with
+/// `XIAOHU_DUALSENSE_HID_WITH_SDL=0`.
+#[cfg(windows)]
+pub(super) fn from_sdl(state: PadState) -> PadState {
+    if hid_with_sdl_asked() == Some(false) { state } else { with_full_press(state) }
+}
+
+#[cfg(any(windows, test))]
+fn with_full_press(mut state: PadState) -> PadState {
+    full_press_short_of_end(&mut state);
+    state
 }
 
 /// `VICTORY_DUALSENSE` (`XIAOHU_DUALSENSE`), named before the DualShock 4 was read
@@ -2266,6 +2308,60 @@ pub(super) fn mode() -> Mode {
         }
     });
     *MODE
+}
+
+/// Whether these ids, as XInput tells them, are a Microsoft pad of the Xbox One
+/// or later. Steam Input and DS4Windows, which turn a PlayStation pad into an
+/// Xbox one, make an Xbox 360 pad (`028e`). Other programs can imitate these ids
+/// too, so they are no proof. `02ff` is what Windows' own Xbox pad driver says
+/// for all pads it drives, other makers' too.
+#[cfg(any(windows, test))]
+pub(super) fn is_microsofts_own(vendor: u16, product: u16) -> bool {
+    vendor == 0x045E
+        && matches!(
+            product,
+            0x02D1 | 0x02DD | 0x02E0 | 0x02E3 | 0x02EA | 0x02FD | 0x02FF | 0x0B00 | 0x0B05 | 0x0B0A
+                | 0x0B0C | 0x0B12 | 0x0B13 | 0x0B20 | 0x0B21 | 0x0B22
+        )
+}
+
+/// `XIAOHU_DUALSENSE_BESIDE_XBOX` (alias `VICTORY_DUALSENSE_BESIDE_XBOX`, default
+/// off): [`mode_beside`].
+#[cfg(windows)]
+pub(super) fn beside_xbox() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if_asked(xiaohu_core::switch::asked_either(
+            "XIAOHU_DUALSENSE_BESIDE_XBOX",
+            "VICTORY_DUALSENSE_BESIDE_XBOX",
+        ))
+    })
+}
+
+/// [`Mode::Auto`] reads no PlayStation pad while XInput has one, since that may
+/// be the same pad a second time. With the switch both are read when every pad
+/// XInput has says it is Microsoft's own. `own`: per slot with an XInput pad,
+/// whether it does ([`is_microsofts_own`]).
+#[cfg(windows)]
+pub(super) fn mode_beside(mode: Mode, own: [Option<bool>; super::PADS]) -> Mode {
+    if mode != Mode::Auto || own == [None; super::PADS] {
+        return mode;
+    }
+    let mode = both_if_own(own, beside_xbox());
+    if mode == Mode::Auto {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "host pads: PlayStation pads are not read over HID while XInput has a pad that may stand for one (XIAOHU_DUALSENSE=1: both are)"
+            );
+        });
+    }
+    mode
+}
+
+#[cfg(any(windows, test))]
+fn both_if_own(own: [Option<bool>; super::PADS], switch: bool) -> Mode {
+    if switch && own.iter().flatten().all(|&own| own) { Mode::Both } else { Mode::Auto }
 }
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge or DualShock 4) is
@@ -2711,6 +2807,27 @@ mod host {
             if !still_open {
                 break;
             }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// For a panic that may be caught: every motor and trigger is let go, and the
+    /// readers read on. They send it with the next report, so this waits as long
+    /// as [`stop_rumble_and_wait`] at most, and for no lock.
+    pub(in super::super) fn rest() {
+        super::let_triggers_go();
+        if let Ok(mut pads) = PADS.try_lock() {
+            for pad in pads.iter_mut() {
+                pad.rumble = (0, 0);
+            }
+            RUMBLE_GEN.fetch_add(1, Ordering::Release);
+        }
+        let shaking = || {
+            PADS.try_lock()
+                .is_ok_and(|pads| pads.iter().any(|pad| pad.rumble_active || pad.triggers_active))
+        };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while shaking() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -3540,6 +3657,46 @@ mod tests {
             slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
             Some(physical)
         );
+    }
+
+    #[test]
+    fn a_dualsense_plays_beside_an_xbox_pad_that_cannot_be_its_double() {
+        let sony = PadState { buttons: A, ..PadState::default() };
+        let xbox = PadState { buttons: Y, ..PadState::default() };
+        let xinput = [Some(xbox), None, None, None];
+        let read = |ids: (u16, u16), switch: bool| {
+            let own = [Some(is_microsofts_own(ids.0, ids.1)), None, None, None];
+            let mut assigned = [None; super::super::PADS];
+            slots(both_if_own(own, switch), xinput, &mut assigned, || vec![(1, sony)])
+        };
+        // An Xbox Series pad over Bluetooth, and by Windows' own driver.
+        for ids in [(0x045E, 0x0B13), (0x045E, 0x02FF)] {
+            assert_eq!(read(ids, true), [Some(xbox), Some(sony), None, None], "{ids:04x?}");
+            assert_eq!(read(ids, false), xinput, "as before with the switch off");
+        }
+        // What the programs make of a PlayStation pad, Steam's own, and no ids.
+        for ids in [(0x045E, 0x028E), (0x28DE, 0x11FF), (0, 0)] {
+            assert_eq!(read(ids, true), xinput, "{ids:04x?}");
+        }
+        // One of them beside a real one: it may be the DualSense's.
+        assert_eq!(both_if_own([Some(true), Some(false), None, None], true), Mode::Auto);
+    }
+
+    #[test]
+    fn no_pad_is_read_a_second_way_unless_the_player_asks_for_it() {
+        // DS4Windows and the like make an Xbox pad of the DualSense: with both
+        // read, each press would count twice.
+        assert!(!if_asked(None));
+        assert!(!if_asked(Some(false)));
+        assert!(if_asked(Some(true)));
+        for (name, alias, on) in [
+            ("XIAOHU_DUALSENSE_BESIDE_XBOX", "VICTORY_DUALSENSE_BESIDE_XBOX", beside_xbox as fn() -> bool),
+            ("XIAOHU_DUALSENSE_HID_WITH_SDL", "VICTORY_DUALSENSE_HID_WITH_SDL", hid_with_sdl_enabled as fn() -> bool),
+        ] {
+            if std::env::var_os(name).is_none() && std::env::var_os(alias).is_none() {
+                assert!(!on(), "{name}: off when unset");
+            }
+        }
     }
 
     #[test]

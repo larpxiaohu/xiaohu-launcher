@@ -614,6 +614,24 @@ pub fn format_weather_in_effect(status: crate::hooks::WeatherStatus, source: &st
     }
 }
 
+/// The upscaler that answers (`answers`: `xiaohu_gpu::dlss::upscaler`) where the
+/// row says `chosen`, any but off: another stands in for one that is not there.
+/// The title's own as an error, for it has neither quality nor preset of ours.
+fn upscaler_in_effect(chosen: &str, answers: u32) -> Result<&'static str, String> {
+    use xiaohu_gpu::dlss::{DLSS, FSR, XESS};
+    match answers {
+        XESS => Ok("XeSS"),
+        FSR => Ok("FSR"),
+        DLSS => Ok("DLSS"),
+        _ => match chosen.to_ascii_lowercase().as_str() {
+            "dlss" => Err("the title's own (DLSS is not there)".to_owned()),
+            "fsr" => Err("the title's own (FSR is not there)".to_owned()),
+            "xess" => Err("the title's own (XeSS is not there)".to_owned()),
+            _ => Ok("auto"),
+        },
+    }
+}
+
 /// Collects all finalized startup settings and writes the `in effect:` block via `tracing::info!`.
 #[allow(clippy::too_many_arguments)]
 pub fn log_startup(
@@ -667,38 +685,22 @@ pub fn log_startup(
     let active_preset = xiaohu_gpu::dlss::preset_label(xiaohu_gpu::dlss::active_preset());
     let upscaler = if up_val.eq_ignore_ascii_case("off") {
         "off".to_owned()
-    } else if up_val.eq_ignore_ascii_case("xess") && xiaohu_gpu::dlss::upscaler() == xiaohu_gpu::dlss::OWN {
-        "the title's own (XeSS is not there)".to_owned()
     } else {
-        let kind = if up_val.eq_ignore_ascii_case("dlss") {
-            "DLSS"
-        } else if up_val.eq_ignore_ascii_case("fsr") {
-            "FSR"
-        } else if up_val.eq_ignore_ascii_case("xess") {
-            match xiaohu_gpu::dlss::upscaler() {
-                xiaohu_gpu::dlss::XESS => "XeSS",
-                xiaohu_gpu::dlss::FSR => "FSR",
-                xiaohu_gpu::dlss::DLSS => "DLSS",
-                _ => "XeSS",
+        match upscaler_in_effect(&up_val, xiaohu_gpu::dlss::upscaler()) {
+            Err(own) => own,
+            Ok(kind) => {
+                let quality = upscaler_quality_summary(console, &up_mode_val, scale);
+                if kind == "FSR" || kind == "XeSS" {
+                    format!("{kind} {quality}")
+                } else {
+                    let p_label = if preset_val.eq_ignore_ascii_case("auto") {
+                        format!("preset {active_preset}")
+                    } else {
+                        format!("preset {}", preset_val.to_ascii_uppercase())
+                    };
+                    format!("{kind} {quality} {p_label}")
+                }
             }
-        } else {
-            match xiaohu_gpu::dlss::upscaler() {
-                xiaohu_gpu::dlss::XESS => "XeSS",
-                xiaohu_gpu::dlss::FSR => "FSR",
-                xiaohu_gpu::dlss::DLSS => "DLSS",
-                _ => "auto",
-            }
-        };
-        let quality = upscaler_quality_summary(console, &up_mode_val, scale);
-        if kind == "FSR" || kind == "XeSS" {
-            format!("{kind} {quality}")
-        } else {
-            let p_label = if preset_val.eq_ignore_ascii_case("auto") {
-                format!("preset {active_preset}")
-            } else {
-                format!("preset {}", preset_val.to_ascii_uppercase())
-            };
-            format!("{kind} {quality} {p_label}")
         }
     };
     let upscaler_source = if up_src != "default" {
@@ -815,6 +817,8 @@ pub fn log_startup(
     let rt_lift = xiaohu_shader::emit::hw_rt_lift();
     let (rt_in_effect, rt_why_not) = if !rt_asked {
         (false, None)
+    } else if !hw_rt_env && xiaohu_gpu::gtx::rays_stay_off_here() {
+        (false, Some("this card has no ray tracing of tier 1.1".to_owned()))
     } else if !hw_rt_env {
         (
             false,
@@ -1263,6 +1267,21 @@ mod tests {
         input.cpu_fast = "off (master off)".to_owned();
         let lines = format_block(&input);
         assert!(lines.iter().any(|l| l == "in effect: cpu fast: off (master off)"));
+    }
+
+    #[test]
+    fn the_start_names_the_upscaler_that_answers_not_the_one_that_is_missing() {
+        use xiaohu_gpu::dlss::{DLSS, FSR, OWN, XESS};
+        for chosen in ["dlss", "DLSS", "fsr", "xess", "default"] {
+            assert_eq!(upscaler_in_effect(chosen, DLSS), Ok("DLSS"), "{chosen}");
+            assert_eq!(upscaler_in_effect(chosen, FSR), Ok("FSR"), "{chosen}");
+            assert_eq!(upscaler_in_effect(chosen, XESS), Ok("XeSS"), "{chosen}");
+        }
+        // None of ours is there.
+        for (chosen, name) in [("dlss", "DLSS"), ("fsr", "FSR"), ("xess", "XeSS")] {
+            assert_eq!(upscaler_in_effect(chosen, OWN), Err(format!("the title's own ({name} is not there)")));
+        }
+        assert_eq!(upscaler_in_effect("default", OWN), Ok("auto"));
     }
 
     #[test]

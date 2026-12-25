@@ -437,7 +437,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOOT_FRAMES, Boot, STAND_S, STANDS, boot_due, parse_stall_s, stack_reason, stand_due};
+    use super::{BOOT_FRAMES, Boot, STAND_S, STANDS, boot_due, parse_stall_s, stack_reason, stall_dir, stand_due};
 
     /// The start's standstill is said in three steps, all of them before the
     /// watchdog's 30 s.
@@ -480,6 +480,17 @@ mod tests {
         assert!(!stand_due(STAND_S, BOOT_FRAMES, 0, 0));
         assert!(!stand_due(STAND_S, frame, 0, STANDS));
         assert!(stand_due(STAND_S + 1, frame, 1, STANDS));
+    }
+
+    #[test]
+    fn a_program_started_without_the_launcher_has_a_stall_log_too() {
+        let run = std::path::Path::new("run");
+        assert_eq!(stall_dir(Some(run), None), Some(run.to_path_buf()));
+        // The run's folder is the variable's one, read as the settings are (quotes, a relative path).
+        assert_eq!(stall_dir(Some(run), Some("\"run\"".into())), Some(run.to_path_buf()));
+        assert_eq!(stall_dir(None, Some("named".into())), Some("named".into()));
+        assert_eq!(stall_dir(None, Some("".into())), None);
+        assert_eq!(stall_dir(None, None), None);
     }
 
     #[test]
@@ -627,6 +638,17 @@ fn name_of(thread: u32) -> String {
     }
 }
 
+/// The folder `stalls.log` goes to: the run's data folder (`run`), where the
+/// marker files of a hang lie too. The launcher names it in `XIAOHU_DATA_DIR`
+/// (`named`); a program started directly has it in no variable.
+fn stall_dir(
+    run: Option<&std::path::Path>,
+    named: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    run.map(std::path::Path::to_path_buf)
+        .or_else(|| named.filter(|dir| !dir.is_empty()).map(std::path::PathBuf::from))
+}
+
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {
@@ -671,14 +693,14 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
-    // Into a file of its own first (`stalls.log` in `XIAOHU_DATA_DIR`):
+    // Into a file of its own first (`stalls.log` in the data folder):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
     #[cfg(test)]
-    let stall_dir = xiaohu_core::test_home::current().map(|h| h.join("data"));
+    let dir = xiaohu_core::test_home::current().map(|h| h.join("data"));
     #[cfg(not(test))]
-    let stall_dir = std::env::var_os("XIAOHU_DATA_DIR").map(std::path::PathBuf::from);
-    if let Some(dir) = stall_dir {
+    let dir = stall_dir(crate::dred_after_hang::data_dir(), std::env::var_os("XIAOHU_DATA_DIR"));
+    if let Some(dir) = dir {
         use std::io::Write;
         if let Ok(mut file) =
             std::fs::OpenOptions::new().create(true).append(true).open(dir.join("stalls.log"))

@@ -14,6 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use xiaohu_core::host_files::{copy_writable, remove_dir_all};
 use xiaohu_hle::settings::save_share;
 
 /// Default Xbox title ID (`7952987A`).
@@ -388,7 +389,7 @@ fn copy_dir_counted(from: &Path, to: &Path) -> io::Result<(usize, u64)> {
             files += f;
             bytes += b;
         } else if ft.is_file() {
-            let copied = std::fs::copy(entry.path(), &target)?;
+            let copied = copy_writable(&entry.path(), &target)?;
             files += 1;
             bytes += copied;
         }
@@ -422,7 +423,7 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = remove_dir_all(&self.0);
     }
 }
 
@@ -1399,6 +1400,39 @@ mod tests {
             let zip = save_share::read_zip_bytes(&std::fs::read(report.backup.unwrap()).unwrap()).unwrap();
             assert!(zip.iter().any(|(k, v)| k.contains(SLOT_0) && v == b"my slot 0"));
         }
+    }
+
+    /// Saves from a disc or a write-protected folder: what is put in place must be
+    /// the game's to write, or a save on a drive without hard links fails for good.
+    #[cfg(windows)]
+    #[test]
+    fn read_only_saves_are_imported_without_their_mark() {
+        let home = TempDir::new("read-only");
+        let (data_dir, ours) = home_with_saves(&home);
+        let shared = home.path().join("shared");
+        make_container(&shared, SLOT_15, 1, "their slot 15");
+        let marked = |path: &Path| std::fs::metadata(path).unwrap().permissions().readonly();
+        let own = ours.join(SLOT_0).join("v3").join("0");
+        let theirs = shared.join(SLOT_15).join("v1");
+        for file in [theirs.join("0"), theirs.join("manifest"), own.clone()] {
+            let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&file, permissions).unwrap();
+        }
+        import_save(&data_dir, DEFAULT_TITLE_ID, &shared).unwrap();
+        let now = ours.join(SLOT_15).join("v1");
+        assert_eq!(read_file(&now.join("0")), "their slot 15");
+        assert_eq!(read_file(&own), "my slot 0");
+        for file in [now.join("0"), now.join("manifest"), own] {
+            assert!(!marked(&file), "{}", file.display());
+        }
+        assert!(marked(&theirs.join("0")), "the source stays as it is");
+        let left: Vec<String> = std::fs::read_dir(data_dir.join(DEFAULT_TITLE_ID))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

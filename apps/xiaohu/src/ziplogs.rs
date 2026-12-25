@@ -1,271 +1,29 @@
 //! `xiaohu zip-logs`: bundles the latest Xiaohu logs and settings into a
-//! single `.zip` with the user's own profile path and common profile paths
-//! redacted in text entries.
+//! single `.zip`, with who the player is taken out of every text
+//! ([`crate::privacy`]).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
+
+use crate::privacy::Mask;
 
 /// Classic ZIP reserves the all-ones count as the ZIP64 sentinel.
 const MAX_CLASSIC_ZIP_ENTRIES: usize = u16::MAX as usize - 1;
 /// Classic ZIP reserves the all-ones 32-bit size/offset as the ZIP64 sentinel.
 const MAX_CLASSIC_ZIP32_FIELD: u64 = u32::MAX as u64 - 1;
 
-// Wine's Windows user can differ from the host account. Match the profile
-// directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut copied = 0;
-    let sep = ['/', '\\'];
-    for (i, _) in input.match_indices(sep) {
-        if i < copied {
-            continue;
-        }
-        // Only absolute paths. Leave ordinary asset folders like data/users/ intact.
-        if input[..i]
-            .ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\'))
-        {
-            continue;
-        }
-        if input[i..].starts_with("//")
-            && (input[..i].ends_with("http:") || input[..i].ends_with("https:"))
-        {
-            continue;
-        }
-        let path = input[i..].trim_start_matches(sep);
-        let Some(end) = path.find(sep) else { continue };
-        let root = &path[..end];
-        if !root.eq_ignore_ascii_case("Users") && !root.eq_ignore_ascii_case("home") {
-            continue;
-        }
-        let rest = path[end..].trim_start_matches(sep);
-        let user = rest
-            .split(['/', '\\', '"', '\r', '\n', '\t', '\0'])
-            .next()
-            .unwrap_or_default();
-        // Preserve a trailing diagnostic. A space alone can be part of the name.
-        let user = user.split_once(": ").map_or(user, |(name, _)| name);
-        if user.is_empty() || matches!(user, "." | ".." | "<user>") {
-            continue;
-        }
-        let start = input.len() - rest.len();
-        out.push_str(&input[copied..start]);
-        out.push_str("<user>");
-        copied = start + user.len();
-    }
-    out.push_str(&input[copied..]);
-    out
-}
-
-#[cfg(test)]
-mod redaction_tests {
-    use super::{add_text_file, sanitize_text};
-    use std::collections::HashSet;
-
-    #[test]
-    fn masks_profile_components_without_relying_on_the_process_username() {
-        for (input, expected) in [
-            (r"D:\uSeRs\Example Name\logs", r"D:\uSeRs\<user>\logs"),
-            (r"C:/Users/Tést-user\cache", r"C:/Users/<user>\cache"),
-            (r"Z:\home\host-user\game", r"Z:\home\<user>\game"),
-            (
-                r#"{"path":"C:\\Users\\Example\\file"}"#,
-                r#"{"path":"C:\\Users\\<user>\\file"}"#,
-            ),
-            (
-                "a=/home/x/a b=/home/y/b",
-                "a=/home/<user>/a b=/home/<user>/b",
-            ),
-            ("\"/home/Example Name\"\r\nnext", "\"/home/<user>\"\r\nnext"),
-        ] {
-            assert_eq!(sanitize_text(input), expected);
-            assert_eq!(sanitize_text(expected), expected);
-        }
-    }
-
-    #[test]
-    fn preserves_unrelated_diagnostics() {
-        assert_eq!(
-            sanitize_text(r"C:\Users\Example Name: access denied"),
-            r"C:\Users\<user>: access denied"
-        );
-        assert_eq!(
-            sanitize_text("https://users/example/log"),
-            "https://users/example/log"
-        );
-        let input = r"data/users/mesh /home/../lib D:\UsersBackup\file C:\Users\";
-        assert_eq!(sanitize_text(input), input);
-    }
-
-    #[test]
-    fn text_log_entry_masks_windows_username_in_path() {
-        let dir = std::env::temp_dir().join(format!("xiaohu-zip-redact-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("play.log");
-        std::fs::write(
-            &log,
-            "INFO start: C:\\Users\\Tester Name\\AppData\\Local\\victory\\logs\\xiaohu.log\r\n",
-        )
-        .unwrap();
-
-        let mut entries = Vec::new();
-        let mut seen = HashSet::new();
-        add_text_file(&mut entries, &mut seen, "logs/play.log".to_owned(), &log);
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        assert_eq!(entries.len(), 1);
-        let content = String::from_utf8(entries[0].1.clone()).unwrap();
-        assert!(!content.contains("Tester Name"), "username leaked: {content}");
-        assert!(
-            content.contains(r"C:\Users\<user>\AppData\Local\victory\logs\xiaohu.log"),
-            "unexpected redacted output: {content}"
-        );
-    }
-}
-
-/// The components of a profile folder's path (`D:\Profiles\Alice` gives
-/// `D:`, `Profiles`, `Alice`), for [`redact_profile`]; `None` for a path
-/// with no folder above its last component, where there is nothing to tell
-/// the profile's name from any other word.
-fn profile_components(profile: &str) -> Option<Vec<&str>> {
-    let parts: Vec<&str> = profile
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    (parts.len() >= 2).then_some(parts)
-}
-
-/// Where `component` ends in `text` if `text` starts with it, compared
-/// without regard to case.
-fn component_end(text: &str, component: &str) -> Option<usize> {
-    let mut rest = text.char_indices();
-    let mut end = 0;
-    for wanted in component.chars() {
-        let (at, found) = rest.next()?;
-        if !found.to_lowercase().eq(wanted.to_lowercase()) {
-            return None;
-        }
-        end = at + found.len_utf8();
-    }
-    Some(end)
-}
-
-/// Whether a path component can end where `rest` begins: at the end of the
-/// text, at a separator, or at a character that closes a path in a log
-/// line. A letter, a digit or another character of a name means a longer
-/// name that only starts alike (`Alice2`, `Alice.bak`), which is not the
-/// profile's.
-fn ends_component(rest: &str) -> bool {
-    let mut chars = rest.chars();
-    match chars.next() {
-        None => true,
-        Some('.') => chars.next().is_none_or(char::is_whitespace),
-        Some(c) => {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '/' | '\\'
-                        | '"'
-                        | '\''
-                        | '\0'
-                        | ':'
-                        | ','
-                        | ';'
-                        | ')'
-                        | ']'
-                        | '}'
-                        | '<'
-                        | '>'
-                        | '|'
-                        | '?'
-                        | '*'
-                )
-        }
-    }
-}
-
-/// `input` with the last component of the user's own profile folder
-/// replaced by `<user>` wherever the folder's whole path is written:
-/// in any case, with either separator, and with separators doubled as an
-/// escaped path has them. [`sanitize_text`] knows a profile by the folder
-/// above it (`Users`, `home`); this one knows the folder Windows gives
-/// (`USERPROFILE`), which can be anywhere (`D:\Profiles\Alice`) and need not
-/// be named as the account is.
-fn redact_profile(input: &str, profile: &str) -> String {
-    let Some(parts) = profile_components(profile) else {
-        return input.to_owned();
-    };
-    let sep = ['/', '\\'];
-    let mut out = String::with_capacity(input.len());
-    let mut copied = 0;
-    for (start, _) in input.char_indices() {
-        if start < copied {
-            continue;
-        }
-        // Not in the middle of a longer word (`XD:\Profiles\Alice`).
-        if input[..start].ends_with(char::is_alphanumeric) {
-            continue;
-        }
-        let mut at = start;
-        let mut name = start;
-        let mut matched = true;
-        for (i, part) in parts.iter().enumerate() {
-            if i > 0 {
-                let after = input[at..].trim_start_matches(sep);
-                if after.len() == input.len() - at {
-                    matched = false;
-                    break;
-                }
-                at = input.len() - after.len();
-            }
-            name = at;
-            match component_end(&input[at..], part) {
-                Some(len) => at += len,
-                None => {
-                    matched = false;
-                    break;
-                }
-            }
-        }
-        if matched && ends_component(&input[at..]) {
-            out.push_str(&input[copied..name]);
-            out.push_str("<user>");
-            copied = at;
-        }
-    }
-    out.push_str(&input[copied..]);
-    out
-}
-
-/// The user's profile folder as Windows gives it (`USERPROFILE`), read once.
-fn own_profile() -> Option<&'static str> {
-    static PROFILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PROFILE
-        .get_or_init(|| std::env::var("USERPROFILE").ok().filter(|p| !p.trim().is_empty()))
-        .as_deref()
-}
-
-/// Every redaction of a text entry: the user's own profile folder by its
-/// exact path ([`redact_profile`]), then profile folders by where they
-/// lie ([`sanitize_text`]).
-fn redact(input: &str, profile: Option<&str>) -> String {
-    let clean = match profile {
-        Some(profile) => sanitize_text(&redact_profile(input, profile)),
-        None => sanitize_text(input),
-    };
-    // Older loader errors include the installation path, even outside a profile.
+/// Every redaction of a text entry: the installation's folder in older loader
+/// errors, then who the player is ([`Mask`]).
+fn redact(input: &str, mask: &Mask) -> String {
     const PREFIX: &str = "Error: preparing ";
-    if !clean.contains(PREFIX) {
-        return clean;
-    }
-    let mut out = String::with_capacity(clean.len());
-    for line in clean.split_inclusive('\n') {
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
         if let Some((before, rest)) = line.split_once(PREFIX) {
             let path = rest.split_once(": ").map_or(rest.trim_end_matches(['\r', '\n']), |(p, _)| p);
             if let Some((_, leaf)) = path.rsplit_once(['/', '\\'])
@@ -281,228 +39,13 @@ fn redact(input: &str, profile: Option<&str>) -> String {
         }
         out.push_str(line);
     }
-    out
+    mask.text(&out)
 }
 
 #[test]
 fn legacy_prepare_error_keeps_only_the_dll_leaf() {
-    let path = std::env::temp_dir().join("sample.dll");
-    let log = format!("Error: preparing {}: malformed image\r\n", path.display());
-    assert_eq!(redact(&log, None), "Error: preparing <path> sample.dll: malformed image\r\n");
-}
-
-#[cfg(test)]
-mod profile_redaction_tests {
-    use super::{redact, redact_profile};
-
-    #[test]
-    fn a_profile_outside_users_is_redacted_by_its_exact_path() {
-        // No `Users` or `home` above it, and not named as the account is:
-        // only the path Windows gives finds it.
-        let profile = r"D:\Profiles\Alice";
-        for (input, expected) in [
-            (
-                r"cache D:\Profiles\Alice\AppData\Local\victory",
-                r"cache D:\Profiles\<user>\AppData\Local\victory",
-            ),
-            (r"d:/profiles/ALICE/x", r"d:/profiles/<user>/x"),
-            (
-                r#"{"path":"D:\\Profiles\\Alice\\file"}"#,
-                r#"{"path":"D:\\Profiles\\<user>\\file"}"#,
-            ),
-            (
-                "folder=D:\\Profiles\\Alice\r\nnext",
-                "folder=D:\\Profiles\\<user>\r\nnext",
-            ),
-            (
-                r"D:\Profiles\Alice: access denied",
-                r"D:\Profiles\<user>: access denied",
-            ),
-            (r"D:\Profiles\Alice", r"D:\Profiles\<user>"),
-            (
-                r"a D:\Profiles\Alice\x b D:/Profiles/Alice/y",
-                r"a D:\Profiles\<user>\x b D:/Profiles/<user>/y",
-            ),
-            (r"left D:\Profiles\Alice.", r"left D:\Profiles\<user>."),
-        ] {
-            assert_eq!(redact_profile(input, profile), expected);
-            // What is redacted stays as it is.
-            assert_eq!(redact_profile(expected, profile), expected);
-            assert_eq!(redact(input, Some(profile)), expected);
-        }
-    }
-
-    #[test]
-    fn a_longer_name_that_starts_alike_is_left_alone() {
-        let profile = r"D:\Profiles\Alice";
-        for input in [
-            r"D:\Profiles\Alice2\file",
-            r"D:\Profiles\Alice.bak\file",
-            r"D:\Profiles\Alice_old",
-            r"D:\Profiles\Alicia\file",
-            r"XD:\Profiles\Alice\file",
-            r"D:\Profiles2\Alice\file",
-            r"D:\Profiles",
-            r"Alice opened D:\Profiles",
-            "",
-        ] {
-            assert_eq!(redact_profile(input, profile), input, "{input}");
-        }
-    }
-
-    #[test]
-    fn short_and_unicode_names_and_other_drives_are_redacted() {
-        assert_eq!(redact_profile(r"E:\P\A\log", r"E:\P\A"), r"E:\P\<user>\log");
-        assert_eq!(redact_profile(r"E:\P\AB\log", r"E:\P\A"), r"E:\P\AB\log");
-        assert_eq!(
-            redact_profile(r"x:\хранилище\ЖЕНЯ\play.log", r"X:\Хранилище\Женя"),
-            r"x:\хранилище\<user>\play.log"
-        );
-        assert_eq!(
-            redact_profile(r"\\server\share\Tést-user\cache", r"\\server\share\Tést-user"),
-            r"\\server\share\<user>\cache"
-        );
-    }
-
-    #[test]
-    fn a_profile_with_no_folder_above_it_redacts_nothing() {
-        for profile in ["", "Alice", r"D:\", "/"] {
-            assert_eq!(
-                redact_profile(r"D:\ Alice D:\Alice", profile),
-                r"D:\ Alice D:\Alice"
-            );
-        }
-    }
-
-    #[test]
-    fn the_exact_path_and_the_common_folders_are_both_redacted() {
-        // The account's name differs from its folder's, and a second
-        // profile is named on the same line.
-        let line = r"C:\Users\Bob\x and D:\Profiles\Alice\y";
-        assert_eq!(
-            redact(line, Some(r"D:\Profiles\Alice")),
-            r"C:\Users\<user>\x and D:\Profiles\<user>\y"
-        );
-        // Without a profile folder to go by, the common folders still are.
-        assert_eq!(
-            redact(line, None),
-            r"C:\Users\<user>\x and D:\Profiles\Alice\y"
-        );
-        // A profile under `Users` is redacted once, not twice.
-        assert_eq!(
-            redact(r"C:\Users\Alice\x", Some(r"C:\Users\Alice")),
-            r"C:\Users\<user>\x"
-        );
-    }
-
-    #[test]
-    fn realistic_log_lines_mask_profile_paths_across_formats() {
-        // 1. Standard C:\Users\<name> profile with realistic runtime log lines.
-        let std_profile = r"C:\Users\Alice";
-        for (input, expected) in [
-            // key=value fields (unquoted)
-            (
-                r"2026-12-07T21:21:47Z INFO xiaohu_hle::modules::dstorage::store: dstorage store: read dir=C:\Users\Alice\AppData\Local\victory\cache\dstorage entries=11892",
-                r"2026-12-07T21:21:47Z INFO xiaohu_hle::modules::dstorage::store: dstorage store: read dir=C:\Users\<user>\AppData\Local\victory\cache\dstorage entries=11892",
-            ),
-            (
-                r"2026-12-07T21:21:47Z INFO xiaohu_loader::windows: image mapped base=0x7ffb74b00000 path=C:\Users\Alice\AppData\Local\victory\cache\images\xiaohu-image-1234.dll",
-                r"2026-12-07T21:21:47Z INFO xiaohu_loader::windows: image mapped base=0x7ffb74b00000 path=C:\Users\<user>\AppData\Local\victory\cache\images\xiaohu-image-1234.dll",
-            ),
-            // Game folder under the profile, quoted (single and double)
-            (
-                r#"# console=series-x switches: VICTORY_MENU_ARGS=play 'C:\Users\Alice\Games\MyTitle\game_scarlett_master.exe' --res '1440'"#,
-                r#"# console=series-x switches: VICTORY_MENU_ARGS=play 'C:\Users\<user>\Games\MyTitle\game_scarlett_master.exe' --res '1440'"#,
-            ),
-            (
-                r#"INFO victory: loaded path="C:\Users\Alice\Desktop\MyTitle\victory-settings.txt" entries=7"#,
-                r#"INFO victory: loaded path="C:\Users\<user>\Desktop\MyTitle\victory-settings.txt" entries=7"#,
-            ),
-            // Forward, backward, and mixed slashes + extended-length prefix (profile in the middle)
-            (
-                r"INFO victory: cache=c:/users/ALICE/AppData/Local/victory/shaders mix=C:/Users/Alice\AppData\Local/victory",
-                r"INFO victory: cache=c:/users/<user>/AppData/Local/victory/shaders mix=C:/Users/<user>\AppData\Local/victory",
-            ),
-            (
-                r"INFO victory: open path=\\?\C:\Users\Alice\AppData\Local\victory\logs\xiaohu.log uri=file:///C:/Users/Alice/AppData/Local/victory",
-                r"INFO victory: open path=\\?\C:\Users\<user>\AppData\Local\victory\logs\xiaohu.log uri=file:///C:/Users/<user>/AppData/Local/victory",
-            ),
-            // Short 8.3 form under C:\Users\ is masked by sanitize_text
-            (
-                r"INFO victory: temp=C:\Users\ALICES~1\AppData\Local\Temp\xiaohu.tmp",
-                r"INFO victory: temp=C:\Users\<user>\AppData\Local\Temp\xiaohu.tmp",
-            ),
-        ] {
-            let masked = redact(input, Some(std_profile));
-            assert_eq!(masked, expected);
-            assert!(!masked.contains("Alice"), "name leaked in: {masked}");
-            assert!(!masked.contains("ALICES~1"), "short name leaked in: {masked}");
-        }
-
-        // 2. Profile outside C:\Users with a space in the name.
-        let space_profile = r"D:\Profiles\Jane Doe";
-        for (input, expected) in [
-            (
-                r"dir=D:\Profiles\Jane Doe\AppData\Local\victory\cache\dstorage entries=42",
-                r"dir=D:\Profiles\<user>\AppData\Local\victory\cache\dstorage entries=42",
-            ),
-            (
-                r#"exe="D:\Profiles\Jane Doe\Games\MyTitle\game_scarlett_master.exe""#,
-                r#"exe="D:\Profiles\<user>\Games\MyTitle\game_scarlett_master.exe""#,
-            ),
-            (
-                r"path=d:/profiles/jane doe/Desktop/Title/game.exe",
-                r"path=d:/profiles/<user>/Desktop/Title/game.exe",
-            ),
-            (
-                r"open=\\?\D:\Profiles\Jane Doe\AppData\Local\victory\logs\xiaohu.log",
-                r"open=\\?\D:\Profiles\<user>\AppData\Local\victory\logs\xiaohu.log",
-            ),
-            (
-                r"dir=C:\Users\Jane Doe\AppData\Local\victory\logs\xiaohu.log",
-                r"dir=C:\Users\<user>\AppData\Local\victory\logs\xiaohu.log",
-            ),
-        ] {
-            let masked = redact(input, Some(space_profile));
-            assert_eq!(masked, expected);
-            assert!(!masked.to_lowercase().contains("jane doe"), "space name leaked: {masked}");
-        }
-
-        // 3. Profile with non-ASCII letters (both under Users and outside Users, case-folded).
-        let unicode_profile = r"D:\Profiles\Mária Kováč";
-        for (input, expected) in [
-            (
-                r"dir=D:\Profiles\Mária Kováč\AppData\Local\victory\cache",
-                r"dir=D:\Profiles\<user>\AppData\Local\victory\cache",
-            ),
-            (
-                r"dir=d:/profiles/mária kováč/Games/Title/game.exe",
-                r"dir=d:/profiles/<user>/Games/Title/game.exe",
-            ),
-            (
-                r#"path="C:\Users\Mária Kováč\AppData\Local\victory\logs\xiaohu.log""#,
-                r#"path="C:\Users\<user>\AppData\Local\victory\logs\xiaohu.log""#,
-            ),
-        ] {
-            let masked = redact(input, Some(unicode_profile));
-            assert_eq!(masked, expected);
-            assert!(
-                !masked.to_lowercase().contains("mária"),
-                "non-ASCII name leaked: {masked}"
-            );
-        }
-
-        // 4. Documented limits that intentionally or currently slip through:
-        // - 8.3 short form outside Users/home (no GetShortPathNameW lookup)
-        // - NT device / WSL prefix immediately before Users (alphanumeric before separator)
-        // - bare username outside a profile path
-        let short_custom = r"temp=D:\Profiles\JANEDO~1\AppData\Local\Temp\x.tmp";
-        assert_eq!(redact(short_custom, Some(space_profile)), short_custom);
-        let nt_device = r"path=\Device\HarddiskVolume3\Users\Alice\AppData\Local\victory";
-        assert_eq!(redact(nt_device, Some(std_profile)), nt_device);
-        let bare = "account=Alice game=E:\\Alice\\Title\\game.exe";
-        assert_eq!(redact(bare, Some(std_profile)), bare);
-    }
+    let log = concat!(r"Error: preparing C:\Users\Jane Doe\my game\sample.dll: malformed image", "\r\n");
+    assert_eq!(redact(log, &Mask::new(&[], &[])), "Error: preparing <path> sample.dll: malformed image\r\n");
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -723,21 +266,68 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// The most bytes one file gives to the zip, which is made in memory. A log is
+/// a few MB; one with every debug line on can have gigabytes.
+const TEXT_MOST: u64 = 16 << 20;
+/// The same once the zip holds [`ZIP_PLENTY`].
+const TEXT_MOST_LATE: u64 = 2 << 20;
+const ZIP_PLENTY: usize = 256 << 20;
+/// How much of the most is a long file's beginning, where a log names the
+/// build, the PC and the switches. The rest is its end.
+const TEXT_HEAD: u64 = 1 << 20;
+
+/// The text of the file `path`. Of one longer than `most` bytes the first
+/// `head` and the last, whole lines only (what is left of a cut line does not
+/// show what must be masked in it), and between them a line that says so.
+fn read_text(path: &Path, most: u64, head: u64) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut read = |from: u64, count: u64| -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        file.seek(SeekFrom::Start(from))?;
+        Read::by_ref(&mut file).take(count).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    if len <= most {
+        return Ok(decode_text(&read(0, most)?));
+    }
+    let first = read(0, head)?;
+    // The end is read as the byte order mark says, from the start of a character of 2 or 4 bytes.
+    let mark = match first[..] {
+        [0xFF, 0xFE, 0, 0, ..] | [0, 0, 0xFE, 0xFF, ..] => 4,
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] => 2,
+        _ => 0,
+    };
+    let from = (len - (most - head)).next_multiple_of(4);
+    let mut last = first[..mark].to_vec();
+    last.extend(read(from, most - head)?);
+    let (first, last) = (decode_text(&first), decode_text(&last));
+    let first = &first[..first.rfind('\n').map_or(0, |i| i + 1)];
+    let last = last.find('\n').map_or("", |i| &last[i + 1..]);
+    Ok(format!(
+        "{first}[... left out here: the middle of this file, which has {} KB; its last {} KB follow ...]\n{last}",
+        len.div_ceil(1024),
+        (most - head).div_ceil(1024),
+    ))
+}
+
 fn add_text_file(
     entries: &mut Vec<(String, Vec<u8>)>,
     seen: &mut HashSet<String>,
     zip_name: String,
     path: &Path,
 ) {
+    let mask = Mask::of_this_pc();
     if !seen.insert(zip_name.to_ascii_lowercase()) {
         return;
     }
-    if let Ok(bytes) = fs::read(path) {
-        let text = decode_text(&bytes);
+    let held: usize = entries.iter().map(|(_, data)| data.len()).sum();
+    let most = if held < ZIP_PLENTY { TEXT_MOST } else { TEXT_MOST_LATE };
+    if let Ok(text) = read_text(path, most, TEXT_HEAD) {
         if text.contains('\0') {
             return; // Unrecognized wide or binary content cannot be reliably redacted.
         }
-        let clean = redact(&text, own_profile());
+        let clean = redact(&text, mask);
         entries.push((zip_name, clean.into_bytes()));
     }
 }
@@ -787,27 +377,90 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<Pat
     }
 }
 
-/// Whether a file in a logs folder goes into the zip: the logs, text files
-/// diagnostics leave there (`*.txt`), and a launcher's separate stderr
-/// sidecar (`play.log.err`).
+/// How the files begin that this program, its launchers and their diagnostics
+/// write into a logs folder. What else lies there is another program's or the
+/// player's own, and stays.
+const OUR_LOGS: [&str; 11] = [
+    "victory", "xiaohu", "play", "launcher", "shader-build", "last-run", "stack", "stall", "trigger-trace", "tester",
+    "arc_",
+];
+
+/// Whether a file in a logs folder goes into the zip: of [`OUR_LOGS`] the logs,
+/// the text files diagnostics leave there (`*.txt`), and a launcher's separate
+/// stderr sidecar (`play.log.err`).
 fn is_log_text(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("play.log.err"))
-        || path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("log") || e.eq_ignore_ascii_case("txt"))
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
+    OUR_LOGS.iter().any(|ours| name.starts_with(ours))
+        && (name == "play.log.err" || name.ends_with(".log") || name.ends_with(".txt"))
+}
+
+/// The name a log goes into the zip under, and its ending apart: between how
+/// ours begin ([`OUR_LOGS`]) and the ending it can hold the player's name. No
+/// `<user>` there, nor another character Windows refuses in a file's name: its
+/// Explorer would not unpack the zip.
+fn entry_name(name: &str, mask: &Mask) -> (String, String) {
+    let small = name.to_ascii_lowercase();
+    let head = OUR_LOGS.iter().filter(|ours| small.starts_with(**ours)).map(|ours| ours.len()).max().unwrap_or(0);
+    let ending = [".log.err", ".log", ".txt"].iter().find(|e| small.ends_with(**e)).map_or(0, |e| e.len());
+    let end = (name.len() - ending).max(head);
+    let own: String = mask
+        .text(&name[head..end])
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>'))
+        .map(|c| if c.is_control() || matches!(c, ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { c })
+        .collect();
+    (format!("{}{own}", &name[..head]), name[end..].to_owned())
 }
 
 /// The text files the layer keeps beside its compiled pipelines, which a
-/// report on pipelines compiled again or drawn wrong needs and which are in
-/// no logs folder: the static samplers' order (Wine) and the pipelines
-/// lists.
-const PIPELINE_NOTES: [&str; 3] = [
+/// report on pipelines compiled again, drawn wrong or ending the game needs
+/// and which are in no logs folder: the static samplers' order (Wine), the
+/// pipelines lists, and what the driver's compiler was at when a run ended,
+/// was found guilty of or crashed at under AMD's guard.
+const PIPELINE_NOTES: [&str; 6] = [
     "static-samplers.txt",
     "quad-pipelines.txt",
     "drawn-pipelines.txt",
+    "compiling.txt",
+    "compile-crashes.txt",
+    "warm-bad.txt",
 ];
-/// The largest of them taken: they are lists of names, a few hundred KB.
-const PIPELINE_NOTE_MAX: u64 = 8 << 20;
+
+/// What the layer writes into the data folder itself: which threads waited for
+/// what when the game stood still, and that the graphics card was lost.
+const DATA_NOTES: [&str; 3] = ["stalls.log", "device-removed.marker", "gpu-hang-seen.marker"];
+
+/// Adds [`DATA_NOTES`] and each title's `crashes.log` and `settings.ini` from
+/// `dirs`, the first folder that has one of a name.
+fn add_data_files(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    seen: &mut HashSet<String>,
+    dirs: &[PathBuf],
+) {
+    for data_dir in dirs {
+        for name in DATA_NOTES {
+            let path = data_dir.join(name);
+            // (`stalls.log` grows from run to run and nothing shortens it: [`read_text`].)
+            if path.is_file() {
+                add_text_file(entries, seen, format!("data/{name}"), &path);
+            }
+        }
+        let Ok(rd) = fs::read_dir(data_dir) else { continue };
+        for ent in rd.flatten() {
+            let sub = ent.path();
+            let title_id = ent.file_name().to_string_lossy().into_owned();
+            // (Not a folder somebody named by hand, a copy of the saves for one.)
+            if sub.is_dir() && title_id.len() == 8 && title_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                for fname in ["crashes.log", "settings.ini"] {
+                    let p = sub.join(fname);
+                    if p.is_file() {
+                        add_text_file(entries, seen, format!("data/{title_id}/{fname}"), &p);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// The pipelines folders to look in, the one in use first: the folder
 /// `xiaohu run` takes, `XIAOHU_PIPELINE_CACHE_DIR` (`env`) else
@@ -844,9 +497,7 @@ fn add_pipeline_notes(
 ) {
     for name in PIPELINE_NOTES {
         let found = dirs.iter().map(|dir| dir.join(name)).find(|p| p.is_file());
-        if let Some(path) = found
-            && fs::metadata(&path).is_ok_and(|m| m.len() <= PIPELINE_NOTE_MAX)
-        {
+        if let Some(path) = found {
             add_text_file(entries, seen, format!("cache/pipelines/{name}"), &path);
         }
     }
@@ -898,7 +549,15 @@ fn add_logs(
             let logs = rd.flatten().map(|ent| ent.path()).filter(|p| p.is_file() && is_log_text(p)).collect();
             for p in without_old_launcher_logs(logs) {
                 if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                    add_text_file(entries, seen, format!("{prefix}/{name}"), &p);
+                    let (name, ending) = entry_name(&name, Mask::of_this_pc());
+                    let mut zip_name = format!("{prefix}/{name}{ending}");
+                    // (Two files can have one name once the player's is out of it.)
+                    let mut n = 2;
+                    while seen.contains(&zip_name.to_ascii_lowercase()) {
+                        zip_name = format!("{prefix}/{name}-{n}{ending}");
+                        n += 1;
+                    }
+                    add_text_file(entries, seen, zip_name, &p);
                 }
             }
         }
@@ -1048,23 +707,9 @@ pub fn run() -> Result<()> {
         add_file("controls.ini".to_owned(), &controls);
     }
 
-    // 3. data\*\crashes.log & settings.ini (from Xiaohu/Victory data_dir, plus portable data\)
-    for data_dir in data_dirs(configured, env_set, root) {
-        if let Ok(rd) = fs::read_dir(&data_dir) {
-            for ent in rd.flatten() {
-                let sub = ent.path();
-                if sub.is_dir() {
-                    let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
-                        let p = sub.join(fname);
-                        if p.is_file() {
-                            add_file(format!("data/{title_id}/{fname}"), &p);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // 3. data\stalls.log and the hang markers, data\*\crashes.log & settings.ini (from
+    // Xiaohu/Victory data_dir, plus portable data\)
+    add_data_files(&mut entries, &mut seen, &data_dirs(configured, env_set, root));
 
     // 4. the text files beside the compiled pipelines
     let env = std::env::var_os("XIAOHU_PIPELINE_CACHE_DIR")
@@ -1109,7 +754,7 @@ pub fn run() -> Result<()> {
         .map_or(0, |m| m.len())
         .div_ceil(1024);
     println!("Xiaohu logs zipped ({kb} KB): {}", zip_path.display());
-    println!("Review the ZIP before sharing. File names and other personal information may remain.");
+    println!("Names, e-mail addresses and folders below your user folder are taken out. Look through the ZIP before sharing all the same.");
     Ok(())
 }
 
@@ -1419,7 +1064,7 @@ mod tests {
 
 #[cfg(test)]
 mod contents_tests {
-    use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+    use super::{PIPELINE_NOTES, add_data_files, add_logs, add_pipeline_notes, pipeline_dirs};
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
@@ -1437,7 +1082,7 @@ mod contents_tests {
         let root = scratch("logs");
         let logs = root.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
-        for name in ["play.log", "stacks.TXT", "xiaohu-logs-1.zip", "frame.png"] {
+        for name in ["play.log", "stacks.TXT", "xiaohu-logs-1.zip", "frame.png", "my diary.txt", "othermod.log"] {
             std::fs::write(logs.join(name), name).unwrap();
         }
         let mut entries = Vec::new();
@@ -1447,6 +1092,49 @@ mod contents_tests {
         let mut names: Vec<_> = entries.into_iter().map(|(name, _)| name).collect();
         names.sort();
         assert_eq!(names, ["logs/play.log", "logs/stacks.TXT"]);
+    }
+
+    /// After a stall, a lost card or a crash in the driver's compiler the notes
+    /// on it are in the zip, redacted, from the folder in use first; saves and
+    /// other files beside them are not.
+    #[test]
+    fn the_notes_on_stalls_lost_cards_and_compiler_crashes_are_taken() {
+        let root = scratch("hangs");
+        let (used, beside, pipelines) = (root.join("used"), root.join("beside"), root.join("pipelines"));
+        for dir in [&used.join("00000000").join("saves"), &beside.join("7952987A"), &pipelines] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let private = r"no frame at C:\Users\Example Name\game";
+        std::fs::write(used.join("stalls.log"), private).unwrap();
+        std::fs::write(beside.join("stalls.log"), "not this one").unwrap();
+        std::fs::write(beside.join("gpu-hang-seen.marker"), "count=1\n").unwrap();
+        std::fs::write(beside.join("device-removed.marker"), "reason=0x887a0006\n").unwrap();
+        std::fs::write(used.join("00000000").join("crashes.log"), private).unwrap();
+        std::fs::write(used.join("00000000").join("saves").join("profile"), "a save").unwrap();
+        std::fs::write(used.join("account.txt"), "not ours to send").unwrap();
+        std::fs::create_dir_all(used.join("Example's copy")).unwrap();
+        std::fs::write(used.join("Example's copy").join("crashes.log"), "not ours to send").unwrap();
+        for name in ["compiling.txt", "compile-crashes.txt", "warm-bad.txt"] {
+            std::fs::write(pipelines.join(name), private).unwrap();
+        }
+        let mut entries = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        add_data_files(&mut entries, &mut seen, &[used, beside, root.join("missing")]);
+        add_pipeline_notes(&mut entries, &mut seen, &[pipelines]);
+        std::fs::remove_dir_all(&root).unwrap();
+        entries.sort();
+        let clean = r"no frame at C:\Users\<user>\<path>";
+        let expected = [
+            ("cache/pipelines/compile-crashes.txt", clean),
+            ("cache/pipelines/compiling.txt", clean),
+            ("cache/pipelines/warm-bad.txt", clean),
+            ("data/00000000/crashes.log", clean),
+            ("data/device-removed.marker", "reason=0x887a0006\n"),
+            ("data/gpu-hang-seen.marker", "count=1\n"),
+            ("data/stalls.log", clean),
+        ]
+        .map(|(name, text)| (name.to_owned(), text.as_bytes().to_vec()));
+        assert_eq!(entries, expected);
     }
 
     /// The folder in use comes first, and one named twice is looked in once.
@@ -1508,7 +1196,7 @@ mod contents_tests {
             entries,
             [
                 ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
-                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+                ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\<path>".to_vec()),
             ]
         );
         assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
@@ -1657,8 +1345,80 @@ mod place_tests {
         assert_eq!(entries[0].0, "controls.ini");
         let text = String::from_utf8(entries[0].1.clone()).unwrap();
         assert!(!text.contains("Tester Name"), "username leaked: {text}");
-        assert!(text.contains(r"C:\Users\<user>\AppData\Local\victory"));
+        assert!(text.contains(r"C:\Users\<user>\<path>"));
         assert!(text.contains("sensitivity=1.5"));
+    }
+}
+
+#[cfg(test)]
+mod long_and_named_tests {
+    use super::{TEXT_MOST, add_data_files, entry_name, read_text};
+    use crate::privacy::{Mask, Whose};
+    use std::io::{Seek, SeekFrom, Write};
+
+    /// Every name in the zip can be unpacked on Windows, with the player's out
+    /// of it, and what tells one log from another stays.
+    #[test]
+    fn a_name_in_the_zip_is_one_windows_takes() {
+        let mask = |user: &str| Mask::new(&[(user.to_owned(), Whose::User)], &[]);
+        let name = |user: &str, file: &str| {
+            let (name, ending) = entry_name(file, &mask(user));
+            name + &ending
+        };
+        assert_eq!(name("Jane", "victory-jane.txt"), "victory-user.txt");
+        assert_eq!(name("Jane", "play.log.err"), "play.log.err");
+        assert_eq!(name("Jane", "victory-nvidia-20261225-120000-401.log"), "victory-nvidia-20261225-120000-401.log");
+        assert_eq!(name("Jane", "victory jane.doe@example.org.TXT"), "victory e-mail.TXT");
+        // A player called as a part of our own names.
+        for user in ["logs", "v3", "txt", "log", "xiaohu", "stack", "stall"] {
+            for file in ["xiaohu-v3-20261225-120000-7.log", "stacks.txt", "stalls.log", "play.log"] {
+                let got = name(user, file);
+                assert!(!got.contains(['<', '>', ':', '"', '/', '\\', '|', '?', '*']), "{user}: {got}");
+                assert_eq!(got.rsplit('.').next(), file.rsplit('.').next(), "{user}: {got}");
+            }
+        }
+    }
+
+    /// Of a file that is too long its beginning and its end are taken, whole
+    /// lines only, and the text says so; `stalls.log` was left out before.
+    #[test]
+    fn a_very_long_log_gives_its_beginning_and_its_end_and_says_so() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-zip-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stalls.log");
+        let text: String = (0..1000).map(|i| format!("line {i} of C:\\Users\\Example Name\\x\n")).collect();
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        for bytes in [text.clone().into_bytes(), utf16] {
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(read_text(&path, bytes.len() as u64, 400).unwrap(), text, "one that fits is whole");
+            for most in 4000..4008 {
+                let got = read_text(&path, most, 400).unwrap();
+                assert!(got.len() < 5000, "{}", got.len());
+                let (first, last) = got.split_once("[... left out here: ").expect("it says so");
+                let last = last.split_once("...]\n").expect("a line of its own").1;
+                assert!(first.starts_with("line 0 of ") && text.starts_with(first) && first.ends_with('\n'));
+                assert!(last.starts_with("line ") && text.ends_with(last) && last.contains("line 999 of "));
+            }
+            // Nothing of a line that was cut in two.
+            std::fs::write(&path, b"x".repeat(9000)).unwrap();
+            assert!(!read_text(&path, 4000, 400).unwrap().contains('x'));
+        }
+
+        // Longer than the zip takes: in it, and masked. (One line of nothing fills the middle.)
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(b"first C:\\Users\\Example Name\\x\n").unwrap();
+        file.seek(SeekFrom::Start(TEXT_MOST + 100)).unwrap();
+        file.write_all(b"\nlast C:\\Users\\Example Name\\x\n").unwrap();
+        drop(file);
+        let mut entries = Vec::new();
+        add_data_files(&mut entries, &mut std::collections::HashSet::new(), std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "data/stalls.log");
+        let got = std::str::from_utf8(&entries[0].1).unwrap();
+        assert!(got.starts_with("first C:\\Users\\<user>\\<path>\n[... left out here: "), "{got}");
+        assert!(got.ends_with("...]\nlast C:\\Users\\<user>\\<path>\n"), "{got}");
     }
 }
 
@@ -1687,7 +1447,7 @@ mod encoding_tests {
         let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
         assert_eq!(
             got,
-            r"INFO mods: C:\Users\<user>\Xiaohu\bin\xiaohu.exe".to_owned()
+            r"INFO mods: C:\Users\<user>\<path>".to_owned()
                 + "\r\nERROR device removed\r\n"
         );
     }
@@ -1703,7 +1463,7 @@ mod encoding_tests {
             std::fs::write(&path, [bom.as_slice(), body].concat()).unwrap();
             let mut entries = Vec::new();
             add_text_file(&mut entries, &mut Default::default(), "log".into(), &path);
-            assert_eq!(entries[0].1.as_slice(), br"C:\Users\<user>\play");
+            assert_eq!(entries[0].1.as_slice(), br"C:\Users\<user>\<path>");
         }
         std::fs::write(&path, le).unwrap();
         let mut entries = Vec::new();

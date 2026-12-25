@@ -1,5 +1,5 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
-//! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders
+//! SDK's runtime and the two that laptops' drivers read (`src/agility.rs`), and compiles the replacement shaders
 //! (`shaders/replace/`) into `target/shader-replace/` using `dxc` (with
 //! `-Qstrip_reflect` and defensive `-Qstrip_debug`). Reruns when any shader
 //! source/include/sidecar, the resolved `dxc` binary (resolved via `DXC`,
@@ -70,6 +70,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:xiaohu_report_mod_callback_panic");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // Read by the drivers of laptops with two graphics chips (`src/agility.rs`).
+        println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement,DATA");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:AmdPowerXpressRequestHighPerformance,DATA");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");

@@ -31,8 +31,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, SetEvent, WaitForSingleObject,
+};
 
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -784,6 +788,7 @@ extern "system" fn enum_get_default_endpoint(
         vtable: &DEVICE_VTABLE,
         host: raw,
         name,
+        stand_in: false,
         refs: AtomicU32::new(1),
     });
     unsafe { out.write(Box::into_raw(proxy).cast()) };
@@ -815,6 +820,7 @@ extern "system" fn enum_get_device(
         vtable: &DEVICE_VTABLE,
         host: raw,
         name,
+        stand_in: false,
         refs: AtomicU32::new(1),
     });
     unsafe { out.write(Box::into_raw(proxy).cast()) };
@@ -960,6 +966,7 @@ extern "system" fn coll_item(
         vtable: &DEVICE_VTABLE,
         host: raw,
         name,
+        stand_in: false,
         refs: AtomicU32::new(1),
     });
     unsafe { out.write(Box::into_raw(proxy).cast()) };
@@ -975,7 +982,55 @@ struct DeviceProxy {
     vtable: &'static Vtable<7>,
     host: *mut Host,
     name: String,
+    /// Used in place of the default device ([`StandInDevice`]).
+    stand_in: bool,
     refs: AtomicU32,
+}
+
+/// A device from our own list, for the title in place of a default device that
+/// failed. Watched, its streams get what the title's own devices have: the stall
+/// watch with the silent stand-in, and the log of lost sound.
+pub(crate) struct StandInDevice {
+    device: *mut c_void,
+    watched: bool,
+}
+
+impl StandInDevice {
+    /// # Safety
+    /// `device` is a live `IMMDevice*` that outlives the returned value.
+    pub(crate) unsafe fn new(device: *mut c_void, name: Option<&str>, watched: bool) -> Self {
+        if !watched {
+            return Self { device, watched };
+        }
+        let host = device.cast::<Host>();
+        // SAFETY: slot 1 is `IUnknown::AddRef`; `dev_release` gives it back.
+        let add_ref: extern "system" fn(*mut Host) -> u32 = unsafe { Host::method(host, 1) };
+        add_ref(host);
+        let proxy = Box::new(DeviceProxy {
+            vtable: &DEVICE_VTABLE,
+            host,
+            name: name.unwrap_or("unknown").to_owned(),
+            stand_in: true,
+            refs: AtomicU32::new(1),
+        });
+        Self {
+            device: Box::into_raw(proxy).cast(),
+            watched,
+        }
+    }
+
+    /// The `IMMDevice*` for the title, which takes a reference if it keeps it.
+    pub(crate) fn as_raw(&self) -> *mut c_void {
+        self.device
+    }
+}
+
+impl Drop for StandInDevice {
+    fn drop(&mut self) {
+        if self.watched {
+            dev_release(self.device.cast());
+        }
+    }
 }
 
 static DEVICE_VTABLE: Vtable<7> = Vtable([
@@ -1032,7 +1087,11 @@ extern "system" fn dev_activate(
         return E_POINTER;
     }
     let id = unsafe { *iid };
-    if id == IID_ISPATIAL_AUDIO_CLIENT && stall_test_mode() == StallTestMode::FailActivate {
+    // The test is about the default device; what takes its place shall play.
+    if id == IID_ISPATIAL_AUDIO_CLIENT
+        && stall_test_mode() == StallTestMode::FailActivate
+        && !unsafe { (*this).stand_in }
+    {
         let name = unsafe { &(*this).name };
         tracing::warn!(
             name = %name,
@@ -1763,6 +1822,45 @@ fn endpoint_paces_title(updates: &AtomicU64, stop: &AtomicBool, period: Duration
     }
 }
 
+/// `XIAOHU_AUDIO_NULL_PACE` (default on).
+fn null_pace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_AUDIO_NULL_PACE", "VICTORY_AUDIO_NULL_PACE")
+            .unwrap_or(true)
+    })
+}
+
+/// When the silent stand-in asks the title for its next period. A plain sleep of
+/// one period always ends late, and whole milliseconds are not every endpoint's
+/// period (512 frames at 48 kHz are 10.67 ms); here what one sleep took too long
+/// the next one is shorter.
+struct Pacer {
+    period: Duration,
+    next: Instant,
+}
+
+impl Pacer {
+    /// `period` within what an endpoint has (some wireless ones 40 ms, quick ones
+    /// under 5): the title gives a whole period per signal, so another pace would
+    /// be another speed. Never zero, so never a busy loop.
+    fn new(now: Instant, period: Duration) -> Self {
+        let period = period.clamp(Duration::from_millis(2), Duration::from_millis(100));
+        Self { period, next: now }
+    }
+
+    /// How long to sleep after the signal given `now`.
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.next += self.period;
+        if now.saturating_duration_since(self.next) > self.period * 2 {
+            // The PC slept, or the endpoint had the title meanwhile: that time
+            // is not made up for.
+            self.next = now + self.period;
+        }
+        self.next.saturating_duration_since(now)
+    }
+}
+
 /// What the watchdog of a spatial stream sees at one look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SpatialLook {
@@ -1826,13 +1924,69 @@ impl SpatialWatch {
     }
 }
 
+/// A handle of our own to an event of the title's. The title closes its handle
+/// right after it lets go of the stream (title+0x5BB_65AC) and does not know of
+/// our watchdog, which may stand between its look at `stop` and its use of the
+/// event: Windows may have given the title's number to something else by then.
+/// This one stays the title's event until the last of us is done with it.
+struct OwnEvent(usize);
+
+impl OwnEvent {
+    fn of(title_event: usize) -> Option<Arc<Self>> {
+        if title_event == 0 {
+            return None;
+        }
+        let mut own: HANDLE = std::ptr::null_mut();
+        // SAFETY: the title's live event, a handle of this process, and a local.
+        let made = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                title_event as HANDLE,
+                GetCurrentProcess(),
+                &mut own,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        (made != 0 && !own.is_null()).then(|| Arc::new(Self(own as usize)))
+    }
+}
+
+impl Drop for OwnEvent {
+    fn drop(&mut self) {
+        // SAFETY: made by `DuplicateHandle` in `of`, closed only here.
+        unsafe { CloseHandle(self.0 as HANDLE) };
+    }
+}
+
+/// What the watch of a stream may do. Without our own handle nobody can ask who
+/// stands, the title or the endpoint, and the silent stand-in could not wake the
+/// title at all: then Windows' stream plays, whatever was asked for.
+fn mode_for_event(
+    mode: FallbackMode,
+    title_event: usize,
+    own: &Option<Arc<OwnEvent>>,
+) -> FallbackMode {
+    if title_event != 0 && own.is_none() {
+        FallbackMode::DetectOnly
+    } else {
+        mode
+    }
+}
+
+/// The number of our own handle, 0 without one. Good while `event` lives.
+fn own_handle(event: &Option<Arc<OwnEvent>>) -> usize {
+    event.as_ref().map_or(0, |event| event.0)
+}
+
 /// Whether `event` is signalled with nobody waiting for it. The signal is put
 /// back: the title's thread finds it when it comes to wait.
 fn event_left_signalled(event: usize) -> bool {
     if event == 0 {
         return false;
     }
-    // SAFETY: the title's event, which lives as long as its stream; a wait
+    // SAFETY: a handle of our own ([`OwnEvent`]) which the caller holds; a wait
     // without a timeout only asks.
     unsafe {
         if WaitForSingleObject(event as HANDLE, 0) != WAIT_OBJECT_0 {
@@ -2095,7 +2249,7 @@ struct SpatialStreamState {
     max_frames: u32,
     max_dynamic: u32,
     period_ms: u64,
-    title_event: usize,
+    title_event: Option<Arc<OwnEvent>>,
     dummy_event: usize,
     updates: Arc<AtomicU64>,
     /// Passes the host's stream served.
@@ -2124,7 +2278,7 @@ impl Drop for SpatialStreamState {
 #[allow(clippy::too_many_arguments)]
 fn spawn_spatial_watchdog(
     endpoint_name: String,
-    title_event: usize,
+    own_event: Option<Arc<OwnEvent>>,
     period_ms: u64,
     period: Duration,
     mode: FallbackMode,
@@ -2137,9 +2291,12 @@ fn spawn_spatial_watchdog(
     let _ = std::thread::Builder::new()
         .name("xiaohu-spatial-audio-watchdog".into())
         .spawn(move || {
+            // `own_event` moved in: open until this thread ends.
+            let title_event = own_handle(&own_event);
             let mut watch = SpatialWatch::new(Instant::now(), updates.load(Ordering::Acquire));
             let mut sayer = DrySayer::new(processor_times());
             let pacer_period = Duration::from_millis(period_ms.clamp(5, 25));
+            let mut pacer = Pacer::new(Instant::now(), period);
             let mut wait = TAKE_BACK_FIRST;
             let mut next_try = Instant::now() + wait;
 
@@ -2176,10 +2333,10 @@ fn spawn_spatial_watchdog(
                         }
                     }
                     if title_event != 0 {
-                        // SAFETY: event handle supplied by the title in activation params.
+                        // SAFETY: our own handle to the title's event.
                         unsafe { SetEvent(title_event as HANDLE) };
                     }
-                    std::thread::sleep(pacer_period);
+                    std::thread::sleep(if null_pace() { pacer.wait(Instant::now()) } else { pacer_period });
                     continue;
                 }
 
@@ -2365,6 +2522,17 @@ extern "system" fn sac_is_stream_available(
     f(host, stream_uuid, aux_info)
 }
 
+thread_local! {
+    /// How the last spatial stream asked for on this thread failed.
+    static STREAM_ERROR: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The error of the spatial stream asked for last on this thread, if it failed.
+/// The title keeps it to itself. Taken: the next question starts anew.
+pub(crate) fn take_stream_error() -> Option<u32> {
+    STREAM_ERROR.take()
+}
+
 extern "system" fn sac_activate_stream(
     this: *mut SpatialAudioClientProxy,
     activation_params: *const PropVariant,
@@ -2450,6 +2618,7 @@ extern "system" fn sac_activate_stream(
     let _open = xiaohu_gpu::hitch_audio_open();
     let mut raw: *mut Host = std::ptr::null_mut();
     let hr = f(host, pass_params, riid, &mut raw);
+    STREAM_ERROR.set((hr < 0).then_some(hr as u32));
     if hr < 0 || raw.is_null() {
         if dummy_event != 0 {
             unsafe { CloseHandle(dummy_event as HANDLE) };
@@ -2479,13 +2648,15 @@ extern "system" fn sac_activate_stream(
     if id == IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM
         || id == IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM_BASE
     {
+        let own_event = OwnEvent::of(title_event);
+        let mode = mode_for_event(mode, title_event, &own_event);
         let state = Arc::new(Mutex::new(SpatialStreamState {
             endpoint_name,
             bytes_per_sample,
             max_frames,
             max_dynamic,
             period_ms,
-            title_event,
+            title_event: own_event,
             dummy_event,
             updates: Arc::new(AtomicU64::new(0)),
             host_passes: Arc::new(AtomicU64::new(0)),
@@ -2616,7 +2787,7 @@ extern "system" fn ss_start(this: *mut SpatialStreamProxy) -> HRESULT {
         st.clock = PassClock::default();
         (
             st.endpoint_name.clone(),
-            st.title_event,
+            st.title_event.clone(),
             st.period_ms,
             st.period,
             st.mode,
@@ -2704,7 +2875,7 @@ extern "system" fn ss_begin_updating(
     if hr >= 0 {
         st.pass = SpatialPass::Host;
         st.host_passes.fetch_add(1, Ordering::Relaxed);
-        let (period, event) = (st.period, st.title_event);
+        let (period, event) = (st.period, own_handle(&st.title_event));
         let lost = st.clock.pass(Instant::now(), thread_ticks(), period, || event_left_signalled(event));
         if let Some((lost, gap)) = lost {
             st.dry.note(lost, gap);
@@ -3065,6 +3236,33 @@ mod tests {
         assert_eq!(watch.look(played, 501, FallbackMode::OnStall, || false), SpatialLook::Fine);
     }
 
+    /// Every sleep ends 0.8 ms late, as Windows' do; the silence keeps the
+    /// endpoint's time all the same.
+    #[test]
+    fn the_silent_stand_in_keeps_the_time_of_the_endpoint() {
+        // 512, 480, 1920 and 128 frames at 48 kHz.
+        for period in [
+            Duration::from_nanos(10_666_667),
+            Duration::from_millis(10),
+            Duration::from_millis(40),
+            Duration::from_nanos(2_666_667),
+        ] {
+            let t0 = Instant::now();
+            let mut now = t0;
+            let mut pacer = Pacer::new(now, period);
+            for _ in 0..500 {
+                now += pacer.wait(now) + Duration::from_micros(800);
+            }
+            let off = (now - t0).abs_diff(period * 500);
+            assert!(off < Duration::from_millis(2), "{off:?} off at {period:?}");
+
+            // Hours of sleep end in one period, not in a burst.
+            now += Duration::from_secs(8 * 3_600);
+            assert_eq!(pacer.wait(now), period);
+        }
+        assert!(Pacer::new(Instant::now(), Duration::ZERO).wait(Instant::now()) > Duration::ZERO);
+    }
+
     #[test]
     fn the_end_of_a_spatial_pass_goes_where_it_began() {
         for null_active in [false, true] {
@@ -3220,7 +3418,7 @@ mod tests {
         });
         spawn_spatial_watchdog(
             "test".into(),
-            event,
+            OwnEvent::of(event),
             25,
             Duration::from_millis(25),
             FallbackMode::OnStall,
@@ -3247,6 +3445,252 @@ mod tests {
         title.join().unwrap();
         endpoint.join().unwrap();
         assert!(went_null && came_back, "null: {went_null}, back: {came_back}");
+    }
+
+    /// A host object of the tests: only its functions matter.
+    #[repr(C)]
+    struct Fake<const N: usize> {
+        vtable: &'static Vtable<N>,
+    }
+
+    extern "system" fn fake_ok(_: *mut c_void) -> HRESULT {
+        S_OK
+    }
+    extern "system" fn fake_frames(_: *mut c_void, _: *const c_void, frames: *mut u32) -> HRESULT {
+        // SAFETY: the shipped code passes a local.
+        unsafe { frames.write(480) };
+        S_OK
+    }
+    extern "system" fn fake_stream(
+        _: *mut c_void,
+        _: *const c_void,
+        _: *const c_void,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        static STREAM: Fake<11> = Fake {
+            vtable: &Vtable([fake_ok as *const c_void; 11]),
+        };
+        // SAFETY: the shipped code passes a local, and nobody writes to the object.
+        unsafe { out.write((&raw const STREAM).cast_mut().cast()) };
+        S_OK
+    }
+
+    /// Opens a spatial stream through the shipped code, as the title does.
+    fn open_stream(host: &'static Fake<11>, event: HANDLE) -> (HRESULT, *mut SpatialStreamProxy) {
+        let client = Box::into_raw(Box::new(SpatialAudioClientProxy {
+            vtable: &SPATIAL_CLIENT_VTABLE,
+            host: (host as *const Fake<11>).cast_mut().cast(),
+            name: "test".into(),
+            refs: AtomicU32::new(1),
+        }));
+        let format = WaveFormatEx {
+            format_tag: 3,
+            channels: 1,
+            samples_per_sec: 48_000,
+            avg_bytes_per_sec: 192_000,
+            block_align: 4,
+            bits_per_sample: 32,
+            cb_size: 0,
+        };
+        let mut params = SpatialActivationParams {
+            object_format: &format,
+            static_object_type_mask: 6,
+            min_dynamic_object_count: 0,
+            max_dynamic_object_count: 0,
+            category: 6,
+            event_handle: event,
+            notify_object: std::ptr::null_mut(),
+        };
+        let params = PropVariant {
+            vt: VT_BLOB,
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            data: [
+                std::mem::size_of::<SpatialActivationParams>(),
+                &raw mut params as usize,
+            ],
+        };
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        let hr = sac_activate_stream(
+            client,
+            &params,
+            &IID_ISPATIAL_AUDIO_OBJECT_RENDER_STREAM,
+            &mut stream,
+        );
+        sac_release(client);
+        (hr, stream.cast())
+    }
+
+    #[test]
+    fn the_error_of_a_refused_stream_is_kept_for_the_log() {
+        extern "system" fn refused(
+            _: *mut c_void,
+            _: *const c_void,
+            _: *const c_void,
+            _: *mut *mut c_void,
+        ) -> HRESULT {
+            0x8889_000A_u32 as i32
+        }
+        static HOST: Fake<11> = Fake {
+            vtable: &Vtable([
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_frames as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                refused as *const c_void,
+            ]),
+        };
+        let (hr, stream) = open_stream(&HOST, std::ptr::null_mut());
+        assert!(hr < 0 && stream.is_null());
+        assert_eq!(take_stream_error(), Some(0x8889_000A));
+        assert_eq!(take_stream_error(), None);
+    }
+
+    /// No second handle to the title's event: the stand-in could never wake the
+    /// title, so it is not used, not even where it was asked for.
+    #[test]
+    fn without_a_handle_of_our_own_windows_stream_plays() {
+        for mode in [
+            FallbackMode::OnStall,
+            FallbackMode::DetectOnly,
+            FallbackMode::ForceNull,
+        ] {
+            assert_eq!(mode_for_event(mode, 0x44, &None), FallbackMode::DetectOnly);
+            // A title without an event does not wait for one.
+            assert_eq!(mode_for_event(mode, 0, &None), mode);
+        }
+        // SAFETY: an auto-reset event of the test's own, closed at its end.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let own = OwnEvent::of(event as usize);
+        assert_eq!(
+            mode_for_event(FallbackMode::ForceNull, event as usize, &own),
+            FallbackMode::ForceNull
+        );
+        // SAFETY: made above.
+        unsafe { CloseHandle(event) };
+    }
+
+    /// The title closes its event while the watchdog still runs: the watchdog
+    /// reaches the event it was given, not whatever has the number now.
+    #[test]
+    fn the_watchdog_never_uses_a_handle_the_title_closed() {
+        static HOST: Fake<11> = Fake {
+            vtable: &Vtable([
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_frames as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_stream as *const c_void,
+            ]),
+        };
+        // SAFETY: an auto-reset event of the test's own.
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        let test_side = OwnEvent::of(event as usize).expect("a second handle to a live event");
+        let (hr, stream) = open_stream(&HOST, event);
+        assert!(hr >= 0 && !stream.is_null());
+        // SAFETY: the stream just made; its stand-in signals the event at once.
+        unsafe {
+            lock(&(*stream).state)
+                .null_active
+                .store(true, Ordering::Release)
+        };
+        // SAFETY: the title's handle, closed once.
+        unsafe { CloseHandle(event) };
+        assert_eq!(ss_start(stream), S_OK);
+        // SAFETY: the test's own handle.
+        let signalled = unsafe { WaitForSingleObject(test_side.0 as HANDLE, 10_000) };
+        ss_release(stream);
+        assert_eq!(signalled, WAIT_OBJECT_0);
+        assert!(OwnEvent::of(0).is_none());
+    }
+
+    /// A device from our own list is given to the title inside our proxies, and
+    /// every reference to it is given back.
+    #[test]
+    fn a_stand_in_device_is_watched_like_the_default_one() {
+        static REFS: AtomicU32 = AtomicU32::new(1);
+        extern "system" fn add_ref(_: *mut c_void) -> u32 {
+            REFS.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        extern "system" fn release(_: *mut c_void) -> u32 {
+            REFS.fetch_sub(1, Ordering::Relaxed) - 1
+        }
+        extern "system" fn activate(
+            _: *mut c_void,
+            _: *const [u8; 16],
+            _: u32,
+            _: *mut c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            static CLIENT: Fake<11> = Fake {
+                vtable: &Vtable([fake_ok as *const c_void; 11]),
+            };
+            // SAFETY: the caller passes a local, and nobody writes to the object.
+            unsafe { out.write((&raw const CLIENT).cast_mut().cast()) };
+            S_OK
+        }
+        static DEVICE: Fake<7> = Fake {
+            vtable: &Vtable([
+                fake_ok as *const c_void,
+                add_ref as *const c_void,
+                release as *const c_void,
+                activate as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+            ]),
+        };
+        type Activate = extern "system" fn(
+            *mut Host,
+            *const [u8; 16],
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        let host: *mut c_void = (&raw const DEVICE).cast_mut().cast();
+        for watched in [true, false] {
+            // SAFETY: a static object of the test's.
+            let device = unsafe { StandInDevice::new(host, Some("speakers"), watched) };
+            assert_eq!(device.as_raw() != host, watched);
+            // As the title does: slot 3 of what it was given.
+            // SAFETY: a device object with this function in slot 3.
+            let open: Activate = unsafe { Host::method(device.as_raw().cast(), 3) };
+            let mut client: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                open(
+                    device.as_raw().cast(),
+                    &IID_ISPATIAL_AUDIO_CLIENT,
+                    1,
+                    std::ptr::null_mut(),
+                    &mut client
+                ),
+                S_OK
+            );
+            if watched {
+                let client = client.cast::<SpatialAudioClientProxy>();
+                // SAFETY: made by `dev_activate` above.
+                unsafe {
+                    assert!(std::ptr::eq((*client).vtable, &SPATIAL_CLIENT_VTABLE));
+                    assert_eq!((*client).name, "speakers");
+                }
+                sac_release(client);
+            }
+            drop(device);
+            assert_eq!(REFS.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]

@@ -7,9 +7,17 @@ param(
     [string]$StreamlineTag = 'v2.14.16',
     # Another folder for them than nvidia-sdk here (`victory get-dlss` names one under %LOCALAPPDATA%\victory).
     [string]$To = '',
+    # DLSS 5: your own nvngx_dlssnr.dll, checked for NVIDIA's signature and copied into nvidia-sdk\DLSS5 here. Nothing
+    # is downloaded; the file does not come with this program.
+    [string]$ImportDlssNr = '',
     # Skip the Authenticode signature check below (only if NVIDIA's files fail it for a reason you have verified).
     [switch]$SkipSignatureCheck
 )
+if ($ImportDlssNr) {
+    $done = & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Import-Dlss5File $args[0] (Split-Path $PSScriptRoot -Parent) } $ImportDlssNr
+    Write-Host $done.Text
+    exit $(if ($done.Ok) { 0 } else { 1 })
+}
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $sdk = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'nvidia-sdk' }
@@ -136,6 +144,14 @@ $missing = @($dlls | Where-Object { -not (Test-Path -LiteralPath (Join-Path $bin
 if (-not $missing) {
     Write-Host "  all there already: $bin"
 } else {
+    # Unpacked into a folder like Program Files: said in plain words before anything is fetched.
+    $refused = try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FolderRefusedText $args[0] } $bin } catch { '' }
+    if ($refused) {
+        # A start script that called this one says it in its own words and goes on.
+        if ($MyInvocation.ScriptName) { throw $refused }
+        Write-Host $refused
+        exit 1
+    }
     $url = "https://github.com/NVIDIA-RTX/Streamline/releases/download/$StreamlineTag/streamline-sdk-$StreamlineTag.zip"
     $names = ($dlls | ForEach-Object { [regex]::Escape($_) }) -join '|'
     $want = "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$"

@@ -6050,6 +6050,7 @@ fn clear_dsv_with(
     });
     const DEPTH_WRITE: u32 = 0x10;
     list.leave_mesh();
+    list.owed_target(record.resource);
     uses(list, record.resource, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

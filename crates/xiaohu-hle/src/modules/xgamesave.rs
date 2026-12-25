@@ -44,6 +44,7 @@ use super::xgameruntime::{
 };
 use super::{storage, xuser};
 use crate::runtime;
+use xiaohu_core::host_files::{copy_writable, remove_dir_all};
 
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
@@ -366,8 +367,36 @@ const LOCKED_WAIT_SUBMIT: Duration = Duration::from_secs(2);
 /// own: a leftover that stays locked must not use up the wait of the save.
 struct SaveIo {
     budget: Duration,
-    deadline: std::cell::OnceCell<Instant>,
-    tidy_deadline: std::cell::OnceCell<Instant>,
+    waited: Waited,
+    tidied: Waited,
+}
+
+/// The time since the first transient error that counts against a budget.
+#[derive(Default)]
+struct Waited {
+    counted: std::cell::Cell<Duration>,
+    /// Up to when that is; `None`: no error yet.
+    until: std::cell::Cell<Option<Instant>>,
+}
+
+/// A step that took this long was no wait of ours: the PC slept, or the whole
+/// process stood.
+const STOOD_AFTER: Duration = Duration::from_secs(10);
+
+impl Waited {
+    /// What is left of `budget` at `now`. Windows' clock goes on while the PC
+    /// sleeps: a save that found its file held as the lid was closed was given
+    /// up at the first look after it, hours later. With `guard`
+    /// (`XIAOHU_SLEEP_GUARD`) such a step
+    /// counts a quarter of the budget. (Not nothing: a drive that takes that
+    /// long for each refusal is not asked for ever.)
+    fn left(&self, budget: Duration, now: Instant, guard: bool) -> Duration {
+        let step = self.until.replace(Some(now)).map_or(Duration::ZERO, |then| now.saturating_duration_since(then));
+        let step = if guard && step >= STOOD_AFTER { step.min(budget / 4) } else { step };
+        let counted = self.counted.get().saturating_add(step);
+        self.counted.set(counted);
+        budget.saturating_sub(counted)
+    }
 }
 
 impl Default for SaveIo {
@@ -380,8 +409,8 @@ impl SaveIo {
     fn within(budget: Duration) -> Self {
         Self {
             budget,
-            deadline: std::cell::OnceCell::new(),
-            tidy_deadline: std::cell::OnceCell::new(),
+            waited: Waited::default(),
+            tidied: Waited::default(),
         }
     }
 
@@ -399,12 +428,13 @@ impl SaveIo {
         now: impl Fn() -> Instant,
         sleep: impl Fn(Duration),
     ) -> std::io::Result<T> {
-        Self::retry_until(&self.deadline, self.budget, op, now, sleep)
+        Self::retry_until(&self.waited, self.budget, super::dstorage::sleep_guard(), op, now, sleep)
     }
 
     fn retry_until<T>(
-        deadline: &std::cell::OnceCell<Instant>,
+        waited: &Waited,
         budget: Duration,
+        guard: bool,
         mut op: impl FnMut() -> std::io::Result<T>,
         now: impl Fn() -> Instant,
         sleep: impl Fn(Duration),
@@ -433,30 +463,30 @@ impl SaveIo {
             {
                 return Err(error);
             }
-            let start = now();
-            let deadline = *deadline.get_or_init(|| start + budget);
-            if start >= deadline {
+            let left = waited.left(budget, now(), guard);
+            if left.is_zero() {
                 return Err(error);
             }
-            sleep(PAUSE.min(deadline - start));
+            sleep(PAUSE.min(left));
             // The scheduler can wake us late. Never start another retry then.
-            if now() >= deadline {
+            if waited.left(budget, now(), guard).is_zero() {
                 return Err(error);
             }
         }
     }
 
     fn remove(&self, dir: &Path) -> std::io::Result<()> {
-        self.retry(|| std::fs::remove_dir_all(dir))
+        self.retry(|| remove_dir_all(dir))
     }
 
     /// Removes a folder nothing needs any more. What stays is removed at a
     /// later scan, so this waits [`LOCKED_WAIT`] in all, also for an update.
     fn tidy(&self, dir: &Path) -> std::io::Result<()> {
         Self::retry_until(
-            &self.tidy_deadline,
+            &self.tidied,
             LOCKED_WAIT,
-            || std::fs::remove_dir_all(dir),
+            super::dstorage::sleep_guard(),
+            || remove_dir_all(dir),
             Instant::now,
             std::thread::sleep,
         )
@@ -519,6 +549,64 @@ fn save_io_stops_at_one_deadline_even_across_files() {
         .unwrap_err();
     assert_eq!(error.raw_os_error(), Some(5));
     assert_eq!(io.retry(|| Ok(42)).unwrap(), 42);
+}
+
+/// The PC goes to sleep while a save waits for a file another program holds.
+#[cfg(all(test, windows))]
+#[test]
+fn a_save_goes_on_after_the_pc_slept() {
+    let night = Duration::from_secs(8 * 3600);
+    // Refused until some looks after the night; the night falls into the first wait, or into the call.
+    let run = |guard: bool, in_the_call: bool| {
+        let start = Instant::now();
+        let now = std::cell::Cell::new(start);
+        let mut calls = 0;
+        let done = SaveIo::retry_until(
+            &Waited::default(),
+            LOCKED_WAIT_SUBMIT,
+            guard,
+            || {
+                calls += 1;
+                if in_the_call && calls == 2 {
+                    now.set(now.get() + night);
+                }
+                if calls < 20 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(()) }
+            },
+            || now.get(),
+            |pause| {
+                let slept = !in_the_call && now.get() == start;
+                now.set(now.get() + if slept { night } else { pause });
+            },
+        );
+        done.is_ok()
+    };
+    for in_the_call in [false, true] {
+        assert!(run(true, in_the_call), "the save is made after the night");
+        assert!(!run(false, in_the_call), "switched off: given up, as before");
+    }
+}
+
+/// A drive that stands for a minute at each refusal is given up after a few.
+#[cfg(all(test, windows))]
+#[test]
+fn a_save_does_not_wait_for_ever_on_a_drive_that_stands() {
+    let now = std::cell::Cell::new(Instant::now());
+    let mut calls = 0;
+    let error = SaveIo::retry_until(
+        &Waited::default(),
+        LOCKED_WAIT_SUBMIT,
+        true,
+        || {
+            calls += 1;
+            assert!(calls < 10);
+            now.set(now.get() + Duration::from_secs(60));
+            Err::<(), _>(std::io::Error::from_raw_os_error(5))
+        },
+        || now.get(),
+        |pause| now.set(now.get() + pause),
+    )
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -867,7 +955,7 @@ fn stage_kept(
     }
     for (from, to) in copies {
         io.retry(|| {
-            std::fs::copy(from, &to)?;
+            copy_writable(from, &to)?;
             std::fs::OpenOptions::new().write(true).open(&to)?.sync_all()
         })?;
         step();
@@ -2884,6 +2972,30 @@ mod tests {
         dir
     }
 
+    /// Windows names no free space for a plain path of 260 characters or more: it
+    /// counted as a full drive, and every save in such a folder failed.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_in_a_folder_with_a_long_path_is_made() {
+        let top = temp_save_dir("long");
+        let mut root = top.clone();
+        while root.as_os_str().len() < 280 {
+            root.push("long".repeat(10));
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let update = Update {
+            name: "slot0".into(),
+            dir: container_dir(&root, "slot0"),
+            display: None,
+            changes: vec![("save".into(), Some(b"deep".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert_eq!(update.submit(), S_OK);
+        assert!(remaining(&root) > 0);
+        assert_eq!(std::fs::read(update.dir.join("v2").join("0")).unwrap(), b"deep");
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
     #[test]
     fn corrupt_newest_manifest_falls_back_to_valid_older_version() {
         let io = SaveIo::default();
@@ -3266,6 +3378,19 @@ mod crash_tests {
     #[cfg(windows)]
     #[test]
     fn a_kept_blob_past_the_link_limit_is_copied() {
+        a_kept_blob_without_a_link(false);
+    }
+
+    /// The same for one marked read-only, as a save copied from such a medium is:
+    /// its copy was marked too, could not be flushed, and no save was made any more.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_blob_that_cannot_be_linked_does_not_stop_saves() {
+        a_kept_blob_without_a_link(true);
+    }
+
+    #[cfg(windows)]
+    fn a_kept_blob_without_a_link(read_only: bool) {
         let root = scratch("links-root");
         let links = scratch("links");
         assert_eq!(update(&root, "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
@@ -3284,7 +3409,12 @@ mod crash_tests {
             return;
         };
         assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
+        let mut permissions = std::fs::metadata(&old_b).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&old_b, permissions).unwrap();
 
+        assert_eq!(update(&root, "two", &[("a", Some("new a"))]), S_OK);
+        // And the one after it, which has the copy to keep.
         assert_eq!(update(&root, "two", &[("a", Some("new a"))]), S_OK);
 
         let new = ("two".into(), vec![("a".into(), "new a".into()), ("b".into(), "old b".into())]);

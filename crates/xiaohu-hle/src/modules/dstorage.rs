@@ -5462,9 +5462,9 @@ const RESOURCE_READ_COUNTED: std::time::Duration = std::time::Duration::from_mil
 const RETRY_WAIT_OVER: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// `XIAOHU_SLEEP_GUARD` (alias `VICTORY_SLEEP_GUARD`), on by default: time the
-/// PC slept, or this process stood, does not use up the time for retries. Read
-/// once.
-fn sleep_guard() -> bool {
+/// PC slept, or this process stood, does not use up the time for retries, here
+/// and for a save's files (`super::xgamesave`). Read once.
+pub(super) fn sleep_guard() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         xiaohu_core::switch::asked_either("XIAOHU_SLEEP_GUARD", "VICTORY_SLEEP_GUARD").unwrap_or(true)

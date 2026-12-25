@@ -503,8 +503,18 @@ pub(crate) fn no_world() -> bool {
     NO_WORLD.load(Relaxed)
 }
 
+/// The same whatever the switches say, once a world has been drawn.
+static DARK: AtomicBool = AtomicBool::new(false);
+
+/// Whether no frame of the last [`BOOST_US`] drew the world. False before the
+/// first world of the run.
+pub(crate) fn is_dark() -> bool {
+    DARK.load(Relaxed)
+}
+
 /// The title presented a frame (`crate::queue`, on its own thread).
 pub(crate) fn presented(frame: u64) {
+    crate::guard::note_present();
     let now = clock_us();
     let pass = crate::draw::last_heap_pass();
     let held = crate::pager::held_for_streaming();
@@ -527,6 +537,7 @@ pub(crate) fn presented(frame: u64) {
         (told, dark, hitch, took, w.world && !held, storage)
     };
     crate::long_frames::presented(frame, now, on_the_hosts_clock(now), took, world, storage);
+    DARK.store(dark && pass > 0, Relaxed);
     if crate::perf_flags::first_start() {
         NO_WORLD.store(dark, Relaxed);
     }

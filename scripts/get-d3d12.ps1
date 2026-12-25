@@ -11,7 +11,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-$dir = if ($To) { $To } else { Join-Path (Split-Path $PSScriptRoot -Parent) 'target\release\D3D12' }
+$repo = Split-Path $PSScriptRoot -Parent
+$beside = if (-not (Test-Path -LiteralPath (Join-Path $repo 'target\release\victory.exe')) -and (Test-Path -LiteralPath (Join-Path $repo 'bin\victory.exe'))) { 'bin' } else { 'target\release' }
+$dir = if ($To) { $To } else { Join-Path $repo "$beside\D3D12" }
 # Pinned SHA-256 table for legacy 1.614.1 (all versions also enforce Microsoft Authenticode signature + version check).
 $pinned = @{
     '1.614.1' = @{
@@ -42,6 +44,14 @@ if (Test-D3D12CoreReady $target $Version) {
     exit 0
 }
 Write-Host "Microsoft's Direct3D 12 runtime $Version (the Agility SDK), from nuget.org (about 25 MB):"
+# Unpacked into a folder like Program Files: said in plain words before anything is fetched.
+$refused = try { & { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); Get-FolderRefusedText $args[0] } $dir } catch { '' }
+if ($refused) {
+    # A start script that called this one says it in its own words and goes on.
+    if ($MyInvocation.ScriptName) { throw $refused }
+    Write-Host $refused
+    exit 1
+}
 New-Item -ItemType Directory -Force $dir | Out-Null
 $part = Join-Path $dir "microsoft.direct3d.d3d12.$Version.nupkg.part"
 try {

@@ -25,6 +25,7 @@ use std::time::Instant;
 use xiaohu_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
+use crate::process_memory::peek;
 
 /// The first 16 hex digits of build 1.0.2.1's BLAKE3 hash.
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
@@ -63,7 +64,7 @@ const CONTEXT_TABLE_OFF: usize = 0x27d8;
 const CONTEXT_RECORD_SIZE: usize = 0x98;
 const CONTEXT_RECORD_HASH_OFF: usize = 0x84;
 /// As many stacks as fit before the table's pointer.
-const CONTEXT_MAX_STACKS: usize = 64;
+pub(crate) const CONTEXT_MAX_STACKS: usize = 64;
 
 /// Verified action indices in build 1.0.2.1's `0x146191240` action table.
 const ACT_MOVE_LR: usize = 65; // INPUT_MOVE_LR (0x4d8fb4c1)
@@ -404,6 +405,24 @@ unsafe fn active_contexts_at(
     read: impl Fn(usize, &mut [u8]) -> bool,
     out: &mut [u32; CONTEXT_MAX_STACKS],
 ) -> usize {
+    // SAFETY: the caller's.
+    unsafe { contexts_at(ctrl, read, out, |_| {}) }
+}
+
+/// So many contexts under the top one of a stack are looked at.
+const CONTEXT_BELOW: usize = 7;
+
+/// [`active_contexts_at`], and `below` gets each context that lies under the
+/// top one of its stack: covered by another, but not over.
+///
+/// # Safety
+/// As there.
+unsafe fn contexts_at(
+    ctrl: usize,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    out: &mut [u32; CONTEXT_MAX_STACKS],
+    mut below: impl FnMut(u32),
+) -> usize {
     // SAFETY: inside the block, as the caller promises.
     let (stacks, table) = unsafe {
         (
@@ -414,6 +433,17 @@ unsafe fn active_contexts_at(
     if !ptr_ok(table) {
         return 0;
     }
+    // The hash of the context an entry stands for.
+    let hash_of = |entry: &[u8]| {
+        let index = u16::from_le_bytes([entry[0], entry[1]]);
+        if index == u16::MAX {
+            return None;
+        }
+        let mut hash = [0u8; 4];
+        let record = table as usize + usize::from(index) * CONTEXT_RECORD_SIZE;
+        (read(record + CONTEXT_RECORD_HASH_OFF, &mut hash) && hash != [0; 4])
+            .then(|| u32::from_le_bytes(hash))
+    };
     let mut found = 0;
     for i in 0..stacks.min(CONTEXT_MAX_STACKS) {
         let stack = ctrl + CONTEXT_STACK_OFF + i * CONTEXT_STACK_STRIDE;
@@ -427,22 +457,39 @@ unsafe fn active_contexts_at(
         if !(1..=1024).contains(&count) || !ptr_ok(entries) {
             continue;
         }
-        let mut index = [0u8; 2];
-        if !read(entries as usize + (count - 1) * CONTEXT_ENTRY_SIZE, &mut index) {
+        // The upper end of the stack, the top one last.
+        let taken = count.min(CONTEXT_BELOW + 1);
+        let mut bytes = [0u8; (CONTEXT_BELOW + 1) * CONTEXT_ENTRY_SIZE];
+        let bytes = &mut bytes[..taken * CONTEXT_ENTRY_SIZE];
+        if !read(entries as usize + (count - taken) * CONTEXT_ENTRY_SIZE, bytes) {
             continue;
         }
-        let index = u16::from_le_bytes(index);
-        if index == u16::MAX {
-            continue;
-        }
-        let mut hash = [0u8; 4];
-        let record = table as usize + usize::from(index) * CONTEXT_RECORD_SIZE;
-        if read(record + CONTEXT_RECORD_HASH_OFF, &mut hash) && hash != [0; 4] {
-            out[found] = u32::from_le_bytes(hash);
+        let (under, top) = bytes.split_at((taken - 1) * CONTEXT_ENTRY_SIZE);
+        if let Some(hash) = hash_of(top) {
+            out[found] = hash;
             found += 1;
         }
+        under
+            .chunks_exact(CONTEXT_ENTRY_SIZE)
+            .filter_map(hash_of)
+            .for_each(&mut below);
     }
     found
+}
+
+/// The input contexts on now, from the image at `base` alone: no hook of the
+/// mouse's needs to be there. How many went into `out`; `below` gets those
+/// another one covers.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn contexts_on(
+    base: usize,
+    out: &mut [u32; CONTEXT_MAX_STACKS],
+    below: impl FnMut(u32),
+) -> usize {
+    // SAFETY: `CONTROL_MGR` lies in that build's `.data`.
+    unsafe { contexts_at(base + CONTROL_MGR, crate::process_memory::copy, out, below) }
 }
 
 /// The game groups of the title's activities (`crate::inputrules::Context::group`).
@@ -913,45 +960,62 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
 unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
-    let (mut lo, mut hi) = (0usize, count);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let entry = entries + (mid * 16) as u64;
-        // SAFETY: the caller checked `entries` points at a table of `count` entries.
-        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
-        match entry_hash.cmp(&hash) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => {
-                // SAFETY: each pointer is checked before it is read through.
-                unsafe {
-                    let comp = ((entry + 8) as *const u64).read_unaligned();
+    // SAFETY: the caller checked `entries` points at a table of `count` entries.
+    let shown = unsafe { hud_part::<false>(base, entries, count, hash, &AtomicU32::new(NO_PLACE)) };
+    shown.unwrap_or(false)
+}
+
+const NO_PLACE: u32 = u32::MAX;
+
+/// The same, read as `SAFE` says ([`peek`]); `None` where that fails. `place`
+/// is where the part stood in the table when it was looked for last, or
+/// [`NO_PLACE`]: looked at first, it saves most of the reads.
+unsafe fn hud_part<const SAFE: bool>(
+    base: usize,
+    entries: u64,
+    count: usize,
+    hash: u32,
+    place: &AtomicU32,
+) -> Option<bool> {
+    // SAFETY: the caller's; each pointer is checked before it is read through.
+    unsafe {
+        let entry = |at: usize| entries + (at * 16) as u64;
+        let (mut lo, mut hi) = (0usize, count);
+        let mut mid = place.load(Ordering::Relaxed) as usize;
+        if mid >= hi {
+            mid = hi / 2;
+        }
+        while lo < hi {
+            match peek::<SAFE, u32>(entry(mid))?.cmp(&hash) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    place.store(mid as u32, Ordering::Relaxed);
+                    let comp = peek::<SAFE, u64>(entry(mid) + 8)?;
                     if !ptr_ok(comp) {
-                        return false;
+                        return Some(false);
                     }
-                    let vtbl = (comp as *const u64).read_unaligned();
+                    let vtbl = peek::<SAFE, u64>(comp)?;
                     if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
+                        || peek::<SAFE, u64>(vtbl + 0x28)? != (base + HUD_STD_STATE_VFN) as u64
                     {
-                        return false;
+                        return Some(false);
                     }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
+                    // At +0x38 a u16 that has to be 0, at +0x3a a byte: 2.
+                    let [vis, state] = peek::<SAFE, [u32; 2]>(comp + 0x34)?;
+                    return Some(
+                        state & 0x00ff_ffff == 0x0002_0000 && ((vis & 2) != 0 || (vis & 1) == 0),
+                    );
                 }
             }
+            mid = lo + (hi - lo) / 2;
         }
+        Some(false)
     }
-    false
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
-unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
+unsafe fn hud_table<const SAFE: bool>(base: usize) -> Option<(u64, usize)> {
     // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`; the
     // manager is checked before it is read through.
     unsafe {
@@ -959,10 +1023,31 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
         if !ptr_ok(mgr) {
             return None;
         }
-        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
+        let entries = peek::<SAFE, u64>(mgr + 0x20)?;
+        let count = usize::from(peek::<SAFE, u16>(mgr + 0x28)?);
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
     }
+}
+
+/// Whether the HUD shows its pause menu, its shop menu and its part "map", from
+/// the image at `base` alone. `None` where the HUD is not there, or goes away
+/// while it is read: the title takes it down on a thread of its own (a load, an
+/// end), so each step goes through the kernel.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn menus_shown(base: usize) -> Option<[bool; 3]> {
+    static PLACES: [AtomicU32; 3] = [const { AtomicU32::new(NO_PLACE) }; 3];
+    let mut shown = [false; 3];
+    // SAFETY: the caller's.
+    unsafe {
+        let (entries, count) = hud_table::<true>(base)?;
+        let parts = [HUD_PAUSE_MENU, HUD_SHOP_MENU, HUD_MAP];
+        for ((shown, part), place) in shown.iter_mut().zip(parts).zip(&PLACES) {
+            *shown = hud_part::<true>(base, entries, count, part, place)?;
+        }
+    }
+    Some(shown)
 }
 
 /// Returns the verified build-1.0.2.1 title image base for read-only HUD queries,
@@ -987,7 +1072,7 @@ pub fn is_menu_or_paused() -> bool {
         {
             return true;
         }
-        if let Some((entries, count)) = hud_table(base) {
+        if let Some((entries, count)) = hud_table::<false>(base) {
             return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
         }
@@ -1037,7 +1122,7 @@ fn query_hud_state() -> (bool, HudMenuState) {
         if !has_local_player {
             return resolve_hud_state(true, false, false, None);
         }
-        let table_result = hud_table(base).map(|(entries, count)| {
+        let table_result = hud_table::<false>(base).map(|(entries, count)| {
             let menu_or_shop = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
             let wheel = !menu_or_shop && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
@@ -1096,7 +1181,7 @@ pub fn is_vertical_list_menu_active() -> bool {
     }
     // SAFETY: `IMAGE_BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
-        if let Some((entries, count)) = hud_table(base) {
+        if let Some((entries, count)) = hud_table::<false>(base) {
             if hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
                 || hud_comp_visible(base, entries, count, HUD_CELLPHONE)
                 || hud_comp_visible(base, entries, count, HUD_CELLPHONE_CAMERA)
@@ -1537,10 +1622,82 @@ mod tests {
         // SAFETY: `ctrl` covers every offset read.
         let n = unsafe { active_contexts_at(ctrl.as_ptr() as usize, read, &mut out) };
         assert_eq!(out[..n], [0xab2b_3010, 0x33]);
+        // The one that another covers is found too, but is no top one.
+        let mut covered = Vec::new();
+        // SAFETY: as above.
+        let n = unsafe {
+            super::contexts_at(ctrl.as_ptr() as usize, read, &mut out, |h| covered.push(h))
+        };
+        assert_eq!(out[..n], [0xab2b_3010, 0x33]);
+        assert_eq!(covered, [0x11]);
         // A stack that went away meanwhile gives nothing, not a fault.
         // SAFETY: as above.
         let n = unsafe { active_contexts_at(ctrl.as_ptr() as usize, |_, _| false, &mut out) };
         assert_eq!(n, 0);
+    }
+
+    /// The HUD's table as the title keeps it, and taken away while it is read.
+    #[cfg(windows)]
+    #[test]
+    fn the_huds_menus_are_read_without_a_fault_when_it_goes_away() {
+        use std::sync::atomic::AtomicU32;
+        let mut arena = vec![0u8; super::UI_HUD_MGR + 16];
+        let base = arena.as_ptr() as usize;
+        let vtbl: [u64; 6] = [0, 0, 0, 0, 0, (base + super::HUD_STD_STATE_VFN) as u64];
+        // A part that is ready: shown, or (`vis` 1) not.
+        let part = |vis: u32| {
+            let mut comp = vec![0u64; 8];
+            comp[0] = vtbl.as_ptr() as u64;
+            // +0x34 the visibility, +0x38 a u16 of 0, +0x3a the byte 2.
+            comp[6] = u64::from(vis) << 32;
+            comp[7] = 0x0002_0000;
+            comp
+        };
+        let (shown, hidden) = (part(2), part(1));
+        let mut table: Vec<[u64; 2]> = (1..200u64).map(|i| [i * 0x0100_0001, 0]).collect();
+        for (hash, comp) in [
+            (super::HUD_PAUSE_MENU, &hidden),
+            (super::HUD_SHOP_MENU, &shown),
+            (super::HUD_MAP, &hidden),
+        ] {
+            table.push([u64::from(hash), comp.as_ptr() as u64]);
+        }
+        table.sort_unstable();
+        let mut mgr = vec![0u64; 6];
+        mgr[4] = table.as_ptr() as u64;
+        mgr[5] = table.len() as u64;
+        let put = |arena: &mut [u8], at: u64| {
+            arena[super::UI_HUD_MGR..super::UI_HUD_MGR + 8].copy_from_slice(&at.to_le_bytes());
+        };
+        // SAFETY: `arena` covers the manager's slot; the rest is read through
+        // the kernel, or is there.
+        let menus = || unsafe { super::menus_shown(base) };
+        assert_eq!(menus(), None, "no HUD");
+        put(&mut arena, mgr.as_ptr() as u64);
+        for _ in 0..2 {
+            // The second time from the places noted in the first.
+            assert_eq!(menus(), Some([false, true, false]));
+        }
+        // SAFETY: the table and its parts are there.
+        let raw = |hash: u32| unsafe {
+            super::hud_comp_visible(base, table.as_ptr() as u64, table.len(), hash)
+        };
+        assert!(raw(super::HUD_SHOP_MENU) && !raw(super::HUD_PAUSE_MENU) && !raw(0x7777));
+        // A place that is another part's now is no answer.
+        let place = AtomicU32::new(3);
+        // SAFETY: as above.
+        let found = unsafe {
+            let at = table.as_ptr() as u64;
+            super::hud_part::<true>(base, at, table.len(), super::HUD_SHOP_MENU, &place)
+        };
+        assert_eq!(found, Some(true));
+        // The end of the address space, where nothing is ever mapped: the
+        // table is gone, then the manager.
+        mgr[4] = 0x7fff_ffff_0000;
+        put(&mut arena, mgr.as_ptr() as u64);
+        assert_eq!(menus(), None);
+        put(&mut arena, 0x7fff_ffff_0000);
+        assert_eq!(menus(), None);
     }
 
     #[test]

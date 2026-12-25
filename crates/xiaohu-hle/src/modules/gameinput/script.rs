@@ -353,6 +353,9 @@ impl Source for Scripted {
         self.advance();
         Some(self.over(host.unwrap_or_default()))
     }
+    fn owners(&self) -> [u64; super::PADS] {
+        self.host.owners()
+    }
     fn keys(&mut self) -> Vec<super::KeyState> {
         self.host.keys()
     }

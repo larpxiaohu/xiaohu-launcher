@@ -21,7 +21,11 @@
 //!   lists (path `ngx_fg_midframe`) that list's number, for one sent at its time the lists
 //!   the title had sent of the frame by then, for a frame's first generated picture the
 //!   lists the title sent since the last one's and how many in each of its submissions
-//!   (`204=25+31+...`), else 0, and
+//!   (`204=25+31+...`), else 0,
+//! - `begun`, the render thread's number of the frame the picture belongs to
+//!   (0: not known, as without frame generation), and what
+//!   [`crate::brain_marks`] was told of it: `brain` (1: on) and `rest_mask`
+//!   (who rested, a bit each as in `crate::turns::Rest`), and
 //! - GPU completion QPC (`gpu_done_qpc`) from a lightweight D3D12 fence
 //!   signalled behind `Present` on the presenting queue, timestamped on the
 //!   background thread so pacing remains measurable even when Windows +
@@ -54,7 +58,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{HRESULT, Interface};
 
 /// CSV header written as line 1 of every trace file.
-pub const CSV_HEADER: &str = "seq,qpc_hz,present_qpc,present_end_qpc,gpu_done_qpc,kind,path,title_frame,present_hr,last_present_count,stat_ok,stat_hr,stat_present_count,present_refresh_count,sync_refresh_count,sync_qpc,tick_qpc,lists\n";
+pub const CSV_HEADER: &str = "seq,qpc_hz,present_qpc,present_end_qpc,gpu_done_qpc,kind,path,title_frame,present_hr,last_present_count,stat_ok,stat_hr,stat_present_count,present_refresh_count,sync_refresh_count,sync_qpc,tick_qpc,lists,begun,brain,rest_mask\n";
 
 /// Submissions of a frame told apart in `lists`; the title makes eight.
 pub const CALLS: usize = 12;
@@ -215,6 +219,8 @@ pub struct TraceRow {
     pub tick_qpc: i64,
     pub lists: u32,
     pub calls: [u16; CALLS],
+    pub begun: u64,
+    pub mark: crate::brain_marks::Mark,
 }
 
 /// Formats one CSV data row (with trailing newline) into `out`.
@@ -245,7 +251,7 @@ pub fn write_csv_row<W: Write>(out: &mut W, qpc_hz: i64, row: &TraceRow) -> std:
     for (i, n) in row.calls[..calls].iter().enumerate() {
         write!(out, "{}{n}", if i == 0 { '=' } else { '+' })?;
     }
-    writeln!(out)
+    writeln!(out, ",{},{},{}", row.begun, u8::from(row.mark.on), row.mark.rest)
 }
 
 /// Owned Win32 event handle that is closed on drop.
@@ -872,6 +878,7 @@ fn record_slow(
             ),
             Err(e) => (false, e.code().0, 0, 0, 0, 0),
         };
+    let begun = crate::brain_marks::begun_of(meta.title_frame);
     let row = TraceRow {
         seq: 0,
         present_qpc,
@@ -892,6 +899,8 @@ fn record_slow(
         tick_qpc: meta.tick_qpc,
         lists: meta.lists,
         calls: meta.calls,
+        begun,
+        mark: crate::brain_marks::of(begun),
     };
     let _ = session.push_row(row);
 }
@@ -955,6 +964,8 @@ mod tests {
             tick_qpc: sync_qpc - 500_000,
             lists: 0,
             calls: [0; CALLS],
+            begun: 0,
+            mark: crate::brain_marks::Mark::default(),
         }
     }
 
@@ -1025,11 +1036,14 @@ mod tests {
         assert_eq!(cols[15], "1234567");
         assert_eq!(cols[16], "734567", "new columns stand behind the old");
         assert_eq!(cols[17], "0");
+        assert_eq!(cols[18..], ["0", "0", "0"]);
         row.lists = 57;
+        row.begun = 41;
+        row.mark = crate::brain_marks::Mark { on: true, rest: 6 };
         row.calls[..3].copy_from_slice(&[25, 0, 32]);
         let mut buf = Vec::new();
         write_csv_row(&mut buf, 10_000_000, &row).unwrap();
-        assert!(String::from_utf8(buf).unwrap().ends_with(",57=25+0+32\n"));
+        assert!(String::from_utf8(buf).unwrap().ends_with(",57=25+0+32,41,1,6\n"));
     }
 
     #[test]

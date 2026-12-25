@@ -104,6 +104,21 @@ unsafe impl Sync for Path {}
 #[used]
 pub static D3D12SDKPath: Path = Path(c".\\D3D12\\".as_ptr().cast());
 
+/// For a laptop with two graphics chips: `victory.exe` wants the fast one. The
+/// drivers read these two exports by name in the program's file, NVIDIA's
+/// (Optimus) and AMD's (switchable graphics); on any other PC nobody does. The
+/// device is made on the fast card by name either way (`xiaohu_gpu`'s
+/// `ranked_hardware_adapters`): this is for what the driver decides itself, such
+/// as which chip the screen is given to. They are no switch: a driver may read them
+/// before the first line of ours runs.
+#[unsafe(no_mangle)]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+
+#[unsafe(no_mangle)]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 #[cfg(test)]
 mod tests {
     use super::{asks_for_windows_own, os_runtime, too_old_for_the_game};
@@ -133,6 +148,22 @@ mod tests {
         assert!(asks(None, Some("system")));
         assert!(asks(Some(" "), Some("off")));
         assert!(!asks(Some("1"), Some("0")), "the first name wins");
+    }
+
+    /// Asking DXGI for the card can load `d3d12.dll` (a tool's `dxgi.dll`
+    /// beside the program does), and the version is read then: it has to be
+    /// chosen before, and after `--set`, which may name the switch. The start
+    /// itself cannot run in a test, so its order in the source is looked at.
+    #[test]
+    fn the_runtime_is_chosen_after_the_switches_and_before_the_card_is_asked_for() {
+        let (_, start) = include_str!("main.rs").split_once("fn run_cli() ").expect("the start");
+        let at = |what: &str| start.find(what).unwrap_or_else(|| panic!("{what} is not there"));
+        let chosen = at("agility::choose();");
+        assert!(at("load_victory_settings_at_startup()") < chosen);
+        assert!(at("apply_play_cli_overrides(") < chosen);
+        for card in ["amd_try::apply()", "prepare_hardware_profile(", "keep_ray_tracing_off("] {
+            assert!(chosen < at(card), "{card}");
+        }
     }
 
     #[test]

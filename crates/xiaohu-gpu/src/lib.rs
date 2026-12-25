@@ -53,8 +53,10 @@ mod ambient;
 mod gi_fill;
 mod light_check;
 pub mod gi_fresh;
+pub mod lite_cache;
 pub mod refl_calm;
 pub mod refl_record;
+pub mod brain_marks;
 pub(crate) mod amdgen;
 pub(crate) mod intelgen;
 pub mod antilag2;
@@ -102,6 +104,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
+pub mod dlss_nr;
 pub mod dlss_rr;
 pub mod dlssfg;
 pub mod framewarp;
@@ -119,8 +122,11 @@ mod upscale_mask;
 mod upscale_sanitize;
 mod upscaler_prewarm;
 mod cache_space;
-mod cache_turns;
+pub mod cache_turns;
+pub mod rests;
 pub mod turns;
+pub mod guard;
+pub mod brain;
 pub mod load_governor;
 pub use cache_space::init_cache_disk_reserve;
 pub mod capture;
@@ -128,7 +134,6 @@ pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
-#[cfg(feature = "diagnostics")]
 mod frameplan;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
@@ -198,8 +203,10 @@ pub mod fence;
 pub mod frame;
 mod finals;
 pub mod cardzones;
+pub mod vis_audit;
 mod fillclose;
 mod formatviews;
+pub mod gtx;
 mod halves;
 pub mod hdr;
 mod hdrshot;
@@ -278,6 +285,7 @@ mod texlevels;
 pub mod nvheap;
 pub mod tdr;
 mod texture;
+mod twin_late;
 mod titleviews;
 pub mod planes;
 mod stall;
@@ -306,7 +314,7 @@ pub use host::{
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_screen_filled,
     on_texture_thread, on_title_memory, on_window_close, on_wine, presentation_hwnd, probe_device_f32tof16,
     probe_device_native16, raytracing_tier_current, raytracing_tier_text, refit_window, report_removed_device,
-    set_window_choice, window_choice, window_destroyed,
+    set_window_choice, window_choice, window_destroyed, with_per_monitor_dpi,
 };
 pub use stall::watch_boot;
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
