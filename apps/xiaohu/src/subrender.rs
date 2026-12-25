@@ -189,6 +189,41 @@ fn arm_task_yield_skip(blake3_hex: &str, base: usize, scheduled: bool) {
     );
 }
 
+/// The title's function that claims a phase's flag and ends in `Sleep(0)`.
+const ONE_SHOT_YIELD: usize = 0x0011_FA20;
+
+/// The five bytes of the call of [`ONE_SHOT_YIELD`] that returns to `back`.
+fn one_shot_call(back: usize) -> [u8; 5] {
+    let rel = (ONE_SHOT_YIELD as i64 - back as i64) as i32;
+    let mut call = [0xE8u8; 5];
+    call[1..].copy_from_slice(&rel.to_le_bytes());
+    call
+}
+
+/// `XIAOHU_KEEP_ONE_SHOT_YIELD` (alias `VICTORY_KEEP_ONE_SHOT_YIELD`, default off): the
+/// title's update thread and a recording task keep their processor where the title gives
+/// it away once in the middle of a frame (`waits::ONE_SHOT_YIELDS`). Called before any
+/// title thread runs; nothing in the image is changed.
+pub(crate) fn keep_one_shot_yields(blake3_hex: &str, base: usize) {
+    if !xiaohu_core::switch::on_either("XIAOHU_KEEP_ONE_SHOT_YIELD", "VICTORY_KEEP_ONE_SHOT_YIELD") {
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL_HASH) {
+        tracing::warn!("one-shot yields: unknown image; the title's Sleep(0) stays (XIAOHU_KEEP_ONE_SHOT_YIELD)");
+        return;
+    }
+    // SAFETY: inside the mapped image whose hash was compared above.
+    let read = |rva: usize, len: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, len) };
+    let shared = verify_yield_checks(&TASK_YIELD_CHECKS[1..], read).is_ok();
+    let calls = xiaohu_hle::modules::waits::ONE_SHOT_YIELDS.iter().all(|&back| read(back - 5, 5) == one_shot_call(back));
+    if !shared || !calls {
+        tracing::warn!(shared, calls, "one-shot yields: other bytes than expected; the title's Sleep(0) stays (XIAOHU_KEEP_ONE_SHOT_YIELD)");
+        return;
+    }
+    xiaohu_hle::modules::waits::keep_one_shot_yields();
+    tracing::info!("one-shot yields: the title's update thread and recording task keep their processor (XIAOHU_KEEP_ONE_SHOT_YIELD)");
+}
+
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
@@ -1688,6 +1723,15 @@ mod tests {
         }
         assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
         assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
+    }
+
+    #[test]
+    fn one_shot_calls_are_the_retail_bytes() {
+        // As they stand in the image: `call 0x11fa20` in front of 0x986b03 and 0x32b59a8.
+        assert_eq!(one_shot_call(TASK_YIELD_RETURN), [0xE8, 0x1D, 0x8F, 0x79, 0xFF]);
+        assert_eq!(one_shot_call(0x032B_59A8), [0xE8, 0x78, 0xA0, 0xE6, 0xFC]);
+        assert_eq!(TASK_YIELD_CHECKS[1].rva, ONE_SHOT_YIELD + 9);
+        assert!(xiaohu_hle::modules::waits::ONE_SHOT_YIELDS.contains(&TASK_YIELD_RETURN));
     }
 
     #[test]

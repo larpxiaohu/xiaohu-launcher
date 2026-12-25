@@ -468,7 +468,8 @@ fn instance_sanitize_policy() -> (bool, InstanceSanitizeReason) {
         let raw = std::env::var("XIAOHU_RT_INSTANCE_SANITIZE")
             .or_else(|_| std::env::var("VICTORY_RT_INSTANCE_SANITIZE"))
             .ok();
-        let is_nvidia = crate::host::host_vendor() == crate::hwrt_policy::NVIDIA_VENDOR_ID;
+        let is_nvidia =
+            crate::intelgen::rules_vendor(crate::host::host_vendor()) == crate::hwrt_policy::NVIDIA_VENDOR_ID;
         decide_instance_sanitize(raw.as_deref(), is_nvidia)
     })
 }

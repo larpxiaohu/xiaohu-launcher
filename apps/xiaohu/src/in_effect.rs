@@ -165,6 +165,7 @@ fn is_internal_wiring_key(key: &str) -> bool {
             | "VICTORY_LAUNCHER_MODE"
             | "XIAOHU_LAUNCHER_MODE"
             | "XIAOHU_AMD_TRY_FILLED"
+            | "XIAOHU_START_FILLED"
     )
 }
 
@@ -546,11 +547,16 @@ fn upscaler_quality_summary(console: Console, up_mode_val: &str, scale: f64) -> 
 /// The count [`count_blobs_ahead`] began.
 static BLOB_COUNT: std::sync::Mutex<Option<std::thread::JoinHandle<usize>>> = std::sync::Mutex::new(None);
 
-/// `XIAOHU_BLOB_COUNT_AHEAD=1` (default off): counts the pipelines on disk for the start's report
-/// beside the rest of the start. It only reads. Listing the folders of a long used cache takes
-/// longer than all else of the report.
+/// Counts the pipelines on disk for the start's report beside the rest of the start
+/// (`XIAOHU_BLOB_COUNT_AHEAD=0`: in the report, on the main thread). It only reads. Listing the
+/// folders of a long used cache takes 0.1 to 0.8 s, longer than all else of the report. To be
+/// called once the title's own files are read, so that a drive with moving heads has not both to
+/// do; the report waits for it, so nothing of it is left when the title starts.
 pub fn count_blobs_ahead(pipelines_dir: &Path) {
-    if !xiaohu_core::switch::on_either("XIAOHU_BLOB_COUNT_AHEAD", "VICTORY_BLOB_COUNT_AHEAD") {
+    if !xiaohu_core::switch::asked_either("XIAOHU_BLOB_COUNT_AHEAD", "VICTORY_BLOB_COUNT_AHEAD")
+        .unwrap_or(true)
+        || only_old_blobs(pipelines_dir)
+    {
         return;
     }
     let dir = pipelines_dir.to_owned();
@@ -560,6 +566,17 @@ pub fn count_blobs_ahead(pipelines_dir: &Path) {
         .spawn(move || xiaohu_hle::modules::d3d12x::count_blobs_in_cache(&dir))
         .ok();
     *BLOB_COUNT.lock().unwrap_or_else(|e| e.into_inner()) = count;
+}
+
+/// Whether the only pipelines on disk are in the folder of an older version (`blobs`). The first
+/// use of the cache gives that one its new name, which Windows refuses while it is being listed.
+fn only_old_blobs(pipelines_dir: &Path) -> bool {
+    pipelines_dir.join("blobs").is_dir()
+        && !std::fs::read_dir(pipelines_dir).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("blobs-windows-v1-")))
+        })
 }
 
 /// The pipelines on disk, from the count begun ahead where there is one.
@@ -650,6 +667,8 @@ pub fn log_startup(
     let active_preset = xiaohu_gpu::dlss::preset_label(xiaohu_gpu::dlss::active_preset());
     let upscaler = if up_val.eq_ignore_ascii_case("off") {
         "off".to_owned()
+    } else if up_val.eq_ignore_ascii_case("xess") && xiaohu_gpu::dlss::upscaler() == xiaohu_gpu::dlss::OWN {
+        "the title's own (XeSS is not there)".to_owned()
     } else {
         let kind = if up_val.eq_ignore_ascii_case("dlss") {
             "DLSS"
@@ -1079,6 +1098,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_folder_still_to_be_renamed_is_not_counted_ahead() {
+        let dir = std::env::temp_dir().join(format!("xiaohu-old-blobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!only_old_blobs(&dir), "no cache at all");
+        std::fs::create_dir_all(dir.join("blobs")).unwrap();
+        assert!(only_old_blobs(&dir));
+        std::fs::create_dir_all(dir.join("blobs-windows-v1-0123-plain")).unwrap();
+        assert!(!only_old_blobs(&dir));
+        std::fs::remove_dir_all(dir.join("blobs")).unwrap();
+        assert!(!only_old_blobs(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn path_masking_hides_windows_unix_unc_and_path_keys() {
         assert_eq!(mask_path_value("XIAOHU_CUSTOM", r"C:\Users\Alice\Desktop\test"), "<path>");
         assert_eq!(mask_path_value("XIAOHU_CUSTOM", "D:/Games/Secret/file.bin"), "<path>");
@@ -1114,6 +1147,7 @@ mod tests {
             ("VICTORY_AMBIENT_AIR".to_owned(), "2.0".to_owned()),
             ("XIAOHU_GAME_DIR".to_owned(), r"E:\Games\Private".to_owned()),
             ("XIAOHU_HW_RT".to_owned(), "1".to_owned()),
+            (xiaohu_hle::settings::START_FILLED.to_owned(), "XIAOHU_LOG_FILE".to_owned()),
             ("XIAOHU_CUSTOM_PATH".to_owned(), r"C:\Users\Jane\foo.bin".to_owned()),
             ("XIAOHU_SETTINGS_INI".to_owned(), r"E:\vt\runs\test\settings.ini".to_owned()),
             ("XIAOHU_STREAM_BUDGET".to_owned(), "2500".to_owned()),

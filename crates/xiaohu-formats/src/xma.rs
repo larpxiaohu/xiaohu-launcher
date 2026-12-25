@@ -828,9 +828,16 @@ struct Codes {
     vec1: Vlc,
 }
 
-/// Builds the immutable entropy tables shared by all XMA voices.
+/// Builds the immutable tables shared by all XMA voices: the entropy codes,
+/// and what else the first frames would build while a voice waits for them.
 pub fn prewarm_codebooks() {
     let _ = codes();
+    let _ = quant_table();
+    let _ = rotations();
+    let _ = windows();
+    for rate in RATES {
+        let _ = band_tables(rate);
+    }
 }
 
 fn codes() -> &'static Codes {
@@ -1440,17 +1447,32 @@ fn scale_factor_offsets<const REUSE: bool>(
     sf_offsets
 }
 
-/// What the decoder needs from the stream format: the channel count and
-/// the sample rate, which sets the scale factor band layout.
-impl Decoder {
-    pub fn new(channels: usize, sample_rate: u32) -> Decoder {
-        let channels = channels.clamp(1, 2);
-        let rate = match sample_rate {
-            r if r > 44_100 => 48_000,
-            r if r > 32_000 => 44_100,
-            r if r > 24_000 => 32_000,
-            _ => 24_000,
-        };
+/// The sample rates a stream can have.
+const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+
+/// The scale factor band layout of one sample rate.
+struct BandTables {
+    num_sfb: [usize; BLOCK_SIZES],
+    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
+    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+}
+
+/// The layout of the rate `sample_rate` stands for, built once per rate: a
+/// decoder is made for every voice, some of them on the title's mixer thread.
+fn band_tables(sample_rate: u32) -> &'static BandTables {
+    static TABLES: [OnceLock<BandTables>; RATES.len()] = [const { OnceLock::new() }; RATES.len()];
+    let index = match sample_rate {
+        r if r > 44_100 => 3,
+        r if r > 32_000 => 2,
+        r if r > 24_000 => 1,
+        _ => 0,
+    };
+    TABLES[index].get_or_init(|| BandTables::new(RATES[index]))
+}
+
+impl BandTables {
+    fn new(rate: u32) -> Self {
+        let rate = rate as usize;
         let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
         let mut num_sfb = [0usize; BLOCK_SIZES];
         for i in 0..BLOCK_SIZES {
@@ -1473,7 +1495,6 @@ impl Decoder {
             offsets[band - 1] = subframe_len;
             num_sfb[i] = band - 1;
         }
-        static WHOLE_BLOCK: OnceLock<bool> = OnceLock::new();
         static BAND_CURSOR: OnceLock<bool> = OnceLock::new();
         let sf_offsets = if *BAND_CURSOR.get_or_init(|| {
             std::env::var("XIAOHU_XMA_BAND_CURSOR").is_ok_and(|v| v.trim() == "1")
@@ -1482,11 +1503,25 @@ impl Decoder {
         } else {
             scale_factor_offsets::<false>(&sfb_offsets, &num_sfb)
         };
-        Decoder {
-            channels,
+        Self {
             num_sfb,
             sfb_offsets,
             sf_offsets,
+        }
+    }
+}
+
+/// What the decoder needs from the stream format: the channel count and
+/// the sample rate, which sets the scale factor band layout.
+impl Decoder {
+    pub fn new(channels: usize, sample_rate: u32) -> Decoder {
+        static WHOLE_BLOCK: OnceLock<bool> = OnceLock::new();
+        let bands = band_tables(sample_rate);
+        Decoder {
+            channels: channels.clamp(1, 2),
+            num_sfb: bands.num_sfb,
+            sfb_offsets: bands.sfb_offsets,
+            sf_offsets: bands.sf_offsets,
             ch: [Channel::new(), Channel::new()],
             subframe_len: FRAME_SAMPLES,
             channels_for_cur_subframe: 0,
@@ -1507,6 +1542,12 @@ impl Decoder {
 
     pub fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Makes this the decoder [`Decoder::new`] gives, in the same memory:
+    /// nothing of an earlier stream is left.
+    pub fn restart(&mut self, channels: usize, sample_rate: u32) {
+        *self = Decoder::new(channels, sample_rate);
     }
 
     /// Forgets the overlap with earlier frames (a new stream or a seek).
@@ -2442,6 +2483,53 @@ mod tests {
     /// A decoder resumed from another's carry goes on as that one would:
     /// the same overlap and block lengths, so the same tail; other channel
     /// counts and bad block lengths are refused.
+    /// Each rate has its own band layout, the same each time it is asked for.
+    #[test]
+    fn band_layouts_are_built_once_per_rate() {
+        for rate in RATES {
+            let bands = band_tables(rate);
+            assert!(std::ptr::eq(bands, band_tables(rate)));
+            let fresh = BandTables::new(rate);
+            assert_eq!(bands.num_sfb, fresh.num_sfb);
+            assert_eq!(bands.sfb_offsets, fresh.sfb_offsets);
+            assert_eq!(bands.sf_offsets, fresh.sf_offsets);
+        }
+        for pair in RATES.windows(2) {
+            assert_ne!(band_tables(pair[0]).sfb_offsets, band_tables(pair[1]).sfb_offsets);
+            // A rate between two counts as the higher one.
+            assert!(std::ptr::eq(band_tables(pair[0] + 1), band_tables(pair[1])));
+        }
+    }
+
+    /// A decoder used before, of another shape, decodes a stream to the very
+    /// samples a new one gives, and carries the same on.
+    #[test]
+    fn a_restarted_decoder_is_as_good_as_a_new_one() {
+        let signal: Vec<f32> = (0..4 * FRAME_SAMPLES)
+            .map(|i| (i as f32 * 2.0 * std::f32::consts::PI / 1000.0).sin() * 0.5)
+            .collect();
+        let frames = mono_frames(&signal, 3);
+        let mut used = Decoder::new(2, 24_000);
+        for c in 0..2 {
+            used.ch[c].out.fill(0.5);
+            used.ch[c].prev_block_len = MIN_SUBFRAME;
+            used.ch[c].saved_scale_factors[1].fill(7);
+            used.ch[c].reuse_sf = true;
+        }
+        used.transform_band.fill(true);
+        used.parsed_all_subframes = true;
+        used.restart(1, 48_000);
+        let mut fresh = Decoder::new(1, 48_000);
+        for (data, bits) in &frames {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            fresh.decode(data, *bits, &mut a).unwrap();
+            used.decode(data, *bits, &mut b).unwrap();
+            assert!(a.iter().any(|&s| s != 0));
+            assert_eq!(a, b);
+            assert_eq!(fresh.carry(), used.carry());
+        }
+    }
+
     #[test]
     fn a_carried_stream_goes_on_in_another_decoder() {
         let mut first = Decoder::new(2, 48_000);

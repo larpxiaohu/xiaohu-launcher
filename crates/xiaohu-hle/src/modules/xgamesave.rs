@@ -20,8 +20,17 @@
 //! folder is its name made safe (and shortened) plus a hash of the exact
 //! name, so names differing only in case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
+//!
+//! An update or a deletion is written on a thread of its own ([`submit_async`]):
+//! the title submits with its save lock held and looks at the same lock in
+//! each frame while a save is under way, so a frame stood until the drive had
+//! taken the last flush. Its call ends only when the save is on the drive. All
+//! operations take their turn in the order they were asked for ([`Order`]), so
+//! a read, a quota question or a deletion asked for after a submit sees that
+//! save, as when the title's own thread wrote it.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -179,8 +188,168 @@ fn lock_saves_for_exit_in<'a>(
     }
 }
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
-    SAVES.lock().unwrap_or_else(|e| e.into_inner())
+/// Waits until no `XGameSave` commit is in flight, `limit` at most; false if
+/// one still is. For the ways the process ends that do not go through
+/// [`super::lifecycle`]'s, which waits without a limit.
+pub(crate) fn finish_in_flight_saves(limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    let mut guard = SAVE_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while in_flight_saves() > 0 {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        guard = SAVE_DONE_CV
+            .wait_timeout(guard, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    true
+}
+
+/// The turns of the save operations: first asked for, first done, whichever
+/// thread does it.
+struct Order {
+    turns: Mutex<Turns>,
+    moved: Condvar,
+}
+
+struct Turns {
+    /// The next place to give out.
+    next: u64,
+    /// The place whose turn it is.
+    now: u64,
+    /// Places after `now` that were given up before their turn.
+    left: BTreeSet<u64>,
+}
+
+static ORDER: Order = Order::new();
+
+impl Order {
+    const fn new() -> Self {
+        Self {
+            turns: Mutex::new(Turns {
+                next: 0,
+                now: 0,
+                left: BTreeSet::new(),
+            }),
+            moved: Condvar::new(),
+        }
+    }
+
+    fn place(&'static self) -> Place {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let number = turns.next;
+        turns.next += 1;
+        Place {
+            order: self,
+            number,
+        }
+    }
+}
+
+/// A place in the [`Order`]. Dropping it lets the next one have its turn, also
+/// when its own never came.
+struct Place {
+    order: &'static Order,
+    number: u64,
+}
+
+impl Place {
+    fn wait(&self) {
+        let turns = self.order.turns.lock().unwrap_or_else(|e| e.into_inner());
+        drop(
+            self.order
+                .moved
+                .wait_while(turns, |turns| turns.now != self.number)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+
+    /// Waits for its turn and holds [`SAVES`].
+    fn lock(self) -> Held {
+        self.wait();
+        Held {
+            _saves: SAVES.lock().unwrap_or_else(|e| e.into_inner()),
+            _place: self,
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut turns = self.order.turns.lock().unwrap_or_else(|e| e.into_inner());
+        turns.left.insert(self.number);
+        loop {
+            let now = turns.now;
+            if !turns.left.remove(&now) {
+                break;
+            }
+            turns.now += 1;
+        }
+        self.order.moved.notify_all();
+    }
+}
+
+/// [`SAVES`] held in one's turn; let go in this order.
+struct Held {
+    _saves: std::sync::MutexGuard<'static, ()>,
+    _place: Place,
+}
+
+/// For an operation done now, on the calling thread: after every one asked for
+/// before it.
+fn saves_lock() -> Held {
+    ORDER.place().lock()
+}
+
+/// An update or a deletion from the moment the title asks for it: it has its
+/// place in the order, and the process does not end in an orderly way before
+/// it is done.
+struct Commit {
+    place: Place,
+    in_flight: SaveCommitGuard,
+    asked: Instant,
+}
+
+impl Commit {
+    fn asked() -> Self {
+        // Counted first: an exit that sees no commit must find none waiting.
+        let in_flight = SaveCommitGuard::enter();
+        Self {
+            place: ORDER.place(),
+            in_flight,
+            asked: Instant::now(),
+        }
+    }
+
+    /// Does `work` in its turn and says what it wrote and how long it took.
+    fn carry_out(self, what: &str, name: &str, bytes: usize, work: impl FnOnce() -> HRESULT) -> HRESULT {
+        let Self {
+            place,
+            in_flight,
+            asked,
+        } = self;
+        let _in_flight = in_flight;
+        let _held = place.lock();
+        let began = Instant::now();
+        let hr = work();
+        let ms = |time: Duration| format!("{:.1}", time.as_secs_f64() * 1000.0);
+        let (took, waited) = (ms(began.elapsed()), ms(began - asked));
+        if hr < 0 {
+            tracing::warn!(
+                container = name,
+                bytes,
+                ms = %took,
+                waited_ms = %waited,
+                error = format_args!("{hr:#010x}"),
+                "game save: not {what}; the save before it stays"
+            );
+        } else {
+            tracing::info!(container = name, bytes, ms = %took, waited_ms = %waited, "game save: {what}");
+        }
+        hr
+    }
 }
 
 /// How long one operation waits in all for files another program holds.
@@ -511,6 +680,11 @@ fn gone_path(dir: &Path) -> PathBuf {
 /// readable older version and tracks `highest` so the next write creates
 /// `v{highest + 1}`. Leaves all committed directories untouched if none parses.
 fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
+    look(io, dir, true)
+}
+
+/// [`current`], which removes nothing without `tidy`.
+fn look(io: &SaveIo, dir: &Path, tidy: bool) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
     for entry in io.retry(|| std::fs::read_dir(dir))? {
@@ -522,7 +696,7 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
             if entry.file_type()?.is_dir() {
                 committed.push(n);
             }
-        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+        } else if tidy && file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = io.tidy(&entry.path());
         }
     }
@@ -593,7 +767,7 @@ fn current(io: &SaveIo, dir: &Path) -> std::io::Result<Option<Version>> {
             );
             continue;
         }
-        for &old in &committed[i + 1..] {
+        for &old in committed[i + 1..].iter().filter(|_| tidy) {
             let _ = io.tidy(&dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
@@ -621,10 +795,37 @@ fn current_named(io: &SaveIo, dir: &Path, name: &str) -> std::io::Result<Option<
     }
 }
 
+/// Whether the title would find a save in the container folder `dir`: a committed
+/// version with its manifest and every blob, under the name the folder stands
+/// for. Blobs that are all empty, as a copy that was cut off leaves them, are no
+/// save, nor is a version without any. An error is a file nobody may read at the
+/// moment, which says nothing about the save. Nothing in the folder is changed.
+pub(crate) fn holds_a_save(dir: &Path) -> std::io::Result<bool> {
+    match look(&SaveIo::for_submit(), dir, false) {
+        Ok(version) => Ok(version.is_some_and(|v| v.blobs.iter().any(|&(_, len)| len > 0))),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
     crash_tests::crash_point();
+}
+
+/// Where a test makes the drive stand or full (test builds only).
+fn drive(_file: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    async_tests::drive(_file)?;
+    Ok(())
 }
 
 /// A blob of a new version: new data, or the previous version's file.
@@ -691,6 +892,7 @@ fn commit(
     let committed = (|| -> std::io::Result<()> {
         let write = |path: PathBuf, data: &[u8]| -> std::io::Result<()> {
             let mut file = io.retry(|| std::fs::File::create(&path))?;
+            drive(&path)?;
             file.write_all(data)?;
             file.sync_all()
         };
@@ -1045,6 +1247,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -1141,8 +1344,16 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 impl Update {
     /// Applies the update as one new version of the container.
     fn submit(&self) -> HRESULT {
-        let _in_flight = SaveCommitGuard::enter();
-        let _saves = saves_lock();
+        self.submit_as(Commit::asked())
+    }
+
+    fn submit_as(&self, commit: Commit) -> HRESULT {
+        let bytes: usize = self.changes.iter().filter_map(|(_, data)| data.as_ref()).map(Vec::len).sum();
+        commit.carry_out("written", &self.name, bytes, || self.write())
+    }
+
+    /// Call with [`SAVES`] held.
+    fn write(&self) -> HRESULT {
         let io = SaveIo::for_submit();
         let mut corrupt_highest: Option<u64> = None;
         let current = match current(&io, &self.dir) {
@@ -2041,8 +2252,15 @@ fn autosave_at_quota_credits_replaced_bytes_only_once() {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _in_flight = SaveCommitGuard::enter();
-    let _saves = saves_lock();
+    delete_as(root, name, Commit::asked())
+}
+
+fn delete_as(root: &Path, name: &str, commit: Commit) -> HRESULT {
+    commit.carry_out("deleted", name, 0, || remove(root, name))
+}
+
+/// Call with [`SAVES`] held.
+fn remove(root: &Path, name: &str) -> HRESULT {
     let dir = container_dir(root, name);
     let io = SaveIo::default();
     match current_named(&io, &dir, name) {
@@ -2315,12 +2533,21 @@ extern "system" fn delete_async(
     name: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
+    let identity = (&raw const DELETE).cast();
     let hr = match (get(provider), text(name)) {
-        (Some(p), Some(name)) if valid_container(&name) => delete(&p.root, &name),
+        (Some(p), Some(name)) if valid_container(&name) => {
+            if on_a_thread_of_its_own() {
+                let (commit, root) = (Commit::asked(), p.root.clone());
+                return xasync::pending_surely(block, identity, move || {
+                    no_bytes(delete_as(&root, &name, commit))
+                });
+            }
+            delete(&p.root, &name)
+        }
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
     };
-    xasync::finished(block, (&raw const DELETE).cast(), hr)
+    xasync::finished(block, identity, hr)
 }
 extern "system" fn delete_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -2574,9 +2801,32 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Whether an update or a deletion is written beside the title's thread
+/// (`XIAOHU_SAVE_ASYNC=0`: on it, before the call returns).
+fn on_a_thread_of_its_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_SAVE_ASYNC", "VICTORY_SAVE_ASYNC").unwrap_or(true)
+    })
+}
+
+/// The result of a call that ends without data.
+fn no_bytes(hr: HRESULT) -> Result<Vec<u8>, HRESULT> {
+    if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+}
+
+/// The call stays pending until the save is on the drive or has failed. The
+/// title may close the update, its container and the provider meanwhile.
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if !on_a_thread_of_its_own() {
+        return xasync::finished(block, identity, update.submit());
+    }
+    let (commit, update) = (Commit::asked(), update.clone());
+    xasync::pending_surely(block, identity, move || no_bytes(update.submit_as(commit)))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -2908,6 +3158,32 @@ mod crash_tests {
         ]))
     }
 
+    /// The same operations as the title asks for them, on a thread of their own:
+    /// waits until the call ends and says so.
+    fn as_the_title(root: &Path, op: &str) -> HRESULT {
+        let provider = Provider { root: root.into() };
+        let mut block = async_tests::block();
+        let hr = if op == "delete-async" {
+            delete_async(std::ptr::null(), &provider, c"Slot".as_ptr(), &mut *block)
+        } else {
+            let update = Update {
+                name: "Slot".into(),
+                dir: container_dir(root, "Slot"),
+                display: Some("two".into()),
+                changes: vec![
+                    ("a".into(), Some(b"new a".to_vec())),
+                    ("b".into(), None),
+                    ("c".into(), Some(b"new c".to_vec())),
+                ],
+            };
+            submit_async(std::ptr::null(), &update, &mut *block)
+        };
+        assert_eq!(hr, S_OK);
+        let hr = xasync::XAsyncGetStatus(&mut *block, true);
+        println!("TOLD");
+        hr
+    }
+
     /// Run by the crash test in a child process; does nothing otherwise.
     #[test]
     fn crash_child() {
@@ -2915,7 +3191,9 @@ mod crash_tests {
             return;
         };
         let root = PathBuf::from(root);
-        let hr = if op == "update" {
+        let hr = if op.ends_with("-async") {
+            as_the_title(&root, &op)
+        } else if op == "update" {
             update(&root, "two", &[("a", Some("new a")), ("b", None), ("c", Some("new c"))])
         } else {
             delete(&root, "Slot")
@@ -2926,13 +3204,19 @@ mod crash_tests {
 
     /// Kills a process in the middle of an update (and of a deletion) at
     /// every step: what is left is the whole old container or the whole
-    /// new one.
+    /// new one, and the title was not told of an end before that.
     #[test]
     fn a_kill_at_any_step_leaves_old_or_new() {
         let new = Some(("two".into(), vec![
             ("a".into(), "new a".into()), ("c".into(), "new c".into()), ("d".into(), "kept".into()),
         ]));
-        for (op, after) in [("update", new), ("delete", None)] {
+        let ops = [
+            ("update", new.clone()),
+            ("delete", None),
+            ("update-async", new),
+            ("delete-async", None),
+        ];
+        for (op, after) in ops {
             let mut seen = (0, 0);
             for stop in 1.. {
                 assert!(stop < 100, "{op}: never finished");
@@ -2949,14 +3233,16 @@ mod crash_tests {
                     .spawn()
                     .unwrap();
                 let out = std::io::BufReader::new(child.stdout.take().unwrap());
-                let mut finished = false;
+                let (mut finished, mut told) = (false, false);
                 for line in out.lines() {
                     let line = line.unwrap();
+                    told |= line.contains("TOLD");
                     if line.contains("STOPPED") {
                         break;
                     }
                     finished |= line.contains("FINISHED");
                 }
+                assert!(finished || !told, "{op}: told of its end at step {stop}");
                 let _ = child.kill();
                 child.wait().unwrap();
                 let left = state(&root);
@@ -3010,6 +3296,294 @@ mod crash_tests {
         assert_eq!(left, Some(new));
         assert!(old_gone);
         assert_eq!(kept, b"old b");
+    }
+}
+
+/// Updates and deletions as the title asks for them: written beside its thread
+/// ([`submit_async`], [`delete_async`]), while a test holds the drive.
+#[cfg(test)]
+mod async_tests {
+    use std::ptr::null;
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Drive {
+        Stands,
+        Full,
+    }
+
+    static DRIVES: Mutex<Vec<(PathBuf, Drive)>> = Mutex::new(Vec::new());
+    static CHANGED: Condvar = Condvar::new();
+
+    /// Every file of a new version comes here once it is made and before it has its data.
+    pub(super) fn drive(file: &Path) -> std::io::Result<()> {
+        let mut drives = DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match drives.iter().find(|(root, _)| file.starts_with(root)) {
+                None => return Ok(()),
+                Some((_, Drive::Full)) => return Err(std::io::ErrorKind::StorageFull.into()),
+                Some((_, Drive::Stands)) => {}
+            }
+            let (guard, late) = CHANGED
+                .wait_timeout(drives, Duration::from_secs(60))
+                .unwrap_or_else(|e| e.into_inner());
+            if late.timed_out() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            drives = guard;
+        }
+    }
+
+    /// The drive under `root` stands or is full until this is dropped.
+    struct Holds(PathBuf);
+
+    impl Holds {
+        fn new(root: &Path, how: Drive) -> Self {
+            DRIVES.lock().unwrap_or_else(|e| e.into_inner()).push((root.into(), how));
+            Self(root.into())
+        }
+    }
+
+    impl Drop for Holds {
+        fn drop(&mut self) {
+            DRIVES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(root, _)| *root != self.0);
+            CHANGED.notify_all();
+        }
+    }
+
+    pub(super) fn block() -> Box<AsyncBlock> {
+        Box::new(AsyncBlock {
+            queue: null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        })
+    }
+
+    fn status(block: &mut AsyncBlock) -> HRESULT {
+        xasync::XAsyncGetStatus(block, false)
+    }
+
+    fn end(block: &mut AsyncBlock) -> HRESULT {
+        xasync::XAsyncGetStatus(block, true)
+    }
+
+    /// Submits `data` as blob `blob` of `Slot` and closes the update at once.
+    fn submit(root: &Path, blob: &str, data: &[u8], block: *mut AsyncBlock) -> HRESULT {
+        let update = Box::new(Update {
+            name: "Slot".into(),
+            dir: container_dir(root, "Slot"),
+            display: None,
+            changes: vec![(blob.into(), Some(data.to_vec()))],
+        });
+        let hr = submit_async(null(), &*update, block);
+        close_update(null(), Box::into_raw(update));
+        hr
+    }
+
+    fn slot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+        read(&Provider { root: root.into() }.container("Slot"), None)
+    }
+
+    fn one(blob: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+        Ok(vec![(blob.into(), data.to_vec())])
+    }
+
+    /// Runs `question` on another thread. While the drive stands it must not be answered.
+    fn asked<T: Send + 'static>(question: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (answer, answered) = mpsc::channel();
+        let (begun, begins) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = begun.send(());
+            let _ = answer.send(question());
+        });
+        begins.recv().unwrap();
+        assert!(answered.recv_timeout(Duration::from_millis(100)).is_err());
+        answered
+    }
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn submit_returns_while_the_drive_stands_and_ends_only_with_the_save_on_it() {
+        let root = crash_tests::scratch("async-submit");
+        let mut block = block();
+        let held = Holds::new(&root, Drive::Stands);
+        // On this thread the save would stand here until the drive's time is up, and fail.
+        assert_eq!(submit(&root, "a", b"one", &mut *block), S_OK);
+        assert_eq!(status(&mut block), xasync::E_PENDING);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(status(&mut block), xasync::E_PENDING);
+        assert_eq!(submit_result(null(), &mut *block), xasync::E_PENDING);
+        assert!(!container_dir(&root, "Slot").join("v1").exists());
+        drop(held);
+        assert_eq!(end(&mut block), S_OK);
+        assert!(container_dir(&root, "Slot").join("v1").join(MANIFEST).is_file());
+        assert_eq!(submit_result(null(), &mut *block), S_OK);
+        assert_eq!(slot(&root), one("a", b"one"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn two_saves_close_together_are_both_written_in_their_order() {
+        let root = crash_tests::scratch("async-two");
+        let (mut first, mut second) = (block(), block());
+        let held = Holds::new(&root, Drive::Stands);
+        assert_eq!(submit(&root, "a", b"one", &mut *first), S_OK);
+        assert_eq!(submit(&root, "a", b"two", &mut *second), S_OK);
+        drop(held);
+        assert_eq!(end(&mut second), S_OK);
+        assert_eq!(end(&mut first), S_OK);
+        assert!(container_dir(&root, "Slot").join("v2").is_dir());
+        assert_eq!(slot(&root), one("a", b"two"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_delete_after_a_save_deletes_it_and_a_save_after_a_delete_stays() {
+        let root = crash_tests::scratch("async-delete");
+        let provider = Provider { root: root.clone() };
+        let delete = |block: &mut AsyncBlock| delete_async(null(), &provider, c"Slot".as_ptr(), block);
+        let (mut saved, mut deleted) = (block(), block());
+        let held = Holds::new(&root, Drive::Stands);
+        assert_eq!(submit(&root, "a", b"one", &mut *saved), S_OK);
+        assert_eq!(delete(&mut deleted), S_OK);
+        assert_eq!(status(&mut deleted), xasync::E_PENDING);
+        drop(held);
+        assert_eq!((end(&mut saved), end(&mut deleted)), (S_OK, S_OK));
+        assert_eq!(slot(&root), Err(BLOB_NOT_FOUND));
+
+        let (mut saved, mut deleted, mut again) = (block(), block(), block());
+        let held = Holds::new(&root, Drive::Stands);
+        assert_eq!(submit(&root, "a", b"one", &mut *saved), S_OK);
+        assert_eq!(delete(&mut deleted), S_OK);
+        assert_eq!(submit(&root, "b", b"new", &mut *again), S_OK);
+        drop(held);
+        assert_eq!((end(&mut saved), end(&mut deleted), end(&mut again)), (S_OK, S_OK, S_OK));
+        assert_eq!(slot(&root), one("b", b"new"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_read_and_the_quota_question_see_the_save_submitted_before_them() {
+        let root = crash_tests::scratch("async-read");
+        let mut block = block();
+        let data = vec![7; 4096];
+        let held = Holds::new(&root, Drive::Stands);
+        assert_eq!(submit(&root, "a", &data, &mut *block), S_OK);
+        let at = root.clone();
+        let read = asked(move || slot(&at));
+        let at = root.clone();
+        let used = asked(move || {
+            let _saves = saves_lock();
+            used_bytes(&SaveIo::default(), &at, None).unwrap()
+        });
+        let at = root.clone();
+        let left = asked(move || Provider { root: at }.remaining());
+        drop(held);
+        assert_eq!(read.recv_timeout(LONG).unwrap(), one("a", &data));
+        assert_eq!(used.recv_timeout(LONG).unwrap(), 4096);
+        assert!(left.recv_timeout(LONG).unwrap() <= QUOTA - 4096);
+        assert_eq!(end(&mut block), S_OK);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_drive_is_told_and_leaves_the_save_before_it() {
+        let root = crash_tests::scratch("async-full");
+        let mut first = block();
+        assert_eq!(submit(&root, "a", b"one", &mut *first), S_OK);
+        assert_eq!(end(&mut first), S_OK);
+        let held = Holds::new(&root, Drive::Full);
+        let mut second = block();
+        assert_eq!(submit(&root, "a", b"two", &mut *second), S_OK);
+        assert_eq!(end(&mut second), OUT_OF_LOCAL_STORAGE);
+        assert_eq!(submit_result(null(), &mut *second), OUT_OF_LOCAL_STORAGE);
+        assert_eq!(slot(&root), one("a", b"one"));
+        assert!(!container_dir(&root, "Slot").join("v2.new").exists());
+        drop(held);
+        let mut third = block();
+        assert_eq!(submit(&root, "a", b"three", &mut *third), S_OK);
+        assert_eq!(end(&mut third), S_OK);
+        assert_eq!(slot(&root), one("a", b"three"));
+
+        // The title's own limit comes back the same way.
+        let update = Update {
+            name: "Slot".into(),
+            dir: container_dir(&root, "Slot"),
+            display: None,
+            changes: vec![("a".into(), Some(vec![0; MAX_UPDATE + 1]))],
+        };
+        let mut large = block();
+        assert_eq!(submit_async(null(), &update, &mut *large), S_OK);
+        assert_eq!(end(&mut large), UPDATE_TOO_BIG);
+        assert_eq!(slot(&root), one("a", b"three"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_exit_waits_for_a_save_that_was_only_asked_for() {
+        let root = crash_tests::scratch("async-exit");
+        let mut block = block();
+        let held = Holds::new(&root, Drive::Stands);
+        assert_eq!(submit(&root, "a", b"one", &mut *block), S_OK);
+        assert!(in_flight_saves() > 0);
+        assert!(try_lock_saves_for_exit().is_err());
+        assert!(!finish_in_flight_saves(Duration::from_millis(20)));
+        let manifest = container_dir(&root, "Slot").join("v1").join(MANIFEST);
+        let at = manifest.clone();
+        let exit = asked(move || {
+            wait_for_in_flight_saves();
+            at.is_file()
+        });
+        drop(held);
+        assert!(exit.recv_timeout(LONG).unwrap(), "the exit went on before the save was there");
+        assert_eq!(end(&mut block), S_OK);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cancel_does_not_end_a_save_that_is_being_written() {
+        let root = crash_tests::scratch("async-cancel");
+        let mut block = block();
+        let held = Holds::new(&root, Drive::Stands);
+        assert_eq!(submit(&root, "a", b"one", &mut *block), S_OK);
+        xasync::XAsyncCancel(&mut *block);
+        assert_eq!(status(&mut block), xasync::E_PENDING);
+        drop(held);
+        assert_eq!(end(&mut block), S_OK);
+        assert_eq!(slot(&root), one("a", b"one"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn without_a_thread_or_a_call_the_save_is_written_on_the_spot() {
+        let root = crash_tests::scratch("async-no-thread");
+        let mut first = block();
+        xasync::NO_THREAD.set(true);
+        let hr = submit(&root, "a", b"one", &mut *first);
+        xasync::NO_THREAD.set(false);
+        assert_eq!((hr, status(&mut first)), (S_OK, S_OK));
+        assert_eq!(slot(&root), one("a", b"one"));
+        // A block the runtime refuses: the title is told so, and the save is made all the same.
+        assert_eq!(submit(&root, "a", b"two", std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(slot(&root), one("a", b"two"));
+        assert_eq!(submit_async(null(), null(), &mut *block()), S_OK);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_place_given_up_does_not_stop_the_ones_after_it() {
+        let order: &'static Order = Box::leak(Box::new(Order::new()));
+        let (first, second, third) = (order.place(), order.place(), order.place());
+        first.wait();
+        drop(second);
+        let waits = asked(move || third.wait());
+        drop(first);
+        waits.recv_timeout(LONG).unwrap();
+        order.place().wait();
     }
 }
 

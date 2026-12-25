@@ -1992,6 +1992,12 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+/// The title's thread enters (or leaves) an answer to a window message that
+/// lasts as long as the player likes; its watchdog is fed meanwhile.
+pub fn window_holds_title(holds: bool) {
+    make::window_holds_title(holds);
+}
+
 /// Whether the title is kept at its menu while its pipelines are made
 /// (`make::holding_input`).
 pub fn holding_input() -> bool {

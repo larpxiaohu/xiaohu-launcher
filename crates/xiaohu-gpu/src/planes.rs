@@ -695,6 +695,23 @@ fn maps_interface(
     !stretch && blend && !hud_layout && native == Some((size[0], size[1]))
 }
 
+/// How many times larger the picture is than the title's 16:9 interface in it, `[across, down]`,
+/// where the interface is laid in the middle of a picture that is not 16:9 ([`interface_scales`]).
+/// `None`: the interface covers the picture.
+pub fn interface_shrink() -> Option<[f32; 2]> {
+    let native = xiaohu_core::NATIVE_OUTPUT.get().copied();
+    shrink_for(crate::host::output_size()?, native, stretch_requested())
+}
+
+fn shrink_for(size: [u32; 2], native: Option<(u32, u32)>, stretch: bool) -> Option<[f32; 2]> {
+    if !maps_interface(true, false, native, size, stretch) {
+        return None;
+    }
+    let scales = interface_scales(size, [3840, 2160]);
+    // 0: that way the interface is as large as the picture.
+    (scales != [0.0; 2]).then(|| scales.map(|s| if s == 0.0 { 1.0 } else { s }))
+}
+
 pub(crate) fn record<'a>(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -1088,6 +1105,22 @@ mod tests {
         assert!(!maps_interface(true, true, native, [5120, 1440], false));
         assert!(!maps_interface(true, false, None, [5120, 1440], false));
         assert!(!maps_interface(true, false, native, [3440, 1440], false));
+    }
+
+    #[test]
+    fn the_interface_is_smaller_than_a_picture_that_is_not_16_9() {
+        let shrink = |w, h| shrink_for([w, h], Some((w, h)), false);
+        assert_eq!(shrink(5120, 1440), Some([2.0, 1.0]));
+        assert_eq!(shrink(3440, 1440), Some([1.34375, 1.0]));
+        let [across, down] = shrink(2560, 1600).unwrap();
+        assert!(across == 1.0 && (down - 10.0 / 9.0).abs() < 1e-5);
+        for (w, h) in [(1600, 900), (1920, 1080), (3840, 2160)] {
+            assert_eq!(shrink(w, h), None);
+        }
+        // Stretched, no native output, or a window of another size: over the whole picture.
+        assert_eq!(shrink_for([3440, 1440], Some((3440, 1440)), true), None);
+        assert_eq!(shrink_for([3440, 1440], None, false), None);
+        assert_eq!(shrink_for([3440, 1440], Some((2560, 1440)), false), None);
     }
 
     #[test]

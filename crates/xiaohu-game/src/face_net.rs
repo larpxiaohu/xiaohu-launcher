@@ -28,6 +28,15 @@
 //! So a face that is not due gets its job as always, with the "done" byte
 //! set: the title's own list, its own ending, and the face keeps the shape of
 //! the run before.
+//!
+//! What a run left out would lose, and how it is kept:
+//! - **Time.** `0x6E9390` hands the frame's length on to `0x6E9F70`, which
+//!   writes it into the net's input. The next run gets the lengths of the
+//!   frames left out on top of its own ([`step`]). The other values written
+//!   there are the state of now, not changes since the last frame.
+//! - **Memory.** A net can keep numbers of each face on the card from run to
+//!   run (the graph's places at +0x80). Such a net steps once a run, so it
+//!   never runs below the console's 30 a second ([`hz_for`]).
 
 use crate::hooks::Function;
 
@@ -47,6 +56,16 @@ pub struct FaceNet {
     /// The places in the output buffer: a dword with how many there are, and
     /// 8 bytes on the pointer to them.
     pub places: usize,
+    /// `run(face, .., .., .., .., seconds)`: works out the input and queues.
+    /// Read in it and at its four calls (`0x2BB416D`, `0x48B158F`, `0x48B1654`,
+    /// `0x48B16C6`): five pointers, the fifth on the stack, then the float on
+    /// the stack; nothing in a vector register, and no caller takes an answer.
+    pub run: Function,
+    /// In it the call that writes `seconds` into the input: offset and bytes.
+    pub seconds_call: (usize, [u8; 5]),
+    /// The function that call names: `write(.., .., seconds, input)`: two
+    /// pointers, the float in `xmm2`, a pointer; no answer.
+    pub write_seconds: usize,
 }
 
 /// Jobs in one list, and the bytes of a job.
@@ -62,6 +81,13 @@ pub const NET_LAST_TICKET: usize = 0x60;
 /// The bytes of a place, and where in it the place's start is.
 pub const PLACE_SIZE: usize = 0x14;
 pub const PLACE_START: usize = 8;
+/// `net` counted from the face's object, which `run` gets.
+pub const FACE_NET: usize = 0x18;
+/// In a graph (what `net` points to): how many layers it has, and where the
+/// list of their places in the memory is. `NO_MEMORY` is a layer without.
+pub const GRAPH_LAYERS: usize = 0x60;
+pub const GRAPH_MEMORY: usize = 0x80;
+pub const NO_MEMORY: u32 = u32::MAX;
 
 const BUILD_1021: FaceNet = FaceNet {
     // push r15; push r14; push r13; push r12.
@@ -72,6 +98,10 @@ const BUILD_1021: FaceNet = FaceNet {
     filling: 0x993_032C,
     tickets_before: 0x993_0328,
     places: 0x98F_B5E0,
+    // push rbp; push r15; push r14.
+    run: Function { rva: 0x6E_9390, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+    seconds_call: (0x6E_94BC, [0xE8, 0xAF, 0x0A, 0x00, 0x00]),
+    write_seconds: 0x6E_9F70,
 };
 
 /// The table for the build with this BLAKE3 hash, if there is one.
@@ -105,6 +135,24 @@ pub fn asked_last(tickets_before: u32, jobs_of_last_list: u32, last_ticket: u32)
     (1..=jobs_of_last_list).contains(&tickets_before.wrapping_sub(last_ticket))
 }
 
+/// The console's rate: a net with a memory never runs less often.
+const CONSOLE_HZ: u32 = 30;
+
+/// Runs a second for a net asked to run `hz` times.
+pub fn hz_for(hz: u32, memory: bool) -> u32 {
+    if memory { hz.max(CONSOLE_HZ) } else { hz }
+}
+
+/// The longest time step the title itself gives in one frame, in seconds.
+const LONGEST_STEP: f32 = 1.0 / 15.0;
+
+/// The time step for a run now, after runs left out for `owed` seconds: both
+/// together, but no more than the title gives at most, unless this frame
+/// alone is longer. A step that is not a positive number stays as it is.
+pub fn step(seconds: f32, owed: f32) -> f32 {
+    if seconds > 0.0 && owed > 0.0 { (seconds + owed).min(LONGEST_STEP).max(seconds) } else { seconds }
+}
+
 /// Runs of a new face that are never left out.
 const FIRST_RUNS: u32 = 3;
 /// A run may come this much early, so that a frame rate at or just above the
@@ -124,6 +172,14 @@ struct Face {
     asked_us: u64,
     due_us: u64,
     runs: u32,
+    /// Seconds of the frames left out since the last run.
+    owed: f32,
+}
+
+impl Face {
+    fn new(who: Who, now_us: u64, period_us: u64) -> Self {
+        Self { who, asked_us: now_us, due_us: now_us + period_us, runs: 1, owed: 0.0 }
+    }
 }
 
 /// When each face ran last and is due next.
@@ -167,11 +223,11 @@ impl Rate {
         let now_us = self.list_us;
         let Some(face) = self.faces.iter_mut().find(|f| f.who.0 == who.0) else {
             self.faces.retain(|f| now_us.saturating_sub(f.asked_us) < FORGET_US);
-            self.faces.push(Face { who, asked_us: now_us, due_us: now_us + period_us, runs: 1 });
+            self.faces.push(Face::new(who, now_us, period_us));
             return true;
         };
         if !asked_last || face.who != who || now_us.saturating_sub(face.asked_us) >= FORGET_US {
-            *face = Face { who, asked_us: now_us, due_us: now_us + period_us, runs: 1 };
+            *face = Face::new(who, now_us, period_us);
             return true;
         }
         face.asked_us = now_us;
@@ -183,7 +239,34 @@ impl Rate {
         // the rate asked for; behind by a whole period, it counts from now.
         let next = face.due_us + period_us;
         face.due_us = if next <= now_us { now_us + period_us } else { next.min(now_us + period_us + EARLY_US) };
+        face.owed = 0.0;
         true
+    }
+
+    /// Adds the length of a frame in which the face with this `net` was left out.
+    pub fn owe(&mut self, net: usize, seconds: f32) {
+        if seconds > 0.0
+            && let Some(face) = self.faces.iter_mut().find(|f| f.who.0 == net)
+        {
+            face.owed += seconds;
+        }
+    }
+
+    /// The face with this `net` ran without being asked about here (no rate
+    /// holds just now): it is owed nothing any more.
+    pub fn settle(&mut self, net: usize) {
+        if let Some(face) = self.faces.iter_mut().find(|f| f.who.0 == net) {
+            face.owed = 0.0;
+        }
+    }
+
+    /// Seconds left out since the last run of the face with this `net`; none
+    /// if it was not asked for in so long that it counts as new.
+    pub fn owed(&self, net: usize, now_us: u64) -> f32 {
+        self.faces
+            .iter()
+            .find(|f| f.who.0 == net && now_us.saturating_sub(f.asked_us) < FORGET_US)
+            .map_or(0.0, |f| f.owed)
     }
 }
 
@@ -277,6 +360,81 @@ mod tests {
         }
     }
 
+    /// The time steps a net is given in `frames` frames of `frame_us`, the
+    /// sum of them with what is still owed, and the time that went by.
+    fn steps(frame_us: u64, frames: u64, hz: u32) -> (Vec<f32>, f32, f32) {
+        let mut rate = Rate::new();
+        let seconds = frame_us as f32 / 1e6;
+        let mut given = Vec::new();
+        for i in 0..frames {
+            let now = i * frame_us;
+            // As the hooks do it: the input is written before the run is decided.
+            let with_owed = step(seconds, rate.owed(1, now));
+            if rate.runs_now((1, 2, 3, 4), true, list(i), now, 1_000_000 / u64::from(hz)) {
+                given.push(with_owed);
+            } else {
+                rate.owe(1, seconds);
+            }
+        }
+        let sum = given.iter().sum::<f32>() + rate.owed(1, frames * frame_us);
+        (given, sum, seconds * frames as f32)
+    }
+
+    #[test]
+    fn a_run_gets_the_time_of_the_frames_left_out() {
+        for (frame_us, hz) in [(22_222, 30), (16_667, 30), (11_111, 30), (8_333, 30), (16_667, 22)] {
+            let (given, sum, real) = steps(frame_us, 300, hz);
+            assert!(given.len() < 250, "{frame_us}: {}", given.len());
+            assert!((sum - real).abs() < 1e-2, "{frame_us}: {sum} of {real}");
+        }
+        // At 60 frames a second every second one runs, for 33 ms and not 17.
+        let (given, ..) = steps(16_667, 300, 30);
+        let long = given.iter().filter(|s| (**s - 0.033_334).abs() < 1e-5).count();
+        assert!(long * 10 > given.len() * 9, "{long} of {}", given.len());
+        // Nothing left out, nothing added.
+        assert!(steps(33_333, 100, 30).0.iter().all(|s| *s == 0.033_333));
+    }
+
+    #[test]
+    fn a_time_step_has_the_titles_own_bounds() {
+        assert_eq!(step(0.02, 0.0), 0.02);
+        assert_eq!(step(0.0, 0.05), 0.0);
+        assert_eq!(step(-1.0, 0.05), -1.0);
+        assert_eq!(step(0.02, 5.0), LONGEST_STEP);
+        assert_eq!(step(0.3, 0.1), 0.3);
+        assert!(step(f32::NAN, 0.1).is_nan());
+    }
+
+    #[test]
+    fn a_face_that_was_away_is_owed_nothing() {
+        let mut rate = settled();
+        assert!(!rate.runs_now((1, 2, 3, 4), true, list(10), 100_000, 33_333));
+        rate.owe(1, 0.01);
+        assert_eq!(rate.owed(1, 110_000), 0.01);
+        assert_eq!(rate.owed(1, 100_000 + FORGET_US), 0.0);
+        assert_eq!(rate.owed(2, 110_000), 0.0);
+        // Not asked for in the frame before: it runs, and starts afresh.
+        assert!(rate.runs_now((1, 2, 3, 4), false, list(12), 120_000, 33_333));
+        assert_eq!(rate.owed(1, 120_000), 0.0);
+    }
+
+    #[test]
+    fn a_face_that_ran_without_a_rate_is_owed_nothing() {
+        let mut rate = settled();
+        assert!(!rate.runs_now((1, 2, 3, 4), true, list(10), 100_000, 33_333));
+        rate.owe(1, 0.01);
+        rate.settle(2);
+        assert_eq!(rate.owed(1, 110_000), 0.01);
+        rate.settle(1);
+        assert_eq!(rate.owed(1, 110_000), 0.0);
+    }
+
+    #[test]
+    fn a_net_with_a_memory_keeps_the_consoles_rate() {
+        assert_eq!((hz_for(22, true), hz_for(30, true), hz_for(60, true)), (30, 30, 60));
+        assert_eq!(hz_for(22, false), 22);
+    }
+
     #[test]
     fn a_ticket_of_the_list_before_is_known() {
         // Five jobs in the list before: tickets 95 to 99.
@@ -304,7 +462,12 @@ mod tests {
         for known in crate::KNOWN_BUILDS {
             if let Some(t) = build(known.blake3) {
                 assert!(crate::hooks::hooks(known.blake3).is_some());
-                assert!(t.queue.entry.len() >= 5);
+                assert!(t.queue.entry.len() >= 5 && t.run.entry.len() >= 5);
+                // The call lies in `run` and names the function we call in its place.
+                let (at, call) = t.seconds_call;
+                assert!(at > t.run.rva && at < t.queue.rva && call[0] == 0xE8);
+                let away = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
+                assert_eq!((at + 5).wrapping_add_signed(away as isize), t.write_seconds);
             }
         }
         assert!(build("00").is_none());

@@ -16,7 +16,8 @@
 //!
 //! - `0` (default): nothing changes, no priority is asked for or set.
 //! - `1`: the threads that land streamed textures.
-//! - `2`: also those that make heaps ahead and those that let host objects go.
+//! - `2`: also those that make heaps ahead, those that let host objects go, and
+//!   the one that resolves a heap's buffer views before the world's first frame.
 //!
 //! Cost when on: three system calls for each [`raise`] on such a thread, one
 //! look at a thread-local value on all others.
@@ -33,7 +34,7 @@ const SWITCH: &str = "XIAOHU_LOCK_CEILING";
 pub(crate) enum Work {
     /// Reads and lands streamed textures.
     Lands,
-    /// Makes heaps and buffers ahead, or lets host objects go.
+    /// Makes heaps, buffers and buffer views ahead, or lets host objects go.
     Keeps,
 }
 
@@ -128,11 +129,89 @@ fn set_priority(priority: i32) -> bool {
     unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
 
+/// A background thread of ours that a frame thread can lend its priority to
+/// while it waits for what this one is doing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lendable {
+    /// A handle to the thread, never closed: these threads live as long as the
+    /// process.
+    thread: isize,
+    /// The priority it goes back to.
+    own: i32,
+}
+
+/// `THREAD_PRIORITY_HIGHEST`: a waiter above it lends no more than this.
+const MOST_LENT: i32 = 2;
+
+impl Lendable {
+    /// The calling thread, with the priority it has now.
+    pub(crate) fn this_thread() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_INFORMATION};
+        // SAFETY: opens the calling thread by its own id.
+        let thread = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, GetCurrentThreadId()) };
+        (!thread.is_null()).then(|| Self { thread: thread as isize, own: priority() })
+    }
+
+    /// Gives it the calling thread's priority, if that is the higher one.
+    /// Whether it was given: then [`Lendable::give_back`] is owed.
+    pub(crate) fn lend(self) -> bool {
+        let mine = priority();
+        // `i32::MAX`: Windows could not say.
+        mine != i32::MAX && mine > self.own && self.set(mine.min(MOST_LENT))
+    }
+
+    /// Its own priority again.
+    pub(crate) fn give_back(self) {
+        self.set(self.own);
+    }
+
+    fn set(self, priority: i32) -> bool {
+        use windows_sys::Win32::{Foundation::HANDLE, System::Threading::SetThreadPriority};
+        // SAFETY: the handle `this_thread` opened, which nobody closes.
+        unsafe { SetThreadPriority(self.thread as HANDLE, priority) != 0 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const BELOW: i32 = -1;
+
+    #[test]
+    fn a_waiting_thread_lends_its_priority_and_the_worker_gets_its_own_back() {
+        let (say, said) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                assert!(set_priority(BELOW));
+                say.send((Lendable::this_thread(), priority())).unwrap();
+                while wait.recv().is_ok() {
+                    say.send((None, priority())).unwrap();
+                }
+            });
+            let (worker, at) = said.recv().unwrap();
+            let worker = worker.expect("a thread can open itself");
+            assert_eq!(at, BELOW);
+            let now = || {
+                go.send(()).unwrap();
+                said.recv().unwrap().1
+            };
+            s.spawn(move || {
+                assert!(set_priority(BELOW));
+                assert!(!worker.lend(), "no higher than the worker: nothing to lend");
+            })
+            .join()
+            .unwrap();
+            assert_eq!(now(), BELOW);
+            assert!(set_priority(NORMAL));
+            assert!(worker.lend());
+            assert_eq!(now(), NORMAL);
+            worker.give_back();
+            assert_eq!(now(), BELOW);
+            drop(go);
+        });
+    }
 
     /// On a thread of its own of priority `at` that joined at `level`.
     fn on_a_thread<R: Send>(level: u8, work: Work, at: i32, f: impl FnOnce() -> R + Send) -> R {

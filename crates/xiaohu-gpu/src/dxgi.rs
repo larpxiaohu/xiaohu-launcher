@@ -13,7 +13,7 @@
 //! - Real foreground-window / focus-pause tracking (`focus`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::LUID;
@@ -1292,10 +1292,78 @@ pub fn present_tearing_refused() -> bool {
 
 /// Whether a refused tearing present was refused for the tearing: the same
 /// present without it was taken. A present that fails both ways (its window
-/// is gone, no memory for a moment) says nothing of tearing, and the run
-/// keeps it.
+/// is gone, no memory for a moment) says nothing of tearing, and neither does
+/// one that Windows only answered with "nothing is shown now" (locked, covered).
 pub const fn tearing_was_the_cause(retry: windows::core::HRESULT) -> bool {
-    retry.0 >= 0
+    retry.0 == 0
+}
+
+/// Tearing presents in a row that were refused and taken without tearing.
+static REFUSED_IN_A_ROW: AtomicU32 = AtomicU32::new(0);
+
+/// `XIAOHU_TEARING_REFUSALS` (alias `VICTORY_TEARING_REFUSALS`, default 3): how
+/// many of them end tearing until the display changes. One alone can be the
+/// moment of a lock screen or a change of the display mode, and used to take
+/// variable refresh from the rest of the run. 1: as before.
+fn refusals_needed() -> u32 {
+    static NEEDED: OnceLock<u32> = OnceLock::new();
+    *NEEDED.get_or_init(|| {
+        ["XIAOHU_TEARING_REFUSALS", "VICTORY_TEARING_REFUSALS"]
+            .iter()
+            .find_map(|name| xiaohu_core::switch::number_in::<u32>(name, std::env::var_os(name).as_deref()))
+            .map_or(3, |n| n.clamp(1, 100))
+    })
+}
+
+/// How many refusals in a row there are after one whose retry without tearing
+/// gave `retry`, with `before` before it, and whether tearing ends now.
+const fn refusal_step(retry: windows::core::HRESULT, before: u32, needed: u32) -> (u32, bool) {
+    if needed <= 1 {
+        return (before, retry.0 >= 0);
+    }
+    if !tearing_was_the_cause(retry) {
+        return (before, false);
+    }
+    let now = before.saturating_add(1);
+    (now, now >= needed)
+}
+
+/// Takes note of a tearing present that was refused with `hr`, and of what the
+/// same present without tearing gave.
+pub fn note_tearing_refusal(hr: windows::core::HRESULT, retry: windows::core::HRESULT, frame: u64) {
+    let (now, ends) = refusal_step(retry, REFUSED_IN_A_ROW.load(Ordering::Relaxed), refusals_needed());
+    REFUSED_IN_A_ROW.store(now, Ordering::Relaxed);
+    if ends {
+        let _ = handle_present_result(hr, frame, true);
+        return;
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::warn!(
+            code = format_args!("{:#010x}", hr.0 as u32),
+            retry = format_args!("{:#010x}", retry.0 as u32),
+            in_a_row = now,
+            frame,
+            "swap chain: tearing Present refused; tried again with the next picture (first 8 said)"
+        );
+    }
+}
+
+/// A tearing present was taken: refusals before it were of the moment.
+#[inline]
+pub fn tearing_present_taken() {
+    if REFUSED_IN_A_ROW.load(Ordering::Relaxed) != 0 {
+        REFUSED_IN_A_ROW.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The display has changed, or the window came to the front again: tearing is
+/// tried again (not with `XIAOHU_TEARING_REFUSALS=1`).
+pub fn forget_tearing_refusal() {
+    if refusals_needed() > 1 && PRESENT_TEARING_REFUSED.swap(false, Ordering::Relaxed) {
+        REFUSED_IN_A_ROW.store(0, Ordering::Relaxed);
+        tracing::info!("swap chain: tearing is tried again (the display changed or the window is in front again)");
+    }
 }
 
 /// Latches that DXGI refused tearing so subsequent presents omit `DXGI_PRESENT_ALLOW_TEARING`.
@@ -1378,7 +1446,7 @@ pub fn handle_present_result(
             tracing::warn!(
                 code = format_args!("{code:#010x}"),
                 frame,
-                "swap chain: tearing Present refused; falling back to VSync for the rest of the run"
+                "swap chain: tearing Present refused; falling back to VSync"
             );
         }
         PresentOutcome::OtherError(code) => {
@@ -1783,7 +1851,8 @@ mod tests {
         }
         let invalid_call = windows::core::HRESULT(0x887A_0001_u32 as i32);
         assert!(tearing_was_the_cause(windows::core::HRESULT(0)));
-        assert!(tearing_was_the_cause(windows::core::HRESULT(DXGI_STATUS_OCCLUDED_CODE as i32)));
+        let occluded = windows::core::HRESULT(DXGI_STATUS_OCCLUDED_CODE as i32);
+        assert!(!tearing_was_the_cause(occluded), "nothing was shown: nothing is known");
         assert!(!tearing_was_the_cause(invalid_call), "a window that is gone refuses both");
         assert_eq!(
             classify_present_result(invalid_call, true),
@@ -1793,6 +1862,23 @@ mod tests {
             classify_present_result(invalid_call, false),
             PresentOutcome::OtherError(0x887A_0001)
         );
+    }
+
+    #[test]
+    fn tearing_ends_only_after_some_refusals_in_a_row() {
+        let taken = windows::core::HRESULT(0);
+        let occluded = windows::core::HRESULT(DXGI_STATUS_OCCLUDED_CODE as i32);
+        let refused = windows::core::HRESULT(0x887A_0001_u32 as i32);
+        assert_eq!(refusal_step(taken, 0, 3), (1, false));
+        assert_eq!(refusal_step(taken, 1, 3), (2, false));
+        assert_eq!(refusal_step(taken, 2, 3), (3, true));
+        // Locked, or refused both ways: neither for nor against.
+        for retry in [occluded, refused] {
+            assert_eq!(refusal_step(retry, 2, 3), (2, false));
+        }
+        // As before.
+        assert!(refusal_step(taken, 0, 1).1 && refusal_step(occluded, 0, 1).1);
+        assert!(!refusal_step(refused, 0, 1).1);
     }
 
     #[test]

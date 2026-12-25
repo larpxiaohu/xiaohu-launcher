@@ -151,7 +151,7 @@ mod slowtrace;
 mod loadwatch;
 pub use loadwatch::{
     LoadState, boosting, init_load_boost, load_boost, load_state, storage_drive, storage_full, storage_idle,
-    storage_ran, storage_readers, storage_waited, want_load_state,
+    storage_ran, storage_readers, storage_waited, title_asks_for_files, want_load_state,
 };
 mod bind_scout;
 mod bind_watch;
@@ -223,6 +223,7 @@ pub mod overlay;
 mod output_mode;
 mod outputrate;
 mod cullfirst;
+pub mod depth_pixel;
 pub mod rayless_hits;
 pub mod pipeline;
 mod primitive;
@@ -300,13 +301,14 @@ pub use perf_flags::{
 pub use host::{
     AllocatorCommit, TitleMemorySnapshot, WindowChoice, WindowMessageHandler, alt_enter, apply_host_f32tof16,
     apply_host_native16, apply_window_icon, card_mapped_path, dispatch_presenter_message,
-    dxgi_budget_mb, erase_background, forget_title_window, is_noted_title_window,
+    dxgi_budget_mb, erase_background, forget_title_window, is_intel, is_noted_title_window,
     is_title_window, native16_env_override, note_title_window, on_allocator_commit, on_alt_enter,
     on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_screen_filled,
-    on_title_memory, on_window_close, on_wine, presentation_hwnd, probe_device_f32tof16,
-    probe_device_native16, raytracing_tier_current, raytracing_tier_text, report_removed_device,
+    on_texture_thread, on_title_memory, on_window_close, on_wine, presentation_hwnd, probe_device_f32tof16,
+    probe_device_native16, raytracing_tier_current, raytracing_tier_text, refit_window, report_removed_device,
     set_window_choice, window_choice, window_destroyed,
 };
+pub use stall::watch_boot;
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use planes::present_picture_rect_norm;
 pub use hostmem::title_wc_heap;

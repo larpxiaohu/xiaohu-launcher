@@ -16,7 +16,7 @@
 //! - Calls `Update(enabled, maxFPS)` once per game tick right before the title
 //!   samples input (`apps/xiaohu/src/hooks.rs::ingame_ticking`, the same point
 //!   as NVIDIA Reflex's pre-tick sleep, per the Anti-Lag 2 SDK README). Passes
-//!   the active explicit FPS cap (`crate::frame::fps_cap()`, `0` when uncapped)
+//!   the frame rate asked for (`crate::frame::asked_fps()`, `0` when uncapped)
 //!   so Anti-Lag 2 and Xiaohu's present-side FPS cap pacer do not fight.
 //! - When Xiaohu's own frame-generation presenter (`crate::dlssfg`) is active,
 //!   calls `MarkEndOfFrameRendering` after rendering/interpolation command lists
@@ -268,7 +268,7 @@ fn env_enabled() -> bool {
     })
 }
 
-/// Converts Xiaohu's active FPS cap (`crate::frame::fps_cap()`) into Anti-Lag 2's
+/// Converts the frame rate asked for (`crate::frame::asked_fps()`) into Anti-Lag 2's
 /// `maxFPS` argument (`0` disables Anti-Lag 2's internal limiter so it does not
 /// fight the title's own console frame pacing).
 pub(crate) fn effective_max_fps(fps_cap: Option<f64>) -> u32 {
@@ -1005,7 +1005,7 @@ pub fn tick_begin() {
     let _zone = xiaohu_tracy::zone!("Anti-Lag 2: Update before the game tick");
     // The driver's own frame-rate limiter only when asked for (`XIAOHU_ANTILAG2_LIMIT=1`):
     // otherwise 0, as in the SDK's example, and this program's cap paces as always.
-    let max_fps = if driver_limit_asked() { effective_max_fps(crate::frame::fps_cap()) } else { 0 };
+    let max_fps = if driver_limit_asked() { effective_max_fps(crate::frame::asked_fps()) } else { 0 };
     let before = std::time::Instant::now();
     SESSION.update(true, max_fps);
     let us = before.elapsed().as_micros() as u64;

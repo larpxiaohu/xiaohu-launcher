@@ -8,8 +8,8 @@
 #        2 Series X 1440p, no frame generation
 #        3 Series S 1080p + frame generation 2x (Recommended, default)
 #        4 Series X 1440p + frame generation 2x (same as mode 1)
-#        5 EXTREME: Series S 1080p + frame generation 2x + uncapped FPS + big pools + High priority
-#        6 EXTREME: Series X 1440p + frame generation 2x + uncapped FPS + big pools + High priority
+#        5 EXTREME: Series S 1080p + frame generation 2x + uncapped FPS + big pools
+#        6 EXTREME: Series X 1440p + frame generation 2x + uncapped FPS + big pools
 #        7 LOW SPEC (8 GB cards): Series S 1080p + frame generation 2x + the 8 GB profile
 #          (less texture memory, a little softer; it turns itself on anyway on a card under 10 GB)
 #        9 Series X 1080p + frame generation 2x (Series X detail at 1920x1080 output)
@@ -294,7 +294,7 @@ function Backup-GameSaves {
         $null = New-Item -ItemType Directory -Force -Path $set.To -ErrorAction Stop
         $base = (Get-Item -LiteralPath $set.From -Force -ErrorAction Stop).FullName.TrimEnd('\')
         foreach ($part in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction Stop)) {
-            if ($part.PSIsContainer -and ($part.Name -in 'temp', 'save-backups' -or $part.Name -like '.tmp-*' -or $part.Name -like '.import-apply-*')) { continue }
+            if ($part.PSIsContainer -and ($part.Name -in 'temp', 'save-backups' -or $part.Name -like '.tmp-*' -or $part.Name -like '.import-apply-*' -or $part.Name -like 'import-not-applied-*')) { continue }
             $vital = $part.PSIsContainer -and $part.Name -in 'saves', 'storage'
             try { Copy-Item -LiteralPath $part.FullName -Destination $set.To -Recurse -Force -ErrorAction Stop }
             catch {
@@ -341,12 +341,7 @@ if ($DriverAdvicePrompt) {
     $ErrorActionPreference = 'Continue'
     try {
         . (Join-Path $PSScriptRoot 'launch-checks.ps1')
-        $adapter = $env:VICTORY_ADAPTER
-        $menuFile = Join-Path $repo 'victory-settings.txt'
-        if (Test-Path -LiteralPath $menuFile) {
-            $m0 = if (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyContinue) { Read-VictorySettingsMap $menuFile } else { $null }
-            if ($m0 -and $m0.Contains('VICTORY_ADAPTER') -and $m0['VICTORY_ADAPTER']) { $adapter = $m0['VICTORY_ADAPTER'] }
-        }
+        $adapter = Get-NamedLine 'ADAPTER' (Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt'))
         $sel = if (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue) { Get-SelectedCard $adapter } else { $null }
         if ($sel -and (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue)) {
             $adv = Get-NvidiaDriverAdvice (Get-WindowsBuildNumber) ([string]$sel.Name) ([string]$sel.DriverVersion)
@@ -456,7 +451,6 @@ if (-not $victory) {
     $victory = if (Test-Path -LiteralPath $v1) { $v1 } elseif (Test-Path -LiteralPath $v2) { $v2 } else { '' }
 }
 if (-not $slCustom -and $checks -and (Get-Command Get-DlssDir -ErrorAction SilentlyContinue)) { $sl = Get-DlssDir $repo }
-$adapter = $env:VICTORY_ADAPTER
 $savedFgType = ''
 $savedScaleOverride = ''
 $menuFile = Join-Path $repo 'victory-settings.txt'
@@ -467,9 +461,9 @@ $menuLines = if (Test-Path -LiteralPath $menuFile) {
         Get-Content -LiteralPath $menuFile -ErrorAction SilentlyContinue
     }
 } else { @() }
+$adapter = if ($checks) { Get-NamedLine 'ADAPTER' (Read-VictorySettingsMap $menuFile) } else { '' }
 foreach ($line in $menuLines) {
-    if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
-    elseif ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
+    if ($line -match '^\s*VICTORY_MENU_FG_TYPE\s*=(.+)$') { $savedFgType = $Matches[1].Trim() }
     elseif ($line -match '^\s*(VICTORY_MENU_DLSS|XIAOHU_UPSCALER_SCALE|VICTORY_UPSCALER_SCALE)\s*=(.+)$') {
         $sv = $Matches[2].Trim()
         if ($sv) { $savedScaleOverride = "$($Matches[1])=$sv" }
@@ -534,8 +528,8 @@ if ($Ram16) {
         '2' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value }; $what = 'Series X 2560x1440, no frame generation' }
         '3' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series S 1080p, frame generation 2x (Recommended, default)' }
         '4' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 2560x1440, frame generation 2x (same as mode 1)' }
-        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools, High priority' }
-        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools, High priority' }
+        '5' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series S 1080p, frame generation 2x, no cap, big pools' }
+        '6' { $opts = @{ Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Fps = 1000 }; $what = 'EXTREME: Series X 2560x1440, frame generation 2x, no cap, big pools' }
         '7' { $opts = @{ SeriesS = $true; Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true; Card8GB = $true }; $what = 'LOW SPEC: Series S 1080p, frame generation 2x, the 8 GB profile (less texture memory)' }
         '9' { $opts = @{ Res = '1080'; Dlss = $dlssPreset; RenderScale = $scaleInfo.Value; FrameGen = $true }; $what = 'Series X 1920x1080, frame generation 2x (Series X detail at 1080p)' }
     }
@@ -556,7 +550,7 @@ $hags = if ($checks) { Get-HagsState } else { '' }
 $hagsText = switch ($hags) {
     'on' { 'on' }
     'default' { 'default (on in Windows 11)' }
-    'off' { 'off: frame generation needs it (Settings > System > Display > Graphics)' }
+    'off' { if ($checks -and -not (Test-NeedsHags $gpuName $(if ($savedFgType) { $savedFgType } else { 'auto' }))) { 'off (not needed: this start does not use DLSS frame generation)' } else { 'off: DLSS frame generation needs it (Settings > System > Display > Graphics)' } }
     default { 'not read' }
 }
 
@@ -609,13 +603,13 @@ if ($Check) {
             $r = Get-LaunchReadings $GameDir (Get-CacheDir $env:VICTORY_CACHE_DIR $repo)
             $r.DriverAdvice = $driverAdvice
             $small = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
-            $found = @(Format-LaunchChecks $r ([bool]$opts.FrameGen -and -not $noDlss) $cardMB $small '(the launcher turns it on; -NoCard8GB there turns it off)')
+            $found = @(Format-LaunchChecks $r ([bool]$opts.FrameGen -and -not $noDlss) $cardMB $small '(the launcher turns it on; -NoCard8GB there turns it off)' $false (Test-NeedsHags $gpuName $(if ($savedFgType) { $savedFgType } else { 'auto' })))
             $pages = (@($r.PageDrives) | ForEach-Object { "$($_.TrimEnd('\')) $([int]($r.FreeMB[$_] / 1024)) GB free" }) -join ', '
             Write-Host ("memory:  RAM {0:N1} GB, with the page files up to about {1:N0} GB; page files on {2}; %LOCALAPPDATA% on {3}, {4} GB free" -f ($r.RamMB / 1024), ($r.CommitMB / 1024), $(if ($pages) { $pages } else { 'none' }), "$($r.DataDrive)".TrimEnd('\'), [int]($r.FreeMB[$r.DataDrive] / 1024))
             if ($r.GameDrive) { Write-Host ("disks:   the game's folder on {0}, {1} GB free (whether that drive spins is not checked)" -f "$($r.GameDrive)".TrimEnd('\'), [int]($r.FreeMB[$r.GameDrive] / 1024)) }
             Write-Host "card:    $(if ($cardMB -gt 0) { "$cardMB MB of its own memory" } else { 'own memory not read' })"
             if (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue) {
-                $ss = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile
+                $ss = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -Ram16:$Ram16 -GpuName $gpuName
                 Write-Host "shaders: $($ss.Summary)"
                 if ($ss.CheckLine) { $found += $ss.CheckLine }
             }
@@ -630,8 +624,16 @@ if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) { Write-Hos
 if ($PreloadOnly) {
     $env:VICTORY_GAME_DIR = $GameDir
     $env:XIAOHU_GAME_DIR = $GameDir
+    # No mode named: for the start the launcher makes on this PC, as PREPARE-SHADERS.cmd does.
+    if (-not $Ram16 -and -not $PSBoundParameters.ContainsKey('Mode') -and $checks -and (Get-Command Resolve-PrepareProfile -ErrorAction SilentlyContinue)) {
+        $ramMB = [int64]0
+        try { $ramMB = [int64]((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { }
+        $prepareFor = Resolve-PrepareProfile $repo $ramMB
+        $Ram16 = [bool]$prepareFor.Ram16
+        Write-Host "Shaders are prepared for $($prepareFor.Why)."
+    }
     $ErrorActionPreference = 'Continue'
-    & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release -Dlss off -PreloadOnly
+    & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release -Dlss off -PreloadOnly -Ram16:$Ram16
     exit $LASTEXITCODE
 }
 
@@ -733,8 +735,10 @@ $cpus = [Environment]::ProcessorCount
 $more = @{ VICTORY_PLACED_ORDER = '1'; VICTORY_LAUNCHER_MODE = $(if ($Ram16) { '16gb' } else { $Mode }) }
 if ($cpus -ge 24) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '8' }
 elseif ($cpus -ge 16) { $more.VICTORY_THIN_THREADS = '12'; $more.VICTORY_UNDER_THREADS = '8'; $more.VICTORY_LAND_THREADS = '6' }
-# Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in AnyXboxX's heavy scenes), one more pipeline worker.
-if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12'; $more.VICTORY_PIPELINE_WORKERS = '4'; $more.XIAOHU_WORKERS_BY_LAUNCHER = '1' }
+# Extreme: the landing pool sat full at 8 (x6.1-6.6 of 8 in heavy scenes). The shader workers are those of every
+# mode (play-foxhound.ps1: 12 where there are more than 12 threads), and so is the priority: victory.exe raises itself once the world is up
+# (XIAOHU_PROCESS_PRIORITY; `high` there is what these modes did on every PC, from the shader build on).
+if (-not $Ram16 -and ($Mode -in @('5', '6')) -and $cpus -ge 24) { $more.VICTORY_LAND_THREADS = '12' }
 if ($env:GTA6_NO_TUNE -eq '1') { $more = @{}; Write-Host 'GTA6_NO_TUNE=1: foxhound defaults (no pool or placed-order tuning).' }
 else { Write-Host ("Tuning for {0} logical CPUs: {1}" -f $cpus, (($more.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')) }
 if ($env:XIAOHU_FLIP_COVER -and "$($env:XIAOHU_FLIP_COVER)".Trim()) {
@@ -781,18 +785,5 @@ if ($opts.FrameGen -and $amdFsr4) {
             Write-Host ('GPU: {0}; frame generation {1}x' -f $gpuName, $fgx)
         }
     }
-}
-if (-not $Ram16 -and $Mode -in @('5', '6')) {
-    # Raise the game to High priority once it is up (the submitting thread is the limit).
-    $null = Start-Job -ArgumentList $repo -ScriptBlock {
-        param($r)
-        $end = (Get-Date).AddMinutes(15)
-        while ((Get-Date) -lt $end) {
-            $p = Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($r, [StringComparison]::OrdinalIgnoreCase) }
-            if ($p) { $p | ForEach-Object { $_.PriorityClass = 'High' }; break }
-            Start-Sleep -Seconds 2
-        }
-    }
-    Write-Host 'Extreme: the game process goes to High priority once it starts.'
 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts

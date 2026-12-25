@@ -41,8 +41,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::{
     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
@@ -790,6 +790,42 @@ const MENU_CAP_IDLE: u8 = 0;
 const MENU_CAP_F10_PENDING: u8 = 1;
 const MENU_CAP_OPEN: u8 = 2;
 static MENU_CAPTURE: AtomicU8 = AtomicU8::new(MENU_CAP_IDLE);
+/// When `MENU_CAPTURE` last became [`MENU_CAP_F10_PENDING`] (us, `super::now`).
+#[cfg(windows)]
+static MENU_PENDING_AT: AtomicU64 = AtomicU64::new(0);
+/// The poll thread opens the menu within a few polls of the key. No menu
+/// after this long: none is coming.
+#[cfg(windows)]
+const MENU_PENDING_US: u64 = 100_000;
+
+/// `XIAOHU_MENU_KEY_LATE` (alias `VICTORY_MENU_KEY_LATE`, default on). The
+/// poll thread closes the menu when F1 / F10 goes down and the window takes
+/// the mouse back at once; the message of that same key press can reach the
+/// window after that, and let the mouse go again for a menu that never
+/// opened. Nothing but another window in front ended that.
+#[cfg(windows)]
+fn late_menu_key() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_MENU_KEY_LATE", "VICTORY_MENU_KEY_LATE").unwrap_or(true);
+        tracing::info!(on, "mouse: a late F1 / F10 message does not keep the mouse from the game (XIAOHU_MENU_KEY_LATE)");
+        on
+    })
+}
+
+/// Ends the wait for a menu after F1 / F10: from here on it counts as closed,
+/// so the mouse may be taken back.
+#[cfg(windows)]
+fn stop_waiting_for_menu() {
+    if late_menu_key() {
+        let _ = MENU_CAPTURE.compare_exchange(
+            MENU_CAP_F10_PENDING,
+            MENU_CAP_OPEN,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
 /// True while holding `right_stick_mouse` (default Alt) under direct camera.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings.
@@ -2915,6 +2951,39 @@ fn never_chose_preset(entries: &HashMap<String, String>, is_victory_bindings: bo
     matches_preset(&layout, Profile::Modern)
 }
 
+/// The sensitivity of the stock `bindings.ini`, in that file's own unit.
+const STOCK_BINDINGS_SENS: f32 = 0.135;
+
+/// Up to 3.5.1 the first edit under `XIAOHU_MNK_PRESET` saved a stock
+/// `bindings.ini` with a preset's keys and its own [`STOCK_BINDINGS_SENS`]
+/// still in it. Read back as a preset's file that is a seventh of the normal
+/// speed. Leaves the value out of such a file; whether there was one. The
+/// menu and the keys write two decimals, so it is never a player's choice.
+fn drop_left_over_sensitivity(
+    raw_text: &mut String,
+    entries: &mut HashMap<String, String>,
+    is_victory_bindings: bool,
+) -> bool {
+    if is_victory_bindings || !entries.contains_key("profile") {
+        return false;
+    }
+    let left_over = entries
+        .get("sensitivity")
+        .or_else(|| entries.get("mouse_sensitivity"))
+        .is_some_and(|v| v.trim().parse::<f32>() == Ok(STOCK_BINDINGS_SENS));
+    if left_over {
+        drop_sensitivity(raw_text, entries);
+    }
+    left_over
+}
+
+/// Takes the sensitivity out of the controls text and its entries.
+fn drop_sensitivity(raw_text: &mut String, entries: &mut HashMap<String, String>) {
+    const NAMES: [&str; 2] = ["sensitivity", "mouse_sensitivity"];
+    entries.retain(|k, _| !NAMES.contains(&k.as_str()));
+    *raw_text = remove_ini_keys(raw_text, &NAMES);
+}
+
 /// Startup preset decision. Returns the preset to apply in memory (or `None`:
 /// keep what the controls file holds) and why.
 /// 1. `XIAOHU_MNK_PRESET` (launcher setting) wins.
@@ -3263,6 +3332,11 @@ fn store() -> &'static Mutex<LiveStore> {
                 format = if is_victory_bindings { "bindings.ini" } else { "controls.ini" },
                 "loaded custom mouse & keyboard bindings"
             );
+            if drop_left_over_sensitivity(&mut raw_text, &mut custom, is_victory_bindings) {
+                tracing::info!(
+                    "mouse: the sensitivity 0.135 in this file is left over from bindings.ini, where it has another unit; not used (write 0.13 or 0.14 to have it that slow)"
+                );
+            }
             loaded_path = Some(path);
         }
         if loaded_path.is_none() && preset_override.is_none() {
@@ -3281,9 +3355,9 @@ fn store() -> &'static Mutex<LiveStore> {
             let was_bindings_ini = is_victory_bindings;
             let loaded_entries = if was_bindings_ini { custom.clone() } else { HashMap::new() };
             if is_victory_bindings {
-                // Avoid carrying bindings.ini's 0.135 stick scale into a controls.ini preset.
-                custom.remove("sensitivity");
-                custom.remove("mouse_sensitivity");
+                // Avoid carrying bindings.ini's 0.135 stick scale into a controls.ini preset,
+                // nor into the file the next live edit saves.
+                drop_sensitivity(&mut raw_text, &mut custom);
             }
             is_victory_bindings = false;
             if profile_source == ProfileSource::Default {
@@ -3561,22 +3635,28 @@ fn load_config() -> Arc<Bindings> {
     })
 }
 
+/// Changes the live store; the change works at once.
+fn mutate(f: impl FnOnce(&mut LiveStore)) -> MutexGuard<'static, LiveStore> {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut guard);
+    let (bindings, _, _) = build_bindings(
+        &guard.entries,
+        guard.is_victory_bindings,
+        guard.base_sens,
+        guard.victory_sens_override,
+    );
+    guard.bindings = Arc::new(bindings);
+    sync_atomics(&guard);
+    guard
+}
+
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     // Lock order: `SAVE_LOCK` -> `STORE` (released before disk I/O).
-    // Serialises disk writes across the window thread (`[`/`]`/`F8`) and the
+    // Serialises disk writes across the saver ([`mutate_and_save_soon`]) and the
     // input-poll thread (`F1 -> Controls`) so concurrent saves never race.
     let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (path, text, loaded) = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard);
-        let (bindings, _, _) = build_bindings(
-            &guard.entries,
-            guard.is_victory_bindings,
-            guard.base_sens,
-            guard.victory_sens_override,
-        );
-        guard.bindings = Arc::new(bindings);
-        sync_atomics(&guard);
+        let guard = mutate(f);
         (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
     };
     let Some(path) = path else {
@@ -3585,6 +3665,116 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     save_store(&path, &text, loaded)
         .map(|()| path)
         .map_err(|e| e.to_string())
+}
+
+/// Work done on a thread of its own, once more after the last time it was
+/// asked for: any number of askings while it runs are one more run.
+struct Soon {
+    state: Mutex<SoonState>,
+    idle: Condvar,
+}
+
+struct SoonState {
+    asked: bool,
+    running: bool,
+}
+
+impl Soon {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(SoonState {
+                asked: false,
+                running: false,
+            }),
+            idle: Condvar::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, SoonState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ask(&'static self, work: impl Fn() + Copy + Send + 'static) {
+        {
+            let mut state = self.state();
+            state.asked = true;
+            if state.running {
+                return;
+            }
+            state.running = true;
+        }
+        let started = std::thread::Builder::new()
+            .name("xiaohu-controls-save".into())
+            .spawn(move || self.run(work));
+        if started.is_err() {
+            self.run(work);
+        }
+    }
+
+    fn run(&self, work: impl Fn()) {
+        loop {
+            {
+                let mut state = self.state();
+                if !state.asked {
+                    state.running = false;
+                    self.idle.notify_all();
+                    return;
+                }
+                state.asked = false;
+            }
+            // A panic must not leave `running` set: nothing would be saved again.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&work));
+        }
+    }
+
+    /// Waits until all that was asked for is done, `limit` at most.
+    fn finish(&self, limit: Duration) -> bool {
+        !self
+            .idle
+            .wait_timeout_while(self.state(), limit, |state| state.running)
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .running
+    }
+}
+
+static CONTROLS_SAVE: Soon = Soon::new();
+
+/// [`mutate_and_save`] for a key pressed in play (`[`, `]`, `F8`): the window's
+/// messages are handled inside the title's present, where a flush to the drive
+/// is part of the frame. The change works at once; a thread writes the newest
+/// text (`XIAOHU_CONTROLS_SAVE_SOON=0`: on the window's thread, as before).
+fn mutate_and_save_soon(f: impl FnOnce(&mut LiveStore)) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_CONTROLS_SAVE_SOON", "VICTORY_CONTROLS_SAVE_SOON")
+            .unwrap_or(true)
+    }) {
+        let _ = mutate_and_save(f);
+        return;
+    }
+    static AT_EXIT: std::sync::Once = std::sync::Once::new();
+    AT_EXIT.call_once(|| {
+        crate::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
+            CONTROLS_SAVE.finish(Duration::from_secs(1));
+        }));
+    });
+    drop(mutate(f));
+    CONTROLS_SAVE.ask(save_newest);
+}
+
+/// Writes the live store as it is now.
+fn save_newest() {
+    let _save_guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (path, text, loaded) = {
+        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        (guard.path.clone(), guard.raw_text.clone(), guard.loaded_from_disk)
+    };
+    if let Some(path) = path
+        && let Err(e) = save_store(&path, &text, loaded)
+    {
+        tracing::warn!(path = %path.display(), %e, "controls: the change works but could not be saved");
+    }
 }
 
 /// Writes the live store's text. Call with `SAVE_LOCK` held. Until the store
@@ -3619,8 +3809,8 @@ pub(crate) fn saved_sensitivity() -> f32 {
     f32::from_bits(SENS_BITS.load(Ordering::Relaxed)).max(MIN_BINDINGS_SENS)
 }
 
-pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
+fn set_sensitivity(sens: f32) {
+    mutate_and_save_soon(|s| {
         let min = if s.use_bindings_scale {
             MIN_BINDINGS_SENS
         } else {
@@ -3641,7 +3831,7 @@ pub(crate) fn set_sensitivity(sens: f32) -> Result<PathBuf, String> {
         s.entries.insert("sensitivity".to_owned(), val.clone());
         s.entries.remove("mouse_sensitivity");
         s.raw_text = upsert_ini_key(&s.raw_text, key, &["sensitivity", "mouse_sensitivity"], &val);
-    })
+    });
 }
 
 pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
@@ -3652,7 +3842,7 @@ pub(crate) fn adjust_sensitivity(factor: f32) -> f32 {
         MIN_SENS
     };
     let next = (cur * factor).clamp(min, MAX_SENS);
-    let _ = set_sensitivity(next);
+    set_sensitivity(next);
     next
 }
 
@@ -3680,14 +3870,16 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
-        s.vehicle_auto_center = mode;
-        let val = mode.ini_value();
-        s.entries
-            .insert("vehicle_auto_center".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
-        mark_custom(s);
-    })
+    mutate_and_save(|s| put_vehicle_auto_center(s, mode))
+}
+
+fn put_vehicle_auto_center(s: &mut LiveStore, mode: AutoCenterMode) {
+    s.vehicle_auto_center = mode;
+    let val = mode.ini_value();
+    s.entries
+        .insert("vehicle_auto_center".to_owned(), val.to_owned());
+    s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+    mark_custom(s);
 }
 
 /// Saves whether W/S should drive the vehicle throttle and brake. It takes effect at once.
@@ -4436,6 +4628,112 @@ pub(crate) fn as_meant((left, right): (bool, bool), swapped: bool) -> (bool, boo
     if swapped { (right, left) } else { (left, right) }
 }
 
+/// What the mouse is still left alone for after the window was out of front
+/// ([`waits_for_buttons_up`]): one of the `FRONT_` kinds below in the two low
+/// bits, above them the time (us, `super::now`) since when the window is known
+/// to be in front with the buttons up (0: not yet). One word, so that what the
+/// window's thread reads and what the poll thread finds never mix.
+#[cfg(windows)]
+static FRONT_WAIT: AtomicU64 = AtomicU64::new(FRONT_DONE);
+/// Nothing: the mouse is the game's.
+#[cfg(windows)]
+const FRONT_DONE: u64 = 0;
+/// Out of front, and the window has read no message yet that it is back. The
+/// poll thread sees it in front earlier, and a quick click over before that.
+#[cfg(windows)]
+const FRONT_AWAY: u64 = 1;
+/// A click brought it to the front, and the window has not read that click to
+/// its end: the press comes after the message that it is in front.
+#[cfg(windows)]
+const FRONT_CLICK: u64 = 2;
+/// Only for the buttons to be up.
+#[cfg(windows)]
+const FRONT_BUTTONS: u64 = 3;
+#[cfg(windows)]
+const FRONT_KIND: u64 = 3;
+/// The longest a message is waited for ([`FRONT_AWAY`], [`FRONT_CLICK`]) with
+/// the window in front and the buttons up. A mouse that stays dead is worse
+/// than a stray shot, so what never comes is not waited for.
+#[cfg(windows)]
+const FRONT_UNREAD_US: u64 = 1_000_000;
+
+/// `XIAOHU_CLICK_TO_FRONT` (alias `VICTORY_CLICK_TO_FRONT`, default on): the
+/// click that brings the window to the front does only that. The mouse was
+/// taken to the middle of the picture with the button still down, so the
+/// title bar could not be dragged and its buttons not pressed, and a click
+/// into the picture was a shot.
+#[cfg(windows)]
+fn click_to_front() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_CLICK_TO_FRONT", "VICTORY_CLICK_TO_FRONT").unwrap_or(true);
+        tracing::info!(on, "mouse: the click that brings the window to the front does only that (XIAOHU_CLICK_TO_FRONT)");
+        on
+    })
+}
+
+/// Whether the mouse is still to be left alone after the window came to the
+/// front. To be asked only while it is in front: the buttons up, and the click
+/// read or not come within [`FRONT_UNREAD_US`], end it.
+#[cfg(windows)]
+fn waits_for_buttons_up() -> bool {
+    waits_for_buttons_up_at(super::now())
+}
+
+#[cfg(windows)]
+fn waits_for_buttons_up_at(now_us: u64) -> bool {
+    let wait = FRONT_WAIT.load(Ordering::Relaxed);
+    let kind = wait & FRONT_KIND;
+    if kind == FRONT_DONE {
+        return false;
+    }
+    // Loses to a message the window's thread has read meanwhile.
+    let becomes = |next: u64| {
+        FRONT_WAIT
+            .compare_exchange(wait, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    };
+    if click_to_front() {
+        if os_main_button_down() {
+            becomes(kind);
+            return true;
+        }
+        if kind != FRONT_BUTTONS {
+            let up_since = wait >> 2;
+            if up_since == 0 {
+                becomes((now_us.max(1) << 2) | kind);
+                return true;
+            }
+            if now_us.saturating_sub(up_since) < FRONT_UNREAD_US {
+                return true;
+            }
+        }
+    }
+    !becomes(FRONT_DONE)
+}
+
+/// The window has read what ends the wait `from`: on to `to`.
+#[cfg(windows)]
+fn front_wait_moves(from: u64, to: u64) {
+    let _ = FRONT_WAIT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |wait| {
+        (wait & FRONT_KIND == from).then_some(to)
+    });
+}
+
+/// Whether the left, right or middle mouse button is held down.
+#[cfg(windows)]
+fn os_main_button_down() -> bool {
+    #[cfg(test)]
+    if let Some(down) = with_mock_os(|mock| mock.button_down) {
+        return down;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .iter()
+        // SAFETY: plain synchronous hardware key-state query.
+        .any(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+}
+
 /// Live mouse button bitmask: hardware `GetAsyncKeyState` ORed with WndProc
 /// latches, cleared whenever focus is lost, the F1 menu is open, or the world
 /// map is active.
@@ -4444,6 +4742,10 @@ pub(super) fn live_mouse_buttons() -> u32 {
         return 0;
     }
     if !foxhound_active() && !CAPTURED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    #[cfg(windows)]
+    if waits_for_buttons_up() {
         return 0;
     }
     let mut mb = MOUSE_BUTTONS.load(Ordering::Relaxed);
@@ -4816,6 +5118,7 @@ fn ensure_raw_input_thread() -> bool {
                 const CLASS_NAME: PCWSTR = w!("victory.rawinput");
                 const HWND_MESSAGE: HWND = (-3isize) as HWND;
                 const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+                super::input_thread();
                 // SAFETY: message-only window and raw-input registration live on this thread.
                 unsafe {
                     let hinst = GetModuleHandleW(std::ptr::null());
@@ -5014,6 +5317,7 @@ struct MockOsState {
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
     foreground: usize,
     clip_strayed: bool,
+    button_down: bool,
 }
 
 #[cfg(all(windows, test))]
@@ -5564,7 +5868,11 @@ pub(crate) fn on_window_created(hwnd: windows_sys::Win32::Foundation::HWND) {
         register_raw_mouse(hwnd);
         wm::SetTimer(hwnd, KBM_CAPTURE_TIMER, 250, None);
     }
-    let _ = set_capture(hwnd, true);
+    if !set_capture(hwnd, true) && capture_hwnd() == 0 && !foreground_is_ours() {
+        // Started behind another window: its first click is one that brings it
+        // to the front.
+        front_wait_moves(FRONT_DONE, FRONT_AWAY);
+    }
 }
 
 #[cfg(windows)]
@@ -5617,7 +5925,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         if target == 0 {
             return false;
         }
-        let want = should_capture_now() && os_can_capture_window(hwnd);
+        let want = should_capture_now() && os_can_capture_window(hwnd) && !waits_for_buttons_up();
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !want {
             let current_hwnd = CAPTURE_HWND.load(Ordering::Acquire);
@@ -5779,6 +6087,12 @@ fn retake_after_release_at(now_us: u64) {
         reset_retake_backoff();
         return;
     }
+    // (Acquire: with the time stored before it, not that of an older press.)
+    if MENU_CAPTURE.load(Ordering::Acquire) == MENU_CAP_F10_PENDING
+        && now_us.saturating_sub(MENU_PENDING_AT.load(Ordering::Relaxed)) >= MENU_PENDING_US
+    {
+        stop_waiting_for_menu();
+    }
     let pending = MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
         || FOCUS_RELEASED.load(Ordering::Relaxed);
@@ -5788,7 +6102,7 @@ fn retake_after_release_at(now_us: u64) {
         reset_retake_backoff();
         return;
     }
-    if !should_capture_when_mnk_enabled() {
+    if !should_capture_when_mnk_enabled() || waits_for_buttons_up_at(now_us) {
         return;
     }
     if retake_nudge_due(now_us) {
@@ -5800,6 +6114,7 @@ fn retake_after_release_at(now_us: u64) {
 /// for the map / menu), so it is taken back once the window is in front again.
 #[cfg(windows)]
 fn note_focus_release(target: usize) {
+    FRONT_WAIT.store(FRONT_AWAY, Ordering::Relaxed);
     reset_retake_backoff();
     if owns_capture(target)
         || MAP_RELEASED.load(Ordering::Relaxed)
@@ -5983,8 +6298,28 @@ fn handle_mnk_window_message(
     {
         let _ = register_raw_mouse_if_unset(target);
     }
+    if matches!(
+        message,
+        wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONUP
+            | wm::WM_NCLBUTTONUP
+            | wm::WM_NCRBUTTONUP
+            | wm::WM_NCMBUTTONUP
+            | wm::WM_NCXBUTTONUP
+    ) {
+        // The click that brought the window to the front is read to its end.
+        front_wait_moves(FRONT_CLICK, FRONT_BUTTONS);
+    }
 
     if message == wm::WM_TIMER && wparam == KBM_CAPTURE_TIMER {
+        // The title bar keeps the end of a click on it to itself. Windows
+        // gives a timer's message only when no input waits to be read.
+        if FRONT_WAIT.load(Ordering::Relaxed) & FRONT_KIND == FRONT_CLICK && !os_main_button_down()
+        {
+            front_wait_moves(FRONT_CLICK, FRONT_BUTTONS);
+        }
         if !crate::settings::is_open()
             && MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
             && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
@@ -6052,7 +6387,21 @@ fn handle_mnk_window_message(
                     let _ = register_raw_mouse_for(target);
                 }
                 os_set_capture_timer(hwnd);
-                if owns_capture(target) {
+                let by_click =
+                    (wparam & 0xFFFF) == wm::WA_CLICKACTIVE as usize && click_to_front();
+                FRONT_WAIT.store(
+                    if by_click { FRONT_CLICK } else { FRONT_BUTTONS },
+                    Ordering::Relaxed,
+                );
+                if by_click {
+                    // The window reads the click only after this message: a
+                    // mouse taken before it is let go again, and the poll
+                    // thread has it taken back once the click is over.
+                    if owns_capture(target) {
+                        let _ = set_capture(hwnd, false);
+                    }
+                    FOCUS_RELEASED.store(true, Ordering::Relaxed);
+                } else if owns_capture(target) {
                     let _ = os_clip_center(hwnd);
                 } else if os_auto_capture() {
                     let _ = set_capture(hwnd, true);
@@ -6072,6 +6421,8 @@ fn handle_mnk_window_message(
         }
         wm::WM_SETFOCUS => {
             reset_retake_backoff();
+            // Back from another window of this thread, without `WM_ACTIVATE`.
+            front_wait_moves(FRONT_AWAY, FRONT_BUTTONS);
             if target != 0 {
                 let _ = register_raw_mouse_for(target);
             }
@@ -6274,6 +6625,7 @@ fn handle_mnk_window_message(
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
             if !owns_capture(target) {
                 MANUAL_UNCAPTURED.store(false, Ordering::Relaxed);
+                stop_waiting_for_menu();
                 if set_capture(hwnd, true) {
                     note_kbm_activity();
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -6376,9 +6728,14 @@ fn handle_mnk_window_message(
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x70 /* VK_F1 */ || wparam == 0x79 /* VK_F10 */ {
                 clear_key_latch();
-                if owns_capture(target) && !menu_open {
+                // A press the menu has already closed on, or a key held down,
+                // opens no menu.
+                let spent = late_menu_key()
+                    && (is_repeat || crate::settings::is_swallowed_vk(wparam as u8));
+                if owns_capture(target) && !menu_open && !spent {
                     let _ = set_capture(hwnd, false);
-                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                    MENU_PENDING_AT.store(super::now(), Ordering::Relaxed);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Release);
                 }
                 return WindowAction::DefProc;
             } else if message == wm::WM_KEYDOWN
@@ -6408,6 +6765,7 @@ fn handle_mnk_window_message(
                     } else {
                         MANUAL_UNCAPTURED.store(false, Ordering::Relaxed);
                         reset_retake_backoff();
+                        stop_waiting_for_menu();
                         if set_capture(hwnd, true) {
                             MAP_RELEASED.store(false, Ordering::Relaxed);
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -6421,10 +6779,11 @@ fn handle_mnk_window_message(
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                     && !f8_used_by_passrec()
+                    && !super::hook_keys::theirs()
                 {
                     let next = crate::vehicle::cycle_auto_center();
                     if !foxhound_active() {
-                        let _ = set_vehicle_auto_center_mode(next);
+                        mutate_and_save_soon(|s| put_vehicle_auto_center(s, next));
                     }
                     return WindowAction::Handled(0);
                 } else if !foxhound_active() && owns_capture(target) {
@@ -8291,6 +8650,41 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// A drive that stands for 300 ms does not hold the key, and what was asked for
+/// last is written, also when it was asked for during a write.
+#[cfg(test)]
+#[test]
+fn a_controls_save_asked_for_by_a_key_returns_at_once_and_ends_with_the_newest() {
+    static SOON: Soon = Soon::new();
+    static NEWEST: AtomicU32 = AtomicU32::new(0);
+    static WRITTEN: AtomicU32 = AtomicU32::new(0);
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    fn write() {
+        let text = NEWEST.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(300));
+        WRITTEN.store(text, Ordering::SeqCst);
+        WRITES.fetch_add(1, Ordering::SeqCst);
+    }
+    let began = Instant::now();
+    for text in 1..=20 {
+        NEWEST.store(text, Ordering::SeqCst);
+        SOON.ask(write);
+    }
+    // One after the other they would take 6 s.
+    assert!(began.elapsed() < Duration::from_secs(3), "the keys waited for the drive");
+    assert!(!SOON.finish(Duration::from_millis(1)));
+    assert!(SOON.finish(Duration::from_secs(60)));
+    assert_eq!(WRITTEN.load(Ordering::SeqCst), 20);
+    assert!(WRITES.load(Ordering::SeqCst) <= 2);
+    // One asked for later has a thread again, also after a write that panicked.
+    SOON.ask(|| panic!("a write that fails badly"));
+    assert!(SOON.finish(Duration::from_secs(60)));
+    NEWEST.store(21, Ordering::SeqCst);
+    SOON.ask(write);
+    assert!(SOON.finish(Duration::from_secs(60)));
+    assert_eq!(WRITTEN.load(Ordering::SeqCst), 21);
+}
+
 #[cfg(test)]
 pub(super) static KEY_LATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -9795,6 +10189,7 @@ mod tests {
                 thread_cursor_counts: HashMap::new(),
                 foreground: 0,
                 clip_strayed: false,
+                button_down: false,
             });
             Self
         }
@@ -9876,6 +10271,7 @@ mod tests {
         map_open_hint: bool,
         last_map_poll_us: u64,
         focus_released: bool,
+        front_wait: u64,
         retake_attempts: u32,
         retake_last_us: u64,
         pad_last_active: bool,
@@ -9925,6 +10321,7 @@ mod tests {
                 map_open_hint: MAP_OPEN_HINT.load(Ordering::Relaxed),
                 last_map_poll_us: LAST_MAP_POLL_US.load(Ordering::Relaxed),
                 focus_released: FOCUS_RELEASED.load(Ordering::Relaxed),
+                front_wait: FRONT_WAIT.load(Ordering::Relaxed),
                 retake_attempts: RETAKE_ATTEMPTS.load(Ordering::Relaxed),
                 retake_last_us: RETAKE_LAST_US.load(Ordering::Relaxed),
                 pad_last_active: PAD_LAST_ACTIVE.load(Ordering::Relaxed),
@@ -9950,6 +10347,7 @@ mod tests {
             MAP_OPEN_HINT.store(false, Ordering::Relaxed);
             LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
             FOCUS_RELEASED.store(false, Ordering::Relaxed);
+            FRONT_WAIT.store(FRONT_DONE, Ordering::Relaxed);
             reset_retake_backoff();
             PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
             UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
@@ -9989,6 +10387,7 @@ mod tests {
             MAP_OPEN_HINT.store(self.map_open_hint, Ordering::Relaxed);
             LAST_MAP_POLL_US.store(self.last_map_poll_us, Ordering::Relaxed);
             FOCUS_RELEASED.store(self.focus_released, Ordering::Relaxed);
+            FRONT_WAIT.store(self.front_wait, Ordering::Relaxed);
             RETAKE_ATTEMPTS.store(self.retake_attempts, Ordering::Relaxed);
             RETAKE_LAST_US.store(self.retake_last_us, Ordering::Relaxed);
             PAD_LAST_ACTIVE.store(self.pad_last_active, Ordering::Relaxed);
@@ -10301,6 +10700,8 @@ mod tests {
         }
         assert_eq!(MockOsGuard::take_ops(), vec![]);
         MockOsGuard::set_foreground(TEST_RAW);
+        assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 1, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_SETFOCUS, 0, 0));
         retaken_by_the_poll();
         assert!(!MAP_RELEASED.load(Ordering::Relaxed));
 
@@ -10342,7 +10743,7 @@ mod tests {
 
         // Before the 8 ms poll opens the menu, neither the poll nor a stray WM_NULL recaptures.
         let _ = MockOsGuard::take_ops();
-        retake_after_release();
+        retake_after_release_at(MENU_PENDING_AT.load(Ordering::Relaxed) + 8_000);
         assert_eq!(MockOsGuard::take_ops(), vec![]);
         assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
         assert!(!mouse_captured());
@@ -10373,6 +10774,278 @@ mod tests {
         assert!(!handle_presenter_message(hwnd, wm::WM_INPUT, 0, 0));
         assert!(mouse_captured());
         assert!(pad_last_active());
+    }
+
+    /// The poll thread closes the menu when F1 goes down; the window reads the
+    /// message of that press only after it has taken the mouse back.
+    #[cfg(windows)]
+    #[test]
+    fn the_late_message_of_the_key_that_closed_the_menu_does_not_keep_the_mouse() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const TEST_RAW: usize = 0x1008;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+
+        // Opened and closed; the mouse is taken back by the poll's nudge.
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        crate::settings::set_menu_open_for_test(false);
+        retake_after_release();
+        assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+
+        // Now the key's own message: let go for a menu that does not come.
+        let late_press = || {
+            assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
+            assert!(!mouse_captured());
+            assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+            let _ = MockOsGuard::take_ops();
+            MENU_PENDING_AT.load(Ordering::Relaxed)
+        };
+        let at = late_press();
+        retake_after_release_at(at + MENU_PENDING_US - 1);
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        retake_after_release_at(at + 150_000);
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+        assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // A click or F6 does not have to wait.
+        for (message, key) in [(wm::WM_LBUTTONDOWN, 0), (wm::WM_KEYDOWN, 0x75)] {
+            late_press();
+            assert!(handle_presenter_message(hwnd, message, key, 0));
+            assert!(mouse_captured());
+            assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+        }
+
+        // The key held down opens nothing more.
+        assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x70, 1 << 30));
+        assert!(mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+    }
+
+    /// The same with the menu itself closed by the key: while the menu holds
+    /// that press back, its late message opens nothing, and lets nothing go.
+    #[cfg(windows)]
+    #[test]
+    fn the_press_the_menu_closed_on_lets_no_mouse_go() {
+        use crate::settings::{InputTake, TOGGLE, input_take};
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        if !alone("the_press_the_menu_closed_on_lets_no_mouse_go", &[]) {
+            return;
+        }
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _home = xiaohu_core::test_home::TestHome::new("late-menu-key");
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const TEST_RAW: usize = 0x100C;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+
+        for key in [0x70u8, 0x79] {
+            crate::settings::open_real_menu_for_test();
+            assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(!mouse_captured());
+            // The poll sees the key go down first, and the mouse is back.
+            assert_eq!(input_take(TOGGLE, 0, &[key]), InputTake::All);
+            assert!(!crate::settings::is_open());
+            retake_after_release();
+            assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(mouse_captured());
+            // Its message comes now, or after another poll with the key down.
+            for _ in 0..2 {
+                assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, usize::from(key), 0));
+                assert!(mouse_captured(), "key {key:#x}");
+                assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+                assert!(matches!(input_take(TOGGLE, 0, &[key]), InputTake::Swallow(_)));
+            }
+            // Let go: the next press is one that opens the menu.
+            assert_eq!(input_take(0, 0, &[]), InputTake::None);
+            assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, usize::from(key), 0));
+            assert!(!mouse_captured());
+            assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_click_that_brings_the_window_to_the_front_takes_no_mouse() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const TEST_RAW: usize = 0x1009;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let button = |down: bool| {
+            let _ = with_mock_os(|mock| mock.button_down = down);
+        };
+        let away = || {
+            assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 0, 0));
+            assert!(!handle_presenter_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+            assert!(!mouse_captured());
+            MockOsGuard::set_foreground(0x2222);
+        };
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        // A button held in play is none of this.
+        button(true);
+        assert!(!waits_for_buttons_up());
+        assert!(set_capture(hwnd, true));
+
+        // Clicked back to the front. The input poll can see the button before
+        // the window has read a message.
+        away();
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(waits_for_buttons_up());
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 2, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_SETFOCUS, 0, 0));
+        assert!(!set_capture(hwnd, true));
+        // Held on the title bar: neither the timer nor the moves take it.
+        assert!(handle_presenter_message(hwnd, wm::WM_TIMER, KBM_CAPTURE_TIMER, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_MOVE, 0, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0);
+        assert!(!MockOsGuard::take_ops().contains(&MockOsOp::ClipCenter(TEST_RAW)));
+        // Let go: the timer takes it, and the next press counts.
+        button(false);
+        assert!(handle_presenter_message(hwnd, wm::WM_TIMER, KBM_CAPTURE_TIMER, 0));
+        assert!(mouse_captured());
+        button(true);
+        assert!(!waits_for_buttons_up());
+
+        // Back with Alt+Tab, no button down: at once.
+        button(false);
+        away();
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 1, 0));
+        assert!(set_capture(hwnd, true));
+    }
+
+    /// The window reads a click late, in a long frame: the button is up by the
+    /// time it reads that it is in front, and the click itself comes after that.
+    #[cfg(windows)]
+    #[test]
+    fn a_quick_click_to_the_front_is_over_only_when_the_window_has_read_it() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const TEST_RAW: usize = 0x100A;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let sent = |message: u32, wparam: usize| handle_presenter_message(hwnd, message, wparam, 0);
+        let nudged = |now_us: u64| {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release_at(now_us);
+            MockOsGuard::take_ops() == vec![MockOsOp::PostCursorSync(TEST_RAW)]
+        };
+        // Nothing takes the mouse, and no button counts.
+        let left_alone = || {
+            assert!(!set_capture(hwnd, true));
+            for message in [wm::WM_SETFOCUS, wm::WM_MOVE, wm::WM_MOUSEMOVE, wm::WM_NULL] {
+                assert!(!sent(message, 0));
+            }
+            assert!(!mouse_captured());
+            assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), 0);
+        };
+        MockOsGuard::set_foreground(TEST_RAW);
+
+        // Started behind another window: the first click ever. Then one after
+        // the window was left.
+        for first in [true, false] {
+            if !first {
+                assert!(!sent(wm::WM_ACTIVATE, 0));
+                assert!(!sent(wm::WM_KILLFOCUS, 0));
+                assert!(!mouse_captured());
+                let at = super::super::now();
+                assert!(!nudged(at), "in front, but the window has not read it yet");
+                assert!(!nudged(at + 50_000));
+            }
+            assert!(!sent(wm::WM_ACTIVATE, 2));
+            left_alone();
+            assert!(!sent(wm::WM_LBUTTONDOWN, 1), "first {first}: the click takes no mouse");
+            left_alone();
+            assert!(!nudged(super::super::now()));
+            assert!(!sent(wm::WM_LBUTTONUP, 0));
+            assert!(nudged(super::super::now()), "first {first}: over");
+            assert!(!sent(wm::WM_NULL, 0));
+            assert!(mouse_captured());
+            // The next press is the game's.
+            assert!(!sent(wm::WM_LBUTTONDOWN, 1));
+            assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed), MB_LEFT);
+            assert!(!sent(wm::WM_LBUTTONUP, 0));
+        }
+
+        // Taken before the window read that it was clicked: let go for the click.
+        assert!(!sent(wm::WM_ACTIVATE, 2));
+        left_alone();
+        // On the title bar, which keeps the end of the click: the timer ends it.
+        assert!(!sent(wm::WM_NCLBUTTONDOWN, wm::HTCLOSE as usize));
+        left_alone();
+        assert!(sent(wm::WM_TIMER, KBM_CAPTURE_TIMER));
+        assert!(mouse_captured());
+    }
+
+    /// No message that is waited for has to come: the wait ends by itself.
+    #[cfg(windows)]
+    #[test]
+    fn the_wait_for_a_click_to_the_front_ends_by_itself() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const TEST_RAW: usize = 0x100B;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let nudged = |now_us: u64| {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release_at(now_us);
+            MockOsGuard::take_ops() == vec![MockOsOp::PostCursorSync(TEST_RAW)]
+        };
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        for clicked in [false, true] {
+            assert!(!handle_presenter_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+            if clicked {
+                assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 2, 0));
+            }
+            // Held down for ten seconds: the time runs from when it is up.
+            let _ = with_mock_os(|mock| mock.button_down = true);
+            assert!(!nudged(1_000_000));
+            assert!(!nudged(11_000_000));
+            let _ = with_mock_os(|mock| mock.button_down = false);
+            let up = 11_004_000;
+            assert!(!nudged(up));
+            assert!(!nudged(up + FRONT_UNREAD_US - 1), "clicked {clicked}");
+            assert!(nudged(up + FRONT_UNREAD_US), "clicked {clicked}");
+            assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(mouse_captured(), "clicked {clicked}");
+        }
     }
 
     #[cfg(windows)]
@@ -10646,6 +11319,7 @@ mod tests {
         assert!(!handle_presenter_message(hwnd, wm::WM_NULL, 0, 0));
         assert!(!mouse_captured());
         MockOsGuard::set_foreground(TEST_RAW);
+        assert!(!handle_presenter_message(hwnd, wm::WM_SETFOCUS, 0, 0));
         FOCUS_RELEASED.store(false, Ordering::Relaxed);
 
         // F10 opens between the nudge and its arrival: no capture, and the let-go
@@ -10898,6 +11572,7 @@ mod tests {
 
         // (f) WM_DESTROY / WM_NCDESTROY on PRESENTER_HWND releases capture AND clears
         // RAW_INPUT_HWND to 0 so a new presenter HWND re-registers cleanly.
+        assert!(!handle_presenter_message(presenter_hwnd, wm::WM_SETFOCUS, 0, 0));
         assert!(xiaohu_gpu::dispatch_presenter_message(
             presenter_hwnd,
             wm::WM_LBUTTONDOWN,
@@ -11101,6 +11776,8 @@ mod tests {
 
             // 5. Cross-thread release: Thread A captures hwnd_a, Thread B releases hwnd_a,
             //    emitting PostCursorSync(HWND_A) without corrupting B's ShowCursor count.
+            cmd_a_tx.send(Step::Message(HWND_A, wm::WM_SETFOCUS)).unwrap();
+            assert_eq!(ack_a_rx.recv().unwrap(), 0);
             cmd_a_tx.send(Step::Capture(HWND_A)).unwrap();
             assert_eq!(ack_a_rx.recv().unwrap(), HWND_A);
             assert_eq!(MockOsGuard::thread_cursor_counts(tid_a), (2, 1));
@@ -11916,6 +12593,99 @@ mod tests {
         assert_eq!(startup_profile(None, &back, false), (None, ProfileSource::Chosen));
     }
 
+    /// Runs the test `name` of this module once more in a process of its own,
+    /// with `envs` set, for what a process has only once. True in that process.
+    fn alone(name: &str, envs: &[(&str, &std::ffi::OsStr)]) -> bool {
+        const CHILD: &str = "XIAOHU_TEST_ALONE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .arg(format!("modules::gameinput::mouse::tests::{name}"))
+            .args(["--exact", "--nocapture"]);
+        for var in [
+            "XIAOHU_MOUSE_SENS",
+            "VICTORY_MOUSE_SENS",
+            "XIAOHU_MNK_PRESET",
+            "VICTORY_MNK_PRESET",
+        ] {
+            command.env_remove(var);
+        }
+        let result = command.env(CHILD, "1").envs(envs.iter().copied()).output().unwrap();
+        let out = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && out.contains("1 passed"),
+            "{envs:?}: {out}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        false
+    }
+
+    /// The store itself: a start with a stock `bindings.ini` under
+    /// `XIAOHU_MNK_PRESET`, the save of the first edit, and the next starts
+    /// with the file that left.
+    #[test]
+    fn a_preset_over_the_stock_bindings_ini_keeps_its_speed_after_an_edit() {
+        const NAME: &str = "a_preset_over_the_stock_bindings_ini_keeps_its_speed_after_an_edit";
+        const FILE: &str = "XIAOHU_TEST_BINDINGS_FILE";
+        let Some(file) = std::env::var_os(FILE).map(std::path::PathBuf::from) else {
+            let file =
+                std::env::temp_dir().join(format!("xiaohu-stock-speed-{}.ini", std::process::id()));
+            let start = |preset: &str| {
+                let envs = [(FILE, file.as_os_str()), ("XIAOHU_MNK_PRESET", std::ffi::OsStr::new(preset))];
+                assert!(!alone(NAME, &envs));
+            };
+            for preset in ["modern", "classic", "suggested"] {
+                std::fs::write(&file, DEFAULT_BINDINGS_INI).unwrap();
+                start(preset);
+                let saved = parse_ini_text(&std::fs::read_to_string(&file).unwrap());
+                assert_eq!(saved.get("profile").map(String::as_str), Some(preset));
+                assert_eq!(saved.get("invert_y").map(String::as_str), Some("1"));
+                start(preset);
+                start("");
+            }
+            // The file an older version left: a preset's, with the stock speed.
+            let mut text = DEFAULT_BINDINGS_INI.to_owned();
+            let mut entries = parse_ini_text(&text);
+            apply_profile_to(&mut text, &mut entries, Profile::Classic);
+            assert_eq!(
+                parse_ini_text(&text).get("sensitivity").map(String::as_str),
+                Some("0.135")
+            );
+            std::fs::write(&file, text).unwrap();
+            start("");
+            let _ = std::fs::remove_file(&file);
+            return;
+        };
+        let home = xiaohu_core::test_home::TestHome::new("stock-speed");
+        let bindings = home.path().join("bindings.ini");
+        std::fs::copy(&file, &bindings).unwrap();
+        {
+            let live = store().lock().unwrap();
+            assert_eq!((live.sens, live.use_bindings_scale), (1.0, false));
+        }
+        assert_eq!(set_invert_y(true), Ok(bindings.clone()));
+        std::fs::copy(&bindings, &file).unwrap();
+    }
+
+    #[test]
+    fn a_stock_sensitivity_left_in_a_presets_file_is_not_used() {
+        let healed = |text: &str| {
+            let mut text = text.to_owned();
+            let mut entries = parse_ini_text(&text);
+            let healed = drop_left_over_sensitivity(&mut text, &mut entries, false);
+            assert_eq!(parse_ini_text(&text), entries);
+            (healed, entries.contains_key("sensitivity") || entries.contains_key("mouse_sensitivity"))
+        };
+        assert_eq!(healed("Sensitivity = 0.135\nprofile = classic\n"), (true, false));
+        // A player's own values, and files that name no preset.
+        assert_eq!(healed("sensitivity = 0.14\nprofile = classic\n"), (false, true));
+        assert_eq!(healed("sensitivity = 0.86\nprofile = modern\n"), (false, true));
+        assert_eq!(healed("sensitivity = 0.135\njump = SPACE\n"), (false, true));
+        assert_eq!(healed("profile = modern\n"), (false, false));
+    }
+
     #[test]
     fn chosen_presets_and_custom_bindings_are_kept() {
         let kept = (None, ProfileSource::Chosen);
@@ -12310,12 +13080,14 @@ mod tests {
         assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, Seat::None, false, false), 0);
 
         // 2. WM_ACTIVATE deactivate clears latched keys.
+        assert!(!handle_presenter_message(hwnd, wm::WM_SETFOCUS, 0, 0));
         assert!(set_capture(hwnd, true));
         assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
         assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 0, 0));
         assert_eq!(eval_buttons(&cfg, &poll_keys_with_latch(&[]), 0, Seat::None, false, false), 0);
 
         // 3. F1 / F10 menu open clears latched keys and suppresses latching while menu is open.
+        assert!(!handle_presenter_message(hwnd, wm::WM_ACTIVATE, 1, 0));
         assert!(set_capture(hwnd, true));
         assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x10, lshift_lparam));
         assert!(!handle_presenter_message(hwnd, wm::WM_KEYDOWN, 0x70, 0));
@@ -13495,6 +14267,7 @@ mod tests {
         assert!(!handle_presenter_message(owner, wm::WM_KILLFOCUS, 0, 0));
         assert_released();
 
+        assert!(!handle_presenter_message(owner, wm::WM_SETFOCUS, 0, 0));
         assert!(set_capture(owner, true));
         seed_levels();
         assert!(!handle_presenter_message(
@@ -13506,6 +14279,7 @@ mod tests {
         assert_released();
 
         // The disabled-KB+M fast path must not bypass the trigger reset.
+        assert!(!handle_presenter_message(owner, wm::WM_ACTIVATE, 1, 0));
         assert!(set_capture(owner, true));
         seed_levels();
         MNK_TEST_OVERRIDE.store(1, Ordering::Relaxed);

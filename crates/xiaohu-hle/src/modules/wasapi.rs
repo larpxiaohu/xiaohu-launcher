@@ -2012,8 +2012,7 @@ struct DrySayer {
     lost: u32,
     longest: DryGap,
     longest_busy: u32,
-    late_voices: u32,
-    late_voice_us: u32,
+    voices: super::audio::LateVoices,
 }
 
 impl DrySayer {
@@ -2026,13 +2025,18 @@ impl DrySayer {
             lost: 0,
             longest: DryGap::default(),
             longest_busy: 0,
-            late_voices: 0,
-            late_voice_us: 0,
+            voices: super::audio::LateVoices::default(),
         }
     }
 
     /// Takes the notes over; whether it is time to say what was gathered.
-    fn gather(&mut self, now: Instant, times: (u64, u64), notes: &DryNotes, late: (u32, u32)) -> bool {
+    fn gather(
+        &mut self,
+        now: Instant,
+        times: (u64, u64),
+        notes: &DryNotes,
+        voices: super::audio::LateVoices,
+    ) -> bool {
         self.busy = [self.busy[1], busy_percent(self.times, times)];
         self.times = times;
         if let Some((holes, lost, longest)) = notes.take() {
@@ -2043,13 +2047,12 @@ impl DrySayer {
                 self.longest_busy = self.busy[0].max(self.busy[1]);
             }
         }
-        self.late_voices = self.late_voices.saturating_add(late.0);
-        self.late_voice_us = self.late_voice_us.max(late.1);
+        self.voices.add(voices);
         self.pending() && self.next.is_none_or(|next| now >= next)
     }
 
     fn pending(&self) -> bool {
-        self.holes > 0 || self.late_voices > 0
+        self.holes > 0 || self.voices.cut > 0 || self.voices.began_late > 0
     }
 
     fn say(&mut self, now: Instant, endpoint_name: &str, period: Duration) {
@@ -2066,12 +2069,20 @@ impl DrySayer {
                 "audio: the device ran dry (heard as crackle or a dropout; the longest one is described)"
             );
         }
-        if self.late_voices > 0 {
+        if self.voices.cut > 0 {
             tracing::info!(
-                late = self.late_voices,
-                longest_ms = self.late_voice_us / 1000,
+                cut = self.voices.cut,
+                longest_ms = self.voices.cut_us / 1000,
                 pc_busy_percent = self.busy[0].max(self.busy[1]),
-                "audio: the XMA decoder came late to emptied voices (single sounds may have been cut; XIAOHU_XMA_PRIORITY=2 puts it before other work)"
+                "audio: the XMA decoder came too late and single sounds had a hole (the longest is given; XIAOHU_XMA_PRIORITY=2 puts it before other work)"
+            );
+        }
+        if self.voices.began_late > 0 {
+            tracing::info!(
+                began_late = self.voices.began_late,
+                longest_ms = self.voices.began_late_us / 1000,
+                pc_busy_percent = self.busy[0].max(self.busy[1]),
+                "audio: single sounds began late, as the XMA decoder had other work or no processor (nothing was cut, unless one goes on from another)"
             );
         }
         *self = Self { busy: self.busy, next: Some(now + DRY_SAID_EVERY), ..Self::new(self.times) };
@@ -2182,6 +2193,8 @@ fn spawn_spatial_watchdog(
                 if sayer.gather(now, processor_times(), &dry, super::audio::take_late_decodes()) {
                     sayer.say(now, &endpoint_name, period);
                 }
+                super::dsp::say_silent_answers(now);
+                super::apu::say_late_rounds(now);
                 match watch.look(now, cur, mode, || event_left_signalled(title_event)) {
                     SpatialLook::Fine => {}
                     SpatialLook::TitleBehind { first, stood_ms } => {
@@ -2217,7 +2230,7 @@ fn spawn_spatial_watchdog(
             }
             // What was gathered since it was last said: the stream ends here.
             let now = Instant::now();
-            sayer.gather(now, processor_times(), &dry, (0, 0));
+            sayer.gather(now, processor_times(), &dry, Default::default());
             if sayer.pending() {
                 sayer.say(now, &endpoint_name, period);
             }
@@ -2681,7 +2694,12 @@ extern "system" fn ss_begin_updating(
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host, *mut u32, *mut u32) -> HRESULT =
         unsafe { Host::method(host, 8) };
-    let hr = f(host, avail_dyn, frame_count);
+    // Timed for the hitch line: the title holds its stream's locks over this
+    // call and the one that ends the pass.
+    let hr = {
+        let _hitch = xiaohu_gpu::hitch_audio();
+        f(host, avail_dyn, frame_count)
+    };
     let mut st = lock(unsafe { &(*this).state });
     if hr >= 0 {
         st.pass = SpatialPass::Host;
@@ -2705,6 +2723,7 @@ extern "system" fn ss_end_updating(this: *mut SpatialStreamProxy) -> HRESULT {
             return S_OK;
         }
     }
+    let _hitch = xiaohu_gpu::hitch_audio();
     let host = unsafe { (*this).host };
     let f: extern "system" fn(*mut Host) -> HRESULT = unsafe { Host::method(host, 9) };
     f(host)
@@ -3106,22 +3125,24 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let notes = DryNotes::default();
         let mut sayer = DrySayer::new((0, 0));
-        assert!(!sayer.gather(at(0), (50, 100), &notes, (0, 0)));
+        let none = super::super::audio::LateVoices::default();
+        let late = super::super::audio::LateVoices { cut: 3, cut_us: 40_000, ..none };
+        assert!(!sayer.gather(at(0), (50, 100), &notes, none));
         let gap = |gap_us| DryGap { gap_us, ran_us: 0, asked: true };
         notes.note(1, gap(30_000));
-        assert!(sayer.gather(at(1), (55, 200), &notes, (0, 0)));
+        assert!(sayer.gather(at(1), (55, 200), &notes, none));
         assert_eq!((sayer.holes, sayer.lost, sayer.longest_busy), (1, 1, 95));
         sayer.say(at(1), "test", Duration::from_millis(10));
         assert!(!sayer.pending());
 
         notes.note(7, gap(90_000));
         notes.note(1, gap(25_000));
-        assert!(!sayer.gather(at(2), (155, 300), &notes, (3, 40_000)), "not yet");
-        assert!(!sayer.gather(at(3), (155, 400), &notes, (0, 0)));
-        assert!(sayer.gather(at(31), (155, 500), &notes, (0, 0)));
+        assert!(!sayer.gather(at(2), (155, 300), &notes, late), "not yet");
+        assert!(!sayer.gather(at(3), (155, 400), &notes, none));
+        assert!(sayer.gather(at(31), (155, 500), &notes, none));
         assert_eq!((sayer.holes, sayer.lost, sayer.longest), (2, 8, gap(90_000)));
         assert_eq!(sayer.longest_busy, 95, "of the two looks at that hole");
-        assert_eq!((sayer.late_voices, sayer.late_voice_us), (3, 40_000));
+        assert_eq!(sayer.voices, late);
     }
 
     #[test]

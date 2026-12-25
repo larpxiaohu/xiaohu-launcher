@@ -30,6 +30,7 @@ pub mod foxhound;
 pub(crate) mod fox_input;
 pub(crate) mod feel;
 mod generic;
+pub mod hook_keys;
 mod idle_pad;
 pub mod mouse;
 mod pedals;
@@ -293,6 +294,7 @@ pub(crate) fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        super::lifecycle::finish_saves_within(super::lifecycle::SAVES_DEADLINE_CONSOLE);
         on_console_ctrl(
             ctrl_type,
             super::lifecycle::run_orderly_shutdown_hooks,
@@ -819,6 +821,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     let mut held = KEYS
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
+        .filter(|(_, action)| *action != menu::FIRST_PERSON || !hook_keys::theirs())
         .fold(0, |all, (_, action)| all | action);
     if keys.iter().any(|k| k.virtual_key == 0x09) {
         let shift = keys
@@ -1078,6 +1081,18 @@ fn f7_switches_first_person_unless_frame_capture_is_on() {
         assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
     }
 }
+#[cfg(test)]
+#[test]
+fn f7_is_a_script_hook_mods_key_when_one_is_loaded() {
+    use crate::settings as menu;
+    let keys = [0x76, 0x70].map(|virtual_key| KeyState { virtual_key, ..Default::default() });
+    let held = || menu_poll_state(&[None; PADS], &keys).0;
+    assert_eq!(held(), menu::FIRST_PERSON | menu::TOGGLE);
+    hook_keys::tests::THEIRS.set(Some(true));
+    let with_a_mod = held();
+    hook_keys::tests::THEIRS.set(None);
+    assert_eq!(with_a_mod, menu::TOGGLE, "the menu's own key stays");
+}
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -1277,6 +1292,8 @@ struct State {
     takeover: takeover::Takeover,
     slots: [Slot; DEVICES],
     taps: [taps::Taps; FALLBACK + 1],
+    /// Per host slot, its pad's short presses the title has not read yet.
+    pad_taps: [taps::PadTaps; PADS],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -1371,6 +1388,34 @@ fn device_index_fast(devices: &[Device; DEVICES], device: *const Device) -> Opti
     }
 }
 
+/// `XIAOHU_INPUT_PRIORITY` (alias `VICTORY_INPUT_PRIORITY`, default off): the
+/// threads the host's input comes through run above the title's.
+fn input_priority() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::asked_either("XIAOHU_INPUT_PRIORITY", "VICTORY_INPUT_PRIORITY").unwrap_or(false);
+        tracing::info!(on, "input: the threads that read it run above normal priority (XIAOHU_INPUT_PRIORITY)");
+        on
+    })
+}
+
+/// Called first by each thread the host's input comes through. The title's
+/// threads are some 160 of normal priority, and on a full processor a poll
+/// due every 4 ms has waited 15 to 20 ms for its turn.
+fn input_thread() {
+    if input_priority() && !run_above_normal() {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "input: a thread that reads it keeps its priority");
+    }
+}
+
+/// Lifts the calling thread one step above normal. Not two: those are the
+/// frame's own threads with `XIAOHU_CRITICAL_THREADS`.
+fn run_above_normal() -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    // SAFETY: the calling thread's own pseudo handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0 }
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -1392,6 +1437,7 @@ impl Hub {
                 takeover: Default::default(),
                 slots: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -1421,6 +1467,7 @@ impl Hub {
         std::thread::spawn(move || {
             xiaohu_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            input_thread();
             loop {
                 std::thread::sleep(interval);
                 hub.poll();
@@ -1627,6 +1674,7 @@ impl State {
             last: last_input(),
             blocked,
         });
+        let pads = self.with_pad_taps(pads, !muted && !held_back, now);
         // Until a host pad has pressed something: with a pad in the user's
         // hands the keyboard is a keyboard â€” unless M&K is explicitly enabled
         // (`VICTORY_MNK=1|foxhound|mapper` / `XIAOHU_CONTROLS=mnk`).
@@ -1679,6 +1727,39 @@ impl State {
         events
     }
 
+    /// The host's pads with the short presses the title has not read yet
+    /// ([`taps::PadTaps`]). `titles`: the pads' input is the title's.
+    fn with_pad_taps(
+        &mut self,
+        mut pads: [Option<PadState>; PADS],
+        titles: bool,
+        now: u64,
+    ) -> [Option<PadState>; PADS] {
+        if taps::pads() {
+            for (taps, pad) in self.pad_taps.iter_mut().zip(&mut pads) {
+                let kept = taps.poll(pad.unwrap_or_default(), titles && pad.is_some(), now);
+                if let Some(pad) = pad {
+                    *pad = kept;
+                }
+            }
+        }
+        pads
+    }
+
+    /// The title has read `pad` on device `index`: the short presses in it are
+    /// done with, on the host slots whose pads that device carries.
+    fn taps_read(&mut self, one_pad: bool, index: usize, pad: PadState) {
+        self.taps[index].read(pad);
+        let slots = match index {
+            FALLBACK if one_pad => 0..PADS,
+            FALLBACK => self.takeover.slot().map_or(0..0, |slot| slot..slot + 1),
+            slot => slot..slot + 1,
+        };
+        for taps in &mut self.pad_taps[slots] {
+            taps.read(pad);
+        }
+    }
+
     /// On-demand `FALLBACK` pad refresh on `GetCurrentReading`: drains freshly
     /// arrived raw mouse/keyboard state without touching XInput, rate-limited by
     /// `FRESH_FALLBACK_MIN_US` so duplicate reads in one frame never double-drain.
@@ -1699,10 +1780,13 @@ impl State {
             mouse::mnk_enabled() && (mouse::mouse_captured() || mouse::foreground_is_ours());
         let sampled = sample_fb(&self.bound_keys);
         let fb = self.taps[FALLBACK].poll(sampled, capture, ts);
+        // The title's own call: the input is not the menu's, and no pad in use
+        // is gone, or its device would not be connected.
+        let pads = self.with_pad_taps(self.last_pads, true, ts);
         let pad = if one_pad {
-            self.last_pads.into_iter().flatten().fold(fb, merged)
+            pads.into_iter().flatten().fold(fb, merged)
         } else if let Some(slot) = self.takeover.slot() {
-            self.last_pads[slot].map_or(fb, |p| merged(p, fb))
+            pads[slot].map_or(fb, |p| merged(p, fb))
         } else {
             fb
         };
@@ -2101,7 +2185,7 @@ extern "system" fn current_reading(
         "input: current reading"
     );
     counted(&state, dev_idx, found, true);
-    let seen = if mouse::mnk_enabled() {
+    let seen = if mouse::mnk_enabled() || taps::pads() {
         found.and_then(|r| match r.value {
             Value::Pad(p) => Some((hub.index(r.device)?, p)),
             _ => None,
@@ -2114,7 +2198,7 @@ extern "system" fn current_reading(
         && let Some((slot, pad)) = seen
         && slot <= FALLBACK
     {
-        state.taps[slot].read(pad);
+        state.taps_read(hub.one_pad, slot, pad);
     }
     result
 }
@@ -3573,6 +3657,7 @@ mod cpug_tests {
             takeover: Default::default(),
             slots: Default::default(),
             taps: Default::default(),
+            pad_taps: Default::default(),
             callbacks: Vec::new(),
             pending: Vec::new(),
             running: Vec::new(),
@@ -3778,6 +3863,7 @@ mod connection_tests {
             takeover: Default::default(),
             slots: Default::default(),
             taps: Default::default(),
+            pad_taps: Default::default(),
             callbacks: vec![Registration {
                 token: 1,
                 device: 0,
@@ -3907,6 +3993,83 @@ mod connection_tests {
         hub.poll();
         assert!(hub.state().bound_keys.is_empty());
         assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
+    }
+
+    #[test]
+    fn an_input_thread_is_lifted_one_step() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        let lifted = std::thread::spawn(|| {
+            // SAFETY: the calling thread's own pseudo handle.
+            run_above_normal().then(|| unsafe { GetThreadPriority(GetCurrentThread()) })
+        });
+        assert_eq!(lifted.join().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn a_pad_press_between_two_reads_reaches_the_title_once() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let pad = |buttons| Some(PadState { buttons, ..Default::default() });
+        let newest = |s: &State, device: usize| match &s.slots[device].history.back().unwrap().value {
+            Value::Pad(pad) => pad.buttons,
+            Value::Keys(_) => panic!("a pad's reading"),
+        };
+        let read = |s: &mut State, one_pad: bool, device: usize| {
+            let buttons = newest(s, device);
+            s.taps_read(one_pad, device, PadState { buttons, ..Default::default() });
+            buttons
+        };
+        let rest = [None, pad(0), pad(0), None];
+        for one_pad in [true, false] {
+            // On the title's one pad, or on the device of its own slot.
+            let device = if one_pad { FALLBACK } else { 1 };
+            let mut s = state();
+            // Two pads, one press each, both over before the title reads.
+            for pads in [rest, [None, pad(A), pad(B), None], rest] {
+                s.poll(&devices, one_pad, pads, Vec::new());
+            }
+            assert_eq!(read(&mut s, one_pad, device), if one_pad { A | B } else { A });
+            s.poll(&devices, one_pad, rest, Vec::new());
+            assert_eq!(newest(&s, device), 0, "one_pad={one_pad}: seen once");
+            if !one_pad {
+                assert_eq!(newest(&s, 2), B, "the title has not read that device");
+            }
+            // A press the title saw while it was down gets no longer by it.
+            s.poll(&devices, one_pad, [None, pad(X), pad(0), None], Vec::new());
+            assert_eq!(read(&mut s, one_pad, device), X);
+            s.poll(&devices, one_pad, rest, Vec::new());
+            assert_eq!(newest(&s, device), 0);
+        }
+        // The refresh at the title's own call has the press too, and only
+        // until it is read: on the one pad, and with the pad on the stand-in's
+        // device.
+        for one_pad in [true, false] {
+            let mut s = state();
+            if !one_pad {
+                s.poll(&devices, false, [None; PADS], Vec::new());
+            }
+            for pads in [rest, [None, pad(A), pad(0), None], rest] {
+                s.poll(&devices, one_pad, pads, Vec::new());
+            }
+            assert_eq!(s.takeover.slot(), (!one_pad).then_some(1));
+            let refreshed = |s: &mut State| {
+                let ts = s.last_fallback_us + FRESH_FALLBACK_MIN_US;
+                assert!(s.refresh_fallback_at(&devices, one_pad, ts, |_| PadState::default()));
+                newest(s, FALLBACK)
+            };
+            assert_eq!(refreshed(&mut s), A, "one_pad={one_pad}");
+            assert_eq!(refreshed(&mut s), A, "one_pad={one_pad}: not read yet");
+            assert_eq!(read(&mut s, one_pad, FALLBACK), A);
+            assert_eq!(refreshed(&mut s), 0, "one_pad={one_pad}: seen once");
+        }
+        // A press under our menu is not the title's.
+        let mut s = state();
+        crate::settings::set_menu_open_for_test(true);
+        s.poll(&devices, true, [pad(A), None, None, None], Vec::new());
+        crate::settings::set_menu_open_for_test(false);
+        s.poll(&devices, true, [pad(0), None, None, None], Vec::new());
+        assert_eq!(newest(&s, FALLBACK), 0);
     }
 
     /// The slots' HID owners are the process's: one test at a time.

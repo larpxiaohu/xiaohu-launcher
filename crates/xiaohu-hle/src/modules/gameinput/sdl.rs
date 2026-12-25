@@ -422,6 +422,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let theirs = shared.clone();
     std::thread::spawn(move || {
         xiaohu_tracy::thread_name("gameinput: sdl");
+        super::input_thread();
         run(ready, &theirs);
     });
     match started.recv_timeout(START_WAIT) {

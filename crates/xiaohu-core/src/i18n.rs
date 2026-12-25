@@ -155,8 +155,9 @@ fn ui_languages_call(
     }
 }
 
+/// The languages the system is shown in, the one the user prefers first.
 #[cfg(windows)]
-fn system_languages() -> Vec<String> {
+pub fn system_languages() -> Vec<String> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, names: *mut u16, size: *mut u32) -> i32;
@@ -186,7 +187,7 @@ fn system_languages() -> Vec<String> {
 }
 
 #[cfg(not(windows))]
-fn system_languages() -> Vec<String> {
+pub fn system_languages() -> Vec<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .find_map(|key| std::env::var(key).ok().filter(|tag| !tag.is_empty()))

@@ -300,12 +300,44 @@ fn staging_path(path: &Path, pid: u32, seq: u64) -> PathBuf {
 /// holds exactly `bytes` (another launch published the same image and has it
 /// mapped), that copy is accepted.
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_with(path, bytes, |from, to| std::fs::rename(from, to))
+}
+
+/// The waits between two tries of a rename. A virus scanner opens a program
+/// file as soon as it is written and holds it while it reads: for the title's
+/// 115 MB up to 2 s.
+const RENAME_WAITS_MS: &[u64] = &[10, 20, 40, 80, 160, 320, 640, 1280];
+/// As many of them where a file is at the destination already: what refuses
+/// then is mostly a running game that has it mapped, which no wait ends.
+const RENAME_WAITS_OVER_A_FILE: usize = 3;
+
+/// [`publish`] with the rename given, tried again while another program has
+/// the file open.
+fn publish_with(
+    path: &Path,
+    bytes: &[u8],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    remove_left_staging(path);
     let seq = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
     let tmp = staging_path(path, std::process::id(), seq);
     let written = std::fs::write(&tmp, bytes)
         .with_context(|| format!("writing {}", tmp.display()))
         .and_then(|()| {
-            std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))
+            let most = if path.exists() { RENAME_WAITS_OVER_A_FILE } else { RENAME_WAITS_MS.len() };
+            let mut waits = RENAME_WAITS_MS[..most].iter();
+            loop {
+                let Err(error) = rename(&tmp, path) else { return Ok(()) };
+                // Access denied, sharing violation, lock violation.
+                let held = matches!(error.raw_os_error(), Some(5 | 32 | 33));
+                let Some(&ms) = waits.next().filter(|_| held) else {
+                    return Err(error).with_context(|| {
+                        let why = if held { " (another program, most often a virus scanner, has the file open: start again)" } else { "" };
+                        format!("renaming to {}{why}", path.display())
+                    });
+                };
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
         });
     let Err(error) = written else {
         return Ok(());
@@ -315,6 +347,29 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
         return Ok(());
     }
     Err(error)
+}
+
+/// Removes staging files of `path` which an earlier start could not (the
+/// program that kept them from being renamed kept them from being removed
+/// too): 115 MB each. One written to within the last minute may be another
+/// start's, at work now, and stays.
+fn remove_left_staging(path: &Path) {
+    const LEFT_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|name| name.to_str())) else {
+        return;
+    };
+    let ours = format!(".{name}.");
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        if file.to_str().is_some_and(|file| file.starts_with(&ours) && file.ends_with(".tmp"))
+            && entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > LEFT_AFTER))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Compare the cached image without allocating another executable-sized buffer.
@@ -1039,8 +1094,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        canonical_title_dir, normalize_title_dll_name, publish, staging_path, title_dll_file,
-        write_if_changed,
+        RENAME_WAITS_OVER_A_FILE, canonical_title_dir, normalize_title_dll_name, publish, publish_with,
+        remove_left_staging, staging_path, title_dll_file, write_if_changed,
     };
 
     fn tmp_dir(tag: &str) -> PathBuf {
@@ -1123,6 +1178,77 @@ mod tests {
         publish(&path, &pattern(1, 4096)).unwrap_err();
         let left = tmp_siblings(&dir);
         assert!(left.is_empty(), "staging file left behind: {left:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_waits_for_a_scanner_that_holds_the_new_file() {
+        let dir = tmp_dir("scanner");
+        let path = dir.join("image.dll");
+        let bytes = pattern(2, 4096);
+        let mut tries = 0;
+        publish_with(&path, &bytes, |from, to| {
+            tries += 1;
+            // Sharing violation, then access denied, as a scanner answers.
+            match tries {
+                1 => Err(std::io::Error::from_raw_os_error(32)),
+                2 => Err(std::io::Error::from_raw_os_error(5)),
+                _ => std::fs::rename(from, to),
+            }
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(tmp_siblings(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn publish_tries_again_only_where_waiting_can_help() {
+        let dir = tmp_dir("no-wait");
+        let path = dir.join("image.dll");
+        let mut tries = 0;
+        // Disk full: no program to wait for.
+        publish_with(&path, &pattern(1, 64), |_, _| {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(112))
+        })
+        .unwrap_err();
+        assert_eq!(tries, 1);
+
+        // Another image is there and in use: soon given up, and it stays.
+        std::fs::write(&path, pattern(5, 64)).unwrap();
+        tries = 0;
+        let error = publish_with(&path, &pattern(1, 64), |_, _| {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(32))
+        })
+        .unwrap_err();
+        assert_eq!(tries, 1 + RENAME_WAITS_OVER_A_FILE);
+        assert!(error.to_string().contains("virus scanner"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), pattern(5, 64));
+        assert!(tmp_siblings(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn staging_files_left_by_an_earlier_start_are_removed() {
+        let dir = tmp_dir("left");
+        let path = dir.join("image.dll");
+        let old = staging_path(&path, 42, 7);
+        let young = staging_path(&path, 43, 0);
+        let other = staging_path(&dir.join("other.dll"), 42, 7);
+        let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for file in [&old, &young, &other] {
+            std::fs::write(file, b"left").unwrap();
+        }
+        for file in [&old, &other] {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(hours_ago).unwrap();
+        }
+        remove_left_staging(&path);
+        assert!(!old.exists());
+        assert!(young.exists(), "another start may be writing it");
+        assert!(other.exists(), "another image's");
         std::fs::remove_dir_all(&dir).ok();
     }
 

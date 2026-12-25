@@ -129,7 +129,7 @@ The launcher's **Controller** tab and **F1 > Controller** have the same rows and
 - **Sticks**, each on its own: sensitivity (50 to 200 %), response curve (linear, or quadratic for finer aim) and dead zone (for a worn stick that drifts). A dead zone for both triggers.
 - **Vibration**: its strength from off to 150 %, and the trigger motors of an Xbox One or Series controller.
 - **PlayStation controller**: how it is read (auto, direct, or as an Xbox controller through Steam Input or DS4Windows), button icons, adaptive triggers and their resistance, and the light bar (its own, the game's colours, one colour, or off).
-- **Buttons**: another button, a key, a menu action or nothing for every button and paddle. In the F1 menu they are under **Controller Bindings**, which also has the `Create +` combinations of PlayStation controllers and finds a button when you press it.
+- **Buttons**: another button, a key, a menu action or nothing for every button and paddle. In the F1 menu they are under **Controller Bindings**, which also has the `Create +` combinations of PlayStation controllers and finds a button when you press it. The paddles, Share and Guide of an **Xbox controller** cannot be set here: Windows does not pass them on to games. Give the paddles and Share a job in the **Xbox Accessories** app instead.
 
 With every row at its default the game gets the controller exactly as it is.
 
@@ -158,6 +158,7 @@ When SDL is unavailable, the startup log identifies XInput and the native PlaySt
 
 1. Create a **`mods`** folder inside your `Xiaohu\` folder (`Xiaohu\mods\`).
 2. Drop your trainer `.dll` or `.asi` (e.g., `worldsmith.dll`) into `Xiaohu\mods\`.
+   - **Keys used twice:** with a script-hook plugin host loaded, `F7` (first-person view) and `F8` (vehicle camera) belong to its trainer; both settings are in the `F1` menu (`XIAOHU_MOD_KEYS=ours` gives the keys back). `F11` still switches our analog trigger keys, also when the trainer uses it (for flying without collision, for example): press it twice, or give the trainer another key.
    - **Script-hook plugin folders:** when a recognized script-hook plugin host DLL is present in a mods folder and loads successfully, `victory.exe` leaves every `.asi` file in that same folder to the host so plugins are not loaded twice or before the host they import. If the host DLL fails to load, `victory.exe` falls back to loading those `.asi` files itself. To have a standalone `.asi` loaded directly without a plugin host in the same folder, put it in another mods folder, such as `%LOCALAPPDATA%\victory\mods`.
 3. **Z-ROX Controller Hold (`XIAOHU_TRAINER=1`):** When `XIAOHU_TRAINER=1` is set, `victory.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:XIAOHU_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.

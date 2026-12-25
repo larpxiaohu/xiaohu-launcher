@@ -212,6 +212,33 @@ const MOST_RECORDS: u32 = 1024;
 const GROUP_TEXTURE: u32 = 1;
 const GROUP_BUFFER: u32 = 2;
 
+/// How many barriers the title's call `(count, groups)` holds, for the work units of a list
+/// that is cut (`crate::list`). What cannot be read becomes one full barrier.
+pub(crate) fn records_in(count: u32, groups: *const u8) -> u32 {
+    if groups.is_null() || count > MOST_GROUPS {
+        return count.min(1);
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups
+        .iter()
+        .map(|g| if g.records.is_null() || g.count == 0 || g.count > MOST_RECORDS { 1 } else { g.count })
+        .sum()
+}
+
+#[cfg(test)]
+#[test]
+fn the_barriers_of_a_call_are_counted_over_its_groups() {
+    let record = [0u8; 8];
+    let of = |kind, count, records| Group { kind, count, records };
+    let groups = [of(GROUP_BUFFER, 3, record.as_ptr()), of(GROUP_TEXTURE, 9, record.as_ptr())];
+    assert_eq!(records_in(2, groups.as_ptr().cast()), 12);
+    let broken = [of(GROUP_BUFFER, 3, std::ptr::null()), of(GROUP_TEXTURE, MOST_RECORDS + 1, record.as_ptr())];
+    assert_eq!(records_in(2, broken.as_ptr().cast()), 2);
+    assert_eq!(records_in(0, std::ptr::null()), 0);
+    assert_eq!(records_in(5, std::ptr::null()), 1);
+}
+
 /// `D3D12_BARRIER_GROUP` as the title builds it.
 #[repr(C)]
 struct Group {
@@ -4173,16 +4200,20 @@ fn exposure_flushes(asked: Option<bool>, intel_windows: bool, hash: &str) -> boo
         && (hash.eq_ignore_ascii_case(EXPOSURE_SUMS) || hash.eq_ignore_ascii_case(EXPOSURE_METERS))
 }
 
-/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
-/// [`exposure_flushes`] says so, nothing otherwise.
-fn exposure_flush(list: &HostList, hash: &str) {
-    if !exposure_flushes(
-        exposure_wait_asked(),
-        crate::host::is_intel() && !crate::host::is_intel_xe_hpg(),
-        hash,
-    ) {
-        return;
+/// The barriers ahead of a dispatch of the compute program `hash`: [`EXPOSURE_FLUSH`] where
+/// [`exposure_flushes`] says so, [`EXPOSURE_WAIT`] where [`exposure_waits`] does. Both go in one
+/// call, one stop of the card: recorded one behind the other they were two.
+fn exposure_barriers(asked: Option<bool>, flushes: bool, waits: bool, hash: &str) -> &'static [Global] {
+    match (exposure_flushes(asked, flushes, hash), exposure_waits(asked, waits, hash)) {
+        (true, true) => &[EXPOSURE_FLUSH, EXPOSURE_WAIT],
+        (true, false) => &[EXPOSURE_FLUSH],
+        (false, true) => &[EXPOSURE_WAIT],
+        (false, false) => &[],
     }
+}
+
+/// Records `barriers`, which begin with [`EXPOSURE_FLUSH`], ahead of an exposure dispatch.
+fn exposure_flush(list: &HostList, barriers: &[Global]) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {
@@ -4191,14 +4222,14 @@ fn exposure_flush(list: &HostList, hash: &str) {
     }
     #[cfg(not(feature = "diagnostics"))]
     list.note_own("layer: wait before an exposure dispatch (XIAOHU_EXPOSURE_WAIT)");
-    record(&list.list7, &[EXPOSURE_FLUSH], &[]);
-    dirty_stages::observe_global(list, EXPOSURE_FLUSH);
-    drop_covered::barrier(list, &[EXPOSURE_FLUSH], &[]);
+    record(&list.list7, barriers, &[]);
+    for &barrier in barriers {
+        dirty_stages::observe_global(list, barrier);
+    }
+    drop_covered::barrier(list, barriers, &[]);
 }
 
-/// Ahead of a dispatch of the compute program `hash` on `list`: [`EXPOSURE_FLUSH`] where
-/// [`exposure_flushes`] says so, then [`EXPOSURE_WAIT`] where [`exposure_waits`] says so,
-/// nothing otherwise.
+/// Ahead of a dispatch of the compute program `hash` on `list`: its [`exposure_barriers`].
 ///
 /// The title dispatches [`EXPOSURE_CLEARS`] and then [`EXPOSURE_SUMS`] on the same two
 /// histogram buffers with no barrier and no pipeline sync between them, so the layer
@@ -4207,9 +4238,16 @@ fn exposure_flush(list: &HostList, hash: &str) {
 /// (observed on Arc B580 under both Windows and Linux/ANV). A compute-stage unordered-access
 /// barrier ahead of [`EXPOSURE_SUMS`] prevents the overlap (about one barrier per frame).
 pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
-    exposure_flush(list, hash);
-    if !exposure_waits(exposure_wait_asked(), crate::host::is_intel_vendor(), hash) {
-        return;
+    let barriers = exposure_barriers(
+        exposure_wait_asked(),
+        crate::host::is_intel() && !crate::host::is_intel_xe_hpg(),
+        crate::host::is_intel_vendor(),
+        hash,
+    );
+    match barriers {
+        [] => return,
+        [EXPOSURE_WAIT] => {}
+        _ => return exposure_flush(list, barriers),
     }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -8339,6 +8377,15 @@ mod tests {
         assert_eq!(EXPOSURE_FLUSH.access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert!(EXPOSURE_FLUSH.global_takes());
         assert!(EXPOSURE_FLUSH.known());
+        // One call for each dispatch, whatever is in it.
+        let ahead = |flushes, waits, hash| exposure_barriers(None, flushes, waits, hash);
+        assert_eq!(ahead(true, true, EXPOSURE_SUMS), [EXPOSURE_FLUSH, EXPOSURE_WAIT], "Arc B");
+        assert_eq!(ahead(true, true, EXPOSURE_METERS), [EXPOSURE_FLUSH], "Arc B");
+        assert_eq!(ahead(false, true, EXPOSURE_SUMS), [EXPOSURE_WAIT], "Arc A, and Wine");
+        assert!(ahead(false, true, EXPOSURE_METERS).is_empty());
+        for hash in [EXPOSURE_SUMS, EXPOSURE_METERS] {
+            assert!(ahead(false, false, hash).is_empty(), "other makers' cards");
+        }
         for hash in [EXPOSURE_SUMS, EXPOSURE_METERS, "E622B718B6D9B057"] {
             assert!(exposure_flushes(None, true, hash), "{hash}");
             assert!(!exposure_flushes(None, false, hash), "{hash}: no other host");

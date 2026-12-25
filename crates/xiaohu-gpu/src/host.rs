@@ -86,7 +86,7 @@ fn is_battlemage_device(vendor: u32, device_id: u32) -> bool {
 }
 
 /// Whether an adapter of `vendor` and `device_id` is Alchemist (`0x56xx`) or Meteor/Arrow Lake (`0x7dxx`).
-fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
+pub(crate) fn is_xe_hpg_device(vendor: u32, device_id: u32) -> bool {
     vendor == INTEL && matches!(device_id & 0xff00, 0x5600 | 0x7d00)
 }
 
@@ -153,7 +153,7 @@ pub(crate) fn host_vendor() -> u32 {
 /// Whether the host is an Intel GPU on Windows' own D3D12 (`VendorId == 0x8086`, not under
 /// Wine): Intel's Windows driver and compiler (`igc-default64.dll`), which the workarounds
 /// for an Arc card are for. One relaxed load on any other host.
-pub(crate) fn is_intel() -> bool {
+pub fn is_intel() -> bool {
     let vendor = if TEST_INTEL_VENDOR.load(Ordering::Relaxed) {
         INTEL
     } else {
@@ -5528,6 +5528,23 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// What the texture workers call first instead, if set (`xiaohu-hle`'s placement).
+static ON_TEXTURE_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what each texture worker calls first in the place of
+/// [`on_frame_thread`]'s.
+pub fn on_texture_thread(start: fn()) {
+    let _ = ON_TEXTURE_THREAD.set(start);
+}
+
+/// Called first by the threads that detile textures and make them ahead.
+pub(crate) fn texture_thread() {
+    match ON_TEXTURE_THREAD.get() {
+        Some(start) => start(),
+        None => frame_thread(),
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`XIAOHU_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -7174,7 +7191,6 @@ fn create() -> windows::core::Result<Host> {
         }
         // Resolved and logged once here, read at every indirect draw.
         crate::indirect_gate::resolve();
-        crate::indirect_batch::resolve();
         crate::watch::ours_tell_before();
         crate::sampler::resolve_sec_bias_mode();
         crate::sampler::resolve_aniso_16();
@@ -7250,7 +7266,9 @@ fn create() -> windows::core::Result<Host> {
         // only; the heap pass pre-resolve worker is the first suspect). The pre-resolve switch is
         // read after this point; texture objects ahead gets an explicit override. Neither is part
         // of a cache key. Setting either switch yourself wins.
-        if vendor_id != 0x10DE && !is_software {
+        // Posing as an Arc card (`XIAOHU_TEST_VENDOR=intel`) takes these defaults with it.
+        let rules_vendor = crate::intelgen::rules_vendor(vendor_id);
+        if rules_vendor != 0x10DE && !is_software {
             let mut off: Vec<&str> = Vec::new();
             for (var, alias) in [
                 ("XIAOHU_HEAP_PASS_PRERESOLVE", "VICTORY_HEAP_PASS_PRERESOLVE"),
@@ -7259,7 +7277,7 @@ fn create() -> windows::core::Result<Host> {
                 if std::env::var_os(var).is_none() && std::env::var_os(alias).is_none() {
                     // SAFETY: set once at device creation, before anything reads these two
                     // switches (the first heap pass and the post-device init both come later).
-                    unsafe { std::env::set_var(var, "0") };
+                    std::env::set_var(var, "0");
                     if var == "XIAOHU_TEX_OBJ_AHEAD" {
                         crate::perf_flags::tex_obj_ahead_vendor_off();
                     }
@@ -7267,13 +7285,13 @@ fn create() -> windows::core::Result<Host> {
                 }
             }
             tracing::info!(
-                vendor = %format!("0x{vendor_id:04x}"),
+                vendor = %format!("0x{rules_vendor:04x}"),
                 off = ?off,
                 "host device: not an NVIDIA card, so the 3.3.8 loading speed-ups proven on NVIDIA only start off (set them to 1 to turn them on)"
             );
         }
-        crate::perf_flags::resolve_non_nvidia_hardening(vendor_id, is_software);
-        crate::roomy_card::resolve(vendor_id, is_software, adapter.as_ref());
+        crate::perf_flags::resolve_non_nvidia_hardening(rules_vendor, is_software);
+        crate::roomy_card::resolve(rules_vendor, is_software, adapter.as_ref());
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
@@ -7370,6 +7388,9 @@ fn create() -> windows::core::Result<Host> {
         WINDOWS_RDNA3.store(!on_wine() && is_rdna3_device(vendor_id, device_id), Ordering::Relaxed);
         INTEL_BATTLEMAGE.store(!on_wine() && is_battlemage_device(vendor_id, device_id), Ordering::Relaxed);
         TEST_INTEL_VENDOR.store(crate::intelgen::test_vendor_intel(), Ordering::Relaxed);
+        // Resolved and logged once here, read at every indirect draw: after the card's maker is
+        // known, which decides it where no switch is set, and before the first list.
+        crate::indirect_batch::resolve();
         let vendor = host_vendor();
         let is_nvidia = vendor_id == crate::hwrt_policy::NVIDIA_VENDOR_ID;
         let is_intel_real = vendor_id == crate::intelgen::PCI_VENDOR_INTEL;
@@ -14196,8 +14217,10 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`late`]: the title fence signals currently being landed by
     /// `relay_land` (taken out of `line`, not published yet), so
-    /// [`signal_pending_direct`] does not mistake an in-hand signal for an
-    /// absent one and drain unrelated flights.
+    /// [`signal_pending`] and [`signal_pending_direct`] do not mistake an
+    /// in-hand signal for an absent one and drain unrelated flights. Each
+    /// leaves before it is published ([`land_signal`]): a wait that finds one
+    /// here will be reached by it.
     in_hand_signals: Vec<(usize, u64)>,
 }
 
@@ -14217,6 +14240,14 @@ impl Line {
     fn take_for_device_removal(&mut self) -> Vec<Late> {
         self.settling = true;
         self.line.drain(..).collect()
+    }
+
+    /// The relay is about to publish this signal: no wait may count on it from
+    /// here on. One of several alike goes, the others are still to come.
+    fn signal_leaves_hand(&mut self, fence: usize, value: u64) {
+        if let Some(i) = self.in_hand_signals.iter().position(|&held| held == (fence, value)) {
+            self.in_hand_signals.remove(i);
+        }
     }
 }
 
@@ -15650,22 +15681,30 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 }
 
 /// A queued matching signal wakes the fence waiter after preceding flights land.
-/// The relay makes progress without the submission lock.
-pub(crate) fn signal_pending(fence: usize, wanted: u64) -> bool {
-    line().line.iter().any(|item| {
+/// The relay makes progress without the submission lock. With `in_hand`
+/// (`XIAOHU_FENCE_WAIT_IN_HAND`) also one the relay has taken out of the line
+/// and is about to set: it needs no settle, which would wait for every later
+/// flight too.
+///
+/// The caller registers its wait with the fence first. A signal found here is
+/// not published yet ([`land_signal`]), so its publication comes after the
+/// registration and reaches the wait, whatever the fence is set to afterwards.
+pub(crate) fn signal_pending(fence: usize, wanted: u64, in_hand: bool) -> bool {
+    line_signal_pending(&line(), fence, wanted, in_hand)
+}
+
+fn line_signal_pending(line: &Line, fence: usize, wanted: u64, in_hand: bool) -> bool {
+    line.line.iter().any(|item| {
         matches!(item, Late::Signal(address, value) if address.addr() == fence && *value >= wanted)
-    })
+    }) || (in_hand && line.in_hand_signals.iter().any(|&(address, value)| address == fence && value >= wanted))
 }
 
 fn line_has_pending_signal(line: &Line, fence: usize, value_addr: usize, wanted: u64) -> bool {
+    // (Not `in_hand`: its writes stay there until the landing ends, long after
+    // they are done, and one that is done wakes nobody any more.)
     line.in_hand_signals
         .iter()
         .any(|&(address, value)| address == fence && value >= wanted)
-        || line.in_hand.iter().any(|&(at, what, bytes)| {
-            at == value_addr
-                && bytes == 8
-                && matches!(what, crate::queue::Written::Value(value) if value >= wanted)
-        })
         || line.line.iter().any(|item| match item {
             Late::Signal(address, value) => address.addr() == fence && *value >= wanted,
             Late::Write(at, what, bytes, _) => {
@@ -15678,10 +15717,27 @@ fn line_has_pending_signal(line: &Line, fence: usize, value_addr: usize, wanted:
 }
 
 /// Like [`signal_pending`], but also checks signals currently being landed in
-/// `relay_land` (`in_hand_signals`) and queued/in-hand 64-bit bottom-of-pipe
-/// writes targeting `value_addr` (`XIAOHU_FENCE_WAKE_DIRECT`).
+/// `relay_land` (`in_hand_signals`) and queued 64-bit bottom-of-pipe writes
+/// targeting `value_addr` (`XIAOHU_FENCE_WAKE_DIRECT`).
 pub(crate) fn signal_pending_direct(fence: usize, value_addr: usize, wanted: u64) -> bool {
     line_has_pending_signal(&line(), fence, value_addr, wanted)
+}
+
+/// The relay sets a signal it holds in hand. Its entry goes first, under the
+/// line's lock: were it to go afterwards, a wait could find it when it had been
+/// published and the fence wound back (or gone, and another at its address),
+/// and wait for good for a signal that never comes. A wait that comes in
+/// between settles, as for a signal nobody has queued.
+pub(crate) fn land_signal(fence: crate::fence::SignalFence, value: u64, observed: Option<u64>) {
+    line().signal_leaves_hand(fence.addr(), value);
+    // (`fence` holds it through the publication and lets go after.)
+    crate::fence::publish(fence.addr() as crate::object::This, value, observed);
+}
+
+/// For tests: the signals the relay holds in hand.
+#[cfg(test)]
+pub(crate) fn set_signals_in_hand(signals: Vec<(usize, u64)>) {
+    line().in_hand_signals = signals;
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -15919,6 +15975,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 fn lander() {
     frame_thread();
+    xiaohu_core::threads::stand_with_light_threads();
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     let mut local_landed: Vec<(std::time::Instant, Vec<crate::list::Detached>, Vec<usize>)> = Vec::new();
     loop {
@@ -15971,6 +16028,7 @@ fn lander() {
 /// hold). It never ends; the process ends it.
 fn late_helper() {
     frame_thread();
+    xiaohu_core::threads::stand_with_light_threads();
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     loop {
         {
@@ -16115,6 +16173,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    xiaohu_core::threads::stand_with_light_threads();
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     let Some(host) = host() else {
         return;
@@ -20296,8 +20355,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                // (`fence` holds it through the publication and lets go after.)
-                Late::Signal(fence, value) => crate::fence::publish(fence.addr() as crate::object::This, value, observed),
+                Late::Signal(fence, value) => land_signal(fence, value, observed),
             }
         }
         if last > 0 {
@@ -20761,8 +20819,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let mut types = [false; 2];
         let now_ms = now_us() / 1000;
+        let watched = crate::intelgen::watches_submits().then(std::time::Instant::now);
         if crate::intelgen::single_submit_active(lists.len(), now_ms) {
-            let t0 = std::time::Instant::now();
             for i in 0..lists.len() {
                 self.execute_slice_routed(
                     submitted,
@@ -20775,7 +20833,6 @@ impl Host {
                     &mut before,
                 );
             }
-            crate::intelgen::note_submit_elapsed_ms(t0.elapsed().as_millis() as u64, now_ms);
         } else if let Some((slots, runs)) = drop_plan {
             thread_local! {
                 static DROP_SCRATCH: std::cell::RefCell<DropScratch> = std::cell::RefCell::new(DropScratch::default());
@@ -20846,6 +20903,10 @@ impl Host {
                     &mut before,
                 );
             });
+        }
+        // A whole batch that took long too: the next ones go out list by list.
+        if let Some(began) = watched {
+            crate::intelgen::note_submit_elapsed_ms(began.elapsed().as_millis() as u64, now_us() / 1000);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -21415,9 +21476,9 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`,
     /// with automatic tearing-refusal fallback: if DXGI rejects a tearing
-    /// present (`DXGI_PRESENT_ALLOW_TEARING`), latches
-    /// [`crate::dxgi::mark_tearing_refused`] and retries once with
-    /// `Present(0, 0)` so subsequent presents never fail silently. Whether
+    /// present (`DXGI_PRESENT_ALLOW_TEARING`), retries once with
+    /// `Present(0, 0)`, and latches [`crate::dxgi::mark_tearing_refused`] after
+    /// some in a row ([`crate::dxgi::note_tearing_refusal`]). Whether
     /// the swap chain took the picture ([`presented`]).
     pub(crate) fn present_swap_chain(
         &self,
@@ -21597,15 +21658,15 @@ impl Host {
             // Retry once without `DXGI_PRESENT_ALLOW_TEARING`. (With a
             // present queue the buffer is already behind the gate: no second wait.)
             let (retry, retry_seq) = self.present_call(swap_chain, 0, DXGI_PRESENT(0), false, None, pre_qpc != 0);
-            if crate::dxgi::tearing_was_the_cause(retry) {
-                // Said, and kept for the rest of the run.
-                let _ = crate::dxgi::handle_present_result(hr, crate::frame::current(), true);
-            }
+            crate::dxgi::note_tearing_refusal(hr, retry, crate::frame::current());
             crate::hitch_more::present_stats(swap_chain);
             if pre_qpc != 0 {
                 crate::present_trace::record(swap_chain, meta, pre_qpc, retry, retry_seq);
             }
             return presented(retry);
+        }
+        if used_tearing && hr.0 == 0 {
+            crate::dxgi::tearing_present_taken();
         }
         crate::hitch_more::present_stats(swap_chain);
         if pre_qpc != 0 {
@@ -24023,6 +24084,14 @@ impl HostList {
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
         crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[LEASE_LIST].is_none()
+    }
+
+    /// Whether the list was opened and not closed yet: it can neither be
+    /// opened again nor give its allocator back.
+    pub(crate) fn recording(&self) -> bool {
+        crate::lockzone::lock_zone!(&self.leases, "wait: host leases", "hold: host leases")[LEASE_LIST]
+            .as_ref()
+            .is_some_and(crate::allocators::Lease::recording)
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -30828,6 +30897,7 @@ fn present_vblanks(hwnd: HWND, tearing: bool, generating: bool) -> u32 {
         generating: generating || crate::dlssfg::generated_each() != 0,
         warping: crate::framewarp::running(),
         adaptive_idle: !crate::frame::adaptive_holding(),
+        driver_limits: crate::frame::driver_holds(),
     };
     let interval = crate::frame::active_cap_interval();
     let held = vblanks::choose_divisor(
@@ -35919,7 +35989,9 @@ impl Host {
         let async_capture = crate::capture::async_enabled();
         let sync_read_now =
             !async_capture && (shot.is_some() || frame_wanted || frame_listed);
-        let capped_interval = self.fg_real_frame_cap.interval();
+        // A frame that waited for the cap on the title's flip does not wait here again.
+        let clock_paced = crate::frame::paced_by_clock();
+        let capped_interval = self.fg_real_frame_cap.interval().filter(|_| !clock_paced);
         let fg_interval = capped_interval.filter(|_| {
             !sync_read_now && !crate::slfg::live() && !crate::antilag2::paces_frames()
         });
@@ -36200,6 +36272,8 @@ impl Host {
             if fg_interval.is_some() {
                 crate::frame::publish_capped_real_frame(last_publication, std::time::Instant::now(), true);
             }
+            FIRST_FRAME_PRESENTED.store(true, Ordering::Relaxed);
+            crate::intelgen::note_frame_presented();
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -36514,11 +36588,13 @@ impl Host {
                 // When VSync divisor hold is active (`held_vblanks > 1`),
                 // DXGI's `Present(k, 0)` holds the frame to exact vblanks;
                 // skip `pace_fps_cap()` so CPU waits do not beat against it.
-                if vblanks::should_pace_fps_cap(
-                    passed_gate,
-                    crate::antilag2::paces_frames(),
-                    held_vblanks,
-                ) {
+                if !clock_paced
+                    && vblanks::should_pace_fps_cap(
+                        passed_gate,
+                        crate::antilag2::paces_frames(),
+                        held_vblanks,
+                    )
+                {
                     crate::frame::pace_fps_cap();
                 }
                 let called = std::time::Instant::now();
@@ -40426,7 +40502,7 @@ fn handle_presenter_window_proc(
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
         return true;
     }
-    if alt_enter(hwnd, message, wparam, lparam) {
+    if refit_window(hwnd, message) || alt_enter(hwnd, message, wparam, lparam) {
         return true;
     }
     dispatch_presenter_message(hwnd, message, wparam, lparam)
@@ -40493,6 +40569,9 @@ pub fn on_alt_enter(switched: fn(bool)) {
 }
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+/// The borderless window fitted to the monitor it is on now ([`refit_window`]).
+/// (0x4E is [`WM_APP_RETIRE_FALLBACK`].)
+const WM_APP_REFIT: u32 = 0x8000 + 0x4F;
 static STARTUP_BORDERLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BORDERLESS_STATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -40670,51 +40749,60 @@ fn physical_monitor_rect(hwnd: HWND) -> Option<RECT> {
 
 /// Ensures a borderless window still matches its monitor's exact physical
 /// pixel rectangle (e.g. after Alt+Tab / restore from minimize / display or
-/// DPI change), so DWM restores Independent Flip cleanly.
-fn sync_borderless_rect(hwnd: HWND, short: bool) {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-    }
-    const PER_MONITOR: isize = -4;
+/// DPI change), so DWM restores Independent Flip cleanly. `was_short`: whether
+/// it stayed a pixel short of its monitor and on top so far; `front`: whether
+/// it is the window in front. Whether it stays short now: with
+/// [`borderless_follows`] that is asked again for the monitor it is on.
+fn sync_borderless_rect(hwnd: HWND, was_short: bool, front: bool) -> bool {
+    let follows = borderless_follows();
     // SAFETY: plain iconic query on our window's thread.
     if unsafe { IsIconic(hwnd) }.as_bool() {
-        return;
+        // Its place is looked at again once it is back ([`refit_due`]).
+        if follows {
+            of_borderless(hwnd, |w| w.refit = true);
+        }
+        return was_short;
     }
-    let Some(m) = physical_monitor_rect(hwnd) else {
-        return;
+    let Some(m) = monitor_to_fit(hwnd) else {
+        return was_short;
     };
+    let short = if follows { borderless_short(m) } else { was_short };
+    let desired = fitted_rect(m, short);
+    let in_place = window_rect_pixels(hwnd) == Some(desired);
+    // Before the window is moved, which sends it messages that look here.
+    if follows {
+        of_borderless(hwnd, |w| {
+            if w.refit || w.monitor != m {
+                w.settling = Some((std::time::Instant::now(), 0));
+            } else if !in_place && let Some((_, fits)) = &mut w.settling {
+                *fits = fits.saturating_add(1);
+            }
+            (w.monitor, w.topmost, w.refit) = (m, short, false);
+        });
+    }
     let pw = (m.right - m.left) as u32;
     let ph = (m.bottom - m.top) as u32;
     let packed = u64::from(pw) << 32 | u64::from(ph);
     BORDERLESS_MONITOR_SIZE.store(packed, Ordering::Relaxed);
     MONITOR_PIXELS_CACHE.store(packed, Ordering::Relaxed);
-    let desired_h = if short { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
-    let desired = RECT {
-        left: m.left,
-        top: m.top,
-        right: m.right,
-        bottom: m.top + desired_h,
-    };
-    let mut cur = RECT::default();
-    // SAFETY: plain rect query and SetWindowPos on our window thread under PER_MONITOR.
-    unsafe {
-        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-        let got = GetWindowRect(hwnd, &mut cur).is_ok();
-        if !got || cur != desired {
-            let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
-            let _ = SetWindowPos(
-                hwnd,
-                Some(z_after),
-                desired.left,
-                desired.top,
-                desired.right - desired.left,
-                desired.bottom - desired.top,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
-        }
-        if was != 0 {
-            SetThreadDpiAwarenessContext(was);
+    // Without `follows` as before: as if it were in front, and in its order already.
+    let (on_top, front) = if follows { (was_short && is_on_top(hwnd), front) } else { (short, true) };
+    match borderless_put(in_place, short, on_top, front) {
+        BorderlessPut::Nothing => {}
+        BorderlessPut::Order(z_after) => set_order_only(hwnd, z_after),
+        BorderlessPut::Whole(z_after, order) => {
+            // SAFETY: SetWindowPos on our window's thread, in the monitor query's physical pixels.
+            let _ = with_per_monitor_dpi(|| unsafe {
+                SetWindowPos(
+                    hwnd,
+                    z_after,
+                    desired.left,
+                    desired.top,
+                    desired.right - desired.left,
+                    desired.bottom - desired.top,
+                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED | order,
+                )
+            });
         }
     }
     if resolved_flip_cover_mode().is_on()
@@ -40722,6 +40810,217 @@ fn sync_borderless_rect(hwnd: HWND, short: bool) {
     {
         set_window_corner_preference(hwnd, true);
     }
+    short
+}
+
+/// `XIAOHU_BORDERLESS_FOLLOW` (alias `VICTORY_BORDERLESS_FOLLOW`, on unless
+/// `0`): a borderless window takes the size of the monitor it was moved to,
+/// also between two of the same scaling, which Windows sends no
+/// `WM_DPICHANGED` for; whether it stays a pixel short and on top is asked
+/// again for that monitor; and it is on top only while it is in front.
+fn borderless_follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_BORDERLESS_FOLLOW", "VICTORY_BORDERLESS_FOLLOW").unwrap_or(true)
+    })
+}
+
+/// `XIAOHU_BORDERLESS_FOLLOW_CORNER` (alias `VICTORY_BORDERLESS_FOLLOW_CORNER`,
+/// off: not seen on two monitors yet): see [`monitor_meant`].
+fn borderless_follows_corner() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::on_either("XIAOHU_BORDERLESS_FOLLOW_CORNER", "VICTORY_BORDERLESS_FOLLOW_CORNER")
+    })
+}
+
+/// Where a borderless window goes among the others when its place is set, and
+/// that this never takes the front: a window in front needs no activating, and
+/// one that is not has another program before it. `short`: it stays a pixel
+/// short of its monitor, and on top while it is in front, or the taskbar would
+/// show; `on_top`: it is on top now.
+fn borderless_order(short: bool, on_top: bool, front: bool) -> (Option<HWND>, SET_WINDOW_POS_FLAGS) {
+    match (short, on_top, front) {
+        (true, _, true) => (Some(HWND_TOPMOST), SWP_NOACTIVATE),
+        (_, true, _) => (Some(HWND_NOTOPMOST), SWP_NOACTIVATE),
+        // The player is in another window: that one stays above.
+        (_, false, false) => (None, SWP_NOZORDER | SWP_NOACTIVATE),
+        (false, false, true) => (Some(HWND_TOP), SWP_NOACTIVATE),
+    }
+}
+
+/// What to do about the order alone, the window's place being right: on top it
+/// is to be only while it stays short and is in front.
+fn borderless_order_only(short: bool, on_top: bool, front: bool) -> Option<HWND> {
+    match (short && front, on_top) {
+        (true, false) => Some(HWND_TOPMOST),
+        (false, true) => Some(HWND_NOTOPMOST),
+        _ => None,
+    }
+}
+
+/// What a fit of the borderless window does ([`borderless_put`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BorderlessPut {
+    Nothing,
+    /// Its order among the others only.
+    Order(HWND),
+    /// Its place, with this order.
+    Whole(Option<HWND>, SET_WINDOW_POS_FLAGS),
+}
+
+/// The order is looked at also where the window has its place already: Windows
+/// may have given it that by itself.
+fn borderless_put(in_place: bool, short: bool, on_top: bool, front: bool) -> BorderlessPut {
+    if !in_place {
+        let (z_after, order) = borderless_order(short, on_top, front);
+        return BorderlessPut::Whole(z_after, order);
+    }
+    borderless_order_only(short, on_top, front).map_or(BorderlessPut::Nothing, BorderlessPut::Order)
+}
+
+/// Sets the order of our window among the others, on its own thread, and nothing else of it.
+fn set_order_only(hwnd: HWND, z_after: HWND) {
+    let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    // SAFETY: a plain call on our window.
+    let _ = unsafe { SetWindowPos(hwnd, Some(z_after), 0, 0, 0, 0, keep) };
+}
+
+/// Whether Windows has `hwnd` among the windows that are always on top.
+fn is_on_top(hwnd: HWND) -> bool {
+    // SAFETY: a plain question.
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    (ex_style as u32 & WS_EX_TOPMOST.0) != 0
+}
+
+/// The place of a borderless window on the monitor `m`.
+fn fitted_rect(m: RECT, short: bool) -> RECT {
+    RECT { bottom: if short { (m.bottom - 1).max(m.top) } else { m.bottom }, ..m }
+}
+
+/// Where `hwnd` is, in physical pixels.
+fn window_rect_pixels(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: a plain question with room for its answer.
+    let read = with_per_monitor_dpi(|| unsafe { GetWindowRect(hwnd, &mut rect).is_ok() });
+    read.then_some(rect)
+}
+
+/// The monitor a borderless window is to be fitted to: `by_area`, the one most
+/// of it is on, as Windows says; or `by_corner`, the one its upper left corner
+/// is on, where the area says it is still on the one it was fitted to
+/// (`fitted`): a window as large as that one, moved to a smaller one on its left
+/// or above it, has most of its area on the old one.
+fn monitor_meant(by_area: RECT, by_corner: Option<RECT>, fitted: RECT) -> RECT {
+    by_corner.filter(|_| by_area == fitted).unwrap_or(by_area)
+}
+
+/// [`monitor_meant`] for `hwnd`; by its area alone without [`borderless_follows_corner`].
+fn monitor_to_fit(hwnd: HWND) -> Option<RECT> {
+    let by_area = physical_monitor_rect(hwnd)?;
+    if !(borderless_follows() && borderless_follows_corner()) {
+        return Some(by_area);
+    }
+    let Some(fitted) = of_borderless(hwnd, |w| w.monitor) else {
+        return Some(by_area);
+    };
+    Some(monitor_meant(by_area, window_rect_pixels(hwnd).and_then(monitor_of_corner), fitted))
+}
+
+/// The monitor the upper left corner of `rect` is on, or the nearest to it.
+fn monitor_of_corner(rect: RECT) -> Option<RECT> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let corner = POINT { x: rect.left, y: rect.top };
+    // SAFETY: plain questions with room for the answer.
+    let read = with_per_monitor_dpi(|| unsafe {
+        GetMonitorInfoW(MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+    });
+    read.then_some(info.rcMonitor)
+}
+
+fn in_front(hwnd: HWND) -> bool {
+    // SAFETY: a plain question.
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// `f` with what is kept of `hwnd`, if it is borderless. [`WINDOWED`] is held meanwhile.
+fn of_borderless<T>(hwnd: HWND, f: impl FnOnce(&mut Windowed) -> T) -> Option<T> {
+    let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize).map(f)
+}
+
+/// Whether `hwnd` is borderless, and then whether it stays a pixel short.
+fn borderless_topmost(hwnd: HWND) -> Option<bool> {
+    of_borderless(hwnd, |w| w.topmost)
+}
+
+/// A minimized window that is to be made borderless once it is back: how it
+/// was before is not known until then.
+static ENTER_LATER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What is seen of a borderless window that has just been moved ([`refit_wanted`]).
+#[derive(Clone, Copy, Debug)]
+struct BorderlessMoved {
+    minimized: bool,
+    /// A fit is owed: it was minimized when one was due, or its scaling changed.
+    asked: bool,
+    /// It is on another monitor (or the same in another mode) than it was fitted to.
+    monitor_changed: bool,
+    /// It is not where it was put.
+    displaced: bool,
+    /// Its monitor or scaling changed just now ([`settles`]).
+    settling: bool,
+}
+
+/// Whether it is to be fitted again. Not for its place alone, except while it
+/// settles: another program may have put it there, and is not to be fought.
+fn refit_wanted(moved: BorderlessMoved) -> bool {
+    !moved.minimized && (moved.asked || moved.monitor_changed || (moved.displaced && moved.settling))
+}
+
+/// Whether a window whose monitor or scaling changed `age` ago, and which was
+/// put back in its place `fits` times since, may still be moved by that change:
+/// whoever moved it may set the size for the new scaling after we fitted it.
+/// Few times, so that nothing that insists on another size makes this endless.
+fn settles(age: std::time::Duration, fits: u8) -> bool {
+    age < std::time::Duration::from_secs(2) && fits < 3
+}
+
+/// Whether the borderless window `hwnd`, which has just been moved, is to be
+/// fitted to its monitor again.
+fn refit_due(hwnd: HWND) -> bool {
+    let kept = of_borderless(hwnd, |w| (w.refit, w.monitor, w.topmost, w.settling));
+    let Some((asked, fitted, short, settling)) = kept else {
+        return false;
+    };
+    // SAFETY: plain iconic query on our window's thread.
+    let minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    let place = fitted_rect(fitted, short);
+    refit_wanted(BorderlessMoved {
+        minimized,
+        asked,
+        monitor_changed: !minimized && monitor_to_fit(hwnd).is_some_and(|now| now != fitted),
+        displaced: !minimized && window_rect_pixels(hwnd).is_some_and(|now| now != place),
+        settling: settling.is_some_and(|(since, fits)| settles(since.elapsed(), fits)),
+    })
+}
+
+/// For the procedure of a window the picture may be shown in, before
+/// [`alt_enter`]: true if `message` is ours to fit the borderless window to its
+/// monitor again, which is then done and goes no further. Posted by
+/// [`alt_enter`], as a window is not to be moved in the message that says it was.
+pub fn refit_window(hwnd: *mut std::ffi::c_void, message: u32) -> bool {
+    if message != WM_APP_REFIT || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(was_short) = borderless_topmost(HWND(hwnd)) else {
+        return false;
+    };
+    let short = sync_borderless_rect(HWND(hwnd), was_short, in_front(HWND(hwnd)));
+    tracing::info!(short, "window: the borderless window fits the monitor it is on now (XIAOHU_BORDERLESS_FOLLOW)");
+    true
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
@@ -40730,18 +41029,39 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         MONITOR_CHANGED.store(true, Ordering::Relaxed);
         crate::outputrate::display_changed();
     }
+    if is_shown && message == WM_WINDOWPOSCHANGED && borderless_follows() {
+        let window = HWND(hwnd);
+        // SAFETY: plain iconic query on our window's thread.
+        let enter = ENTER_LATER.load(Ordering::Relaxed) == hwnd as usize && !unsafe { IsIconic(window) }.as_bool();
+        if enter {
+            ENTER_LATER.store(0, Ordering::Relaxed);
+        }
+        if enter || refit_due(window) {
+            let message = if enter { WM_APP_BORDERLESS } else { WM_APP_REFIT };
+            // SAFETY: a plain post to the shown window, whose thread this is.
+            let _ = unsafe { PostMessageW(Some(window), message, WPARAM(0), LPARAM(0)) };
+        }
+    }
+    // A refusal says something of the display as it was then.
+    if is_shown && (message == WM_DISPLAYCHANGE || (message == WM_ACTIVATE && (wparam & 0xFFFF) != WA_INACTIVE as usize)) {
+        crate::dxgi::forget_tearing_refusal();
+    }
     if is_shown && message == WM_APP_BORDERLESS {
         let needs_enter = WINDOWED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .is_none_or(|w| w.hwnd != hwnd as usize);
-        if needs_enter {
+        // SAFETY: plain iconic query on our window's thread.
+        if needs_enter && borderless_follows() && unsafe { IsIconic(HWND(hwnd)) }.as_bool() {
+            ENTER_LATER.store(hwnd as usize, Ordering::Relaxed);
+        } else if needs_enter {
             switch_borderless(HWND(hwnd));
         }
         return true;
     }
     if is_shown && message == WM_APP_WINDOWED {
+        ENTER_LATER.store(0, Ordering::Relaxed);
         if WINDOWED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -40758,42 +41078,32 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     }
     if is_shown && (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED) {
         invalidate_monitor_pixels();
-        let saved = WINDOWED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|w| w.hwnd == hwnd as usize)
-            .map(|w| w.topmost);
-        if let Some(short) = saved {
-            sync_borderless_rect(HWND(hwnd), short);
+        if message == WM_DPICHANGED && borderless_follows() {
+            // Not in the middle of the move: the size for the new scaling may come after this message.
+            if of_borderless(HWND(hwnd), |w| w.refit = true).is_some() {
+                // SAFETY: a plain post to the shown window, whose thread this is.
+                let _ = unsafe { PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT, WPARAM(0), LPARAM(0)) };
+            }
+        } else if let Some(short) = borderless_topmost(HWND(hwnd)) {
+            sync_borderless_rect(HWND(hwnd), short, in_front(HWND(hwnd)));
         }
         return false;
     }
     if is_shown && message == WM_ACTIVATE {
-        let saved = WINDOWED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .filter(|w| w.hwnd == hwnd as usize)
-            .map(|w| w.topmost);
-        if let Some(topmost) = saved {
+        if let Some(mut topmost) = borderless_topmost(HWND(hwnd)) {
             let active = (wparam & 0xFFFF) != WA_INACTIVE as usize && (wparam >> 16) == 0;
+            // The display may have changed while it was minimized or behind.
+            if active && (!topmost || borderless_follows()) {
+                topmost = sync_borderless_rect(HWND(hwnd), topmost, true);
+            }
             if topmost {
-                let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
-                // SAFETY: the shown window on its own thread; Z-order update only.
-                unsafe {
-                    let _ = SetWindowPos(
-                        HWND(hwnd),
-                        Some(z_after),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                    );
+                set_order_only(HWND(hwnd), if active { HWND_TOPMOST } else { HWND_NOTOPMOST });
+                // The front may have gone on during the calls above, whose message came before this order.
+                if active && borderless_follows() && !in_front(HWND(hwnd)) {
+                    of_borderless(HWND(hwnd), |w| w.refit = true);
+                    // SAFETY: a plain post to the shown window, whose thread this is.
+                    let _ = unsafe { PostMessageW(Some(HWND(hwnd)), WM_APP_REFIT, WPARAM(0), LPARAM(0)) };
                 }
-            } else if active {
-                sync_borderless_rect(HWND(hwnd), false);
             }
         }
         return false;
@@ -40945,7 +41255,15 @@ struct Windowed {
     style: isize,
     ex_style: isize,
     placement: WINDOWPLACEMENT,
+    /// It stays a pixel short of its monitor, and on top while it is in front.
     topmost: bool,
+    /// The monitor it was last fitted to.
+    monitor: RECT,
+    /// It is to be fitted again: it was minimized when that was due, or its scaling changed.
+    refit: bool,
+    /// When its monitor or scaling last changed, and how often it was put back
+    /// in its place since ([`settles`]).
+    settling: Option<(std::time::Instant, u8)>,
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -40992,6 +41310,44 @@ fn borderless_style(style: isize, wine: bool) -> isize {
     }
 }
 
+/// `style` without the mark of a maximized window: left on, Windows fits such
+/// a window to the desktop beside the taskbar whenever that changes. The saved
+/// style and placement keep it for the way back.
+fn not_maximized(style: isize) -> isize {
+    style & !(WS_MAXIMIZE.0 as isize)
+}
+
+/// Whether a borderless window on the monitor `m` stays a pixel short of it
+/// ([`Borderless::stays_short`]).
+fn borderless_short(m: RECT) -> bool {
+    // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+    // dimensions (or opted in via XIAOHU_NO_TEARING=1 / XIAOHU_BORDERLESS_COMPOSED=1),
+    // keeping full monitor height for normal native-resolution / G-SYNC setups
+    // (avoids Windows 11 taskbar auto-hide regressions). Opt out with XIAOHU_BORDERLESS_EXACT=1.
+    // Never under Wine, where the trim stops the window counting as full-screen
+    // ([`Borderless::stays_short`]); the three switches are then ignored.
+    // The same switch words as the swap chain's `XIAOHU_NO_TEARING`.
+    let packed = OUTPUT_SIZE.load(Ordering::Relaxed);
+    let buffers = ((packed >> 32) as u32, packed as u32);
+    // Buffers made as large as a monitor (cover) follow the window to the next one only with the
+    // next picture: until then the picture's own size says whether it will fit.
+    let size = picture_size().filter(|_| borderless_follows()).map_or(buffers, |[w, h]| (w, h));
+    // With `scale` a larger chain is made again at the monitor's size once the window is
+    // borderless: nothing to keep the pixel off for. Not with cover, which leaves a larger one as it is.
+    let scaled = borderless_scale_asked() && !resolved_flip_cover_mode().is_on();
+    let composed = (is_oversized(size, pixel_size(m)) && !scaled)
+        || (borderless_match_mode() == BorderlessMatchMode::Composed
+            && UNDERSIZED_SWAPCHAIN.load(Ordering::Relaxed))
+        || xiaohu_core::switch::on_either("XIAOHU_NO_TEARING", "VICTORY_NO_TEARING")
+        || xiaohu_core::switch::on_either("XIAOHU_BORDERLESS_COMPOSED", "VICTORY_BORDERLESS_COMPOSED");
+    Borderless {
+        exact: xiaohu_core::switch::on_either("XIAOHU_BORDERLESS_EXACT", "VICTORY_BORDERLESS_EXACT"),
+        composed,
+        wine: on_wine(),
+    }
+    .stays_short()
+}
+
 /// Restored windowed style under Wine: takes the saved style but preserves the
 /// window's live `WS_VISIBLE` state so exiting borderless never hides a visible
 /// window. (Not used on Windows, where the saved style goes back unchanged.)
@@ -41017,13 +41373,20 @@ fn switch_borderless(hwnd: HWND) {
             };
             SetWindowLongPtrW(hwnd, GWL_STYLE, style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
+            // The player is in another program by now: the way back does not take the front either.
+            let behind = borderless_follows() && !in_front(hwnd);
+            let mut placement = was.placement;
+            if behind && placement.showCmd == SW_SHOWNORMAL.0 as u32 {
+                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            }
+            let _ = SetWindowPlacement(hwnd, &placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
             let (after, flags) = if was.topmost {
                 (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             } else {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
+            let flags = if behind { flags | SWP_NOACTIVATE } else { flags };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
             BORDERLESS_MONITOR_SIZE.store(0, Ordering::Relaxed);
             BORDERLESS_STATE.store(false, Ordering::Relaxed);
@@ -41058,36 +41421,10 @@ fn switch_borderless(hwnd: HWND) {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
+        let bare = borderless_style(style, on_wine());
+        SetWindowLongPtrW(hwnd, GWL_STYLE, if borderless_follows() { not_maximized(bare) } else { bare });
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
-        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
-        // dimensions (or opted in via XIAOHU_NO_TEARING=1 / XIAOHU_BORDERLESS_COMPOSED=1),
-        // keeping full monitor height for normal native-resolution / G-SYNC setups
-        // (avoids Windows 11 taskbar auto-hide regressions). Opt out with XIAOHU_BORDERLESS_EXACT=1.
-        // Never under Wine, where the trim stops the window counting as full-screen
-        // ([`Borderless::stays_short`]); the three switches are then ignored.
-        // The same switch words as the swap chain's `XIAOHU_NO_TEARING`.
-        let size = OUTPUT_SIZE.load(Ordering::Relaxed);
-        // With `scale` a larger chain is made again at the monitor's size once the window is
-        // borderless: nothing to keep the pixel off for. Not with cover, which leaves a larger one as it is.
-        let scaled = borderless_scale_asked() && !resolved_flip_cover_mode().is_on();
-        let composed = (is_oversized(((size >> 32) as u32, size as u32), pixel_size(m)) && !scaled)
-            || (borderless_match_mode() == BorderlessMatchMode::Composed
-                && UNDERSIZED_SWAPCHAIN.load(Ordering::Relaxed))
-            || xiaohu_core::switch::on_either("XIAOHU_NO_TEARING", "VICTORY_NO_TEARING")
-            || xiaohu_core::switch::on_either(
-                "XIAOHU_BORDERLESS_COMPOSED",
-                "VICTORY_BORDERLESS_COMPOSED",
-            );
-        let short = Borderless {
-            exact: xiaohu_core::switch::on_either(
-                "XIAOHU_BORDERLESS_EXACT",
-                "VICTORY_BORDERLESS_EXACT",
-            ),
-            composed,
-            wine: on_wine(),
-        }
-        .stays_short();
+        let short = borderless_short(m);
         let borderless_h = if short {
             (m.bottom - m.top).saturating_sub(1)
         } else {
@@ -41097,23 +41434,22 @@ fn switch_borderless(hwnd: HWND) {
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         // Otherwise keep the window non-topmost so Alt+Tab places other programs cleanly above it.
-        let z_after = if short {
-            HWND_TOPMOST
-        } else if (ex_style as u32 & WS_EX_TOPMOST.0) != 0 {
-            HWND_NOTOPMOST
-        } else {
-            HWND_TOP
-        };
+        // Not in front (the player went elsewhere while the game loaded): on top once it is.
+        // Nor does the call bring it there: whether the game takes the front is not the window mode's to say.
+        let follows = borderless_follows();
+        let front = in_front(hwnd) || !follows;
+        let (z_after, order) = borderless_order(short, (ex_style as u32 & WS_EX_TOPMOST.0) != 0, front);
+        let order = if follows { order } else { order & !SWP_NOACTIVATE };
         // The position and size use the same physical coordinates as the monitor query.
         let _ = with_per_monitor_dpi(|| {
             SetWindowPos(
                 hwnd,
-                Some(z_after),
+                z_after,
                 m.left,
                 m.top,
                 m.right - m.left,
                 borderless_h,
-                SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED | order,
             )
         });
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
@@ -41122,8 +41458,15 @@ fn switch_borderless(hwnd: HWND) {
             ex_style,
             placement,
             topmost: short,
+            monitor: m,
+            refit: false,
+            settling: None,
         });
         BORDERLESS_STATE.store(true, Ordering::Relaxed);
+        // The front may have changed hands during the call above, unseen by `alt_enter`: nothing was kept yet.
+        if follows && let Some(z_after) = borderless_order_only(short, is_on_top(hwnd), in_front(hwnd)) {
+            set_order_only(hwnd, z_after);
+        }
         tracing::debug!(
             left = m.left,
             top = m.top,
@@ -41138,7 +41481,7 @@ fn switch_borderless(hwnd: HWND) {
 mod alt_enter_tests {
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{RECT, WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -41152,7 +41495,16 @@ mod alt_enter_tests {
     }
 
     fn a_window_before() -> Windowed {
-        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
+        Windowed {
+            hwnd: 1,
+            style: 0,
+            ex_style: 0,
+            placement: WINDOWPLACEMENT::default(),
+            topmost: false,
+            monitor: RECT::default(),
+            refit: false,
+            settling: None,
+        }
     }
 
     /// Alt+Enter goes from the filled screen to a window and back to where it came from.
@@ -45003,7 +45355,7 @@ mod fault_address_tests {
     }
 
     #[test]
-    fn fence_wake_direct_signal_pending_sees_in_hand_signals_and_writes() {
+    fn fence_wake_direct_signal_pending_sees_in_hand_signals_and_queued_writes() {
         let mut line = Line {
             line: Vec::new(),
             written: Vec::new(),
@@ -45025,15 +45377,87 @@ mod fault_address_tests {
         assert!(!line_has_pending_signal(&line, 0x1000, 0x1018, 11));
         assert!(!line_has_pending_signal(&line, 0x2000, 0x2018, 10));
 
-        // Queued and in-hand 64-bit bottom-of-pipe writes into fence value memory.
+        // Queued 64-bit bottom-of-pipe writes into fence value memory; one in
+        // hand may be done already and wakes nobody then.
         line.in_hand_signals.clear();
         line.in_hand.push((0x3018, crate::queue::Written::Value(25), 8));
         line.line
             .push(Late::Write(0x4018, crate::queue::Written::Value(30), 8, 5));
-        assert!(line_has_pending_signal(&line, 0x3000, 0x3018, 25));
-        assert!(!line_has_pending_signal(&line, 0x3000, 0x3018, 26));
+        assert!(!line_has_pending_signal(&line, 0x3000, 0x3018, 25));
         assert!(line_has_pending_signal(&line, 0x4000, 0x4018, 30));
         assert!(!line_has_pending_signal(&line, 0x4000, 0x4018, 31));
+    }
+
+    #[test]
+    fn a_signal_the_relay_holds_is_pending_behind_a_newer_flight() {
+        let mut line = Line {
+            line: vec![Late::Run(Box::new(Flight {
+                number: 2,
+                queue: 0,
+                fence: 2,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers: Vec::new(),
+                sent_at: crate::cardzones::Sending::default(),
+            }))],
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: true,
+            poke: false,
+            landed: Vec::new(),
+            lander_busy: false,
+            lander_waiters: 0,
+            in_hand: Vec::new(),
+            in_hand_signals: vec![(0x1000, 10)],
+        };
+        assert!(line_signal_pending(&line, 0x1000, 10, true));
+        assert!(line_signal_pending(&line, 0x1000, 9, true));
+        assert!(!line_signal_pending(&line, 0x1000, 11, true), "a later value is not on its way");
+        assert!(!line_signal_pending(&line, 0x2000, 10, true), "another fence");
+        assert!(!line_signal_pending(&line, 0x1000, 10, false), "switched off: as before");
+
+        // About to be published: no wait may count on it any more.
+        line.signal_leaves_hand(0x1000, 10);
+        assert!(!line_signal_pending(&line, 0x1000, 10, true));
+        assert!(!line_signal_pending(&line, 0x1000, 1, true));
+
+        // One still in the line counts either way.
+        line.line.push(Late::Signal(crate::fence::SignalFence::unowned(0x1000), 12));
+        assert!(line_signal_pending(&line, 0x1000, 12, false));
+        assert!(line_signal_pending(&line, 0x1000, 12, true));
+    }
+
+    #[test]
+    fn one_signal_at_a_time_leaves_the_relays_hand() {
+        let mut line = Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: true,
+            poke: false,
+            landed: Vec::new(),
+            lander_busy: false,
+            lander_waiters: 0,
+            in_hand: Vec::new(),
+            in_hand_signals: vec![(0x1000, 10), (0x2000, 10), (0x1000, 10), (0x1000, 11)],
+        };
+        line.signal_leaves_hand(0x1000, 10);
+        assert_eq!(line.in_hand_signals, [(0x2000, 10), (0x1000, 10), (0x1000, 11)], "one of two alike");
+        line.signal_leaves_hand(0x2000, 10);
+        assert!(!line_signal_pending(&line, 0x2000, 10, true));
+        line.signal_leaves_hand(0x1000, 10);
+        assert!(line_signal_pending(&line, 0x1000, 10, true), "the signal of 11 is still to come");
+        line.signal_leaves_hand(0x1000, 11);
+        assert!(line.in_hand_signals.is_empty());
+        line.signal_leaves_hand(0x1000, 11);
+        assert!(line.in_hand_signals.is_empty(), "none held: nothing to do");
     }
 
     #[test]
@@ -45067,7 +45491,7 @@ mod fault_address_tests {
                 let doomed = make_fence();
                 let value = 42 + world;
                 assert!(late_signal(doomed as usize, value), "queued while line is settling");
-                assert!(signal_pending(doomed as usize, value));
+                assert!(signal_pending(doomed as usize, value, false));
                 // Title releases its last reference while Late::Signal is still queued.
                 assert_eq!(release_com(doomed), 1, "Late::Signal holds the fence");
                 let drained: Vec<Late> = line().line.drain(..).collect();
@@ -45504,6 +45928,117 @@ mod fullscreen_tests {
         assert_eq!(native & (WS_POPUP.0 as isize), 0);
         assert_ne!(native & (WS_VISIBLE.0 as isize), 0);
         assert_eq!(borderless_style(native, false), native);
+    }
+
+    #[test]
+    fn a_borderless_window_is_put_on_top_only_while_it_is_in_front() {
+        const T: bool = true;
+        const F: bool = false;
+        let (top, topmost, not_topmost) = (Some(HWND_TOP), Some(HWND_TOPMOST), Some(HWND_NOTOPMOST));
+        // Short, on top now, in front: the order set with its place, and the order alone.
+        let rows = [
+            (F, F, F, None, None),
+            (F, F, T, top, None),
+            (F, T, F, not_topmost, not_topmost),
+            (F, T, T, not_topmost, not_topmost),
+            (T, F, F, None, None),
+            (T, F, T, topmost, topmost),
+            (T, T, F, not_topmost, not_topmost),
+            (T, T, T, topmost, None),
+        ];
+        for (short, on_top, front, with_place, alone) in rows {
+            let row = format!("short {short}, on top {on_top}, front {front}");
+            let still = if with_place.is_none() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
+            // Never the front: `SWP_NOACTIVATE` in every row.
+            let order = (with_place, SWP_NOACTIVATE | still);
+            assert_eq!(borderless_order(short, on_top, front), order, "{row}");
+            assert_eq!(borderless_order_only(short, on_top, front), alone, "{row}");
+            assert_eq!(borderless_put(false, short, on_top, front), BorderlessPut::Whole(order.0, order.1), "{row}");
+            let put = alone.map_or(BorderlessPut::Nothing, BorderlessPut::Order);
+            assert_eq!(borderless_put(true, short, on_top, front), put, "{row}");
+        }
+    }
+
+    /// Every row of: in front, on top, short, monitor changed, scaling changed. Whatever it was
+    /// before, the window ends on top if it is short and in front, and not otherwise; it is fitted
+    /// again after either change; and it is never raised over the program in front.
+    #[test]
+    fn a_moved_borderless_window_ends_in_the_right_order_from_every_state() {
+        for row in 0..32u32 {
+            let [front, on_top, short, monitor_changed, scaling_changed] =
+                [1, 2, 4, 8, 16].map(|bit| (row & bit) != 0);
+            let changed = monitor_changed || scaling_changed;
+            let refit = refit_wanted(BorderlessMoved {
+                minimized: false,
+                asked: scaling_changed,
+                monitor_changed,
+                displaced: changed,
+                settling: false,
+            });
+            assert_eq!(refit, changed, "row {row}");
+            let (z_after, flags) = match borderless_put(!changed, short, on_top, front) {
+                BorderlessPut::Nothing => (None, SWP_NOACTIVATE),
+                BorderlessPut::Order(z_after) => (Some(z_after), SWP_NOACTIVATE),
+                BorderlessPut::Whole(z_after, flags) => (z_after, flags),
+            };
+            let ends_on_top = match z_after {
+                Some(z) if z == HWND_TOPMOST => true,
+                Some(z) if z == HWND_NOTOPMOST => false,
+                _ => on_top,
+            };
+            assert_eq!(ends_on_top, short && front, "row {row}");
+            assert_eq!(flags & SWP_NOACTIVATE, SWP_NOACTIVATE, "row {row}");
+            assert!(front || (z_after != Some(HWND_TOP) && z_after != Some(HWND_TOPMOST)), "row {row}");
+        }
+    }
+
+    /// Every row of what is seen of a window that was moved.
+    #[test]
+    fn a_borderless_window_is_fitted_again_when_its_monitor_or_scaling_changed() {
+        for row in 0..32u32 {
+            let [asked, monitor_changed, displaced, settling, minimized] =
+                [1, 2, 4, 8, 16].map(|bit| (row & bit) != 0);
+            // Not: nothing seen; only displaced (4), or only settling (8); and never while minimized.
+            let not = matches!(row, 0 | 4 | 8) || minimized;
+            let moved = BorderlessMoved { minimized, asked, monitor_changed, displaced, settling };
+            assert_eq!(refit_wanted(moved), !not, "{moved:?}");
+        }
+        // Put back at most three times, and only shortly after the change.
+        for (age, fits, more) in [(0, 0, true), (1_999, 2, true), (0, 3, false), (2_000, 0, false)] {
+            assert_eq!(settles(std::time::Duration::from_millis(age), fits), more, "{age} ms, {fits} fits");
+        }
+    }
+
+    #[test]
+    fn a_short_window_is_one_pixel_less_high_than_its_monitor() {
+        let m = RECT { left: -1920, top: 100, right: 0, bottom: 1180 };
+        assert_eq!(fitted_rect(m, false), m);
+        assert_eq!(fitted_rect(m, true), RECT { bottom: 1179, ..m });
+    }
+
+    /// A 4K window moved to a 1080p monitor on its left is still mostly on the old one.
+    #[test]
+    fn the_corner_names_the_monitor_only_where_the_area_says_nothing_changed() {
+        let large = RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
+        let small = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        // By area, by its corner, fitted to: meant.
+        for (by_area, by_corner, fitted, meant) in [
+            (large, None, large, large),
+            (large, Some(large), large, large),
+            (large, Some(small), large, small),
+            (small, Some(large), large, small),
+            (small, Some(small), large, small),
+            (small, None, large, small),
+        ] {
+            assert_eq!(monitor_meant(by_area, by_corner, fitted), meant);
+        }
+    }
+
+    #[test]
+    fn a_maximized_window_loses_the_mark_and_nothing_else() {
+        let plain = (WS_VISIBLE | WS_POPUP).0 as isize;
+        assert_eq!(not_maximized(plain | WS_MAXIMIZE.0 as isize), plain);
+        assert_eq!(not_maximized(plain), plain);
     }
 
     #[test]

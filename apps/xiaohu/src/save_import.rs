@@ -10,7 +10,6 @@
 //! saves into `<data_dir>/<title_id>/save-backups/saves-backup-<timestamp>.zip`
 //! before atomically swapping the imported saves into place.
 
-use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -23,6 +22,8 @@ pub const DEFAULT_TITLE_ID: &str = save_share::DEFAULT_TITLE_ID;
 const SAVES: &str = "saves";
 const BACKUPS: &str = "save-backups";
 const SETTINGS_PREFIX: &str = "SettingsProfileSettings";
+/// The folder in which an early version kept the saves of players whose manifest names no title ID.
+const ZERO_TITLE_ID: &str = "00000000";
 
 /// Canonical 16-hex XUID directory name for Xiaohu's local user (`xuser::XUID`).
 fn target_user() -> String {
@@ -45,12 +46,18 @@ pub enum ImportError {
     OtherTitle(String),
     /// Multiple foreign player XUID folders exist and none matches Xiaohu's XUID.
     ManyPlayers,
+    /// The archive holds the same save in several folders.
+    ManySets,
     /// User selected a single save container instead of the parent folder holding all containers.
     OneContainer,
     /// Selected file is not a `.zip` archive.
     NotAZip,
     /// Source resolves inside the destination title directory (self-import).
     SelfImport,
+    /// A game runs on the destination, or another import does.
+    GameRunning,
+    /// The player's saves are still in `00000000`: the game would not show an import made here.
+    PlaysOnZeroId,
     /// Filesystem, archive, or atomic swap failure.
     Failed(String),
 }
@@ -70,6 +77,9 @@ impl ImportError {
             ImportError::ManyPlayers => {
                 "Refused: multiple player XUID folders were found. Select the specific player XUID folder inside saves/.".to_owned()
             }
+            ImportError::ManySets => {
+                "Refused: the same save is in several folders of that archive (old backups?). Select the one folder, or a .zip of it, that holds the saves you want.".to_owned()
+            }
             ImportError::OneContainer => {
                 "Refused: that is a single save container. Select its parent folder so all save containers are imported together.".to_owned()
             }
@@ -79,9 +89,28 @@ impl ImportError {
             ImportError::SelfImport => {
                 "Refused: source and destination refer to the same Xiaohu save directory.".to_owned()
             }
+            ImportError::GameRunning => {
+                "Refused: the game is running and may save at any moment (or another import is not through yet). Close the game, then import again.".to_owned()
+            }
+            ImportError::PlaysOnZeroId => xiaohu_core::i18n::text("saves.import_on_zero_id").to_owned(),
+            ImportError::Failed(why) if why.contains(save_share::RECOVERY_AT) => {
+                format!("Save import failed: {why}. The saves from before the import are in that folder.")
+            }
             ImportError::Failed(why) => {
                 format!("Save import failed: {why}. Your existing saves were left untouched.")
             }
+        }
+    }
+}
+
+impl From<save_share::NothingToImport> for ImportError {
+    fn from(why: save_share::NothingToImport) -> Self {
+        use save_share::NothingToImport as Why;
+        match why {
+            Why::NoSave => ImportError::NoSave,
+            Why::OtherTitle(other) => ImportError::OtherTitle(other),
+            Why::ManyPlayers => ImportError::ManyPlayers,
+            Why::ManySets => ImportError::ManySets,
         }
     }
 }
@@ -114,6 +143,11 @@ pub struct ImportReport {
     pub backup: Option<PathBuf>,
     /// Destination `saves` directory where the imported saves were placed.
     pub destination: PathBuf,
+    /// What became of the player's own saves; empty when there is nothing to say.
+    pub own_saves: String,
+    /// Where an import is now that was staged in the F1 menu and still waited:
+    /// this one came after it, and the next start does not apply it any more.
+    pub set_aside: Option<PathBuf>,
 }
 
 fn is_hex(text: &str, len: usize) -> bool {
@@ -141,7 +175,9 @@ fn is_scid(name: &str) -> bool {
 }
 
 fn is_other_scid(name: &str, title_id: &str) -> bool {
-    is_scid(name) && !name.eq_ignore_ascii_case(&target_scid(title_id))
+    is_scid(name)
+        && !name.eq_ignore_ascii_case(&target_scid(title_id))
+        && !save_share::is_zero_scid(name)
 }
 
 fn is_container_name(name: &str) -> bool {
@@ -185,6 +221,30 @@ fn discover_containers(dir: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Every container folder in `dir` but the settings, also one with no save in it:
+/// the set is then not all there was, and the player's own save of that name stays.
+/// Fails for one that is a link or has one in it: its content would be missing.
+fn containers_to_import(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if !is_container_name(&name) || name.starts_with(SETTINGS_PREFIX) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(save_share::link_refused(&entry.path()));
+        }
+        if kind.is_dir() {
+            save_share::refuse_links(&entry.path())?;
+            found.push((name, entry.path()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Finds our title's SCID container folder inside a `<XUID>` directory.
 fn find_in_user_dir(dir: &Path, title_id: &str) -> Result<PathBuf, ImportError> {
     let scid = target_scid(title_id);
@@ -192,7 +252,8 @@ fn find_in_user_dir(dir: &Path, title_id: &str) -> Result<PathBuf, ImportError> 
         .into_iter()
         .filter(|(_, path)| !discover_containers(path).is_empty())
         .collect();
-    if let Some((_, path)) = titles.iter().find(|(name, _)| name.eq_ignore_ascii_case(&scid)) {
+    let ours = titles.iter().find(|(name, _)| name.eq_ignore_ascii_case(&scid));
+    if let Some((_, path)) = ours.or_else(|| titles.iter().find(|(name, _)| save_share::is_zero_scid(name))) {
         return Ok(path.clone());
     }
     Err(titles
@@ -264,35 +325,35 @@ pub fn find_source(picked: &Path, title_id: &str) -> Result<Source, ImportError>
         return find_in_saves_dir(picked, &title_id).map(Source::Containers);
     }
 
-    // Check `<picked>/saves`, `<picked>/<title_id>/saves`, and `<picked>/data/<title_id>/saves`.
     if let Some(saves) = find_child_dir_ci(picked, SAVES) {
         return find_in_saves_dir(&saves, &title_id).map(Source::Containers);
     }
-    if let Some(title_sub) = find_child_dir_ci(picked, &title_id)
-        && let Some(saves) = find_child_dir_ci(&title_sub, SAVES)
-    {
-        return find_in_saves_dir(&saves, &title_id).map(Source::Containers);
+    // `<picked>/<title_id>/saves`, `<picked>/data/<title_id>/saves`, and only without a save
+    // in them those of `00000000`: an early version kept the saves of this title there.
+    let data_sub = find_child_dir_ci(picked, "data");
+    let roots: Vec<PathBuf> = std::iter::once(picked.to_path_buf()).chain(data_sub).collect();
+    let mut has_our_folder = false;
+    for id in [title_id.as_str(), ZERO_TITLE_ID] {
+        for root in &roots {
+            let Some(saves) = find_child_dir_ci(root, id).and_then(|dir| find_child_dir_ci(&dir, SAVES)) else {
+                continue;
+            };
+            has_our_folder = true;
+            match find_in_saves_dir(&saves, &title_id) {
+                Err(ImportError::NoSave) => {}
+                found => return found.map(Source::Containers),
+            }
+        }
     }
-    if let Some(data_sub) = find_child_dir_ci(picked, "data")
-        && let Some(title_sub) = find_child_dir_ci(&data_sub, &title_id)
-        && let Some(saves) = find_child_dir_ci(&title_sub, SAVES)
-    {
-        return find_in_saves_dir(&saves, &title_id).map(Source::Containers);
+    if has_our_folder {
+        return Err(ImportError::NoSave);
     }
 
     // Report a clear wrong-title error if another 8-hex title folder has saves here.
-    let mut search_roots = vec![picked.to_path_buf()];
-    if let Some(data_sub) = find_child_dir_ci(picked, "data") {
-        search_roots.push(data_sub);
-    }
-    let other_title = search_roots
+    let other_title = roots
         .iter()
         .flat_map(|base| list_dirs(base))
-        .find(|(child_name, path)| {
-            is_hex(child_name, 8)
-                && !child_name.eq_ignore_ascii_case(&title_id)
-                && find_child_dir_ci(path, SAVES).is_some()
-        })
+        .find(|(child_name, path)| is_hex(child_name, 8) && find_child_dir_ci(path, SAVES).is_some())
         .map(|(child_name, _)| child_name);
 
     Err(other_title.map_or(ImportError::NoSave, ImportError::OtherTitle))
@@ -365,23 +426,20 @@ impl Drop for ScratchDir {
     }
 }
 
-/// Extracts the 16-hex XUID segment (if any) immediately preceding `scid` in a raw zip entry path.
-fn raw_entry_xuid(raw_name: &str, scid: &str) -> Option<String> {
-    let parts: Vec<&str> = raw_name
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    parts.windows(2).find_map(|w| {
-        (is_hex(w[0], 16) && w[1].eq_ignore_ascii_case(scid)).then(|| w[0].to_ascii_uppercase())
-    })
-}
-
-/// Extracts a foreign SCID (if any) from a raw zip entry path.
-fn raw_entry_other_scid(raw_name: &str, title_id: &str) -> Option<String> {
-    raw_name
-        .split(['/', '\\'])
-        .find(|&p| is_other_scid(p, title_id))
-        .map(str::to_owned)
+/// [`import_save`] for a player, whose game is in `title_dir` if that is known.
+/// Refused while the game would not show the saves imported here.
+pub fn import_for_player(
+    data_dir: &Path,
+    title_dir: Option<&Path>,
+    title_id: &str,
+    source: &Path,
+) -> Result<ImportReport, ImportError> {
+    let id = normalize_title_id(title_id)?;
+    let id = u32::from_str_radix(&id, 16).map_err(|_| ImportError::InvalidTitleId(title_id.to_owned()))?;
+    if crate::run::import_would_go_unseen(data_dir, title_dir, id) {
+        return Err(ImportError::PlaysOnZeroId);
+    }
+    import_save(data_dir, title_id, source)
 }
 
 /// Imports saves from `source` (folder or `.zip`) into `<data_dir>/<title_id>/saves`.
@@ -396,6 +454,16 @@ pub fn import_save(
     let backups_dir = title_dir.join(BACKUPS);
     let user = target_user();
     let scid = target_scid(&title_id);
+    // Held until the import is in place: a game that starts now waits for it.
+    let _in_use = match save_share::import_beside_no_game(data_dir) {
+        Ok(Some(held)) => Some(held),
+        Ok(None) => return Err(ImportError::GameRunning),
+        // A drive that knows no locks; the launcher looks for the game itself.
+        Err(e) => {
+            tracing::warn!(error = %e, "import-save: cannot tell whether the game is running");
+            None
+        }
+    };
 
     match discovered {
         Source::Containers(from) => {
@@ -405,11 +473,8 @@ pub fn import_save(
             if is_within(&from, &title_dir.join(SAVES)) {
                 return Err(ImportError::SelfImport);
             }
-            let taken: Vec<(String, PathBuf)> = discover_containers(&from)
-                .into_iter()
-                .filter(|(name, _)| !name.starts_with(SETTINGS_PREFIX))
-                .collect();
-            if taken.is_empty() {
+            let taken = containers_to_import(&from)?;
+            if !taken.iter().any(|(_, path)| has_committed_version(path)) {
                 return Err(ImportError::NoSave);
             }
 
@@ -425,21 +490,19 @@ pub fn import_save(
                 total_bytes += b;
             }
 
-            let applied = save_share::apply_staged_dir(
-                &title_dir,
-                &staged,
-                Some(&backups_dir),
-                true,
-            )
-            .map_err(ImportError::Failed)?
-            .ok_or_else(|| ImportError::Failed("staged save directory was empty".to_owned()))?;
+            let (applied, set_aside) =
+                save_share::apply_instead_of_pending(&title_dir, &staged, &backups_dir)
+                    .map_err(ImportError::Failed)?
+                    .ok_or_else(|| ImportError::Failed("staged save directory was empty".to_owned()))?;
 
             Ok(ImportReport {
-                containers: Some(taken.len()),
+                containers: Some(taken.len().saturating_sub(applied.damaged.len())),
                 files: total_files,
                 bytes: total_bytes,
+                own_saves: applied.own_saves(),
                 backup: applied.backup,
                 destination: title_dir.join(SAVES),
+                set_aside,
             })
         }
         Source::Zip(zip_path) => {
@@ -447,62 +510,18 @@ pub fn import_save(
             let raw_entries = save_share::read_zip_bytes(&zip_bytes)
                 .map_err(|e| ImportError::Failed(format!("invalid zip archive: {e}")))?;
 
-            // Detect distinct XUIDs targeting our title inside the zip so multi-player
-            // archives never merge two players' saves together.
-            let mut xuids = BTreeSet::new();
-            let mut other_title: Option<String> = None;
-            for (name, _) in &raw_entries {
-                if let Some(xuid) = raw_entry_xuid(name, &scid) {
-                    xuids.insert(xuid);
-                }
-                if other_title.is_none() {
-                    other_title = raw_entry_other_scid(name, &title_id);
-                }
-            }
-            let only_our_xuid = if xuids.len() > 1 {
-                if xuids.contains(&user) {
-                    true
-                } else {
-                    return Err(ImportError::ManyPlayers);
-                }
-            } else {
-                false
-            };
-
-            let mut normalized: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-            for (raw_name, data) in raw_entries {
-                if only_our_xuid
-                    && let Some(xuid) = raw_entry_xuid(&raw_name, &scid)
-                    && xuid != user
-                {
-                    continue;
-                }
-                let Some(rel) = save_share::normalize_save_entry_for_title(&raw_name, &title_id)
-                else {
-                    continue;
-                };
-                // Skip incompatible foreign `storage/` files; import only `saves/`.
-                let is_saves = rel
-                    .components()
-                    .next()
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(SAVES));
-                if !is_saves {
-                    continue;
-                }
-                normalized.push((rel, data));
-            }
-
-            if normalized.is_empty() {
-                return Err(other_title.map_or(ImportError::NoSave, ImportError::OtherTitle));
-            }
+            // Never two players' saves together, never an older copy over a newer one.
+            let found = save_share::saves_to_import(raw_entries, &title_id)?;
 
             std::fs::create_dir_all(&title_dir)?;
             let scratch = ScratchDir::new_in(&title_dir)?;
             let staged = scratch.path().join("staged");
             let mut total_files = 0usize;
             let mut total_bytes = 0u64;
-            for (rel, data) in &normalized {
+            for rel in &found.damaged {
+                std::fs::create_dir_all(staged.join(rel))?;
+            }
+            for (rel, data) in &found.files {
                 let dst = staged.join(rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -512,21 +531,19 @@ pub fn import_save(
                 total_bytes += data.len() as u64;
             }
 
-            let applied = save_share::apply_staged_dir(
-                &title_dir,
-                &staged,
-                Some(&backups_dir),
-                true,
-            )
-            .map_err(ImportError::Failed)?
-            .ok_or_else(|| ImportError::Failed("staged zip save directory was empty".to_owned()))?;
+            let (applied, set_aside) =
+                save_share::apply_instead_of_pending(&title_dir, &staged, &backups_dir)
+                    .map_err(ImportError::Failed)?
+                    .ok_or_else(|| ImportError::Failed("staged zip save directory was empty".to_owned()))?;
 
             Ok(ImportReport {
                 containers: None,
                 files: total_files,
                 bytes: total_bytes,
+                own_saves: applied.own_saves(),
                 backup: applied.backup,
                 destination: title_dir.join(SAVES),
+                set_aside,
             })
         }
     }
@@ -534,11 +551,14 @@ pub fn import_save(
 
 /// CLI entry point for `victory.exe import-save <path> [--data-dir <dir>] [--title-id <id>]`.
 pub fn run(source: &Path, data_dir: Option<&Path>, title_id: &str) -> Result<()> {
-    let resolved_data = match data_dir {
-        Some(dir) => dir.to_path_buf(),
-        None => xiaohu_core::Config::load()?.data_dir,
+    let (resolved_data, game_dir) = match (data_dir, xiaohu_core::Config::load()) {
+        (Some(dir), cfg) => (dir.to_path_buf(), cfg.ok().and_then(|cfg| cfg.game_dir)),
+        (None, cfg) => {
+            let cfg = cfg?;
+            (cfg.data_dir, cfg.game_dir)
+        }
     };
-    match import_save(&resolved_data, title_id, source) {
+    match import_for_player(&resolved_data, game_dir.as_deref(), title_id, source) {
         Ok(report) => {
             let mb = report.bytes as f64 / 1_000_000.0;
             match report.containers {
@@ -556,6 +576,13 @@ pub fn run(source: &Path, data_dir: Option<&Path>, title_id: &str) -> Result<()>
             match report.backup {
                 Some(backup) => println!("Backup saved : {}", backup.display()),
                 None => println!("Backup saved : none (no prior saves existed)"),
+            }
+            if !report.own_saves.is_empty() {
+                println!("Saves        : {}", report.own_saves);
+            }
+            if let Some(place) = &report.set_aside {
+                let said = xiaohu_core::i18n::format("saves.import_overtaken", &[&place.display()]);
+                println!("F1 import    : {said}");
             }
             println!("Game settings: existing SettingsProfileSettings preserved.");
             Ok(())
@@ -605,15 +632,21 @@ mod tests {
         std::fs::read_to_string(path).unwrap_or_else(|e| format!("({e})"))
     }
 
+    /// The manifest of a container with one blob, as the title's saves have it.
+    fn manifest_of(folder: &str) -> Vec<u8> {
+        let name = folder.split_once('~').unwrap().0;
+        let mut manifest = Vec::new();
+        for text in [name, "", "data"] {
+            manifest.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            manifest.extend_from_slice(text.as_bytes());
+        }
+        manifest
+    }
+
     fn make_container(scid_dir: &Path, name: &str, version: u32, payload: &str) {
-        write_file(
-            &scid_dir.join(name).join(format!("v{version}")).join("manifest"),
-            "manifest-data",
-        );
-        write_file(
-            &scid_dir.join(name).join(format!("v{version}")).join("0"),
-            payload,
-        );
+        let dir = scid_dir.join(name).join(format!("v{version}"));
+        write_file(&dir.join("0"), payload);
+        std::fs::write(dir.join("manifest"), manifest_of(name)).unwrap();
     }
 
     fn make_foreign_install(root: &Path, xuid: &str, payload: &str) -> PathBuf {
@@ -935,7 +968,7 @@ mod tests {
         let entries = vec![
             (
                 format!("saves/0009000000000DEF/{scid}/Player~333dc56ddffd8ea0/v7/manifest"),
-                b"m".to_vec(),
+                manifest_of("Player~333dc56ddffd8ea0"),
             ),
             (
                 format!("saves/0009000000000DEF/{scid}/Player~333dc56ddffd8ea0/v7/0"),
@@ -963,5 +996,428 @@ mod tests {
         );
         assert!(!title_dir.join("storage").exists());
         assert!(!title_dir.join(SAVES).join("0009000000000DEF").exists());
+    }
+
+    const PLAYER: &str = "Player~333dc56ddffd8ea0";
+    const SLOT_0: &str = "SARC0000~f3a9b4e1a0576c96";
+    const SLOT_15: &str = "SARC0015~f3ad35e1a05a7da0";
+
+    type Entries = Vec<(String, Vec<u8>)>;
+
+    /// A save's files as entries of an archive, below `folder`.
+    fn entries_of(folder: &str, container: &str, version: u32, payload: &str) -> Entries {
+        let dir = format!("{folder}{container}/v{version}");
+        vec![
+            (format!("{dir}/manifest"), manifest_of(container)),
+            (format!("{dir}/0"), payload.as_bytes().to_vec()),
+        ]
+    }
+
+    /// A player with one save; returns the data folder and that of the containers.
+    fn home_with_saves(home: &TempDir) -> (PathBuf, PathBuf) {
+        let data_dir = home.path().join("data");
+        let ours = data_dir
+            .join(DEFAULT_TITLE_ID)
+            .join(SAVES)
+            .join(target_user())
+            .join(target_scid(DEFAULT_TITLE_ID));
+        make_container(&ours, PLAYER, 12, "my player");
+        make_container(&ours, SLOT_0, 3, "my slot 0");
+        (data_dir, ours)
+    }
+
+    fn import_zip(
+        home: &TempDir,
+        data_dir: &Path,
+        entries: &[(String, Vec<u8>)],
+    ) -> Result<ImportReport, ImportError> {
+        let zip = home.path().join("import.zip");
+        save_share::write_zip_file(&zip, entries).unwrap();
+        import_save(data_dir, DEFAULT_TITLE_ID, &zip)
+    }
+
+    #[test]
+    fn a_zip_lands_in_the_same_place_whatever_folders_are_around_it() {
+        let user = target_user();
+        let scid = target_scid(DEFAULT_TITLE_ID);
+        for folder in [
+            String::new(),
+            "Saves/".to_owned(),
+            "Saves/My old game/".to_owned(),
+            format!("Saves/{scid}/"),
+            format!("Saves/{user}/{scid}/"),
+            format!("Saves/0009000000000DEF/{scid}/"),
+            format!("Saves/{user}/"),
+            format!("Saves/7952987A/saves/{user}/{scid}/"),
+            format!("Saves\\Xiaohu Save 2026-12-24 10-00-00\\saves\\{user}\\{scid}\\"),
+            format!("a/b/c/d/{scid}/"),
+        ] {
+            let home = TempDir::new("wrapped");
+            let (data_dir, ours) = home_with_saves(&home);
+            let mut entries = entries_of(&folder, PLAYER, 1, "their player");
+            entries.extend(entries_of(&folder, SLOT_15, 2, "their slot 15"));
+            entries.push((format!("{folder}readme.txt"), b"hello".to_vec()));
+            if let Err(e) = import_zip(&home, &data_dir, &entries) {
+                panic!("{folder}: {}", e.message());
+            }
+            assert_eq!(read_file(&ours.join(PLAYER).join("v1/0")), "their player", "{folder}");
+            assert_eq!(read_file(&ours.join(SLOT_15).join("v2/0")), "their slot 15", "{folder}");
+            assert!(!ours.join(SLOT_0).exists(), "{folder}: a whole set takes the place of all");
+        }
+    }
+
+    #[test]
+    fn a_zip_without_a_whole_save_changes_nothing() {
+        let half = |file: &str| vec![(format!("Saves/{SLOT_0}/{file}"), b"x".to_vec())];
+        let cases: Vec<Entries> = vec![
+            vec![("Saves/readme.txt".to_owned(), b"hello".to_vec())],
+            half("v4/0"),
+            half("v4.new/manifest"),
+            half("manifest"),
+            vec![(format!("Saves/{SLOT_0}/v4/manifest"), Vec::new())],
+            vec![("storage/settings/settings.xml".to_owned(), b"<a/>".to_vec())],
+            Vec::new(),
+        ];
+        for entries in cases {
+            let home = TempDir::new("no-save");
+            let (data_dir, ours) = home_with_saves(&home);
+            assert_eq!(
+                import_zip(&home, &data_dir, &entries),
+                Err(ImportError::NoSave),
+                "{entries:?}"
+            );
+            assert_eq!(read_file(&ours.join(PLAYER).join("v12/0")), "my player");
+            assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+            assert!(
+                !data_dir.join(DEFAULT_TITLE_ID).join(BACKUPS).exists(),
+                "refused before anything is staged"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zip_of_the_whole_data_folder_gives_the_saves_and_not_the_backups_in_it() {
+        let user = target_user();
+        let scid = target_scid(DEFAULT_TITLE_ID);
+        let live = format!("data/7952987A/saves/{user}/{scid}/");
+        let backup = |n: u32| {
+            format!("data/7952987A/save-backups/saves-2026122{n}-100000/saves/{user}/{scid}/")
+        };
+        let home = TempDir::new("whole-data");
+        let (data_dir, ours) = home_with_saves(&home);
+        let mut entries = entries_of(&backup(1), PLAYER, 20, "older player");
+        entries.extend(entries_of(&backup(2), PLAYER, 21, "old player"));
+        entries.extend(entries_of(&backup(2), SLOT_0, 9, "a save deleted since"));
+        assert_eq!(import_zip(&home, &data_dir, &entries), Err(ImportError::ManySets));
+        assert_eq!(read_file(&ours.join(PLAYER).join("v12/0")), "my player");
+
+        entries.extend(entries_of(&live, PLAYER, 5, "their player"));
+        entries.extend(entries_of(&live, SLOT_15, 5, "their slot 15"));
+        import_zip(&home, &data_dir, &entries).unwrap();
+        assert_eq!(read_file(&ours.join(PLAYER).join("v5/0")), "their player");
+        assert!(!ours.join(PLAYER).join("v21").exists() && !ours.join(SLOT_0).exists());
+    }
+
+    #[test]
+    fn a_zip_of_several_players_gives_ours_or_nothing() {
+        let scid = target_scid(DEFAULT_TITLE_ID);
+        let home = TempDir::new("players");
+        let (data_dir, ours) = home_with_saves(&home);
+        let of = |user: &str| format!("saves/{user}/{scid}/");
+        let mut entries = entries_of(&of("0009000000000ABC"), PLAYER, 1, "one");
+        entries.extend(entries_of(&of("0009000000000DEF"), PLAYER, 2, "two"));
+        assert_eq!(import_zip(&home, &data_dir, &entries), Err(ImportError::ManyPlayers));
+        assert_eq!(read_file(&ours.join(PLAYER).join("v12/0")), "my player");
+        entries.extend(entries_of(&of(&target_user()), PLAYER, 3, "ours"));
+        import_zip(&home, &data_dir, &entries).unwrap();
+        assert_eq!(read_file(&ours.join(PLAYER).join("v3/0")), "ours");
+        assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+    }
+
+    #[test]
+    fn a_zip_cut_short_changes_nothing() {
+        let home = TempDir::new("cut-zip");
+        let (data_dir, ours) = home_with_saves(&home);
+        let zip = home.path().join("import.zip");
+        let entries = entries_of("saves/", SLOT_0, 1, "their slot 0");
+        save_share::write_zip_file(&zip, &entries).unwrap();
+        let whole = std::fs::read(&zip).unwrap();
+        for part in [0, 3, whole.len() / 2, whole.len() - 1] {
+            std::fs::write(&zip, &whole[..part]).unwrap();
+            let got = import_save(&data_dir, DEFAULT_TITLE_ID, &zip);
+            assert!(matches!(got, Err(ImportError::Failed(_))), "{part} bytes: {got:?}");
+            assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+        }
+    }
+
+    #[test]
+    fn a_backup_from_the_time_on_id_0_is_ours() {
+        let user = target_user();
+        let zero = save_share::scid_for_title("00000000");
+        for from_folder in [false, true] {
+            let home = TempDir::new("zero-backup");
+            let (data_dir, ours) = home_with_saves(&home);
+            if from_folder {
+                let backup = data_dir.join(DEFAULT_TITLE_ID).join(BACKUPS).join("zero-id-recovery-1");
+                make_container(&backup.join(SAVES).join(&user).join(&zero), SLOT_15, 1, "my old slot 15");
+                import_save(&data_dir, DEFAULT_TITLE_ID, &backup).unwrap();
+            } else {
+                let entries = entries_of(&format!("saves/{user}/{zero}/"), SLOT_15, 1, "my old slot 15");
+                import_zip(&home, &data_dir, &entries).unwrap();
+            }
+            assert_eq!(read_file(&ours.join(SLOT_15).join("v1/0")), "my old slot 15");
+            assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+        }
+    }
+
+    #[test]
+    fn an_import_puts_the_one_that_waits_from_the_menu_aside() {
+        for from_folder in [false, true] {
+            let home = TempDir::new("overtakes");
+            let (data_dir, ours) = home_with_saves(&home);
+            let title_dir = data_dir.join(DEFAULT_TITLE_ID);
+            let pending = title_dir.join("import-pending");
+            let waiting = |root: &Path| {
+                root.join(SAVES).join(target_user()).join(target_scid(DEFAULT_TITLE_ID)).join(SLOT_0).join("v9/0")
+            };
+            make_container(waiting(&pending).ancestors().nth(3).unwrap(), SLOT_0, 9, "staged in the menu");
+            let shared = home.path().join("shared");
+            make_container(&shared, SLOT_15, 1, "their slot 15");
+            let import = || {
+                if from_folder {
+                    import_save(&data_dir, DEFAULT_TITLE_ID, &shared)
+                } else {
+                    import_zip(&home, &data_dir, &entries_of("", SLOT_15, 1, "their slot 15"))
+                }
+            };
+            // This one fails: that one waits as before.
+            write_file(&title_dir.join(BACKUPS), "a file in the way");
+            assert!(matches!(import(), Err(ImportError::Failed(_))));
+            assert_eq!(read_file(&waiting(&pending)), "staged in the menu");
+            assert!(!ours.join(SLOT_15).exists());
+
+            std::fs::remove_file(title_dir.join(BACKUPS)).unwrap();
+            let place = import().unwrap().set_aside.expect("put aside");
+            assert_eq!(read_file(&waiting(&place)), "staged in the menu");
+            assert!(!pending.exists());
+            // The next start finds nothing to put over it.
+            assert_eq!(save_share::import_at_start(&data_dir, DEFAULT_TITLE_ID), Ok(Default::default()));
+            assert_eq!(read_file(&ours.join(SLOT_15).join("v1/0")), "their slot 15");
+            assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+            assert_eq!(import().unwrap().set_aside, None);
+        }
+    }
+
+    #[test]
+    fn an_old_install_with_its_saves_under_id_0_is_found_from_every_folder() {
+        let root = TempDir::new("zero-install");
+        let data = root.path().join("data");
+        let zero = data.join(ZERO_TITLE_ID).join(SAVES).join(target_user()).join(target_scid(ZERO_TITLE_ID));
+        make_container(&zero, PLAYER, 4, "their player");
+        // A later start has made the folder of the title's own ID.
+        for ours_too in [false, true] {
+            if ours_too {
+                std::fs::create_dir_all(data.join(DEFAULT_TITLE_ID).join(SAVES).join(target_user())).unwrap();
+            }
+            for picked in [root.path().to_path_buf(), data.clone(), data.join(ZERO_TITLE_ID)] {
+                assert_eq!(
+                    find_source(&picked, DEFAULT_TITLE_ID),
+                    Ok(Source::Containers(zero.clone())),
+                    "{}",
+                    picked.display()
+                );
+            }
+        }
+        // With saves under the title's own ID, those count.
+        let ours = data.join(DEFAULT_TITLE_ID).join(SAVES).join(target_user()).join(target_scid(DEFAULT_TITLE_ID));
+        make_container(&ours, PLAYER, 5, "their newer player");
+        assert_eq!(find_source(root.path(), DEFAULT_TITLE_ID), Ok(Source::Containers(ours)));
+        // Without any save it is no other title's.
+        let empty = TempDir::new("zero-empty");
+        std::fs::create_dir_all(empty.path().join("data").join(ZERO_TITLE_ID).join(SAVES)).unwrap();
+        assert_eq!(find_source(empty.path(), DEFAULT_TITLE_ID), Err(ImportError::NoSave));
+    }
+
+    #[test]
+    fn a_player_still_on_id_0_is_told_instead_of_importing_where_the_game_does_not_look() {
+        let home = TempDir::new("on-zero");
+        let (data_dir, ours) = home_with_saves(&home);
+        let shared = home.path().join("shared");
+        make_container(&shared, SLOT_15, 1, "their slot 15");
+        let (named, unnamed) = (home.path().join("named"), home.path().join("unnamed"));
+        write_file(&named.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>");
+        write_file(&unnamed.join("MicrosoftGame.Config.txt"), "<Game><TitleId>7952987A</TitleId></Game>");
+        let import = |game: Option<&Path>| import_for_player(&data_dir, game, DEFAULT_TITLE_ID, &shared);
+
+        let zero = data_dir.join(ZERO_TITLE_ID).join(SAVES).join(target_user()).join(target_scid(ZERO_TITLE_ID));
+        make_container(&zero, SLOT_0, 8, "played on ID 0");
+        for game in [None, Some(&*unnamed)] {
+            assert_eq!(import(game), Err(ImportError::PlaysOnZeroId));
+        }
+        assert!(!ours.join(SLOT_15).exists() && !data_dir.join(DEFAULT_TITLE_ID).join(BACKUPS).exists());
+        // The manifest names the ID: the game plays from its folder, whatever is left in 00000000.
+        import(Some(&*named)).unwrap();
+        assert_eq!(read_file(&ours.join(SLOT_15).join("v1/0")), "their slot 15");
+        // But with none there yet, the next start brings those of 00000000 over, and an import would stop that.
+        std::fs::remove_dir_all(data_dir.join(DEFAULT_TITLE_ID)).unwrap();
+        assert_eq!(import(Some(&*named)), Err(ImportError::PlaysOnZeroId));
+        assert!(!data_dir.join(DEFAULT_TITLE_ID).exists());
+        // Brought over: the ID is the player's from now on.
+        make_container(&ours, SLOT_0, 8, "played on ID 0");
+        let backups = data_dir.join(DEFAULT_TITLE_ID).join(BACKUPS);
+        std::fs::create_dir_all(backups.join("zero-id-recovery-20261225-101010")).unwrap();
+        import(None).unwrap();
+        assert_eq!(read_file(&ours.join(SLOT_0).join("v8/0")), "played on ID 0");
+    }
+
+    #[test]
+    fn a_damaged_slot_in_a_whole_set_leaves_the_players_own() {
+        let whole = entries_of("set/", SLOT_15, 1, "their slot 15");
+        let damaged: Vec<(&str, Entries)> = vec![
+            ("its blob is missing", whole[..1].to_vec()),
+            ("its blob is empty", vec![whole[0].clone(), (whole[1].0.clone(), Vec::new())]),
+            ("no manifest", whole[1..].to_vec()),
+            ("an empty manifest", vec![(whole[0].0.clone(), Vec::new()), whole[1].clone()]),
+            ("never finished", vec![(format!("set/{SLOT_15}/v1.new/0"), b"x".to_vec())]),
+            ("an empty folder", vec![(format!("set/{SLOT_15}/"), Vec::new())]),
+        ];
+        for (what, slot) in damaged {
+            for from_folder in [false, true] {
+                let home = TempDir::new("set-damaged");
+                let (data_dir, ours) = home_with_saves(&home);
+                make_container(&ours, SLOT_15, 7, "my slot 15");
+                let mut entries = entries_of("set/", PLAYER, 1, "their player");
+                entries.extend(entries_of("set/", "SARC0003~f3a9b3e1a0576ae3", 1, "their slot 3"));
+                entries.extend(slot.clone());
+                let report = if from_folder {
+                    for (name, data) in &entries {
+                        let path = home.path().join(name);
+                        if name.ends_with('/') {
+                            std::fs::create_dir_all(path).unwrap();
+                        } else {
+                            write_file(&path, "");
+                            std::fs::write(path, data).unwrap();
+                        }
+                    }
+                    import_save(&data_dir, DEFAULT_TITLE_ID, &home.path().join("set"))
+                } else {
+                    import_zip(&home, &data_dir, &entries)
+                }
+                .unwrap();
+                let said = &report.own_saves;
+                assert_eq!(read_file(&ours.join(SLOT_15).join("v7/0")), "my slot 15", "{what}: {said}");
+                assert_eq!(read_file(&ours.join(PLAYER).join("v1/0")), "their player", "{what}");
+                assert!(!ours.join(SLOT_0).exists(), "{what}: the set is whole but for that slot");
+                assert!(said.contains("damaged in the import and left out: SARC0015"), "{what}: {said}");
+                assert!(said.contains("only in the backup: SARC0000"), "{what}: {said}");
+                if from_folder {
+                    assert_eq!(report.containers, Some(2), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_import_beside_a_running_game_is_refused_and_a_start_waits_for_an_import() {
+        use std::time::Duration;
+        for from_folder in [false, true] {
+            let home = TempDir::new("game-runs");
+            let (data_dir, ours) = home_with_saves(&home);
+            let shared = home.path().join("shared");
+            make_container(&shared, SLOT_15, 1, "their slot 15");
+            let import = || {
+                if from_folder {
+                    import_save(&data_dir, DEFAULT_TITLE_ID, &shared)
+                } else {
+                    import_zip(&home, &data_dir, &entries_of("", SLOT_15, 1, "their slot 15"))
+                }
+            };
+            let game = save_share::play_with_saves(&data_dir, Duration::ZERO).unwrap();
+            assert!(game.is_some());
+            assert_eq!(import(), Err(ImportError::GameRunning));
+            assert!(!ours.join(SLOT_15).exists());
+            assert!(!data_dir.join(DEFAULT_TITLE_ID).join(BACKUPS).exists());
+
+            // The game has ended: the import goes through, and lets go of the saves.
+            drop(game);
+            import().unwrap();
+            assert_eq!(read_file(&ours.join(SLOT_15).join("v1/0")), "their slot 15");
+            assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+            assert!(save_share::play_with_saves(&data_dir, Duration::ZERO).unwrap().is_some());
+
+            let importing = save_share::import_beside_no_game(&data_dir).unwrap().unwrap();
+            assert!(save_share::play_with_saves(&data_dir, Duration::ZERO).is_err());
+            let ends = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                drop(importing);
+            });
+            assert!(save_share::play_with_saves(&data_dir, Duration::from_secs(20)).unwrap().is_some());
+            ends.join().unwrap();
+        }
+    }
+
+    /// Makes `link` a junction to `target`, which needs no rights of its own.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_link_among_the_saves_or_in_the_import_changes_nothing() {
+        for (what, own_link) in [("a slot", true), ("a slot", false), ("the user", true)] {
+            let home = TempDir::new("links");
+            let (data_dir, ours) = home_with_saves(&home);
+            let shared = home.path().join("shared");
+            make_container(&shared, PLAYER, 1, "their player");
+            make_container(&shared, SLOT_15, 1, "their slot 15");
+            let link = match (own_link, what) {
+                (true, "a slot") => ours.join(SLOT_0),
+                (true, _) => ours.parent().unwrap().to_path_buf(),
+                (false, _) => shared.join(SLOT_15),
+            };
+            let elsewhere = home.path().join("elsewhere");
+            std::fs::rename(&link, &elsewhere).unwrap();
+            junction(&link, &elsewhere);
+            let got = import_save(&data_dir, DEFAULT_TITLE_ID, &shared);
+            let Err(ImportError::Failed(why)) = got else { panic!("{what}: {got:?}") };
+            assert!(why.contains(&*link.to_string_lossy()) && why.contains("is a link"), "{why}");
+            assert_eq!(read_file(&ours.join(PLAYER).join("v12/0")), "my player");
+            assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+            assert!(!data_dir.join(DEFAULT_TITLE_ID).join(BACKUPS).exists());
+
+            // The folder itself in the link's place: the backup has what the answer says.
+            std::fs::remove_dir(&link).unwrap();
+            std::fs::rename(&elsewhere, &link).unwrap();
+            let report = import_save(&data_dir, DEFAULT_TITLE_ID, &shared).unwrap();
+            assert!(report.own_saves.contains("only in the backup: SARC0000"), "{}", report.own_saves);
+            let zip = save_share::read_zip_bytes(&std::fs::read(report.backup.unwrap()).unwrap()).unwrap();
+            assert!(zip.iter().any(|(k, v)| k.contains(SLOT_0) && v == b"my slot 0"));
+        }
+    }
+
+    #[test]
+    fn a_folder_with_one_save_keeps_the_others_and_one_cut_short_is_left_out() {
+        let home = TempDir::new("folder-one");
+        let (data_dir, ours) = home_with_saves(&home);
+        let shared = home.path().join("shared");
+        make_container(&shared, SLOT_15, 1, "their slot 15");
+        make_container(&shared, SLOT_0, 9, "half of a slot 0");
+        std::fs::remove_file(shared.join(SLOT_0).join("v9/0")).unwrap();
+        let report = import_save(&data_dir, DEFAULT_TITLE_ID, &shared).unwrap();
+        assert_eq!(read_file(&ours.join(SLOT_15).join("v1/0")), "their slot 15");
+        assert_eq!(read_file(&ours.join(PLAYER).join("v12/0")), "my player");
+        assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+        assert!(
+            report.own_saves.contains("damaged in the import and left out: SARC0000"),
+            "{}",
+            report.own_saves
+        );
+        assert!(report.backup.is_some());
     }
 }

@@ -852,6 +852,28 @@ fn add_pipeline_notes(
     }
 }
 
+/// How many of the launcher's run logs a folder gives to the zip. The launcher writes one at every start and nothing
+/// removes them, so after months the zip of one crash held them all. As many as `victory.exe` keeps of its own.
+const LAUNCHER_LOGS_MOST: usize = 10;
+
+/// `logs` without the launcher's run logs but the newest [`LAUNCHER_LOGS_MOST`]: by the time of their last line, which
+/// is the run that just ended, then by name, which holds the time of the start. The files themselves stay.
+fn without_old_launcher_logs(mut logs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut runs: Vec<(Option<SystemTime>, PathBuf)> = logs
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("victory-nvidia-"))
+        })
+        .map(|p| (fs::metadata(p).and_then(|m| m.modified()).ok(), p.clone()))
+        .collect();
+    runs.sort();
+    runs.truncate(runs.len().saturating_sub(LAUNCHER_LOGS_MOST));
+    logs.retain(|p| !runs.iter().any(|(_, old)| old == p));
+    logs
+}
+
 fn add_logs(
     entries: &mut Vec<(String, Vec<u8>)>,
     seen: &mut HashSet<String>,
@@ -873,12 +895,9 @@ fn add_logs(
 
     for (dir, prefix) in dirs {
         if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file()
-                    && is_log_text(&p)
-                    && let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned())
-                {
+            let logs = rd.flatten().map(|ent| ent.path()).filter(|p| p.is_file() && is_log_text(p)).collect();
+            for p in without_old_launcher_logs(logs) {
+                if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                     add_text_file(entries, seen, format!("{prefix}/{name}"), &p);
                 }
             }
@@ -888,8 +907,40 @@ fn add_logs(
 
 #[cfg(test)]
 mod launcher_stderr_tests {
-    use super::add_logs;
+    use super::{LAUNCHER_LOGS_MOST, add_logs};
     use std::collections::HashSet;
+
+    #[test]
+    fn only_the_newest_launcher_logs_are_packed_and_none_is_deleted() {
+        let root = std::env::temp_dir().join(format!("xiaohu-zip-newest-{}", std::process::id()));
+        let logs = root.join("logs");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&logs).unwrap();
+        let name = |i: usize| format!("victory-nvidia-20261225-1200{i:02}-4{i:02}.log");
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(10_000);
+        for i in 0..50 {
+            std::fs::write(logs.join(name(i)), "run\n").unwrap();
+            // The first of them ran longest: its last line is the newest of all.
+            let ended = start + std::time::Duration::from_secs(if i == 0 { 9_000 } else { i as u64 });
+            let file = std::fs::File::options().write(true).open(logs.join(name(i))).unwrap();
+            file.set_modified(ended).unwrap();
+        }
+        for other in ["xiaohu-v3-20261225-120000-7.log", "shader-build-20261225-120000.log", "last-run.txt"] {
+            std::fs::write(logs.join(other), "other\n").unwrap();
+        }
+
+        let mut entries = Vec::new();
+        add_logs(&mut entries, &mut HashSet::new(), None, &root, &root.join("bin"));
+        let mut packed: Vec<String> = entries.into_iter().map(|(name, _)| name).collect();
+        packed.sort();
+        let mut expected: Vec<String> = [0].into_iter().chain(50 - (LAUNCHER_LOGS_MOST - 1)..50).map(name).collect();
+        expected.extend(["xiaohu-v3-20261225-120000-7.log", "shader-build-20261225-120000.log", "last-run.txt"].map(str::to_owned));
+        let mut expected: Vec<String> = expected.into_iter().map(|name| format!("logs/{name}")).collect();
+        expected.sort();
+        assert_eq!(packed, expected);
+        assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 53, "nothing is deleted");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn collects_separate_launcher_stderr_and_preserves_each_log_directory() {

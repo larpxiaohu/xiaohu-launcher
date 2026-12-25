@@ -312,7 +312,7 @@ const AUTO: u8 = u8::MAX;
 /// What runs where nobody asked: [`Mode::DEFAULT`] on NVIDIA and AMD cards;
 /// elsewhere the title's reflections stay as they are.
 fn default_mode() -> Mode {
-    default_on(crate::device::adapter_vendor_id())
+    default_on(crate::intelgen::rules_vendor(crate::device::adapter_vendor_id()))
 }
 
 /// The default on a card of `vendor` (its PCI number; 0 not known yet).

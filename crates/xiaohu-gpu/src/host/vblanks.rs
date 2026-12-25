@@ -1,7 +1,7 @@
 //! Opt-in native VSync exact refresh-divisor hold (`XIAOHU_VSYNC_DIVISOR_HOLD`).
 //!
-//! When VSync is active without tearing, frame generation, Frame Warp, or
-//! adaptive flip pacing, checks whether the active frame-cap interval is within
+//! When VSync is active without tearing, frame generation, Frame Warp,
+//! adaptive flip pacing, or the driver's own limiter, checks whether the active frame-cap interval is within
 //! `0.5%` of an integer divisor `k` (`2..=4`) of the display's exact rational
 //! refresh rate. When matched, presents with `sync_interval = k`, shortens the
 //! flip-event wait by `0.1%` so CPU timing leads the vblank boundary, and drains
@@ -29,11 +29,18 @@ pub(super) struct DivisorContext {
     pub generating: bool,
     pub warping: bool,
     pub adaptive_idle: bool,
+    /// The driver's limiter keeps the rate (`XIAOHU_ANTILAG2_LIMIT=1`).
+    pub driver_limits: bool,
 }
 
 impl DivisorContext {
     fn eligible(self) -> bool {
-        self.vsync && !self.tearing && !self.generating && !self.warping && self.adaptive_idle
+        self.vsync
+            && !self.tearing
+            && !self.generating
+            && !self.warping
+            && self.adaptive_idle
+            && !self.driver_limits
     }
 }
 
@@ -202,6 +209,7 @@ mod tests {
             generating: false,
             warping: false,
             adaptive_idle: true,
+            driver_limits: false,
         }
     }
 
@@ -235,6 +243,7 @@ mod tests {
             DivisorContext { generating: true, ..eligible_ctx() },
             DivisorContext { warping: true, ..eligible_ctx() },
             DivisorContext { adaptive_idle: false, ..eligible_ctx() },
+            DivisorContext { driver_limits: true, ..eligible_ctx() },
         ];
         for ctx in cases {
             let res = choose_divisor(

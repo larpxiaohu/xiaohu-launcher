@@ -4,7 +4,7 @@ rem Tip: double-click Xiaohu-Launcher.cmd for the Xiaohu Launcher window.
 rem   PLAY_FRAMEGEN.cmd          menu
 rem   PLAY_FRAMEGEN.cmd 1..8     start that mode directly (8 = 16 GB RAM profile)
 rem   PLAY_FRAMEGEN.cmd check    only show paths and what is ready
-rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game
+rem   PLAY_FRAMEGEN.cmd preload  preload shaders for current settings without launching the game (preload 1..9: for that mode)
 rem   PLAY_FRAMEGEN.cmd prepare  optional: prepare common shaders ahead of time (same as PREPARE-SHADERS.cmd)
 rem   PLAY_FRAMEGEN.cmd report   a short report of the last run (no names or paths), also on the clipboard
 rem   Optional: set GTA6_RENDER_SCALE=medium (0.58, default) or high (0.75) before running.
@@ -59,8 +59,8 @@ echo   2. Series X 1440p, no frame gen
 if "%XIAOHU_AUTO_PROFILE%"=="1" echo   3. Series S 1080p + frame gen
 if not "%XIAOHU_AUTO_PROFILE%"=="1" echo   3. Series S 1080p + frame gen                  (Recommended, default)
 echo   4. Series X 1440p + frame gen                  (same as mode 1)
-echo   5. EXTREME Series S 1080p: frame gen + uncapped FPS + big pools + High priority
-echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools + High priority
+echo   5. EXTREME Series S 1080p: frame gen + uncapped FPS + big pools
+echo   6. EXTREME Series X 1440p: frame gen + uncapped FPS + big pools
 echo   7. LOW SPEC (8 GB cards): Series S 1080p + frame gen, less texture memory
 echo   8. 16 GB RAM PCs: Series S 1080p, no frame gen, lower memory caps (same as PLAY_16GB.cmd)
 echo   9. Series X 1080p + frame gen: Series X detail at 1920x1080
@@ -110,10 +110,14 @@ goto :end
 goto :end
 
 :preload
-if "%~2"=="" (
+set "PREFOR=%~2"
+if "%PREFOR%"=="8" set "PREFOR=16"
+if "%PREFOR%"=="" (
   %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -PreloadOnly
+) else if "%PREFOR%"=="16" (
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Ram16 -PreloadOnly
 ) else (
-  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %~2 -PreloadOnly
+  %PSH% -NoProfile -ExecutionPolicy Bypass -File "%PS1%" -Mode %PREFOR% -PreloadOnly
 )
 set "PRELOAD_RC=%errorlevel%"
 echo.
@@ -121,6 +125,12 @@ pause
 exit /b %PRELOAD_RC%
 
 :prepare
+rem `prepare 8` (or 16) is for the 16 GB RAM profile, `prepare 3` and the like for the other modes; without a number
+rem it is as the launcher starts the game (the mode chosen there, else by the memory of this PC).
+set "PREFOR="
+if "%~2"=="8" set "PREFOR=-Ram16"
+if "%~2"=="16" set "PREFOR=-Ram16"
+for %%N in (1 2 3 4 5 6 7 9) do if "%~2"=="%%N" set "PREFOR=-NoRam16"
 if /i "%~2"=="now" (
   %PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\prepare-shaders.ps1" -Yes
   exit /b %errorlevel%
@@ -132,7 +142,7 @@ if /i "%~2"=="check" (
   pause
   exit /b %PREP_RC%
 )
-%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\prepare-shaders.ps1"
+%PSH% -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\prepare-shaders.ps1" %PREFOR%
 set "PREP_RC=%errorlevel%"
 echo.
 pause

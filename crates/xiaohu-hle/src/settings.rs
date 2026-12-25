@@ -36,6 +36,11 @@ pub(crate) fn set_menu_open_for_test(open: bool) {
 }
 
 #[cfg(test)]
+pub(crate) fn open_real_menu_for_test() {
+    menu::open_real_for_test();
+}
+
+#[cfg(test)]
 static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
@@ -152,7 +157,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "look.start.graphics_preset.label",
         label_fallback: "Performance preset",
         about_key: "look.start.performance_caps.about",
-        about_fallback: "On restart: low sun shadows reduce shadow detail outdoors; low local shadows reduce detail around lights; grass detail distance is capped at 0.5; low water simulation reduces surface detail. Individual settings take priority.",
+        about_fallback: "On restart: sun shadows go down to medium at most and local shadows to low, so shadows have less detail; objects get simpler a little nearer to you; low water simulation reduces surface detail. Individual settings take priority.",
         choices: &[("off", "0", "Off"), ("on", "1", "On")],
         default_idx: 0,
         live: false,
@@ -1534,6 +1539,59 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
     }
 }
 
+/// Which settings that make the title build its renderer's resources again wait for the next
+/// start (`XIAOHU_RESET_NEXT_START`).
+///
+/// Each such change lays the title's pool of render targets out anew, half a gigabyte to
+/// nearly one, while the old one may still be held. On an Arc B580 with 12 GB (8 Dec 2026,
+/// logs of a player) a few of them in a row took the card past its memory, and from then on
+/// the game stood at 2 fps until it was closed; a run without them never got there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResetWait {
+    /// None: every change takes effect at once.
+    None,
+    /// The title's own settings. The upscaler and its mode, which are ours, stay live.
+    Title,
+    /// The upscaler and its mode too.
+    All,
+}
+
+impl ResetWait {
+    fn holds(self, target: Target) -> bool {
+        match self {
+            Self::None => false,
+            Self::Title => target.in_block(),
+            Self::All => true,
+        }
+    }
+}
+
+/// The reason shown for a setting that waits by [`ResetWait`]: the sentence the menu has for
+/// it in every language (`setting.start_reason.rt_local_shadows`).
+const RESET_AT_START: &str = "the title takes the value while it runs, but draws with it only once its renderer's resources are made again";
+
+fn reset_wait_for(raw: Option<&str>, intel: bool) -> ResetWait {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => ResetWait::None,
+        Some("1" | "on" | "true" | "yes") => ResetWait::Title,
+        Some("all") => ResetWait::All,
+        _ if intel => ResetWait::Title,
+        _ => ResetWait::None,
+    }
+}
+
+/// [`reset_wait_for`] of the environment, read once, and of the card, known once the title
+/// has made its device.
+fn reset_wait() -> ResetWait {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        ["XIAOHU_RESET_NEXT_START", "VICTORY_RESET_NEXT_START"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    });
+    reset_wait_for(asked.as_deref(), xiaohu_gpu::is_intel())
+}
+
 impl Opt {
     fn written(&self) -> Option<f64> {
         self.env
@@ -1547,6 +1605,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            When::Reset if reset_wait().holds(self.def.target) => When::Start(RESET_AT_START),
             When::Reset
                 if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale)
                     && !xiaohu_gpu::dlss::live() =>
@@ -1751,6 +1810,26 @@ pub(crate) fn value_text(def: &Setting, v: f64) -> String {
 /// settings menu is open, so rapid stepping through options coalesces into one
 /// frame reset.
 const RESET_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// How long the upscaler's two rows wait after the last step in the open menu before the renderer is made anew
+/// (`XIAOHU_UPSCALER_REST_MS`). Longer than [`RESET_DEBOUNCE`]: a player reads what each choice says, and the steps
+/// in the logs lie 0.5 to 2.3 s apart.
+const UPSCALER_REST: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn upscaler_rest_for(raw: Option<&str>) -> std::time::Duration {
+    raw.and_then(|t| t.trim().parse::<u64>().ok())
+        .map_or(UPSCALER_REST, |ms| std::time::Duration::from_millis(ms.min(10_000)))
+}
+
+fn upscaler_rest() -> std::time::Duration {
+    static REST: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *REST.get_or_init(|| {
+        let raw = ["XIAOHU_UPSCALER_REST_MS", "VICTORY_UPSCALER_REST_MS"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()));
+        upscaler_rest_for(raw.as_deref())
+    })
+}
 
 fn reset_hold_due(hold_until: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     hold_until.is_none_or(|until| now >= until)
@@ -2246,13 +2325,9 @@ fn env_values(s: &Setting) -> String {
     }
 }
 
-pub(super) fn apply_frame_rate_pacing(value: Option<f64>) {
-    let mode = match value {
-        Some(v) if v >= 1000.0 => Some(true),
-        Some(_) => Some(false),
-        None => None,
-    };
-    xiaohu_gpu::frame::set_menu_uncapped(mode);
+/// `live`: chosen in the menu, not read at the start.
+pub(super) fn apply_frame_rate_pacing(value: Option<f64>, live: bool) {
+    xiaohu_gpu::frame::set_menu_frame_rate(value, live);
 }
 
 /// Whether `scale` requests native/DLAA render resolution on the Series S
@@ -2615,6 +2690,12 @@ fn save_file(path: &Path, file: &mut file::File) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The files this thread wrote through [`save_ini_with`].
+    static INI_SAVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Publishes a complete INI file using the caller's replacement or first-save policy.
 pub(crate) fn save_ini_with(
     path: &Path,
@@ -2623,6 +2704,8 @@ pub(crate) fn save_ini_with(
 ) -> std::io::Result<()> {
     use std::io::{ErrorKind, Write};
 
+    #[cfg(test)]
+    INI_SAVES.with(|n| n.set(n.get() + 1));
     let mut attempt = 0u64;
     let (temp, mut file) = loop {
         let mut name = path.as_os_str().to_owned();
@@ -2699,6 +2782,21 @@ fn legacy_screen_gradient_pick(file: &file::File, opts: &[Opt]) -> Option<Pick> 
     opts.iter()
         .find(|o| o.def.key == "vignette")
         .map(|o| o.wanted)
+}
+
+/// The names of the variables this start gave itself, between spaces: by `play-foxhound.ps1` for a first start (the
+/// shaders it builds) and by `xiaohu run` (its log file). "Save & Restart" in the menu hands this process's
+/// environment to the next start, where they would look as if the player had set them: it takes them out by this
+/// mark, and the mark with them. Not a switch for anybody to set.
+pub const START_FILLED: &str = "XIAOHU_START_FILLED";
+
+/// The value of [`START_FILLED`] with `name` in it as well.
+pub fn start_filled_with(mark: Option<&str>, name: &str) -> String {
+    let mut names: Vec<&str> = mark.unwrap_or_default().split_whitespace().collect();
+    if !names.contains(&name) {
+        names.push(name);
+    }
+    names.join(" ")
 }
 
 /// `victory-settings.txt` as this run found it ([`load`]), for the restart from
@@ -2987,6 +3085,10 @@ pub fn load(path: PathBuf) {
         }
     }
 
+    if !file::victory_txt::an_older_one_counts() {
+        carry_choices(&mut extras, &victory_map);
+    }
+
     let victory_last = |name: &str| -> Option<&str> {
         victory_map
             .iter()
@@ -3053,7 +3155,7 @@ pub fn load(path: PathBuf) {
         o.running = o.wanted;
         o.running_env = o.env.clone();
         if o.def.key == "frame_rate" && o.written().is_some() {
-            apply_frame_rate_pacing(o.written());
+            apply_frame_rate_pacing(o.written(), false);
         }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -3190,7 +3292,7 @@ fn keep_automatic(s: &mut State, sync_victory: bool) -> bool {
     let (ini_val, victory_val, _) = def.choices[automatic];
     s.file.set_in_section(def.key, ini_val, "xiaohu");
     let _ = save_file(&s.path, &mut s.file);
-    if sync_victory {
+    if sync_victory && !file::victory_txt::an_older_one_counts() {
         let _ = sync_victory_for_extra(def, victory_val);
     }
     true
@@ -3249,6 +3351,63 @@ fn alt_enter_switched_state(s: &mut State, to: usize, sync_victory: bool) {
     );
 }
 
+/// The rows whose choice in `settings.ini` is in effect without a line of their own: `xiaohu run` reads them there
+/// before the title starts, the DLSS preset and the Performance preset are handed on from the row, and the launcher
+/// names the keyboard's mode at every start.
+const READ_FROM_THE_INI: [&str; 6] =
+    ["dlss_preset", "ray_tracing", "performance_preset", "skip_intro", "load_tip", "mnk_mode"];
+
+/// The restart rows whose choice only `settings.ini` has, with the line each needs in `victory-settings.txt`. Their
+/// switches read the environment alone, which the launcher and [`xiaohu_core::config`] fill from that file. So in a
+/// new folder, or without the file, the choice is not in effect: the row runs with its default and has the choice
+/// waiting for a restart. `named` says whether a variable has a line or a value anywhere; an empty line is the
+/// player's "default" and stays one.
+fn choices_without_effect(
+    extras: &mut [ExtraOpt],
+    named: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, &'static str)> {
+    let mut lines = Vec::new();
+    for ex in extras {
+        if ex.def.live
+            || ex.source != Source::SettingsIni
+            || ex.wanted == ex.def.default_idx
+            || READ_FROM_THE_INI.contains(&ex.def.key)
+            || schema::extra_read_keys(ex.def).iter().any(|key| named(key))
+        {
+            continue;
+        }
+        ex.running = ex.def.default_idx;
+        ex.source = Source::Default;
+        lines.push((ex.def.victory_var, ex.def.choices[ex.wanted].1));
+    }
+    lines
+}
+
+/// Says the choices [`choices_without_effect`] found and writes their lines, for the next start.
+fn carry_choices(extras: &mut [ExtraOpt], lines: &[(String, String)]) {
+    if !xiaohu_core::switch::asked_either("XIAOHU_CARRY_CHOICES", "VICTORY_CARRY_CHOICES").unwrap_or(true) {
+        return;
+    }
+    let found = choices_without_effect(extras, |name| {
+        lines.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
+            || std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    });
+    if found.is_empty() {
+        return;
+    }
+    let names: Vec<String> = found.iter().map(|(var, value)| format!("{var}={value}")).collect();
+    let names = names.join(", ");
+    match file::victory_txt::update_many(&found) {
+        Ok(_) => tracing::info!(
+            "settings: chosen earlier in settings.ini, but not in effect in this run: {names}; written to \
+             victory-settings.txt for the next start (XIAOHU_CARRY_CHOICES)"
+        ),
+        Err(e) => tracing::warn!(
+            "settings: chosen earlier in settings.ini, but not in effect: {names}; victory-settings.txt not written ({e})"
+        ),
+    }
+}
+
 /// Lays the buttons' variables (the environment's, else the lines of
 /// `victory-settings.txt`) over the bindings of `settings.ini`. A binding only
 /// `settings.ini` has gets its line, so that the launcher shows it too.
@@ -3268,7 +3427,7 @@ fn load_button_lines(lines: &[(String, String)]) {
         .filter(|(_, action)| *action != bindings::TargetAction::Default)
         .map(|(var, action)| (var, action.to_ini_value()))
         .collect();
-    if missing.is_empty() {
+    if missing.is_empty() || file::victory_txt::an_older_one_counts() {
         return;
     }
     let missing: Vec<(&str, &str)> = missing.iter().map(|(var, value)| (*var, value.as_str())).collect();
@@ -3407,15 +3566,34 @@ fn scaled_draw_value(key: &str, base: f64, scale: f64) -> f64 {
 }
 
 /// The world LOD value to hold: a raw override wins, otherwise a non-unit draw
-/// scale is applied to the title's captured object-detail distance. Neutral
-/// `1.0` (100%) and unset leave the title's world LOD untouched (`None`).
+/// scale is applied to the title's captured object-detail distance. Without
+/// either it is the title's own value where that is not 1: the graphics preset
+/// "Low" has 0.75, and the title's LOD start-up stores 1 over it. Both consoles
+/// have 1, which needs no hold (`None`).
 fn lod_want_value(opts: &[Opt]) -> Option<f64> {
     let lod = opts.iter().find(|o| matches!(o.def.key, LOD_KEY | "lod_scale"))?;
     if let Some(value) = lod.written() {
         return Some(value);
     }
-    let scale = draw_scale_value(opts).filter(|&s| s != 1.0)?;
-    lod.title.map(|base| scaled_draw_value(LOD_KEY, base, scale))
+    match draw_scale_value(opts).filter(|&s| s != 1.0) {
+        Some(scale) => lod.title.map(|base| scaled_draw_value(LOD_KEY, base, scale)),
+        None => lod.title.filter(|v| v.is_finite() && *v > 0.0 && *v != 1.0),
+    }
+}
+
+/// The world LOD value to hold now: [`lod_want_value`], or the Performance
+/// preset's distance (the title's own if that is less) where the player has
+/// chosen neither an object detail distance nor a draw scale.
+fn lod_want_now(s: &State) -> Option<f64> {
+    if performance_preset_runs(s)
+        && draw_scale_value(&s.opts).is_none_or(|v| v == 1.0)
+        && let Some(lod) = s.opts.iter().find(|o| o.def.key == LOD_KEY)
+        && lod.written().is_none()
+        && let Some(title) = lod.title.filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return Some(title.min(PERFORMANCE_DETAIL_DISTANCE));
+    }
+    lod_want_value(&s.opts)
 }
 
 /// Applies draw scale to the title's captured values, leaving explicit raw
@@ -3710,10 +3888,23 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
     }
 }
 
+/// The Performance preset's object detail distance, the same as the title's
+/// own graphics preset "Low" has.
+const PERFORMANCE_DETAIL_DISTANCE: f64 = 0.75;
+
+fn performance_preset_runs(s: &State) -> bool {
+    s.extras.iter().any(|ex| ex.def.key == "performance_preset" && ex.running == 1)
+}
+
+/// The Performance preset's limit for a setting nobody chose, where the title
+/// has more. The sun's shadows stop at medium: the title's maps are 1536, 1280,
+/// 2048 and 4096 wide for low, medium, high and ultra, so low is dearer than
+/// medium (which Series S has already).
 fn performance_cap(key: &str, title_value: f64) -> Option<f64> {
     let limit = match key {
-        "directional_shadow_quality" | "local_shadow_quality" | "water_simulation_quality" => 0.0,
-        "grass_lod" => 0.5,
+        "directional_shadow_quality" => 1.0,
+        "local_shadow_quality" | "water_simulation_quality" => 0.0,
+        LOD_KEY => PERFORMANCE_DETAIL_DISTANCE,
         _ => return None,
     };
     (title_value > limit).then_some(limit)
@@ -3808,9 +3999,9 @@ fn effective_title_value(key: &str, v: f64, preserve_jitter: bool, external_upsc
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
-    let performance = s.extras.iter().any(|ex| ex.def.key == "performance_preset" && ex.running == 1);
+    let performance = performance_preset_runs(s);
     if performance && !s.applied {
-        tracing::info!("Performance preset enabled: low sun/local shadows, grass LOD up to 0.5, low water simulation; explicit settings take priority");
+        tracing::info!("Performance preset enabled: sun shadows up to medium, low local shadows, object detail distance up to 0.75, low water simulation; explicit settings take priority");
     }
     let first = !s.applied;
     let draw_scale = draw_scale_value(&s.opts).filter(|&v| v != 1.0);
@@ -3834,9 +4025,11 @@ pub unsafe fn applying(block: *mut u8) {
         let raise = if MORE_REFLECTION_RAYS.load(Ordering::Relaxed) { reflection_rays_raise(o.def.key, was, performance) } else { None };
         match o.written().or(cap).or(raise) {
             None => {
+                // A later apply finds the draw scale's or the preset's value
+                // here, not the title's.
                 if first
                     || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                    || !((draw_scale.is_some() || performance) && is_draw_scale_controlled(o.def.key))
                 {
                     o.title = Some(was);
                 }
@@ -3889,7 +4082,7 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
-    lod_want(lod_want_value(&s.opts));
+    lod_want(lod_want_now(s));
     if first {
         let mut title_fps = String::new();
         let mut title_sync = String::new();
@@ -4055,7 +4248,7 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
-    lod_want(lod_want_value(&s.opts));
+    lod_want(lod_want_now(s));
     s.menu.reset_hold_until = None;
     QUEUED.store(false, Ordering::Release);
     drop(guard);
@@ -4101,9 +4294,10 @@ fn thread() -> String {
 /// Clean-room save export/import helper for the Xiaohu F1 settings menu and
 /// startup / CLI save importer. Exports `<data>\<title>\{saves,storage}`
 /// (excluding `SettingsProfileSettings*`) into a `.zip`, stages imports safely
-/// into `import-pending`, and atomically swaps pending imports into place
+/// (saves only) into `import-pending`, and atomically swaps pending imports into place
 /// before the title starts while preserving existing `SettingsProfileSettings*`.
 pub mod save_share {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::path::{Component, Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -4111,9 +4305,19 @@ pub mod save_share {
     const PARTS: [&str; 2] = ["saves", "storage"];
     const NEEDED: &str = "saves";
     const PENDING: &str = "import-pending";
+    /// How the folder of an import that waited in [`PENDING`] and is not to be applied any more begins.
+    const NOT_APPLIED: &str = "import-not-applied-";
     const BACKUPS: &str = "save-backups";
+    /// The folder of players whose manifest named no title ID to an earlier version.
+    const ZERO_TITLE_ID: &str = "00000000";
+    /// How the work folder of an import being applied begins.
+    const APPLY_WORK: &str = ".import-apply-";
     const SETTINGS_PREFIX: &str = "SettingsProfileSettings";
     const MAX_UNPACK_BYTES: u64 = 1 << 30;
+    /// In an error of [`apply_staged_dir`] that could not be undone, before the folder the old saves are in.
+    pub const RECOVERY_AT: &str = "recovery files are at";
+    /// In the data folder: held by a running game, and by an import made beside it.
+    const IN_USE: &str = ".saves-in-use";
     /// Default Xbox title ID used when no manifest title ID is set.
     pub const DEFAULT_TITLE_ID: &str = "7952987A";
 
@@ -4124,6 +4328,100 @@ pub mod save_share {
         pub backup: Option<PathBuf>,
         /// Replaced directory parts (always starts with `"saves"`, optionally `"storage"`).
         pub parts: Vec<String>,
+        /// The player's own containers the import does not have, kept beside it.
+        pub kept: Vec<String>,
+        /// The player's own containers the import has as well: now the import's.
+        pub replaced: Vec<String>,
+        /// The player's own containers a whole set took the place of: only in the backup now.
+        pub left_out: Vec<String>,
+        /// Containers of the import the game could not have read, not taken over.
+        pub damaged: Vec<String>,
+    }
+
+    impl AppliedImport {
+        /// What became of the player's own saves, for the log and the importer's
+        /// answer; empty when there is nothing to say.
+        pub fn own_saves(&self) -> String {
+            [
+                ("your own saves kept beside it", &self.kept),
+                ("your saves replaced by it", &self.replaced),
+                ("your saves not in it, now only in the backup", &self.left_out),
+                ("damaged in the import and left out", &self.damaged),
+            ]
+            .into_iter()
+            .filter(|(_, of)| !of.is_empty())
+            .map(|(what, of)| format!("{what}: {}", save_names(of)))
+            .collect::<Vec<_>>()
+            .join("; ")
+        }
+    }
+
+    /// The containers' names for the player: a folder's without the hash behind it.
+    fn save_names(of: &[String]) -> String {
+        of.iter()
+            .map(|n| n.split_once('~').map_or(n.as_str(), |(name, _)| name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The saves of a data folder are in use as long as this lives. The end of the
+    /// process lets them go too, however it comes.
+    #[derive(Debug)]
+    pub struct SavesInUse(#[allow(dead_code)] std::fs::File);
+
+    /// Opened for reading alone, so that a backup of the folder can read it as well.
+    fn in_use_file(data_dir: &Path) -> io::Result<std::fs::File> {
+        let path = data_dir.join(IN_USE);
+        match std::fs::File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(data_dir)?;
+                std::fs::OpenOptions::new().append(true).create(true).open(&path)?;
+                std::fs::File::open(&path)
+            }
+            opened => opened,
+        }
+    }
+
+    /// For a start of the title, held while it runs. Waits up to `wait` for an
+    /// import to end; the error is a text for the player. `None` on a drive that
+    /// knows no locks: that is no reason not to play.
+    pub fn play_with_saves(
+        data_dir: &Path,
+        wait: std::time::Duration,
+    ) -> Result<Option<SavesInUse>, String> {
+        let until = std::time::Instant::now() + wait;
+        let no_locks = |e: io::Error| {
+            tracing::warn!(error = %e, "saves: an import made while the game runs will not notice it");
+            Ok(None)
+        };
+        let file = match in_use_file(data_dir) {
+            Ok(file) => file,
+            Err(e) => return no_locks(e),
+        };
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => return Ok(Some(SavesInUse(file))),
+                Err(std::fs::TryLockError::Error(e)) => return no_locks(e),
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err("An import of saves is still under way. Wait for its end and start again".to_owned());
+                }
+            }
+        }
+    }
+
+    /// For an import made beside the title, held until it is through. `Ok(None)`
+    /// while a game runs on this data folder: it may write a save at any moment,
+    /// between the backup and the swap too, and that save would be lost.
+    pub fn import_beside_no_game(data_dir: &Path) -> io::Result<Option<SavesInUse>> {
+        let file = in_use_file(data_dir)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(SavesInUse(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 
     /// Canonical 16-hex XUID directory name for Xiaohu's local offline user (`xuser::XUID`).
@@ -4177,7 +4475,13 @@ pub mod save_share {
     }
 
     fn is_other_scid(name: &str, title_id: &str) -> bool {
-        is_scid(name) && !name.eq_ignore_ascii_case(&scid_for_title(title_id))
+        is_scid(name) && !name.eq_ignore_ascii_case(&scid_for_title(title_id)) && !is_zero_scid(name)
+    }
+
+    /// The configuration of ID 0, under which earlier versions saved for players
+    /// whose manifest names no ID: ours, and older than one with the title's.
+    pub fn is_zero_scid(name: &str) -> bool {
+        name.eq_ignore_ascii_case(&scid_for_title("00000000"))
     }
 
     fn is_container_dir(name: &str) -> bool {
@@ -4476,7 +4780,8 @@ pub mod save_share {
             if comp_len == 0xffff_ffff || orig_len == 0xffff_ffff {
                 return Err(bad("zip64 archives are not supported"));
             }
-            if name.ends_with('/') || name.ends_with('\\') {
+            if name.ends_with(['/', '\\']) {
+                entries.push((name, Vec::new()));
                 continue;
             }
             total_bytes = total_bytes.saturating_add(orig_len as u64);
@@ -4506,77 +4811,53 @@ pub mod save_share {
         Ok(entries)
     }
 
-    /// Reads and validates every file entry from an in-memory `.zip` archive.
+    /// Reads and validates every entry from an in-memory `.zip` archive. A folder's
+    /// ends with `/` and has no data.
     pub fn read_zip_bytes(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
         read_zip(bytes)
     }
 
+    /// The place of an entry below a `saves` folder, or of one in an archive that
+    /// names none: what follows our configuration's folder, or else begins with a
+    /// container, goes below our user and configuration, whoever's it was and
+    /// however many folders are around it. `None` for anything else: the title
+    /// would never look there.
     fn inside_saves(parts: &[&str], title_id: &str) -> Option<PathBuf> {
-        let user = default_user();
         let scid = scid_for_title(title_id);
-        let search_limit = parts.len().min(3);
-
-        // 1. Entry starts at (or wraps) `<XUID>/<SCID>/...` (remapping any foreign 16-hex XUID).
-        if let Some(at) = (0..search_limit).find(|&i| {
-            i + 1 < parts.len()
-                && ((parts[i].eq_ignore_ascii_case(&user) && !is_other_scid(parts[i + 1], title_id))
-                    || (is_hex(parts[i], 16) && parts[i + 1].eq_ignore_ascii_case(&scid)))
-        }) {
-            let mut out = PathBuf::from(NEEDED);
-            out.push(&user);
-            if parts[at + 1].eq_ignore_ascii_case(&scid) {
-                out.push(&scid);
-                for p in &parts[at + 2..] {
-                    out.push(p);
-                }
-            } else {
-                for p in &parts[at + 1..] {
-                    out.push(p);
-                }
+        let rest = match parts.iter().position(|p| p.eq_ignore_ascii_case(&scid)) {
+            Some(at) => &parts[at + 1..],
+            None => {
+                let at = parts.iter().position(|p| is_container_dir(p))?;
+                // The container itself is a folder.
+                (at + 1 < parts.len()).then_some(&parts[at..])?
             }
-            return Some(out);
+        };
+        if rest.is_empty() {
+            return None;
         }
+        let mut out = PathBuf::from(NEEDED);
+        out.push(default_user());
+        out.push(&scid);
+        out.extend(rest);
+        Some(out)
+    }
 
-        // 2. Entry starts at (or wraps) `<SCID>/<Container>~<16hex>/...`.
-        if let Some(at) = (0..search_limit)
-            .find(|&i| i + 1 < parts.len() && parts[i].eq_ignore_ascii_case(&scid))
-        {
-            let mut out = PathBuf::from(NEEDED);
-            out.push(&user);
-            out.push(&scid);
-            for p in &parts[at + 1..] {
-                out.push(p);
-            }
-            return Some(out);
-        }
-
-        // 3. Entry starts at (or wraps) `<Container>~<16hex>/...`.
-        if let Some(at) = (0..search_limit)
-            .find(|&i| i + 1 < parts.len() && is_container_dir(parts[i]))
-        {
-            let mut out = PathBuf::from(NEEDED);
-            out.push(&user);
-            out.push(&scid);
-            for p in &parts[at..] {
-                out.push(p);
-            }
-            return Some(out);
-        }
-
-        None
+    fn segments(raw_name: &str) -> Vec<&str> {
+        raw_name
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect()
     }
 
     /// Normalizes a zip or folder save entry path into `<saves|storage>/...` for `title_id`.
     ///
-    /// Supports archives rooted at `saves/` or `storage/` (with optional wrapper folder),
-    /// as well as archives starting inside `saves/` at `<XUID>`, `<SCID>`, or
-    /// `<Container>~<16hex>`. Remaps foreign 16-hex XUID folders to Xiaohu's local XUID,
-    /// strips `SettingsProfileSettings*`, and rejects path traversal or wrong-title SCIDs.
+    /// Supports archives rooted at `saves/` or `storage/` (with any wrapper folders, one of
+    /// them perhaps called `Saves` as well: the last one counts), as well as archives starting
+    /// inside `saves/` at `<XUID>`, `<SCID>`, or `<Container>~<16hex>`. Remaps foreign 16-hex
+    /// XUID folders to Xiaohu's local XUID, strips `SettingsProfileSettings*`, and rejects path
+    /// traversal or wrong-title SCIDs.
     pub fn normalize_save_entry_for_title(raw_name: &str, title_id: &str) -> Option<PathBuf> {
-        let parts: Vec<&str> = raw_name
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect();
+        let parts = segments(raw_name);
         if parts.is_empty()
             || parts
                 .iter()
@@ -4585,48 +4866,201 @@ pub mod save_share {
             return None;
         }
 
-        let out = if let Some((start, canonical_part)) =
-            parts.iter().enumerate().find_map(|(i, &p)| {
-                PARTS
-                    .iter()
-                    .find(|&&want| p.eq_ignore_ascii_case(want))
-                    .map(|&want| (i, want))
-            }) {
-            let rest = &parts[start + 1..];
-            if rest.is_empty() {
-                return None;
-            }
-            let mut out = PathBuf::from(canonical_part);
-            if canonical_part == NEEDED {
-                let user = default_user();
-                let scid = scid_for_title(title_id);
-                if rest.len() >= 2
-                    && is_hex(rest[0], 16)
-                    && rest[1].eq_ignore_ascii_case(&scid)
-                {
-                    out.push(&user);
-                    out.push(&scid);
-                    for p in &rest[2..] {
-                        out.push(p);
-                    }
-                } else {
-                    for p in rest {
-                        out.push(p);
-                    }
+        let last_saves = parts.iter().rposition(|p| p.eq_ignore_ascii_case(NEEDED));
+        let storage = parts.iter().position(|p| p.eq_ignore_ascii_case("storage"));
+        let out = match (last_saves, storage) {
+            (Some(at), _) => inside_saves(&parts[at + 1..], title_id)?,
+            (None, Some(at)) => {
+                let rest = &parts[at + 1..];
+                if rest.is_empty() {
+                    return None;
                 }
-            } else {
-                for p in rest {
-                    out.push(p);
-                }
+                let mut out = PathBuf::from("storage");
+                out.extend(rest);
+                out
             }
-            out
-        } else {
-            inside_saves(&parts, title_id)?
+            (None, None) => inside_saves(&parts, title_id)?,
         };
 
         (!out.as_os_str().is_empty()
             && out.components().all(|c| matches!(c, Component::Normal(_))))
         .then_some(out)
+    }
+
+    /// Why an archive or a folder has nothing we can import.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NothingToImport {
+        /// No whole save of this title's.
+        NoSave,
+        /// Only saves of another title (its service configuration ID).
+        OtherTitle(String),
+        /// Saves of several players, none of them ours.
+        ManyPlayers,
+        /// The same save in several folders, as in an archive of old backups.
+        ManySets,
+    }
+
+    impl NothingToImport {
+        fn message(&self) -> &'static str {
+            match self {
+                Self::NoSave => "there is no save of this game in it",
+                Self::OtherTitle(_) => "the saves in it belong to another game",
+                Self::ManyPlayers => "it holds the saves of several players; import one of them",
+                Self::ManySets => {
+                    "it holds the same save in several folders (old backups?); import one of them"
+                }
+            }
+        }
+    }
+
+    /// A folder with older copies of the saves, by our own names for them.
+    fn is_older_copy(p: &str) -> bool {
+        let p = p.to_ascii_lowercase();
+        p == BACKUPS
+            || p == PENDING
+            || [".tmp-", ".import-apply-", ".save-import-", NOT_APPLIED].iter().any(|own| p.starts_with(own))
+    }
+
+    /// `<container>/v<N>/manifest`: the file that makes a container a save.
+    fn is_manifest(below: &[String]) -> bool {
+        let [container, version, file] = below else { return false };
+        let number = version.strip_prefix('v').unwrap_or_default();
+        is_container_dir(container)
+            && file == "manifest"
+            && !number.is_empty()
+            && number.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    /// What an archive or a folder has to import, by its place below the title's folder.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ToImport {
+        /// The files of the saves.
+        pub files: Vec<(PathBuf, Vec<u8>)>,
+        /// The folders of containers that are named in it and have no save. They
+        /// have to be staged, empty: [`apply_staged_dir`] tells by them that the set
+        /// is not all there was, keeps the player's own save of that name and says so.
+        pub damaged: Vec<PathBuf>,
+    }
+
+    /// The entries of an archive or a folder to import as saves; `storage/` and
+    /// the player's own settings are never among them. An entry whose name ends
+    /// with `/` is a folder.
+    ///
+    /// Archives come packed by hand from any level, also of the whole data folder
+    /// with its older backups. So an entry counts only in a folder with a whole
+    /// save (`<container>/v<N>/manifest`), a container without one is only named,
+    /// older copies count only when there is nothing else, and two copies of one
+    /// save are refused instead of being mixed.
+    pub fn saves_to_import(
+        raw: Vec<(String, Vec<u8>)>,
+        title_id: &str,
+    ) -> Result<ToImport, NothingToImport> {
+        struct Found {
+            /// The folder the containers lie in, as the archive has it.
+            set: String,
+            player: Option<String>,
+            older_copy: bool,
+            /// The path from the container on.
+            below: Vec<String>,
+            rel: PathBuf,
+            data: Vec<u8>,
+            is_folder: bool,
+        }
+        let mut other_title: Option<String> = None;
+        let mut found: Vec<Found> = Vec::new();
+        for (mut name, data) in raw {
+            let is_folder = name.ends_with(['/', '\\']);
+            if is_folder {
+                // Its place is that of a file in it.
+                name.push('-');
+            }
+            let parts = segments(&name);
+            if other_title.is_none() {
+                other_title = parts
+                    .iter()
+                    .find(|p| is_other_scid(p, title_id))
+                    .map(|p| (*p).to_owned());
+            }
+            let Some(rel) = normalize_save_entry_for_title(&name, title_id)
+                .filter(|rel| rel.starts_with(NEEDED))
+            else {
+                continue;
+            };
+            // `saves/<user>/<configuration>` are ours; the rest is the end of the entry's own path.
+            let below: Vec<String> = rel
+                .components()
+                .skip(3)
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect();
+            let folder = &parts[..parts.len().saturating_sub(below.len())];
+            found.push(Found {
+                set: folder.join("/").to_ascii_lowercase(),
+                player: folder
+                    .iter()
+                    .rev()
+                    .find(|p| is_hex(p, 16))
+                    .map(|p| p.to_ascii_uppercase()),
+                older_copy: folder.iter().any(|p| is_older_copy(p) || is_zero_scid(p)),
+                below,
+                rel,
+                data,
+                is_folder,
+            });
+        }
+
+        let container = |f: &Found| f.below.first().map(|c| c.to_ascii_lowercase());
+        let whole: BTreeSet<(String, Option<String>)> = found
+            .iter()
+            .filter(|f| is_manifest(&f.below) && !f.data.is_empty())
+            .map(|f| (f.set.clone(), container(f)))
+            .collect();
+        if whole.is_empty() {
+            return Err(other_title.map_or(NothingToImport::NoSave, NothingToImport::OtherTitle));
+        }
+        let in_container = |f: &Found| f.below.first().is_some_and(|c| is_container_dir(c));
+        found.retain(|f| in_container(f) || whole.iter().any(|(set, _)| *set == f.set));
+        // From here on only the whole ones decide what is taken; the others are looked at last.
+        let (mut found, mut damaged): (Vec<Found>, Vec<Found>) = found
+            .into_iter()
+            .partition(|f| !in_container(f) || whole.contains(&(f.set.clone(), container(f))));
+        if found.iter().any(|f| !f.older_copy) {
+            found.retain(|f| !f.older_copy);
+            damaged.retain(|f| !f.older_copy);
+        }
+
+        let players: BTreeSet<String> = found.iter().filter_map(|f| f.player.clone()).collect();
+        if players.len() > 1 {
+            let ours = default_user();
+            if !players.contains(&ours) {
+                return Err(NothingToImport::ManyPlayers);
+            }
+            found.retain(|f| f.player.as_ref().is_none_or(|p| *p == ours));
+            damaged.retain(|f| f.player.as_ref().is_none_or(|p| *p == ours));
+        }
+
+        let mut set_of: BTreeMap<String, String> = BTreeMap::new();
+        for f in &found {
+            let Some(name) = container(f).filter(|name| is_container_dir(name)) else {
+                continue;
+            };
+            if *set_of.entry(name).or_insert_with(|| f.set.clone()) != f.set {
+                return Err(NothingToImport::ManySets);
+            }
+        }
+        // `saves/<user>/<configuration>/<container>`, where there is no whole one of that name.
+        let damaged: BTreeSet<PathBuf> = damaged
+            .iter()
+            .filter(|f| container(f).is_some_and(|name| !set_of.contains_key(&name)))
+            .map(|f| f.rel.components().take(4).collect())
+            .collect();
+        Ok(ToImport {
+            files: found
+                .into_iter()
+                .filter(|f| !f.is_folder)
+                .map(|f| (f.rel, f.data))
+                .collect(),
+            damaged: damaged.into_iter().collect(),
+        })
     }
 
     pub fn normalize_save_entry(raw_name: &str) -> Option<PathBuf> {
@@ -4686,7 +5120,346 @@ pub mod save_share {
                 }
                 copy_dir(&entry.path(), &target, include_settings)?;
             } else if ft.is_file() {
-                std::fs::copy(entry.path(), &target)?;
+                copy_file(&entry.path(), &target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Renames a folder of saves. Windows refuses that while anybody holds a file
+    /// in it, and a virus scanner looks into the files that were just written:
+    /// asked again for about a second.
+    fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
+        const RETRY_MS: [u64; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
+        let mut delays = RETRY_MS.into_iter();
+        loop {
+            match std::fs::rename(from, to) {
+                Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
+                    let Some(ms) = delays.next() else { return Err(e) };
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                done => return done,
+            }
+        }
+    }
+
+    /// Puts back the saves an import was just taking the place of when it was cut
+    /// off (the power, the end of the process) or could not undo a failure: they
+    /// are in its work folder's `previous`, the new ones still wait in `prepared`
+    /// and none are in place. Returns the parts put back.
+    ///
+    /// Only that state is touched. Where saves are in place, whatever an import
+    /// left behind stays as it is. With several such folders (older versions put
+    /// nothing back) the newest counts, and none of them is removed.
+    fn put_back_after_a_cut(title_dir: &Path) -> io::Result<Vec<&'static str>> {
+        let mut back = Vec::new();
+        for part in PARTS {
+            let live = title_dir.join(part);
+            if holds_a_file(&live, true)? {
+                continue;
+            }
+            // A newer one whose import was through is no reason to take an older one unasked.
+            let left = leftovers(title_dir, part)?;
+            let Some(newest) = left.first().filter(|l| l.cut) else { continue };
+            // Folders without a file are what a start makes.
+            remove_empty(&live)?;
+            rename_folder(&newest.previous.join(part), &live)?;
+            back.push(part);
+            // Nothing of the player's is left in it once `previous` is empty.
+            if works_in(title_dir)?.len() == 1 && std::fs::remove_dir(&newest.previous).is_ok() {
+                let _ = std::fs::remove_dir_all(&newest.work);
+            }
+        }
+        Ok(back)
+    }
+
+    /// For whoever starts the title or changes its saves, before they are looked
+    /// at: puts those of a cut import back and names the parts. Fails while none
+    /// are in place and the work folder of an import still holds some, with a text
+    /// for the player that names the folder: the title would begin a new game, and
+    /// with that in place the old saves would stay hidden for good.
+    pub fn saves_in_place(title_dir: &Path) -> Result<Vec<&'static str>, String> {
+        let back = put_back_after_a_cut(title_dir).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "saves: those of before an import that was cut off could not be put back");
+            Vec::new()
+        });
+        if !back.is_empty() {
+            tracing::warn!(parts = %back.join(", "), "saves: an import was cut off, those of before it are back");
+        }
+        let Some(left) = left_behind(title_dir) else { return Ok(back) };
+        Err(format!(
+            "Your saves are not in their place: an earlier import did not finish, and {RECOVERY_AT} {}. \
+             Wait a minute and try again. If this message comes again, move the folder \"saves\" from there \
+             to {}. If you do not want these saves, move {} to another place",
+            left.previous.display(),
+            title_dir.display(),
+            left.work.display()
+        ))
+    }
+
+    /// Since when the saves of a title's folder lie in the work folder of an
+    /// import, with none in place; `None` if they do not.
+    pub fn saves_aside_since(title_dir: &Path) -> Option<SystemTime> {
+        left_behind(title_dir).map(|left| left.at)
+    }
+
+    /// The player's saves in the work folder of an import, while there are none
+    /// in place. The settings alone are no save.
+    fn left_behind(title_dir: &Path) -> Option<Leftover> {
+        if holds_a_file(&title_dir.join(NEEDED), false).unwrap_or(false) {
+            return None;
+        }
+        let left = leftovers(title_dir, NEEDED).ok()?;
+        left.into_iter()
+            .find(|l| holds_a_file(&l.previous.join(NEEDED), false).unwrap_or(true))
+    }
+
+    /// The player's `saves` or `storage` in the work folder of an import.
+    struct Leftover {
+        work: PathBuf,
+        /// The folder in it that `part` lies in.
+        previous: PathBuf,
+        /// The new ones never came into place: the import was cut off.
+        cut: bool,
+        /// Of `saves`: the title finds at least one save in it. A clean-up that
+        /// was cut off leaves a part of them.
+        whole: bool,
+        /// When it was put there.
+        at: SystemTime,
+    }
+
+    /// The work folders of imports in a title's folder.
+    fn works_in(title_dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(title_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut works = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(APPLY_WORK) {
+                works.push(entry.path());
+            }
+        }
+        Ok(works)
+    }
+
+    /// What imports left behind of `part`, the one to take first: whole ones
+    /// before others, then the newest. One that cannot be looked into counts as whole.
+    fn leftovers(title_dir: &Path, part: &str) -> io::Result<Vec<Leftover>> {
+        let ours = our_folder(title_dir);
+        let mut left = Vec::new();
+        for work in works_in(title_dir)? {
+            let previous = work.join("previous");
+            let old = previous.join(part);
+            if !holds_a_file(&old, true).unwrap_or(true) {
+                continue;
+            }
+            let whole = part != NEEDED
+                || containers_in(&old.join(&ours)).map_or(true, |found| {
+                    found.iter().any(|name| {
+                        crate::modules::xgamesave::holds_a_save(&old.join(&ours).join(name)).unwrap_or(true)
+                    })
+                });
+            left.push(Leftover {
+                cut: work.join("prepared").join(part).is_dir(),
+                whole,
+                // The folder's own time is that of the last rename into it.
+                at: std::fs::metadata(&previous).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH),
+                work,
+                previous,
+            });
+        }
+        left.sort_by_key(|l| std::cmp::Reverse((l.whole, l.at)));
+        Ok(left)
+    }
+
+    /// Whether there is a file, or a link to anywhere, below `dir`; with
+    /// `settings` false the player's settings do not count.
+    fn holds_a_file(dir: &Path, settings: bool) -> io::Result<bool> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !settings && is_settings(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            if !entry.file_type()?.is_dir() || holds_a_file(&entry.path(), settings)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Removes a folder with nothing but folders in it, if it is there. A file or
+    /// a link stops it: neither is ever removed by this.
+    fn remove_empty(dir: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::other(format!("{} is in the way", dir.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        }
+        for entry in std::fs::read_dir(dir)? {
+            remove_empty(&entry?.path())?;
+        }
+        std::fs::remove_dir(dir)
+    }
+
+    /// Where the title looks for its saves below `saves`. The title's folder is
+    /// named by its ID, under whose configuration it looks.
+    fn our_folder(title_dir: &Path) -> PathBuf {
+        let title_id = title_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| is_hex(n, 8))
+            .unwrap_or(DEFAULT_TITLE_ID);
+        Path::new(&default_user()).join(scid_for_title(title_id))
+    }
+
+    /// Fails where a link to another place (a junction, a symbolic link) is below
+    /// `dir`: the copies and the backup of an import pass one by, and it goes with
+    /// the folder it is in.
+    pub fn refuse_links(dir: &Path) -> io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(link_refused(&entry.path()));
+            }
+            if kind.is_dir() {
+                refuse_links(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails where `dir` itself is such a link: an import puts a plain folder in its
+    /// place, and what is saved from then on would no longer go where the player wants it.
+    fn refuse_linked_folder(dir: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::other(
+                xiaohu_core::i18n::format("saves.folder_is_link", &[&dir.display()]),
+            )),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// The error for a link among the saves.
+    pub fn link_refused(link: &Path) -> io::Error {
+        io::Error::other(format!(
+            "{} is a link to another place, and an import would neither copy nor back up what is \
+             there; put the folder itself in the link's place first",
+            link.display()
+        ))
+    }
+
+    /// Copies one file and waits for it to be on the drive: the folder it came
+    /// from is removed once the import is in place, and the power may go right
+    /// after.
+    fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::copy(from, to)?;
+        // The copy is whole here. A file marked read-only is copied with its
+        // mark and cannot be opened for the flush.
+        match std::fs::OpenOptions::new().write(true).open(to) {
+            Ok(file) => file.sync_all(),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// The containers in the folder of our user and title, without the player's
+    /// settings; none without that folder.
+    fn containers_in(ours: &Path) -> io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(ours) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_dir() && is_container_dir(&name) && !is_settings(&name) {
+                found.push(name);
+            }
+        }
+        found.sort();
+        Ok(found)
+    }
+
+    fn named(name: &str, in_these: &[String]) -> bool {
+        in_these.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether these are all of a player's saves, to take the place of all there
+    /// are: the title's `Player` container and at least one save. A save somebody
+    /// shares comes without `Player`, and `Player` alone is no save.
+    fn is_whole_set(containers: &[String]) -> bool {
+        let player = |n: &String| {
+            n.split_once('~')
+                .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("Player"))
+        };
+        containers.iter().any(player) && !containers.iter().all(player)
+    }
+
+    /// Of the player's `own` containers, first those an import takes the place of
+    /// and then those it leaves only in the backup, as [`apply_staged_dir`] does it:
+    /// said when the import is staged, before anything of it is done.
+    fn given_up(own: Vec<String>, taken: &[String], damaged: &[String]) -> (Vec<String>, Vec<String>) {
+        let (replaced, others): (Vec<String>, Vec<String>) =
+            own.into_iter().partition(|name| named(name, taken));
+        let left_out = if is_whole_set(taken) {
+            others.into_iter().filter(|name| !named(name, damaged)).collect()
+        } else {
+            Vec::new()
+        };
+        (replaced, left_out)
+    }
+
+    /// The containers of an import the title would find no save in. In the place
+    /// of a save of the player's own, such a one would be a lost save.
+    fn damaged_in(ours: &Path) -> io::Result<Vec<String>> {
+        let mut damaged = Vec::new();
+        for name in containers_in(ours)? {
+            if !crate::modules::xgamesave::holds_a_save(&ours.join(&name))? {
+                damaged.push(name);
+            }
+        }
+        Ok(damaged)
+    }
+
+    /// Copies what `new` lacks of `old`: whole folders from `<user>/<configuration>`
+    /// (`depth` 2) on, so that no save is put together from two. The settings are
+    /// left to [`keep_settings`]; a container being deleted (`.gone`) stays deleted.
+    fn keep_others(old: &Path, new: &Path, depth: usize) -> io::Result<()> {
+        for entry in std::fs::read_dir(old)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            let target = new.join(&name);
+            let ft = entry.file_type()?;
+            if is_settings(&text) || text.ends_with(".gone") {
+                continue;
+            }
+            if ft.is_dir() && depth < 2 {
+                std::fs::create_dir_all(&target)?;
+                keep_others(&entry.path(), &target, depth + 1)?;
+            } else if target.try_exists()? {
+                continue;
+            } else if ft.is_dir() {
+                copy_dir(&entry.path(), &target, true)?;
+            } else if ft.is_file() {
+                copy_file(&entry.path(), &target)?;
             }
         }
         Ok(())
@@ -4752,6 +5525,12 @@ pub mod save_share {
     /// When `keep_existing_settings` is true, existing `SettingsProfileSettings*` containers in
     /// `title_dir` are copied into the replacement before the swap. When `backups_dir` is `Some`,
     /// any existing saves are zipped into `<backups_dir>/saves-backup-<timestamp>.zip` first.
+    ///
+    /// An import with less than a whole set of saves (`is_whole_set`) takes the
+    /// place of the containers it has and of no other. Containers the title could
+    /// not read are not taken over; with none left, nothing is changed. Nor is it
+    /// with a link among the saves ([`refuse_links`]).
+    ///
     /// On success, `staged_dir` is removed cleanly.
     pub fn apply_staged_dir(
         title_dir: &Path,
@@ -4759,6 +5538,7 @@ pub mod save_share {
         backups_dir: Option<&Path>,
         keep_existing_settings: bool,
     ) -> Result<Option<AppliedImport>, String> {
+        saves_in_place(title_dir)?;
         if !staged_dir.join(NEEDED).is_dir() {
             return Ok(None);
         }
@@ -4769,7 +5549,14 @@ pub mod save_share {
             .into_iter()
             .filter(|&part| part == NEEDED || staged_dir.join(part).is_dir())
             .collect();
-        let work = WorkDir::new_in(title_dir, ".import-apply-")
+        for part in &parts {
+            refuse_linked_folder(&title_dir.join(part))
+                .and_then(|()| refuse_links(&title_dir.join(part)))
+                .and_then(|()| refuse_links(&staged_dir.join(part)))
+                .map_err(|e| e.to_string())?;
+        }
+        let ours = our_folder(title_dir);
+        let work = WorkDir::new_in(title_dir, APPLY_WORK)
             .map_err(|e| format!("create apply work dir: {e}"))?;
         let prepared = work.path().join("prepared");
         let previous = work.path().join("previous");
@@ -4777,13 +5564,54 @@ pub mod save_share {
         std::fs::create_dir(&previous).map_err(|e| format!("create previous dir: {e}"))?;
 
         let mut originals: Vec<&str> = Vec::with_capacity(parts.len());
+        let (mut kept, mut replaced, mut left_out) = (Vec::new(), Vec::new(), Vec::new());
+        let mut damaged = Vec::new();
         for &part in &parts {
             let old = title_dir.join(part);
             let next = prepared.join(part);
             copy_dir(&staged_dir.join(part), &next, false)
                 .map_err(|e| format!("prepare {part}: {e}"))?;
+            let next_ours = next.join(&ours);
+            let mut taken = Vec::new();
+            if part == NEEDED {
+                let check = |e: io::Error| format!("check the import: {e}");
+                damaged = damaged_in(&next_ours).map_err(check)?;
+                for name in &damaged {
+                    std::fs::remove_dir_all(next_ours.join(name)).map_err(check)?;
+                }
+                taken = containers_in(&next_ours).map_err(check)?;
+                if taken.is_empty() {
+                    return Err("it holds no whole save the game could read".to_owned());
+                }
+            }
             match std::fs::metadata(&old) {
                 Ok(meta) if meta.is_dir() => {
+                    if part == NEEDED {
+                        let old_ours = old.join(&ours);
+                        let own = containers_in(&old_ours)
+                            .map_err(|e| format!("look at the saves there are: {e}"))?;
+                        if is_whole_set(&taken) {
+                            // Where the import's copy is damaged, the player's own stays.
+                            for name in own.iter().filter(|n| named(n, &damaged)) {
+                                copy_dir(&old_ours.join(name), &next_ours.join(name), true)
+                                    .map_err(|e| format!("keep {name}: {e}"))?;
+                            }
+                        } else {
+                            keep_others(&old, &next, 0)
+                                .map_err(|e| format!("keep the saves it does not have: {e}"))?;
+                        }
+                        let now = containers_in(&next_ours)
+                            .map_err(|e| format!("look at the new saves: {e}"))?;
+                        for name in own {
+                            if named(&name, &taken) {
+                                replaced.push(name);
+                            } else if named(&name, &now) {
+                                kept.push(name);
+                            } else {
+                                left_out.push(name);
+                            }
+                        }
+                    }
                     if keep_existing_settings {
                         keep_settings(&old, &next)
                             .map_err(|e| format!("preserve settings in {part}: {e}"))?;
@@ -4809,7 +5637,7 @@ pub mod save_share {
         // On any rename failure, reverse every rename that already succeeded.
         let mut moves: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(2 * parts.len() + 1);
         let mut move_path = |from: PathBuf, to: PathBuf| -> io::Result<()> {
-            std::fs::rename(&from, &to)?;
+            rename_folder(&from, &to)?;
             moves.push((from, to));
             Ok(())
         };
@@ -4827,14 +5655,14 @@ pub mod save_share {
         if let Err(err) = applied {
             let mut restore_err = None;
             for (from, to) in moves.into_iter().rev() {
-                if let Err(re) = std::fs::rename(&to, &from) {
+                if let Err(re) = rename_folder(&to, &from) {
                     let _ = restore_err.get_or_insert(re);
                 }
             }
             if let Some(re) = restore_err {
                 let recovery = work.into_kept_path();
                 return Err(format!(
-                    "could not apply save import ({err}); rollback failed ({re}); recovery files are at {}",
+                    "could not apply save import ({err}); rollback failed ({re}); {RECOVERY_AT} {}",
                     recovery.display()
                 ));
             }
@@ -4844,6 +5672,10 @@ pub mod save_share {
         Ok(Some(AppliedImport {
             backup,
             parts: parts.into_iter().map(str::to_owned).collect(),
+            kept,
+            replaced,
+            left_out,
+            damaged,
         }))
     }
 
@@ -4855,19 +5687,184 @@ pub mod save_share {
         let title_dir = data_dir.join(title_id);
         let pending = title_dir.join(PENDING);
         let backups_dir = title_dir.join(BACKUPS);
+        let back = saves_in_place(&title_dir)?;
         let Some(applied) = apply_staged_dir(&title_dir, &pending, Some(&backups_dir), true)?
         else {
-            return Ok(None);
+            return Ok((!back.is_empty())
+                .then(|| "an import was cut off; the saves of before it are back in place".to_owned()));
         };
         let parts_list = applied.parts.join(", ");
-        let msg = match applied.backup {
+        let own = applied.own_saves();
+        let mut msg = match applied.backup {
             Some(backup) => format!(
                 "applied pending save import ({parts_list}); previous saves backed up to {}",
                 backup.display()
             ),
             None => format!("applied pending save import ({parts_list})"),
         };
+        if !own.is_empty() {
+            msg.push_str("; ");
+            msg.push_str(&own);
+        }
         Ok(Some(msg))
+    }
+
+    /// Puts the import that waits in a title's folder aside, where no start looks for
+    /// it, and returns its new place; `None` without one. Nothing of it is deleted.
+    fn set_aside(title_dir: &Path) -> io::Result<Option<PathBuf>> {
+        let pending = title_dir.join(PENDING);
+        match std::fs::symlink_metadata(&pending) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let base = format!("{NOT_APPLIED}{}", stamp().replace(' ', "_"));
+        for n in 0..1000u32 {
+            let place = title_dir.join(if n == 0 { base.clone() } else { format!("{base}-{n}") });
+            if std::fs::symlink_metadata(&place).is_ok() {
+                continue;
+            }
+            rename_folder(&pending, &place)?;
+            return Ok(Some(place));
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{base} is there already")))
+    }
+
+    /// [`set_aside`]; the error is a text for the player, who has to do it then.
+    fn set_aside_or_say(title_dir: &Path) -> Result<Option<PathBuf>, String> {
+        set_aside(title_dir).map_err(|e| {
+            let pending = title_dir.join(PENDING);
+            xiaohu_core::i18n::format("saves.import_stuck", &[&pending.display(), &e])
+        })
+    }
+
+    /// [`apply_staged_dir`] for an import made beside the game. One staged in the
+    /// menu before it would go over it at the next start: it is put aside first, and
+    /// its new place is returned. When this import fails, that one waits as before.
+    pub fn apply_instead_of_pending(
+        title_dir: &Path,
+        staged_dir: &Path,
+        backups_dir: &Path,
+    ) -> Result<Option<(AppliedImport, Option<PathBuf>)>, String> {
+        let aside = set_aside_or_say(title_dir)?;
+        let failed = match apply_staged_dir(title_dir, staged_dir, Some(backups_dir), true) {
+            Ok(Some(applied)) => return Ok(Some((applied, aside))),
+            failed => failed,
+        };
+        let mut more = String::new();
+        if let Some(place) = aside
+            && let Err(e) = rename_folder(&place, &title_dir.join(PENDING))
+        {
+            tracing::warn!(error = %e, place = %place.display(), "saves: the import staged in the menu stays put aside");
+            more = format!("; the import staged in the F1 menu is now in {}", place.display());
+        }
+        failed.map(|_| None).map_err(|why| format!("{why}{more}"))
+    }
+
+    /// Whether the title was started since the import in a title's folder was
+    /// staged. A start of this version applies it or puts it aside; an earlier one
+    /// left it waiting when it could not, and the player has played on since. The
+    /// copy of the saves each start makes (`saves-<date>-<time>`) tells, and so does
+    /// the backup of an import made after it (`saves-backup-<date>-<time>.zip`).
+    fn started_since_staged(title_dir: &Path) -> bool {
+        let time_of = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified());
+        let Ok(staged) = time_of(&title_dir.join(PENDING)) else { return false };
+        let Ok(backups) = std::fs::read_dir(title_dir.join(BACKUPS)) else { return false };
+        backups.flatten().any(|entry| {
+            tells_of_later(&entry.file_name().to_string_lossy())
+                && time_of(&entry.path()).is_ok_and(|started| started > staged)
+        })
+    }
+
+    /// Makes the import staged in a title's folder newer than the backup its own
+    /// failed attempt left: nobody plays before the next start, which may apply it.
+    fn waits_from_now(title_dir: &Path) {
+        let mark = title_dir.join(PENDING).join(".waits");
+        if std::fs::write(&mark, "").is_ok() {
+            let _ = std::fs::remove_file(&mark);
+        }
+    }
+
+    /// Whether a name in the folder of backups tells of play or of an import: the
+    /// copy a start makes, or the zip written before saves are replaced.
+    fn tells_of_later(name: &str) -> bool {
+        is_copy_of_a_start(name)
+            || name.strip_suffix(".zip").and_then(|n| n.strip_prefix("saves-backup-")).is_some_and(|stamp| {
+                stamp.starts_with(|c: char| c.is_ascii_digit())
+            })
+    }
+
+    /// `saves-<8 digits>-<6 digits>`, perhaps with a number behind it.
+    fn is_copy_of_a_start(name: &str) -> bool {
+        let Some(stamp) = name.strip_prefix("saves-").and_then(|rest| rest.as_bytes().get(..15)) else {
+            return false;
+        };
+        stamp.iter().enumerate().all(|(at, b)| if at == 8 { *b == b'-' } else { b.is_ascii_digit() })
+    }
+
+    /// What a start did with the import staged in the menu.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub struct ImportAtStart {
+        /// For the log, when it was applied.
+        pub applied: Option<String>,
+        /// For the player, when it was put aside: it is said this once.
+        pub put_aside: Vec<String>,
+    }
+
+    /// For a start of the title, before it looks at its saves: applies the import
+    /// staged in the menu, or puts it aside. It never waits on for a later start,
+    /// which would put it over all that was played until then.
+    ///
+    /// Fails with a text for the player, and the title must not start then: the
+    /// saves are not in their place, or the import can be neither applied nor put
+    /// aside. As nobody plays, it may wait for the next start.
+    pub fn import_at_start(data_dir: &Path, title_id: &str) -> Result<ImportAtStart, String> {
+        let title_dir = data_dir.join(title_id);
+        let mut done = ImportAtStart::default();
+        saves_in_place(&title_dir)?;
+        if started_since_staged(&title_dir) {
+            if let Some(place) = set_aside_or_say(&title_dir)? {
+                done.put_aside.push(xiaohu_core::i18n::format("saves.import_outdated", &[&place.display()]));
+            }
+        } else {
+            match apply_pending_import(data_dir, title_id) {
+                Ok(applied) => done.applied = applied,
+                Err(why) => {
+                    tracing::warn!(error = %why, "saves: the import staged in the menu failed");
+                    // It may have failed half-way: never into a new game while the old saves lie aside,
+                    // nor into the import's while the text says that nothing was changed.
+                    let back = saves_in_place(&title_dir)?;
+                    if why.contains(RECOVERY_AT) && !back.contains(&NEEDED) {
+                        return Err(why);
+                    }
+                    // They are back in place here, whatever it says of that.
+                    let why = why.split("; rollback failed").next().unwrap_or_default();
+                    match set_aside_or_say(&title_dir) {
+                        Ok(Some(place)) => done
+                            .put_aside
+                            .push(xiaohu_core::i18n::format("saves.import_failed", &[&why, &place.display()])),
+                        Ok(None) => {}
+                        Err(e) => {
+                            waits_from_now(&title_dir);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+        // Staged while the title ran on ID 0, which it has left now: a return to it must
+        // not find it. Last, because that folder can be a link to this one.
+        if title_id != ZERO_TITLE_ID {
+            match set_aside(&data_dir.join(ZERO_TITLE_ID)) {
+                Ok(Some(place)) => done
+                    .put_aside
+                    .push(xiaohu_core::i18n::format("saves.import_other_folder", &[&place.display()])),
+                Ok(None) => {}
+                // Nothing is played from there: no save is at risk, and the next start tries again.
+                Err(e) => tracing::warn!(error = %e, "saves: the import that waits in 00000000 stays there"),
+            }
+        }
+        Ok(done)
     }
 
     /// Exports the current title's `saves` and `storage` to a timestamped `.zip`
@@ -4919,9 +5916,13 @@ pub mod save_share {
         items.into_iter().map(|(_, n)| n).collect()
     }
 
+    /// Writes `entries` beside `import-pending` and puts them in its place once
+    /// all are on the drive and `check` has nothing against the folder they are in.
+    /// It may add to that folder.
     fn stage_entries_atomically(
         data: &Path,
         entries: &[(PathBuf, Vec<u8>)],
+        check: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<PathBuf, String> {
         use std::io::Write as _;
         std::fs::create_dir_all(data).map_err(|e| format!("create title data dir: {e}"))?;
@@ -4938,21 +5939,22 @@ pub mod save_share {
                 .and_then(|()| f.sync_all())
                 .map_err(|e| format!("write failed: {e}"))?;
         }
+        check(work.path())?;
         let pending = data.join(PENDING);
         let prev = if pending.exists() {
             let old = WorkDir::new_in(data, ".tmp-import-pending-old-")
                 .map_err(|e| format!("allocate old-pending dir: {e}"))?;
             let old_path = old.into_kept_path();
             let _ = std::fs::remove_dir(&old_path);
-            std::fs::rename(&pending, &old_path)
+            rename_folder(&pending, &old_path)
                 .map_err(|e| format!("replace existing import-pending: {e}"))?;
             Some(old_path)
         } else {
             None
         };
-        if let Err(e) = std::fs::rename(work.path(), &pending) {
+        if let Err(e) = rename_folder(work.path(), &pending) {
             if let Some(old_path) = prev {
-                let _ = std::fs::rename(&old_path, &pending);
+                let _ = rename_folder(&old_path, &pending);
             }
             return Err(format!("publish import-pending: {e}"));
         }
@@ -4963,8 +5965,34 @@ pub mod save_share {
         Ok(pending)
     }
 
-    /// Backs up current saves, then stages `name` from `Saves` into
+    /// The folders of containers below `root`, as an archive has its folders: a copy
+    /// that was cut off can have made one and written nothing into it.
+    fn container_folders(
+        root: &Path,
+        rel: &Path,
+        out: &mut Vec<(String, Vec<u8>)>,
+    ) -> io::Result<()> {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let next = rel.join(&name);
+            if is_container_dir(&name) {
+                out.push((format!("{}/", next.to_string_lossy().replace('\\', "/")), Vec::new()));
+            } else {
+                container_folders(&entry.path(), &next, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Backs up current saves, then stages the saves of `name` from `Saves` into
     /// `<data>\<title>\import-pending` to apply cleanly at the next start.
+    ///
+    /// Only saves: `storage` holds the settings of whoever packed the archive
+    /// (HDR, brightness, the picture's quality), and an export has it in it.
     pub(crate) fn stage_import(name: &str) -> Result<String, String> {
         let data = data_dir().ok_or_else(|| "save data folder unavailable".to_owned())?;
         let share = share_dir().ok_or_else(|| "Saves folder unavailable".to_owned())?;
@@ -4972,49 +6000,96 @@ pub mod save_share {
         if !src.exists() {
             return Err(format!("{name} not found in Saves"));
         }
+        // Said here and not only in the log of the next start.
+        refuse_linked_folder(&data.join(NEEDED))
+            .and_then(|()| refuse_links(&data.join(NEEDED)))
+            .map_err(|e| e.to_string())?;
 
-        // Collect entries from zip or folder.
+        // Collect entries from zip or folder; a folder's own name counts, it can be a container's.
         let raw_entries: Vec<(String, Vec<u8>)> = if src.is_file() {
             let bytes = std::fs::read(&src).map_err(|e| format!("read zip failed: {e}"))?;
             read_zip(&bytes).map_err(|e| format!("invalid zip: {e}"))?
         } else {
             let mut out = Vec::new();
-            collect_files(&src, Path::new(""), &mut out)
+            refuse_links(&src)
+                .and_then(|()| collect_files(&src, Path::new(name), &mut out))
+                .and_then(|()| container_folders(&src, Path::new(name), &mut out))
                 .map_err(|e| format!("read folder failed: {e}"))?;
             out
         };
+        // The title looks below the configuration of the ID it runs with, which is 0 for a player whose saves stayed
+        // there: an archive has the game's own.
+        let ours = Path::new(NEEDED)
+            .join(default_user())
+            .join(scid_for_title(&format!("{:08X}", crate::runtime::title().id)));
+        let found = saves_to_import(raw_entries, &current_title_id())
+            .map_err(|why| why.message().to_owned())?;
+        let place = |rel: &Path| ours.join(rel.components().skip(3).collect::<PathBuf>());
+        let entries: Vec<(PathBuf, Vec<u8>)> =
+            found.files.into_iter().map(|(rel, data)| (place(&rel), data)).collect();
 
-        let title_id = current_title_id();
-        let normalized: Vec<(PathBuf, Vec<u8>)> = raw_entries
-            .into_iter()
-            .filter_map(|(k, v)| normalize_save_entry_for_title(&k, &title_id).map(|p| (p, v)))
-            .collect();
-        let has_saves = normalized.iter().any(|(p, _)| {
-            p.components()
-                .next()
-                .and_then(|c| c.as_os_str().to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(NEEDED))
-        });
-        if !has_saves {
-            return Err("archive contains no saves/ folder".to_owned());
+        let instead = if data.join(PENDING).exists() { ", instead of the import staged before" } else { "" };
+        let mut more = String::new();
+        if let Err(e) = back_up_before_import(&data, &share) {
+            tracing::warn!(error = %e, "save_share: no backup in Saves before the import");
+            more.push_str(&format!(
+                ". No copy of your saves went to Saves ({e}); the next start makes one before it applies this"
+            ));
         }
+        let mut damaged = Vec::new();
+        let (mut replaced, mut left_out) = (Vec::new(), Vec::new());
+        let pending = stage_entries_atomically(&data, &entries, |staged| {
+            let check = |e: io::Error| format!("check the import: {e}");
+            // The damaged ones stay in until the import is applied: there they keep the
+            // player's own save of that name in its place.
+            for rel in &found.damaged {
+                std::fs::create_dir_all(staged.join(place(rel))).map_err(check)?;
+            }
+            damaged = damaged_in(&staged.join(&ours)).map_err(check)?;
+            let mut taken = containers_in(&staged.join(&ours)).map_err(check)?;
+            taken.retain(|name| !named(name, &damaged));
+            if taken.is_empty() {
+                return Err("the saves in it are damaged".to_owned());
+            }
+            let own = containers_in(&data.join(&ours))
+                .map_err(|e| format!("look at the saves there are: {e}"))?;
+            (replaced, left_out) = given_up(own, &taken, &damaged);
+            Ok(())
+        })?;
+        if !damaged.is_empty() {
+            more.push_str(&format!(
+                ". Damaged in it and left out: {} (your own of that name stays)",
+                save_names(&damaged)
+            ));
+        }
+        // The player's own first: the menu has two lines for all of it.
+        let mut own = String::new();
+        for (key, of) in [("menu.import.only_in_backup", &left_out), ("menu.import.replaces", &replaced)] {
+            if !of.is_empty() {
+                own.push_str(". ");
+                own.push_str(&xiaohu_core::i18n::format(key, &[&save_names(of)]));
+            }
+        }
+        println!("save_share     staged {} files from {} into {}{own}", entries.len(), name, pending.display());
+        Ok(format!(
+            "Staged {name} ({} files) \u{2014} applies on next start{instead}{own}{more}",
+            entries.len()
+        ))
+    }
 
-        // Back up current save before staging.
-        let mut backup_entries = Vec::new();
+    /// Zips `saves` and `storage` as they are into the `Saves` folder; without any there is nothing to do.
+    fn back_up_before_import(data: &Path, share: &Path) -> io::Result<()> {
+        let mut entries = Vec::new();
         for part in PARTS {
             let dir = data.join(part);
             if dir.is_dir() {
-                let _ = collect_files(&dir, Path::new(part), &mut backup_entries);
+                collect_files(&dir, Path::new(part), &mut entries)?;
             }
         }
-        if !backup_entries.is_empty() {
-            let backup_path = share.join(format!("backup before import {}.zip", stamp()));
-            let _ = write_zip(&backup_path, &backup_entries);
+        if entries.is_empty() {
+            return Ok(());
         }
-
-        let pending = stage_entries_atomically(&data, &normalized)?;
-        println!("save_share     staged {} files from {} into {}", normalized.len(), name, pending.display());
-        Ok(format!("Staged {name} ({} files) — applies on next start", normalized.len()))
+        write_zip(&share.join(format!("backup before import {}.zip", stamp())), &entries)
     }
 
     #[cfg(test)]
@@ -5052,6 +6127,844 @@ pub mod save_share {
         fn write_file(path: &Path, text: &str) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
+        }
+
+        // The folders of the containers, as the title's names give them.
+        const PLAYER: &str = "Player~333dc56ddffd8ea0";
+        const SLOT_0: &str = "SARC0000~f3a9b4e1a0576c96";
+        const SLOT_3: &str = "SARC0003~f3a9b3e1a0576ae3";
+        const SLOT_15: &str = "SARC0015~f3ad35e1a05a7da0";
+        const SETTINGS: &str = "SettingsProfileSettings~0b4e25fca06268d0";
+
+        /// The manifest of a container with one blob, as the title's saves have it.
+        fn manifest_of(folder: &str) -> Vec<u8> {
+            let name = folder.split_once('~').unwrap().0;
+            let mut manifest = Vec::new();
+            for text in [name, "", "data"] {
+                manifest.extend_from_slice(&(text.len() as u32).to_le_bytes());
+                manifest.extend_from_slice(text.as_bytes());
+            }
+            manifest
+        }
+
+        /// A save with one blob in the `saves` folder given; returns the blob's path.
+        fn write_save(saves: &Path, folder: &str, version: u32, text: &str) -> PathBuf {
+            let dir = saves
+                .join(default_user())
+                .join(scid_for_title(DEFAULT_TITLE_ID))
+                .join(folder)
+                .join(format!("v{version}"));
+            write_file(&dir.join("0"), text);
+            std::fs::write(dir.join("manifest"), manifest_of(folder)).unwrap();
+            dir.join("0")
+        }
+
+        /// Every file below `dir` with its bytes, by its path.
+        fn all_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+            let mut found = std::collections::BTreeMap::new();
+            let mut left = vec![dir.to_path_buf()];
+            while let Some(at) = left.pop() {
+                for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        left.push(path);
+                    } else {
+                        let bytes = std::fs::read(&path).unwrap();
+                        found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), bytes);
+                    }
+                }
+            }
+            found
+        }
+
+        fn text_of(path: &Path) -> String {
+            std::fs::read_to_string(path).unwrap_or_else(|e| format!("({e})"))
+        }
+
+        fn title_dir_of(root: &TempDir) -> PathBuf {
+            let dir = root.path().join(DEFAULT_TITLE_ID);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn one_shared_save_takes_the_place_of_no_other() {
+            let root = TempDir::new("one-slot");
+            let title_dir = title_dir_of(&root);
+            let (live, staged) = (title_dir.join("saves"), title_dir.join("staged"));
+            let player = write_save(&live, PLAYER, 10, "my player");
+            let zero = write_save(&live, SLOT_0, 3, "my slot 0");
+            let fifteen = write_save(&live, SLOT_15, 7, "my slot 15");
+            let settings = write_save(&live, SETTINGS, 2, "my settings");
+            // What is no container of the new kind stays too: an old layout's save, a copy the player made.
+            let ours = live.join(default_user()).join(scid_for_title(DEFAULT_TITLE_ID));
+            write_file(&ours.join("SARC0009/data"), "an older layout");
+            write_file(&ours.join("my copies/notes.txt"), "notes");
+            write_file(&ours.join(format!("{SLOT_3}.gone")).join("v1/0"), "deleted");
+            write_save(&staged.join("saves"), SLOT_15, 1, "their slot 15");
+
+            let backups = title_dir.join(BACKUPS);
+            let applied = apply_staged_dir(&title_dir, &staged, Some(&backups), true).unwrap().unwrap();
+            assert_eq!(text_of(&player), "my player");
+            assert_eq!(text_of(&zero), "my slot 0");
+            assert_eq!(text_of(&settings), "my settings");
+            assert_eq!(text_of(&ours.join(SLOT_15).join("v1/0")), "their slot 15");
+            assert!(!fifteen.exists(), "two saves are never mixed in one container");
+            assert_eq!(text_of(&ours.join("SARC0009/data")), "an older layout");
+            assert_eq!(text_of(&ours.join("my copies/notes.txt")), "notes");
+            assert!(!ours.join(format!("{SLOT_3}.gone")).exists());
+            assert_eq!(applied.kept, [PLAYER, SLOT_0]);
+            assert_eq!(applied.replaced, [SLOT_15]);
+            assert!(applied.left_out.is_empty() && applied.damaged.is_empty());
+            let said = applied.own_saves();
+            assert!(said.contains("Player, SARC0000") && said.contains("SARC0015"), "{said}");
+            // The one it replaced is in the backup.
+            let zip = read_zip(&std::fs::read(applied.backup.unwrap()).unwrap()).unwrap();
+            assert!(zip.iter().any(|(k, v)| k.ends_with("SARC0015~f3ad35e1a05a7da0/v7/0") && v == b"my slot 15"));
+        }
+
+        #[test]
+        fn a_player_container_without_a_save_takes_no_save_away() {
+            let root = TempDir::new("player-alone");
+            let title_dir = title_dir_of(&root);
+            let (live, staged) = (title_dir.join("saves"), title_dir.join("staged"));
+            let zero = write_save(&live, SLOT_0, 3, "my slot 0");
+            write_save(&staged.join("saves"), PLAYER, 1, "their player");
+            let applied = apply_staged_dir(&title_dir, &staged, None, true).unwrap().unwrap();
+            assert_eq!(text_of(&zero), "my slot 0");
+            assert_eq!(applied.kept, [SLOT_0]);
+        }
+
+        #[test]
+        fn a_whole_set_takes_the_place_of_all_and_says_what_is_gone() {
+            let root = TempDir::new("whole-set");
+            let title_dir = title_dir_of(&root);
+            let (live, staged) = (title_dir.join("saves"), title_dir.join("staged"));
+            write_save(&live, PLAYER, 10, "my player");
+            let three = write_save(&live, SLOT_3, 3, "my slot 3");
+            write_save(&staged.join("saves"), PLAYER, 1, "their player");
+            write_save(&staged.join("saves"), SLOT_0, 1, "their slot 0");
+            let applied = apply_staged_dir(&title_dir, &staged, None, true).unwrap().unwrap();
+            assert!(!three.exists());
+            assert_eq!(applied.left_out, [SLOT_3]);
+            assert_eq!(applied.replaced, [PLAYER]);
+            assert!(applied.kept.is_empty());
+        }
+
+        #[test]
+        fn a_damaged_save_never_takes_the_place_of_a_whole_one() {
+            for whole_set in [false, true] {
+                let root = TempDir::new("damaged");
+                let title_dir = title_dir_of(&root);
+                let (live, staged) = (title_dir.join("saves"), title_dir.join("staged"));
+                let fifteen = write_save(&live, SLOT_15, 7, "my slot 15");
+                write_save(&staged.join("saves"), SLOT_0, 1, "their slot 0");
+                if whole_set {
+                    write_save(&staged.join("saves"), PLAYER, 1, "their player");
+                }
+                // The copy was cut off: the manifest is there, the blob it names is not.
+                let cut = write_save(&staged.join("saves"), SLOT_15, 1, "their slot 15");
+                std::fs::remove_file(cut).unwrap();
+                let applied = apply_staged_dir(&title_dir, &staged, None, true).unwrap().unwrap();
+                assert_eq!(text_of(&fifteen), "my slot 15", "whole set: {whole_set}");
+                assert_eq!(applied.damaged, [SLOT_15]);
+                assert_eq!(applied.kept, [SLOT_15]);
+            }
+        }
+
+        /// The files of a save as an archive has them, below `folder`.
+        fn entries_of(folder: &str, container: &str, text: &str) -> Vec<(String, Vec<u8>)> {
+            vec![
+                (format!("{folder}{container}/v1/manifest"), manifest_of(container)),
+                (format!("{folder}{container}/v1/0"), text.as_bytes().to_vec()),
+            ]
+        }
+
+        /// The names below `import-pending`, with `/` between them.
+        fn staged_files(data: &Path) -> Vec<String> {
+            all_files(&data.join(PENDING))
+                .into_keys()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .collect()
+        }
+
+        #[test]
+        fn an_import_in_the_menu_stages_the_saves_and_no_settings() {
+            let home = xiaohu_core::test_home::TestHome::new("stage-saves-only");
+            let (data, share) = (home.data_dir(), home.path().join("Saves"));
+            write_file(&data.join("storage/settings/settings.xml"), "my picture");
+            let mut entries = entries_of("saves/0009000000000ABC/", SLOT_15, "their slot 15");
+            entries.extend(entries_of("saves/0009000000000ABC/", SETTINGS, "their settings"));
+            entries.push(("storage/settings/settings.xml".to_owned(), b"their picture".to_vec()));
+            write_zip(&share.join("theirs.zip"), &entries).unwrap();
+
+            let said = stage_import("theirs.zip").unwrap();
+            let staged = staged_files(&data);
+            assert_eq!(staged.len(), 2, "{staged:?}");
+            assert!(staged.iter().all(|f| f.starts_with("saves/") && f.contains(SLOT_15)), "{staged:?}");
+            assert!(!said.contains("No copy") && !said.contains("staged before"), "{said}");
+            // What was there went to `Saves` first, the settings with it.
+            let backup = std::fs::read_dir(&share)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("backup before import"))
+                .expect("a backup");
+            let backup = read_zip(&std::fs::read(backup.path()).unwrap()).unwrap();
+            assert!(backup.iter().any(|(k, v)| k == "storage/settings/settings.xml" && v == b"my picture"));
+
+            // A second import takes the first one's place, and says so.
+            write_zip(&share.join("second.zip"), &entries_of("Saves/", SLOT_0, "slot 0")).unwrap();
+            let said = stage_import("second.zip").unwrap();
+            assert!(said.contains("instead of the import staged before"), "{said}");
+            assert!(staged_files(&data).iter().all(|f| f.contains(SLOT_0)));
+        }
+
+        #[test]
+        fn the_menu_says_at_once_that_an_import_is_no_good_and_keeps_the_one_staged() {
+            let home = xiaohu_core::test_home::TestHome::new("stage-refuses");
+            let (data, share) = (home.data_dir(), home.path().join("Saves"));
+            write_zip(&share.join("good.zip"), &entries_of("", SLOT_0, "slot 0")).unwrap();
+            stage_import("good.zip").unwrap();
+            let staged = all_files(&data.join(PENDING));
+
+            let mut settings_only = entries_of("", SETTINGS, "x");
+            settings_only.push(("storage/settings/settings.xml".to_owned(), b"x".to_vec()));
+            write_zip(&share.join("settings.zip"), &settings_only).unwrap();
+            write_zip(&share.join("readme.zip"), &[("Saves/readme.txt".to_owned(), b"x".to_vec())]).unwrap();
+            let mut damaged = entries_of("", SLOT_15, "slot 15");
+            damaged.truncate(1);
+            write_zip(&share.join("damaged.zip"), &damaged).unwrap();
+            write_file(&share.join("no zip.zip"), "text");
+            for name in ["settings.zip", "readme.zip", "damaged.zip", "no zip.zip", "not there.zip"] {
+                assert!(stage_import(name).is_err(), "{name}");
+                assert_eq!(all_files(&data.join(PENDING)), staged, "{name}");
+            }
+        }
+
+        #[test]
+        fn a_container_unpacked_into_the_folder_of_the_imports_is_found() {
+            let home = xiaohu_core::test_home::TestHome::new("stage-folder");
+            let share = home.path().join("Saves");
+            write_file(&share.join(SLOT_15).join("v1/0"), "slot 15");
+            std::fs::write(share.join(SLOT_15).join("v1/manifest"), manifest_of(SLOT_15)).unwrap();
+            stage_import(SLOT_15).unwrap();
+            assert_eq!(staged_files(&home.data_dir()).len(), 2);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn an_import_without_a_backup_in_the_saves_folder_says_so() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let home = xiaohu_core::test_home::TestHome::new("stage-no-backup");
+            let share = home.path().join("Saves");
+            let mine = home.data_dir().join("storage/held.dat");
+            write_file(&mine, "mine");
+            write_zip(&share.join("slot.zip"), &entries_of("", SLOT_0, "slot 0")).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&mine).unwrap();
+            let said = stage_import("slot.zip").unwrap();
+            drop(held);
+            assert!(said.contains("No copy of your saves went to Saves"), "{said}");
+        }
+
+        fn work_folders(title_dir: &Path) -> usize {
+            std::fs::read_dir(title_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(APPLY_WORK))
+                .count()
+        }
+
+        #[test]
+        fn an_import_cut_off_between_its_renames_loses_no_save() {
+            for pending_left in [false, true] {
+                let root = TempDir::new("cut");
+                let title_dir = title_dir_of(&root);
+                let saves = title_dir.join("saves");
+                write_save(&saves, PLAYER, 10, "my player");
+                write_save(&saves, SLOT_0, 3, "my slot 0");
+                write_save(&saves, SETTINGS, 2, "my settings");
+                let before = all_files(&saves);
+                // The old ones are out, the new ones not yet in; then the power went. A start has made the folder since.
+                let work = title_dir.join(format!("{APPLY_WORK}77-0"));
+                std::fs::create_dir_all(work.join("previous")).unwrap();
+                write_save(&work.join("prepared/saves"), SLOT_15, 1, "their slot 15");
+                std::fs::rename(&saves, work.join("previous/saves")).unwrap();
+                std::fs::create_dir(&saves).unwrap();
+                if pending_left {
+                    write_save(&title_dir.join(PENDING).join("saves"), SLOT_15, 1, "their slot 15");
+                }
+
+                let msg = apply_pending_import(root.path(), DEFAULT_TITLE_ID).unwrap().unwrap();
+                let after = all_files(&saves);
+                for (file, bytes) in &before {
+                    assert_eq!(after.get(file), Some(bytes), "{} ({msg})", file.display());
+                }
+                assert_eq!(after.len(), before.len() + if pending_left { 2 } else { 0 }, "{msg}");
+                assert_eq!(work_folders(&title_dir), 0);
+                assert_eq!(apply_pending_import(root.path(), DEFAULT_TITLE_ID), Ok(None));
+            }
+        }
+
+        /// An import of [`SLOT_15`] cut off between its renames, with a player's
+        /// [`SLOT_0`] in `previous`: the work folder.
+        fn cut_import(title_dir: &Path, name: &str, slot_0: &str) -> PathBuf {
+            let work = title_dir.join(format!("{APPLY_WORK}{name}"));
+            let aside = title_dir.join(format!("aside-{name}"));
+            write_save(&aside, SLOT_0, 3, slot_0);
+            write_save(&work.join("prepared/saves"), SLOT_15, 1, "their slot 15");
+            std::fs::create_dir_all(work.join("previous")).unwrap();
+            // The clock of the folders' times goes in steps of some 16 ms.
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            std::fs::rename(&aside, work.join("previous/saves")).unwrap();
+            work
+        }
+
+        fn slot_0_of(title_dir: &Path) -> String {
+            let ours = title_dir.join("saves").join(our_folder(title_dir));
+            text_of(&ours.join(SLOT_0).join("v3/0"))
+        }
+
+        #[test]
+        fn of_several_cut_imports_the_newest_whole_one_comes_back_and_none_goes() {
+            // The order of the names is not that of the time.
+            for names in [["1-0", "2-0", "3-0"], ["3-0", "2-0", "1-0"]] {
+                let root = TempDir::new("several");
+                let title_dir = title_dir_of(&root);
+                let old = cut_import(&title_dir, names[0], "weeks old");
+                let newest = cut_import(&title_dir, names[1], "the newest");
+                // Newer still, but only a part of it is left.
+                let half = cut_import(&title_dir, names[2], "half");
+                let half_ours = half.join("previous/saves").join(our_folder(&title_dir));
+                std::fs::remove_file(half_ours.join(SLOT_0).join("v3/manifest")).unwrap();
+                let (old_files, half_files) = (all_files(&old), all_files(&half));
+                // A start made folders since.
+                std::fs::create_dir_all(title_dir.join("saves").join(our_folder(&title_dir))).unwrap();
+
+                assert!(apply_pending_import(root.path(), DEFAULT_TITLE_ID).unwrap().is_some());
+                assert_eq!(slot_0_of(&title_dir), "the newest");
+                assert_eq!((all_files(&old), all_files(&half)), (old_files, half_files));
+                assert!(newest.is_dir() && work_folders(&title_dir) == 3);
+                assert_eq!(apply_pending_import(root.path(), DEFAULT_TITLE_ID), Ok(None));
+                assert_eq!(slot_0_of(&title_dir), "the newest");
+            }
+        }
+
+        #[test]
+        fn what_an_import_left_behind_never_goes_over_saves_in_place() {
+            let root = TempDir::new("cut-later");
+            let title_dir = title_dir_of(&root);
+            let saves = title_dir.join("saves");
+            write_save(&saves, SLOT_0, 4, "played since");
+            let work = title_dir.join(format!("{APPLY_WORK}77-0"));
+            write_save(&work.join("previous/saves"), SLOT_0, 3, "older");
+            write_save(&work.join("prepared/saves"), SLOT_15, 1, "their slot 15");
+            let before = all_files(&title_dir);
+            assert_eq!(apply_pending_import(root.path(), DEFAULT_TITLE_ID), Ok(None));
+            assert_eq!(all_files(&title_dir), before);
+            // Without saves in place, but with the new ones gone from `prepared`, that import was through:
+            // nobody knows whether the player still wants the old ones. Asked, not taken.
+            std::fs::remove_dir_all(&saves).unwrap();
+            std::fs::remove_dir_all(work.join("prepared/saves")).unwrap();
+            let why = apply_pending_import(root.path(), DEFAULT_TITLE_ID).unwrap_err();
+            assert!(why.contains(&*work.join("previous").to_string_lossy()), "{why}");
+            assert!(!saves.exists());
+            // Settings alone, as a start without saves makes them, are no save.
+            write_save(&saves, SETTINGS, 1, "settings");
+            assert!(saves_in_place(&title_dir).is_err());
+            // Moved away, as the text says, nothing stands in the way of a new game.
+            std::fs::rename(&work, root.path().join("elsewhere")).unwrap();
+            assert_eq!(saves_in_place(&title_dir), Ok(Vec::new()));
+        }
+
+        /// A player who imports in F1's menu and starts again. A test runs with the
+        /// title's ID 0, and so with the saves of that one.
+        struct Menu(xiaohu_core::test_home::TestHome);
+
+        impl Menu {
+            const ID: &str = "00000000";
+
+            fn new(label: &str) -> Self {
+                Self(xiaohu_core::test_home::TestHome::new(label))
+            }
+
+            fn title_dir(&self) -> PathBuf {
+                self.0.path().join(Self::ID)
+            }
+
+            /// Writes a save into a `saves` folder of this player's.
+            fn write(&self, saves: &Path, folder: &str, version: u32, text: &str) {
+                let dir = saves
+                    .join(our_folder(&self.title_dir()))
+                    .join(folder)
+                    .join(format!("v{version}"));
+                write_file(&dir.join("0"), text);
+                std::fs::write(dir.join("manifest"), manifest_of(folder)).unwrap();
+            }
+
+            /// One of the player's own saves, before the import.
+            fn own(&self, folder: &str, version: u32, text: &str) {
+                self.write(&self.0.data_dir().join("saves"), folder, version, text);
+            }
+
+            /// Enter on `import.zip` in the menu.
+            fn stage(&self, entries: &[(String, Vec<u8>)]) -> Result<String, String> {
+                write_zip(&self.0.path().join("Saves/import.zip"), entries).unwrap();
+                stage_import("import.zip")
+            }
+
+            /// The game has ended. From here on the folder has the title's ID for its
+            /// name, as a start sees it.
+            fn end(&self) -> PathBuf {
+                std::fs::rename(self.0.data_dir(), self.title_dir()).unwrap();
+                self.title_dir()
+            }
+
+            /// The next start.
+            fn start(&self) -> Result<Option<String>, String> {
+                apply_pending_import(self.0.path(), Self::ID)
+            }
+
+            fn text(&self, folder: &str, version: u32) -> String {
+                let ours = self.title_dir().join("saves").join(our_folder(&self.title_dir()));
+                text_of(&ours.join(folder).join(format!("v{version}/0")))
+            }
+        }
+
+        #[test]
+        fn a_player_on_id_0_can_import_the_own_backup() {
+            let menu = Menu::new("menu-id-0");
+            menu.own(PLAYER, 10, "my player");
+            menu.own(SLOT_0, 3, "my slot 0");
+            let share = menu.0.path().join("Saves");
+            backup_saves_zip(&menu.0.data_dir(), &share).unwrap().unwrap();
+            let name = list_imports().remove(0);
+            menu.own(SLOT_0, 4, "a slot 0 gone wrong");
+            stage_import(&name).unwrap();
+            menu.end();
+            menu.start().unwrap().unwrap();
+            assert_eq!([menu.text(PLAYER, 10), menu.text(SLOT_0, 3)], ["my player", "my slot 0"]);
+            assert!(menu.text(SLOT_0, 4).starts_with('('));
+
+            // With saves under the title's own ID beside them, those count.
+            let of = |id: &str| format!("data/{id}/saves/{}/{}/", default_user(), scid_for_title(id));
+            let mut both = entries_of(&of(Menu::ID), SLOT_0, "older");
+            both.extend(entries_of(&of(DEFAULT_TITLE_ID), SLOT_0, "newer"));
+            let files = saves_to_import(both, DEFAULT_TITLE_ID).unwrap().files;
+            assert!(files.len() == 2 && files.iter().any(|(_, data)| data == b"newer"));
+        }
+
+        /// What F1 staged and the start put aside: the one folder of that kind.
+        fn put_aside_in(title_dir: &Path) -> PathBuf {
+            let found: Vec<PathBuf> = std::fs::read_dir(title_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(NOT_APPLIED))
+                .map(|e| e.path())
+                .collect();
+            assert_eq!(found.len(), 1, "{found:?}");
+            found[0].clone()
+        }
+
+        #[test]
+        fn a_staged_import_that_fails_is_put_aside_and_never_goes_over_later_play() {
+            let menu = Menu::new("menu-fails");
+            menu.own(PLAYER, 10, "my player");
+            menu.own(SLOT_0, 3, "my slot 0");
+            menu.stage(&entries_of("", SLOT_0, "their slot 0")).unwrap();
+            let title_dir = menu.end();
+            let staged = all_files(&title_dir.join(PENDING));
+            let saves = all_files(&title_dir.join("saves"));
+            // As on a full drive: the backup's folder cannot be made.
+            write_file(&title_dir.join(BACKUPS), "a file in the way");
+
+            let done = import_at_start(menu.0.path(), Menu::ID).unwrap();
+            let place = put_aside_in(&title_dir);
+            assert_eq!(done.applied, None);
+            assert_eq!(done.put_aside.len(), 1);
+            let said = &done.put_aside[0];
+            assert!(said.contains(&*place.to_string_lossy()) && said.contains("backup"), "{said}");
+            assert_eq!(all_files(&title_dir.join("saves")), saves);
+            assert!(!title_dir.join(PENDING).exists());
+            assert_eq!(all_files(&place), staged, "nothing of it is deleted");
+
+            // Days of play later the drive has room again.
+            std::fs::remove_file(title_dir.join(BACKUPS)).unwrap();
+            menu.write(&title_dir.join("saves"), SLOT_0, 40, "days later");
+            assert_eq!(import_at_start(menu.0.path(), Menu::ID), Ok(ImportAtStart::default()), "said once");
+            assert_eq!(menu.text(SLOT_0, 40), "days later");
+            assert_eq!(all_files(&place), staged);
+        }
+
+        #[test]
+        fn an_import_an_earlier_version_left_waiting_is_not_put_over_later_play() {
+            let pause = || std::thread::sleep(std::time::Duration::from_millis(40));
+            for started_since in [false, true] {
+                let menu = Menu::new("menu-outdated");
+                menu.own(SLOT_0, 3, "my slot 0");
+                let copies = menu.0.data_dir().join(BACKUPS);
+                // The copy of the start the import was staged in, and folders of other kinds.
+                std::fs::create_dir_all(copies.join("saves-20261220-101010")).unwrap();
+                pause();
+                menu.stage(&entries_of("", SLOT_0, "their slot 0")).unwrap();
+                pause();
+                for name in ["saves-favorite", "zero-id-recovery-20261221-101010", "saves-backup-manual.zip"] {
+                    std::fs::create_dir_all(copies.join(name)).unwrap();
+                }
+                if started_since {
+                    std::fs::create_dir_all(copies.join("saves-20261221-101010-1")).unwrap();
+                }
+                let title_dir = menu.end();
+                let done = import_at_start(menu.0.path(), Menu::ID).unwrap();
+                assert_eq!(done.applied.is_some(), !started_since, "{done:?}");
+                assert_eq!(done.put_aside.len(), usize::from(started_since));
+                assert!(!title_dir.join(PENDING).exists());
+                if started_since {
+                    assert!(done.put_aside[0].contains(&*put_aside_in(&title_dir).to_string_lossy()));
+                    assert_eq!(menu.text(SLOT_0, 3), "my slot 0");
+                    assert!(!title_dir.join("saves").join(our_folder(&title_dir)).join(SLOT_0).join("v1").exists());
+                } else {
+                    assert_eq!(menu.text(SLOT_0, 1), "their slot 0");
+                }
+            }
+        }
+
+        #[test]
+        fn an_import_made_beside_the_game_after_it_overtakes_the_one_that_waits() {
+            let menu = Menu::new("menu-overtaken");
+            menu.own(SLOT_0, 3, "of the later import");
+            menu.stage(&entries_of("", SLOT_0, "their slot 0")).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            write_file(&menu.0.data_dir().join(BACKUPS).join("saves-backup-20261221-101010.zip"), "zip");
+            let title_dir = menu.end();
+            let done = import_at_start(menu.0.path(), Menu::ID).unwrap();
+            assert!(done.applied.is_none() && done.put_aside.len() == 1, "{done:?}");
+            assert!(!title_dir.join(PENDING).exists());
+            assert_eq!(menu.text(SLOT_0, 3), "of the later import");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_start_stops_while_an_import_can_be_neither_applied_nor_put_aside() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let menu = Menu::new("menu-stuck-import");
+            menu.own(SLOT_0, 3, "my slot 0");
+            menu.stage(&entries_of("", SLOT_15, "their slot 15")).unwrap();
+            let title_dir = menu.end();
+            let pending = title_dir.join(PENDING);
+            let (staged, saves) = (all_files(&pending), all_files(&title_dir.join("saves")));
+            let theirs = pending.join("saves").join(our_folder(&title_dir)).join(SLOT_15).join("v1/0");
+            // Others may read it, not rename or remove it, as with many scanners.
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(theirs).unwrap();
+            let why = import_at_start(menu.0.path(), Menu::ID).unwrap_err();
+            assert!(why.contains(&*pending.to_string_lossy()), "{why}");
+            assert_eq!((all_files(&pending), all_files(&title_dir.join("saves"))), (staged, saves));
+            // Nobody has played since: it may go in now.
+            drop(held);
+            assert!(import_at_start(menu.0.path(), Menu::ID).unwrap().applied.is_some());
+            assert_eq!([menu.text(SLOT_0, 3), menu.text(SLOT_15, 1)], ["my slot 0", "their slot 15"]);
+        }
+
+        #[test]
+        fn the_menu_names_the_own_saves_that_go_as_the_start_does_it() {
+            let _lang_lock = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            xiaohu_core::i18n::set_language(Some("en"));
+            for whole_set in [false, true] {
+                let menu = Menu::new("menu-names");
+                menu.own(PLAYER, 10, "my player");
+                menu.own(SLOT_0, 3, "my slot 0");
+                menu.own(SLOT_3, 3, "my slot 3");
+                menu.own(SLOT_15, 7, "my slot 15");
+                menu.own(SETTINGS, 1, "my settings");
+                let mut entries = entries_of("", SLOT_0, "their slot 0");
+                // Damaged: the own one stays, and is not among those that go.
+                entries.extend(entries_of("", SLOT_15, "").into_iter().take(1));
+                if whole_set {
+                    entries.extend(entries_of("", PLAYER, "their player"));
+                }
+                let said = menu.stage(&entries).unwrap();
+                let applied = {
+                    let title_dir = menu.end();
+                    apply_staged_dir(&title_dir, &title_dir.join(PENDING), None, true).unwrap().unwrap()
+                };
+                if whole_set {
+                    assert!(said.contains("only in the backup: SARC0003. Replaces your own: Player, SARC0000."), "{said}");
+                    assert_eq!(applied.left_out, [SLOT_3]);
+                    assert_eq!(applied.replaced, [PLAYER, SLOT_0]);
+                } else {
+                    assert!(said.contains("Replaces your own: SARC0000."), "{said}");
+                    assert!(!said.contains("only in the backup") && applied.left_out.is_empty(), "{said}");
+                    assert_eq!(applied.replaced, [SLOT_0]);
+                }
+            }
+            // Without a save of the player's own nothing is said of one.
+            let menu = Menu::new("menu-names-none");
+            let said = menu.stage(&entries_of("", SLOT_0, "their slot 0")).unwrap();
+            assert!(said.ends_with("applies on next start"), "{said}");
+        }
+
+        /// The ways a slot in a shared set can be no save.
+        fn damaged_slots(folder: &str) -> Vec<(&'static str, Vec<(String, Vec<u8>)>)> {
+            let whole = entries_of(folder, SLOT_15, "their slot 15");
+            vec![
+                ("its blob is missing", whole[..1].to_vec()),
+                ("its blob is empty", vec![whole[0].clone(), (whole[1].0.clone(), Vec::new())]),
+                ("no manifest", whole[1..].to_vec()),
+                ("an empty manifest", vec![(whole[0].0.clone(), Vec::new()), whole[1].clone()]),
+                ("never finished", vec![(format!("{folder}{SLOT_15}/v1.new/0"), b"x".to_vec())]),
+                ("an empty folder", vec![(format!("{folder}{SLOT_15}/"), Vec::new())]),
+                ("in a folder of its own", vec![(format!("rest/{SLOT_15}/v1/0"), b"x".to_vec())]),
+            ]
+        }
+
+        #[test]
+        fn a_damaged_slot_in_a_whole_set_from_the_menu_leaves_the_players_own() {
+            for from_folder in [false, true] {
+                for (what, slot) in damaged_slots("set/") {
+                    let menu = Menu::new("menu-damaged");
+                    menu.own(PLAYER, 10, "my player");
+                    menu.own(SLOT_3, 3, "my slot 3");
+                    menu.own(SLOT_15, 7, "my slot 15");
+                    let mut entries = entries_of("set/", PLAYER, "their player");
+                    entries.extend(entries_of("set/", SLOT_0, "their slot 0"));
+                    entries.extend(slot);
+                    let said = if from_folder {
+                        let folder = menu.0.path().join("Saves/shared");
+                        for (name, data) in &entries {
+                            if name.ends_with('/') {
+                                std::fs::create_dir_all(folder.join(name)).unwrap();
+                            } else {
+                                write_file(&folder.join(name), "");
+                                std::fs::write(folder.join(name), data).unwrap();
+                            }
+                        }
+                        stage_import("shared")
+                    } else {
+                        menu.stage(&entries)
+                    }
+                    .unwrap();
+                    assert!(said.contains("left out: SARC0015 "), "{what}: {said}");
+                    menu.end();
+                    let said = menu.start().unwrap().unwrap();
+                    assert_eq!(menu.text(SLOT_15, 7), "my slot 15", "{what}, folder: {from_folder}");
+                    assert_eq!(menu.text(SLOT_0, 1), "their slot 0", "{what}");
+                    assert_eq!(menu.text(PLAYER, 1), "their player", "{what}");
+                    assert!(menu.text(SLOT_3, 3).starts_with('('), "{what}: the set is whole but for that slot");
+                    assert!(said.contains("damaged in the import and left out: SARC0015"), "{what}: {said}");
+                    assert!(said.contains("only in the backup: SARC0003"), "{what}: {said}");
+                }
+            }
+        }
+
+        /// Makes `link` a junction to `target`, which needs no rights of its own.
+        #[cfg(windows)]
+        fn junction(link: &Path, target: &Path) {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                // A `/` in a path is a switch for `mklink`.
+                .args([link, target].map(|p| p.to_string_lossy().replace('/', "\\")))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_link_among_the_saves_stops_an_import_in_the_menu_and_at_the_start() {
+            for whole_user in [false, true] {
+                let menu = Menu::new("menu-link");
+                menu.own(PLAYER, 10, "my player");
+                menu.own(SLOT_3, 3, "my slot 3");
+                let mut entries = entries_of("", PLAYER, "their player");
+                entries.extend(entries_of("", SLOT_0, "their slot 0"));
+                // The link is made after the import was staged, then it is there before.
+                menu.stage(&entries).unwrap();
+                let title_dir = menu.end();
+                let ours = title_dir.join("saves").join(our_folder(&title_dir));
+                let linked = if whole_user { ours.parent().unwrap().to_path_buf() } else { ours.join(SLOT_3) };
+                let elsewhere = menu.0.path().join("elsewhere");
+                std::fs::rename(&linked, &elsewhere).unwrap();
+                junction(&linked, &elsewhere);
+                let (saves, there) = (all_files(&title_dir), all_files(&elsewhere));
+
+                let why = menu.start().unwrap_err();
+                assert!(why.contains(&*linked.to_string_lossy()), "{why}");
+                assert_eq!((all_files(&title_dir), all_files(&elsewhere)), (saves, there.clone()));
+                assert!(!title_dir.join(BACKUPS).exists() && work_folders(&title_dir) == 0);
+                assert_eq!(menu.text(SLOT_3, 3), "my slot 3");
+
+                std::fs::rename(&title_dir, menu.0.data_dir()).unwrap();
+                let why = menu.stage(&entries).unwrap_err();
+                assert!(why.contains("is a link"), "{why}");
+                // The folder itself in the link's place, as the text says: the import goes through.
+                let linked = menu.0.data_dir().join(linked.strip_prefix(&title_dir).unwrap());
+                std::fs::remove_dir(&linked).unwrap();
+                std::fs::rename(&elsewhere, &linked).unwrap();
+                menu.stage(&entries).unwrap();
+                menu.end();
+                let said = menu.start().unwrap().unwrap();
+                assert!(said.contains("only in the backup: SARC0003"), "{said}");
+                let backup = std::fs::read_dir(title_dir.join(BACKUPS)).unwrap().flatten().next().unwrap();
+                let backup = read_zip(&std::fs::read(backup.path()).unwrap()).unwrap();
+                assert!(backup.iter().any(|(k, v)| k.contains(SLOT_3) && v == b"my slot 3"));
+            }
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_saves_folder_that_is_a_link_is_not_replaced_by_a_plain_one() {
+            let menu = Menu::new("menu-saves-link");
+            menu.own(SLOT_0, 3, "my slot 0");
+            menu.stage(&entries_of("", SLOT_0, "their slot 0")).unwrap();
+            let title_dir = menu.end();
+            let (saves, elsewhere) = (title_dir.join("saves"), menu.0.path().join("elsewhere"));
+            std::fs::rename(&saves, &elsewhere).unwrap();
+            junction(&saves, &elsewhere);
+            let before = all_files(&title_dir);
+            let why = menu.start().unwrap_err();
+            assert!(why.contains(&*saves.to_string_lossy()), "{why}");
+            assert_eq!(all_files(&title_dir), before);
+            assert!(std::fs::symlink_metadata(&saves).unwrap().file_type().is_symlink());
+
+            std::fs::rename(&title_dir, menu.0.data_dir()).unwrap();
+            assert!(menu.stage(&entries_of("", SLOT_0, "their slot 0")).is_err());
+            assert_eq!(slot_0_of_menu(&elsewhere, &title_dir), "my slot 0");
+        }
+
+        /// The player's own slot 0 in a `saves` folder that lies anywhere.
+        #[cfg(windows)]
+        fn slot_0_of_menu(saves: &Path, title_dir: &Path) -> String {
+            text_of(&saves.join(our_folder(title_dir)).join(SLOT_0).join("v3/0"))
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_link_in_a_shared_folder_is_not_passed_by() {
+            let menu = Menu::new("menu-link-shared");
+            menu.own(SLOT_15, 7, "my slot 15");
+            let shared = menu.0.path().join("Saves/shared");
+            menu.write(&shared, PLAYER, 1, "their player");
+            menu.write(&shared, SLOT_0, 1, "their slot 0");
+            let elsewhere = menu.0.path().join("elsewhere");
+            menu.write(&elsewhere, SLOT_15, 1, "their slot 15");
+            let ours = our_folder(&menu.title_dir());
+            let link = shared.join(&ours).join(SLOT_15);
+            junction(&link, &elsewhere.join(&ours).join(SLOT_15));
+            let why = stage_import("shared").unwrap_err();
+            assert!(why.contains(SLOT_15) && why.contains("is a link"), "{why}");
+            assert!(!menu.0.data_dir().join(PENDING).exists());
+        }
+
+        #[test]
+        fn a_whole_copy_of_a_slot_counts_beside_a_damaged_one() {
+            let menu = Menu::new("menu-damaged-twice");
+            menu.own(SLOT_15, 7, "my slot 15");
+            let mut entries = entries_of("set/", SLOT_15, "their slot 15");
+            entries.push((format!("rest/{SLOT_15}/v1/0"), b"x".to_vec()));
+            let said = menu.stage(&entries).unwrap();
+            assert!(!said.contains("left out"), "{said}");
+            menu.end();
+            menu.start().unwrap().unwrap();
+            assert_eq!(menu.text(SLOT_15, 1), "their slot 15");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_start_stops_while_the_saves_of_a_cut_import_cannot_be_put_back() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let menu = Menu::new("stuck");
+            menu.own(PLAYER, 10, "my player");
+            menu.own(SLOT_0, 3, "my slot 0");
+            menu.stage(&entries_of("", SLOT_15, "their slot 15")).unwrap();
+            let title_dir = menu.end();
+            // The start that applies it is cut off between the renames, and a scanner holds a file at the next one.
+            let work = title_dir.join(format!("{APPLY_WORK}77-0"));
+            std::fs::create_dir_all(work.join("previous")).unwrap();
+            menu.write(&work.join("prepared/saves"), SLOT_15, 1, "their slot 15");
+            std::fs::rename(title_dir.join("saves"), work.join("previous/saves")).unwrap();
+            let before = all_files(&title_dir);
+            let mine = work.join("previous/saves").join(our_folder(&title_dir)).join(SLOT_0).join("v3/0");
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(mine).unwrap();
+            assert!(menu.start().is_err(), "the import waits as well");
+            let why = saves_in_place(&title_dir).unwrap_err();
+            assert!(why.contains(&*work.join("previous").to_string_lossy()), "{why}");
+            assert_eq!(all_files(&title_dir), before);
+
+            drop(held);
+            assert_eq!(saves_in_place(&title_dir), Ok(vec!["saves"]));
+            assert_eq!(menu.text(SLOT_0, 3), "my slot 0");
+            assert!(menu.start().unwrap().is_some());
+            assert_eq!(menu.text(SLOT_15, 1), "their slot 15");
+            assert_eq!([menu.text(PLAYER, 10), menu.text(SLOT_0, 3)], ["my player", "my slot 0"]);
+        }
+
+        #[test]
+        fn an_import_that_cannot_make_its_backup_changes_nothing() {
+            let root = TempDir::new("no-backup");
+            let title_dir = title_dir_of(&root);
+            write_save(&title_dir.join("saves"), SLOT_0, 3, "my slot 0");
+            write_save(&title_dir.join("staged/saves"), SLOT_0, 9, "their slot 0");
+            // As on a full drive: the backup's folder cannot be made.
+            write_file(&title_dir.join(BACKUPS), "a file in the way");
+            let before = all_files(&title_dir);
+            let backups = title_dir.join(BACKUPS);
+            assert!(apply_staged_dir(&title_dir, &title_dir.join("staged"), Some(&backups), true).is_err());
+            assert_eq!(all_files(&title_dir), before);
+            assert_eq!(work_folders(&title_dir), 0);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn a_held_file_delays_an_import_or_stops_it_whole() {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Others may read it, not rename or remove it (FILE_SHARE_READ), as with many scanners.
+            let hold = |file: &Path| std::fs::OpenOptions::new().read(true).share_mode(1).open(file).unwrap();
+            for (held_ms, of_the_import) in [(80, false), (80, true), (4_000, false)] {
+                let root = TempDir::new("held");
+                let title_dir = title_dir_of(&root);
+                let saves = title_dir.join("saves");
+                let mine = write_save(&saves, SLOT_0, 3, "my slot 0");
+                let theirs = write_save(&title_dir.join("staged/saves"), SLOT_15, 1, "their slot 15");
+                let before = all_files(&saves);
+                let held = hold(if of_the_import { &theirs } else { &mine });
+                let holder = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(held_ms));
+                    drop(held);
+                });
+                let done = apply_staged_dir(&title_dir, &title_dir.join("staged"), None, true);
+                let after = all_files(&saves);
+                holder.join().unwrap();
+                assert!(done.is_ok() || held_ms > 1_000, "{done:?}");
+                assert_eq!(text_of(&mine), "my slot 0");
+                if done.is_err() {
+                    assert_eq!(after, before, "all of the old");
+                } else {
+                    assert_eq!(after.len(), before.len() + 2, "the old and the new");
+                }
+            }
+        }
+
+        #[test]
+        fn an_import_with_nothing_the_title_can_read_changes_nothing() {
+            let root = TempDir::new("unreadable");
+            let title_dir = title_dir_of(&root);
+            write_save(&title_dir.join("saves"), PLAYER, 10, "my player");
+            write_save(&title_dir.join("saves"), SLOT_0, 3, "my slot 0");
+            let before = all_files(&title_dir.join("saves"));
+            let ours = PathBuf::from("saves").join(default_user()).join(scid_for_title(DEFAULT_TITLE_ID));
+            for (n, file) in [
+                PathBuf::from("saves/readme.txt"),
+                PathBuf::from("saves/7952987A/saves").join(PLAYER).join("v1/manifest"),
+                ours.join(PLAYER).join("v1/0"),
+                ours.join(PLAYER).join("v1.new/manifest"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let staged = title_dir.join(format!("staged-{n}"));
+                write_file(&staged.join(file), "x");
+                assert!(apply_staged_dir(&title_dir, &staged, None, true).is_err(), "{}", file.display());
+                assert_eq!(all_files(&title_dir.join("saves")), before, "{}", file.display());
+            }
         }
 
         #[test]
@@ -5160,19 +7073,15 @@ pub mod save_share {
             write_file(&live_settings, "my display and audio settings");
 
             // Staged import-pending with new progress and foreign settings (which must NOT overwrite ours).
-            let pending_slot = title_dir
-                .join(PENDING)
-                .join("saves")
-                .join(&user)
-                .join(&scid)
-                .join("Player~333dc56ddffd8ea0/v4/0");
+            let pending_saves = title_dir.join(PENDING).join("saves");
             let pending_settings = title_dir
                 .join(PENDING)
                 .join("saves")
                 .join(&user)
                 .join(&scid)
                 .join("SettingsProfileSettings~0b4e25fca06268d0/v1/0");
-            write_file(&pending_slot, "imported progress");
+            write_save(&pending_saves, PLAYER, 4, "imported progress");
+            write_save(&pending_saves, SLOT_15, 1, "imported slot");
             write_file(&pending_settings, "foreign settings must be ignored");
 
             let msg = apply_pending_import(data_dir, title_id)
@@ -5206,10 +7115,10 @@ pub mod save_share {
             // Atomic staging via stage_entries_atomically replaces existing pending cleanly
             // and leaves zero `.tmp-import-pending-*` leftovers behind.
             let staged_v1 = vec![(PathBuf::from("saves/slot/v1/0"), b"first".to_vec())];
-            let p1 = stage_entries_atomically(&title_dir, &staged_v1).unwrap();
+            let p1 = stage_entries_atomically(&title_dir, &staged_v1, |_| Ok(())).unwrap();
             assert_eq!(std::fs::read(p1.join("saves/slot/v1/0")).unwrap(), b"first");
             let staged_v2 = vec![(PathBuf::from("saves/slot/v2/0"), b"second".to_vec())];
-            let p2 = stage_entries_atomically(&title_dir, &staged_v2).unwrap();
+            let p2 = stage_entries_atomically(&title_dir, &staged_v2, |_| Ok(())).unwrap();
             assert!(!p2.join("saves/slot/v1/0").exists());
             assert_eq!(std::fs::read(p2.join("saves/slot/v2/0")).unwrap(), b"second");
             let leftover_staging = std::fs::read_dir(&title_dir)
@@ -5270,9 +7179,34 @@ mod tests {
     use super::{
         EXTRAS, ExtraOpt, LOD_KEY, LOD_WANT, Opt, Pick, QUEUED, State, TEST_STATE_LOCK,
         alt_enter_switched_state, apply_draw_scale, applying, asking, display_mode_fixed_by_env,
-        env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_value,
+        env, env_values, env_with, file, get, legacy_ui_size, lod_governed, lod_hold, lod_say, lod_want_now, lod_want_value,
         menu, parse, put, reflection_rays_raise, render_scale, scaled_draw_value, state,
     };
+
+    // Settings that rebuild the title's renderer wait for the next start on Intel cards alone,
+    // and the reason shown has its sentence in the catalogues.
+    #[test]
+    fn a_change_that_rebuilds_the_renderer_waits_for_the_next_start_on_intel() {
+        use super::{RESET_AT_START, ResetWait, reset_wait_for};
+        assert_eq!(reset_wait_for(None, false), ResetWait::None);
+        assert_eq!(reset_wait_for(None, true), ResetWait::Title);
+        assert_eq!(reset_wait_for(Some(""), true), ResetWait::Title);
+        assert_eq!(reset_wait_for(Some("0"), true), ResetWait::None);
+        assert_eq!(reset_wait_for(Some(" on "), false), ResetWait::Title);
+        assert_eq!(reset_wait_for(Some("ALL"), false), ResetWait::All);
+
+        let target = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the setting exists").target;
+        for key in ["directional_shadow_quality", "sync_interval", "motion_blur"] {
+            assert!(ResetWait::Title.holds(target(key)), "{key}");
+            assert!(!ResetWait::None.holds(target(key)), "{key}");
+        }
+        for key in ["upscaler", "upscaler_mode"] {
+            assert!(!ResetWait::Title.holds(target(key)), "{key}");
+            assert!(ResetWait::All.holds(target(key)), "{key}");
+        }
+        let known = SETTINGS.iter().any(|s| s.when == super::When::Start(RESET_AT_START));
+        assert!(known, "the sentence is the one of a setting in the table");
+    }
 
     // More reflection rays: the title's low and medium become high, what is as high or higher
     // stays, and no other setting is touched.
@@ -6569,11 +8503,21 @@ mod tests {
         let half = draw_scale_opt(Some(draw_scale_choice("50%")));
         assert_eq!(lod_want_value(&[title_lod, half]), Some(1.0));
 
-        // 100% / 1.0 and unset leave LOD_WANT inactive (None).
-        let title_lod = field_opt(LOD_KEY, None, Some(2.0));
-        let unit = draw_scale_opt(Some(draw_scale_choice("100%")));
-        assert_eq!(lod_want_value(&[title_lod, unit]), None);
-        assert_eq!(lod_want_value(&[field_opt(LOD_KEY, None, Some(2.0)), draw_scale_opt(None)]), None);
+        // 100% / 1.0 and unset hold the title's own value, and nothing where that is 1 (both
+        // consoles), not known or no distance at all.
+        for (title, want) in [
+            (Some(2.0), Some(2.0)),
+            (Some(0.75), Some(0.75)),
+            (Some(1.0), None),
+            (Some(0.0), None),
+            (Some(f64::NAN), None),
+            (None, None),
+        ] {
+            let unit = draw_scale_opt(Some(draw_scale_choice("100%")));
+            assert_eq!(lod_want_value(&[field_opt(LOD_KEY, None, title), unit]), want, "{title:?}");
+            let unset = draw_scale_opt(None);
+            assert_eq!(lod_want_value(&[field_opt(LOD_KEY, None, title), unset]), want, "{title:?}");
+        }
 
         // Explicit raw object_detail_distance always wins over draw_scale.
         let half = draw_scale_opt(Some(draw_scale_choice("50%")));
@@ -6605,13 +8549,92 @@ mod tests {
         }
     }
 
+    /// A state of these options with the Performance preset on or off.
+    fn preset_state(opts: Vec<Opt>, performance: bool, applied: bool) -> State {
+        let def = EXTRAS.iter().find(|e| e.key == "performance_preset").expect("the preset's row");
+        let at = usize::from(performance);
+        State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts,
+            extras: vec![ExtraOpt {
+                def,
+                wanted: at,
+                running: at,
+                env_fixed: None,
+                source: super::Source::Default,
+            }],
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied,
+        }
+    }
+
+    #[test]
+    fn the_performance_preset_holds_its_object_distance_unless_the_player_chose_one() {
+        let want = |performance: bool, pick: Pick, title: Option<f64>, scale: Pick| {
+            let opts = vec![field_opt(LOD_KEY, pick, title), draw_scale_opt(scale)];
+            lod_want_now(&preset_state(opts, performance, true))
+        };
+        let full = Some(draw_scale_choice("100%"));
+        assert_eq!(want(true, None, Some(1.0), None), Some(0.75));
+        assert_eq!(want(true, None, Some(1.0), full), Some(0.75));
+        // It only lowers.
+        assert_eq!(want(true, None, Some(2.0), None), Some(0.75));
+        assert_eq!(want(true, None, Some(0.5), None), Some(0.5));
+        // What the player chose wins, more or less than the preset's.
+        assert_eq!(want(true, Some(lod_choice("1.5")), Some(1.0), None), Some(1.5));
+        assert_eq!(want(true, Some(lod_choice("1")), Some(1.0), None), Some(1.0));
+        assert_eq!(want(true, None, Some(1.0), Some(draw_scale_choice("50%"))), Some(0.5));
+        // Not known yet, and the preset off: as without it.
+        assert_eq!(want(true, None, None, None), None);
+        assert_eq!(want(false, None, Some(1.0), None), None);
+    }
+
+    /// The preset puts its values in at every apply. A later one, which finds
+    /// them in the block, does not take the object distance for the title's.
+    #[test]
+    fn the_performance_preset_does_not_forget_the_titles_object_distance() {
+        let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
+        let sun = "directional_shadow_quality";
+        let opts = vec![field_opt(LOD_KEY, None, None), field_opt(sun, None, None), draw_scale_opt(None)];
+        *state() = Some(preset_state(opts, true, false));
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let ptr = block.as_mut_ptr().cast::<u8>();
+        let mut seen = Vec::new();
+        // SAFETY: owned BLOCK_SIZE buffer on this thread.
+        unsafe {
+            put(ptr, setting_by_key(LOD_KEY).target, 1.0);
+            // Series S: medium stays.
+            put(ptr, setting_by_key(sun).target, 1.0);
+            for _ in 0..2 {
+                applying(ptr);
+                seen.push((
+                    get(ptr, setting_by_key(LOD_KEY).target),
+                    get(ptr, setting_by_key(sun).target),
+                    f32::from_bits(LOD_WANT.load(Ordering::Relaxed)),
+                ));
+            }
+        }
+        let s = state().take().expect("the state is there");
+        LOD_WANT.store(saved_want, Ordering::Relaxed);
+        assert_eq!(seen, [(Some(0.75), Some(1.0), 0.75); 2]);
+        assert_eq!(s.opts[0].title, Some(1.0));
+    }
+
     /// Proves that default (unset) and explicit 100% (1.0) leave the title's
-    /// settings block and world LOD hold bit-identical during `applying`.
+    /// settings block bit-identical during `applying`, and that nothing is
+    /// held where the title has the consoles' world LOD of 1.
     #[test]
     fn draw_scale_default_and_unit_leave_applying_block_bit_identical() {
         let _state_lock = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_want = LOD_WANT.swap(0, Ordering::Relaxed);
-        for pick in [None, Some(draw_scale_choice("100%"))] {
+        let full = Some(draw_scale_choice("100%"));
+        for (pick, title, want) in [(None, 1.0, 0.0f32), (full, 1.0, 0.0), (None, 1.25, 1.25), (full, 1.25, 1.25)] {
+            LOD_WANT.store(0, Ordering::Relaxed);
             *state() = Some(State {
                 path: PathBuf::new(),
                 file: file::File::parse(""),
@@ -6632,13 +8655,14 @@ mod tests {
             let ptr = block.as_mut_ptr().cast::<u8>();
             // SAFETY: owned BLOCK_SIZE buffer on this thread.
             unsafe {
-                put(ptr, setting_by_key(LOD_KEY).target, 1.25);
+                put(ptr, setting_by_key(LOD_KEY).target, title);
                 put(ptr, setting_by_key("grass_lod").target, 0.75);
                 put(ptr, setting_by_key("small_cull_threshold").target, 0.5);
                 let before = block.clone();
                 applying(ptr);
                 assert_eq!(block, before, "block mutated for pick={pick:?}");
-                assert_eq!(LOD_WANT.load(Ordering::Relaxed), 0, "LOD_WANT set for pick={pick:?}");
+                let held = f32::from_bits(LOD_WANT.load(Ordering::Relaxed));
+                assert_eq!(held, want, "LOD_WANT for pick={pick:?}, the title's {title}");
             }
             let _ = state().take();
         }
@@ -7161,6 +9185,14 @@ mod hdr_settings_tests {
         assert!(super::reset_hold_due(shifted, t1 + super::RESET_DEBOUNCE));
         assert!(super::reset_hold_due(None, t1));
     }
+
+    #[test]
+    fn the_upscalers_rest_reads_a_number_of_milliseconds() {
+        use std::time::Duration;
+        for (raw, ms) in [(None, 1500), (Some("0"), 0), (Some(" 750 "), 750), (Some("soon"), 1500), (Some("99999"), 10_000)] {
+            assert_eq!(super::upscaler_rest_for(raw), Duration::from_millis(ms), "{raw:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7280,6 +9312,107 @@ mod menu_audit_tests {
         assert!(out.contains("VICTORY_HDR_MAX_NITS=\r\n"), "{out:?}");
         assert!(out.contains("XIAOHU_HDR_PAPER_WHITE=\r\n"), "{out:?}");
         assert!(out.contains("VICTORY_HDR_PAPER_WHITE=\r\n"), "{out:?}");
+    }
+
+    /// The rows as `load` has them after `settings.ini` named the choices given.
+    fn rows_from_ini(chosen: &[(&str, &str)]) -> Vec<ExtraOpt> {
+        EXTRAS
+            .iter()
+            .map(|def| {
+                let idx = chosen
+                    .iter()
+                    .find(|(key, _)| *key == def.key)
+                    .map(|(key, value)| parse_extra(def, value).unwrap_or_else(|| panic!("{key} = {value}")));
+                ExtraOpt {
+                    def,
+                    wanted: idx.unwrap_or(def.default_idx),
+                    running: idx.unwrap_or(def.default_idx),
+                    env_fixed: None,
+                    source: if idx.is_some() { Source::SettingsIni } else { Source::Default },
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_choice_only_settings_ini_has_waits_for_the_next_start_and_gets_its_line() {
+        let mut rows = rows_from_ini(&[
+            ("hdr", "on"),
+            ("hdr_peak", "1000"),
+            ("graphics_preset", "low"),
+            ("road_ahead", "off"),   // its default
+            ("room_light", "on"),    // has an empty line: the player's "default"
+            ("ray_tracing", "on"),   // read from settings.ini itself
+            ("skip_intro", "on"),    // the same
+            ("steady_shadows", "on"), // live
+        ]);
+        let found = choices_without_effect(&mut rows, |name| name == "VICTORY_AMBIENT_ROOM_NEAR");
+        assert_eq!(
+            found,
+            [("XIAOHU_PRESET_KEY", "0x7c3f7b63"), ("XIAOHU_HDR", "1"), ("XIAOHU_HDR_MAX_NITS", "1000")]
+        );
+        for row in &rows {
+            let waits = ["hdr", "hdr_peak", "graphics_preset"].contains(&row.def.key);
+            if row.def.key != "ray_tracing" {
+                assert_eq!(row.pending_restart(), waits, "{}", row.def.key);
+            }
+            assert_eq!(row.running != row.wanted, waits, "{}", row.def.key);
+        }
+        // What a Reset leaves in settings.ini brings nothing back.
+        let mut rows = rows_from_ini(&[("hdr", "off"), ("graphics_preset", "default"), ("ps_input", "default")]);
+        assert!(choices_without_effect(&mut rows, |_| false).is_empty());
+        for def in EXTRAS {
+            assert!(parse_extra(def, "default").is_none_or(|idx| idx == def.default_idx), "{} = default", def.key);
+        }
+    }
+
+    #[test]
+    fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
+        let rows: Vec<&ExtraDef> =
+            EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
+        assert_eq!(rows.len(), 15, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        for def in rows {
+            for (idx, choice) in def.choices.iter().enumerate() {
+                assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);
+            }
+        }
+    }
+
+    /// Where a folder without a file is played with an older one, the start writes no first line by itself.
+    #[test]
+    fn an_older_settings_file_is_not_hidden_by_the_start() {
+        let _guard = test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("older-counts");
+        let own = home.victory_settings();
+        let older = own.with_file_name("older-settings.txt");
+        std::fs::write(&older, "XIAOHU_HDR=1\r\n").unwrap();
+        let _ = std::fs::remove_file(&own);
+        assert!(file::victory_txt::stands_in_for(&own, Some(&older)));
+        // None read, or the folder's own: nothing is hidden.
+        assert!(!file::victory_txt::stands_in_for(&own, None));
+        assert!(!file::victory_txt::stands_in_for(&own, Some(&own)));
+        std::fs::write(&own, "# mine\r\n").unwrap();
+        assert!(!file::victory_txt::stands_in_for(&own, Some(&older)));
+    }
+
+    #[test]
+    fn the_carried_lines_go_beside_what_the_player_wrote() {
+        let _guard = test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("carry-choices");
+        std::fs::write(home.victory_settings(), "# mine\r\nVICTORY_CUSTOM_KEEP=42\r\n").unwrap();
+        let lines = file::victory_txt::read_all();
+        let mut rows = rows_from_ini(&[("mnk_preset", "modern"), ("ds5_triggers", "classic")]);
+        carry_choices(&mut rows, &lines);
+        let text = std::fs::read_to_string(home.victory_settings()).unwrap();
+        for line in ["# mine", "VICTORY_CUSTOM_KEEP=42", "XIAOHU_MNK_PRESET=modern", "VICTORY_DS5_TRIGGERS=classic"] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text:?}");
+        }
+        // At the next start the file names them: in effect, and nothing to carry.
+        let lines = file::victory_txt::read_all();
+        let mut rows = rows_from_ini(&[("mnk_preset", "modern"), ("ds5_triggers", "classic")]);
+        carry_choices(&mut rows, &lines);
+        assert!(rows.iter().all(|row| row.running == row.wanted));
+        assert_eq!(std::fs::read_to_string(home.victory_settings()).unwrap(), text);
     }
 
     #[test]

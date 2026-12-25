@@ -482,6 +482,8 @@ pub(crate) struct Hosted {
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// Whose turn it is to make it: one thread at a time.
     making: HostedMaking,
+    /// Whether a worker has tried in vain.
+    tries: Tries,
     /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
     /// which [`Hosted::texture_making`] takes from here when
     /// `XIAOHU_MIP_HANDLES_AHEAD` is on; `None` inside: the host had no
@@ -669,6 +671,118 @@ impl Drop for HostedMakingGuard<'_> {
     }
 }
 
+/// How long no texture is made again ([`Tries`]) once one that was found no
+/// memory on the card a second time.
+const AGAIN_REST_MS: u64 = 250;
+
+/// Spaces the second tries of all textures: while the card stays full, a
+/// thread stands in at most one that fails per [`AGAIN_REST_MS`].
+struct RetryPace {
+    /// No second try before this ([`crate::host::now_ms`]).
+    rest_until: AtomicU64,
+    /// Second tries that made the texture, that did not, and those left out.
+    came: [AtomicU64; 3],
+}
+
+const AGAIN_MADE: usize = 0;
+const AGAIN_FAILED: usize = 1;
+const AGAIN_LEFT_OUT: usize = 2;
+static RETRY_PACE: RetryPace = RetryPace::new();
+
+impl RetryPace {
+    const fn new() -> Self {
+        Self { rest_until: AtomicU64::new(0), came: [const { AtomicU64::new(0) }; 3] }
+    }
+
+    fn due(&self, now: u64) -> bool {
+        now >= self.rest_until.load(Relaxed)
+    }
+
+    fn failed(&self, now: u64) {
+        self.rest_until.fetch_max(now + AGAIN_REST_MS, Relaxed);
+    }
+
+    /// Counts what came of one, and says so at the 1st, 2nd, 4th, 8th and so on.
+    fn note(&self, what: usize) {
+        self.came[what].fetch_add(1, Relaxed);
+        let [made, failed, left_out] = self.came.each_ref().map(|n| n.load(Relaxed));
+        if (made + failed + left_out).is_power_of_two() {
+            tracing::info!(
+                made,
+                failed,
+                left_out,
+                "texture events: textures a worker found no card memory for, when they were needed \
+                 (XIAOHU_BG_TEX_RETRY): made after all, refused again, not tried again"
+            );
+        }
+    }
+}
+
+/// The tries at one texture: at most one ahead of need on a worker
+/// ([`Hosted::make_before_need`]) and one by the thread that needs it.
+#[derive(Default)]
+struct Tries {
+    /// A worker found no memory for it. Set and read by the one whose turn it
+    /// is to make it ([`HostedMaking::turn`]).
+    short: AtomicBool,
+}
+
+/// What came of a try ([`Tries::make`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Tried<T> {
+    Made(T),
+    /// Nothing; one that needs it may ask again.
+    NotYet,
+    /// Nothing, and that settles it: its bytes are dropped, so a texture made
+    /// later would be an empty one.
+    Never,
+}
+
+impl Tries {
+    /// One try with `make`, which gives the value and whether a failure is the
+    /// card's (not the allocator missing still). `needed`: by a thread that
+    /// needs it now. `retry` ([`crate::perf_flags::bg_tex_retry`]): a worker's
+    /// failure leaves it to that thread; else it settles the texture.
+    fn make<T>(
+        &self,
+        needed: bool,
+        retry: bool,
+        pace: &RetryPace,
+        now: impl Fn() -> u64,
+        make: impl FnOnce() -> (Option<T>, bool),
+    ) -> Tried<T> {
+        let again = self.short.load(Relaxed);
+        if again && !needed {
+            return Tried::NotYet;
+        }
+        if again && !pace.due(now()) {
+            pace.note(AGAIN_LEFT_OUT);
+            return Tried::Never;
+        }
+        match make() {
+            (Some(value), _) => {
+                if again {
+                    pace.note(AGAIN_MADE);
+                }
+                Tried::Made(value)
+            }
+            (None, false) => Tried::NotYet,
+            (None, true) => {
+                if again {
+                    // (By the clock after it: a refusal may take long.)
+                    pace.failed(now());
+                    pace.note(AGAIN_FAILED);
+                }
+                if needed || !retry {
+                    return Tried::Never;
+                }
+                self.short.store(true, Relaxed);
+                Tried::NotYet
+            }
+        }
+    }
+}
+
 /// Whether a failed make can be settled as a permanent per-texture failure.
 fn allocator_failure_is_permanent(ready_before: bool, ready_after: bool) -> bool {
     ready_before && ready_after
@@ -706,6 +820,7 @@ impl Hosted {
             title,
             made: OnceLock::new(),
             making: HostedMaking::default(),
+            tries: Tries::default(),
             ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -838,15 +953,28 @@ impl Hosted {
     /// host texture itself (false when already made, when a concurrent
     /// [`Self::make_ahead`] supplied it, or on failure).
     pub(crate) fn texture_making(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
-        self.texture_making_impl::<true>(by)
+        self.texture_making_impl::<true>(by, true)
+    }
+
+    /// The texture made on a thread of ours before the first that needs it
+    /// (`crate::alloc_bg`); whether this call made it. Where the host has no
+    /// memory for it now, that is no verdict (`XIAOHU_BG_TEX_RETRY`): the one
+    /// that needs it tries once more, after the frame's trims ([`Tries`]).
+    pub(crate) fn make_before_need(&self) -> bool {
+        self.texture_making_impl::<true>(Maker::Thread, false).1
     }
 
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn texture_making_uncounted(&self) -> (Option<&ID3D12Resource>, bool) {
-        self.texture_making_impl::<false>(Maker::Drain)
+        self.texture_making_impl::<false>(Maker::Drain, true)
     }
 
-    fn texture_making_impl<const COUNT_MAKER: bool>(&self, by: Maker) -> (Option<&ID3D12Resource>, bool) {
+    /// `needed`: a failure settles it ([`Hosted::unmade`], [`Tries`]).
+    fn texture_making_impl<const COUNT_MAKER: bool>(
+        &self,
+        by: Maker,
+        needed: bool,
+    ) -> (Option<&ID3D12Resource>, bool) {
         if let Some(made) = self.made.get() {
             return (made.as_ref().map(|(texture, _)| texture), false);
         }
@@ -857,30 +985,35 @@ impl Hosted {
             HostedTurn::Settled(made) => return (made.as_ref().map(|(texture, _)| texture), false),
             HostedTurn::Make(guard) => guard,
         };
-        // Check on both sides: another worker may publish the allocator while
-        // this make is in flight, and that miss must not be cached as permanent.
-        let allocator_was_ready = crate::texheap::allocator_ready();
-        let (made, ahead) = if crate::perf_flags::mip_handles_ahead() {
-            ahead_or_now(&self.ahead, || {
-                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
-                self.make_texture(crate::host::host()?)
-            })
-        } else {
-            let made = {
-                let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
-                crate::host::host().and_then(|host| self.make_texture(host))
+        let make = || {
+            // Check on both sides: another worker may publish the allocator while
+            // this make is in flight, and that miss must not be cached as permanent.
+            let allocator_was_ready = crate::texheap::allocator_ready();
+            let (made, ahead) = if crate::perf_flags::mip_handles_ahead() {
+                ahead_or_now(&self.ahead, || {
+                    let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
+                    self.make_texture(crate::host::host()?)
+                })
+            } else {
+                let made = {
+                    let _zone = xiaohu_tracy::zone!("texture events: a host texture for the placement");
+                    crate::host::host().and_then(|host| self.make_texture(host))
+                };
+                (made, false)
             };
-            (made, false)
+            let permanent = made.is_none()
+                && allocator_failure_is_permanent(allocator_was_ready, crate::texheap::allocator_ready());
+            (made.map(|made| (made, ahead)), permanent)
         };
-        let Some((texture, bytes)) = made else {
-            if allocator_failure_is_permanent(
-                allocator_was_ready,
-                crate::texheap::allocator_ready(),
-            ) {
+        let retry = crate::perf_flags::bg_tex_retry();
+        let ((texture, bytes), ahead) = match self.tries.make(needed, retry, &RETRY_PACE, crate::host::now_ms, make) {
+            Tried::Made(made) => made,
+            Tried::NotYet => return (None, false),
+            Tried::Never => {
                 NOT_MADE.fetch_add(1, Relaxed);
                 let _ = self.made.set(None);
+                return (None, false);
             }
-            return (None, false);
         };
         // Counted before the cell has it, so a reader that finds it
         // finds it counted.
@@ -1805,7 +1938,42 @@ struct Late {
     /// It stands for the owed bytes of one that a drain went without, whose
     /// texture is in its resting state by now: refused again, it just waits.
     owed: bool,
+    /// With [`tex_lend`]: the texture worker that is reading it, and whether a
+    /// drain that waits has lent it its priority. Taken only under `state`.
+    reader: Mutex<Option<(crate::ceiling::Lendable, bool)>>,
 }
+
+/// `XIAOHU_TEX_LEND` (alias `VICTORY_TEX_LEND`, default off, not measured yet):
+/// the texture workers run below normal priority, and a drain that finds an
+/// upload one of them is in the middle of waits for it, with the submission.
+/// On a full processor such a worker may stand meanwhile. On, it has the
+/// waiting thread's priority until that upload is read.
+fn tex_lend() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_TEX_LEND", "VICTORY_TEX_LEND");
+        if on {
+            tracing::info!("texture events: a texture worker a drain waits for gets its priority (XIAOHU_TEX_LEND)");
+        }
+        on
+    })
+}
+
+/// Drains' waits in which a worker was lent a priority.
+static LENT: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// A texture worker's own handle, for whoever waits for it ([`tex_lend`]).
+    static WORKER: std::cell::Cell<Option<crate::ceiling::Lendable>> = const { std::cell::Cell::new(None) };
+}
+
+/// Said by a texture worker at its start, once it has its priority.
+fn worker_can_be_lent() {
+    if tex_lend() {
+        WORKER.set(crate::ceiling::Lendable::this_thread());
+    }
+}
+
 /// [`Late::left_by`] of an upload no drain left.
 const NEVER_LEFT: u64 = u64::MAX;
 // SAFETY: D3D12 resources are free-threaded.
@@ -1849,6 +2017,7 @@ impl Late {
             deferred_woken: AtomicBool::new(false),
             refused: AtomicBool::new(false),
             owed,
+            reader: Mutex::new(None),
         })
     }
 
@@ -1912,15 +2081,39 @@ impl Late {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn reader(&self) -> std::sync::MutexGuard<'_, Option<(crate::ceiling::Lendable, bool)>> {
+        self.reader.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lends the worker that reads it this thread's priority, once. The caller
+    /// holds `state` and has seen it `Reading`: the worker, which takes the
+    /// loan back under the same lock, has not ended the read yet.
+    fn lend_to_reader(&self) {
+        if let Some((worker, lent)) = &mut *self.reader()
+            && !*lent
+            && worker.lend()
+        {
+            *lent = true;
+            let times = LENT.fetch_add(1, Relaxed) + 1;
+            if times.is_power_of_two() {
+                tracing::info!(times, "texture events: a drain waited for a texture worker and lent it its priority");
+            }
+        }
+    }
+
     fn begin_read<F: Fn(u64, u64)>(&self, by_drain: bool, unreserve: F) -> Option<Reading<'_, F>> {
         let mut state = self.state();
         while by_drain && matches!(*state, Bytes::Reading) {
+            self.lend_to_reader();
             state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
             return None;
         }
         *state = Bytes::Reading;
+        if !by_drain && let Some(worker) = WORKER.get() {
+            *self.reader() = Some((worker, false));
+        }
         Some(Reading { late: self, by_drain, active: true, reserved: 0, epoch: 0, unreserve })
     }
 }
@@ -1967,8 +2160,13 @@ impl<F: Fn(u64, u64)> Reading<'_, F> {
         }
         let settled_now = !Late::is_pending(&state);
         self.active = false;
+        // Also of a read whose memory was released meanwhile: a loan never outlives its read.
+        let reader = self.late.reader().take();
         drop(state);
         self.late.settled.notify_all();
+        if let Some((worker, true)) = reader {
+            worker.give_back();
+        }
         if settled_now {
             self.late.wake_deferred_once();
         }
@@ -2414,8 +2612,9 @@ fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<std::sync::We
             LATE_BACKLOG,
             |name| {
                 xiaohu_tracy::thread_name(name);
-                crate::host::frame_thread();
+                crate::host::texture_thread();
                 crate::work_queue::set_below_normal_priority();
+                worker_can_be_lent();
                 crate::ceiling::joins(crate::ceiling::Work::Lands);
             },
             |late: std::sync::Weak<Late>| {
@@ -2469,7 +2668,7 @@ fn send_late_legacy(late: Arc<Late>, frame: u64) {
             let name = format!("xiaohu-textures-{i}");
             let work = move || {
                 xiaohu_tracy::thread_name(&format!("xiaohu-textures-{i}"));
-                crate::host::frame_thread();
+                crate::host::texture_thread();
                 loop {
                     let late = {
                         let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -2648,8 +2847,9 @@ fn defer_shards() -> &'static [Arc<DeferShard>] {
             let thread_name = name.clone();
             let spawned = std::thread::Builder::new().name(name).spawn(move || {
                 xiaohu_tracy::thread_name(&thread_name);
-                crate::host::frame_thread();
+                crate::host::texture_thread();
                 crate::work_queue::set_below_normal_priority();
+                worker_can_be_lent();
                 crate::ceiling::joins(crate::ceiling::Work::Lands);
                 worker_shard.run_with(|late| {
                     let _ = read_late(late, false);
@@ -10221,8 +10421,8 @@ mod make_ahead_tests {
     use std::time::Duration;
 
     use super::{
-        Bytes, Entry, HAS_OBJECTS, Hosted, HostedMaking, HostedTurn, Late, NEW, Pending, QUEUE,
-        Queue, Ready, Taken, WaitingFlag, ahead_or_now, allocator_failure_is_permanent,
+        AGAIN_REST_MS, RetryPace, Bytes, Entry, HAS_OBJECTS, Hosted, HostedMaking, HostedTurn, Late, NEW, Pending, QUEUE,
+        Queue, Ready, Taken, Tried, Tries, WaitingFlag, ahead_or_now, allocator_failure_is_permanent,
         drop_for_release, settle_miss, shape, take_objects, take_written, try_ahead, with_registry,
     };
 
@@ -10314,6 +10514,104 @@ mod make_ahead_tests {
         assert!(!allocator_failure_is_permanent(false, false));
         assert!(!allocator_failure_is_permanent(false, true));
         assert!(allocator_failure_is_permanent(true, true));
+    }
+
+    /// The card gives nothing.
+    fn full() -> (Option<u32>, bool) {
+        (None, true)
+    }
+
+    fn not_asked() -> (Option<u32>, bool) {
+        panic!("the card was asked")
+    }
+
+    fn came(pace: &RetryPace) -> [u64; 3] {
+        pace.came.each_ref().map(|n| n.load(Relaxed))
+    }
+
+    #[test]
+    fn a_texture_a_worker_found_no_memory_for_is_tried_once_more_by_the_one_that_needs_it() {
+        let pace = RetryPace::new();
+        let tries = Tries::default();
+        assert_eq!(tries.make(false, true, &pace, || 0, full), Tried::NotYet, "a worker's failure is no verdict");
+        assert_eq!(tries.make(false, true, &pace, || 0, not_asked), Tried::NotYet, "no worker tries twice");
+        assert_eq!(tries.make(true, true, &pace, || 0, || (Some(7), true)), Tried::Made(7));
+        assert_eq!(came(&pace), [1, 0, 0]);
+
+        // Refused again: settled, and no third try.
+        let tries = Tries::default();
+        assert_eq!(tries.make(false, true, &pace, || 0, full), Tried::NotYet);
+        assert_eq!(tries.make(true, true, &pace, || 0, full), Tried::Never);
+        assert_eq!(came(&pace), [1, 1, 0]);
+    }
+
+    #[test]
+    fn without_the_switch_a_workers_failure_settles_the_texture() {
+        let pace = RetryPace::new();
+        assert_eq!(Tries::default().make(false, false, &pace, || 0, full), Tried::Never);
+        assert_eq!(came(&pace), [0, 0, 0]);
+        assert!(pace.due(0));
+    }
+
+    #[test]
+    fn a_first_try_by_the_one_that_needs_it_is_neither_held_back_nor_counted() {
+        let pace = RetryPace::new();
+        pace.failed(0);
+        assert_eq!(Tries::default().make(true, true, &pace, || 1, || (Some(7), true)), Tried::Made(7));
+        assert_eq!(Tries::default().make(true, true, &pace, || 1, full), Tried::Never);
+        assert_eq!(came(&pace), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_missing_allocator_is_no_try() {
+        let pace = RetryPace::new();
+        let tries = Tries::default();
+        for needed in [false, true, false] {
+            assert_eq!(tries.make(needed, true, &pace, || 0, || (None::<u32>, false)), Tried::NotYet);
+        }
+        assert_eq!(tries.make(false, true, &pace, || 0, || (Some(7), true)), Tried::Made(7));
+        assert_eq!(came(&pace), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_full_card_is_asked_again_a_few_times_a_second_at_most() {
+        let pace = RetryPace::new();
+        let asked = std::cell::Cell::new(0u64);
+        let textures = 10 * 1000;
+        // Ten a millisecond for a second, each found wanting by a worker first.
+        for i in 0..textures {
+            let tries = Tries::default();
+            assert_eq!(tries.make(false, true, &pace, || i / 10, full), Tried::NotYet);
+            let again = tries.make(true, true, &pace, || i / 10, || {
+                asked.set(asked.get() + 1);
+                full()
+            });
+            assert_eq!(again, Tried::Never, "settled, tried or not: its bytes are gone");
+        }
+        assert_eq!(asked.get(), 1000 / AGAIN_REST_MS);
+        assert_eq!(came(&pace), [0, asked.get(), textures - asked.get()]);
+
+        // Memory again: every one is made, with no rest between them.
+        for _ in 0..3 {
+            let tries = Tries::default();
+            assert_eq!(tries.make(false, true, &pace, || 1000, full), Tried::NotYet);
+            assert_eq!(tries.make(true, true, &pace, || 1000, || (Some(7), true)), Tried::Made(7));
+        }
+    }
+
+    #[test]
+    fn the_rest_counts_from_the_end_of_a_slow_refusal() {
+        let pace = RetryPace::new();
+        let clock = std::cell::Cell::new(100);
+        let tries = Tries::default();
+        assert_eq!(tries.make(false, true, &pace, || clock.get(), full), Tried::NotYet);
+        let again = tries.make(true, true, &pace, || clock.get(), || {
+            clock.set(900);
+            full()
+        });
+        assert_eq!(again, Tried::Never);
+        assert!(!pace.due(900 + AGAIN_REST_MS - 1));
+        assert!(pace.due(900 + AGAIN_REST_MS));
     }
 
     /// A texture to make: whose turn it is, and what a maker settled.
@@ -10671,6 +10969,51 @@ mod make_ahead_tests {
         assert!(matches!(*late.state(), Bytes::Read(None, 0)));
         assert_eq!(q.borrow().bytes, 4096);
         assert!(matches!(q.borrow_mut().take_read(1), Taken::Drain(_)));
+    }
+
+    /// `XIAOHU_TEX_LEND`: the worker a drain waits for runs at the drain's
+    /// priority until its read ends, also when the memory was released.
+    #[test]
+    fn a_worker_a_drain_waits_for_has_its_priority_until_the_read_ends() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, SetThreadPriority};
+        // SAFETY: the calling thread's own pseudo-handle, a standard priority.
+        let set = |at| unsafe { SetThreadPriority(GetCurrentThread(), at) != 0 };
+        // SAFETY: as above.
+        let get = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        for (address, released) in [(0x7E57_0004_0000, false), (0x7E57_0005_0000, true)] {
+            let late = upload(address, true, Bytes::Waiting);
+            std::thread::scope(|s| {
+                let (began_tx, began) = mpsc::channel();
+                let (lent_tx, lent) = mpsc::channel();
+                let read = &late;
+                let worker = s.spawn(move || {
+                    assert!(set(-1));
+                    super::WORKER.set(crate::ceiling::Lendable::this_thread());
+                    let reading = read.begin_read(false, |_, _| {}).unwrap();
+                    assert_eq!(get(), -1, "nobody waits yet");
+                    began_tx.send(()).unwrap();
+                    lent.recv().unwrap();
+                    assert_eq!(get(), 0, "the drain's while it waits");
+                    if released {
+                        drop_for_release(&read.state, &read.settled);
+                    }
+                    reading.settle(Bytes::Read(None, 0));
+                    assert_eq!(get(), -1, "its own again");
+                });
+                began.recv().unwrap();
+                {
+                    let state = late.state();
+                    assert!(matches!(*state, Bytes::Reading));
+                    late.lend_to_reader();
+                    late.lend_to_reader();
+                }
+                assert!(matches!(*late.reader(), Some((_, true))));
+                lent_tx.send(()).unwrap();
+                assert!(late.begin_read(true, |_, _| {}).is_none(), "read or released: nothing left to read");
+                worker.join().unwrap();
+            });
+            assert!(late.reader().is_none());
+        }
     }
 
     /// A read that finds no host texture: one the host had no memory for goes

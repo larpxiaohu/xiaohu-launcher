@@ -232,21 +232,20 @@ fn upscaler_of(taken: u64) -> u32 {
 /// The upscaler asked for, as it can answer: on Intel (`0x8086`) the default is
 /// XeSS where ready, else FSR; on all other cards DLSS where ready, else FSR.
 /// If XeSS was explicitly requested but is missing or refused the device, logs
-/// once and falls back cleanly to the upscaler the card would have had.
+/// once and falls back cleanly to the upscaler the card would have had. Asked
+/// before the upscalers were looked for, nothing is said: none is ready then,
+/// and the log called XeSS missing in runs it went on to upscale.
 fn asked_upscaler() -> u32 {
     let asked = ASKED_UPSCALER.load(Relaxed);
     let chosen = resolve_upscaler(asked, active_vendor_id(), ready);
     if asked == XESS && chosen != XESS {
         static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            let why = MISSING[XESS as usize - 1]
-                .get()
-                .map(String::as_str)
-                .unwrap_or("libxess.dll missing or device refused");
+        if !SAID.load(Relaxed)
+            && let Some(why) = crate::xess::why_not()
+            && !SAID.swap(true, Relaxed)
+        {
             tracing::warn!(
-                reason = why,
-                fallback = name(chosen),
-                "XeSS: unavailable ({why}); falling back to {}",
+                "XeSS was chosen but is not there ({why}); in its place upscales: {}",
                 name(chosen)
             );
         }

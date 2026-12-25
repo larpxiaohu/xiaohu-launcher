@@ -107,10 +107,13 @@ loading screen. Run once from an **Administrator PowerShell** (using
   Automatically passes `--stream-budget 2500` on cards under 10 GB and a
   hardware-matched `--card-budget` to the Xiaohu engine, caps Frame Gen at
   2x on 8 GB cards, and keeps safe VRAM headroom.
+- **10 GB VRAM GPUs (RTX 3080):** nothing to set. The engine keeps its own use
+  about 270 MB under what Windows allows the game. If Frame Gen stutters with
+  the card full, `XIAOHU_FG_HEADROOM_IN_TARGET=1` keeps 512 MB more free for it.
 - **16 GB RAM PCs (`< 20 GiB` detected) / `PLAY_16GB.cmd`:**
-  Runs Series S with Frame Generation off, passes `--stream-budget 2000..2500`,
-  sets `XIAOHU_PRELOAD_THREADS=medium` and `XIAOHU_DSTORAGE_STAGING_MB=32`, and
-  ignores stale `VICTORY_MENU_FRAMEGEN` entries in `victory-settings.txt` on a
+  Runs Series S with Frame Generation off, passes `--ram-16gb`, prepares
+  shaders with 4 threads, sets `XIAOHU_DSTORAGE_STAGING_MB=32`, and ignores
+  stale `VICTORY_MENU_FRAMEGEN` entries in `victory-settings.txt` on a
   fresh `PLAY_16GB.cmd` launch. Keep a **24-32 GB Windows page file on an SSD**
   and close heavy background browsers before starting.
 

@@ -434,6 +434,18 @@ pub(super) mod victory_txt {
             .collect()
     }
 
+    /// Whether this start read an older file (`%LOCALAPPDATA%\victory`) because
+    /// the folder has none of its own: the first line written to the folder's
+    /// hides that one, with all it holds, from the next start on. So the start
+    /// writes none by itself then.
+    pub(crate) fn an_older_one_counts() -> bool {
+        path().is_some_and(|p| stands_in_for(&p, xiaohu_core::config::loaded_settings_file().as_deref()))
+    }
+
+    pub(crate) fn stands_in_for(p: &std::path::Path, loaded: Option<&std::path::Path>) -> bool {
+        loaded.is_some_and(|loaded| loaded != p) && !p.exists()
+    }
+
     /// Reads all `KEY=VALUE` pairs from `victory-settings.txt` if present
     /// (decoding UTF-16 BOM, UTF-8 BOM, and lossy ANSI comments safely).
     pub(crate) fn read_all() -> Vec<(String, String)> {
@@ -503,9 +515,9 @@ pub(super) mod victory_txt {
 
     /// Removes only `keys` (case-insensitive) from `existing`, keeping every
     /// foreign/hand-added `KEY=VALUE` line, comment, and blank line in its
-    /// original order. Returns `None` when nothing remains except blank lines
-    /// and the auto-generated header.
-    pub(crate) fn remove_keys_text(existing: &str, keys: &[&str]) -> Option<String> {
+    /// original order. Where nothing remains except blank lines and the
+    /// auto-generated header, the text is that header alone.
+    pub(crate) fn remove_keys_text(existing: &str, keys: &[&str]) -> String {
         let lines: Vec<String> = existing
             .strip_prefix('\u{FEFF}')
             .unwrap_or(existing)
@@ -523,7 +535,7 @@ pub(super) mod victory_txt {
             .iter()
             .any(|l| !l.trim().is_empty() && !is_header_line(l));
         if !has_user_content {
-            return None;
+            return format!("{}\r\n", header());
         }
 
         let mut text = String::new();
@@ -531,7 +543,38 @@ pub(super) mod victory_txt {
             text.push_str(l);
             text.push_str("\r\n");
         }
-        Some(text)
+        text
+    }
+
+    /// Whether `key` is a line of the controller: what its buttons do, its
+    /// sticks, dead zones and vibration. The player's own work and no choice
+    /// between settings, so "Reset to Defaults" leaves it (the controller page
+    /// has a reset of its own), as the launcher's does (`Test-OwnSettingLine`).
+    pub(crate) fn is_controller_line(key: &str) -> bool {
+        ["XIAOHU_PAD_", "VICTORY_PAD_"]
+            .iter()
+            .any(|family| key.get(..family.len()).is_some_and(|start| start.eq_ignore_ascii_case(family)))
+    }
+
+    /// Whether `key` names the folder of the compiled pipelines: lost, every
+    /// one of them would be built again.
+    fn is_pipelines_folder_line(key: &str) -> bool {
+        ["XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR"].iter().any(|name| key.eq_ignore_ascii_case(name))
+    }
+
+    /// What a reset writes where the launcher's folder has no file yet and an
+    /// `older` one counted: the header, the older file's controller lines and
+    /// its folder of compiled pipelines, as the launcher's reset does
+    /// (`Get-OwnSettingLines`).
+    pub(crate) fn controller_text(older: &str) -> String {
+        let mut text = format!("{}\r\n", header());
+        for line in older.strip_prefix('\u{FEFF}').unwrap_or(older).lines() {
+            if parse_kv(line).is_some_and(|(k, _)| is_controller_line(k) || is_pipelines_folder_line(k)) {
+                text.push_str(line.trim_end_matches('\r'));
+                text.push_str("\r\n");
+            }
+        }
+        text
     }
 
     fn read_existing_for_write(p: &std::path::Path) -> std::io::Result<Option<String>> {
@@ -567,25 +610,29 @@ pub(super) mod victory_txt {
     }
 
     /// Removes only F1-managed `keys` from `victory-settings.txt`, keeping
-    /// every foreign/hand-added key and user comment in order. Deletes the
-    /// file only if no foreign lines or user comments remain.
+    /// every foreign/hand-added key and user comment in order. The file stays,
+    /// its header alone if need be: without one in the launcher's folder the
+    /// next start takes an older one (`%LOCALAPPDATA%\victory`), whose choices
+    /// would be back. Where there is none yet and such an older one counted at
+    /// this start, one is written for the same reason ([`controller_text`]).
     pub(crate) fn remove_keys(keys: &[&str]) -> std::io::Result<Option<PathBuf>> {
         let Some(p) = path() else {
             return Ok(None);
         };
-        let Some(existing) = read_existing_for_write(&p)? else {
-            return Ok(None);
-        };
-        match remove_keys_text(&existing, keys) {
-            Some(text) => {
-                write_atomic_txt(&p, &text)?;
-                Ok(Some(p))
-            }
+        let text = match read_existing_for_write(&p)? {
+            Some(existing) => remove_keys_text(&existing, keys),
             None => {
-                let _ = std::fs::remove_file(&p);
-                Ok(None)
+                let Some(older) = xiaohu_core::config::loaded_settings_file().filter(|older| *older != p) else {
+                    return Ok(None);
+                };
+                controller_text(&read_existing_for_write(&older)?.unwrap_or_default())
             }
+        };
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
         }
+        write_atomic_txt(&p, &text)?;
+        Ok(Some(p))
     }
 
     /// Updates a single key in `victory-settings.txt`, preserving every other
@@ -791,7 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn victory_txt_remove_keys_keeps_hand_added_lines_and_deletes_when_empty() {
+    fn victory_txt_remove_keys_keeps_hand_added_lines_and_the_file() {
         let home = xiaohu_core::test_home::TestHome::new("victory-txt-reset");
         let path = home.victory_settings();
         let initial = format!(
@@ -812,12 +859,43 @@ mod tests {
         assert_eq!(lines[4], "VICTORY_RAM16_PROFILE=1");
         assert_eq!(lines.len(), 6);
 
-        // When only managed keys + header exist, remove_keys removes the file cleanly.
+        // Only managed keys and the header: the header stays, so that no older file takes this one's place.
         let managed_only = format!("{}\r\nVICTORY_HW_RT=1\r\n", victory_txt::header());
         std::fs::write(&path, &managed_only).unwrap();
         let removed = victory_txt::remove_keys(&["VICTORY_HW_RT"]).expect("remove last managed key");
-        assert!(removed.is_none());
+        assert_eq!(removed.as_deref(), Some(path.as_path()));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\r\n", victory_txt::header()));
+        victory_txt::remove_keys(&["VICTORY_HW_RT"]).expect("nothing left to remove");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{}\r\n", victory_txt::header()));
+
+        // No file and no older one in use: none is made.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(victory_txt::remove_keys(&["VICTORY_HW_RT"]).expect("no file"), None);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_reset_takes_only_the_controller_and_the_pipelines_folder_over_from_an_older_file() {
+        for (key, own) in [
+            ("XIAOHU_PAD_BIND_A", true),
+            ("victory_pad_left_deadzone", true),
+            ("XIAOHU_PAD_VIBRATION", true),
+            ("XIAOHU_PADDLE", false),
+            ("XIAOHU_DUALSENSE", false),
+            ("XIAOHU_", false),
+        ] {
+            assert_eq!(victory_txt::is_controller_line(key), own, "{key}");
+        }
+        // The folder of the saves is this start's, named by the launcher: an old line must not send the player elsewhere.
+        let older = "\u{FEFF}# old\r\nVICTORY_HW_RT=1\r\nXIAOHU_PAD_BIND_A=pad:b\r\nXIAOHU_DATA_DIR=D:\\old\r\nXIAOHU_PIPELINE_CACHE_DIR=E:\\my pipelines\r\nXIAOHU_CACHE_DIR=E:\\old\r\nXIAOHU_PAD_LEFT_DEADZONE=10";
+        assert_eq!(
+            victory_txt::controller_text(older),
+            format!(
+                "{}\r\nXIAOHU_PAD_BIND_A=pad:b\r\nXIAOHU_PIPELINE_CACHE_DIR=E:\\my pipelines\r\nXIAOHU_PAD_LEFT_DEADZONE=10\r\n",
+                victory_txt::header()
+            )
+        );
+        assert_eq!(victory_txt::controller_text(""), format!("{}\r\n", victory_txt::header()));
     }
 
     #[test]

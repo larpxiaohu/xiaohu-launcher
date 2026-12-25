@@ -2069,6 +2069,39 @@ fn dongle_empty(report: &[u8]) -> bool {
     report.len() >= 64 && report[0] == 0x01 && report[31] & 0x04 != 0
 }
 
+/// Whether a listed pad that did not answer the question for its full reports
+/// is there all the same: over USB the answer changes nothing, and some copies
+/// of a DualShock 4 have none. Over Bluetooth it may be switched off, and
+/// the DualShock 4 adapter may have no pad. `described`: by its own
+/// description it is a pad ([`described_as_pad`]); one device can list others
+/// beside it (a keyboard, a maker's own), which answer nothing either.
+fn there_without_answer(answered: bool, bluetooth: bool, dongle: bool, described: bool) -> bool {
+    !answered && !bluetooth && !dongle && described
+}
+
+/// Whether a HID collection says of itself that it is a joystick or a gamepad
+/// (page 1, generic desktop, usage 4 or 5; Sony's pads say 5).
+fn described_as_pad(usage_page: u16, usage: u16) -> bool {
+    usage_page == 0x01 && matches!(usage, 0x04 | 0x05)
+}
+
+/// Whether a HID collection with reports of these lengths can be read as a
+/// pad. Sony's pads all have feature reports; a copy without any has nothing to
+/// answer with, and is read only as one that does not answer (`silent`).
+fn readable(input: u16, feature: u16, described: bool, silent: bool) -> bool {
+    input != 0 && (feature != 0 || (described && silent))
+}
+
+/// `XIAOHU_PS_SILENT_USB` (alias `VICTORY_PS_SILENT_USB`, default on):
+/// [`there_without_answer`].
+#[cfg(windows)]
+fn reads_silent_usb() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PS_SILENT_USB", "VICTORY_PS_SILENT_USB").unwrap_or(true)
+    })
+}
+
 /// CRC-32 (IEEE) as Sony's Bluetooth output reports carry it.
 fn crc32(parts: &[&[u8]]) -> u32 {
     let mut crc = !0u32;
@@ -2360,7 +2393,7 @@ mod host {
 
     use super::{
         BT_RELEASE_RETRIES, DONGLE, PadState, PadTriggerDriver, SONY, STOPPING, Sony, Triggers,
-        clear_triggers_for_exit, dongle_empty, effect_off, enabled, light_to_send, light_wanted_now,
+        clear_triggers_for_exit, described_as_pad, dongle_empty, effect_off, enabled, light_to_send, light_wanted_now,
         full_press_short_of_end, mac, motors_after, output_rests, parse, rest_from,
         rumble_report_with_lightbar, serial_mac, trace, trigger_clock_ms, triggers,
     };
@@ -2411,6 +2444,9 @@ mod host {
         mac: Option<[u8; 6]>,
         /// `None` until the first report, and while the pad is silent.
         state: Option<PadState>,
+        /// Read although it did not answer at its opening
+        /// ([`super::there_without_answer`]).
+        mute: bool,
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
@@ -2476,8 +2512,12 @@ mod host {
             // Steam does not expose the HID connection id. Drop HID pads of a
             // family only when Steam reports at least as many virtual pads of
             // that family; leave ambiguous groups alone rather than dropping
-            // another player.
-            let hid_count = pads.iter().filter(|p| p.family == pad.family).count();
+            // another player. One that neither answers nor reports is no pad
+            // anybody plays with; Steam has none for it.
+            let hid_count = pads
+                .iter()
+                .filter(|p| p.family == pad.family && !(p.mute && p.state.is_none()))
+                .count();
             let steam_count = steam.iter().filter(|s| **s == Some(pad.family)).count();
             if steam_count > 0 && hid_count <= steam_count {
                 return None;
@@ -2532,6 +2572,7 @@ mod host {
                 path: Vec::new(),
                 mac: None,
                 state: Some(state),
+                mute: false,
                 rumble: (0, 0),
                 rumble_active: false,
                 triggers_active: false,
@@ -2552,6 +2593,7 @@ mod host {
             path: Vec::new(),
             mac: None,
             state: Some(PadState::default()),
+            mute: false,
             rumble: (0, 0),
             rumble_active: false,
             triggers_active: false,
@@ -2575,6 +2617,27 @@ mod host {
         // 2 DualSense HID + 1 Steam PS5 route: ambiguous (2 > 1) -> both kept.
         fill_states_at(&pads, &mut out, &steam);
         assert_eq!(out.len(), 2);
+        // The same with the second one quiet for a moment, as over Bluetooth.
+        pads[1].state = None;
+        fill_states_at(&pads, &mut out, &steam);
+        assert_eq!(out, [(1, PadState::default())]);
+        // One that has never answered nor reported is no second pad.
+        pads[1].mute = true;
+        fill_states_at(&pads, &mut out, &steam);
+        assert!(out.is_empty(), "the one pad comes through Steam alone");
+        // It counts once it reports: a copy that is played with.
+        pads[1].state = Some(PadState::default());
+        fill_states_at(&pads, &mut out, &steam);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_pad_without_feature_reports_answers_nothing() {
+        // (No device: the question is not even put.)
+        assert!(!feature(std::ptr::null_mut(), 0x02, &mut []));
+        assert!(!full_reports(std::ptr::null_mut(), Sony::DualShock4, &mut []));
+        assert_eq!(address(std::ptr::null_mut(), Sony::DualSense, false, &mut []), None);
     }
 
     #[cfg(test)]
@@ -2658,8 +2721,11 @@ mod host {
     /// declares none (then it does not rumble).
     struct Reports {
         input: Vec<u8>,
+        /// Empty with a copy that has none ([`super::readable`]).
         feature: Vec<u8>,
         output: usize,
+        /// [`described_as_pad`].
+        described: bool,
     }
 
     impl Reports {
@@ -2673,9 +2739,14 @@ mod host {
             // SAFETY: `data` was obtained above and is released after its last use.
             let status = unsafe { HidP_GetCaps(data, &mut caps) };
             unsafe { HidD_FreePreparsedData(data) };
+            let described = described_as_pad(caps.UsagePage, caps.Usage);
             if status != HIDP_STATUS_SUCCESS
-                || caps.InputReportByteLength == 0
-                || caps.FeatureReportByteLength == 0
+                || !super::readable(
+                    caps.InputReportByteLength,
+                    caps.FeatureReportByteLength,
+                    described,
+                    super::reads_silent_usb(),
+                )
             {
                 return None;
             }
@@ -2683,6 +2754,7 @@ mod host {
                 input: vec![0; usize::from(caps.InputReportByteLength)],
                 feature: vec![0; usize::from(caps.FeatureReportByteLength)],
                 output: usize::from(caps.OutputReportByteLength),
+                described,
             })
         }
     }
@@ -2692,7 +2764,10 @@ mod host {
     /// tells whether the pad is still there.
     fn feature(handle: HANDLE, id: u8, buffer: &mut [u8]) -> bool {
         buffer.fill(0);
-        buffer[0] = id;
+        let Some(first) = buffer.first_mut() else {
+            return false;
+        };
+        *first = id;
         // SAFETY: the buffer is as long as we say.
         unsafe { HidD_GetFeature(handle, buffer.as_mut_ptr().cast(), buffer.len() as u32) }
     }
@@ -2821,21 +2896,25 @@ mod host {
             // The Bluetooth HID service in the path; reports longer than USB's
             // 64 bytes are Bluetooth's too.
             let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
-            let link = Link {
-                pad,
-                dongle,
-                bluetooth,
-            };
             let name = pad.name();
             // A paired pad that is switched off can still be listed over
             // Bluetooth, and the DualShock 4 adapter without a pad: it does
             // not answer.
-            if !full_reports(handle, pad, &mut reports.feature) {
+            let answered = full_reports(handle, pad, &mut reports.feature);
+            let mute = super::there_without_answer(answered, bluetooth, dongle, reports.described)
+                && super::reads_silent_usb();
+            if !answered && !mute {
                 tracing::debug!(path = %lower, pad = name, "PlayStation pad listed but not answering");
                 // SAFETY: just opened, nothing else has it.
                 unsafe { CloseHandle(handle) };
                 continue;
             }
+            let link = Link {
+                pad,
+                dongle,
+                bluetooth,
+                mute,
+            };
             let mac = address(handle, pad, bluetooth, &mut reports.feature);
             static NEXT_ID: AtomicU64 = AtomicU64::new(0);
             let id = {
@@ -2850,6 +2929,7 @@ mod host {
                         path: path.clone(),
                         mac,
                         state: None,
+                        mute,
                         rumble: (0, 0),
                         rumble_active: false,
                         triggers_active: false,
@@ -2871,6 +2951,12 @@ mod host {
                 continue;
             };
             tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad connected");
+            if mute {
+                tracing::info!(
+                    pad = name,
+                    "this pad does not answer as a pad of Sony's does (a copy?): read all the same, over USB (XIAOHU_PS_SILENT_USB)"
+                );
+            }
             let raw = handle as usize;
             if let Err(error) = std::thread::Builder::new()
                 .name("PlayStation pad reader".into())
@@ -2893,6 +2979,9 @@ mod host {
         /// The DualShock 4 adapter, which reports while no pad is paired.
         dongle: bool,
         bluetooth: bool,
+        /// Read although it did not answer at its opening
+        /// ([`super::there_without_answer`]): not asked again.
+        mute: bool,
     }
 
     /// Reads reports until the pad goes away, then forgets it. Between
@@ -2900,10 +2989,12 @@ mod host {
     /// they changed: here rather than on the title's thread, which a write
     /// to a pad that went quiet would hold up.
     fn read(handle: HANDLE, id: u64, link: Link, mut reports: Reports) {
+        crate::modules::gameinput::input_thread();
         let Link {
             pad: kind,
             dongle,
             bluetooth,
+            mute,
         } = link;
         // Sets the state, and tells the motor speeds the title wants.
         let set = |state: Option<PadState>| {
@@ -3063,7 +3154,7 @@ mod host {
                     // pad may be gone without the read failing.
                     last_published = Some(None);
                     set(None);
-                    if !full_reports(handle, kind, &mut reports.feature) {
+                    if !mute && !full_reports(handle, kind, &mut reports.feature) {
                         // SAFETY: cancel the read and wait for it to end, so
                         // nothing writes into the input buffer once we return.
                         unsafe {
@@ -3290,6 +3381,47 @@ mod tests {
         assert!(output_rests(Some(1_000), 1_000));
         assert!(output_rests(Some(1_000), 1_000 + WRITE_REST_MS - 1));
         assert!(!output_rests(Some(1_000), 1_000 + WRITE_REST_MS));
+    }
+
+    #[test]
+    fn only_a_usb_pad_is_read_without_an_answer() {
+        use super::{described_as_pad, readable, there_without_answer};
+        // A gamepad, as a DualSense says of itself, and a joystick.
+        assert!(described_as_pad(0x01, 0x05) && described_as_pad(0x01, 0x04));
+        for (page, usage, what) in [
+            (0x01, 0x06, "a keyboard"),
+            (0x01, 0x02, "a mouse"),
+            (0x0C, 0x01, "a headset's keys"),
+            (0x0C, 0x05, "usage 5 of another page"),
+            (0xFF00, 0x01, "a maker's own"),
+        ] {
+            let described = described_as_pad(page, usage);
+            assert!(!there_without_answer(false, false, false, described), "{what}");
+            assert!(!readable(64, 0, described, true), "{what}");
+            // One that answers is taken as before.
+            assert!(readable(64, 64, described, true), "{what}");
+        }
+        // No feature reports at all: nothing to answer with.
+        assert!(readable(64, 0, true, true));
+        assert!(!readable(64, 0, true, false), "switched off");
+        assert!(!readable(0, 64, true, true), "nothing to read");
+        for (answered, bluetooth, dongle, read) in [
+            (false, false, false, true),
+            (false, false, true, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            // One that answers is none of these.
+            (true, false, false, false),
+            (true, false, true, false),
+            (true, true, false, false),
+            (true, true, true, false),
+        ] {
+            assert_eq!(
+                there_without_answer(answered, bluetooth, dongle, true),
+                read,
+                "answered {answered}, bluetooth {bluetooth}, dongle {dongle}"
+            );
+        }
     }
 
     /// One that went out, but took as long, holds the reading up as much.

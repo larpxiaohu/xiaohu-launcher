@@ -444,12 +444,27 @@ fn staging_cap() -> Option<u64> {
     })
 }
 
+/// `XIAOHU_DSTORAGE_STAGING_YIELDS` (alias `VICTORY_DSTORAGE_STAGING_YIELDS`):
+/// the size of `XIAOHU_DSTORAGE_STAGING_MB` shrinks while memory is short. The
+/// start sets it together with a size of its own (small PCs: 64 MiB), which
+/// would otherwise count as a person's and switch the shrinking off.
+fn staging_yields() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_DSTORAGE_STAGING_YIELDS", "VICTORY_DSTORAGE_STAGING_YIELDS"))
+}
+
+/// The size `fixed` by the environment with `avail` bytes of RAM free: under
+/// 1 GiB the 32 MiB the title asks for, if it `yields`.
+fn fixed_staging(fixed: u64, yields: bool, avail: impl FnOnce() -> u64) -> u64 {
+    if yields && fixed > STAGING && avail() < (1 << 30) { STAGING } else { fixed }
+}
+
 /// Effective staging limit at request start: honors explicit override, applies
 /// `staging_cap()` ceiling, and steps down dynamically under `<2 GiB` / `<1 GiB`
 /// free physical RAM when a cap is active.
 fn effective_staging_limit(configured: u64) -> u64 {
     if let Some(fixed) = staging_override() {
-        return fixed;
+        return fixed_staging(fixed, staging_yields(), avail_phys_bytes);
     }
     let Some(cap) = staging_cap() else {
         return configured;
@@ -1287,6 +1302,11 @@ mod buffer_pool {
         }
     }
 
+    /// Bytes the pool holds, as of its last change.
+    pub(super) fn held_bytes() -> usize {
+        POOL_BYTES_APPROX.load(Ordering::Relaxed)
+    }
+
     /// Returns idle pooled buffers back to the OS once the pool has been
     /// unused for at least 30 seconds (or trims to the warm set / releases
     /// under pressure when `XIAOHU_DSTORAGE_STAGING_WARM=1`).
@@ -1385,8 +1405,35 @@ const GROUP_READING: u8 = 1;
 const GROUP_READY: u8 = 2;
 const GROUP_FALLBACK: u8 = 3;
 
+/// [`CoalescedRead::picked`] once a worker has begun the read: picks count no
+/// more, for good.
+const GROUP_BEGUN: u32 = 1 << 31;
+
 /// Total bytes currently held by live coalesced batch read buffers.
 static COALESCED_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the groups a worker was given a member of and has not begun to read
+/// ([`CoalescedRead::pick`]): they are about to be asked of the same budget.
+static COALESCED_PICKED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Workers that waited for another one's read of their group, and their
+/// microseconds, since the start.
+static GROUP_WAITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `XIAOHU_DSTORAGE_GROUP_SPREAD=1` (alias `VICTORY_DSTORAGE_GROUP_SPREAD`),
+/// off by default: a worker is not given a member of a group another worker is
+/// about to read, only one of a group nobody has yet, while the budget of the
+/// groups' buffers has room for it. Without it only a read that has begun counts,
+/// and the workers a batch wakes together all take members of its first group
+/// and wait for the one read.
+fn group_spread_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_DSTORAGE_GROUP_SPREAD", "VICTORY_DSTORAGE_GROUP_SPREAD");
+        if on {
+            tracing::info!("dstorage: the readers of a batch begin with different groups (XIAOHU_DSTORAGE_GROUP_SPREAD=1)");
+        }
+        on
+    })
+}
 
 fn coalesce_budget() -> u64 {
     if is_low_ram_host() {
@@ -1453,6 +1500,10 @@ struct CoalescedRead {
     sort_cost: u64,
     sort_id: u32,
     state: std::sync::atomic::AtomicU8,
+    /// Workers that have a member and have not begun the read, or
+    /// [`GROUP_BEGUN`]; only the choice of the next request looks at it, nobody
+    /// waits for it ([`CoalescedRead::pick`]).
+    picked: AtomicU32,
     remaining: AtomicUsize,
     inner: Mutex<Option<Arc<CoalescedBuf>>>,
     done: Condvar,
@@ -1466,6 +1517,7 @@ impl CoalescedRead {
             sort_cost,
             sort_id,
             state: std::sync::atomic::AtomicU8::new(GROUP_UNSTARTED),
+            picked: AtomicU32::new(0),
             remaining: AtomicUsize::new(members),
             inner: Mutex::new(None),
             done: Condvar::new(),
@@ -1475,6 +1527,58 @@ impl CoalescedRead {
     #[inline]
     fn is_reading(&self) -> bool {
         self.state.load(Ordering::Acquire) == GROUP_READING
+    }
+
+    #[inline]
+    fn is_unstarted(&self) -> bool {
+        self.state.load(Ordering::Acquire) == GROUP_UNSTARTED
+    }
+
+    /// A worker was given a member: if nobody reads the group yet, it will. The
+    /// group's bytes count from the first such worker on.
+    fn pick(&self) {
+        let was = self
+            .picked
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n != GROUP_BEGUN).then(|| n + 1));
+        if was == Ok(0) {
+            COALESCED_PICKED_BYTES.fetch_add(self.len as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// The worker is done with a member it was given ([`CoalescedRead::pick`]).
+    /// Without a read begun by anybody the group is free again with the last
+    /// such worker, not with the first: another one can be about to read it.
+    fn unpick(&self) {
+        let was = self
+            .picked
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n != 0 && n != GROUP_BEGUN).then(|| n - 1));
+        if was == Ok(1) {
+            COALESCED_PICKED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// The read has begun, and its buffer is counted as live or refused.
+    fn begun(&self) {
+        let was = self.picked.swap(GROUP_BEGUN, Ordering::AcqRel);
+        if was != 0 && was != GROUP_BEGUN {
+            COALESCED_PICKED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a worker given a member now would wait for another one's read.
+    fn is_anothers(&self) -> bool {
+        self.is_reading() || (self.is_unstarted() && self.picked.load(Ordering::Acquire) != 0)
+    }
+
+    /// Whether the budget has room for the group if a worker began it now; a
+    /// group begun over it is read piece by piece.
+    fn has_room(&self, budget: u64) -> bool {
+        !self.is_unstarted()
+            || COALESCED_LIVE_BYTES
+                .load(Ordering::Relaxed)
+                .saturating_add(COALESCED_PICKED_BYTES.load(Ordering::Relaxed))
+                .saturating_add(self.len as u64)
+                <= budget
     }
 
     /// Releases one member's interest in this group; the last member drops the
@@ -1515,7 +1619,9 @@ impl CoalescedRead {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    if !try_reserve_coalesced_bytes(self.len as u64, budget) {
+                    let reserved = try_reserve_coalesced_bytes(self.len as u64, budget);
+                    self.begun();
+                    if !reserved {
                         let _g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                         self.state.store(GROUP_FALLBACK, Ordering::Release);
                         self.done.notify_all();
@@ -1576,8 +1682,13 @@ impl CoalescedRead {
             return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while self.state.load(Ordering::Acquire) == GROUP_READING {
-            inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
+        if self.is_reading() {
+            let began = Instant::now();
+            while self.is_reading() {
+                inner = self.done.wait(inner).unwrap_or_else(|e| e.into_inner());
+            }
+            GROUP_WAITS[0].fetch_add(1, Ordering::Relaxed);
+            GROUP_WAITS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if self.state.load(Ordering::Acquire) == GROUP_READY
             && let Some(arc) = inner.as_ref().map(Arc::clone)
@@ -1648,6 +1759,31 @@ fn tls_scratch_active() -> bool {
 /// after a quiet interval even if the worker never gets another request.
 const IDLE_SCRATCH_CAP: usize = 256 << 10;
 const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `XIAOHU_DSTORAGE_POOL_DRAIN` (alias `VICTORY_DSTORAGE_POOL_DRAIN`), on by
+/// default: a worker that goes to sleep while the shared buffer pool holds
+/// memory looks at it again after [`buffer_pool::IDLE_DRAIN`]. Without it (`0`)
+/// a worker without large buffers of its own sleeps with no timer, and one
+/// with them looks once, after 5 s, when the pool never counts as unused for
+/// 30: the pool's 48 or 64 MiB stayed committed for good.
+fn pool_drain_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_DSTORAGE_POOL_DRAIN", "VICTORY_DSTORAGE_POOL_DRAIN").unwrap_or(true)
+    })
+}
+
+/// How long a worker with nothing to do sleeps before it looks at the spare
+/// buffers: `idle` with `large` ones of its own; the pool's time while the
+/// pool holds `pooled` bytes and `drain`; for as long as nobody wakes it
+/// (`None`) otherwise.
+fn idle_timer(large: bool, pooled: usize, drain: bool, idle: Duration) -> Option<Duration> {
+    if large {
+        Some(idle)
+    } else {
+        (drain && pooled > 0).then_some(buffer_pool::IDLE_DRAIN)
+    }
+}
 
 fn visit_scratch(mut visit: impl FnMut(&mut Vec<u8>)) {
     ScratchSlot::Read.with(&mut visit);
@@ -2553,6 +2689,8 @@ mod sched_counters {
     pub(super) static BARRIER_FAIRNESS_YIELDS: AtomicU64 = AtomicU64::new(0);
     pub(super) static BARRIER_INFO_LOGGED: AtomicBool = AtomicBool::new(false);
 
+    pub(super) static GROUP_WAITS_SAID: AtomicU64 = AtomicU64::new(0);
+
     pub(super) static LAND_AGED_CHECKED: AtomicU64 = AtomicU64::new(0);
     pub(super) static LAND_PROTECTED: AtomicU64 = AtomicU64::new(0);
     pub(super) static LAND_MAX_AGE_US: AtomicU64 = AtomicU64::new(0);
@@ -2604,6 +2742,15 @@ fn report_scheduling_summaries() {
                 "dstorage (XIAOHU_DSTORAGE_LAND_PROTECT): aged mip-landing stats"
             );
         }
+    }
+    let waits = GROUP_WAITS[0].load(Relaxed);
+    if waits > sched_counters::GROUP_WAITS_SAID.swap(waits, Relaxed) {
+        tracing::debug!(
+            waits,
+            waited_ms = GROUP_WAITS[1].load(Relaxed) / 1000,
+            spread = group_spread_enabled(),
+            "dstorage: readers that waited for another one's read of their group, since the start (XIAOHU_DSTORAGE_GROUP_SPREAD)"
+        );
     }
     store::report_zlib_lru_summary();
 }
@@ -2688,6 +2835,8 @@ struct Lanes {
     barrier_overrides: u8,
     /// Opt-in (`XIAOHU_DSTORAGE_LAND_PROTECT=1`): stamp submission time for aged mip landings.
     land_protect: bool,
+    /// [`group_spread_enabled`].
+    spread: bool,
 }
 
 /// A queue's requests in the scheduler.
@@ -2819,6 +2968,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     barrier_prio: xiaohu_gpu::dstorage_barrier_prio(),
                     barrier_overrides: 0,
                     land_protect: xiaohu_gpu::dstorage_land_protect(),
+                    spread: group_spread_enabled(),
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -2838,12 +2988,15 @@ fn scheduler() -> Option<&'static Scheduler> {
         let barrier_prio = xiaohu_gpu::dstorage_barrier_prio();
         let land_protect = xiaohu_gpu::dstorage_land_protect();
         let allow_land_protect = land_protect && explicit_priority.is_none() && priority < 0;
+        let level_in_loads = explicit_priority.is_none()
+            && xiaohu_core::switch::on_either("XIAOHU_DSTORAGE_LOAD_PRIORITY", "VICTORY_DSTORAGE_LOAD_PRIORITY");
+        let priority_of_reader = ReaderPriority::new(priority, level_in_loads);
         let started = (0..workers)
             .filter(|&i| {
                 let protect_primary = allow_land_protect && i == 0;
                 std::thread::Builder::new()
                     .name(format!("xiaohu-dstorage-{i}"))
-                    .spawn(move || work(scheduler, priority, protect_primary))
+                    .spawn(move || work(scheduler, priority_of_reader, protect_primary))
                     .is_ok()
             })
             .count();
@@ -2853,6 +3006,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::info!(
             workers = started,
             priority,
+            level_in_loads,
             low_ram = is_low_ram_host(),
             lpt_sort = lpt_batch_sort_enabled(),
             own_handles,
@@ -2867,7 +3021,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("xiaohu-dstorage-spare-{i}"))
-                    .spawn(move || work_spare(scheduler, priority))
+                    .spawn(move || work_spare(scheduler, priority_of_reader))
                     .is_ok()
             })
             .count();
@@ -2911,14 +3065,15 @@ impl Scheduler {
         mut lanes: MutexGuard<'a, Lanes>,
         idle: std::time::Duration,
     ) -> MutexGuard<'a, Lanes> {
-        // Only a worker with large buffers needs a timer. Once trimmed,
-        // it goes back to sleeping until notified.
+        // Only a worker with large buffers, its own or the pool's, needs a
+        // timer. Once trimmed, it goes back to sleeping until notified.
+        let timer = idle_timer(has_large_scratch(), buffer_pool::held_bytes(), pool_drain_enabled(), idle);
         lanes.one_idle();
-        if !has_large_scratch() {
+        let Some(idle) = timer else {
             let mut lanes = self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             lanes.one_back();
             return lanes;
-        }
+        };
         let (mut lanes, timeout) = self.work.wait_timeout(lanes, idle).unwrap_or_else(|e| e.into_inner());
         lanes.one_back();
         if !timeout.timed_out() {
@@ -3012,6 +3167,41 @@ fn set_current_thread_priority(priority: i32) {
 #[cfg(not(windows))]
 fn set_current_thread_priority(_priority: i32) {}
 
+/// A reader's thread priority. With `XIAOHU_DSTORAGE_LOAD_PRIORITY=1` it is
+/// normal until the title has reached its world, and the usual one from then
+/// on: the shader workers run at normal priority during the start, so a reader
+/// below them, and below every other program, stands in line after each wait
+/// for the drive. In play the readers must not take a processor from the frame.
+/// An explicit `XIAOHU_DSTORAGE_PRIORITY` stands.
+#[derive(Clone, Copy)]
+struct ReaderPriority {
+    usual: i32,
+    level_in_loads: bool,
+    now: i32,
+}
+
+impl ReaderPriority {
+    /// Of a thread not started yet: Windows starts it at normal priority.
+    fn new(usual: i32, level_in_loads: bool) -> Self {
+        Self { usual, level_in_loads, now: 0 }
+    }
+
+    /// What it should have, if that is not what it has.
+    fn change(&self, loading: impl FnOnce() -> bool) -> Option<i32> {
+        let want = if self.level_in_loads && self.usual < 0 && loading() { 0 } else { self.usual };
+        (want != self.now).then_some(want)
+    }
+
+    /// Called by the reader, at its start and before each request.
+    fn settle(&mut self) {
+        let loading = || !xiaohu_gpu::pipeline::world_reached() || xiaohu_gpu::boosting();
+        if let Some(want) = self.change(loading) {
+            set_current_thread_priority(want);
+            self.now = want;
+        }
+    }
+}
+
 /// RAII guard restoring a worker's base thread priority even if `mips::landed`
 /// unwinds, ensuring no scheduler lock is ever acquired at elevated priority.
 struct PriorityRestoreGuard<F: FnMut(bool)> {
@@ -3073,11 +3263,9 @@ fn spares_wanted_now() -> bool {
 /// A spare reader (`XIAOHU_LOAD_BOOST=1`): works like the others while no
 /// world is on the screen, sleeps else. A Submit wakes it; it is not among
 /// [`Lanes::idle_workers`], so nothing else counts on it.
-fn work_spare(scheduler: &'static Scheduler, priority: i32) {
+fn work_spare(scheduler: &'static Scheduler, mut priority: ReaderPriority) {
     xiaohu_core::threads::hint_background();
-    if priority != 0 {
-        set_current_thread_priority(priority);
-    }
+    priority.settle();
     xiaohu_gpu::lands_textures();
     let mut lanes = scheduler.lock();
     loop {
@@ -3085,6 +3273,7 @@ fn work_spare(scheduler: &'static Scheduler, priority: i32) {
             && let Some(job) = lanes.start()
         {
             drop(lanes);
+            priority.settle();
             lanes = run_job_with_priority(
                 scheduler,
                 job,
@@ -3113,11 +3302,9 @@ fn work_spare(scheduler: &'static Scheduler, priority: i32) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler, priority: i32, protect_primary: bool) {
+fn work(scheduler: &'static Scheduler, mut priority: ReaderPriority, protect_primary: bool) {
     xiaohu_core::threads::hint_background();
-    if priority != 0 {
-        set_current_thread_priority(priority);
-    }
+    priority.settle();
     xiaohu_gpu::lands_textures();
     let mut lanes = scheduler.lock();
     loop {
@@ -3126,6 +3313,7 @@ fn work(scheduler: &'static Scheduler, priority: i32, protect_primary: bool) {
             continue;
         };
         drop(lanes);
+        priority.settle();
         lanes = run_job_with_priority(
             scheduler,
             job,
@@ -3135,8 +3323,8 @@ fn work(scheduler: &'static Scheduler, priority: i32, protect_primary: bool) {
             dstorage_clock_us,
             |boost| {
                 // Raise at most to THREAD_PRIORITY_NORMAL (0), never above
-                // gameplay/render threads, and always restore to `priority`.
-                let target = if boost { 0 } else { priority };
+                // gameplay/render threads, and always restore to its own.
+                let target = if boost { 0 } else { priority.now };
                 set_current_thread_priority(target);
             },
         );
@@ -3479,11 +3667,14 @@ impl Lanes {
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = if super::files::file_read_fast()
+        let spread = self.spread;
+        let anothers = |r: &QueuedRequest| if spread { r.is_anothers() } else { r.is_coalesced_reading() };
+        let (budget, looks) = if spread { (coalesce_budget(), 256) } else { (u64::MAX, 64) };
+        let (seq, mut request, queued, into) = if super::files::file_read_fast()
             && lane
                 .reads
                 .front()
-                .is_some_and(|(_, r, _, _)| r.is_coalesced_reading())
+                .is_some_and(|(_, r, _, _)| anothers(r))
         {
             let seg_limit = lane.statuses.front().map_or(u64::MAX, |&(s, _)| s);
             let pick = lane
@@ -3491,9 +3682,11 @@ impl Lanes {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .take(64)
+                .take(looks)
                 .take_while(|(_, (s, ..))| *s < seg_limit)
-                .find(|(_, (_, r, _, _))| !r.is_coalesced_reading() && fits(staging_bytes(r)))
+                .find(|(_, (_, r, _, _))| {
+                    !anothers(r) && fits(staging_bytes(r)) && (!spread || r.has_room(budget))
+                })
                 .map(|(i, _)| i);
             match pick {
                 Some(i) => lane.reads.remove(i)?,
@@ -3502,6 +3695,9 @@ impl Lanes {
         } else {
             lane.reads.pop_front()?
         };
+        if spread {
+            request.pick();
+        }
         let staging = staging_bytes(&request);
         let submitted_us = request.submitted_us;
         lane.running.start(seq, request.address_destination());
@@ -3906,6 +4102,8 @@ impl Request {
 struct QueuedRequest {
     request: Request,
     coalesced: Option<Arc<CoalescedRead>>,
+    /// Counted in its group's `picked` ([`QueuedRequest::pick`]).
+    picked: bool,
     /// Monotonic submission timestamp (`dstorage_clock_us`) when
     /// `XIAOHU_DSTORAGE_LAND_PROTECT=1`; 0 when off.
     submitted_us: u64,
@@ -3919,6 +4117,7 @@ impl QueuedRequest {
         Self {
             request,
             coalesced: None,
+            picked: false,
             submitted_us: 0,
         }
     }
@@ -3928,8 +4127,31 @@ impl QueuedRequest {
         self.coalesced.as_deref().is_some_and(CoalescedRead::is_reading)
     }
 
+    /// Whether the workers' next request is better another one, to begin with
+    /// different groups ([`group_spread_enabled`]).
+    fn is_anothers(&self) -> bool {
+        self.coalesced.as_deref().is_some_and(CoalescedRead::is_anothers)
+    }
+
+    fn has_room(&self, budget: u64) -> bool {
+        self.coalesced.as_deref().is_none_or(|group| group.has_room(budget))
+    }
+
+    /// A worker takes the request: its group is that worker's to read
+    /// ([`CoalescedRead::pick`]), until [`QueuedRequest::release_coalesced`].
+    fn pick(&mut self) {
+        if let Some(group) = &self.coalesced {
+            group.pick();
+            self.picked = true;
+        }
+    }
+
     fn release_coalesced(&mut self) {
         if let Some(group) = self.coalesced.take() {
+            // One dropped from the queue was never a worker's.
+            if std::mem::take(&mut self.picked) {
+                group.unpick();
+            }
             group.release_member();
         }
     }
@@ -4572,16 +4794,26 @@ fn read_file_no_buffering(state: &File, offset: u64, len: usize) -> Result<Vec<u
     // SAFETY: newly opened handle owned solely by this scope.
     let direct_file = unsafe { std::fs::File::from_raw_handle(raw) };
     let align = no_buffering_sector_align(&direct_file);
-    read_unbuffered_aligned(&direct_file, offset, len, align)
+    read_unbuffered_aligned(
+        offset,
+        len,
+        align,
+        |buf, at| direct_file.seek_read(buf, at),
+        std::thread::sleep,
+        std::time::Instant::now,
+    )
 }
 
 /// Core sector-aligned direct read into a private [`AlignedBuf`], returning
-/// only the requested `[offset, offset + len)` slice on full completion.
+/// only the requested `[offset, offset + len)` slice on full completion. The
+/// file, the waits and the clock are the caller's, as [`read_whole`]'s.
 fn read_unbuffered_aligned(
-    direct_file: &std::fs::File,
     offset: u64,
     len: usize,
     align: usize,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut wait: impl FnMut(std::time::Duration),
+    mut now: impl FnMut() -> std::time::Instant,
 ) -> Result<Vec<u8>, HRESULT> {
     let align_u64 = align as u64;
     let aligned_offset = offset & !(align_u64 - 1);
@@ -4601,6 +4833,7 @@ fn read_unbuffered_aligned(
     let mut backoffs = RESOURCE_RETRY_BACKOFFS.into_iter();
     let mut retry_spent = std::time::Duration::ZERO;
     let mut in_retry = false;
+    let guard = sleep_guard();
 
     while done < needed {
         let Some(at) = u64::try_from(done)
@@ -4610,8 +4843,8 @@ fn read_unbuffered_aligned(
             return Err(END_OF_FILE);
         };
         let want = (aligned_len - done).min(chunk_cap);
-        let attempt_start = in_retry.then(std::time::Instant::now);
-        match direct_file.seek_read(&mut buf[done..done + want], at) {
+        let attempt_start = in_retry.then(&mut now);
+        match read(&mut buf[done..done + want], at) {
             Ok(0) => return Err(END_OF_FILE),
             Ok(n) => {
                 if n > want {
@@ -4634,7 +4867,8 @@ fn read_unbuffered_aligned(
                     return Err(from_win32(&error));
                 }
                 if let Some(start) = attempt_start {
-                    retry_spent = retry_spent.saturating_add(start.elapsed());
+                    let took = now().saturating_duration_since(start);
+                    retry_spent = retry_spent.saturating_add(counted_time(guard, took, RESOURCE_READ_COUNTED));
                 }
                 if retry_spent >= RESOURCE_RETRY_DEADLINE {
                     return Err(from_win32(&error));
@@ -4649,9 +4883,10 @@ fn read_unbuffered_aligned(
                     return Err(from_win32(&error));
                 };
                 let sleep_for = delay.min(RESOURCE_RETRY_DEADLINE.saturating_sub(retry_spent));
-                let sleep_start = std::time::Instant::now();
-                std::thread::sleep(sleep_for);
-                retry_spent = retry_spent.saturating_add(sleep_start.elapsed().max(sleep_for));
+                let sleep_start = now();
+                wait(sleep_for);
+                let waited = now().saturating_duration_since(sleep_start).max(sleep_for);
+                retry_spent = retry_spent.saturating_add(counted_time(guard, waited, sleep_for + RETRY_WAIT_OVER));
             }
         }
     }
@@ -5213,8 +5448,37 @@ const DEVICE_RETRY_BACKOFFS: [std::time::Duration; 6] = [
 ];
 
 /// No further try once this long has gone by since the request's first such
-/// refusal: a refusal can itself take a driver's whole time-out.
+/// refusal: a refusal can itself take a driver's whole time-out. Counted by
+/// [`counted_time`].
 const DEVICE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The most one read counts against [`DEVICE_RETRY_DEADLINE`]: half of it, so
+/// that a read the PC slept through is always tried once more, and a drive that
+/// takes its whole time-out for each refusal is not asked for minutes.
+const DEVICE_READ_COUNTED: std::time::Duration = std::time::Duration::from_secs(5);
+/// The same for [`RESOURCE_RETRY_DEADLINE`].
+const RESOURCE_READ_COUNTED: std::time::Duration = std::time::Duration::from_millis(250);
+/// What a wait between two tries counts at most past the time asked for.
+const RETRY_WAIT_OVER: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `XIAOHU_SLEEP_GUARD` (alias `VICTORY_SLEEP_GUARD`), on by default: time the
+/// PC slept, or this process stood, does not use up the time for retries. Read
+/// once.
+fn sleep_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_SLEEP_GUARD", "VICTORY_SLEEP_GUARD").unwrap_or(true)
+    })
+}
+
+/// What a step of a retry that `took` so long counts against its deadline.
+/// Windows' clock goes on while the PC sleeps, and a drive refuses reads just
+/// then: a wait of 20 ms was over hours later, and the next refusal, while the
+/// drive still woke up, was the last. So with `guard` a step counts `most` at
+/// most.
+fn counted_time(guard: bool, took: std::time::Duration, most: std::time::Duration) -> std::time::Duration {
+    if guard { took.min(most) } else { took }
+}
 
 /// Smallest chunk `read_whole` splits down to after
 /// [`ERROR_NO_SYSTEM_RESOURCES`]: small enough to satisfy fragmented kernel I/O
@@ -5230,7 +5494,7 @@ const RESOURCE_RETRY_BACKOFFS: [std::time::Duration; 3] = [
 ];
 
 /// Hard ceiling on cumulative retry and backoff time spent recovering from
-/// [`ERROR_NO_SYSTEM_RESOURCES`] within one request.
+/// [`ERROR_NO_SYSTEM_RESOURCES`] within one request, counted by [`counted_time`].
 const RESOURCE_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Fills `out` starting at `offset` using `read`.
@@ -5259,8 +5523,11 @@ fn read_whole(
     let mut splits = 0u32;
     let mut retries = 0u32;
     let mut device_waits = DEVICE_RETRY_BACKOFFS.into_iter();
-    let mut device_since: Option<std::time::Instant> = None;
+    // Since the first refusal: what is counted, and the end of the last wait.
+    let mut device_spent = std::time::Duration::ZERO;
+    let mut device_from: Option<std::time::Instant> = None;
     let mut device_retries = 0u32;
+    let guard = sleep_guard();
 
     while done < out.len() {
         let Some(at) = u64::try_from(done).ok().and_then(|n| offset.checked_add(n)) else {
@@ -5279,8 +5546,11 @@ fn read_whole(
             }
             Err(error) if is_transient_device_error(error.raw_os_error()) => {
                 let at = now();
-                let since = *device_since.get_or_insert(at);
-                if at.saturating_duration_since(since) >= DEVICE_RETRY_DEADLINE {
+                if let Some(from) = device_from {
+                    let took = at.saturating_duration_since(from);
+                    device_spent = device_spent.saturating_add(counted_time(guard, took, DEVICE_READ_COUNTED));
+                }
+                if device_spent >= DEVICE_RETRY_DEADLINE {
                     return Err(from_win32(&error));
                 }
                 let Some(delay) = device_waits.next() else {
@@ -5291,14 +5561,18 @@ fn read_whole(
                 }
                 device_retries += 1;
                 wait(delay);
+                let after = now();
+                let took = after.saturating_duration_since(at);
+                device_spent = device_spent.saturating_add(counted_time(guard, took, delay + RETRY_WAIT_OVER));
+                device_from = Some(after);
             }
             Err(error) => {
                 if !is_transient_resource_error(error.raw_os_error()) {
                     return Err(from_win32(&error));
                 }
                 if let Some(start) = attempt_start {
-                    retry_spent =
-                        retry_spent.saturating_add(now().saturating_duration_since(start));
+                    let took = now().saturating_duration_since(start);
+                    retry_spent = retry_spent.saturating_add(counted_time(guard, took, RESOURCE_READ_COUNTED));
                 }
                 if retry_spent >= RESOURCE_RETRY_DEADLINE {
                     return Err(from_win32(&error));
@@ -5317,7 +5591,7 @@ fn read_whole(
                 let sleep_start = now();
                 wait(sleep_for);
                 let waited = now().saturating_duration_since(sleep_start).max(sleep_for);
-                retry_spent = retry_spent.saturating_add(waited);
+                retry_spent = retry_spent.saturating_add(counted_time(guard, waited, sleep_for + RETRY_WAIT_OVER));
                 retries += 1;
             }
         }
@@ -5621,6 +5895,15 @@ mod queue_tests {
         assert_eq!(staging_mb(Some("15")), Some(16));
         assert_eq!(staging_mb(Some("513")), Some(512));
         assert_eq!(staging_mb(Some(" 100 ")), Some(100));
+    }
+
+    #[test]
+    fn a_staging_size_of_our_own_shrinks_while_memory_is_short() {
+        let (mib, gib) = (1u64 << 20, 1u64 << 30);
+        assert_eq!(fixed_staging(64 * mib, true, || gib - 1), 32 * mib);
+        assert_eq!(fixed_staging(64 * mib, true, || gib), 64 * mib);
+        assert_eq!(fixed_staging(16 * mib, true, || 0), 16 * mib, "never larger");
+        assert_eq!(fixed_staging(64 * mib, false, || 0), 64 * mib, "a person's size stays");
     }
 
     #[test]
@@ -6483,6 +6766,7 @@ mod queue_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             land_protect: false,
+            spread: false,
         }
     }
 
@@ -6696,6 +6980,7 @@ mod queue_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             land_protect: false,
+            spread: false,
         }
     }
 
@@ -6964,6 +7249,23 @@ mod queue_tests {
         assert!(!spares_wanted(false, Some(false), free));
         assert!(!spares_wanted(true, Some(true), free));
         assert!(!spares_wanted(true, Some(false), LOAD_FREE_BYTES - 1));
+    }
+
+    #[test]
+    fn readers_stand_level_in_a_load_only_with_the_switch_and_below_in_play() {
+        let after = |usual, level, now, loading| {
+            ReaderPriority { usual, level_in_loads: level, now }.change(|| loading)
+        };
+        // Off: below normal from the start on, whatever is on the screen.
+        assert_eq!(after(-1, false, 0, true), Some(-1));
+        assert_eq!(after(-1, false, -1, true), None);
+        assert_eq!(after(-1, false, -1, false), None);
+        // On: normal in a load, below from the world on, and back in the next.
+        assert_eq!(after(-1, true, 0, true), None);
+        assert_eq!(after(-1, true, 0, false), Some(-1));
+        assert_eq!(after(-1, true, -1, true), Some(0));
+        // Never lowered.
+        assert_eq!(after(1, true, 1, true), None);
     }
 
     #[test]
@@ -7653,6 +7955,147 @@ mod queue_tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Two groups of four in one batch, and workers that all ask before the
+    /// first one's read has begun.
+    #[test]
+    fn workers_woken_together_begin_with_different_groups_if_asked() {
+        // The groups' bytes are the process's: alone with the other tests of them.
+        let _one = one_at_a_time();
+        let before = COALESCED_PICKED_BYTES.load(Ordering::Relaxed);
+        let group = |id: u32| Arc::new(CoalescedRead::new(0, 64 << 10, 4, 100, id));
+        for spread in [false, true] {
+            let (a, b) = (group(0), group(1));
+            let mut lanes = test_lanes_with_staging(32 << 20);
+            lanes.spread = spread;
+            let mut lane = Lane::new(0, 16);
+            for seq in 0..8u64 {
+                let mut request = QueuedRequest::new(test_req(16 << 10, 0));
+                request.coalesced = Some(Arc::clone(if seq < 4 { &a } else { &b }));
+                lane.reads.push_back((seq, request, Stamp::now(), None));
+            }
+            lanes.lanes.insert(1, lane);
+            let of = |job: &Job, g: &Arc<CoalescedRead>| {
+                job.request.coalesced.as_ref().is_some_and(|c| Arc::ptr_eq(c, g))
+            };
+            let first = lanes.start().expect("a read");
+            let second = lanes.start().expect("a read");
+            assert!(of(&first, &a));
+            assert_eq!(of(&second, &b), spread, "the second worker's group");
+            if !spread {
+                continue;
+            }
+            assert_eq!(COALESCED_PICKED_BYTES.load(Ordering::Relaxed), before + (128 << 10));
+            // No third group: a member of the first, whose read it waits for.
+            let third = lanes.start().expect("a read");
+            assert!(of(&third, &a));
+            // A read that has begun counts as before; one that never came to
+            // it leaves its group to the next worker, once nobody has it.
+            drop(first);
+            assert!(a.is_anothers(), "the third worker is still about to read it");
+            drop(third);
+            assert!(!a.is_anothers() && b.is_anothers());
+            let fourth = lanes.start().expect("a read");
+            assert!(of(&fourth, &a) && a.is_anothers());
+            // Without room for another group's buffer no new one is begun.
+            assert!(!group(2).has_room(64 << 10));
+            drop((second, fourth));
+            assert_eq!(COALESCED_PICKED_BYTES.load(Ordering::Relaxed), before);
+        }
+    }
+
+    /// A group's bytes count once, from the first worker given a member until
+    /// the read begins or the last such worker is done, in whatever order.
+    #[test]
+    fn a_groups_bytes_count_once_while_any_worker_has_a_member() {
+        let _one = one_at_a_time();
+        let before = COALESCED_PICKED_BYTES.load(Ordering::Relaxed);
+        let counted = || COALESCED_PICKED_BYTES.load(Ordering::Relaxed) - before;
+        let len = 64u64 << 10;
+        let group = || Arc::new(CoalescedRead::new(0, len as usize, 4, 100, 0));
+
+        // The first of two is done without a read (its bytes were kept).
+        let g = group();
+        g.pick();
+        g.pick();
+        assert_eq!(counted(), len);
+        g.unpick();
+        assert!(g.is_anothers());
+        assert_eq!(counted(), len);
+        g.unpick();
+        assert!(!g.is_anothers());
+        assert_eq!(counted(), 0);
+
+        // Given out as the read begins, before and after the count is taken back.
+        let g = group();
+        g.pick();
+        g.state.store(GROUP_READING, Ordering::Release);
+        g.pick();
+        g.begun();
+        assert_eq!(counted(), 0);
+        g.pick();
+        assert_eq!(counted(), 0, "a read that has begun is not counted again");
+        for _ in 0..3 {
+            g.unpick();
+        }
+        assert_eq!(counted(), 0);
+
+        // A member dropped from the queue does not end another one's pick.
+        let g = group();
+        let request = || {
+            let mut request = QueuedRequest::new(Request {
+                options: 0,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size: 16 << 10,
+                source: std::ptr::null(),
+                offset: 0,
+                source_size: 16 << 10,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            });
+            request.coalesced = Some(Arc::clone(&g));
+            request
+        };
+        let (mut taken, queued) = (request(), request());
+        taken.pick();
+        drop(queued);
+        assert!(g.is_anothers());
+        assert_eq!(counted(), len);
+        drop(taken);
+        assert!(!g.is_anothers());
+        assert_eq!(counted(), 0);
+    }
+
+    /// Workers that take members of one group while another begins its read:
+    /// nothing stays counted.
+    #[test]
+    fn a_group_picked_while_its_read_begins_leaves_no_bytes_counted() {
+        let _one = one_at_a_time();
+        let before = COALESCED_PICKED_BYTES.load(Ordering::Relaxed);
+        for _ in 0..200 {
+            let g = CoalescedRead::new(0, 64 << 10, 4, 100, 0);
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    g.pick();
+                    start.wait();
+                    g.state.store(GROUP_READING, Ordering::Release);
+                    g.begun();
+                    g.unpick();
+                });
+                for _ in 0..2 {
+                    s.spawn(|| {
+                        start.wait();
+                        g.pick();
+                        g.unpick();
+                    });
+                }
+            });
+            assert_eq!(COALESCED_PICKED_BYTES.load(Ordering::Relaxed), before);
+        }
+    }
+
     #[test]
     fn coalesced_segment_groups_nearby_reads_and_respects_bounds() {
         let path_a = std::env::temp_dir().join(format!(
@@ -7748,6 +8191,8 @@ mod queue_tests {
         use std::os::windows::fs::OpenOptionsExt;
         const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
+        // It compares the live groups' bytes, which are the process's.
+        let _one = one_at_a_time();
         let path = std::env::temp_dir().join(format!(
             "xiaohu-dstorage-coal-exec-{}.bin",
             std::process::id()
@@ -8026,6 +8471,16 @@ mod queue_tests {
         drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
         assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).unwrap().as_ptr(), ptr);
         assert!(!has_large_scratch());
+    }
+
+    #[test]
+    fn a_sleeping_worker_looks_at_the_pool_while_it_holds_memory() {
+        let idle = Duration::from_secs(5);
+        assert_eq!(idle_timer(true, 0, true, idle), Some(idle));
+        assert_eq!(idle_timer(true, 1 << 20, true, idle), Some(idle), "its own buffers first");
+        assert_eq!(idle_timer(false, 1 << 20, true, idle), Some(buffer_pool::IDLE_DRAIN));
+        assert_eq!(idle_timer(false, 0, true, idle), None, "nothing held: no wake-ups");
+        assert_eq!(idle_timer(false, 1 << 20, false, idle), None, "off: as before");
     }
 
     #[test]
@@ -9128,6 +9583,7 @@ mod failure_tests {
             barrier_prio: false,
             barrier_overrides: 0,
             land_protect: false,
+            spread: false,
         };
         lanes.lanes.insert(1, Lane::new(0, 8));
         add_ref_instance(array);
@@ -9378,6 +9834,134 @@ mod failure_tests {
         assert_eq!(waited.len(), 2);
     }
 
+    /// Eight bytes, refused with `code` `refusals` times; the step `slept` (0 the
+    /// first read, 1 the first wait, 2 the second read, ...) takes `jump` longer.
+    fn read_across_a_sleep(
+        code: i32,
+        refusals: usize,
+        slept: usize,
+        jump: std::time::Duration,
+    ) -> (Result<(), HRESULT>, Vec<std::time::Duration>) {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let step = std::cell::Cell::new(0usize);
+        let pass = |d: std::time::Duration| {
+            let over = if step.get() == slept { jump } else { std::time::Duration::ZERO };
+            step.set(step.get() + 1);
+            clock.set(clock.get() + d + over);
+        };
+        let mut out = [0u8; 8];
+        let (mut calls, mut waited) = (0usize, Vec::new());
+        let res = read_whole(
+            &mut out,
+            0,
+            |buf, _| {
+                calls += 1;
+                pass(std::time::Duration::from_millis(1));
+                if calls <= refusals {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                buf.fill(7);
+                Ok(buf.len())
+            },
+            |d| {
+                waited.push(d);
+                pass(d);
+            },
+            || clock.get(),
+        );
+        (res, waited)
+    }
+
+    #[test]
+    fn a_pc_that_slept_between_two_tries_of_a_read_still_gets_its_tries() {
+        let night = std::time::Duration::from_secs(8 * 3600);
+        // The drive refuses as the PC goes to sleep, and again while it wakes up:
+        // asleep in a read or in the wait after it.
+        for slept in 0..6 {
+            let (res, waited) = read_across_a_sleep(1117, 3, slept, night);
+            assert_eq!(res, Ok(()), "asleep in step {slept}");
+            assert_eq!(waited, DEVICE_RETRY_BACKOFFS[..3]);
+        }
+        // A thread of low priority that got no turn for 600 ms, short of memory.
+        let stall = std::time::Duration::from_millis(600);
+        for slept in 1..6 {
+            let (res, waited) = read_across_a_sleep(1450, 3, slept, stall);
+            assert_eq!(res, Ok(()), "stood in step {slept}");
+            assert_eq!(waited.len(), 3);
+        }
+        // A drive that is gone is still given up.
+        let (res, waited) = read_across_a_sleep(1117, usize::MAX, 1, night);
+        assert_eq!(res, Err(0x8007_045D_u32 as i32));
+        assert_eq!(waited, DEVICE_RETRY_BACKOFFS);
+    }
+
+    /// The same for the read past Windows' file cache: eight bytes at an odd
+    /// place of a file whose bytes are their own place, refused with 1450.
+    fn unbuffered_read_across_a_sleep(
+        refusals: usize,
+        slept: usize,
+        jump: std::time::Duration,
+    ) -> (Result<Vec<u8>, HRESULT>, Vec<std::time::Duration>) {
+        let clock = std::cell::Cell::new(std::time::Instant::now());
+        let step = std::cell::Cell::new(0usize);
+        let pass = |d: std::time::Duration| {
+            let over = if step.get() == slept { jump } else { std::time::Duration::ZERO };
+            step.set(step.get() + 1);
+            clock.set(clock.get() + d + over);
+        };
+        let (mut calls, mut waited) = (0usize, Vec::new());
+        let res = read_unbuffered_aligned(
+            4096 + 100,
+            8,
+            4096,
+            |buf, at| {
+                assert_eq!((at, buf.len()), (4096, 4096), "whole sectors only");
+                calls += 1;
+                pass(std::time::Duration::from_millis(1));
+                if calls <= refusals {
+                    return Err(std::io::Error::from_raw_os_error(1450));
+                }
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = i as u8;
+                }
+                Ok(buf.len())
+            },
+            |d| {
+                waited.push(d);
+                pass(d);
+            },
+            || clock.get(),
+        );
+        (res, waited)
+    }
+
+    #[test]
+    fn a_pc_that_slept_in_an_unbuffered_read_still_gets_its_tries() {
+        let (stall, night) = (std::time::Duration::from_millis(600), std::time::Duration::from_secs(8 * 3600));
+        let bytes: Vec<u8> = (100..108).collect();
+        for jump in [stall, night] {
+            // Asleep in a read (even steps) or in the wait after it.
+            for slept in 0..6 {
+                let (res, waited) = unbuffered_read_across_a_sleep(3, slept, jump);
+                assert_eq!(res.as_ref(), Ok(&bytes), "asleep in step {slept} for {jump:?}");
+                assert_eq!(waited.len(), 3);
+                assert_eq!(waited[..2], RESOURCE_RETRY_BACKOFFS[..2]);
+            }
+        }
+        // Refused for good, it still ends.
+        let (res, waited) = unbuffered_read_across_a_sleep(usize::MAX, 1, night);
+        assert_eq!(res, Err(0x8007_05AA_u32 as i32));
+        assert_eq!(waited.len(), 3);
+    }
+
+    #[test]
+    fn a_step_counts_whole_without_the_sleep_guard() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(counted_time(false, s(3600), s(5)), s(3600));
+        assert_eq!(counted_time(true, s(3600), s(5)), s(5));
+        assert_eq!(counted_time(true, s(2), s(5)), s(2));
+    }
+
     #[test]
     fn read_whole_retries_all_transient_resource_errors() {
         for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
@@ -9494,6 +10078,7 @@ mod barrier_and_land_protect_tests {
             barrier_prio,
             barrier_overrides: 0,
             land_protect: false,
+            spread: false,
         }
     }
 

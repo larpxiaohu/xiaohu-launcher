@@ -175,6 +175,27 @@ pub fn load_state() -> LoadState {
     }
 }
 
+/// When the title last asked, in one of its blocking loads, whether its files are there
+/// ([`clock_us`] plus one; 0: never).
+static ASKED_FOR_FILES: AtomicU64 = AtomicU64::new(0);
+/// It asks again after a nap of 0.5 ms (2.5 ms on average on a full processor) and a step of its
+/// own streaming. Longer than this without a question: it goes on with something else.
+const STANDS_US: u64 = 20_000;
+
+/// The title stands in a blocking load and asks for its files (`xiaohu` `load_polls`).
+pub fn title_asks_for_files() {
+    ASKED_FOR_FILES.store(clock_us() + 1, Relaxed);
+}
+
+/// Whether the title stands in a blocking load now. False where its polls are not known.
+pub(crate) fn title_stands_for_files() -> bool {
+    stands_for_files(ASKED_FOR_FILES.load(Relaxed), clock_us())
+}
+
+fn stands_for_files(asked: u64, now: u64) -> bool {
+    asked != 0 && (now + 1).saturating_sub(asked) < STANDS_US
+}
+
 /// A sleep of `us` before a game tick (`crate::reflex`).
 pub(crate) fn reflex_slept(us: u64) {
     REFLEX_US.fetch_add(us, Relaxed);
@@ -628,6 +649,16 @@ mod tests {
             assert!(told.is_empty() && !boost);
         }
         assert!(r.watch.open.is_none());
+    }
+
+    #[test]
+    fn the_title_stands_for_files_while_it_keeps_asking() {
+        assert!(!stands_for_files(0, 5), "never asked");
+        assert!(stands_for_files(1, 0));
+        assert!(stands_for_files(1_001, 1_000 + STANDS_US - 1));
+        assert!(!stands_for_files(1_001, 1_000 + STANDS_US));
+        // Another thread read its clock a little earlier.
+        assert!(stands_for_files(1_001, 990));
     }
 
     #[test]

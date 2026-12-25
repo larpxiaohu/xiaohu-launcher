@@ -11,9 +11,9 @@
 //!   Set `XIAOHU_NO_MODS=1` to disable. When a recognized script-hook plugin host DLL
 //!   ([`ASI_HOSTS`]) is present and loads, `.asi` files beside it are left to that host; if the
 //!   host fails to load, xiaohu loads them as without it.
-//! - A `winmm.dll` proxy beside `victory.exe`: `winmm.dll` is delay-loaded (`build.rs`), so it is
-//!   loaded here, first, by its full path, instead of while Windows starts the process (the
-//!   log and the run summary say which `winmm.dll` was loaded and from where).
+//! - A `winmm.dll` proxy beside `victory.exe`: `victory.exe` imports `winmm.dll`, so Windows has
+//!   loaded the proxy before the program's first line, whatever the switches say (the log and
+//!   the run summary say which `winmm.dll` was loaded and from where).
 //! - `XIAOHU_HOST_NAME=<file name>` (`host_name`): the main module goes by that name while all of
 //!   the above load, for mods that only start in a host program they know.
 
@@ -58,20 +58,45 @@ pub fn summary() -> ModsSummary {
     }
 }
 
+/// Whether a mod that failed to load with the Windows error `code` is tried
+/// once more with its own folder first among those searched for what it
+/// imports: Windows looks beside `victory.exe`, not beside the mod, so a mod
+/// with a helper DLL next to it failed with 126 (module not found). The
+/// search needs a full path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn try_beside_the_mod(code: u32, path: &Path) -> bool {
+    code == 126 && path.is_absolute()
+}
+
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW, LoadLibraryW,
+    };
 
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 path.
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
-    if handle.is_null() {
-        Err(unsafe { GetLastError() })
-    } else {
-        Ok(())
+    if !handle.is_null() {
+        return Ok(());
     }
+    // SAFETY: plain query.
+    let code = unsafe { GetLastError() };
+    if !try_beside_the_mod(code, path) {
+        return Err(code);
+    }
+    // SAFETY: NUL-terminated full UTF-16 path.
+    let handle = unsafe {
+        LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+    };
+    if handle.is_null() {
+        // SAFETY: plain query.
+        return Err(unsafe { GetLastError() });
+    }
+    tracing::info!(path = %path.display(), "mods: loaded with a DLL from its own folder");
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -435,6 +460,11 @@ fn warn_ampere_external_unlocker_dlss() {
 /// their own folder themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
 
+/// Whether a mod of this file name is one of [`ASI_HOSTS`].
+fn is_asi_host(file_name: &str) -> bool {
+    ASI_HOSTS.iter().any(|host| file_name.eq_ignore_ascii_case(host))
+}
+
 /// What happened to one mod file in [`load_folders`].
 #[derive(Debug, PartialEq, Eq)]
 enum ModEvent {
@@ -602,6 +632,9 @@ pub fn load_mods() {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| name.clone());
+            if is_asi_host(&file_name) {
+                xiaohu_hle::modules::gameinput::hook_keys::host_loaded();
+            }
             LOADED_MOD_FILES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -883,6 +916,23 @@ mod load_folders_tests {
             asked,
             paths(&[r"C:\Xiaohu\mods\Beta.dll", r"C:\Xiaohu\mods\alpha.dll", &host_full, r"C:\Xiaohu\mods\zeta.dll"])
         );
+    }
+
+    #[test]
+    fn only_a_missing_module_is_looked_for_beside_the_mod() {
+        let here = std::env::temp_dir().join("a.dll");
+        assert!(try_beside_the_mod(126, &here));
+        // Not a program for this Windows, start-up of the mod failed.
+        assert!(!try_beside_the_mod(193, &here));
+        assert!(!try_beside_the_mod(1114, &here));
+        assert!(!try_beside_the_mod(126, Path::new("a.dll")));
+    }
+
+    #[test]
+    fn only_a_plugin_host_takes_our_keys() {
+        assert!(is_asi_host(&ASI_HOSTS[0].to_ascii_uppercase()));
+        assert!(!is_asi_host("helper.dll"));
+        assert!(!is_asi_host(&ASI_HOSTS[0].replace(".dll", ".asi")));
     }
 
     #[test]

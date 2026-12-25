@@ -6824,6 +6824,16 @@ impl PendingRanges {
 }
 
 impl Sends {
+    /// Queues an upload of a whole copy behind all that was asked for before
+    /// it, the ranges not finished yet among them: they hold older bytes.
+    fn queue_whole(&mut self, send: OwnedSend) {
+        self.finish_ranges();
+        if crate::perf_flags::vec_presize_fast() && self.sends.capacity() == 0 {
+            self.sends.reserve(64);
+        }
+        self.sends.push(send);
+    }
+
     fn finish_ranges(&mut self) {
         let Some(p) = self.pending.take() else { return };
         for DirtyCopy { at, offset, len, first_range } in p.dirty.copies(p.send.offset) {
@@ -7006,7 +7016,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
     let mut made: Option<crate::staging::Made> = None;
     let fast = owned_upload_fast();
     let dirty_pack = shadow_dirty_pack();
-    let slots_thresh = if dirty_pack { None } else { owned_upload_slots_threshold() };
+    let slots_thresh = owned_upload_slots_threshold();
     let from = shadow.start as usize;
     let to = from.saturating_add(shadow.len as usize);
     loop {
@@ -7086,10 +7096,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                         (0, 0)
                     };
                     let crate::staging::RawPiece { own: upload, offset, data, arena } = piece;
-                    if crate::perf_flags::vec_presize_fast() && sends.sends.capacity() == 0 {
-                        sends.sends.reserve(64);
-                    }
-                    sends.sends.push(OwnedSend {
+                    sends.queue_whole(OwnedSend {
                         at: 0,
                         first_range: true,
                         copy: shadow.clone(),
@@ -7101,12 +7108,18 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload, window: Option<(usize, usize)
                         arena,
                     });
                     OWNED_WAITING.store(true, Ordering::Release);
+                    // Said under the lock, before the bytes are there: a close
+                    // of this copy waits for the slot before it asks, and one
+                    // that then finds no memory takes the word back after this.
+                    shadow.upload_ready.store(true, Ordering::Release);
                     drop(sends);
                     drop(made);
                     // SAFETY: the upload memory's mapping, `copy_len` bytes at least.
                     let into = unsafe { std::slice::from_raw_parts_mut(data, copy_len as usize) };
                     if !crate::host::read_title(shadow.start as *const u8, into) {
                         into.fill(0);
+                        // Before the slot is let go, so the next close sees it.
+                        shadow.upload_ready.store(false, Ordering::Release);
                     }
                     match &shadow.uploaded {
                         Some(object) => {
@@ -9360,6 +9373,36 @@ mod tests {
         let groups: Vec<_> = watch_groups(&pieces).collect();
         assert_eq!(groups, [&pieces[..3], &pieces[3..4], &pieces[4..5], &pieces[5..]]);
         assert_eq!(groups[0].as_ptr(), pieces.as_ptr());
+    }
+
+    #[test]
+    fn a_whole_upload_goes_behind_the_ranges_asked_for_before_it() {
+        use crate::host::pix_test_support::mock_resource;
+
+        let copy = Arc::new(Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0x1000, 64));
+        let send = |offset: u64| OwnedSend {
+            at: 0,
+            first_range: true,
+            copy: copy.clone(),
+            upload: None,
+            offset,
+            len: 64,
+            zero_at: 0,
+            zero_len: 0,
+            arena: Some(0),
+        };
+        let mut dirty = Dirty::default();
+        assert!(dirty.insert((16, 28)));
+        let mut sends = Sends {
+            pending: Some(PendingRanges { send: send(256), mapping: 0, dirty }),
+            sends: Vec::new(),
+            staging: crate::staging::Staging::new("test uploads", crate::bufobj::upload_memory),
+            active_slots: 0,
+        };
+        sends.queue_whole(send(512));
+        assert!(sends.pending.is_none());
+        let order: Vec<_> = sends.sends.iter().map(|s| (s.at, s.offset, s.len)).collect();
+        assert_eq!(order, [(16, 272, 12), (0, 512, 64)], "the older bytes first");
     }
 
     #[test]

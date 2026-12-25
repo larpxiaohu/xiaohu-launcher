@@ -1344,6 +1344,11 @@ impl<T: Clone> Pool<T> {
                 let done = *finished.get_or_insert_with(crate::host::finished);
                 if h.slots.reclaim_to(done, to_dirty) {
                     any = true;
+                    // Its last piece came back here and not in `put_back` (Intel cards): without
+                    // the time no sweep would ever let the heap go.
+                    if h.empty() && h.empty_since.is_none() {
+                        h.empty_since = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -2392,6 +2397,30 @@ const UPLOAD_STOCK_AMPLE_RAM: u64 = 8 << 30;
 /// How many of the larger stock are made while the loading screen shows.
 const UPLOAD_STOCK_AT_ENTRY: usize = 4;
 
+/// How many are made then on a PC short of memory (`XIAOHU_UPLOAD_AHEAD_SHORT`):
+/// as many as `upload_keep` holds until they are used.
+const UPLOAD_SHORT_AT_ENTRY: usize = crate::upload_keep::MAX_KEPT;
+
+/// Whether an upload heap may still be made ahead though less than
+/// [`UPLOAD_STOCK_FREE_RAM`] is free (`XIAOHU_UPLOAD_AHEAD_SHORT`).
+fn upload_ahead_though_short(kind: Kind, free_ram: Option<u64>) -> bool {
+    kind == Kind::Upload
+        && crate::perf_flags::upload_heap_keep()
+        && crate::intelgen::upload_ahead_short()
+        && crate::upload_keep::one_ahead(
+            free_ram,
+            crate::commit_pressure::current() == crate::commit_pressure::CommitPressure::Normal,
+            room_ahead(kind),
+        )
+}
+
+/// [`entry_target`], and [`UPLOAD_SHORT_AT_ENTRY`] upload heaps at least where
+/// `though_short` ([`upload_ahead_though_short`]).
+fn entry_target_with(kind: Kind, entry_ahead: bool, stock: usize, though_short: bool) -> usize {
+    let target = entry_target(kind, entry_ahead, stock);
+    if though_short && stock == 0 && kind == Kind::Upload { target.max(UPLOAD_SHORT_AT_ENTRY) } else { target }
+}
+
 /// How many empty heaps of `kind` are made for a world about to appear:
 /// `entry_ahead`: `XIAOHU_ENTRY_AHEAD` is on; `stock`: [`stock_now`].
 fn entry_target(kind: Kind, entry_ahead: bool, stock: usize) -> usize {
@@ -2455,9 +2484,12 @@ pub(crate) fn stock_for_entry(device: &ID3D12Device) -> [usize; 2] {
     if entry_ahead {
         ENTRY_UNTIL_US.store(crate::host::now_us().saturating_add(ENTRY_HOLD_US), Ordering::Relaxed);
     }
-    let stock = stock_now(sampled_free_ram());
-    [Kind::Card, Kind::Upload]
-        .map(|kind| stock_kind_for_entry(device, kind, entry_target(kind, entry_ahead, stock) * parts_of(kind)))
+    let free_ram = sampled_free_ram();
+    let stock = stock_now(free_ram);
+    [Kind::Card, Kind::Upload].map(|kind| {
+        let target = entry_target_with(kind, entry_ahead, stock, upload_ahead_though_short(kind, free_ram));
+        stock_kind_for_entry(device, kind, target * parts_of(kind))
+    })
 }
 
 fn stock_kind_for_entry(device: &ID3D12Device, kind: Kind, target: usize) -> usize {
@@ -2569,7 +2601,8 @@ fn refill_to(device: &ID3D12Device, kind_idx: usize, stock: usize) -> bool {
             pc_grow_ahead_allowed(free_ram, room.saturating_mul(2), tight, cp),
         )
     } else {
-        let ok = !low_physical_ram() && crate::alloc_bg::ram_headroom_allows(room);
+        let ok = (!low_physical_ram() && crate::alloc_bg::ram_headroom_allows(room))
+            || upload_ahead_though_short(kind, sampled_free_ram());
         (ok, false)
     };
     let keep_upload = kind == Kind::Upload && crate::perf_flags::upload_heap_keep();
@@ -3540,6 +3573,15 @@ fn should_release_empty_spare(
     }
 }
 
+/// Whether an empty heap beside the one its kind keeps goes in a sweep, whatever makes its
+/// spares: on Intel cards alone. Elsewhere such a heap goes in `put_back`, with its last piece;
+/// there that piece comes back later, once the card is done with it, and the heap stayed for
+/// 15 s, or for good. Not one of the last seconds: the next burst would make it again, on a
+/// frame's thread.
+fn second_spare_rests(kept_one: bool, idle: Option<Duration>) -> bool {
+    kept_one && idle.is_some_and(|d| d >= crate::upload_keep::HOLD)
+}
+
 /// Outcome of evaluating an idle empty spare heap under `XIAOHU_HEAP_GROW_AHEAD`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrowAheadRelease {
@@ -3790,11 +3832,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                 };
                 let mut kept_count = 0usize;
                 for slot in &mut pool.heaps {
-                    if safe_retire
-                        && let Some(h) = slot.as_mut()
-                        && h.slots.has_retired()
-                    {
-                        let _ = h.slots.reclaim_to(finished, k_dirty);
+                    if safe_retire && let Some(h) = slot.as_mut() {
+                        if h.slots.has_retired() {
+                            let _ = h.slots.reclaim_to(finished, k_dirty);
+                        }
                         if h.empty() && h.empty_since.is_none() {
                             h.empty_since = Some(now);
                         }
@@ -3834,18 +3875,21 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
                                 }
                             }
                         } else {
-                            should_release_empty_spare_with_watermarks(
-                                k,
-                                idle,
-                                low_ram,
-                                parsed_k.is_some_and(|pk| off_frame_with(pk, alloc_off_frame, upload_ahead || stock > 0)),
-                                buf_commit_pool,
-                                shared_buf_pool,
-                                kept_count >= empties_kept(parsed_k, entry, stock) * parsed_k.map_or(1, parts_of),
-                                vram_headroom_ok,
-                                ram_headroom_ok,
-                                trim_pressure,
-                            )
+                            let kept_one =
+                                kept_count >= empties_kept(parsed_k, entry, stock) * parsed_k.map_or(1, parts_of);
+                            (safe_retire && second_spare_rests(kept_one, idle))
+                                || should_release_empty_spare_with_watermarks(
+                                    k,
+                                    idle,
+                                    low_ram,
+                                    parsed_k.is_some_and(|pk| off_frame_with(pk, alloc_off_frame, upload_ahead || stock > 0)),
+                                    buf_commit_pool,
+                                    shared_buf_pool,
+                                    kept_one,
+                                    vram_headroom_ok,
+                                    ram_headroom_ok,
+                                    trim_pressure,
+                                )
                         };
                         if !release {
                             kept_count += 1;
@@ -3914,17 +3958,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             continue;
         }
         let place = parsed.map_or(crate::hostmem::Place::Pc, Kind::place);
-        if safe_retire {
-            crate::hostmem::heap_of_pieces_gone(place, size);
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
+        if safe_retire && let Some(kind) = parsed {
             // Never destroy the backing ID3D12Heap re-entrantly inside
-            // Piece::release (~ID3D12Resource): wait for any in-flight
-            // submissions, or hand off to the paced background drop thread.
-            if started > finished {
-                crate::host::retire(h);
-            } else {
-                crate::host::drop_later(h);
-            }
+            // Piece::release (~ID3D12Resource).
+            let_go(ReleasedHeap { kind, size, _heap: h }, started > finished);
         } else if parsed == Some(Kind::Card) && (entry_until != 0 || parts_of(Kind::Card) > 1) {
             // One made for a world that did not need it goes a few seconds
             // into play, and this is a frame thread as often as not. Heaps of
@@ -4023,6 +4060,23 @@ impl<T, F: FnOnce(T)> Drop for DeferDrop<T, F> {
         if let Some((value, sink)) = self.0.take() {
             sink(value);
         }
+    }
+}
+
+/// Lets `gone` go on `xiaohu-drop`, behind the submissions that run now if any do
+/// (`in_flight`). Its release never runs on the caller's thread, which may stand in the driver's
+/// own release of a resource, nor on the one that submits: both `host::retire` and what drops
+/// its queue only pass it on.
+fn let_go<T: 'static>(gone: T, in_flight: bool) {
+    let_go_with(gone, in_flight, crate::host::retire, crate::host::drop_later);
+}
+
+/// [`let_go`] with who retires and who drops given.
+fn let_go_with<T, S: FnOnce(T)>(gone: T, in_flight: bool, retire: impl FnOnce(DeferDrop<T, S>), drop_later: S) {
+    if in_flight {
+        retire(DeferDrop::new(gone, drop_later));
+    } else {
+        drop_later(gone);
     }
 }
 
@@ -4129,12 +4183,7 @@ fn release_uploads_off_thread(heaps: Vec<Heap>, count_late: bool) {
         if count_late {
             KEPT_RELEASED.fetch_add(1, Ordering::Relaxed);
         }
-        let gone = ReleasedHeap { kind: Kind::Upload, size: heap.slots.size, _heap: heap };
-        if in_flight {
-            crate::host::retire(DeferDrop::new(gone, crate::host::drop_later));
-        } else {
-            crate::host::drop_later(gone);
-        }
+        let_go(ReleasedHeap { kind: Kind::Upload, size: heap.slots.size, _heap: heap }, in_flight);
     }
 }
 
@@ -4160,10 +4209,12 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
     {
         return;
     }
-    let memory = upload_keep_memory(refresh_free_ram());
+    let free_ram = refresh_free_ram();
+    let memory = upload_keep_memory(free_ram);
     if crate::upload_keep::uses_legacy(memory) {
         return;
     }
+    let ahead = upload_ahead_though_short(Kind::Upload, free_ram);
     let released = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
@@ -4175,7 +4226,12 @@ pub(crate) fn sweep_kept_uploads(now: Instant) {
                 h.empty_since = Some(now);
             }
         }
-        let due = crate::upload_keep::due_in_parts(&pool.empties(now), memory, parts_of(Kind::Upload));
+        let due = crate::upload_keep::due_beside_one_ahead(
+            &pool.empties(now),
+            memory,
+            parts_of(Kind::Upload),
+            ahead,
+        );
         let taken = pool.take_numbers(&due);
         sync_upload_empty_state(pool);
         taken
@@ -4270,11 +4326,7 @@ fn release_grow_ahead_heap_off_thread(kind: Kind, heap: Heap) {
     } else {
         false
     };
-    if in_flight {
-        crate::host::retire(DeferDrop::new(gone, crate::host::drop_later));
-    } else {
-        crate::host::drop_later(gone);
-    }
+    let_go(gone, in_flight);
 }
 
 /// 1 Hz sweep under `XIAOHU_HEAP_GROW_AHEAD` that releases empty spares once
@@ -4476,14 +4528,8 @@ pub(crate) fn trim_idle_card_spares() -> (usize, u64) {
         let place = parsed.map_or(crate::hostmem::Place::Pc, Kind::place);
         count += 1;
         bytes = bytes.saturating_add(size);
-        if safe_retire {
-            crate::hostmem::heap_of_pieces_gone(place, size);
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
-            if started > finished {
-                crate::host::retire(h);
-            } else {
-                crate::host::drop_later(h);
-            }
+        if safe_retire && let Some(kind) = parsed {
+            let_go(ReleasedHeap { kind, size, _heap: h }, started > finished);
         } else if let Some(kind) = parsed {
             release_empty_heap_now(kind, h);
         } else {
@@ -4557,14 +4603,8 @@ pub(crate) fn release_empty_spares() -> (usize, u64) {
         let place = parsed.map_or(crate::hostmem::Place::Pc, Kind::place);
         count += 1;
         bytes = bytes.saturating_add(size);
-        if safe_retire {
-            crate::hostmem::heap_of_pieces_gone(place, size);
-            COUNT[3].fetch_add(1, Ordering::Relaxed);
-            if started > finished {
-                crate::host::retire(h);
-            } else {
-                crate::host::drop_later(h);
-            }
+        if safe_retire && let Some(kind) = parsed {
+            let_go(ReleasedHeap { kind, size, _heap: h }, started > finished);
         } else if let Some(kind) = parsed {
             release_empty_heap_now(kind, h);
         } else {
@@ -5857,6 +5897,81 @@ mod card12_tests {
         assert_eq!(*log.lock().unwrap(), vec!["forwarded_to_sink", "inner_drop"]);
     }
 
+    /// The way a heap goes on an Intel card, with the two ends `host::retire` has: it drops what
+    /// it is given at once, on the caller's thread, where the card came to rest meanwhile, or
+    /// later on the thread that submits.
+    #[test]
+    fn a_heap_let_go_is_never_dropped_by_who_lets_it_go() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        struct Tracked(Rc<RefCell<Vec<&'static str>>>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("dropped");
+            }
+        }
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let later: Rc<RefCell<Vec<Tracked>>> = Rc::default();
+        let sink = || {
+            let later = Rc::clone(&later);
+            move |t: Tracked| later.borrow_mut().push(t)
+        };
+        // Retired, and dropped inline by the idle gate.
+        let_go_with(Tracked(Rc::clone(&log)), true, drop, sink());
+        assert_eq!(later.borrow().len(), 1);
+        // Retired, and dropped by the thread that buries what the card is done with.
+        let mut retired = Vec::new();
+        let_go_with(Tracked(Rc::clone(&log)), true, |t| retired.push(t), sink());
+        assert_eq!(later.borrow().len(), 1, "waits for the submissions");
+        retired.clear();
+        assert_eq!(later.borrow().len(), 2);
+        // Nothing runs on the card.
+        let_go_with(Tracked(Rc::clone(&log)), false, |_| panic!("nothing to wait for"), sink());
+        assert_eq!(later.borrow().len(), 3);
+        assert!(log.borrow().is_empty(), "nothing was dropped on this thread's way");
+        later.borrow_mut().clear();
+        assert_eq!(log.borrow().len(), 3);
+    }
+
+    /// Two heaps, the last piece of the second still on the card. A request takes from the
+    /// first one and finds the second empty: it says since when, so that a sweep lets it go.
+    #[test]
+    fn a_heap_a_request_finds_empty_can_be_swept() {
+        let mut pool = Pool::<u8> { heaps: Vec::new(), creation: HeapCreation::Ready(0), ..Pool::new() };
+        let long_ago = Instant::now();
+        for heap in [1, 2] {
+            pool.install_empty(heap, HEAP, long_ago);
+        }
+        // Heap 1 is the fuller one, heap 2 holds one piece.
+        let cut = |h: &mut Heap<u8>, len| {
+            let (at, n) = h.slots.find_fit(len).unwrap();
+            h.slots.cut(at, n, len);
+            h.empty_since = None;
+            at
+        };
+        cut(pool.heaps[0].as_mut().unwrap(), 4 * STEP);
+        let second = pool.heaps[1].as_mut().unwrap();
+        let at = cut(second, STEP);
+        // (No submission runs in a test: `host::finished()` is at or past 0.)
+        second.slots.retired.push(RetiredPiece { at, len: STEP, until: 0 });
+        assert!(!second.empty() && second.empty_since.is_none());
+
+        let (got, reclaimed) = pool.request_with_reclaim(STEP, false, Instant::now);
+        assert!(reclaimed);
+        assert!(matches!(got, Some(HeapRequest::Existing(1, 0, _, _))), "the fuller heap serves it");
+        let second = pool.heaps[1].as_ref().unwrap();
+        assert!(second.empty() && second.empty_since.is_some());
+    }
+
+    #[test]
+    fn a_second_spare_goes_once_it_rested() {
+        let hold = crate::upload_keep::HOLD;
+        assert!(second_spare_rests(true, Some(hold)));
+        assert!(!second_spare_rests(true, Some(hold / 2)), "the next burst may want it");
+        assert!(!second_spare_rests(false, Some(hold * 100)), "the one that is kept: by the rules for all cards");
+        assert!(!second_spare_rests(true, None));
+    }
+
     #[test]
     fn waited_creates_line_names_count_time_and_free_memory() {
         let mut by_kind = [0; KIND_COUNT];
@@ -6066,6 +6181,12 @@ mod card12_tests {
         assert_eq!(entry_target(Kind::Card, false, UPLOAD_STOCK_AMPLE), 0, "no card memory for it");
         assert_eq!(entry_target(Kind::Card, true, UPLOAD_STOCK_AMPLE), ENTRY_SPARES);
         assert!(UPLOAD_STOCK_AT_ENTRY <= UPLOAD_STOCK_AMPLE, "they are kept");
+        // Short of memory (no stock), with XIAOHU_UPLOAD_AHEAD_SHORT.
+        assert_eq!(entry_target_with(Kind::Upload, false, 0, true), UPLOAD_SHORT_AT_ENTRY);
+        assert_eq!(entry_target_with(Kind::Upload, false, 0, false), 0);
+        assert_eq!(entry_target_with(Kind::Card, false, 0, true), 0);
+        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK, true), 0, "4 GB free: as before");
+        assert_eq!(entry_target_with(Kind::Upload, false, UPLOAD_STOCK_AMPLE, true), UPLOAD_STOCK_AT_ENTRY);
     }
 
     #[test]

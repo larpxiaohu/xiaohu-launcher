@@ -27,7 +27,7 @@ use std::ffi::c_void;
 use std::hint::spin_loop;
 use std::marker::PhantomData;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -596,8 +596,47 @@ fn maybe_skip_task_yield(ms: u32, caller: usize) -> bool {
     skip_task_yield_at_place(ms, caller_rva(caller))
 }
 
+/// Where the title gives its processor away once and goes on, without waiting for
+/// anything: the return addresses behind its calls of `0x11fa20`, which claims a
+/// phase's flag and ends in `Sleep(0)`. One is in the update thread's phase
+/// (`0x32b59a8`) and one in a recording task (`0x986b03`), each once a frame; the
+/// other two run while loading. Its loops around `Sleep(0)` are not among them.
+pub const ONE_SHOT_YIELDS: [usize; 4] = [0x0098_6B03, 0x0225_7C38, 0x032B_59A8, 0x04FD_1BB7];
+
+/// `XIAOHU_KEEP_ONE_SHOT_YIELD`, once the image's bytes have been compared.
+static ONE_SHOT_ARMED: AtomicBool = AtomicBool::new(false);
+static ONE_SHOT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// From now on the title's [`ONE_SHOT_YIELDS`] return at once. On a PC with a free
+/// processor they do so anyway (1 to 2 us). With every processor taken, `Sleep(0)`
+/// hands ours to whatever program is waiting, whatever its priority, for up to a
+/// time slice, in the middle of the frame.
+pub fn keep_one_shot_yields() {
+    ONE_SHOT_ARMED.store(true, Ordering::Release);
+}
+
+#[inline]
+fn is_one_shot_yield(ms: u32, place: usize) -> bool {
+    ms == 0 && ONE_SHOT_YIELDS.contains(&place)
+}
+
+#[inline]
+fn skip_one_shot_yield(ms: u32, caller: usize) -> bool {
+    if ms != 0 || !ONE_SHOT_ARMED.load(Ordering::Relaxed) || !is_one_shot_yield(ms, caller_rva(caller)) {
+        return false;
+    }
+    let skipped = ONE_SHOT_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped == 1 || (skipped >= 4096 && skipped.is_power_of_two()) {
+        tracing::info!(skipped, "waits: the title's one-shot Sleep(0) returned at once (XIAOHU_KEEP_ONE_SHOT_YIELD)");
+    }
+    true
+}
+
 /// `Sleep(ms)` called from `caller`.
 extern "system" fn sleep_from(ms: u32, caller: usize) {
+    if skip_one_shot_yield(ms, caller) {
+        return;
+    }
     if maybe_skip_task_yield(ms, caller) {
         return;
     }
@@ -1563,6 +1602,22 @@ mod tests {
         }
         assert_eq!(wins, MAX_PACER_THREADS);
         assert_eq!(concurrent.load(Ordering::Acquire), MAX_PACER_THREADS);
+    }
+
+    #[test]
+    fn only_the_one_shot_yields_are_kept_and_never_a_real_sleep_or_a_wait_loop() {
+        for place in ONE_SHOT_YIELDS {
+            assert!(is_one_shot_yield(0, place));
+            assert!(!is_one_shot_yield(1, place));
+            assert!(!is_one_shot_yield(u32::MAX, place));
+        }
+        // The title's loops around `Sleep(0)` (they wait for another thread), the
+        // sound thread's pause, and a caller outside the image.
+        for place in [0x002A_1BCF, 0x0257_62E4, 0x0257_6524, 0x0556_0D93, 0x0556_0DDF, 0x043A_DDEB, 0] {
+            assert!(!is_one_shot_yield(0, place));
+        }
+        // Not armed: every call goes to Windows.
+        assert!(!skip_one_shot_yield(0, ONE_SHOT_YIELDS[0]));
     }
 
     #[test]

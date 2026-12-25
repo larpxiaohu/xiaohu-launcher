@@ -915,7 +915,7 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
 /// deadlocked, in the image at `base`, if it is a build we have it for
 /// (`xiaohu_game::hooks::StreamStop`): the breakpoint is caught, and where the
 /// pager raises the lowered budget for it (`xiaohu_hle::pager::rescue_at_stop`:
-/// cards of less than 7000 MB, or `XIAOHU_STREAM_RESCUE=1`) the title goes on
+/// cards of less than 8704 MB, or `XIAOHU_STREAM_RESCUE=1`) the title goes on
 /// behind it. Everywhere else the breakpoint goes on as it did. Placed only
 /// where the image's code matches the table byte for byte. Call before the
 /// title runs.
@@ -4285,10 +4285,11 @@ pub fn first_person(blake3_hex: &str, base: usize) {
 
 /// Takes out the title's limit on the camera's turn between two frames. It
 /// shortens the motion vectors of a fast turn, and upscaling and frame
-/// generation then smear or double the picture. Only where the player asks for
-/// it with `XIAOHU_TURN_LIMIT=0` (alias `VICTORY_TURN_LIMIT=0`): what else the
-/// title does with the limit was not compared in the game yet. Call before the
-/// title runs.
+/// generation then smear or double the picture. This is the title's own other
+/// way, one flag of its motion blur settings: the blur alone is then told of
+/// the fast turn, and may look different above the limit. Only where the player
+/// asks for it with `XIAOHU_TURN_LIMIT=0` (alias `VICTORY_TURN_LIMIT=0`): the
+/// two pictures were not compared in the game yet. Call before the title runs.
 pub fn turn_limit(blake3_hex: &str, base: usize) {
     let raw = std::env::var("XIAOHU_TURN_LIMIT")
         .ok()

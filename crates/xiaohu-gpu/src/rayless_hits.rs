@@ -1,5 +1,5 @@
 //! With ray tracing off, the programs that shade what a ray hit are left out
-//! (`XIAOHU_RAYLESS_HITS_SKIP`, default off; alias
+//! (`XIAOHU_RAYLESS_HITS_SKIP`, on for Intel, off elsewhere; alias
 //! `VICTORY_RAYLESS_HITS_SKIP`).
 //!
 //! The title sorts the hits of its reflection and probe rays into bins, one
@@ -39,7 +39,10 @@ pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
 /// The switch, whatever the state of ray tracing.
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_RAYLESS_HITS_SKIP", "VICTORY_RAYLESS_HITS_SKIP"))
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_RAYLESS_HITS_SKIP", "VICTORY_RAYLESS_HITS_SKIP")
+            .unwrap_or_else(crate::intelgen::is_intel_host)
+    })
 }
 
 /// The rule: only with the switch on, ray tracing off, and node tests that
@@ -65,18 +68,42 @@ pub(crate) fn leaves_out() -> bool {
     out
 }
 
-/// What the key of prepared shaders adds for this switch: nothing unless
-/// something is left out, so that the key of every other PC stays as it was.
-/// With it, turning the switch off again prepares what was left out.
+/// What the key of prepared shaders adds for this switch: nothing where this card does what it
+/// does with nothing set, so that the key of every PC stays as it was. Else what is unusual
+/// there, so that turning the switch round prepares what was left out.
 #[must_use]
 pub fn key_part(xiaohu: Option<&str>, victory: Option<&str>, hw_rt: bool, bvh_miss: bool) -> Option<&'static str> {
-    let asked = xiaohu_core::switch::on_either_in(
+    // Whether the switch is on where it is not set, as [`asked`] has it: the key is also made
+    // before there is a device, so by the card the game will take.
+    let intel = crate::intelgen::is_intel_host_for(
+        crate::dxgi::selected_adapter().is_some_and(|a| a.vendor_id == crate::intelgen::PCI_VENDOR_INTEL),
+        crate::host::on_wine(),
+        crate::intelgen::test_vendor_intel(),
+    );
+    key_part_for(xiaohu, victory, intel, hw_rt, bvh_miss)
+}
+
+/// [`key_part`] with the card's default given.
+fn key_part_for(
+    xiaohu: Option<&str>,
+    victory: Option<&str>,
+    intel: bool,
+    hw_rt: bool,
+    bvh_miss: bool,
+) -> Option<&'static str> {
+    let asked = xiaohu_core::switch::asked_either_in(
         "XIAOHU_RAYLESS_HITS_SKIP",
         xiaohu.map(std::ffi::OsStr::new),
         "VICTORY_RAYLESS_HITS_SKIP",
         victory.map(std::ffi::OsStr::new),
-    );
-    leaves_out_for(asked, hw_rt, bvh_miss).then_some("rayless_hits=out\n")
+    )
+    .unwrap_or(intel);
+    let usual = leaves_out_for(intel, hw_rt, bvh_miss);
+    match leaves_out_for(asked, hw_rt, bvh_miss) {
+        out if out == usual => None,
+        true => Some("rayless_hits=out\n"),
+        false => Some("rayless_hits=in\n"),
+    }
 }
 
 #[cfg(test)]
@@ -115,11 +142,28 @@ mod tests {
 
     #[test]
     fn the_key_changes_only_where_something_is_left_out() {
-        assert_eq!(key_part(None, None, false, true), None);
-        assert_eq!(key_part(Some("0"), Some("1"), false, true), None, "the first name wins");
-        assert_eq!(key_part(Some("1"), None, true, true), None);
-        assert_eq!(key_part(Some("1"), None, false, false), None);
-        assert!(key_part(Some("1"), None, false, true).is_some());
-        assert_eq!(key_part(Some("on"), None, false, true), key_part(None, Some("1"), false, true));
+        let key = |xiaohu, victory, hw_rt, bvh_miss| key_part_for(xiaohu, victory, false, hw_rt, bvh_miss);
+        assert_eq!(key(None, None, false, true), None);
+        assert_eq!(key(Some("0"), Some("1"), false, true), None, "the first name wins");
+        assert_eq!(key(Some("1"), None, true, true), None);
+        assert_eq!(key(Some("1"), None, false, false), None);
+        assert_eq!(key(Some("1"), None, false, true), Some("rayless_hits=out\n"));
+        assert_eq!(key(Some("on"), None, false, true), key(None, Some("1"), false, true));
+    }
+
+    #[test]
+    fn an_intel_cards_key_changes_only_where_they_are_kept() {
+        let key = |xiaohu, victory, hw_rt, bvh_miss| key_part_for(xiaohu, victory, true, hw_rt, bvh_miss);
+        // Left out with nothing set: the key it always had.
+        assert_eq!(key(None, None, false, true), None);
+        assert_eq!(key(Some("1"), None, false, true), None);
+        // Asked back in: another key, so that they are prepared.
+        assert_eq!(key(Some("0"), None, false, true), Some("rayless_hits=in\n"));
+        assert_eq!(key(None, Some("off"), false, true), Some("rayless_hits=in\n"));
+        // With ray tracing on, or node tests that read memory, none is left out either way.
+        for (hw_rt, bvh_miss) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(key(Some("0"), None, hw_rt, bvh_miss), None);
+            assert_eq!(key(None, None, hw_rt, bvh_miss), None);
+        }
     }
 }

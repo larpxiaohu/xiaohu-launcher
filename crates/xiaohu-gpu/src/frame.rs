@@ -13,6 +13,7 @@
 //! - `VICTORY_LATE_WAITS=1` / `XIAOHU_LATE_WAITS=1`: opt-in sleep-to-next-tick on late frames.
 //! - `VICTORY_TIMER_LOG=1` / `XIAOHU_TIMER_LOG=1`: 5-second frame-beginning band histogram.
 //! - `XIAOHU_FRAME_PACER=1` / `VICTORY_FRAME_PACER=1`: opt-in adaptive blocking-flip pacer (non-FG).
+//! - `XIAOHU_TRUE_FRAME_LIMIT=0` / `VICTORY_TRUE_FRAME_LIMIT=0`: the chosen frame rate goes by the title's table again.
 //! - `XIAOHU_FRAME_WAITABLE_TIMER=1` / `VICTORY_FRAME_WAITABLE_TIMER=1`: opt-in per-thread high-res waitable deadline timer.
 //! - `pacing`: `VICTORY_SWAP_BUFFERS` / `XIAOHU_SWAP_BUFFERS` and `VICTORY_METER_ASYNC` / `XIAOHU_METER_ASYNC`.
 //! - `fg_telemetry`: silent FG skip/drop logging (`skipped_gen=`) and `VICTORY_FG_RESCUE` state machine.
@@ -252,6 +253,7 @@ pub fn prewarm_present() {
     let _ = asked_ms();
     let _ = interval_override_us();
     let _ = fps_cap_interval();
+    let _ = true_frame_limit();
     let _ = spin_margin();
     let _ = pacer::enabled();
     let _ = timer::enabled();
@@ -407,6 +409,56 @@ pub(crate) fn reserve_cap_target(now: impl FnOnce() -> Instant, interval: Durati
     deadline
 }
 
+/// `XIAOHU_TRUE_FRAME_LIMIT` (on; `0`: as before): a frame rate chosen in the
+/// menu or the launcher is kept as it was chosen, and one clock keeps it.
+///
+/// The title knows only whole parts of a 60 Hz television (its table at
+/// `+0x61ece60`, read at `+0x247ab95`): asked for 40 it takes 16.667 ms, for
+/// 25 33.333 ms, and for anything above 60 again 16.667 ms.
+fn true_frame_limit() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ENABLED,
+        "XIAOHU_TRUE_FRAME_LIMIT",
+        "VICTORY_TRUE_FRAME_LIMIT",
+        "a chosen frame rate is kept as chosen, by one clock",
+    )
+}
+
+/// Whether the frame clock's `clock` interval already keeps `cap` (within a
+/// microsecond, as the title's intervals are whole ones).
+fn clock_holds(clock: Option<Duration>, cap: Duration) -> bool {
+    clock.is_some_and(|c| !c.is_zero() && c + Duration::from_micros(1) >= cap)
+}
+
+/// Whether the title ended a wait for the frame clock's flip since the present
+/// before (`flip` against `before`) and that clock keeps `cap`.
+fn paced_already(flip: u64, before: u64, clock: Option<Duration>, cap: Duration) -> bool {
+    flip != before && clock_holds(clock, cap)
+}
+
+/// Whether the frame about to be presented has waited for the FPS cap in
+/// [`wait`]: a second wait at the present, on a clock of its own, would only
+/// hold it longer. Presents without such a wait (where the title waits for no
+/// flip, or `XIAOHU_FRAME_INTERVAL_MS=0`) keep the wait at the present. Once a present.
+pub(crate) fn paced_by_clock() -> bool {
+    static AT_PRESENT: AtomicU64 = AtomicU64::new(0);
+    let Some(cap) = fps_cap_interval().filter(|_| true_frame_limit()) else {
+        return false;
+    };
+    let flip = last(FLIP).load(Ordering::Relaxed);
+    let before = AT_PRESENT.swap(flip, Ordering::Relaxed);
+    paced_already(flip, before, pace_interval(), cap)
+}
+
+/// The FPS cap for a driver that would wait beside the frame clock: none where
+/// that clock keeps it.
+pub(crate) fn fps_cap_beside_clock() -> Option<f64> {
+    fps_cap_interval()
+        .filter(|&cap| !(true_frame_limit() && clock_holds(pace_interval(), cap)))
+        .map(|d| 1e9 / d.as_nanos() as f64)
+}
+
 /// Optional present-side monotonic FPS-cap pacer (hybrid sleep + short spin finish).
 /// No-op in one relaxed atomic load when no FPS cap is active.
 pub fn pace_fps_cap() {
@@ -452,27 +504,90 @@ pub(crate) fn wait_for_cap_target(target: Instant) -> Instant {
 /// Runtime F1-menu override for frame pacing:
 /// - `0`: not overridden by menu (env overrides / title interval apply)
 /// - `1`: uncapped (`Duration::ZERO`, removes frame-rate cap live)
-/// - `2`: follow title interval (overrides startup `FRAME_INTERVAL_MS=0` when user selects 30/40/60)
+/// - `2`: a frame rate was chosen: [`MENU_LIMIT_NS`], or the title's interval where that is 0
+///   (overrides startup `FRAME_INTERVAL_MS=0`)
 static MENU_PACING: AtomicU64 = AtomicU64::new(0);
 const MENU_DEFAULT: u64 = 0;
 const MENU_UNCAPPED: u64 = 1;
 const MENU_FOLLOW_TITLE: u64 = 2;
 
+/// The interval of the frame rate chosen in the menu or the launcher (`0`:
+/// none, or `XIAOHU_TRUE_FRAME_LIMIT=0`). Not in [`FPS_CAP_NS`]: the present
+/// would wait for that one too.
+static MENU_LIMIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The interval of a chosen frame rate, if it is one to hold.
+fn limit_interval(fps: f64) -> Option<Duration> {
+    (MIN_FPS_CAP..1000.0).contains(&fps).then(|| Duration::from_nanos((1e9 / fps).round() as u64))
+}
+
+fn menu_limit() -> Option<Duration> {
+    let ns = MENU_LIMIT_NS.load(Ordering::Relaxed);
+    (ns > 0).then(|| Duration::from_nanos(ns))
+}
+
+/// The interval the player asked for, by the menu, the launcher or
+/// `XIAOHU_FPS_CAP` (the longer of the two); `None`: uncapped, or the title's own.
+fn asked_interval() -> Option<Duration> {
+    match MENU_PACING.load(Ordering::Relaxed) {
+        MENU_UNCAPPED => None,
+        MENU_FOLLOW_TITLE => fps_cap_interval().max(menu_limit()),
+        _ => fps_cap_interval(),
+    }
+}
+
+/// [`asked_interval`] in frames a second.
+pub(crate) fn asked_fps() -> Option<f64> {
+    asked_interval().map(|d| 1e9 / d.as_nanos() as f64)
+}
+
+/// Whether the graphics driver's limiter keeps the rate asked for
+/// (`XIAOHU_ANTILAG2_LIMIT=1`), so that the title's flip needs no wait of ours.
+pub(crate) fn driver_holds() -> bool {
+    crate::antilag2::paces_frames() && true_frame_limit() && asked_interval().is_some()
+}
+
+/// Whether a frame rate chosen in the menu took the place of
+/// `XIAOHU_FRAME_INTERVAL_MS`, as it takes that line out of the settings file.
+static MENU_TOOK_MS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the choice `fps` takes the place of `XIAOHU_FPS_CAP` and
+/// `XIAOHU_FRAME_INTERVAL_MS`: a rate to hold, or the title's own (`None`),
+/// chosen while the game runs (`live`). "Uncapped" sees to the cap itself.
+fn takes_over(fps: Option<f64>, live: bool, true_limit: bool) -> bool {
+    live && true_limit && fps.is_none_or(|fps| limit_interval(fps).is_some())
+}
+
 /// Last frame interval explicitly requested by the title (nanoseconds).
 static LAST_TITLE_INTERVAL_NS: AtomicU64 = AtomicU64::new(16_667_000);
 
 /// Updates live frame pacing from the F1 `frame_rate` setting:
-/// - `Some(true)`: remove frame-rate cap (`Duration::ZERO`, clears runtime FPS cap)
-/// - `Some(false)`: follow the title's requested interval (30/40/60)
-/// - `None`: default behavior (env overrides + title interval)
-pub fn set_menu_uncapped(mode: Option<bool>) {
-    let raw = match mode {
+/// - `Some(1000 or more)`: remove frame-rate cap (`Duration::ZERO`, clears runtime FPS cap)
+/// - `Some(fps)`: that frame rate (`XIAOHU_TRUE_FRAME_LIMIT=0`: what the title makes of it)
+/// - `None`: default behavior (env overrides + title interval; `live`: the title's interval)
+///
+/// `live`: chosen in the menu while the game runs. Such a choice takes the
+/// place of `XIAOHU_FPS_CAP` and `XIAOHU_FRAME_INTERVAL_MS` ([`takes_over`]);
+/// at the start the longer interval of the rate and the cap counts.
+pub fn set_menu_frame_rate(fps: Option<f64>, live: bool) {
+    let limit = fps.and_then(limit_interval).filter(|_| true_frame_limit());
+    MENU_LIMIT_NS.store(limit.map_or(0, |d| d.as_nanos() as u64), Ordering::Relaxed);
+    if takes_over(fps, live, true_frame_limit()) {
+        if takes_asked_cap(FPS_CAP_NS.load(Ordering::Relaxed), init_fps_cap_from_env()) {
+            FPS_CAP_NS.store(0, Ordering::Relaxed);
+            tracing::info!("XIAOHU_FPS_CAP / VICTORY_FPS_CAP does not act any more: a frame rate was chosen in the menu");
+        }
+        if !MENU_TOOK_MS.swap(true, Ordering::Relaxed) && asked_ms().is_some() {
+            tracing::info!("XIAOHU_FRAME_INTERVAL_MS / VICTORY_FRAME_INTERVAL_MS does not act any more: a frame rate was chosen in the menu");
+        }
+    }
+    let raw = match fps.map(|fps| fps >= 1000.0) {
         Some(true) => {
             let asked = init_fps_cap_from_env();
             if takes_asked_cap(FPS_CAP_NS.swap(0, Ordering::Relaxed), asked) {
                 tracing::warn!(
                     "XIAOHU_FPS_CAP / VICTORY_FPS_CAP does not act: the game's frame rate is set to uncapped \
-                     (F1 menu or launcher); choose 30, 40 or 60 there and start again to keep the cap"
+                     (F1 menu or launcher); choose a number there and start again to keep the cap"
                 );
             }
             MENU_UNCAPPED
@@ -506,7 +621,7 @@ pub fn set_menu_uncapped(mode: Option<bool>) {
             hold_to_vblanks(None);
         }
     }
-    tracing::info!(?mode, ?interval, "frame pacing updated from settings menu");
+    tracing::info!(?fps, ?interval, "frame pacing updated from settings menu");
 }
 
 /// Optional flip-only vblank-divisor lead interval in nanoseconds (`0` = off).
@@ -532,25 +647,37 @@ pub(crate) fn adaptive_holding() -> bool {
     pacer::enabled() && ADAPTIVE_HOLDING.load(Ordering::Relaxed)
 }
 
-/// Active non-zero frame-cap interval (`XIAOHU_FPS_CAP` / `set_fps_cap` or the
-/// live frame clock's base interval), or `None` when uncapped.
+/// Active non-zero frame-cap interval (the longer of `XIAOHU_FPS_CAP` /
+/// `set_fps_cap` and the live frame clock's base interval), or `None` when uncapped.
 pub(crate) fn active_cap_interval() -> Option<Duration> {
     if MENU_PACING.load(Ordering::Relaxed) == MENU_UNCAPPED {
         return None;
     }
-    fps_cap_interval().or_else(|| pace_interval().filter(|d| !d.is_zero()))
+    fps_cap_interval().max(pace_interval().filter(|d| !d.is_zero()))
 }
 
 fn effective_interval(asked_by_title: Duration) -> Duration {
-    match MENU_PACING.load(Ordering::Relaxed) {
-        MENU_UNCAPPED => return Duration::ZERO,
-        MENU_FOLLOW_TITLE => return fps_cap_interval().unwrap_or(asked_by_title),
-        _ => {}
+    interval_of(
+        MENU_PACING.load(Ordering::Relaxed),
+        asked_interval(),
+        || asked_ms().filter(|_| !MENU_TOOK_MS.load(Ordering::Relaxed)).or_else(interval_override_us),
+        asked_by_title,
+    )
+}
+
+/// [`effective_interval`] of what it reads: the menu's mode, the interval the
+/// player asked for, the interval switches and the title's own interval.
+fn interval_of(
+    menu: u64,
+    asked: Option<Duration>,
+    switches: impl FnOnce() -> Option<Duration>,
+    asked_by_title: Duration,
+) -> Duration {
+    match menu {
+        MENU_UNCAPPED => Duration::ZERO,
+        MENU_FOLLOW_TITLE => asked.unwrap_or(asked_by_title),
+        _ => switches().or(asked).unwrap_or(asked_by_title),
     }
-    asked_ms()
-        .or_else(interval_override_us)
-        .or_else(fps_cap_interval)
-        .unwrap_or(asked_by_title)
 }
 
 struct Clock {
@@ -863,6 +990,12 @@ pub(crate) extern "system" fn wait(
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let (mut tick, mut wait, pacing, flip_pacer) = next_tick(kind);
+    let by_driver = kind == FLIP && driver_holds();
+    if by_driver {
+        // The tick stays the last one: taken again later, the clock is not ahead.
+        tick = last(kind).load(Ordering::Relaxed);
+        wait = Duration::ZERO;
+    }
     let interval = pacing.interval;
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
@@ -897,7 +1030,9 @@ pub(crate) extern "system" fn wait(
 
     // Opt-in adaptive blocking-flip pacer (`XIAOHU_FRAME_PACER=1`, default off).
     // Only intercepts successful blocking FLIP waits (`kind == FLIP`, non-poll,
-    // within `limit`) and suspends/resets automatically while FG is live.
+    // within `limit`) and suspends/resets automatically while FG is live, or
+    // while the driver's limiter keeps the rate: the two would work against
+    // each other.
     let native_wait = wait;
     let mut adaptive_sampled = false;
     let mut adaptive_added = Duration::ZERO;
@@ -905,7 +1040,7 @@ pub(crate) extern "system" fn wait(
     if let Some(ref pacer_arc) = flip_pacer {
         let floor = adaptive_floor_interval(interval);
         let blocking_flip = limit >= floor && native_wait <= limit;
-        if crate::dlssfg::is_live() {
+        if by_driver || crate::dlssfg::is_live() {
             let now = Instant::now();
             pacer_arc.lock().unwrap_or_else(|e| e.into_inner()).suspend_for_fg(now);
             ADAPTIVE_HOLDING.store(false, Ordering::Relaxed);
@@ -934,7 +1069,6 @@ pub(crate) extern "system" fn wait(
         && !pacing.is_poll(limit)
         && wait <= limit;
     let mut wake_now = None;
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let slept = if use_waitable {
         let base = arrival_now.unwrap_or_else(Instant::now);
         if let Some(deadline) = base.checked_add(wait) {
@@ -953,6 +1087,11 @@ pub(crate) extern "system" fn wait(
         plan.run();
         slept
     };
+    if kind == FLIP && true_frame_limit() && asked_interval().is_some() {
+        // The present does not wait for that limit again, so this is the wait
+        // for the cap that `XIAOHU_REFLEX_CPU_PAUSE` goes by.
+        crate::reflex::note_paced_us(slept);
+    }
 
     if adaptive_sampled
         && let Some(ref pacer_arc) = flip_pacer
@@ -2067,6 +2206,89 @@ mod tests {
         assert!(!takes_asked_cap(0, ASKED), "gone already: said once");
         assert!(!takes_asked_cap(16_666_667, ASKED), "another cap, set live");
         assert!(!takes_asked_cap(u64::MAX, 0), "none was asked for");
+    }
+
+    /// What the title makes of a frame-rate setting on its 60 Hz television
+    /// (`+0x247ab10`): `clamp(60 / fps, 1, 4)`, 1 above 60, into its table.
+    fn by_the_titles_table(fps: u32) -> Duration {
+        let part = if fps <= 60 { (60 / fps).clamp(1, 4) } else { 1 };
+        Duration::from_micros([16_667, 33_333, 50_000, 66_667][part as usize - 1])
+    }
+
+    #[test]
+    fn a_chosen_frame_rate_is_the_one_kept() {
+        for fps in [15, 20, 25, 30, 40, 45, 60, 75, 90, 120, 144] {
+            let title = by_the_titles_table(fps);
+            let limit = limit_interval(f64::from(fps));
+            // Older launchers set an interval of 0 beside a rate above 60: the rate counts.
+            let kept = interval_of(MENU_FOLLOW_TITLE, limit, || Some(Duration::ZERO), title);
+            let asked = Duration::from_secs_f64(1.0 / f64::from(fps));
+            assert!(kept.abs_diff(asked) < Duration::from_nanos(2), "{fps}: {kept:?}");
+            // With the switch off: what the title makes of it, as before.
+            assert_eq!(interval_of(MENU_FOLLOW_TITLE, None, || None, title), title);
+        }
+        assert_eq!(by_the_titles_table(40), SIXTIETH, "why 40 ran at 60");
+        assert_eq!(by_the_titles_table(25), Duration::from_micros(33_333), "why 25 ran at 30");
+        assert_eq!(by_the_titles_table(120), SIXTIETH, "why 120 ran at 60");
+        for none in [0.0, 9.0, 1000.0, f64::NAN] {
+            assert_eq!(limit_interval(none), None, "{none}");
+        }
+    }
+
+    /// "Default (Title)" picked in the menu of a game started with a cap, or
+    /// uncapped (which sets an interval of 0), is the title's own rate.
+    #[test]
+    fn a_choice_while_playing_takes_the_place_of_the_switches() {
+        for fps in [None, Some(30.0), Some(90.0)] {
+            assert!(takes_over(fps, true, true), "{fps:?}");
+            assert!(!takes_over(fps, false, true), "{fps:?}: at the start");
+            assert!(!takes_over(fps, true, false), "{fps:?}: as before");
+        }
+        assert!(!takes_over(Some(1000.0), true, true), "uncapped takes the cap away itself");
+
+        let title = Duration::from_micros(33_333);
+        assert_eq!(interval_of(MENU_DEFAULT, None, || None, title), title);
+    }
+
+    #[test]
+    fn uncapped_and_default_go_as_before() {
+        let cap = Duration::from_millis(25);
+        assert_eq!(interval_of(MENU_UNCAPPED, None, || None, SIXTIETH), Duration::ZERO);
+        assert_eq!(interval_of(MENU_DEFAULT, None, || None, SIXTIETH), SIXTIETH);
+        assert_eq!(interval_of(MENU_DEFAULT, Some(cap), || None, SIXTIETH), cap);
+        assert_eq!(interval_of(MENU_DEFAULT, Some(cap), || Some(Duration::ZERO), SIXTIETH), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_frame_the_clock_held_does_not_wait_again_at_the_present() {
+        let cap = Duration::from_nanos(16_666_667);
+        for clock in [cap, SIXTIETH, Duration::from_millis(25), Duration::from_nanos(16_666_000)] {
+            assert!(paced_already(8, 7, Some(clock), cap), "{clock:?}");
+            assert!(!paced_already(7, 7, Some(clock), cap), "no wait for a flip since the last present");
+        }
+        // The clock does not run, stands at no wait, or is faster than the cap.
+        for clock in [None, Some(Duration::ZERO), Some(Duration::from_micros(8_333))] {
+            assert!(!paced_already(8, 7, clock, cap), "{clock:?}");
+        }
+    }
+
+    /// Two clocks of one rate, one behind the other: after one late frame the
+    /// second holds every later frame, for good. That is the wait left out.
+    #[test]
+    fn a_second_clock_would_hold_every_frame_after_a_late_one() {
+        let cap = Duration::from_millis(25);
+        let start = Instant::now();
+        let mut next = None;
+        let mut held = Vec::new();
+        for frame in 0..6u32 {
+            let late = if frame == 1 { Duration::from_millis(10) } else { Duration::ZERO };
+            let arrival = start + cap * frame + late;
+            let due = cap_deadline(next, arrival, cap, true);
+            next = Some(due);
+            held.push(due - arrival);
+        }
+        assert_eq!(held[..2], [Duration::ZERO; 2]);
+        assert_eq!(held[2..], [Duration::from_millis(10); 4]);
     }
 
     #[test]

@@ -56,7 +56,7 @@ pub(crate) fn behind_loading() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // (No thread of the driver's at work when a test's process ends.)
-        if cfg!(test) || !wanted_on(crate::host::host_vendor()) || !passes_ahead() {
+        if cfg!(test) || !wanted_on(crate::intelgen::rules_vendor(crate::host::host_vendor())) || !passes_ahead() {
             return;
         }
         let spawned = std::thread::Builder::new().name("xiaohu-passes-ahead".into()).spawn(|| {

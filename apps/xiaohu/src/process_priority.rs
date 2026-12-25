@@ -264,7 +264,9 @@ pub fn apply_once() {
             return;
         };
         if requested == ProcessPriority::Auto {
-            let processors = xiaohu_core::sim_pc::logical_processors(0);
+            // Those this process may run on: held to a few of a large processor it
+            // has as little to spare as a small one.
+            let processors = xiaohu_core::sim_pc::usable_processors(0);
             if !auto_applies(processors) {
                 tracing::info!(
                     processors,

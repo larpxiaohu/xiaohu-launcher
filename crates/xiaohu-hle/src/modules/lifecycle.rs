@@ -24,6 +24,14 @@ use windows_sys::core::{PCSTR, PCWSTR};
 
 use crate::{HleModule, hle_export};
 
+pub(crate) mod hand_over;
+
+/// At the game process's start: what is in front is remembered for the game window's start
+/// (`XIAOHU_FRONT_AT_START`, [`hand_over`]).
+pub fn remember_front() {
+    hand_over::remember();
+}
+
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
 // Port of VIctory's constrained-before-quiesced delivery. A desktop host
@@ -325,10 +333,83 @@ fn hook(hwnd: HWND) {
             "title window: its class's background brush (erased black instead)"
         );
     }
+    no_ghost();
     xiaohu_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
     super::front::made(hwnd);
+    // Last: coming to the front sends the window its first messages through all of the above.
+    // SAFETY: plain parent check on a window this thread just created.
+    if unsafe { wm::GetParent(hwnd) }.is_null() {
+        hand_over::window_start(hwnd);
+    }
+}
+
+/// The title empties its window's messages only inside its present, so while it
+/// loads without one (seconds, on a busy PC over ten) Windows takes the window
+/// for hung and may lay a pale copy of it over the picture, "Not Responding",
+/// whose cross ends the game. Windows is told not to
+/// (`XIAOHU_WINDOW_GHOST=1`: left to Windows). Holds for the whole process.
+fn no_ghost() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if xiaohu_core::switch::asked_either("XIAOHU_WINDOW_GHOST", "VICTORY_WINDOW_GHOST")
+            .unwrap_or(false)
+        {
+            return;
+        }
+        // SAFETY: no arguments; sets a flag of this process.
+        unsafe { wm::DisableProcessWindowsGhosting() };
+        tracing::info!(
+            "title window: no \"Not Responding\" copy while the title loads (XIAOHU_WINDOW_GHOST=1: left to Windows)"
+        );
+    });
+}
+
+/// Whether Windows may answer the message with a loop of its own that ends
+/// only when the player lets go or chooses: the window moved or sized, its
+/// menu open. The title's thread stands in it.
+fn may_stand(message: u32, wparam: WPARAM) -> bool {
+    /// Not in `windows-sys`: the window menu asked for from the taskbar.
+    const WM_POPUPSYSTEMMENU: u32 = 0x0313;
+    match message {
+        wm::WM_NCLBUTTONDOWN
+        | wm::WM_NCRBUTTONDOWN
+        | wm::WM_NCRBUTTONUP
+        | wm::WM_CONTEXTMENU
+        | WM_POPUPSYSTEMMENU => true,
+        wm::WM_SYSCOMMAND => matches!(
+            (wparam & 0xFFF0) as u32,
+            wm::SC_MOVE | wm::SC_SIZE | wm::SC_MOUSEMENU | wm::SC_KEYMENU
+        ),
+        _ => false,
+    }
+}
+
+/// While it lives the title's watchdog is fed: it ends the title after 30 s
+/// without a frame, also when the player only holds the title bar or left the
+/// window's menu open (`XIAOHU_WINDOW_HOLD_FEED=0`: not fed).
+struct Stands;
+
+impl Stands {
+    fn on(message: u32, wparam: WPARAM) -> Option<Self> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = may_stand(message, wparam)
+            && *ON.get_or_init(|| {
+                xiaohu_core::switch::asked_either("XIAOHU_WINDOW_HOLD_FEED", "VICTORY_WINDOW_HOLD_FEED")
+                    .unwrap_or(true)
+            });
+        on.then(|| {
+            xiaohu_gpu::pipeline::window_holds_title(true);
+            Self
+        })
+    }
+}
+
+impl Drop for Stands {
+    fn drop(&mut self) {
+        xiaohu_gpu::pipeline::window_holds_title(false);
+    }
 }
 
 /// Decides whether Windows IME detach is active for a session: default ON when
@@ -382,6 +463,9 @@ extern "system" fn window_proc(
         end_title(why, Box::new(|| {}));
         return 0;
     }
+    if message == wm::WM_TIMER && hand_over::timer(hwnd, wparam) {
+        return 0;
+    }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
     // loop on the thread that owns the window, which is the title's. The
     // title then stops (no frames, no input) until a key ends the loop, and
@@ -390,6 +474,10 @@ extern "system" fn window_proc(
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
+    }
+    let _stands = Stands::on(message, wparam);
+    if session_ends(message, wparam) {
+        finish_for_session_end();
     }
     // The screen saver, and Windows' keyboard shortcuts, while the window is in front.
     if super::front::message(hwnd, message, wparam) {
@@ -403,6 +491,9 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+    }
+    if xiaohu_gpu::refit_window(hwnd, message) {
+        return 0;
     }
     if xiaohu_gpu::alt_enter(hwnd, message, wparam, lparam) {
         // SAFETY: plain parent check on this window thread.
@@ -844,6 +935,33 @@ fn wait_for_saves_before_exit(phase: &'static str) {
     }
 }
 
+/// How long a way out that does not go through [`end`] waits for the saves
+/// under way. A save takes milliseconds, on a slow drive some hundred.
+const SAVES_DEADLINE: Duration = Duration::from_secs(10);
+/// The same when Windows ends the process: it gives a closed console 5 s.
+pub(crate) const SAVES_DEADLINE_CONSOLE: Duration = Duration::from_secs(3);
+
+/// For the ways the process ends that do not go through [`end`]: an update the
+/// title has submitted is written beside its threads, and must reach the drive
+/// before they are ended.
+pub(crate) fn finish_saves_before_exit() {
+    finish_saves_within(SAVES_DEADLINE);
+}
+
+pub(crate) fn finish_saves_within(limit: Duration) {
+    if super::xgamesave::in_flight_saves() == 0 {
+        return;
+    }
+    let started = Instant::now();
+    let done = super::xgamesave::finish_in_flight_saves(limit);
+    let ms = started.elapsed().as_millis() as u64;
+    if done {
+        tracing::info!(ms, "title: the process ends once the save under way was written");
+    } else {
+        tracing::warn!(ms, "title: a save was still being written when the process ended; the one before it stays");
+    }
+}
+
 /// Hooks that run once when an orderly shutdown begins. [`end`] runs them
 /// before `TerminateProcess`, which skips any cleanup that would otherwise
 /// run after `run` returns.
@@ -902,17 +1020,63 @@ fn exit_cleanup_steps(
     ]
 }
 
-fn end() {
-    // Always wait for any in-flight XGameSave commit before starting exit cleanup.
-    wait_for_saves_before_exit("before cleanup");
-    let steps = exit_cleanup_steps(
+/// The steps of [`exit_cleanup_steps`] with the work they stand for.
+fn cleanup_at_exit() -> Vec<(&'static str, Box<dyn FnOnce() + Send>)> {
+    exit_cleanup_steps(
         Box::new(crate::achievements::finish),
         Box::new(crate::playtime::checkpoint),
         Box::new(super::gameinput::stop_rumble),
         Box::new(xiaohu_gpu::pipeline::save_pipeline_cache),
         Box::new(run_orderly_shutdown_hooks),
         Box::new(xiaohu_core::logging::flush_on_termination),
-    );
+    )
+}
+
+/// Whether Windows says that it ends the session now (shut down, restart, sign
+/// out) and nobody stopped it. A program with a window is told so only here:
+/// the console's events for it (5 and 6) never reach one.
+fn session_ends(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_ENDSESSION && wparam != 0
+}
+
+/// What [`finish_for_session_end`] may take after the wait for a save
+/// ([`SAVES_DEADLINE_CONSOLE`]): Windows gives a program 5 s in all.
+const SESSION_CLEANUP: Duration = Duration::from_millis(1200);
+/// And for a save the title began during that cleanup.
+const SESSION_LAST_SAVE: Duration = Duration::from_millis(300);
+
+/// Windows ends the process as soon as its windows have answered: a save under
+/// way is waited for first, then the player's other data is written and the
+/// pads and the keyboard shortcuts are put back, as at any other end. Off with
+/// `XIAOHU_SESSION_END=0` (alias `VICTORY_SESSION_END`).
+fn finish_for_session_end() {
+    static RAN: AtomicBool = AtomicBool::new(false);
+    if xiaohu_core::switch::asked_either("XIAOHU_SESSION_END", "VICTORY_SESSION_END") == Some(false) {
+        return;
+    }
+    tracing::info!("title: Windows ends the session; finishing the save under way and cleaning up");
+    finish_session_with(&RAN, ENDING.load(Ordering::SeqCst), finish_saves_within, || {
+        if let Err(step) = run_bounded_cleanup(SESSION_CLEANUP, cleanup_at_exit()) {
+            tracing::warn!(step, "title: the cleanup did not finish before Windows ends the session");
+            xiaohu_core::logging::flush_on_termination();
+        }
+    });
+}
+
+/// `ending`: the title is being ended anyway, and [`end`] cleans up. Every
+/// window of the process is told, the cleanup runs once.
+fn finish_session_with(ran: &AtomicBool, ending: bool, saves: impl Fn(Duration), cleanup: impl FnOnce()) {
+    saves(SAVES_DEADLINE_CONSOLE);
+    if !ending && !ran.swap(true, Ordering::SeqCst) {
+        cleanup();
+        saves(SESSION_LAST_SAVE);
+    }
+}
+
+fn end() {
+    // Always wait for any in-flight XGameSave commit before starting exit cleanup.
+    wait_for_saves_before_exit("before cleanup");
+    let steps = cleanup_at_exit();
     if let Err(step) = run_bounded_cleanup(CLEANUP_DEADLINE, steps) {
         tracing::warn!(
             step,
@@ -960,6 +1124,48 @@ mod tests {
     use std::cell::Cell;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
     use std::time::Duration;
+
+    #[test]
+    fn only_the_messages_windows_answers_with_a_loop_of_its_own_may_stand() {
+        use super::{may_stand, wm};
+        for message in [wm::WM_NCLBUTTONDOWN, wm::WM_NCRBUTTONUP, wm::WM_CONTEXTMENU] {
+            assert!(may_stand(message, 0));
+        }
+        // The low four bits are Windows' own.
+        for command in [wm::SC_MOVE, wm::SC_MOVE | 2, wm::SC_SIZE | 8, wm::SC_MOUSEMENU | 3] {
+            assert!(may_stand(wm::WM_SYSCOMMAND, command as usize));
+        }
+        for command in [wm::SC_CLOSE, wm::SC_MINIMIZE, wm::SC_RESTORE] {
+            assert!(!may_stand(wm::WM_SYSCOMMAND, command as usize));
+        }
+        for message in [wm::WM_KEYDOWN, wm::WM_LBUTTONDOWN, wm::WM_PAINT, wm::WM_NCDESTROY] {
+            assert!(!may_stand(message, wm::SC_MOVE as usize));
+        }
+    }
+
+    #[test]
+    fn the_end_of_the_session_waits_for_the_save_then_cleans_up_once() {
+        use super::{
+            SAVES_DEADLINE_CONSOLE, SESSION_CLEANUP, SESSION_LAST_SAVE, finish_session_with, session_ends, wm,
+        };
+        use std::cell::RefCell;
+        assert!(session_ends(wm::WM_ENDSESSION, 1));
+        assert!(!session_ends(wm::WM_ENDSESSION, 0), "another program stopped it");
+        assert!(!session_ends(wm::WM_QUERYENDSESSION, 1), "only asked");
+        assert!(SAVES_DEADLINE_CONSOLE + SESSION_CLEANUP + SESSION_LAST_SAVE < Duration::from_secs(5));
+
+        let did = RefCell::new(Vec::new());
+        let ran = AtomicBool::new(false);
+        let told = |ending| {
+            did.borrow_mut().clear();
+            let saves = |limit: Duration| did.borrow_mut().push(limit.as_millis());
+            finish_session_with(&ran, ending, saves, || did.borrow_mut().push(0));
+            did.borrow().clone()
+        };
+        assert_eq!(told(true), [3000], "the way out under way cleans up itself");
+        assert_eq!(told(false), [3000, 0, 300]);
+        assert_eq!(told(false), [3000], "a second window of the process");
+    }
 
     #[test]
     fn ime_detach_defaults_to_mnk_only_with_explicit_overrides() {

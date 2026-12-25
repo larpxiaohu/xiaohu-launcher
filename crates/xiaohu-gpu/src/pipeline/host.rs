@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use xiaohu_core::pipeline_in_flight::{
-    IN_FLIGHT, Kind as InFlightKind, MAX_SHADERS as IN_FLIGHT_MAX_SHADERS,
+    IN_FLIGHT, Kind as InFlightKind, MAX_SHADERS as IN_FLIGHT_MAX_SHADERS, RECENT,
     SLOW_THRESHOLD_US as IN_FLIGHT_SLOW_US, ShaderRef, Stage as InFlightStage,
 };
 use xiaohu_shader::emit::{
@@ -2532,6 +2532,9 @@ impl HostPipeline {
         } else {
             std::borrow::Cow::Borrowed(g.describe_str())
         };
+        // As `build_once` names it.
+        let empty_pixels = mesh.is_some() && crate::depth_pixel::taken_by(stages.len(), g.depth_format);
+        let state = crate::depth_pixel::described(state, empty_pixels);
         let bk = super::blobs::finish_name_key(cached_root.blob_prefix, &state);
         Some(PreloadMeta {
             blob_key: Some(bk),
@@ -2940,6 +2943,8 @@ impl HostPipeline {
             std::borrow::Cow::Borrowed(g.describe_str())
         };
         if let Some(ms) = mesh {
+            let empty_pixels = crate::depth_pixel::taken_by(stages.len(), g.depth_format);
+            let state = crate::depth_pixel::described(state, empty_pixels);
             static ASKED: OnceLock<Option<bool>> = OnceLock::new();
             let asked = *ASKED.get_or_init(|| {
                 xiaohu_core::switch::asked_either(
@@ -2956,7 +2961,7 @@ impl HostPipeline {
                 );
             }
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let (c0, c1) = (code(0), code(1));
+            let (c0, c1) = (code(0), if empty_pixels { crate::depth_pixel::code() } else { code(1) });
             let blob_key = super::blobs::finish_name_key(blob_prefix, &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -3509,43 +3514,91 @@ fn mesh_pipeline(
 static FIRST_PIPELINE_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Which creations get a log line of their own, written to the drive before the driver is
+/// called. It is for the ways Intel's compiler ends the process past every handler of ours
+/// (`0xC0000409`): the last line names what it was at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum PipelineTrace {
+    Off = 1,
+    /// Those the compiler is asked for, which take far longer than the line. Loads from a blob
+    /// and root signatures never reach it: thousands at a start, and in play on the title's own
+    /// threads. The crash record has the last of them ([`RECENT`]).
+    Compiles = 2,
+    All = 3,
+}
+
+impl PipelineTrace {
+    fn writes(self, compiles: bool) -> bool {
+        match self {
+            PipelineTrace::Off => false,
+            PipelineTrace::Compiles => compiles,
+            PipelineTrace::All => true,
+        }
+    }
+}
+
 /// Parses `XIAOHU_PIPELINE_TRACE` / `VICTORY_PIPELINE_TRACE` (`1`/`on`/`true`/`yes`
-/// forces on for any card; `0`/`off`/`false`/`no` turns off even on Intel;
-/// unset defaults to Intel adapters only).
-pub(crate) fn parse_pipeline_trace(raw: Option<&str>, is_intel: bool) -> bool {
+/// writes every creation on any card, `compiles` those that are compiled;
+/// `0`/`off`/`false`/`no` turns off even on Intel; unset: `compiles` on Intel
+/// adapters only).
+pub(crate) fn parse_pipeline_trace(raw: Option<&str>, is_intel: bool) -> PipelineTrace {
     match raw
         .map(str::trim)
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("1" | "true" | "on" | "yes") => true,
-        Some("0" | "false" | "off" | "no") => false,
-        _ => is_intel,
+        Some("1" | "true" | "on" | "yes") => PipelineTrace::All,
+        Some("0" | "false" | "off" | "no") => PipelineTrace::Off,
+        Some("compiles") => PipelineTrace::Compiles,
+        _ if is_intel => PipelineTrace::Compiles,
+        _ => PipelineTrace::Off,
     }
 }
 
-/// Cached pipeline-trace state (`0` = uninitialized, `1` = off, `2` = on).
+/// Cached [`PipelineTrace`] (`0` = uninitialized).
 static PIPELINE_TRACE_STATE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
-/// Whether per-creation flushed pipeline/root-signature tracing and startup
-/// diagnostics are active (Intel adapters by default; `XIAOHU_PIPELINE_TRACE=1`
+/// Which creations are traced (Intel adapters by default; `XIAOHU_PIPELINE_TRACE=1`
 /// forces on for any card, `=0` disables).
 #[inline]
-pub(crate) fn pipeline_trace_enabled() -> bool {
-    let state = PIPELINE_TRACE_STATE.load(std::sync::atomic::Ordering::Relaxed);
-    if state != 0 {
-        return state == 2;
+fn pipeline_trace() -> PipelineTrace {
+    match PIPELINE_TRACE_STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => PipelineTrace::Off,
+        2 => PipelineTrace::Compiles,
+        3 => PipelineTrace::All,
+        _ => init_pipeline_trace(),
     }
-    init_pipeline_trace_enabled()
+}
+
+/// Whether creations are traced at all, and the startup diagnostics logged.
+#[inline]
+pub(crate) fn pipeline_trace_enabled() -> bool {
+    pipeline_trace() != PipelineTrace::Off
+}
+
+/// `shaders` go to the driver now: remembered for a crash record, and a line in the log where
+/// [`PipelineTrace`] says so.
+#[inline]
+fn trace_creation(kind: InFlightKind, pipeline_kind: &str, cached_blob: bool, tid: u32, shaders: &[ShaderRef], now_us: u64) {
+    let trace = pipeline_trace();
+    if trace == PipelineTrace::Off {
+        return;
+    }
+    RECENT.note(tid, kind, cached_blob, shaders, now_us);
+    if trace.writes(kind == InFlightKind::Pipeline && !cached_blob) {
+        tracing::info!("{}", format_pipeline_trace_line(kind, pipeline_kind, cached_blob, tid, shaders));
+        xiaohu_core::logging::flush_pipeline_breadcrumb();
+    }
 }
 
 #[cold]
-fn init_pipeline_trace_enabled() -> bool {
+fn init_pipeline_trace() -> PipelineTrace {
     let raw = std::env::var("XIAOHU_PIPELINE_TRACE")
         .or_else(|_| std::env::var("VICTORY_PIPELINE_TRACE"))
         .ok();
-    let on = parse_pipeline_trace(raw.as_deref(), crate::intelgen::is_intel_host());
+    let trace = parse_pipeline_trace(raw.as_deref(), crate::intelgen::is_intel_host());
     // Only cache once the host adapter vendor ID is known (or an explicit env
     // override was given) so an early call before device creation cannot latch
     // `is_intel = false`.
@@ -3553,9 +3606,9 @@ fn init_pipeline_trace_enabled() -> bool {
         || crate::intelgen::test_vendor_intel()
         || crate::device::adapter_vendor_id() != 0
     {
-        PIPELINE_TRACE_STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+        PIPELINE_TRACE_STATE.store(trace as u8, std::sync::atomic::Ordering::Release);
     }
-    on
+    trace
 }
 
 /// Formats a shader slice with explicit `(replacement)` or `(translated)` origin
@@ -3577,8 +3630,8 @@ fn format_trace_shaders(shaders: &[ShaderRef]) -> String {
 }
 
 /// Formats the single flushed log line emitted before every D3D12
-/// `Create*PipelineState` or `CreateRootSignature` call when
-/// [`pipeline_trace_enabled`] is true.
+/// `Create*PipelineState` or `CreateRootSignature` call that
+/// [`trace_creation`] writes one for.
 pub(crate) fn format_pipeline_trace_line(
     kind: InFlightKind,
     pipeline_kind: &str,
@@ -3688,7 +3741,7 @@ fn pretranslate_pair_if_cold(stage_refs: &[(&Arc<Shader>, D3D12_SHADER_VISIBILIT
 /// Records the active shaders in [`IN_FLIGHT`] right before a D3D12
 /// `Create*PipelineState` call and clears the slot right after. Logs the very
 /// first creation on this card before calling the driver, logs and flushes
-/// every creation when [`pipeline_trace_enabled`] is active, and logs any
+/// those [`trace_creation`] writes a line for, and logs any
 /// creation taking 2 seconds or longer (if not already logged by the progress
 /// thread), so even a fail-fast (`0xC0000409`) exit leaves the shader names in
 /// the log.
@@ -3712,17 +3765,7 @@ fn track_pipeline_call<T>(
             "pipelines: the first creation on this card: thread {tid} [{desc}]"
         );
     }
-    if pipeline_trace_enabled() {
-        let line = format_pipeline_trace_line(
-            InFlightKind::Pipeline,
-            pipeline_kind,
-            cached_blob,
-            tid,
-            shaders,
-        );
-        tracing::info!("{line}");
-        xiaohu_core::logging::flush_pipeline_breadcrumb();
-    }
+    trace_creation(InFlightKind::Pipeline, pipeline_kind, cached_blob, tid, shaders, started);
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreatePipelineState);
     // Never both locks. Which one a load from a blob takes changes once, when
     // the start's pipelines are made.
@@ -3783,22 +3826,12 @@ fn device_gone(error: &windows::core::Error) -> bool {
 
 /// Records the active shaders in [`IN_FLIGHT`] across a D3D12
 /// `CreateRootSignature` call and clears the slot right after. Logs and flushes
-/// the creation beforehand when [`pipeline_trace_enabled`] is active.
+/// the creation beforehand with `XIAOHU_PIPELINE_TRACE=1` ([`trace_creation`]).
 #[inline]
 fn track_root_call<T>(shaders: &[ShaderRef], f: impl FnOnce() -> T) -> T {
     let tid = crate::host::thread_id();
     let started = crate::host::now_us();
-    if pipeline_trace_enabled() {
-        let line = format_pipeline_trace_line(
-            InFlightKind::RootSignature,
-            "root",
-            false,
-            tid,
-            shaders,
-        );
-        tracing::info!("{line}");
-        xiaohu_core::logging::flush_pipeline_breadcrumb();
-    }
+    trace_creation(InFlightKind::RootSignature, "root", false, tid, shaders, started);
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::CreateRootSignature);
     let _guard = IN_FLIGHT.enter(tid, InFlightKind::RootSignature, shaders, started);
     f()
@@ -4316,18 +4349,27 @@ mod pipeline_trace_tests {
 
     #[test]
     fn parse_pipeline_trace_defaults_to_intel_and_honors_overrides() {
-        assert!(parse_pipeline_trace(None, true));
-        assert!(!parse_pipeline_trace(None, false));
-        assert!(parse_pipeline_trace(Some("1"), false));
-        assert!(parse_pipeline_trace(Some(" on "), false));
-        assert!(parse_pipeline_trace(Some("TRUE"), false));
-        assert!(parse_pipeline_trace(Some("yes"), false));
-        assert!(!parse_pipeline_trace(Some("0"), true));
-        assert!(!parse_pipeline_trace(Some(" off "), true));
-        assert!(!parse_pipeline_trace(Some("FALSE"), true));
-        assert!(!parse_pipeline_trace(Some("no"), true));
-        assert!(parse_pipeline_trace(Some("invalid"), true));
-        assert!(!parse_pipeline_trace(Some("invalid"), false));
+        assert_eq!(parse_pipeline_trace(None, true), PipelineTrace::Compiles);
+        assert_eq!(parse_pipeline_trace(None, false), PipelineTrace::Off);
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert_eq!(parse_pipeline_trace(Some(on), false), PipelineTrace::All, "{on:?}");
+            assert_eq!(parse_pipeline_trace(Some(on), true), PipelineTrace::All, "{on:?}");
+        }
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert_eq!(parse_pipeline_trace(Some(off), true), PipelineTrace::Off, "{off:?}");
+        }
+        assert_eq!(parse_pipeline_trace(Some("compiles"), false), PipelineTrace::Compiles);
+        assert_eq!(parse_pipeline_trace(Some("invalid"), true), PipelineTrace::Compiles);
+        assert_eq!(parse_pipeline_trace(Some("invalid"), false), PipelineTrace::Off);
+    }
+
+    #[test]
+    fn a_line_is_written_for_what_the_compiler_is_asked_for() {
+        for compiles in [false, true] {
+            assert!(!PipelineTrace::Off.writes(compiles));
+            assert_eq!(PipelineTrace::Compiles.writes(compiles), compiles);
+            assert!(PipelineTrace::All.writes(compiles));
+        }
     }
 
     #[test]

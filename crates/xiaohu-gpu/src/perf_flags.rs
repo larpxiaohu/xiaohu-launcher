@@ -7324,6 +7324,51 @@ pub(crate) fn loaded_tex_ahead() -> bool {
     env_bool_default_off(&ON, "XIAOHU_LOADED_TEX_AHEAD", "prepare loaded textures at placement")
 }
 
+/// Whether loaded textures are made on the allocation workers
+/// (`crate::alloc_bg`) before the submission that shows them: with
+/// `XIAOHU_ALLOC_OFF_FRAME`, and without it (cards under 10 GB) if
+/// `XIAOHU_LOADED_TEX_BG` (alias `VICTORY_LOADED_TEX_BG`, default OFF) asks for
+/// this part alone. It holds no memory ahead: the next submission would make
+/// the same textures.
+pub(crate) fn loaded_tex_bg() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    alloc_off_frame()
+        || env_bool_default_off_with_alias(
+            &ON,
+            "XIAOHU_LOADED_TEX_BG",
+            "VICTORY_LOADED_TEX_BG",
+            "make loaded textures on the allocation workers on every card",
+        )
+}
+
+/// `XIAOHU_BG_TEX_RETRY` (alias `VICTORY_BG_TEX_RETRY`, default ON, `0` turns
+/// it off): a texture an allocation worker found no card memory for is tried
+/// once more by the thread that needs it (`crate::texevents`' `Tries`). Off: it
+/// stays missing until the title loads it again.
+pub(crate) fn bg_tex_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_alias(
+        &ON,
+        "XIAOHU_BG_TEX_RETRY",
+        "VICTORY_BG_TEX_RETRY",
+        "try a texture a worker found no card memory for once more when it is needed",
+    )
+}
+
+/// Have the texture of a streamed level set made on the allocation workers
+/// while its reads are under way (`XIAOHU_TEX_AHEAD_EARLY`, alias
+/// `VICTORY_TEX_AHEAD_EARLY`, default OFF), so that the storage thread that
+/// lands the last read finds it made and says the read done sooner.
+pub(crate) fn tex_ahead_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_TEX_AHEAD_EARLY",
+        "VICTORY_TEX_AHEAD_EARLY",
+        "make a streamed level set's texture while its reads are under way",
+    )
+}
+
 /// Minimum reported DXGI dedicated VRAM in MiB (`9 GiB`) for enabling
 /// `XIAOHU_ALLOC_OFF_FRAME` automatically.
 ///
@@ -7499,6 +7544,9 @@ pub(crate) fn log_warm_switches() {
     ONCE.call_once(|| {
         loaded_tex_ahead();
         init_alloc_off_frame();
+        loaded_tex_bg();
+        tex_ahead_early();
+        bg_tex_retry();
         buf_commit_pool();
         mip_read_alloc_ahead();
         tracing::info!(enabled = trim_budget_on_demand(), "XIAOHU_TRIM_BUDGET_ON_DEMAND");

@@ -86,6 +86,9 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 const LIVE_US: u64 = 100_000;
 /// Preserve recent direct-camera motion across a brief frame hitch.
 const HITCH_US: u64 = 250_000;
+/// The same while the title is still in that one frame
+/// ([`crate::long_frame`]). A turn made longer ago is no longer wanted.
+const LONG_FRAME_US: u64 = 1_000_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -168,6 +171,8 @@ impl Motion {
 static MOTION: Mutex<Motion> = Mutex::new(Motion::NONE);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
+/// The title's frame then ([`crate::long_frame::now`]).
+static LAST_LOOK_FRAME: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -739,13 +744,28 @@ pub fn camera_live() -> bool {
 
 /// [`camera_live`]'s timing at `now`: the title asked for the camera within
 /// [`LIVE_US`], or within [`HITCH_US`] with mouse motion in the last
-/// [`LIVE_US`].
+/// [`LIVE_US`], or is still in the frame it last did ([`in_long_frame`]).
 fn look_live_at(now: u64) -> bool {
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    let frame = LAST_LOOK_FRAME.load(Ordering::Relaxed);
     let (gap_us, motion_age_us) = motion_timing(now, last, || {
         MOTION.lock().unwrap_or_else(|e| e.into_inner()).last_us
     });
-    last != 0 && motion_fresh(gap_us, motion_age_us)
+    last != 0 && (motion_fresh(gap_us, motion_age_us) || in_long_frame(gap_us, frame))
+}
+
+/// Whether the title, which asked for the camera `gap_us` ago at `frame`, has
+/// not come to ask again because one frame takes that long. All motion since
+/// is the player's turn of the camera then, however old.
+fn in_long_frame(gap_us: u64, frame: u64) -> bool {
+    gap_us < LONG_FRAME_US && crate::long_frame::still(frame)
+}
+
+/// Notes that the title asked for the camera at `now`; when it did last and
+/// at which frame.
+fn note_look(now: u64) -> (u64, u64) {
+    let frame = LAST_LOOK_FRAME.swap(crate::long_frame::now(), Ordering::Relaxed);
+    (LAST_LOOK_US.swap(now, Ordering::Relaxed), frame)
 }
 
 /// A normal look interval is live; after a hitch, recent physical motion is
@@ -771,7 +791,8 @@ fn motion_fresh(gap_us: u64, motion_age_us: u64) -> bool {
 
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for is dropped unless it is fresh enough for the bounded hitch grace; stale
+/// for is dropped unless it is fresh enough for the bounded hitch grace or all
+/// of it fell into one long frame; stale
 /// menu/map input therefore cannot jump the view when camera control resumes.
 fn take_motion(block: usize) -> (i32, i32) {
     take_motion_at(block, now_us())
@@ -779,7 +800,7 @@ fn take_motion(block: usize) -> (i32, i32) {
 
 /// [`take_motion`] for a look at `now`.
 fn take_motion_at(block: usize, now: u64) -> (i32, i32) {
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+    let (last, frame) = note_look(now);
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
@@ -796,7 +817,8 @@ fn take_motion_at(block: usize, now: u64) -> (i32, i32) {
         taken
     };
     let (gap_us, motion_age_us) = motion_timing(now, last, || last_motion);
-    let (dx, dy) = if last != 0 && motion_fresh(gap_us, motion_age_us) { (dx, dy) } else { (0, 0) };
+    let fresh = motion_fresh(gap_us, motion_age_us) || in_long_frame(gap_us, frame);
+    let (dx, dy) = if last != 0 && fresh { (dx, dy) } else { (0, 0) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -834,13 +856,13 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
     // Observe-only mode (pad Frame Warp without M&K direct camera): never write to `block`.
     if BASE.load(Ordering::Relaxed) == 0 {
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        note_look(now_us());
         return;
     }
 
     if !mouse::mouse_captured() {
         clear_motion();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        note_look(now_us());
         return;
     }
     if cached_radial_wheel_active()
@@ -1196,6 +1218,7 @@ mod tests {
 
     struct SavedMotionState {
         last_look: u64,
+        last_frame: u64,
         motion: super::Motion,
         blend: (usize, u64, i32, i32),
     }
@@ -1204,6 +1227,7 @@ mod tests {
         fn capture() -> Self {
             Self {
                 last_look: super::LAST_LOOK_US.load(Ordering::SeqCst),
+                last_frame: super::LAST_LOOK_FRAME.load(Ordering::SeqCst),
                 motion: *super::MOTION.lock().unwrap_or_else(|e| e.into_inner()),
                 blend: *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()),
             }
@@ -1213,6 +1237,7 @@ mod tests {
     impl Drop for SavedMotionState {
         fn drop(&mut self) {
             super::LAST_LOOK_US.store(self.last_look, Ordering::SeqCst);
+            super::LAST_LOOK_FRAME.store(self.last_frame, Ordering::SeqCst);
             *super::MOTION.lock().unwrap_or_else(|e| e.into_inner()) = self.motion;
             *super::BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner()) = self.blend;
         }
@@ -1269,6 +1294,29 @@ mod tests {
             assert_eq!(super::take_motion_at(block, NOW), (0, 0));
             assert_eq!(super::take_motion_at(block, NOW + 8_000), (0, 0));
         }
+    }
+
+    #[test]
+    fn a_turn_made_in_one_long_frame_is_kept_and_one_made_in_a_menu_is_not() {
+        use crate::long_frame::tests::{FRAME, with_frames};
+        let _input = super::mouse::test_lock();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _saved = SavedMotionState::capture();
+        // Turned early in a frame of 400 ms, then the hand rested.
+        let take = |look_age: u64, frames_since: u64| {
+            let mut taken = (false, (0, 0));
+            with_frames(100, || {
+                set_motion_state(look_age, Some(look_age - 20_000), 17, -9);
+                super::LAST_LOOK_FRAME.store(100, Ordering::SeqCst);
+                FRAME.set(Some(100 + frames_since));
+                taken = (super::look_live_at(NOW), super::take_motion_at(0x1000, NOW));
+                assert_eq!(super::LAST_LOOK_FRAME.load(Ordering::SeqCst), 100 + frames_since);
+            });
+            taken
+        };
+        assert_eq!(take(400_000, 2), (true, (17, -9)));
+        assert_eq!(take(400_000, 4), (false, (0, 0)), "the title went on without the camera");
+        assert_eq!(take(super::LONG_FRAME_US, 0), (false, (0, 0)), "too long ago to be wanted");
     }
 
     #[test]

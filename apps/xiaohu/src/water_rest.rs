@@ -1,13 +1,13 @@
 //! `XIAOHU_WATER_UNSEEN_HZ`: while no water is in the picture, the title
 //! works out its water this often a second, not once a frame
 //! (`xiaohu_game::water_rest` has how the title does it). Off, nothing is
-//! placed.
+//! placed. A run gets the time of the frames left out before it.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use xiaohu_game::water_rest::{self, Turn, WaterRest};
+use xiaohu_game::water_rest::{self, Clocks, Owed, Turn, WaterRest};
 
 /// The title's function as it was.
 static SIMULATE: AtomicUsize = AtomicUsize::new(0);
@@ -15,6 +15,8 @@ static SIMULATE: AtomicUsize = AtomicUsize::new(0);
 /// governor's), set before the hook is placed.
 static PLACED: OnceLock<(usize, WaterRest, Option<u32>, Instant)> = OnceLock::new();
 static TURN: Mutex<Turn> = Mutex::new(Turn::new());
+/// The time of the frames left out since the last run.
+static OWED: Mutex<Owed> = Mutex::new(Owed::new());
 /// Frames with water in the picture, frames without that ran, frames left
 /// out, and frames let through because the second queue has a part in it.
 static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -40,7 +42,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         );
         return;
     };
-    for (at, expected) in table.readers {
+    for (at, expected) in table.readers.into_iter().chain(table.clocks.code) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`; the bytes lie in its code.
         let found = unsafe { std::slice::from_raw_parts((base + at) as *const u8, expected.len()) };
@@ -79,6 +81,39 @@ pub fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Sees to the time of the title's water clocks: before a frame that `runs`
+/// they get what they are owed, and of one left out they are owed the step.
+fn see_to_clocks(base: usize, table: &WaterRest, runs: bool) {
+    let Ok(mut owed) = OWED.lock() else { return };
+    let clocks = &table.clocks;
+    // SAFETY (both): bytes and aligned dwords of the title's image, whose code
+    // reads and writes them on this thread in the function we stand in for.
+    let byte = |at: usize| unsafe { (*((base + at) as *const AtomicU8)).load(Ordering::Acquire) };
+    let dword = |at: usize| unsafe { &*((base + at) as *const AtomicU32) };
+    if byte(table.nothing_to_do) != 0 {
+        owed.clear();
+        return;
+    }
+    let step = f32::from_bits(dword(clocks.step).load(Ordering::Acquire));
+    let paused = clocks.paused.map(byte);
+    let paused_if_one = byte(clocks.paused_if_one);
+    for (m, manager) in clocks.managers.into_iter().enumerate() {
+        let step = Clocks::step(step, paused, paused_if_one, byte(manager + clocks.stopped));
+        for (s, sum) in clocks.sums.into_iter().enumerate() {
+            let clock = m * clocks.sums.len() + s;
+            if !runs {
+                owed.left_out(clock, step);
+                continue;
+            }
+            let sum = dword(manager + sum);
+            let was = f32::from_bits(sum.load(Ordering::Acquire));
+            if let Some(now) = owed.runs(clock, was, step) {
+                sum.store(now.to_bits(), Ordering::Release);
+            }
+        }
+    }
+}
+
 /// In place of `simulate(flag)`: the function, or nothing if no water is in
 /// the picture and it is not due.
 extern "system" fn simulate(flag: u32) {
@@ -88,6 +123,10 @@ extern "system" fn simulate(flag: u32) {
     let Some(&(base, table, asked, since)) = PLACED.get() else {
         original(flag);
         return;
+    };
+    let original = |flag: u32| {
+        see_to_clocks(base, &table, true);
+        original(flag);
     };
     let Some(hz) = xiaohu_gpu::load_governor::rate(xiaohu_gpu::load_governor::Work::Water, asked) else {
         original(flag);
@@ -137,5 +176,7 @@ extern "system" fn simulate(flag: u32) {
     }
     if run {
         original(flag);
+    } else {
+        see_to_clocks(base, &table, false);
     }
 }

@@ -17,8 +17,8 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -91,13 +91,15 @@ fn current_thread_id() -> u32 {
 
 /// Lock-free snapshot of every non-empty pipeline/root-signature creation slot
 /// formatted as `  being made: thread <id> [...] (...)` lines, followed by
-/// active host D3D12 call markers (`  calling: thread <id> <Call>`).
+/// active host D3D12 call markers (`  calling: thread <id> <Call>`) and, where
+/// creations are traced, the last ones (`  begun before: thread <id> [...] (...)`).
 fn in_flight_lines(faulting_thread: Option<u32>) -> Vec<String> {
     let mut lines = xiaohu_core::pipeline_in_flight::format_crash_lines(
         &xiaohu_core::pipeline_in_flight::IN_FLIGHT,
         faulting_thread,
     );
     lines.extend(xiaohu_core::host_call::format_crash_lines(faulting_thread));
+    lines.extend(xiaohu_core::pipeline_in_flight::RECENT.format_crash_lines());
     lines
 }
 
@@ -117,6 +119,18 @@ fn in_flight_block(faulting_thread: Option<u32>) -> String {
 fn write_log_record(writer: &mut impl std::io::Write, now: u64, pid: u32, text: &str) {
     let record = format!("unix time {now}, process {pid}\n{text}\n");
     let _ = writer.write_all(record.as_bytes());
+}
+
+/// The crash log opened with a new record's first line in it, for a report
+/// that is written line by line; [`append_to_log`] writes one at once.
+fn begin_log_record() -> Option<std::fs::File> {
+    let file = LOG.get()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).ok()?;
+    let _ = std::io::Write::write_all(&mut f, format!("unix time {now}, process {}\n", std::process::id()).as_bytes());
+    Some(f)
 }
 
 fn append_to_log(text: &str) {
@@ -760,20 +774,20 @@ fn access_violation_detail(
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if info.is_null() {
         let text = format!("xiaohu: {what}: null exception pointers\n");
-        eprint!("{text}");
         if to_file {
             append_to_log(&text);
         }
+        eprint!("{text}");
         return;
     }
     // SAFETY: the system passes a valid EXCEPTION_POINTERS structure.
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         let text = format!("xiaohu: {what}: exception record or context is null\n");
-        eprint!("{text}");
         if to_file {
             append_to_log(&text);
         }
+        eprint!("{text}");
         return;
     }
     // SAFETY: both pointers were checked above and come from the system.
@@ -795,11 +809,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else {
         String::new()
     };
-    // Printed line by line (a fault while unwinding must not lose the
-    // lines before it), and kept for the file.
+    // Line by line (a fault while unwinding must not lose the lines before
+    // it). What goes to the file goes there alone and is printed at the end:
+    // the console may be full, or its lock held by the thread that faulted,
+    // and then the print never returns.
     let mut text = String::new();
+    let mut file = if to_file { begin_log_record() } else { None };
     let mut line = |l: String| {
-        eprintln!("{l}");
+        if !to_file {
+            eprintln!("{l}");
+            return;
+        }
+        if let Some(f) = &mut file {
+            let _ = std::io::Write::write_all(f, format!("{l}\n").as_bytes());
+        }
         text.push_str(&l);
         text.push('\n');
     };
@@ -913,9 +936,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let said = title_output();
-        eprint!("{said}");
-        text.push_str(&said);
-        append_to_log(&text);
+        if let Some(f) = &mut file {
+            let _ = std::io::Write::write_all(f, format!("{said}\n").as_bytes());
+        }
+        eprint!("{text}{said}");
     }
 }
 
@@ -1004,12 +1028,10 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
+        if !word_inside(rsp, low, high) {
             break;
         }
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        let (entry, image, pc) = function_at(context.Rip, frames.len() > 1);
         if entry.is_null() {
             // SAFETY: `rsp` is inside this thread's stack.
             context.Rip = unsafe { (rsp as *const u64).read() };
@@ -1020,18 +1042,10 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
             // thread that was stopped anywhere (`stacks::dump_stacks`), the
             // register can hold anything, and the read faulted inside ntdll.
             // Stop where it does not point into this thread's stack.
-            // SAFETY: `entry` is the table entry the lookup gave for `image`;
-            // its unwind information lies in that image, the frame register
-            // in the low four bits of its fourth byte.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
-            };
-            if frame_register != 0 {
-                let value = register(context, frame_register) as usize;
-                if value < low || value >= high {
-                    break;
-                }
+            // SAFETY: `entry` is the table entry the lookup gave for `image`.
+            let (number, offset) = unsafe { frame_register(image, entry) };
+            if number != 0 && !frame_inside(register(context, number) as usize, offset, low, high) {
+                break;
             }
             let (mut data, mut frame) = (null_mut(), 0);
             // SAFETY: `entry` belongs to `image`; the context is our copy.
@@ -1039,7 +1053,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
                     image,
-                    context.Rip,
+                    pc,
                     entry,
                     context,
                     &mut data,
@@ -1053,6 +1067,61 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
         }
         frames.push(context.Rip);
     }
+}
+
+/// Whether the 8 bytes at `rsp` lie in `low..high`. A spoiled stack pointer
+/// near the top of the address space must not wrap into looking right.
+fn word_inside(rsp: usize, low: usize, high: usize) -> bool {
+    rsp >= low && rsp.checked_add(8).is_some_and(|end| end <= high)
+}
+
+/// The function table entry for the frame at `rip`, its image, and the
+/// address to unwind from. `called`: `rip` is a return address (every frame
+/// but the first). A call that never returns can be the last instruction of
+/// its function: the return address is then past the function's end, in no
+/// function or at the start of the next one, whose unwind data is the wrong
+/// one. The byte before it is in the call.
+fn function_at(rip: u64, called: bool) -> (*mut IMAGE_RUNTIME_FUNCTION_ENTRY, u64, u64) {
+    let lookup = |pc: u64| {
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `pc`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(pc, &mut image, null_mut()) };
+        (entry, image, pc)
+    };
+    let found = lookup(rip);
+    let (entry, image, _) = found;
+    // SAFETY: a non-null `entry` is a table entry the system knows.
+    let begins_here = !entry.is_null() && image + u64::from(unsafe { (*entry).BeginAddress }) == rip;
+    if called && rip != 0 && (entry.is_null() || begins_here) {
+        let caller = lookup(rip - 1);
+        if !caller.0.is_null() {
+            return caller;
+        }
+    }
+    found
+}
+
+/// The number of the register `entry`'s function keeps its frame in (0:
+/// none), and how far above the stack pointer of its set-up that register
+/// points: the fourth byte of its unwind information, the distance in units
+/// of 16 bytes.
+///
+/// # Safety
+/// `entry` is what the system's lookup gave for `image`.
+unsafe fn frame_register(image: u64, entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY) -> (u8, usize) {
+    // SAFETY: the entry's unwind information lies in its image.
+    let byte = unsafe {
+        let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+        (info as *const u8).add(3).read()
+    };
+    (byte & 0x0F, usize::from(byte >> 4) * 16)
+}
+
+/// Whether a frame register's value and the stack pointer it stands for,
+/// `offset` bytes below, both lie in `low..high`: `RtlVirtualUnwind` reads
+/// the stack from the lower one up.
+fn frame_inside(value: usize, offset: usize, low: usize, high: usize) -> bool {
+    value < high && value.checked_sub(offset).is_some_and(|at| word_inside(at, low, high))
 }
 
 /// The general register an unwind code numbers `n` (0 rax .. 15 r15).
@@ -1106,24 +1175,19 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
     move_all(context);
     while frames.len() < MAX_FRAMES {
         let rsp = context.Rsp as usize;
-        if rsp < buf_lo || rsp + 8 > buf_hi {
+        if !word_inside(rsp, buf_lo, buf_hi) {
             break;
         }
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        let (entry, image, pc) = function_at(context.Rip, frames.len() > 1);
         if entry.is_null() {
             // SAFETY: `rsp` is inside the copy.
             context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
             context.Rsp += 8;
         } else {
             // SAFETY: as in `unwind_into`.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
-            };
-            if frame_register != 0 {
-                let register = match frame_register {
+            let (number, offset) = unsafe { frame_register(image, entry) };
+            if number != 0 {
+                let register = match number {
                     1 => &mut context.Rcx,
                     2 => &mut context.Rdx,
                     3 => &mut context.Rbx,
@@ -1141,8 +1205,7 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
                     _ => break,
                 };
                 *register = moved(*register);
-                let at = *register as usize;
-                if at < buf_lo || at >= buf_hi {
+                if !frame_inside(*register as usize, offset, buf_lo, buf_hi) {
                     break;
                 }
             }
@@ -1154,7 +1217,7 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
                     image,
-                    context.Rip,
+                    pc,
                     entry,
                     context,
                     &mut data,
@@ -1940,5 +2003,95 @@ mod stderr_tests {
         assert_eq!(limiter.classify(0x1400_1234), FirstChanceAction::Suppress);
         // Different RIP gets its own budget.
         assert_eq!(limiter.classify(0x1400_5678), FirstChanceAction::Report);
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY_0, RtlAddFunctionTable};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    #[test]
+    fn a_stack_pointer_near_the_top_of_the_address_space_ends_the_walk() {
+        assert!(word_inside(0x1000, 0x1000, 0x1008));
+        assert!(!word_inside(0x1001, 0x1000, 0x1008));
+        assert!(!word_inside(0xff8, 0x1000, 0x2000));
+        for rsp in [usize::MAX, usize::MAX - 3, usize::MAX - 7] {
+            assert!(!word_inside(rsp, 0x1000, 0x2000), "{rsp:#x}");
+        }
+        // SAFETY: CONTEXT is a C record; zero is a valid empty value.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x1234;
+        context.Rsp = u64::MAX - 3;
+        assert_eq!(unwind(context), [0x1234]);
+    }
+
+    /// The unwinder reads from the register less its offset: a register just
+    /// inside the stack is not enough.
+    #[test]
+    fn a_frame_register_counts_with_its_offset() {
+        assert!(frame_inside(0x1080, 0x80, 0x1000, 0x2000));
+        assert!(!frame_inside(0x1078, 0x80, 0x1000, 0x2000));
+        assert!(!frame_inside(0x40, 0x80, 0, 0x2000));
+        assert!(!frame_inside(0x2000, 0x80, 0x1000, 0x2000));
+        assert!(frame_inside(0x1000, 0, 0x1000, 0x2000));
+        // A whole word must lie below the end: it is read.
+        assert!(!frame_inside(0x1FFC, 0, 0x1000, 0x2000));
+        assert!(frame_inside(0x1FF8, 0, 0x1000, 0x2000));
+    }
+
+    /// Two functions side by side. The first ends in a call that never
+    /// returns, so the return address is where the second begins: the walk
+    /// takes the first one's frame (0x28 bytes) off the stack, live and
+    /// copied.
+    #[test]
+    fn a_call_at_the_very_end_of_a_function_is_unwound_as_that_function() {
+        const FIRST: u32 = 0x100;
+        const SECOND: u32 = 0x110;
+        const END: u32 = 0x120;
+        const INFO: u32 = 0x200;
+        const TABLE: usize = 0x300;
+        // SAFETY: a page of our own, never freed (the system keeps the table).
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!page.is_null());
+        let page = page.cast::<u8>();
+        // Version 1, a prolog of 4 bytes, one code: at 4, 0x28 bytes taken.
+        let info = [1u8, 4, 1, 0, 4, 0x42, 0, 0];
+        let entry = |begin, end| IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: begin,
+            EndAddress: end,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 { UnwindInfoAddress: INFO },
+        };
+        let base = page as u64;
+        // SAFETY: inside the page, at an offset aligned for the entries.
+        unsafe {
+            page.add(INFO as usize).copy_from_nonoverlapping(info.as_ptr(), info.len());
+            let table = page.add(TABLE).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+            table.write(entry(FIRST, SECOND));
+            table.add(1).write(entry(SECOND, END));
+            assert!(RtlAddFunctionTable(table, 2, base));
+        }
+        let back = base + u64::from(SECOND);
+        let from = |rip, called| function_at(rip, called).2;
+        assert_eq!(from(back, true), back - 1);
+        assert_eq!(from(back, false), back, "a fault at a function's first instruction is that function's");
+        assert_eq!(from(back - 4, true), back - 4, "a return address inside its function stays");
+        let past = base + u64::from(END);
+        assert_eq!(from(past, true), past - 1, "in no function, right after one");
+
+        // The stack: the return address, the first function's 0x28 bytes,
+        // its caller (in no function), then the end.
+        let stack = [back, 1, 2, 3, 4, 5, 0x4321, 0, 0, 0, 0, 0];
+        // SAFETY: CONTEXT is a C record; zero is a valid empty value.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        context.Rip = 0x1234;
+        context.Rsp = stack.as_ptr() as u64;
+        let want = [0x1234, back, 0x4321];
+        assert_eq!(unwind(context), want);
+        let bytes: Vec<u8> = stack.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_copy(context, &bytes, bytes.len(), &mut frames);
+        assert_eq!(frames, want);
     }
 }

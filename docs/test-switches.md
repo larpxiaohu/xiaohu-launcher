@@ -24,6 +24,13 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
 ## Hitches (short freezes) while textures stream in
 - `XIAOHU_LOADED_TEX_AHEAD=1`: textures that finished loading are fully created on the loading thread before the
   game first uses them, instead of during drawing. Anyone with hitches when driving into new areas.
+- `XIAOHU_LOADED_TEX_BG=1`: textures that come with a new piece of the world are made on a background thread, not by the
+  one that sends the frame. Cards with 6 or 8 GB; larger cards have it already.
+- `XIAOHU_TEX_AHEAD_EARLY=1`: the place for a texture on the card is made while it is still read from the drive.
+  Anyone with hitches when driving fast, with video memory to spare.
+- `XIAOHU_STREAM_RING_WAIT=1`: the game rests for half a millisecond where it asks again and again whether a read has
+  ended. PCs with 4 to 6 cores or a slow drive.
+- `XIAOHU_PAGER_WARM_SMALL=1`: keeps up to 128 MB of memory ready for the streaming world. PCs with 16 GB of RAM.
 - `XIAOHU_TRIM_BUDGET_ON_DEMAND=1`: skips a video-memory query while trimming textures when nothing needs trimming.
   Anyone with small regular hitches; very small CPU saving otherwise.
 - `XIAOHU_KEPT_TRIM_BOUND=1`: with video memory full, textures the game may ask for again are kept in space that stays
@@ -57,6 +64,9 @@ without it, and send REPORT.cmd output for both. Value to turn one on: `1` unles
   cache (one CCX on a Ryzen 3000 such as the 3600; the P-cores under one cache on Intel 12th-14th gen). Ryzen 3000 and
   Intel hybrid players. No effect on CPUs whose cores already share one cache (for example the Ryzen 5 5600X).
 
+- `XIAOHU_HYBRID_JOB_ROOM=1` (Intel laptops with two or four fast cores: 1235U, 12450H, 13420H, 1240P, 125H; Core Ultra
+  200: 245K, 255H, 265K, 285K, 275HX; only while frame generation is off): lets the game's job threads use the slow
+  cores too; everything else stays on the fast ones. Compare fps and smoothness with and without it.
 - `XIAOHU_HYBRID_POOLS=wide` (Intel with fast and slow cores, above all Core Ultra 200 and laptops with four or six
   fast cores): lets the game's own threads use the slow cores too instead of crowding on the fast ones. Compare fps
   and smoothness with and without it, with frame generation as you normally play.

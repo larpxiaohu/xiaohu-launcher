@@ -509,11 +509,22 @@ fn drain(file_most: Duration) -> bool {
 /// LOG_THREAD switches wait for their thread.
 pub fn flush_pipeline_breadcrumb() {
     if OFF_THREAD.load(Ordering::Acquire) {
-        for lane in LANES.get().into_iter().flatten() {
-            lane.note_own(lane.write_out());
+        if let Some(lanes) = LANES.get() {
+            write_breadcrumb(lanes);
         }
     } else if !ASYNC_LOG.load(Ordering::Relaxed) {
         flush();
+    }
+}
+
+/// Writes what waits for the file, on the calling thread. The console's lines
+/// are left to its own thread: thousands of breadcrumbs come in one start on an
+/// Intel card, each from a thread that makes a pipeline, and a launcher that
+/// stands would stop them all. Without a file the console has to keep them.
+fn write_breadcrumb(lanes: &[&'static Lane]) {
+    let file = lanes.iter().any(|lane| !lane.console);
+    for lane in lanes.iter().filter(|lane| !(file && lane.console)) {
+        lane.note_own(lane.write_out());
     }
 }
 
@@ -1112,8 +1123,12 @@ mod tests {
     }
 
     fn gated() -> (&'static Lane, &'static Mutex<Vec<u8>>) {
+        gated_as(false)
+    }
+
+    fn gated_as(console: bool) -> (&'static Lane, &'static Mutex<Vec<u8>>) {
         let to: &'static Mutex<Vec<u8>> = Box::leak(Box::new(Mutex::new(Vec::new())));
-        let lane = leaked_lane(false, Box::new(Gated(to)));
+        let lane = leaked_lane(console, Box::new(Gated(to)));
         lane.make_ready();
         (lane, to)
     }
@@ -1180,6 +1195,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(held(to).as_slice(), b"warning\n".repeat(10).as_slice());
+    }
+
+    #[test]
+    fn a_breadcrumb_is_in_the_file_though_the_console_stands() {
+        let (console, shown) = gated_as(true);
+        let (file, kept) = gated();
+        for lane in [console, file] {
+            lane.give(b"creating\n", false);
+        }
+        let stands = held(shown);
+        let (told, back) = mpsc::channel();
+        std::thread::spawn(move || {
+            write_breadcrumb(&[console, file]);
+            let _ = told.send(());
+        });
+        back.recv_timeout(Duration::from_secs(20)).expect("it stood in the console's write");
+        assert_eq!(held(kept).as_slice(), b"creating\n");
+        assert!(stands.is_empty() && !console.settled(), "left to the console's own thread");
+        drop(stands);
+
+        // Without a file the console is all there is.
+        write_breadcrumb(&[console]);
+        assert_eq!(held(shown).as_slice(), b"creating\n");
     }
 
     #[test]

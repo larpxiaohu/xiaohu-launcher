@@ -1541,6 +1541,8 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
+    /// False: [`XAsyncCancel`] leaves it to end by itself ([`pending_surely`]).
+    cancellable: bool,
     state: Mutex<CallState>,
     finished: Condvar,
 }
@@ -1608,6 +1610,16 @@ pub fn XAsyncBegin(
     _identity_name: *const u8,
     provider: Option<Provider>,
 ) -> HRESULT {
+    begin(block, context, identity, provider, true)
+}
+
+fn begin(
+    block: *mut AsyncBlock,
+    context: *mut c_void,
+    identity: *const c_void,
+    provider: Option<Provider>,
+    cancellable: bool,
+) -> HRESULT {
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
@@ -1618,6 +1630,7 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
+        cancellable,
         state: Mutex::default(),
         finished: Condvar::new(),
     });
@@ -1697,6 +1710,12 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
 /// completion routine on the block's completion port.
 pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
     let Some(call) = call(block) else { return };
+    // Work that must be done (a save) ends its own call, by its context. What
+    // comes in here for its block is left over from an older call at the same
+    // address and would report the save as written too early.
+    if !call.cancellable {
+        return;
+    }
     complete_call(call, block, result, required_size);
 }
 
@@ -1848,10 +1867,11 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 }
 
 /// Asks the provider to cancel; the call fails with `E_ABORT` unless the
-/// provider completed it first.
+/// provider completed it first. A call that cannot be cancelled stays pending
+/// and ends with its own result, as a provider may do.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
     if let Some(call) = call(block) {
-        if lock(&call.state).completing {
+        if !call.cancellable || lock(&call.state).completing {
             return;
         }
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
@@ -1976,11 +1996,89 @@ pub fn pending_with(
     identity: *const c_void,
     work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
 ) -> HRESULT {
-    type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
-    struct PendingData {
-        inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
-        cleaned: AtomicBool,
+    pending(block, identity, false, Box::new(work))
+}
+
+/// Like [`pending_with`], for work that must be done whatever happens (the
+/// player's save): on the calling thread when no thread can be made or the
+/// call is refused, and a cancel does not end the call before the work is
+/// done, so the title is never told of an end that has not come.
+pub fn pending_surely(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    work: impl FnOnce() -> Result<Vec<u8>, HRESULT> + Send + 'static,
+) -> HRESULT {
+    pending(block, identity, true, Box::new(work))
+}
+
+type WorkFn = Box<dyn FnOnce() -> Result<Vec<u8>, HRESULT> + Send>;
+
+struct PendingData {
+    /// The work until it is run, then its result.
+    inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
+    cleaned: AtomicBool,
+    /// See [`pending_surely`].
+    surely: bool,
+    /// For [`pending_surely`] the block's queue, kept until the call ends: its
+    /// completion goes there, long after the title's call returned.
+    _queue: Option<Arc<Queue>>,
+}
+
+impl PendingData {
+    /// Runs the work, once, on this thread.
+    fn run(&self) -> Result<Vec<u8>, HRESULT> {
+        let work = lock(&self.inner).0.take();
+        let Some(work) = work else {
+            return Err(E_ABORT);
+        };
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| {
+            tracing::error!("xasync: pending_with worker panicked; failing async block");
+            Err(E_FAIL)
+        })
     }
+
+    /// Runs the work and completes the call on `block` with its result.
+    fn run_and_complete(self: Arc<Self>, block: *mut AsyncBlock) {
+        let result = self.run();
+        if self.cleaned.load(Ordering::Acquire) {
+            return;
+        }
+        let (hr, len) = match &result {
+            Ok(bytes) => (S_OK, bytes.len()),
+            Err(hr) => (*hr, 0),
+        };
+        if let Ok(bytes) = result {
+            lock(&self.inner).1 = bytes;
+        }
+        // `self` stays alive across `complete_with_context`, so the context
+        // cannot alias a newer call at the same `block`.
+        complete_with_context(block, Arc::as_ptr(&self) as usize, hr, len);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls begun by this thread get no thread of their own, as when Windows refuses one.
+    pub(super) static NO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn start_pending_thread(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_THREAD.get() {
+        return Err(std::io::ErrorKind::OutOfMemory.into());
+    }
+    std::thread::Builder::new()
+        .name("xasync: asynchronous work".into())
+        .spawn(work)
+        .map(drop)
+}
+
+fn pending(
+    block: *mut AsyncBlock,
+    identity: *const c_void,
+    surely: bool,
+    work: WorkFn,
+) -> HRESULT {
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is an
         // `Arc<PendingData>` reference owned by the call until `OP_CLEANUP`.
@@ -1988,7 +2086,7 @@ pub fn pending_with(
         let state = data.context.cast::<PendingData>();
         match op {
             OP_CLEANUP => {
-                // SAFETY: owned `Arc` reference from `pending_with`.
+                // SAFETY: owned `Arc` reference from `pending`.
                 let arc = unsafe { Arc::from_raw(state) };
                 arc.cleaned.store(true, Ordering::Release);
             }
@@ -1996,54 +2094,29 @@ pub fn pending_with(
                 // SAFETY: `state` is alive while `OP_BEGIN` runs; increment
                 // before handing an owned `Arc` to the worker thread so
                 // cancellation (`OP_CLEANUP`) cannot free it underneath us.
-                let worker_state = unsafe {
+                let ours = unsafe {
                     Arc::increment_strong_count(state);
                     Arc::from_raw(state)
                 };
-                let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
-                if let Err(err) = std::thread::Builder::new()
-                    .name("xasync: asynchronous work".into())
-                    .spawn(move || {
-                        xiaohu_tracy::thread_name("xasync: asynchronous work");
-                        // (Its completion can run the title's callback on this thread.)
-                        super::placement::title_thread();
-                        let result = match work {
-                            Some(work) => {
-                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-                                    Ok(res) => res,
-                                    Err(_) => {
-                                        tracing::error!(
-                                            "xasync: pending_with worker panicked; failing async block"
-                                        );
-                                        Err(E_FAIL)
-                                    }
-                                }
-                            }
-                            None => Err(E_ABORT),
-                        };
-                        if worker_state.cleaned.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let (hr, len) = match &result {
-                            Ok(bytes) => (S_OK, bytes.len()),
-                            Err(hr) => (*hr, 0),
-                        };
-                        if let Ok(bytes) = result {
-                            worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
-                        }
-                        // `worker_state` stays alive across `complete_with_context`,
-                        // so `context` cannot alias a newer call at the same `block`.
-                        complete_with_context(block as *mut AsyncBlock, context, hr, len);
-                    })
-                {
+                let (theirs, block) = (Arc::clone(&ours), data.block as usize);
+                if let Err(err) = start_pending_thread(move || {
+                    xiaohu_tracy::thread_name("xasync: asynchronous work");
+                    // (Its completion can run the title's callback on this thread.)
+                    super::placement::title_thread();
+                    theirs.run_and_complete(block as *mut AsyncBlock);
+                }) {
+                    if ours.surely {
+                        tracing::warn!("xasync: no thread for work that must be done ({err}); done on the title's");
+                        ours.run_and_complete(data.block);
+                        return S_OK;
+                    }
                     tracing::error!("xasync: failed to spawn pending_with worker: {err}");
                     return E_OUTOFMEMORY;
                 }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {
-                let inner = (*state).inner.lock().unwrap_or_else(|e| e.into_inner());
+                let inner = lock(&(*state).inner);
                 data.buffer
                     .cast::<u8>()
                     .copy_from(inner.1.as_ptr(), inner.1.len());
@@ -2052,15 +2125,28 @@ pub fn pending_with(
         }
         S_OK
     }
+    // SAFETY: a non-null block is the title's, whose queue handle is open
+    // while it begins a call.
+    let handle = unsafe { block.as_ref() }.map_or(std::ptr::null(), |b| b.queue);
+    let held = if surely && !handle.is_null() {
+        queue(handle)
+    } else {
+        None
+    };
     let state = Arc::new(PendingData {
-        inner: Mutex::new((Some(Box::new(work)), Vec::new())),
+        inner: Mutex::new((Some(work), Vec::new())),
         cleaned: AtomicBool::new(false),
+        surely,
+        _queue: held,
     });
     let context = Arc::into_raw(state);
-    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
+    let hr = begin(block, context.cast_mut().cast(), identity, Some(provider), !surely);
     if hr < 0 {
         // SAFETY: refused before the call existed; still ours.
-        drop(unsafe { Arc::from_raw(context) });
+        let state = unsafe { Arc::from_raw(context) };
+        if surely {
+            let _ = state.run();
+        }
     }
     hr
 }

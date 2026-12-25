@@ -17,6 +17,16 @@
 //! without a loading screen or a blocking load none of these sites runs.
 //!
 //! `XIAOHU_LOAD_POLLS=count` leaves the sleeps as they are and only counts them.
+//!
+//! **The first look** (`XIAOHU_LOAD_POLLS_FIRST=1`, off by default). The wait `+0x1e10090` copies
+//! the counters of the open requests, sleeps, and only then looks at its copy: with nothing open
+//! it returns one nap late with an answer it had before; else it reads the counters again, and
+//! naps in its loop. The two sleeps before the first look (`+0x1e1011a`, `+0x1e101d2`) are passed
+//! once a call, in no loop, and none of the places that call it asks it over and over without a
+//! sleep of its own. With the switch they are left out. What could hang on them: a thread of the
+//! title that has counted its request down and is not quite done with it.
+//! The other sleeps stay: `+0x1c82b20` does a step of streaming before each, and `+0x3a15850`
+//! looks before it sleeps.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -30,9 +40,11 @@ enum Poll {
     File = 1,
     Frame = 2,
     Pacer = 3,
+    /// A flush's sleep before its first look, passed once a call.
+    First = 4,
 }
 
-const NAMES: [&str; 4] = ["flush", "file", "frame", "pacer"];
+const NAMES: [&str; 5] = ["flush", "file", "frame", "pacer", "first looks"];
 
 /// The title's `Sleep` thunk: `jmp [Sleep]`.
 #[cfg(test)]
@@ -42,9 +54,9 @@ const SLEEP: usize = 0x92_ECA0;
 const SITES: [(usize, [u8; 5], Poll); 9] = [
     (0x1C8_2B9E, [0xE8, 0xFD, 0xC0, 0xCA, 0xFE], Poll::Flush),
     (0x1C8_2BFB, [0xE8, 0xA0, 0xC0, 0xCA, 0xFE], Poll::Flush),
-    (0x1E1_011A, [0xE8, 0x81, 0xEB, 0xB1, 0xFE], Poll::Flush),
+    (0x1E1_011A, [0xE8, 0x81, 0xEB, 0xB1, 0xFE], Poll::First),
     (0x1E1_018A, [0xE8, 0x11, 0xEB, 0xB1, 0xFE], Poll::Flush),
-    (0x1E1_01D2, [0xE8, 0xC9, 0xEA, 0xB1, 0xFE], Poll::Flush),
+    (0x1E1_01D2, [0xE8, 0xC9, 0xEA, 0xB1, 0xFE], Poll::First),
     (0x1E1_0282, [0xE8, 0x19, 0xEA, 0xB1, 0xFE], Poll::Flush),
     (0x3A1_58BA, [0xE8, 0xE1, 0x93, 0xF1, 0xFC], Poll::File),
     (0x23C_F724, [0xE8, 0x77, 0xF5, 0x55, 0xFE], Poll::Frame),
@@ -68,12 +80,25 @@ fn parse(raw: Option<&str>) -> Mode {
 }
 
 static SHORT: AtomicBool = AtomicBool::new(false);
-static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static WAITED_US: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// `XIAOHU_LOAD_POLLS_FIRST`, with the short naps only.
+static LOOK_FIRST: AtomicBool = AtomicBool::new(false);
+static CALLS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static WAITED_US: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether this sleep of `ms` is left out. (One longer than the polls' 1 and 2 ms is kept, as
+/// `waits::load_poll` keeps it.)
+fn left_out(kind: usize, ms: u32, look_first: bool) -> bool {
+    look_first && kind == Poll::First as usize && ms <= 2
+}
 
 extern "system" fn poll<const KIND: usize>(ms: u32) {
+    if KIND != Poll::Frame as usize && KIND != Poll::Pacer as usize {
+        xiaohu_gpu::title_asks_for_files();
+    }
     let began = Instant::now();
-    xiaohu_hle::modules::waits::load_poll(ms, SHORT.load(Relaxed));
+    if !left_out(KIND, ms, LOOK_FIRST.load(Relaxed)) {
+        xiaohu_hle::modules::waits::load_poll(ms, SHORT.load(Relaxed));
+    }
     let ended = Instant::now();
     CALLS[KIND].fetch_add(1, Relaxed);
     WAITED_US[KIND].fetch_add((ended - began).as_micros() as u64, Relaxed);
@@ -90,16 +115,21 @@ fn report(now: Instant) {
     }
     *last = Some(now);
     drop(last);
-    let sum = |k: Poll| {
-        let k = k as usize;
-        format!("{} {} naps {} ms", NAMES[k], CALLS[k].load(Relaxed), WAITED_US[k].load(Relaxed) / 1000)
+    // The flush with all its naps, as ever, and last how many of them came before a first look.
+    let text = |name: &str, kinds: &[Poll]| {
+        let all = |of: &[AtomicU64; 5]| -> u64 {
+            kinds.iter().map(|&k| of[k as usize].load(Relaxed)).sum()
+        };
+        format!("{name} {} naps {} ms", all(&CALLS), all(&WAITED_US) / 1000)
     };
+    let sum = |k: Poll| text(NAMES[k as usize], &[k]);
     tracing::info!(
-        "loading polls since the start: {}; {}; {}; {}",
-        sum(Poll::Flush),
+        "loading polls since the start: {}; {}; {}; {}; of the flush: {}",
+        text(NAMES[Poll::Flush as usize], &[Poll::Flush, Poll::First]),
         sum(Poll::File),
         sum(Poll::Frame),
-        sum(Poll::Pacer)
+        sum(Poll::Pacer),
+        sum(Poll::First)
     );
 }
 
@@ -109,6 +139,7 @@ fn hook(kind: Poll) -> usize {
         Poll::File => poll::<1> as *const () as usize,
         Poll::Frame => poll::<2> as *const () as usize,
         Poll::Pacer => poll::<3> as *const () as usize,
+        Poll::First => poll::<4> as *const () as usize,
     }
 }
 
@@ -127,6 +158,9 @@ pub fn install(hash: &str, base: usize) {
         return;
     }
     SHORT.store(mode == Mode::Short, Relaxed);
+    let look_first = mode == Mode::Short
+        && xiaohu_core::switch::on_either("XIAOHU_LOAD_POLLS_FIRST", "VICTORY_LOAD_POLLS_FIRST");
+    LOOK_FIRST.store(look_first, Relaxed);
     let mut placed = 0;
     for (rva, bytes, kind) in SITES {
         // SAFETY: a direct call of the title's `Sleep` thunk in this exact image, checked by its
@@ -136,7 +170,7 @@ pub fn install(hash: &str, base: usize) {
             Err(e) => tracing::warn!("loading poll at title+{rva:#x} left as it is: {e}"),
         }
     }
-    tracing::info!(placed, of = SITES.len(), ?mode, "loading polls (XIAOHU_LOAD_POLLS)");
+    tracing::info!(placed, of = SITES.len(), ?mode, look_first, "loading polls (XIAOHU_LOAD_POLLS)");
 }
 
 #[cfg(test)]
@@ -155,6 +189,19 @@ mod tests {
             assert_eq!(parse(Some(raw)), Mode::Short, "{raw:?}");
         }
         assert_eq!(parse(Some("Count")), Mode::Count);
+    }
+
+    #[test]
+    fn only_a_flushs_sleep_before_its_first_look_is_left_out() {
+        for kind in [Poll::Flush, Poll::File, Poll::Frame, Poll::Pacer, Poll::First] {
+            let first = matches!(kind, Poll::First);
+            assert_eq!(left_out(kind as usize, 1, true), first, "{}", NAMES[kind as usize]);
+            assert!(!left_out(kind as usize, 1, false));
+            assert!(!left_out(kind as usize, 5, true));
+        }
+        let firsts: Vec<usize> =
+            SITES.iter().filter(|s| matches!(s.2, Poll::First)).map(|s| s.0).collect();
+        assert_eq!(firsts, [0x1E1_011A, 0x1E1_01D2]);
     }
 
     #[test]

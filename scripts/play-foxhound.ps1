@@ -19,8 +19,9 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
-    # 1080: Series S native 1920x1080; 1440: output and scene 2560x1440 (Series X); 1080to1440: 1080p scene upscaled to
-    # 1440p; 4k: stock Series X output (3840x2160); 936/720: lower output sizes.
+    # The size of the output: 1080: 1920x1080 (Series S); 1440: 2560x1440 (Series X); 1080to1440: the same as 1440 since
+    # version 3, still taken (-RenderScale 0.75 draws the scene at 1080p under it); 4k: stock Series X output (3840x2160);
+    # 936/720: lower output sizes.
     [ValidateSet('1080', '1440', '1080to1440', '4k', '936', '720')][string]$Res = '1440',
     # DLSS Super Resolution in place of the title's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'ultraquality', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'quality',
@@ -64,9 +65,9 @@ param(
     # they are needed.
     [switch]$PictureFixes,
     [switch]$NoPictureFixes,
-    # Darker water, faster on GPU-limited PCs (VICTORY_WATER_LIGHT=0; without it unset, as before).
+    # Of an older engine, without effect since version 3; still taken, for old shortcuts and restarts.
     [switch]$LowWaterLight,
-    # The 8 GB profile ($card8 below), on by itself on a card with less than $card8BelowMB MB of its own memory:
+    # The 8 GB profile (Set-SmallCardSettings and --card-8gb), on by itself on a card with less than $card8BelowMB MB of its own memory:
     # -Card8GB turns it on on any card, -NoCard8GB off on any card (and wins over -Card8GB).
     [switch]$Card8GB,
     [switch]$NoCard8GB,
@@ -78,10 +79,10 @@ param(
     # of physical RAM: -Ram16GB turns it on on any PC, -NoRam16GB off on any PC (and wins over -Ram16GB).
     [switch]$Ram16GB,
     [switch]$NoRam16GB,
-    # The 16 GB RAM profile ($ram16Settings + Set-Ram16Settings below): Series S, frame generation off, adaptive VRAM/BAR balance and lower RAM caps.
+    # The 16 GB RAM profile ($ram16Settings + Set-Ram16Settings below): Series S, frame generation off, lower RAM caps.
     # Also turned on by VICTORY_RAM16_PROFILE=1 in victory-settings.txt or the environment; off by default.
     [switch]$Ram16,
-    # Skip the VICTORY_SMALL_RAM_WINDOWS=1 profile, including on F1 restarts.
+    # Of an older engine too, still taken.
     [switch]$NoSmallRamWindows,
     # Skip the one-time Direct3D 12 runtime download on Windows 10.
     [switch]$NoD3D12,
@@ -99,7 +100,6 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     $q = { param($t) "'" + ("$t" -replace "'", "''") + "'" }
     $a = @("-Exe $(& $q $Given.Exe)", "-Build $($Given.Build)")
     if ($Given.SeriesS) { $a += '-SeriesS' }
-    if ($Given.NoSmallRamWindows) { $a += '-NoSmallRamWindows' }
     if ($Given.NoD3D12) { $a += '-NoD3D12' }
     $a += "-Res $(& $q $Given.Res)", "-Dlss $(& $q $Given.Dlss)"
     if ($Given.RenderScale) { $a += "-RenderScale $(& $q $Given.RenderScale)" }
@@ -110,7 +110,6 @@ function Format-RestartArgs([hashtable]$Given, [hashtable]$More) {
     if ([int]$Given.Fps -gt 0) { $a += "-Fps $([int]$Given.Fps)" }
     if ($Given.FixedStep) { $a += '-FixedStep' }
     if ($Given.NoPictureFixes) { $a += '-NoPictureFixes' } elseif ($Given.PictureFixes) { $a += '-PictureFixes' }
-    if ($Given.LowWaterLight) { $a += '-LowWaterLight' }
     if ($Given.NoCard8GB) { $a += '-NoCard8GB' } elseif ($Given.Card8GB) { $a += '-Card8GB' }
     if ($Given.NoCard12GB) { $a += '-NoCard12GB' } elseif ($Given.Card12GB) { $a += '-Card12GB' }
     if ($Given.NoRam16GB) { $a += '-NoRam16GB' } elseif ($Given.Ram16GB) { $a += '-Ram16GB' }
@@ -128,45 +127,20 @@ function Set-WindowsReadDefaults([hashtable]$Settings, [int]$WindowsBuild) {
 # -More) would otherwise undo the player's choice at SAVE AND RESTART.
 function Join-Settings([hashtable]$Settings, $Menu, [hashtable]$More) {
     foreach ($k in $More.Keys) {
-        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $Settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
         $Settings[$k] = $More[$k]
     }
     foreach ($k in $Menu.Keys) {
         if ($k -like 'VICTORY_MENU_*' -or $k -like 'XIAOHU_TEST_*' -or $k -like 'VICTORY_TEST_*') { continue }  # test switches: process environment only
-        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT') { $Settings.Remove('VICTORY_FRAMEGEN_ROOM_RESERVE') }
         if ($Menu[$k]) { $Settings[$k] = $Menu[$k] } else { $Settings.Remove($k) }
     }
 }
-# Applies $Card8 switches to $Settings without ever raising VICTORY_TEXTURE_ROOM_PERCENT upward
-# (e.g., RTX 5060 8 GB with 4x MFG sets 74 %; $card8's 80 % must not clobber 74 -> 80).
-function Set-Card8Settings([hashtable]$Settings, $Card8) {
-    foreach ($k in $Card8.Keys) {
-        if ($k -eq 'VICTORY_TEXTURE_ROOM_PERCENT' -and $Settings.ContainsKey($k)) {
-            $cur = 0; $next = 0
-            if ([int]::TryParse([string]$Settings[$k], [ref]$cur) -and [int]::TryParse([string]$Card8[$k], [ref]$next) -and $cur -lt $next) {
-                continue
-            }
-        }
-        $Settings[$k] = $Card8[$k]
-    }
-}
-# Applies the 10 GB VRAM tier (10,000..10,500 MB dedicated, e.g. RTX 3080 10 GB with ~8.5-9.3 GB live
-# DXGI budget): enables VICTORY_VRAM_TIGHT=1, keeps BAR windows out of VRAM, caps texture room at 80%
-# with FG on (never raising a tighter setting like 74%) or 84% with FG off, and keeps 384/256 MB free
-# so 10 GB cards do not overflow DXGI budget and thrash MakeResident. Strictly leaves 12 GB+ untouched.
-function Set-Card10Settings([hashtable]$Settings, [bool]$FgOn) {
-    $targetRoom = if ($FgOn) { 80 } else { 84 }
-    $keepExisting = $false
-    if ($Settings.ContainsKey('VICTORY_TEXTURE_ROOM_PERCENT')) {
-        $cur = 0
-        if ([int]::TryParse([string]$Settings['VICTORY_TEXTURE_ROOM_PERCENT'], [ref]$cur) -and $cur -lt $targetRoom) {
-            $keepExisting = $true
-        }
-    }
-    if (-not $keepExisting) { $Settings.VICTORY_TEXTURE_ROOM_PERCENT = [string]$targetRoom }
+# The small cards' profiles (under $card8BelowMB MB, and from there to 10,500 MB, e.g. an RTX 3080 with 10 GB): the windows
+# over the title's memory stay in the PC's memory. That is all the launcher adds beside --card-budget and --card-8gb (under
+# $card8BelowMB MB). How much of the card the game uses is held by victory.exe itself (crates\xiaohu-gpu\src\cardmem.rs):
+# under the budget Windows gives, less 1/32 of it, and on budgets under 7.5 GB less what frame generation needs. The room in
+# percent and the MB kept free that stood here belonged to version 2; nothing has read them since.
+function Set-SmallCardSettings([hashtable]$Settings) {
     $Settings.VICTORY_WINDOWS_BAR_MB = '0'
-    $Settings.VICTORY_VRAM_TIGHT = '1'
-    $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = if ($FgOn) { '384' } else { '256' }
 }
 # Pure decision for the 12 GB Series X VRAM profile in the launcher:
 # - -NoCard12GB or XIAOHU_CARD12_PROFILE=0/off/false/no always disables (wins over -Card12GB).
@@ -203,69 +177,18 @@ function Test-Ram16FgOn([hashtable]$Settings, [bool]$NoDlss, [bool]$PcFsr) {
         ))
     )
 }
-# Apply the 16 GB RAM profile with GPU-VRAM-aware and Frame-Generation-aware VRAM/BAR balance:
-# - FG OFF + 8 GB (7,000-9,999 MB or -Card8GB): 92% texture room, 256 MB keep-free & first-upload
-#   margins, 1280 MB BAR windows (up to 88% VRAM) so ~1.25 GB of loose windows move out of 16 GB RAM.
-# - FG OFF + <=6 GB (1-6,999 MB): 90% room, 256 MB margins, 512 MB BAR windows (up to 85% VRAM).
-# - FG OFF + 10-12 GB (10,000-13,999 MB): uncapped room (exe line_for ~91.5-93%), no keep-free
-#   throttle, 1536 MB BAR windows (up to 88% VRAM).
-# - FG OFF + 16+ GB (>=14,000 MB): uncapped room (exe line_for ~94.7-95%), no keep-free throttle,
-#   2048 MB BAR windows (up to 88% VRAM).
-# - FG OFF + unknown VRAM (0): conservative 90% room, 256 MB margins, 512 MB BAR windows (up to 85%).
-# - FG ON (user re-enabled FG via F1): keep FG's own VRAM headroom (74% for 3x-6x, 80% on 8 GB 2x
-#   or AMD FSR 4, 90%/86% on 10+ GB) and keep VICTORY_WINDOWS_BAR_MB=0 so FG never starves for VRAM.
+# The 16 GB RAM profile: $Ram16Base, and how many MB of the windows over the title's memory may lie in the card's memory
+# instead of the PC's (victory.exe puts them there only while the card has room by its own budget):
+# - frame generation on: none, that memory is needed on the card.
+# - frame generation off: 2048 from 14,000 MB of card memory on, 1536 above 10,500 MB, 256 with the 8 GB profile (none under
+#   7,000 MB), 512 on what is left (10 GB cards, or a card whose size is not known).
 function Set-Ram16Settings([hashtable]$Settings, $Ram16Base, [int64]$CardMB, [bool]$Card8On, [bool]$FgOn) {
     foreach ($k in $Ram16Base.Keys) { $Settings[$k] = $Ram16Base[$k] }
-    if ($FgOn) {
-        $Settings.VICTORY_WINDOWS_BAR_MB = '0'
-        $Settings.Remove('VICTORY_WINDOWS_BAR_CEIL_PERCENT')
-        if ($Card8On) {
-            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '512'
-        } elseif ($CardMB -gt 10500) {
-            $Settings.Remove('VICTORY_TEXTURE_KEEP_FREE_MB')
-        } elseif ($CardMB -ge 10000) {
-            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '384'
-        } else {
-            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
-        }
-        return
-    }
-    if ($Card8On) {
-        if ($CardMB -gt 0 -and $CardMB -lt 7000) {
-            $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '90'
-            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
-            $Settings.VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '256'
-            $Settings.VICTORY_WINDOWS_BAR_MB = '0'
-            $Settings.Remove('VICTORY_WINDOWS_BAR_CEIL_PERCENT')
-        } else {
-            $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '92'
-            $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
-            $Settings.VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '256'
-            $Settings.VICTORY_WINDOWS_BAR_MB = '256'
-            $Settings.Remove('VICTORY_WINDOWS_BAR_CEIL_PERCENT')
-        }
-    } elseif ($CardMB -ge 14000) {
-        $Settings.Remove('VICTORY_TEXTURE_ROOM_PERCENT')
-        $Settings.Remove('VICTORY_TEXTURE_KEEP_FREE_MB')
-        $Settings.VICTORY_WINDOWS_BAR_MB = '2048'
-        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '88'
-    } elseif ($CardMB -gt 10500) {
-        $Settings.Remove('VICTORY_TEXTURE_ROOM_PERCENT')
-        $Settings.Remove('VICTORY_TEXTURE_KEEP_FREE_MB')
-        $Settings.VICTORY_WINDOWS_BAR_MB = '1536'
-        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '88'
-    } elseif ($CardMB -ge 10000) {
-        $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '84'
-        $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
-        $Settings.VICTORY_WINDOWS_BAR_MB = '512'
-        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '85'
-    } else {
-        $Settings.VICTORY_TEXTURE_ROOM_PERCENT = '90'
-        $Settings.VICTORY_TEXTURE_KEEP_FREE_MB = '256'
-        $Settings.VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '256'
-        $Settings.VICTORY_WINDOWS_BAR_MB = '512'
-        $Settings.VICTORY_WINDOWS_BAR_CEIL_PERCENT = '85'
-    }
+    $Settings.VICTORY_WINDOWS_BAR_MB = if ($FgOn) { '0' }
+        elseif ($Card8On) { if ($CardMB -gt 0 -and $CardMB -lt 7000) { '0' } else { '256' } }
+        elseif ($CardMB -ge 14000) { '2048' }
+        elseif ($CardMB -gt 10500) { '1536' }
+        else { '512' }
 }
 # Hardware ray tracing's card default (on by default on eligible RTX 50 cards when no choice is set)
 # is decided in ONE place inside victory.exe (`xiaohu_gpu::hwrt_policy`), so the launcher, a direct
@@ -393,25 +316,6 @@ function Clear-ShadowedXiaohuSettings([hashtable]$Settings, $Menu, [hashtable]$M
         }
     }
 }
-# Merges the AMD breakable-glass alpha prepass hash (cad3ecfdcdcf2a7d) into VICTORY_LEAVE_OUT and,
-# when XIAOHU_LEAVE_OUT is already set in $Settings or the environment, into XIAOHU_LEAVE_OUT too so
-# XIAOHU_-first lookup keeps both the player's hashes and the AMD workaround.
-function Merge-AmdGlassLeaveOut([hashtable]$Settings, [bool]$AmdCard, [string]$EnvXiaohuLeaveOut = '', [string]$EnvXiaohuGlass = '', [string]$EnvVictoryGlass = '') {
-    if (-not $AmdCard) { return }
-    if ($EnvXiaohuGlass -eq '1' -or $Settings['XIAOHU_AMD_GLASS_PREPASS'] -eq '1' -or $EnvVictoryGlass -eq '1' -or $Settings['VICTORY_AMD_GLASS_PREPASS'] -eq '1') { return }
-    $curLeave = "$($Settings['VICTORY_LEAVE_OUT'])".Trim()
-    $parts = @($curLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if (-not ($parts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
-        $Settings['VICTORY_LEAVE_OUT'] = if ($parts.Count) { ($parts + 'cad3ecfdcdcf2a7d') -join ',' } else { 'cad3ecfdcdcf2a7d' }
-    }
-    $curXiaohuLeave = if ($Settings.ContainsKey('XIAOHU_LEAVE_OUT')) { "$($Settings['XIAOHU_LEAVE_OUT'])".Trim() } else { "$EnvXiaohuLeaveOut".Trim() }
-    if ($curXiaohuLeave) {
-        $xParts = @($curXiaohuLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        if (-not ($xParts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
-            $Settings['XIAOHU_LEAVE_OUT'] = ($xParts + 'cad3ecfdcdcf2a7d') -join ','
-        }
-    }
-}
 # Repairs two saved Upscaler choices after Join-Settings; every other start keeps what it had:
 # - Default, DLSS or XeSS writes an empty VICTORY_PC_FSR=, which also took away the VICTORY_PC_FSR=1 of cards that
 #   upscale with PC FSR (AMD, Intel): the start then ran with the upscaler off and no frame generation.
@@ -428,16 +332,105 @@ function Resolve-UpscalerSettings([hashtable]$Settings, [hashtable]$More, [bool]
         $Settings['VICTORY_PC_FSR'] = '1'
     }
 }
+# On an Intel card with libxess.dll ($IntelXess) a player who left the upscaler on Default gets XeSS, named before
+# VICTORY_PC_FSR and VICTORY_MENU_DLSS can name another (victory.exe takes those first). VICTORY_PC_FSR stays: it names the
+# quality mode, and FSR upscales where XeSS cannot start. $DlssAsked: 'off' where the player took the upscaler off.
+function Set-IntelXessDefault([hashtable]$Settings, [bool]$IntelXess, [string]$DlssAsked, [string]$EnvUpscaler = '') {
+    if (-not $IntelXess -or $DlssAsked -eq 'off') { return }
+    foreach ($named in $Settings['XIAOHU_UPSCALER'], $EnvUpscaler, $Settings['VICTORY_UPSCALER']) {
+        if ("$named".Trim() -notin @('', 'auto', 'default')) { return }
+    }
+    $Settings['XIAOHU_UPSCALER'] = 'xess'
+}
+# What a player who chose XeSS is told when its file is not there; '' when it is, or when another upscaler is chosen.
+# $Folders: where victory.exe looks too, each itself and its xess and bin folders. $Instead: what upscales then.
+function Get-XessMissingNote([hashtable]$Settings, [string]$EnvUpscaler, [string[]]$Folders, [string]$Instead) {
+    $named = "$($Settings['XIAOHU_UPSCALER'])".Trim()
+    if (-not $named) { $named = "$EnvUpscaler".Trim() }
+    if (-not $named) { $named = "$($Settings['VICTORY_UPSCALER'])".Trim() }
+    if ($named -notin 'xess', '3') { return '' }
+    foreach ($f in $Folders) {
+        if (-not "$f".Trim()) { continue }
+        foreach ($d in $f, (Join-Path $f 'xess'), (Join-Path $f 'bin')) {
+            if (Test-Path -LiteralPath (Join-Path $d 'libxess.dll') -PathType Leaf) { return '' }
+        }
+    }
+    return "XeSS is chosen, but its file libxess.dll is not in the folder xess: $Instead upscales instead. Get-Intel-XeSS.cmd fetches the file from Intel."
+}
+# Runs $Work with this console reading and showing UTF-8, which victory.exe writes: Windows PowerShell and pwsh otherwise
+# read a program's lines in the console's old code page, and every warning in Russian, Chinese or German came out garbled,
+# in the log too. Put back afterwards, also after Ctrl+C. Where there is no console, nothing changes.
+function Invoke-WithUtf8Output([scriptblock]$Work) {
+    $before = $null
+    try { $before = [Console]::OutputEncoding; [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+    try { & $Work }
+    finally { if ($before) { try { [Console]::OutputEncoding = $before } catch { } } }
+}
+# Shader worker counts. Ours keep processors free for the running game; an offline shader build (preload) has the PC to
+# itself and chooses its own count (XIAOHU_WORKERS_BY_LAUNCHER=1), unless the player named one (22 Dec 2026: 4 workers
+# built on every 6-core PC). A count the player names is the count: victory.exe asks for *_PIPELINE_WORKERS first, so ours
+# goes when only *_PRELOAD_THREADS or *_PRELOAD_CPU is named. $Few: a PC with little memory or 12 threads and less.
+function Set-WorkerSettings([hashtable]$Settings, $Menu, [hashtable]$More, [bool]$Few) {
+    $byUs = $More -and "$($More['XIAOHU_WORKERS_BY_LAUNCHER'])" -eq '1'
+    $byUsEnv = "$env:XIAOHU_WORKERS_BY_LAUNCHER" -eq '1'
+    $named = {
+        param([string[]]$Names)
+        @($Names | Where-Object {
+                "$($Menu[$_])".Trim() -or
+                ($More -and -not $byUs -and "$($More[$_])".Trim()) -or
+                (-not $byUsEnv -and "$([Environment]::GetEnvironmentVariable($_))".Trim())
+            }).Count -gt 0
+    }
+    $workers = & $named @('XIAOHU_PIPELINE_WORKERS', 'VICTORY_PIPELINE_WORKERS')
+    $threads = & $named @('XIAOHU_PRELOAD_THREADS', 'VICTORY_PRELOAD_THREADS', 'XIAOHU_PRELOAD_CPU', 'VICTORY_PRELOAD_CPU')
+    if ($threads -and -not $workers) {
+        $Settings.Remove('VICTORY_PIPELINE_WORKERS')
+    } elseif ($Few -and -not $Settings['XIAOHU_PRELOAD_THREADS'] -and -not $env:XIAOHU_PRELOAD_THREADS) {
+        $Settings['XIAOHU_PRELOAD_THREADS'] = if ($Settings['VICTORY_PIPELINE_WORKERS']) { $Settings['VICTORY_PIPELINE_WORKERS'] } else { '4' }
+    }
+    $Settings['XIAOHU_WORKERS_BY_LAUNCHER'] = if ($workers -or $threads) { '0' } else { '1' }
+}
+# Sets variables for a first start only (no pipeline list yet) and names them in XIAOHU_START_FILLED, with spaces between:
+# F1's "Save & Restart" hands its whole environment on, and clears the names it finds there, so that the next run does not
+# go without the usual shaders. One the player has set already stays, and is not named.
+function Set-StartFilled([hashtable]$Values) {
+    $marked = @("$env:XIAOHU_START_FILLED" -split '\s+' | Where-Object { $_ })
+    foreach ($k in @($Values.Keys | Sort-Object)) {
+        if ("$([Environment]::GetEnvironmentVariable($k))".Trim() -and $marked -notcontains $k) { continue }
+        Set-Item "Env:$k" $Values[$k]
+        if ($marked -notcontains $k) { $marked += $k }
+    }
+    $env:XIAOHU_START_FILLED = $marked -join ' '
+}
+# Frame generation as the player named it in the environment (XIAOHU_FRAME_GENERATION, XIAOHU_FRAME_GENERATOR; the words
+# victory.exe takes). Rate: 0 off, 2 to 6, $null nothing named; Kind: dlss, fsr, mvfg or ''; Unknown: what is neither.
+function Read-NamedFrameGen([string]$Rate, [string]$Kind) {
+    $named = @{ Rate = $null; Kind = ''; Unknown = @() }
+    switch -Regex ($Rate.Trim()) {
+        '^$' { break }
+        '^(0|off|false|no)$' { $named.Rate = 0; break }
+        '^(1|on|true|yes)$' { $named.Rate = 2; break }
+        '^([2-6])x?$' { $named.Rate = [int]$Matches[1]; break }
+        default { $named.Unknown += "XIAOHU_FRAME_GENERATION=$Rate" }
+    }
+    switch -Regex ($Kind.Trim()) {
+        '^(auto)?$' { break }
+        '^(dlss|1)$' { $named.Kind = 'dlss'; break }
+        '^(fsr[34]?|2)$' { $named.Kind = 'fsr'; break }
+        '^(mvfg|vfg|3)$' { $named.Kind = 'mvfg'; break }
+        default { $named.Unknown += "XIAOHU_FRAME_GENERATOR=$Kind" }
+    }
+    $named
+}
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
-    NoSmallRamWindows = [bool]$NoSmallRamWindows
     NoD3D12 = [bool]$NoD3D12
     Ram16 = [bool]$Ram16
     Ram16GB = [bool]$Ram16GB; NoRam16GB = [bool]$NoRam16GB
     Build = $Build; SeriesS = [bool]$SeriesS; Res = $Res; Dlss = $Dlss; RenderScale = $RenderScale; FrameGen = [bool]$FrameGen; FrameGenX = $FrameGenX
     FrameGenReady = [bool]$FrameGenReady; NoFrameGenReady = [bool]$NoFrameGenReady; FgType = $FgType; Fps = $Fps
-    FixedStep = [bool]$FixedStep; PictureFixes = [bool]$PictureFixes; NoPictureFixes = [bool]$NoPictureFixes; LowWaterLight = [bool]$LowWaterLight; Card8GB = [bool]$Card8GB; NoCard8GB = [bool]$NoCard8GB; Card12GB = [bool]$Card12GB; NoCard12GB = [bool]$NoCard12GB
+    FixedStep = [bool]$FixedStep; PictureFixes = [bool]$PictureFixes; NoPictureFixes = [bool]$NoPictureFixes; Card8GB = [bool]$Card8GB; NoCard8GB = [bool]$NoCard8GB; Card12GB = [bool]$Card12GB; NoCard12GB = [bool]$NoCard12GB
 }
 # The checks before the game loads and the card's memory for the 8 GB profile ($card8BelowMB, Get-CardOwnMB,
 # Get-LaunchReadings, Format-LaunchChecks). Without that file: no checks and no profile by itself; the start goes on.
@@ -464,6 +457,7 @@ $preloadThen = $env:VICTORY_PRELOAD_THEN   # the menu's line for after the prelo
 $menuRestart = $env:VICTORY_MENU_RESTART   # an F1 menu restart (menu.rs; its tick, any non-empty value): carried to the game below
 $prebuildHandled = $env:VICTORY_PREBUILD_HANDLED -eq '1'
 $prebuildMode = "$($env:VICTORY_PREBUILD_MODE)".Trim().ToLowerInvariant()
+$prebuildPipelines = "$($env:VICTORY_PREBUILD_PIPELINES)".Trim()   # the folder of compiled pipelines the window found in use
 # What the F1 menu saved: its own choices (VICTORY_MENU_...) stand in for this script's options, and its
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
@@ -481,6 +475,51 @@ if ($ram16On) {
     $FrameGen = $false
     $FrameGenReady = $false
 }
+# The 6 GB card profile (XIAOHU_CARD6_PROFILE=1; off by default): Series S 1080p, frame generation off, render scale 0.5.
+# victory.exe sets the whole profile itself, but only what nobody named, and every start from here names these three. What
+# the player named (a line in victory-settings.txt, another scale than Medium) stays.
+$card6On = $false
+if ($checks -and (Get-Command Test-Card6ProfileSwitch -ErrorAction SilentlyContinue)) {
+    $card6On = Test-Card6ProfileSwitch $(if ($menu['XIAOHU_CARD6_PROFILE']) { $menu['XIAOHU_CARD6_PROFILE'] } else { "$($menu['VICTORY_CARD6_PROFILE'])" })
+}
+if ($card6On) {
+    if (-not ($menu['XIAOHU_CONSOLE'] -or $menu['VICTORY_CONSOLE'])) { $SeriesS = $true }
+    if (-not ($menu['XIAOHU_FRAME_GENERATION'] -or $menu['VICTORY_FRAME_GENERATION'] -or $menu['VICTORY_FRAMEGEN'])) {
+        $FrameGen = $false
+        $FrameGenReady = $false
+    }
+    if ((Resolve-RenderScaleValue $RenderScale) -eq '0.58') { $RenderScale = '0.5' }
+    Write-Host 'The 6 GB card profile is on (XIAOHU_CARD6_PROFILE).'
+}
+# Frame generation the player named in the environment goes before the mode's and the saved choice, in the F1 menu's file too.
+# Not at a restart from that menu, which clears these names: what it saved counts again there, and where it saved nothing the
+# options, which carry the named choice on. Values this script set itself, still there from an earlier start in the same
+# window ($global:XiaohuOwnFrameGen), are nobody's choice.
+$fgNamed = Read-NamedFrameGen '' ''
+if (-not $menuRestart) {
+    $fgSaid = @{}
+    foreach ($n in 'FRAME_GENERATION', 'FRAME_GENERATOR') {
+        $v = "$([Environment]::GetEnvironmentVariable("XIAOHU_$n"))".Trim()
+        if ($v -and $global:XiaohuOwnFrameGen -and $global:XiaohuOwnFrameGen["XIAOHU_$n"] -eq $v) { $v = '' }
+        if (-not $v) { $v = "$([Environment]::GetEnvironmentVariable("VICTORY_$n"))".Trim() }
+        $fgSaid[$n] = $v
+    }
+    $fgNamed = Read-NamedFrameGen $fgSaid.FRAME_GENERATION $fgSaid.FRAME_GENERATOR
+}
+if ($null -ne $fgNamed.Rate) {
+    $FrameGen = $fgNamed.Rate -ge 2
+    if ($FrameGen) { $FrameGenX = $fgNamed.Rate }
+    $given.FrameGen = [bool]$FrameGen; $given.FrameGenX = $FrameGenX
+    foreach ($k in 'VICTORY_MENU_FRAMEGEN', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X') { $menu.Remove($k) }
+    Write-Host "Frame generation: $(if ($FrameGen) { "${FrameGenX}x" } else { 'off' }), as XIAOHU_FRAME_GENERATION asks."
+}
+if ($fgNamed.Kind) {
+    $FgType = $fgNamed.Kind
+    $given.FgType = $FgType
+    foreach ($k in 'VICTORY_MENU_FG_TYPE', 'XIAOHU_FRAME_GENERATOR', 'VICTORY_FRAME_GENERATOR') { $menu.Remove($k) }
+    Write-Host "Frame generator: $FgType, as XIAOHU_FRAME_GENERATOR asks."
+}
+foreach ($u in $fgNamed.Unknown) { Write-Host "Not known, so left out: $u (off or 2x to 6x; dlss, fsr or mvfg)." }
 if (-not ($Ram16 -and -not $menuRestart) -and $menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($SeriesS -and -not $resExplicit) { $Res = '1080' }
 if ($menu['VICTORY_MENU_RES'] -in '1080', '1440', '1080to1440', '4k', '936', '720') { $Res = $menu['VICTORY_MENU_RES'] }
@@ -504,7 +543,6 @@ if ($menu.Contains('VICTORY_MENU_FRAMEGEN')) {
 }
 if ($menu['VICTORY_MENU_FG_TYPE'] -in 'auto', 'dlss', 'fsr', 'fsr4', 'mvfg', 'vfg') { $FgType = $menu['VICTORY_MENU_FG_TYPE'] }
 # AMD FidelityFX FSR 3 / FSR 4 frame generation generates at most one frame per rendered frame (2X max).
-# Cap before choosing VICTORY_TEXTURE_ROOM_PERCENT so FSR never gets DLSS 3X-6X's tighter 74% budget.
 if ($FgType -in 'fsr', 'fsr4' -and $FrameGen -and $timesWanted -gt 2) {
     $timesWanted = 2
     Write-Host 'FSR: 2X MAX (capped from higher frame generation multiplier).'
@@ -597,13 +635,10 @@ $settings = @{
     # once per texture.
     VICTORY_HASH_ONCE = '1'
     # v1.5: card memory under a second user of the card. Small textures from a pool of their own (POOL_SMALL with
-    # POOL_SMALL_APART above / here) and first uploads only while 512 MB of the budget stay free. With
-    # 1280 MB of the card held by another program: "past budget" warnings 512 -> 0, seconds over budget 30 % -> 0 %,
-    # longest frame 1,262 -> 253 ms, the card 1 GB lower, pictures sharp (one pair). Each '0' (or unset) turns it off.
+    # POOL_SMALL_APART above / here).
     # v1.7.3: the host's spare buffers back to the exe's defaults (VICTORY_BUFFERS_AHEAD, VICTORY_EXACT_POOL_MB,
     # VICTORY_SEND_SPARE_MB unset, as in v1.4): with v1.5's caps a heavy scene's frames were less even.
     VICTORY_POOL_SMALL_APART = '1'
-    VICTORY_FIRST_UPLOAD_UNDER_BUDGET_MB = '512'
     # v1.6: the slots of the card's steps written under one hold of the heaps' lock, what they showed before let go
     # together ('0' turns it off). Heavy test scene, VICTORY_AB in one run: the slots 0.254 -> 0.10-0.11 us a fill,
     # about 0.8 ms a frame of preparing; again 0.104 in a second run. (On fps it was inside the spread on 29 Nov.)
@@ -737,9 +772,7 @@ $settings = @{
     VICTORY_RETIRE_BATCH = '1'
     # Write-watch asks with a 256 KiB gap: helper CPU -16.8 %, submit asking 2.2 -> 1.8 ms, 1,390 -> 1,020 MB scanned a frame (HEAVY).
     VICTORY_WATCH_FEW = '1'
-    # The memory five below (ram16b step 2, all five on; 2 HEAVY runs): peak private 25.7 -> 23.4 / 23.1 GB, median free RAM 1.3 -> 3.3 / 3.8 GB, fps the same.
-    # Windows of 4 MiB or less in buffers of their own, not 64 MiB shared blocks (with the four below: the RAM saving above).
-    VICTORY_WINDOWS_UNPOOLED = '1'
+    # The memory four below (ram16b step 2, measured with a fifth that version 3 does not have; 2 HEAVY runs): peak private 25.7 -> 23.4 / 23.1 GB, median free RAM 1.3 -> 3.3 / 3.8 GB, fps the same.
     # Windows of asks with a length cut on a 1 MiB grid, not 4 MiB (with the others: the RAM saving above). '0' keeps 4 MiB.
     VICTORY_WINDOW_KB = '1024'
     # A root view's window begins at its ask, not at the 4 MiB line below it (with the others: the RAM saving above).
@@ -762,8 +795,7 @@ $settings = @{
     # longest 73 -> 30 ms.
     VICTORY_FLIGHT_PACE = '1'
     # v2.3: verified RT-OFF/shared picture, flicker, ambient, RAM, streaming, CPU, and latency fixes.
-    # (VICTORY_SEND_MOST_MB=128 stays restricted to $ram16Auto / $ram16Settings to prevent 16-29 ms
-    # relay landing stutters on >=24 GB PCs; VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED /
+    # (VICTORY_UPLOAD_GUARD / VICTORY_PLACED_COPIED /
     # VICTORY_THIN_UPLOAD_ORDER stay opt-in via victory-settings.txt / -More so RT-ON avoids
     # SetPredication / batch-stall / twin-copy overhead; VICTORY_RAYMISS_KEEP=1 (v2.6; was rt, which kept
     # CS_RayMiss skipped on RT-OFF and left some cars black) runs it always: sky/horizon/glass miss
@@ -832,57 +864,23 @@ $settings = @{
     VICTORY_REFLECT_SHADERS = 'rt'
     VICTORY_EXACT64 = 'rt'
 }
-# The 8 GB profile: switches layered over $settings on cards with less than $card8BelowMB MB of dedicated
-# memory (limit in scripts\launch-checks.ps1), or with -Card8GB. victory-settings.txt and -More still win.
-# VRAM headroom (poolheap alias sharing, VRAM-scaled WINDOW_MAPPED_MOST, FG_VRAM_HEADROOM_MB=384, and bounded
-# mips::Store::trim()) is auto-scaled natively in Rust; VICTORY_WINDOWS_BAR_MB stays wired here alongside
-# legacy compatibility keys (VICTORY_TEXTURE_ROOM_PERCENT, VICTORY_VRAM_TIGHT).
-$card8 = [ordered]@{
-    VICTORY_TEXTURE_ROOM_PERCENT = '80'
-    VICTORY_WINDOWS_BAR_MB = '0'
-    VICTORY_VRAM_TIGHT = '1'
-}
 # Auto-16GB RAM savings: switches layered over $settings on PCs with less than $ram16BelowMB MB (20 GiB)
-# of physical RAM, or with -Ram16GB (-NoRam16GB turns them off). Wires 4 pipeline workers (preventing
-# thrash on 16 GB RAM / 6-core CPUs) and bounded DirectStorage staging/buffer caps (VICTORY_DSTORAGE_*);
-# legacy pool, trim, and mirror caps below are now auto-scaled natively in Rust and kept for compatibility.
+# of physical RAM, or with -Ram16GB (-NoRam16GB turns them off): 4 pipeline workers (preventing thrash on
+# 16 GB RAM / 6-core CPUs) and bounded DirectStorage staging/buffer caps (VICTORY_DSTORAGE_*). The rest (smaller
+# heaps, trims when Windows runs short of memory) victory.exe does by itself on such PCs.
 # Off on >=20 GiB PCs; victory-settings.txt (including NAME=0) and -More still win.
 $ram16Auto = [ordered]@{
-    VICTORY_NO_MIRROR = '1'
-    VICTORY_TEX_COPIES_RELEASE = '1'
-    VICTORY_TEXTURE_SUPERSEDED = '1'
     VICTORY_PIPELINE_WORKERS = '4'
-    VICTORY_ALLOCATOR_TRIM = '1'
-    VICTORY_ALLOCATOR_TRIM_S = '15'
-    VICTORY_SEND_MOST_MB = '128'
-    VICTORY_SEND_SPARE_MB = '128'
-    VICTORY_EXACT_POOL_MB = '64'
-    VICTORY_UPLOAD_POOL_MB = '128'
-    VICTORY_VRAM_TIGHT = '1'
     VICTORY_DSTORAGE_STAGING_CAP_MB = '64'
     VICTORY_DSTORAGE_BUFFER_BUDGET = '32'
-    VICTORY_XMEM_SAFE = '1'
 }
 # The 16 GB RAM profile (Mode 16 / ram16): off by default; turned on by -Ram16 (PLAY_16GB.cmd) or
-# VICTORY_RAM16_PROFILE=1 in victory-settings.txt / env. Wires 4 pipeline workers and DirectStorage caps
-# here, plus VRAM/FG-aware VICTORY_WINDOWS_BAR_MB placement in Set-Ram16Settings; legacy pool/trim/mirror
-# caps are now auto-scaled natively in Rust and kept for compatibility.
-$ram16Settings = [ordered]@{
-    VICTORY_PIPELINE_WORKERS = '4'
-    VICTORY_ALLOCATOR_TRIM = '1'
-    VICTORY_ALLOCATOR_TRIM_S = '15'
-    VICTORY_SEND_MOST_MB = '128'
-    VICTORY_SEND_SPARE_MB = '128'
-    VICTORY_EXACT_POOL_MB = '64'
-    VICTORY_UPLOAD_POOL_MB = '128'
-    VICTORY_VRAM_TIGHT = '1'
-    VICTORY_DSTORAGE_STAGING_CAP_MB = '64'
-    VICTORY_DSTORAGE_BUFFER_BUDGET = '32'
-    VICTORY_XMEM_SAFE = '1'
-}
-# The card the game will take: the one the menu file names, else -More, else this window (VICTORY_ADAPTER, kept
-# for the game below).
-$adapter = if ($menu['VICTORY_ADAPTER']) { $menu['VICTORY_ADAPTER'] } elseif ($More.VICTORY_ADAPTER) { $More.VICTORY_ADAPTER } else { $env:VICTORY_ADAPTER }
+# VICTORY_RAM16_PROFILE=1 in victory-settings.txt / env. The same switches, and VICTORY_WINDOWS_BAR_MB by the card and
+# frame generation in Set-Ram16Settings.
+$ram16Settings = $ram16Auto
+# The card the game will take: the one the menu file names, else -More, else this window (XIAOHU_ADAPTER or
+# VICTORY_ADAPTER, both kept for the game below).
+$adapter = if ($checks) { Get-NamedLine 'ADAPTER' $menu $More } else { '' }
 $selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
 $gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
 $vram8gbBelowMB = 8704
@@ -898,6 +896,9 @@ if ($simVramMB -gt 0 -and $cardMB -gt 0) {
     $cardMB = Get-EffectiveCardMB $cardMB $simVramMB
     Write-Host "simulated card $simVramMB MiB (XIAOHU_SIMULATE_VRAM_MB; launcher card_mb=$cardMB)"
 }
+# The card's real size for what stays behind after this start (the driver's heap below): 0, not known, when a smaller card
+# is only played.
+$realMB = if ($simVramMB -gt 0) { [int64]0 } elseif ($selectedCard) { [int64]$selectedCard.DedicatedMB } elseif ($checks) { [int64](Get-CardOwnMB $adapter) } else { [int64]0 }
 $vramUnder8500 = -not $NoCard8GB -and $cardMB -gt 0 -and $cardMB -lt $vram8gbBelowMB
 $noDlss = $checks -and (Test-CardWithoutDlss $gpuName)
 $intelCard = if ($checks -and (Get-Command Test-IntelCard -ErrorAction SilentlyContinue)) { Test-IntelCard $gpuName } else { [bool]($gpuName -and ($gpuName -match '\bIntel\b')) }
@@ -944,7 +945,7 @@ if ($checks) {
     $fx = Get-FsrDir $repo -IncludeUpscaler:($pcFsr -or $noDlss)
     if ($noDlss -or $pcFsr -or (-not $isMvfg -and ($FrameGen -or $FrameGenReady))) { Initialize-FsrFiles $gpuName $effectiveFgType $fx }
 }
-if ($amdCard -and -not $env:VICTORY_AMD_SIZE_HANDLE) { $settings.VICTORY_AMD_SIZE_HANDLE = '1' }
+$dlssAsked = $Dlss
 if ($noDlss -and -not $pcFsr) {
     if ($isMvfg) {
         if ($reportDetails) { $launchReasons += 'Card without DLSS: Series S with PC FSR upscaling and MVFG frame generation.' }
@@ -970,9 +971,9 @@ if ($noDlss -and -not $pcFsr) {
         $settings['XIAOHU_UPSCALER'] = 'fsr'
     }
 }
-if (-not $SeriesS) {
-    if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
-    elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
+# Not on Intel cards, which play as Series S below: victory.exe takes this switch for that console too, and drew 2560x1440.
+if (-not $SeriesS -and -not $intelCard) {
+    if ($Res -in '1440', '1080to1440') { $settings.VICTORY_NATIVE_1440P = '1' }
 }
 if ($intelCard -and -not $SeriesS) {
     if ($hasIntelXess) {
@@ -983,6 +984,7 @@ if ($intelCard -and -not $SeriesS) {
         if ($reportDetails) { $launchReasons += 'Intel card: Series S with PC FSR 3.1 upscaling (DLSS and Reflex off).' }
     }
     $SeriesS = $true
+    if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES']) { $Res = '1080' }
 }
 if ($pcFsr) {
     if (-not $checks) {
@@ -1028,19 +1030,10 @@ if (-not $pcFsr -and $Dlss -ne 'off') {
             if ($FrameGen) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = [string]$timesWanted }
             elseif ($FrameGenReady -and -not $NoFrameGenReady) { $settings.VICTORY_FRAMEGEN = '1'; $settings.VICTORY_FRAMEGEN_X = '0' }   # ready, off
         }
-        # Frame generation takes 1.5 to 2 GB of the card's memory, which the layer otherwise fills with textures up
-        # to nine tenths of its budget (on a 12 GB card it then ran out: no generated frames). On from the start, it
-        # is left a fifth of the budget; ready but off, a little less is held back.
-        # With the idle sweep by the card's need (VICTORY_HOST_TEXTURE_SWEEP=0, above) 2x needs only a tenth: at 80
-        # the card held 2.9-3.1 GB of textures and left 1 to 1.8 GB of its budget unused (the owner: "textures a
-        # bit off"); at 90 it holds 3.9-4.2 GB, stays 1 GB under a 10.6 GB budget over 7 minutes (RTX 4070 12 GB,
-        # Series S, his save), 2.00 frames shown per rendered throughout, fps and long frames the same.
         if ($settings.VICTORY_FRAMEGEN -eq '1') {
             # Frame generation kept on while a movie plays inside an upscaled scene: without it mode 3 had 0 presents
             # of the world with frame generation (an in-world movie kept it shut); with it 2x, 62-66 fps shown.
             $settings.VICTORY_MOVIE_GATE_SCENE = '1'
-            $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } elseif ($FrameGen) { '90' } else { '86' }
-            $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
         }
     } else {
         if ($reportDetails) { $launchReasons += 'Missing NVIDIA files: running without DLSS and frame generation.' }
@@ -1065,10 +1058,6 @@ if ($effectiveFgType -in 'auto', 'fsr', 'fsr4' -and $fgAsked) {
     }
     if ($effectiveFgType -in 'fsr', 'fsr4') { $settings.Remove('VICTORY_FRAMEGEN') }
     if (-not $settings.VICTORY_FRAMEGEN_X) { $settings.VICTORY_FRAMEGEN_X = if ($FrameGen) { [string]$timesWanted } else { '0' } }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
-        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen) { '80' } else { '86' }
-        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
-    }
 }
 if ($isMvfg) {
     $settings.Remove('VICTORY_FRAMEGEN')
@@ -1077,10 +1066,6 @@ if ($isMvfg) {
     $settings.XIAOHU_FRAME_GENERATOR = 'mvfg'
     $settings.XIAOHU_FRAME_GENERATION = if ($FrameGen) { "${timesWanted}x" } else { 'off' }
     $settings.VICTORY_VFG_X = if ($FrameGen) { [string]$timesWanted } else { '0' }
-    if (-not $settings.VICTORY_TEXTURE_ROOM_PERCENT) {
-        $settings.VICTORY_TEXTURE_ROOM_PERCENT = if ($FrameGen -and $timesWanted -gt 2) { '74' } else { '86' }
-        $settings.VICTORY_FRAMEGEN_ROOM_RESERVE = '1'
-    }
 }
 if ($FixedStep -and $fpsWanted -gt 0) {
     $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $fpsWanted)
@@ -1090,13 +1075,9 @@ elseif ($fpsWanted -ge 1000) {
     $settings.VICTORY_FRAME_INTERVAL_MS = '0'; $settings.VICTORY_TITLE_FPS = '59'
     if (-not $env:XIAOHU_FRAME_RATE) { $settings.XIAOHU_FRAME_RATE = 'uncapped' }
 }
-elseif ($fpsWanted -gt 60) {
-    # Explicit high-FPS request (> 60): map to XIAOHU_FRAME_RATE and remove the lower interval wait.
-    if (-not $env:XIAOHU_FRAME_RATE) { $settings.XIAOHU_FRAME_RATE = [string]$fpsWanted }
-    $settings.VICTORY_FRAME_INTERVAL_MS = '0'
-}
 elseif ($fpsWanted -gt 0) {
-    # Explicit <= 60 FPS cap (e.g. 30, 40, 60): map cleanly to XIAOHU_FRAME_RATE without forcing VICTORY_FRAME_INTERVAL_MS=0.
+    # A frame-rate cap (30, 40, 60, 90, 120): XIAOHU_FRAME_RATE alone. VICTORY_FRAME_INTERVAL_MS=0 beside it did nothing
+    # until "Default (Title)" was picked in the F1 menu: then the game ran uncapped.
     if (-not $env:XIAOHU_FRAME_RATE) { $settings.XIAOHU_FRAME_RATE = [string]$fpsWanted }
 }
 if ($NoPictureFixes) { foreach ($k in 'VICTORY_BVH_MISS', 'VICTORY_NAN_SCRUB', 'VICTORY_NAN_SCRUB_ONE', 'VICTORY_NAN_SCRUB_ONE_AS', 'VICTORY_BVH_MISS_SHADE') { $settings.Remove($k) } }
@@ -1106,24 +1087,17 @@ elseif ($PictureFixes) {
     $settings.VICTORY_NAN_SCRUB_ONE = '7684dd778f02c82f,768b3b09838ccf17'
     $settings.VICTORY_NAN_SCRUB_ONE_AS = 'finite'
 }
-if ($LowWaterLight) { $settings.VICTORY_WATER_LIGHT = '0' }
 $cardSmall = $cardMB -gt 0 -and $cardMB -lt $card8BelowMB
 $card8On = -not $NoCard8GB -and ($Card8GB -or $cardSmall)
 $card8How = if ($NoCard8GB) { '(-NoCard8GB)' } elseif ($Card8GB) { '(asked with -Card8GB)' } else { '(-NoCard8GB turns it off)' }
-if ($card8On -and $card8.Count -eq 0) { $card8How += '; no switches in it yet' }
-if ($card8On) { Set-Card8Settings $settings $card8 }
+if ($card8On) { Set-SmallCardSettings $settings }
 $fgOn = Test-Ram16FgOn $settings $noDlss $pcFsr
-# Preserve 512 MB VRAM headroom whenever Frame Generation is ON on 8 GB cards (even outside Mode 16).
-if ($card8On -and $fgOn) {
-    $settings.VICTORY_TEXTURE_KEEP_FREE_MB = '512'
-}
-# 10 GB VRAM tier (10,000..10,500 MB dedicated, e.g. RTX 3080 10 GB with ~8.5-9.3 GB live DXGI budget):
-# strictly leaves 12 GB+ cards (e.g. RTX 4070 12,010 MB) 100% untouched.
+# From $card8BelowMB MB to 10,500 MB of the card's own (an RTX 3080 with 10 GB); 12 GB cards and larger are not touched.
 $card10On = -not $NoCard8GB -and -not $card8On -and $cardMB -ge $card8BelowMB -and $cardMB -le 10500
 if ($card10On) {
-    Set-Card10Settings $settings $fgOn
-    Write-Host "10 GB VRAM profile is on ($cardMB MB VRAM: room=$($settings.VICTORY_TEXTURE_ROOM_PERCENT)%, keep_free=$($settings.VICTORY_TEXTURE_KEEP_FREE_MB) MB, VRAM_TIGHT=1; -NoCard8GB turns it off)."
-    if ($reportDetails) { $launchReasons += "10 GB VRAM profile on ($cardMB MB VRAM)." }
+    Set-SmallCardSettings $settings
+    Write-Host "10 GB card ($cardMB MB): the windows over the title's memory stay in the PC's memory (-NoCard8GB: on the card too). The game keeps under Windows' budget for the card by itself."
+    if ($reportDetails) { $launchReasons += "10 GB card ($cardMB MB): VICTORY_WINDOWS_BAR_MB=0." }
 }
 $card12Env = if ($menu.Contains('XIAOHU_CARD12_PROFILE')) { $menu['XIAOHU_CARD12_PROFILE'] }
     elseif ($menu.Contains('VICTORY_CARD12_PROFILE')) { $menu['VICTORY_CARD12_PROFILE'] }
@@ -1139,16 +1113,11 @@ if ($NoCard12GB) {
     Write-Host "12 GB profile: on ($cardMB MB VRAM, Series X; -NoCard12GB or XIAOHU_CARD12_PROFILE=0 turns it off)."
     $launchReasons += "12 GB profile: on ($cardMB MB VRAM, Series X; -NoCard12GB turns it off)"
 }
-# Disable VICTORY_WINDOWS_UNPOOLED automatically on <8.5 GB VRAM cards (6 GB / 8 GB GPUs) to avoid
-# thousands of MakeResident stalls; 10+/12+ GB cards stay untouched, and victory-settings.txt / -More still win.
-if ($vramUnder8500) {
-    $settings.VICTORY_WINDOWS_UNPOOLED = '0'
-    if ($reportDetails) { $launchReasons += "8 GB VRAM ($cardMB MB): VICTORY_WINDOWS_UNPOOLED=0 (avoids MakeResident thrash)." }
-}
+if ($card6On) { $settings.XIAOHU_CARD6_PROFILE = '1' }
 if ($ram16On) {
     Set-Ram16Settings $settings $ram16Settings $cardMB $card8On $fgOn
-    $ram16Room = if ($settings.VICTORY_TEXTURE_ROOM_PERCENT) { "$($settings.VICTORY_TEXTURE_ROOM_PERCENT)%" } else { 'auto' }
-    Write-Host "The 16 GB RAM profile is on (Series S, adaptive VRAM/BAR balance: room=$ram16Room, bar=$($settings.VICTORY_WINDOWS_BAR_MB) MB, workers=$($settings.VICTORY_PIPELINE_WORKERS))."
+    $barText = if ($settings.VICTORY_WINDOWS_BAR_MB -eq '0') { 'all windows over the title''s memory in the PC''s memory' } else { "up to $($settings.VICTORY_WINDOWS_BAR_MB) MB of the windows over the title's memory on the card" }
+    Write-Host "The 16 GB RAM profile is on (Series S, $barText, $($settings.VICTORY_PIPELINE_WORKERS) shader workers)."
     if ($reportDetails) { $launchReasons += '16 GB RAM profile on (-Ram16 / VICTORY_RAM16_PROFILE=1).' }
 }
 # Asked on a card not under the limit (or not read): said here; under it, the checks below say it.
@@ -1159,14 +1128,14 @@ $checkRead = ''
 $readings = $null
 if ($checks) {
     $gameDir = try { Split-Path -Parent (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath } catch { '' }
-    $cacheNamed = if ($menu['VICTORY_CACHE_DIR']) { $menu['VICTORY_CACHE_DIR'] } elseif ($More.VICTORY_CACHE_DIR) { $More.VICTORY_CACHE_DIR } else { $env:VICTORY_CACHE_DIR }
+    $cacheNamed = Get-NamedLine 'CACHE_DIR' $menu $More
     try {
         $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo)
         if (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue) {
             $gpuDrv = if ($selectedCard) { [string]$selectedCard.DriverVersion } else { '' }
             $readings.DriverAdvice = Get-NvidiaDriverAdvice $readings.WindowsBuild $gpuName $gpuDrv
         }
-        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $effectiveFgType -notin 'fsr', 'fsr4', 'mvfg', 'vfg') $cardMB $card8On $card8How)
+        $checkLines = @(Format-LaunchChecks $readings ($FrameGen -and $effectiveFgType -notin 'fsr', 'fsr4', 'mvfg', 'vfg') $cardMB $card8On $card8How $card6On (Test-NeedsHags $gpuName $effectiveFgType))
         # For the log: what was read (0 or empty: not read).
         $checkRead = 'ram_mb={0} commit_mb={1} card_mb={2} hags={3} battery={4} power_saver={5} cold={6}' -f $readings.RamMB, $readings.CommitMB, $cardMB, $readings.Hags, [int]$readings.OnBattery, [int]$readings.PowerSaver, $(if ($null -eq $readings.Cold) { '' } else { [int]$readings.Cold })
     }
@@ -1177,9 +1146,8 @@ if ($checks) {
 $libDir = $null
 try {
     if ($checks) {
-        if (-not $cacheNamed) { $cacheNamed = if ($menu['VICTORY_CACHE_DIR']) { $menu['VICTORY_CACHE_DIR'] } elseif ($More.VICTORY_CACHE_DIR) { $More.VICTORY_CACHE_DIR } else { $env:VICTORY_CACHE_DIR } }
         $cacheDir = Get-CacheDir $cacheNamed $repo
-        if ($cacheDir) { $libDir = Join-Path $cacheDir 'pipelines' }
+        if ($cacheDir) { $libDir = Get-PipelinesDir $cacheDir $menu $More }
     }
 } catch { }
 Set-WindowsReadDefaults $settings ([Environment]::OSVersion.Version.Build)
@@ -1196,31 +1164,17 @@ if ($ram16AutoOn) {
     Write-Host "Automatic 16 GB RAM savings are on $ram16AutoHow."
     if ($reportDetails) { $launchReasons += "Auto 16 GB RAM savings on $ram16AutoHow." }
 }
-$smallRamWindows = $false
-$smallRamRequest = if ($menu.Contains('VICTORY_SMALL_RAM_WINDOWS')) { $menu['VICTORY_SMALL_RAM_WINDOWS'] }
-    elseif ($menu.Contains('XIAOHU_SMALL_RAM_WINDOWS')) { $menu['XIAOHU_SMALL_RAM_WINDOWS'] }
-    elseif ($env:VICTORY_SMALL_RAM_WINDOWS) { $env:VICTORY_SMALL_RAM_WINDOWS }
-    else { $env:XIAOHU_SMALL_RAM_WINDOWS }
-if ($checks -and -not $NoSmallRamWindows -and $smallRamRequest -eq '1') {
-    $ramGiB = $readings.RamMB / 1024
-    if (-not $ramGiB) {
-        try { $ramGiB = (Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1GB } catch { }
-    }
-    $smallRamWindows = Test-SmallRamWindows $ramGiB
-    if ($smallRamWindows) {
-        $settings.VICTORY_WINDOW_KB = '1024'
-        $settings.VICTORY_WINDOW_TAILS = '1'
-        # Without VICTORY_WINDOWS_UNPOOLED=1, <=4 MiB windows land in 64 MiB shared blocks and
-        # fragment shared GPU RAM upward (shadow.rs:617), except on <8.5 GB VRAM cards where
-        # unpooled small windows trigger MakeResident thrash stalls. Pair with LOOSE_READ + STREAM_BOUND.
-        if (-not $vramUnder8500) { $settings.VICTORY_WINDOWS_UNPOOLED = '1' }
-        $settings.VICTORY_LOOSE_READ = '1'
-        $settings.VICTORY_STREAM_BOUND = '1'
-    }
-}
 $null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
 Join-Settings $settings $menu $More
 Resolve-UpscalerSettings $settings $More ([bool]$pcFsr) $Dlss "$env:XIAOHU_UPSCALER"
+Set-IntelXessDefault $settings ([bool]$hasIntelXess) $dlssAsked "$env:XIAOHU_UPSCALER"
+$xessNote = Get-XessMissingNote $settings "$env:XIAOHU_UPSCALER" @($settings['XIAOHU_XESS_PATH'], $settings['VICTORY_XESS_PATH'],
+    $env:XIAOHU_XESS_PATH, $env:VICTORY_XESS_PATH, $env:XIAOHU_XESS_DIR, $env:VICTORY_XESS_DIR,
+    $repo, (Join-Path $repo 'xess'), (Join-Path $repo 'target\release')) $(if ($pcFsr) { 'AMD FSR' } else { 'DLSS or AMD FSR' })
+if ($xessNote) {
+    Write-Host $xessNote
+    $launchReasons += $xessNote
+}
 Resolve-ReflexSettings $settings $menu $More
 Clear-ShadowedXiaohuSettings $settings $menu $More ([bool]$FixedStep) $fpsWanted
 # Self-heal stale VICTORY_UPSCALER=off / XIAOHU_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR
@@ -1365,19 +1319,11 @@ if (($settings.VICTORY_MFG_UNLOCKER -eq '1' -or $settings.XIAOHU_MFG_UNLOCKER -e
 }
 # AMD breakable-glass alpha prepass fix (Darner `8796899`, GPL-3.0-or-later):
 # leave out pixel shader cad3ecfdcdcf2a7d on AMD cards unless XIAOHU_AMD_GLASS_PREPASS=1 or VICTORY_AMD_GLASS_PREPASS=1 keeps it.
-Merge-AmdGlassLeaveOut $settings ([bool]$amdCard) "$env:XIAOHU_LEAVE_OUT" "$env:XIAOHU_AMD_GLASS_PREPASS" "$env:VICTORY_AMD_GLASS_PREPASS"
-if ($smallRamWindows) {
-    $grid = if ($settings.VICTORY_WINDOW_KB) { $settings.VICTORY_WINDOW_KB } else { 'default' }
-    $tails = if ($settings.VICTORY_WINDOW_TAILS) { $settings.VICTORY_WINDOW_TAILS } else { 'default' }
-    $unpooled = if ($settings.VICTORY_WINDOWS_UNPOOLED) { $settings.VICTORY_WINDOWS_UNPOOLED } else { 'default' }
-    $looseRead = if ($settings.VICTORY_LOOSE_READ) { $settings.VICTORY_LOOSE_READ } else { 'default' }
-    $streamBound = if ($settings.VICTORY_STREAM_BOUND) { $settings.VICTORY_STREAM_BOUND } else { 'default' }
-    $reach = if ($settings.VICTORY_WINDOW_REACH_KB) { $settings.VICTORY_WINDOW_REACH_KB } else { 'default' }
-    $checkLines += "Small-RAM windows selected for $([math]::Round($ramGiB, 2)) GiB RAM. Grid (KiB)=$grid, tails=$tails, unpooled=$unpooled, loose_read=$looseRead, stream_bound=$streamBound, extra mesh reach (KiB)=$reach. -NoSmallRamWindows skips this profile."
-}
+# (The function is in launch-checks.ps1, which also names the card: without that file $amdCard is false.)
+if ($amdCard) { Merge-AmdGlassLeaveOut $settings $true "$env:XIAOHU_LEAVE_OUT" "$env:XIAOHU_AMD_GLASS_PREPASS" "$env:VICTORY_AMD_GLASS_PREPASS" }
 foreach ($line in $checkLines) { Write-Host $line }
 if ($noDlss -and -not $pcFsr) {
-    foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_NATIVE_1440P', 'VICTORY_RENDER_1080P') {
+    foreach ($key in 'VICTORY_DLSS', 'VICTORY_FRAMEGEN', 'VICTORY_FSR_FRAMEGEN', 'VICTORY_NATIVE_1440P') {
         $settings.Remove($key)
     }
     if (-not ($More -and $More.ContainsKey('XIAOHU_FRAMEGEN'))) { $settings.Remove('XIAOHU_FRAMEGEN') }
@@ -1395,7 +1341,6 @@ if ($isMvfg -and $settings.VICTORY_DLSS -ne '1') {
     if (-not $SeriesS) { Write-Host 'MVFG without DLSS uses the Series S profile with FSR upscaling.' }
     $SeriesS = $true
     $settings.Remove('VICTORY_NATIVE_1440P')
-    $settings.Remove('VICTORY_RENDER_1080P')
     if (-not $settings['XIAOHU_UPSCALER'] -and -not $env:XIAOHU_UPSCALER -and -not $hasIntelXess) {
         $settings['XIAOHU_UPSCALER'] = 'fsr'
     }
@@ -1514,19 +1459,20 @@ function Initialize-D3D12Runtime([int]$WindowsBuild, [string]$ExeDir, [string]$R
 if (-not $NoD3D12) {
     Initialize-D3D12Runtime ([Environment]::OSVersion.Version.Build) (Split-Path -Parent $victory) $repo
 }
-# Auto-raise NVIDIA's default 512 MiB driver shader heap to 2048 MiB once before launching (prevents 0x887A0005 crashes).
+# Auto-raise NVIDIA's default 512 MiB driver shader heap once before launching (prevents 0x887A0005 crashes): to 2048 MiB, to
+# 1024 on cards of 6 GB and less (Get-RecommendedNvidiaShaderHeapMB). One that is larger already is left as it is.
 # Skipped on non-NVIDIA GPUs, when already >= 1024 MiB, on -PreloadOnly, on F1 restarts, or if VICTORY_NO_NV_HEAP_AUTO=1.
 if (-not $PreloadOnly -and -not $menuRestart -and $checks `
     -and $settings['VICTORY_NO_NV_HEAP_AUTO'] -ne '1' -and $env:VICTORY_NO_NV_HEAP_AUTO -ne '1' `
     -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
     try {
-        $nvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $victory -GpuName $gpuName
+        $nvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $victory -GpuName $gpuName -CardMB $realMB
         if ($nvHeap -and $nvHeap.NeedsFix) {
             if ($nvHeap.CanAutoFix) {
                 $nvFixScript = Join-Path $PSScriptRoot 'fix-nvidia-shader-heap.ps1'
                 if (Test-Path -LiteralPath $nvFixScript -PathType Leaf) {
-                    Write-Host 'NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes). Requesting one-time UAC approval to raise it to 2048 MiB...'
-                    & $nvFixScript -MB 2048 -Exe $victory -NoPause
+                    Write-Host "NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 crashes). Requesting one-time UAC approval to raise it to $($nvHeap.TargetMB) MiB..."
+                    & $nvFixScript -MB $nvHeap.TargetMB -Exe $victory -NoPause
                     if ($LASTEXITCODE -ne 0) {
                         Write-Host 'Continuing without raising NVIDIA shader heap (you can run Fix-NVIDIA-ShaderHeap.cmd anytime).'
                     }
@@ -1610,20 +1556,7 @@ if ($settings['VICTORY_HDR'] -eq '1' -and -not $settings['XIAOHU_HDR'] -and -not
 if ($settings['VICTORY_TRAINER'] -eq '1' -and -not $settings['XIAOHU_TRAINER'] -and -not $env:XIAOHU_TRAINER) {
     $settings['XIAOHU_TRAINER'] = '1'
 }
-if (-not $ArchivePrepare -and ($ram16On -or $ram16AutoOn -or $logicalThreads -le 12) -and -not $settings['XIAOHU_PRELOAD_THREADS'] -and -not $env:XIAOHU_PRELOAD_THREADS) {
-    $settings['XIAOHU_PRELOAD_THREADS'] = if ($settings['VICTORY_PIPELINE_WORKERS']) { $settings['VICTORY_PIPELINE_WORKERS'] } else { '4' }
-}
-# These worker counts keep processors free for the running game. An offline shader build (preload) has the PC to
-# itself and chooses its own count, unless the player named one (22 Dec 2026: 4 workers built on every 6-core PC).
-$workerNames = 'XIAOHU_PIPELINE_WORKERS', 'VICTORY_PIPELINE_WORKERS', 'XIAOHU_PRELOAD_THREADS', 'VICTORY_PRELOAD_THREADS', 'XIAOHU_PRELOAD_CPU', 'VICTORY_PRELOAD_CPU'
-$launcherMore = $More -and "$($More['XIAOHU_WORKERS_BY_LAUNCHER'])" -eq '1'
-$launcherEnv = "$env:XIAOHU_WORKERS_BY_LAUNCHER" -eq '1'
-$workersNamed = @($workerNames | Where-Object {
-        "$($menu[$_])".Trim() -or
-        ($More -and -not $launcherMore -and "$($More[$_])".Trim()) -or
-        (-not $launcherEnv -and "$([Environment]::GetEnvironmentVariable($_))".Trim())
-    }).Count -gt 0
-$settings['XIAOHU_WORKERS_BY_LAUNCHER'] = if ($workersNamed) { '0' } else { '1' }
+Set-WorkerSettings $settings $menu $More (-not $ArchivePrepare -and ($ram16On -or $ram16AutoOn -or $logicalThreads -le 12))
 if ($ArchivePrepare) {
     # Optional ahead-of-time shader preparation: compile the ~8.6k common + first-use set from shaders.rpf
     # without starting the game; never alter victory-settings.txt or default launches.
@@ -1632,7 +1565,7 @@ if ($ArchivePrepare) {
     $settings['VICTORY_PRELOAD_USED'] = '1'
     $settings['XIAOHU_PRELOAD_USED'] = '1'
 }
-if (($ram16On -or $ram16AutoOn) -and -not $settings['XIAOHU_DSTORAGE_STAGING_MB'] -and -not $env:XIAOHU_DSTORAGE_STAGING_MB) {
+if (($ram16On -or $ram16AutoOn) -and -not $settings['XIAOHU_DSTORAGE_STAGING_MB'] -and -not $settings['VICTORY_DSTORAGE_STAGING_MB'] -and -not $env:XIAOHU_DSTORAGE_STAGING_MB) {
     $settings['XIAOHU_DSTORAGE_STAGING_MB'] = '32'
 }
 if (($ram16On -or $ram16AutoOn) -and -not $settings['VICTORY_COMPILE_MEMORY'] -and -not $env:VICTORY_COMPILE_MEMORY) {
@@ -1686,6 +1619,9 @@ $isHeavyDlssG = $fgOn -and ($settings.VICTORY_FRAMEGEN -eq '1') -and ($effective
 $isFsrFg = $fgOn -and -not $isHeavyDlssG -and ($effectiveFgType -notin 'mvfg', 'vfg')
 if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and $cbParsed -gt 0) {
     $cardBudgetMB = $cbParsed
+} elseif ("$cbExplicit".Trim() -in '0', 'off', 'default') {
+    # The player's word for Windows' own budget: ours on the command line would win over it.
+    $cardBudgetMB = $null
 } elseif ($cardMB -gt 0 -and $cardMB -lt 1024) {
     # Intel/AMD UMA iGPU (e.g. 128 MB dedicated): never pass --card-budget 112 (which makes
     # cardmem::target() == 0); omit --card-budget so DXGI's shared UMA budget applies cleanly.
@@ -1707,9 +1643,19 @@ if ($cbExplicit -and [int]::TryParse("$cbExplicit".Trim(), [ref]$cbParsed) -and 
 } elseif ($ram16On -and $cardMB -ge 1024 -and $cardMB -lt $card8BelowMB) {
     $cardBudgetMB = [int][math]::Floor($cardMB * 7 / 8)
 }
+if ($cardBudgetMB -and -not $cbParsed -and $selectedCard -and $selectedCard.IsIntegrated) {
+    Write-Host "Built-in graphics: the game keeps to $cardBudgetMB MB of the $cardMB MB set aside for them. If textures stay blurry and the PC has memory to spare, put XIAOHU_CARD_BUDGET=off in victory-settings.txt."
+}
 
+# Under the names themselves, so that a line in victory-settings.txt does not win over them inside the game.
+if ($null -ne $fgNamed.Rate -and -not ($More -and $More.ContainsKey('XIAOHU_FRAME_GENERATION'))) {
+    $settings.XIAOHU_FRAME_GENERATION = if ($FrameGen) { "${timesWanted}x" } else { 'off' }
+}
+if ($fgNamed.Kind -and -not ($More -and $More.ContainsKey('XIAOHU_FRAME_GENERATOR'))) {
+    $settings.XIAOHU_FRAME_GENERATOR = if ($isMvfg) { 'mvfg' } elseif ($effectiveFgType -in 'fsr', 'fsr4') { 'fsr' } else { 'dlss' }
+}
 # Switches left over in this window are cleared; path settings and the named card stay.
-$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_SMALL_RAM_WINDOWS', 'VICTORY_WARM_GRAPHICS_CAP', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME', 'VICTORY_FG_NO_8GB_CAP', 'VICTORY_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_HW_RT_FORCE_RTX50', 'VICTORY_CARD_BUDGET', 'VICTORY_SIMULATE_VRAM_MB'
+$paths = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_WARM_GRAPHICS_CAP', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_PIPELINE_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME', 'VICTORY_FG_NO_8GB_CAP', 'VICTORY_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_HW_RT_FORCE_RTX50', 'VICTORY_CARD_BUDGET', 'VICTORY_SIMULATE_VRAM_MB'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($stale in 'XIAOHU_FRAME_GENERATION', 'XIAOHU_FRAME_GENERATOR', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X') {
     Remove-Item "Env:$stale" -ErrorAction SilentlyContinue
@@ -1729,6 +1675,10 @@ if ($menu.Contains('VICTORY_MENU_DLSS') -and "$($menu['VICTORY_MENU_DLSS'])".Tri
 # placement fixed it on that PC. Without frame generation 'fast' stays. XIAOHU_CORES set by the player wins.
 if ($settings.VICTORY_HYBRID_PCORE -eq 'fast' -and $fgOn -and -not $env:XIAOHU_CORES) { $settings.VICTORY_HYBRID_PCORE = '1' }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+$global:XiaohuOwnFrameGen = @{
+    XIAOHU_FRAME_GENERATION = $(if ($null -eq $fgNamed.Rate) { $env:XIAOHU_FRAME_GENERATION })
+    XIAOHU_FRAME_GENERATOR = $(if (-not $fgNamed.Kind) { $env:XIAOHU_FRAME_GENERATOR })
+}
 if ($menuRestart) { $env:VICTORY_MENU_RESTART = $menuRestart }
 $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
 
@@ -1774,7 +1724,7 @@ function Close-RunLog {
 function Save-PreloadedShaderStamp([string]$ExePath, [string]$SettingsPath, [string]$LibFolder) {
     if (-not $LibFolder -or -not (Get-Command Get-ShaderKey -ErrorAction SilentlyContinue)) { return }
     try {
-        $k = Get-ShaderKey -VictoryExe $ExePath -SettingsFile $SettingsPath -Repo $repo -CacheDir (Split-Path -Parent $LibFolder)
+        $k = Get-ShaderKey -VictoryExe $ExePath -SettingsFile $SettingsPath -Repo $repo -CacheDir $cacheDir -EnvReady
         if ($k.Ok -and $k.Hash -match '^[0-9a-f]{64}$') {
             New-Item -ItemType Directory -Force $LibFolder | Out-Null
             $pk = Join-Path $LibFolder 'preloaded-keys.txt'
@@ -1818,6 +1768,10 @@ foreach ($line in $checkLines) { Write-RunLog "# check: $line" }
 if ($log) { Write-Host "Log: $log" }
 Push-Location -LiteralPath $repo
 try {
+    # What lies in the folder of compiled pipelines decides below: the folder in use, not the one looked for first.
+    if ($checks -and ($PreloadOnly -or $preload -or $prebuildHandled) -and (Get-Command Get-PipelinesDirInUse -ErrorAction SilentlyContinue)) {
+        $libDir = Get-PipelinesDirInUse $libDir $prebuildPipelines $victory $menuFile $repo $cacheDir
+    }
     $preloadArgs = @('preload')
     if ($settings.VICTORY_PRELOAD_USED -eq '0') { $preloadArgs += '--all' } else { $preloadArgs += '--used' }
     $sbLogsDir = if ($checks -and (Get-Command Get-XiaohuLogsDir -ErrorAction SilentlyContinue)) { Get-XiaohuLogsDir $localAppData } elseif ($localAppData) { Join-Path $localAppData 'victory\logs' } else { '' }
@@ -1836,7 +1790,7 @@ try {
         } else { $null }
         $preloadCode = 1
         try {
-            & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line }
+            Invoke-WithUtf8Output { & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line } }
             $preloadCode = $LASTEXITCODE
         } finally {
             if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
@@ -1859,7 +1813,7 @@ try {
         } else { $null }
         $preloadCode = 1
         try {
-            & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line }
+            Invoke-WithUtf8Output { & $victory @preloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line } }
             $preloadCode = $LASTEXITCODE
         } finally {
             if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
@@ -1873,7 +1827,8 @@ try {
     }
     elseif (-not $prebuildHandled -and -not $menuRestart -and $checks -and (Get-Command Resolve-PrebuildDecision -ErrorAction SilentlyContinue)) {
         $pbCacheDir = if ($settings['XIAOHU_CACHE_DIR']) { $settings['XIAOHU_CACHE_DIR'] } else { '' }
-        $pbStatus = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -CacheNamed $pbCacheDir -VictoryExe $victory
+        $pbStatus = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -CacheNamed $pbCacheDir -VictoryExe $victory -EnvReady
+        if ($pbStatus.PipelinesDir) { $libDir = $pbStatus.PipelinesDir }
         $pbSaved = Get-SavedPrebuildChoice $repo
         $pbDec = Resolve-PrebuildDecision $pbStatus $pbSaved
         $pbAction = [string]$pbDec.Action
@@ -1941,7 +1896,7 @@ try {
                 } else { $null }
                 $preloadCode = 1
                 try {
-                    & $victory @runPreloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line }
+                    Invoke-WithUtf8Output { & $victory @runPreloadArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog "# preload: $line"; if ($sbLog) { Write-ShaderBuildLogLine -Logger $sbLog -RawLine $line }; $line } }
                     $preloadCode = $LASTEXITCODE
                 } finally {
                     if ($sbLog -and -not $sbLog.Closed) { Complete-ShaderBuildLog -Logger $sbLog -ExitCode $preloadCode -CancelRequested ($preloadCode -eq 130) }
@@ -1963,15 +1918,13 @@ try {
                 Write-RunLog "# $said"; Write-Host $said
             } elseif ($wantAll) {
                 Write-Host 'First start on this install: building all shaders while the game loads at the menu.'
-                $env:VICTORY_TWO_TIER = '0'
-                $env:XIAOHU_TWO_TIER = '0'
+                Set-StartFilled @{ VICTORY_TWO_TIER = '0'; XIAOHU_TWO_TIER = '0' }
             } else {
                 Write-Host 'First start on this install: building common shaders while the game loads at the menu.'
             }
         } elseif ($pbAction -eq 'launch_now') {
             if (-not $pbHasListed) {
-                $env:XIAOHU_COMMON_PIPELINES = 'off'
-                $env:VICTORY_COMMON_PIPELINES = 'off'
+                Set-StartFilled @{ VICTORY_COMMON_PIPELINES = 'off'; XIAOHU_COMMON_PIPELINES = 'off' }
             }
         }
     }
@@ -1979,11 +1932,9 @@ try {
         $pbHasListed = $libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf)
         if (-not $pbHasListed) {
             if ($prebuildMode -eq 'all') {
-                $env:VICTORY_TWO_TIER = '0'
-                $env:XIAOHU_TWO_TIER = '0'
+                Set-StartFilled @{ VICTORY_TWO_TIER = '0'; XIAOHU_TWO_TIER = '0' }
             } elseif ($prebuildMode -eq 'now') {
-                $env:XIAOHU_COMMON_PIPELINES = 'off'
-                $env:VICTORY_COMMON_PIPELINES = 'off'
+                Set-StartFilled @{ VICTORY_COMMON_PIPELINES = 'off'; XIAOHU_COMMON_PIPELINES = 'off' }
             }
         }
     }
@@ -2029,12 +1980,9 @@ try {
         } catch { Write-Warning "Power plan switch skipped: $_" }
     }
     $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
-    & $victory @runArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog $line; $line }
+    Invoke-WithUtf8Output { & $victory @runArgs 2>&1 | ForEach-Object { $line = "$_"; Write-RunLog $line; $line } }
     $code = $LASTEXITCODE
     if ($reportDetails) { Write-RunLog "# xiaohu exit code: $code" }
-    if ($libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $libDir 'blobs') -PathType Container)) {
-        Save-PreloadedShaderStamp $victory $menuFile $libDir
-    }
 }
 finally {
     try {

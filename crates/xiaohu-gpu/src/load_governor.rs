@@ -284,7 +284,7 @@ pub fn frame() {
         said: Said::default(),
     });
     let dt = at.duration_since(std::mem::replace(&mut state.last, at)).as_secs_f32().min(0.1);
-    let target = target_ms(fps, crate::frame::fps_cap());
+    let target = target_ms(fps, crate::frame::asked_fps());
     let look = crate::moment::now().filter(|m| m.playing && !m.jumped && m.card_ms > 0.0).map(|m| Look {
         card_ms: m.card_ms,
         target_ms: target,

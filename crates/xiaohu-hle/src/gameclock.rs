@@ -17,6 +17,8 @@
 //!   Reads only.
 //! - `XIAOHU_REAL_GAME_TIME=1`: use zero as the timer minimum at the read.
 //!   Each update uses its measured interval, including short frames under a cap.
+//!   The update steps one more timer (`+0xa958358`) by itself while the game is
+//!   paused, with a read of the same minimum of its own: that one is zero too.
 //! - `XIAOHU_TIMER_CARRY` and `XIAOHU_SHORT_STEPS`: what else ran at the wrong
 //!   pace, in `crate::movesteps`.
 
@@ -44,6 +46,14 @@ const MINIMUM_READ: usize = 0x222_605A;
 const LOAD_MINIMUM: [u8; 8] = [0xC5, 0xFA, 0x10, 0x25, 0xE2, 0x37, 0x62, 0x04];
 // vxorps xmm4,xmm4,xmm4 followed by four nops. Preserves flags.
 const ZERO_MINIMUM: [u8; 8] = [0xC5, 0xD8, 0x57, 0xE4, 0x90, 0x90, 0x90, 0x90];
+
+/// The same minimum where the update steps the timer at `+0xa958358` while the
+/// game is paused. The least step of 1/3000 s right behind it stays, and the
+/// step is divided by only after that.
+const PAUSED_MINIMUM_READ: usize = 0x222_6854;
+const LOAD_PAUSED_MINIMUM: [u8; 8] = [0xC5, 0xFA, 0x10, 0x0D, 0xE8, 0x2F, 0x62, 0x04];
+// vxorps xmm1,xmm1,xmm1 followed by four nops. Preserves flags.
+const ZERO_PAUSED_MINIMUM: [u8; 8] = [0xC5, 0xF0, 0x57, 0xC9, 0x90, 0x90, 0x90, 0x90];
 
 /// One title instruction verified before anything is read:
 /// `(rva, len, disp_offset, opcode_prefix, expected_target, description)`.
@@ -143,6 +153,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
     if let Err(why) = unsafe { checks(base, size) } {
         tracing::warn!("game clock: XIAOHU_GAME_CLOCK_LOG / XIAOHU_REAL_GAME_TIME left out: {why}");
         return;
+    }
+    if fix {
+        // SAFETY: inside the image `checks` went through (the timer step's sites lie on both sides
+        // of it), the bytes are compared, and the title has not started.
+        let paused =
+            unsafe { xiaohu_loader::callhook::patch_bytes(base + PAUSED_MINIMUM_READ, &LOAD_PAUSED_MINIMUM, &ZERO_PAUSED_MINIMUM) };
+        if let Err(e) = paused {
+            tracing::warn!("game clock: the paused timer keeps its minimum: {e}");
+        }
     }
     let patched = if fix {
         // SAFETY: checks verified the instruction bounds and the title has not started.
@@ -330,6 +349,34 @@ mod tests {
         assert!(LOAD_MINIMUM.starts_with(prefix));
         assert_eq!(target(rva, len, &LOAD_MINIMUM[disp..]), global);
         assert_eq!(global, LEAST_STEP);
+    }
+
+    #[test]
+    fn the_paused_timers_patch_replaces_only_its_minimum_load() {
+        // vmovss xmm1, [least step], as at the timer step but for the register.
+        assert_eq!(LOAD_PAUSED_MINIMUM[..4], [0xC5, 0xFA, 0x10, 0x0D]);
+        assert_eq!(target(PAUSED_MINIMUM_READ, 8, &LOAD_PAUSED_MINIMUM[4..]), LEAST_STEP);
+        // Between two sites `checks` verifies, so inside the image.
+        assert!(USES.iter().any(|u| u.0 < PAUSED_MINIMUM_READ) && USES.iter().any(|u| u.0 > PAUSED_MINIMUM_READ + 8));
+    }
+
+    /// The title's step of the paused timer behind the load (`+0x222685c` to
+    /// `+0x222689c`), in its order of compares and blends.
+    #[test]
+    fn a_paused_step_is_the_measured_one_without_the_minimum() {
+        let most = 1.0f32 / 15.0;
+        let floor = 1.0f32 / 3000.0;
+        let step = |real: f32, least: f32| {
+            let held = if real < least { least } else { most.min(real) };
+            let floored = if held < floor { floor } else { most.min(held) };
+            most.min(floored)
+        };
+        assert_eq!(step(1.0 / 200.0, 1.0 / 59.0), 1.0 / 59.0, "3.4 times too fast at 200 frames a second");
+        for real in [1.0 / 200.0, 1.0 / 120.0, 1.0 / 40.0] {
+            assert_eq!(step(real, 0.0), real);
+        }
+        assert_eq!(step(0.0, 0.0), floor, "never zero: the title divides by it");
+        assert_eq!(step(0.5, 0.0), most);
     }
 
     #[test]

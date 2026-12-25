@@ -14,7 +14,8 @@
 //! - `XIAOHU_PRESET_KEY=<hex>`: the picture part of another preset in place
 //!   of the console's. The output size, the frame rate and the fields that
 //!   size the rendering, memory or queues stay the console's ([`KEPT`]), and
-//!   so does the key in the block. What the title makes of the console itself
+//!   so does the key in the block; and medium sun shadows do not become low
+//!   ones ([`SUN_SHADOWS_AT`]). What the title makes of the console itself
 //!   (memory pools, texture budgets) does not come from the preset and is not
 //!   touched. The layer's settings go over all this at the apply that follows.
 
@@ -58,6 +59,10 @@ static KEPT: [(usize, &str); 9] = [
     (0x598, "+0x598 (beside scaling_mode)"),
     (0x5C4, "transfer_queues_enabled"),
 ];
+/// The sun's shadow quality. The title's maps are 1536, 1280, 2048 and 4096
+/// wide for low (0), medium, high and ultra: low in place of medium (Series S)
+/// is 1.44 times the pixels, in place of high (Series X) it is fewer.
+const SUN_SHADOWS_AT: usize = 0x4A0;
 /// Fields known from the title's code that are no option of ours.
 static READ: [(usize, &str); 3] = [
     (0x494, "ambient_lighting_quality"),
@@ -264,13 +269,18 @@ fn word(bytes: &[u8], at: usize) -> u32 {
 }
 
 /// Puts the picture part of `preset` into `block`, both [`BLOCK_SIZE`] bytes,
-/// but for [`KEPT`]. The number of words changed, and the names of the kept
-/// ones the preset has otherwise.
+/// but for [`KEPT`] and low sun shadows in place of medium ones
+/// ([`SUN_SHADOWS_AT`]). The number of words changed, and the names of the
+/// kept ones the preset has otherwise.
 fn merge(block: &mut [u8], preset: &[u8]) -> (usize, Vec<&'static str>) {
     let mut changed = 0;
     let mut kept: Vec<&'static str> = Vec::new();
     for at in PICTURE.step_by(4) {
         if word(block, at) == word(preset, at) {
+            continue;
+        }
+        if at == SUN_SHADOWS_AT && word(block, at) == 1 && word(preset, at) == 0 {
+            kept.push("directional_shadow_quality");
             continue;
         }
         match KEPT.iter().find(|k| k.0 == at) {
@@ -435,7 +445,8 @@ pub unsafe fn booting(manager: usize, block: usize, own: impl FnOnce() -> u64, l
 #[cfg(test)]
 mod tests {
     use super::{
-        BLOCK_SIZE, Block, Choice, GROUP, KEPT, KEY_AT, PICTURE, TEXT, choose, keys, merge, name, parse_key, rows, word_text,
+        BLOCK_SIZE, Block, Choice, GROUP, KEPT, KEY_AT, PICTURE, SETTINGS, SUN_SHADOWS_AT, TEXT, Target, choose, keys, merge,
+        name, parse_key, rows, word, word_text,
     };
 
     #[test]
@@ -503,6 +514,24 @@ mod tests {
         }
         let same = block.clone();
         assert_eq!(merge(&mut block, &same), (0, Vec::new()));
+    }
+
+    #[test]
+    fn low_sun_shadows_do_not_take_the_place_of_medium_ones() {
+        let row = SETTINGS.iter().find(|s| s.key == "directional_shadow_quality").expect("the sun's row");
+        assert!(matches!(row.target, Target::Field { at: SUN_SHADOWS_AT, .. }));
+        // The console's, the preset's, and what comes out.
+        for (own, other, out) in [(1u8, 0u8, 1u32), (2, 0, 0), (3, 0, 0), (0, 1, 1), (1, 2, 2), (0, 0, 0)] {
+            let mut block = vec![0u8; BLOCK_SIZE];
+            let mut preset = block.clone();
+            block[SUN_SHADOWS_AT] = own;
+            preset[SUN_SHADOWS_AT] = other;
+            let (changed, kept) = merge(&mut block, &preset);
+            assert_eq!(word(&block, SUN_SHADOWS_AT), out, "{other} over {own}");
+            let stays = (own, other) == (1, 0);
+            assert_eq!(kept.contains(&"directional_shadow_quality"), stays, "{other} over {own}");
+            assert_eq!(changed, usize::from(own != other && !stays), "{other} over {own}");
+        }
     }
 
     #[test]

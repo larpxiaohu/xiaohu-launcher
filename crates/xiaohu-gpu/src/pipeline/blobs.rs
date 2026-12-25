@@ -992,6 +992,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/permits.rs", include_str!("permits.rs")),
     ("pipeline/preload_process.rs", include_str!("preload_process.rs")),
+    ("pipeline/prepare_watch.rs", include_str!("prepare_watch.rs")),
     ("pipeline/pso_first.rs", include_str!("pso_first.rs")),
     ("pipeline/refused.rs", include_str!("refused.rs")),
     ("pipeline/samplers.rs", include_str!("samplers.rs")),
@@ -1075,6 +1076,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("pipeline/make.rs", "scheduling; a change to `key_of_described` changes every pending key (a miss, never a stale hit)"),
     ("pipeline/permits.rs", "scheduling"),
     ("pipeline/preload_process.rs", "scheduling"),
+    ("pipeline/prepare_watch.rs", "scheduling"),
     ("pipeline/pso_first.rs", "scheduling"),
     ("pipeline/refused.rs", "scheduling: when one refused for want of memory is made again"),
     ("pipeline/spec.rs", "compute specialization made after the PSO, never recorded in the warm map"),
@@ -1230,6 +1232,10 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_REPLACE_NVIDIA_ONLY_ANY",
     "XIAOHU_REPLACE_AMD_SET",
     "VICTORY_REPLACE_AMD_SET",
+    "XIAOHU_INTEL_RAY_BINS",
+    "VICTORY_INTEL_RAY_BINS",
+    "XIAOHU_DEPTH_ONLY_PIXELS",
+    "VICTORY_DEPTH_ONLY_PIXELS",
     "XIAOHU_ROOT_CONSTANTS_FIRST",
     "VICTORY_ROOT_CONSTANTS_FIRST",
     "XIAOHU_ROOT_DENY_UNUSED",
@@ -1284,6 +1290,9 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     }
     if super::host::GraphicsState::d16_s8_depth_bias_enabled() {
         h.update(b"d16_s8_depth_bias=1");
+    }
+    if crate::depth_pixel::on() {
+        h.update(b"depth_only_pixels=1");
     }
     h.update(&xiaohu_shader::emit::wave_lane_count_min().to_le_bytes());
     let pix = crate::pix::capturing()
@@ -2924,6 +2933,12 @@ pub(super) fn uncached_creations() -> u64 {
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
+
+/// Whether the driver refused a blob in this run: from then on one that is on the disk may
+/// still end in a compile.
+pub(super) fn any_refused() -> bool {
+    !REFUSED.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
 
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);

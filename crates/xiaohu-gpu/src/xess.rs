@@ -709,6 +709,33 @@ pub fn ready() -> bool {
     PREPARED.get().is_some_and(Result::is_ok) && !RUNTIME_REFUSED.load(Relaxed)
 }
 
+/// Why XeSS cannot answer in this run; `None` where it can, and before
+/// [`prepare`] was asked, when nobody knows yet.
+pub(crate) fn why_not() -> Option<String> {
+    why_not_of(PREPARED.get(), RUNTIME_REFUSED.load(Relaxed))
+}
+
+fn why_not_of(prepared: Option<&Result<String, String>>, refused: bool) -> Option<String> {
+    match prepared? {
+        Err(why) => Some(why.clone()),
+        Ok(_) if refused => Some("libxess.dll refused the card during the run".to_owned()),
+        Ok(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod why_not_tests {
+    use super::why_not_of;
+
+    #[test]
+    fn xess_is_called_missing_only_once_it_was_looked_for() {
+        assert_eq!(why_not_of(None, false), None);
+        assert_eq!(why_not_of(Some(&Ok("XeSS 2.0.2".to_owned())), false), None);
+        assert!(why_not_of(Some(&Ok("XeSS 2.0.2".to_owned())), true).is_some());
+        assert_eq!(why_not_of(Some(&Err("no file".to_owned())), false).as_deref(), Some("no file"));
+    }
+}
+
 /// Version string for the F1 menu status line (e.g. `"2.1.0"` or `"3.0.2"`).
 pub fn version() -> Option<String> {
     let running = RUNNING_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone();

@@ -58,6 +58,36 @@ pub fn logical_processors(unknown: usize) -> usize {
     simulated_cpus().map_or(real, |n| real.min(n))
 }
 
+/// [`logical_processors`], or fewer where this process may run on a part of
+/// them only (an affinity mask). For a decision that needs processors to
+/// spare; the thread pools go by [`logical_processors`].
+pub fn usable_processors(unknown: usize) -> usize {
+    within(logical_processors(unknown), affinity())
+}
+
+/// `affinity`: the processors of the process and of the machine. Equal, or
+/// zero (a process in several processor groups), they narrow nothing.
+fn within(count: usize, affinity: Option<(usize, usize)>) -> usize {
+    match affinity {
+        Some((own, all)) if own != 0 && own != all => count.min(own.count_ones() as usize),
+        _ => count,
+    }
+}
+
+#[cfg(windows)]
+fn affinity() -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut own, mut all) = (0usize, 0usize);
+    // SAFETY: the pseudo-handle of this process; both masks outlive the call.
+    let known = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut own, &mut all) } != 0;
+    known.then_some((own, all))
+}
+
+#[cfg(not(windows))]
+fn affinity() -> Option<(usize, usize)> {
+    None
+}
+
 /// Installed memory in bytes, given what Windows said (0: not known).
 pub fn total_ram(real: u64) -> u64 {
     lowered(real, simulated_ram())
@@ -85,6 +115,18 @@ mod tests {
             assert_eq!(number(CPUS, Some(bad), 2, 256), None, "{bad:?}");
         }
         assert_eq!(number(RAM_MB, Some("16259"), 4096, 1 << 20), Some(16_259));
+    }
+
+    #[test]
+    fn a_process_held_to_some_processors_has_only_those() {
+        assert_eq!(within(16, Some((0xFFF, 0xFFFF))), 12);
+        assert_eq!(within(16, Some((0xFFFF, 0xFFFF))), 16);
+        assert_eq!(within(12, Some((0xFFFF, 0xFFFF))), 12, "a simulated figure stands");
+        assert_eq!(within(6, Some((0xFFF, 0xFFFF))), 6);
+        assert_eq!(within(96, Some((usize::MAX, usize::MAX))), 96, "more than one group");
+        assert_eq!(within(96, Some((0, 0))), 96);
+        assert_eq!(within(16, None), 16);
+        assert!(usable_processors(1) >= 1);
     }
 
     #[test]

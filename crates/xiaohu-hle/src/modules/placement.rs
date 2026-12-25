@@ -16,7 +16,9 @@
 //!   - `fast` (default): binds the title's threads and the layer's frame
 //!     threads to the host's better cores ([`better`]), leaving pipeline
 //!     compiles, writers, storage, XMA, and host libraries on all of the
-//!     process's processors, and drops restrictive console masks.
+//!     process's processors, and drops restrictive console masks. With
+//!     `XIAOHU_HYBRID_JOB_ROOM=1` and few fast cores the title's job and
+//!     background threads may use the slow ones too (`job_room`).
 //!   - `hybrid`: Intel hybrid P-core / compute-tile E-core soft CpuSet
 //!     placement (same as `VICTORY_HYBRID_PCORE=1` on hybrid CPUs).
 //!   - `title`: translates each console processor `0..13` 1:1 to a distinct
@@ -208,7 +210,7 @@ pub enum HybridPoolsPolicy {
 /// Functional role of a title thread pool for hybrid P-core / E-core placement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TitlePoolRole {
-    /// Single-core pinned thread (`mask.count_ones() <= 1`, e.g. `1<<0`, `1<<1`, `1<<13`).
+    /// Single-core pinned thread (`mask.count_ones() <= 1`; the title is seen to ask `1<<13` alone).
     SingleCorePin,
     /// Frame-critical multi-core pool: command-list recording workers (`0x1F00`),
     /// main job/worker pool (`0x00FF`), elevated/normal audio & render pools (`0x3F00`).
@@ -956,6 +958,33 @@ pub(super) fn place_background_worker() {
     }
 }
 
+/// [`place_background_worker`] for the decoder of the title's sound effects.
+/// It has little to do, but a voice waits for it: with `XIAOHU_XMA_CORES=1`
+/// (`VICTORY_XMA_CORES`, off by default) Windows keeps it off the low-power
+/// cores of a processor that has some. Only a wish (CPU sets), no binding.
+pub(super) fn place_sound_worker() {
+    let asked = xiaohu_core::switch::asked_either("XIAOHU_XMA_CORES", "VICTORY_XMA_CORES");
+    if asked == Some(true) {
+        let placed = sound_worker_sets(topology(), mode())
+            .filter(|sets| apply_selected_cpu_sets(current_thread(), sets));
+        tracing::info!(
+            processors = placed.map_or(0, <[u32]>::len),
+            "thread placement: XMA decoder kept off the low-power cores (XIAOHU_XMA_CORES; 0: not needed or refused)"
+        );
+        if placed.is_some() {
+            return;
+        }
+    }
+    place_background_worker();
+}
+
+/// The processors [`place_sound_worker`] asks for: all but the low-power
+/// ones, where there are such; none where the user wants nothing placed.
+fn sound_worker_sets(topo: &CpuTopology, mode: Mode) -> Option<&[u32]> {
+    (mode != Mode::Free && !topo.lpe_core_sets.is_empty() && !topo.compute_tile_sets.is_empty())
+        .then_some(topo.compute_tile_sets.as_slice())
+}
+
 fn worker_pool_policy(raw: Option<&str>, hybrid_workers: bool) -> HybridPoolsPolicy {
     if raw.is_none() && hybrid_workers {
         HybridPoolsPolicy::Soft
@@ -1012,6 +1041,38 @@ fn hybrid_frame_thread_sets<'a>(topo: &'a CpuTopology, policy: HybridPoolsPolicy
     }
 }
 
+/// `XIAOHU_HYBRID_FRAME_ROOM` (alias `VICTORY_HYBRID_FRAME_ROOM`, default off
+/// until a player with such a processor has tried it): under
+/// [`HybridPoolsPolicy::Legacy`] the layer's frame threads prefer every P-core
+/// processor. Without it they prefer the first halves, to which the title's
+/// job pool (`0x00FF`) is bound, while the second halves have little to do.
+fn frame_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_HYBRID_FRAME_ROOM", "VICTORY_HYBRID_FRAME_ROOM"))
+}
+
+/// `XIAOHU_TEX_WORKER_ROOM` (alias `VICTORY_TEX_WORKER_ROOM`, default off until
+/// a player with such a processor has tried it): the texture workers may run on
+/// every core but the low-power ones. Without it they stand where the layer's
+/// frame threads do, for the submission can wait for one; but they run below
+/// normal priority, so while the fast cores (or the bound die) are full they
+/// wait there although other cores may be idle.
+fn texture_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_TEX_WORKER_ROOM", "VICTORY_TEX_WORKER_ROOM"))
+}
+
+/// The processors a texture worker asks for with [`texture_room`]: fast and
+/// slow cores alike, never low-power ones. `None`: any.
+fn texture_room_sets(topo: &CpuTopology) -> Option<&[u32]> {
+    (topo.is_hybrid && !topo.compute_tile_sets.is_empty()).then_some(topo.compute_tile_sets.as_slice())
+}
+
+/// [`hybrid_frame_thread_sets`], or every P-core processor with `room`.
+fn frame_sets_with_room<'a>(topo: &'a CpuTopology, policy: HybridPoolsPolicy, room: bool) -> &'a [u32] {
+    if room { topo.p_core_sets.as_slice() } else { hybrid_frame_thread_sets(topo, policy) }
+}
+
 /// Pure selector for the soft CPU sets applied to newly created title threads in
 /// [`CreateThread`] under [`Mode::Hybrid`]:
 /// - [`HybridPoolsPolicy::Legacy`] / [`HybridPoolsPolicy::Wide`]: `compute_tile_sets`
@@ -1063,7 +1124,7 @@ pub fn prefer_submit_p_cores() -> bool {
     if !topo.is_hybrid {
         return false;
     }
-    let target = hybrid_frame_thread_sets(topo, hybrid_pools_policy());
+    let target = frame_sets_with_room(topo, hybrid_pools_policy(), frame_room());
     apply_selected_cpu_sets(current_thread(), target)
 }
 
@@ -1817,8 +1878,10 @@ fn spawn_driver_bg_watcher(wanted: DriverBg) {
 /// Pure Xbox title `SetThreadGroupAffinity` mask remapper for hybrid CPUs.
 ///
 /// The Xbox Series X title pins threads to console processors `0..13` (`0x3FFF`):
-/// - Single-core pins (`mask.count_ones() == 1`, e.g. main `1<<0`, render
-///   `1<<1`, time-critical audio `1<<13`): mapped 1-to-1 through
+/// - Single-core pins (`mask.count_ones() == 1`): the title is seen to ask one
+///   alone, `1<<13` for time-critical audio. Its main and render threads are
+///   not pinned: they may be in a pool or have no mask ([`say_frame_role`]
+///   says it). Mapped 1-to-1 through
 ///   `[p_core_primary_lps, p_core_smt_lps, e_core_lps, lpe_core_lps]` so
 ///   single-core pins stay dedicated to one core and low indices land on
 ///   distinct physical P-cores.
@@ -1895,10 +1958,10 @@ enum PoolRoom {
     /// Default: nothing, the remap stands.
     Off,
     /// The P-cores' second halves beside the E-cores. The first halves stay
-    /// free of the pool: the title's main and render threads are bound to two
-    /// of them and the layer's frame threads (the frame generation pacer too)
-    /// prefer them, and a thread that has to wait for a processor shows a
-    /// generated picture late.
+    /// free of the pool: the layer's frame threads (the frame generation pacer
+    /// too) prefer them, and a thread that has to wait for a processor shows a
+    /// generated picture late. (The title's main and render threads are not
+    /// bound to two of them, as was thought when this was made.)
     Halves,
     /// Every P-core and compute-tile E-core processor.
     All,
@@ -1954,9 +2017,40 @@ fn pool_room() -> PoolRoom {
 
 /// What the title asks for a thread it wants on no processor in particular:
 /// `!(-1 << n)` on 32 bits, `n` the processors Windows counts. The shift
-/// takes `n` modulo 32, so a host with 32 gives 0.
+/// takes `n` modulo 32, so a host with 32 or 64 gives 0 (Windows 11 takes it
+/// and gives the thread every processor back, which is what the title means;
+/// it asks 0 itself for one thread, whatever the count) and one with 36
+/// gives `0xF` ([`wrapped_any_mask`]).
 fn title_mask_of_all(processors: usize) -> usize {
     !(u32::MAX << (processors as u32 & 31)) as usize
+}
+
+/// Every one of the host's `processors`, if `mask` is what the title's mask of
+/// "any processor" ([`title_mask_of_all`]) wrapped to: from 32 processors on.
+/// A wrapped mask that reads like one the title also asks for by itself (the
+/// job pool's `0x00FF` where the host has 40, the movie threads' `0x3FFF`, a
+/// single processor) stays what it says. `None` past 64: Windows counts one
+/// group to the title there, and which one is not known here.
+fn wrapped_any_mask(processors: usize, mask: usize) -> Option<usize> {
+    if !(32..=64).contains(&processors) || mask != title_mask_of_all(processors) {
+        return None;
+    }
+    if mask.count_ones() == 1 || mask == CONSOLE_MASK_JOB_WORKERS || mask == CONSOLE_MASK_ALL {
+        return None;
+    }
+    Some((u64::MAX >> (64 - processors)) as usize)
+}
+
+/// [`wrapped_any_mask`] on this host, by `XIAOHU_ANY_PROCESSOR_WRAP` (default
+/// on; `0`: the title's mask is taken as it comes).
+fn mended_any_mask(mask: usize) -> Option<usize> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let name = "XIAOHU_ANY_PROCESSOR_WRAP";
+        xiaohu_core::switch::default_on_value(name, std::env::var_os(name).as_deref())
+    });
+    // (The first group's processors: a mask names no others.)
+    if on { wrapped_any_mask(ccd_topology().logical_count, mask) } else { None }
 }
 
 /// Every P-core and compute-tile E-core processor, if `mask` is the title's
@@ -1987,6 +2081,28 @@ fn any_processor_heard() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_HYBRID_ANY_PROCESSOR"))
 }
 
+/// The host mask of a thread the title pins to one console processor, where
+/// [`remap_title_affinity_mask_for`] put that processor (`mapped`) on an E-core
+/// or an LP-E core: every compute-tile E-core. The one such pin the logs show
+/// is 13, a sound thread: time critical, 35 to 42 % of a fast core's time
+/// (measured), and on the console on a core like all others. Bound to one slow
+/// core it goes before whichever recording thread is there, and has nowhere to
+/// go when that core is not enough. On a P-core, on uniform processors, and
+/// where the host has no such processor (Windows refuses the mask and the
+/// thread keeps all) `mapped` stays.
+fn widen_slow_pin(topo: &CpuTopology, asked: usize, mapped: usize) -> usize {
+    let slow = lp_mask(&topo.e_core_lps);
+    let on_a_slow_one = mapped & (slow | lp_mask(&topo.lpe_core_lps)) != 0;
+    if topo.is_hybrid && asked.count_ones() == 1 && on_a_slow_one && slow != 0 { slow } else { mapped }
+}
+
+/// `XIAOHU_HYBRID_PIN_ROOM` (alias `VICTORY_HYBRID_PIN_ROOM`, default off):
+/// [`widen_slow_pin`].
+fn pin_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_HYBRID_PIN_ROOM", "VICTORY_HYBRID_PIN_ROOM"))
+}
+
 /// The mask of [`HybridPoolsPolicy::Legacy`] for a title thread.
 fn legacy_title_mask(topo: &CpuTopology, mask: usize) -> usize {
     if let Some(all) = any_processor_mask(topo, mask)
@@ -1994,7 +2110,11 @@ fn legacy_title_mask(topo: &CpuTopology, mask: usize) -> usize {
     {
         return all;
     }
-    widen_short_pool(topo, mask, remap_title_affinity_mask_for(topo, mask), pool_room())
+    let mapped = remap_title_affinity_mask_for(topo, mask);
+    if mask.count_ones() == 1 {
+        return if pin_room() { widen_slow_pin(topo, mask, mapped) } else { mapped };
+    }
+    widen_short_pool(topo, mask, mapped, pool_room())
 }
 
 /// Runtime Xbox title affinity mask remapper.
@@ -2017,6 +2137,9 @@ const CONSOLE_MASK_RECORDING_WORKERS: usize = 0x1F00;
 /// Known Xbox console mask of the title's high-priority job/worker pool
 /// (console processors 0..7).
 const CONSOLE_MASK_JOB_WORKERS: usize = 0x00FF;
+/// Every processor the console gives a title: what it asks for its movie
+/// decoding threads.
+const CONSOLE_MASK_ALL: usize = (1 << CONSOLE_PROCESSORS) - 1;
 
 fn is_frame_critical_pool_name(lower: &str) -> bool {
     lower.contains("subrender")
@@ -2961,9 +3084,70 @@ impl HintState {
     }
 }
 
+/// The group-0 processors of the CPU sets `ids`.
+fn processors_of_sets(entries: &[CpuSetEntry], ids: &[u32]) -> u64 {
+    entries
+        .iter()
+        .filter(|e| e.group == 0 && e.logical_processor < 64 && ids.contains(&e.id))
+        .fold(0, |mask, e| mask | (1u64 << e.logical_processor))
+}
+
+/// The processors the calling thread was wished onto (its selected CPU sets);
+/// 0: no wish.
+fn wished_processors() -> u64 {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadSelectedCpuSets};
+    let mut ids = [0u32; 256];
+    let mut count = 0u32;
+    // SAFETY: the calling thread's pseudo-handle, and a buffer of that size.
+    let ok = unsafe {
+        GetThreadSelectedCpuSets(
+            GetCurrentThread(),
+            ids.as_mut_ptr(),
+            ids.len() as u32,
+            &mut count,
+        )
+    };
+    if ok == 0 || count == 0 {
+        return 0;
+    }
+    processors_of_sets(&query_system_cpu_sets(), &ids[..(count as usize).min(ids.len())])
+}
+
+/// Says once for each role on which processors the title's thread may run, as
+/// it does its first frame.
+fn say_frame_role(role: CriticalFrameRole) {
+    static SAID: [std::sync::atomic::AtomicBool; 2] =
+        [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+    let said = &SAID[role as usize];
+    if said.load(Relaxed) || said.swap(true, Relaxed) {
+        return;
+    }
+    // SAFETY: the calling thread's pseudo-handle.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+    let bound = thread_affinity(thread).unwrap_or(0) as u64;
+    let topo = topology();
+    let slow = topo
+        .e_core_lps
+        .iter()
+        .chain(&topo.lpe_core_lps)
+        .filter(|lp| **lp < 64)
+        .fold(0u64, |mask, lp| mask | (1u64 << *lp));
+    tracing::info!(
+        thread = match role {
+            CriticalFrameRole::Render => "render",
+            CriticalFrameRole::Simulation => "update",
+        },
+        bound = listed(bound),
+        wished = listed(wished_processors()),
+        slow = listed(bound & slow),
+        "thread placement: the processors one of the title's two frame threads may run on (bound), the ones Windows was asked to prefer (wished; empty: none), and which of the bound ones are slow cores"
+    );
+}
+
 /// Hint once successfully on each participating OS thread. A thread serving both roles
 /// keeps its first hint. Windows retains the final dispatch decision.
 pub fn hint_critical_frame_role(role: CriticalFrameRole) {
+    say_frame_role(role);
     let Some(ideals) = CRITICAL_IDEALS.get() else { return };
     thread_local! {
         static HINT: std::cell::Cell<HintState> = const { std::cell::Cell::new(HintState::First) };
@@ -3045,7 +3229,7 @@ fn log_topology_plan(m: Mode, topo: &CpuTopology, ccd: &CcdTopology, pools: Hybr
         frame_and_recording_first_choice_mask = ?frame_cache,
         title_create_soft_sets = ?hybrid.then(|| hybrid_create_thread_sets(topo, pools)),
         title_entry_soft_sets = ?hybrid.then_some(&topo.p_core_sets),
-        frame_fallback_soft_sets = ?hybrid.then(|| hybrid_frame_thread_sets(topo, pools)),
+        frame_fallback_soft_sets = ?hybrid.then(|| frame_sets_with_room(topo, pools, frame_room())),
         background_and_compile_watcher_soft_sets = ?background_offload_sets(),
         thread_mask_action, group_mask_action, hybrid_pool_policy = ?pools,
         title_console_core_masks = ?(m == Mode::Title).then(host_cores),
@@ -3068,6 +3252,69 @@ fn tight_fast_cores(m: Mode, topo: &CpuTopology) -> Option<(usize, usize)> {
     let fast = topo.p_core_lps.len();
     (m == Mode::Fast && topo.is_hybrid && fast > 0 && fast < BUSY_PROCESSORS)
         .then(|| (fast, fast + topo.e_core_lps.len()))
+}
+
+/// The processors the title's job and background threads may use in
+/// [`Mode::Fast`] where [`tight_fast_cores`] finds the fast cores short: those
+/// and the compute-tile E-cores, never LP-E.
+fn job_room_for(m: Mode, topo: &CpuTopology) -> Option<usize> {
+    let (fast, all) = tight_fast_cores(m, topo)?;
+    (all > fast).then(|| lp_mask(&topo.p_core_lps) | lp_mask(&topo.e_core_lps))
+}
+
+/// [`job_room_for`] on this host, inside the process's processors, with
+/// `XIAOHU_HYBRID_JOB_ROOM` (alias `VICTORY_HYBRID_JOB_ROOM`, default off until
+/// a player with such a processor has tried it); `None` where nothing is bound
+/// or nothing would be won.
+fn job_room() -> Option<usize> {
+    static ROOM: OnceLock<Option<usize>> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let bound = bound_to()?;
+        if !xiaohu_core::switch::on_either("XIAOHU_HYBRID_JOB_ROOM", "VICTORY_HYBRID_JOB_ROOM") {
+            return None;
+        }
+        let room = (job_room_for(mode(), topology())? & process_affinity_mask()?) | bound;
+        (room != bound).then_some(room)
+    })
+}
+
+/// Whether a title thread that asks for the console processors `mask` at
+/// Windows' `priority` may leave the fast cores: the job pool, and what runs
+/// below normal (streaming, films, navigation). All others keep to them, with
+/// fewer threads beside them: the recording threads, one of which carries most
+/// of a frame; render and any other that asks for no processor in particular;
+/// and the time-critical ones, which are the update thread, the title's submit
+/// thread and its sound. On a slow core a time-critical thread would only find
+/// an idle processor sooner and then take twice as long.
+///
+/// With eight `processors` the job pool's mask reads the same as "any", which
+/// render asks too, so there only the threads below normal may leave.
+fn may_leave_fast_cores(mask: usize, priority: Option<i32>, processors: usize) -> bool {
+    const TIME_CRITICAL: i32 = 15;
+    let job_pool = mask == CONSOLE_MASK_JOB_WORKERS && title_mask_of_all(processors) != mask;
+    priority.is_some_and(|p| p < 0 || (job_pool && p < TIME_CRITICAL))
+}
+
+/// Gives `thread`, bound to the fast cores when it was made, the processors of
+/// [`job_room`] if it [`may_leave_fast_cores`]. The title sets a new thread's
+/// priority before it asks for its processors `mask`, and both before it runs.
+fn give_job_room(thread: *mut c_void, mask: usize) {
+    let Some(room) = job_room() else { return };
+    let priority = get_thread_priority_fn().map(|f| f(thread)).filter(|&p| p != i32::MAX);
+    if !may_leave_fast_cores(mask, priority, topology().logical_count) {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let accepted = set(thread, room) != 0;
+    static SAID: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(mask) {
+        tracing::info!(
+            console = listed(mask as u64),
+            host = listed(room as u64),
+            accepted,
+            "thread placement: a job or background thread of the title may use the slow cores too"
+        );
+    }
 }
 
 /// Reads the mode and, in [`Mode::Fast`] or [`Mode::Hybrid`], configures
@@ -3114,13 +3361,22 @@ pub fn start() {
             "Xiaohu thread placement initialized"
         );
         if let Some((fast, all)) = tight_fast_cores(m, topo) {
-            tracing::info!(
-                fast,
-                all,
-                busy = BUSY_PROCESSORS,
-                "thread placement: the game's threads are held to the fast cores, which have fewer processors than \
-                 the game can keep busy; to try the slow cores too: XIAOHU_HYBRID_POOLS=wide"
-            );
+            if job_room().is_some() {
+                tracing::info!(
+                    fast,
+                    all,
+                    "thread placement: few fast cores, so the title's job and background threads may use the slow \
+                     ones too; its other threads stay on the fast ones (XIAOHU_HYBRID_JOB_ROOM)"
+                );
+            } else {
+                tracing::info!(
+                    fast,
+                    all,
+                    busy = BUSY_PROCESSORS,
+                    "thread placement: the game's threads are held to the fast cores, which have fewer processors \
+                     than the game can keep busy; to try the slow cores for its job threads: XIAOHU_HYBRID_JOB_ROOM=1"
+                );
+            }
         }
         if xiaohu_gpu::diag_topology() {
             log_topology_plan(m, topo, ccd, pools_policy);
@@ -3138,11 +3394,14 @@ pub fn start() {
             p_lps = ?topo.p_core_lps,
             e_lps = ?topo.e_core_lps,
             lpe_lps = ?topo.lpe_core_lps,
+            frame_room = frame_room(),
             title_affinity = ?title_affinity_mode(),
             hybrid_pools = ?pools_policy,
             pool_room = ?pool_room(),
+            pin_room = pin_room(),
             "thread placement: Intel hybrid P-core/E-core soft CpuSet placement active (LP-E excluded)"
         );
+        place_texture_threads();
         if hybrid_workers_requested() {
             xiaohu_gpu::list::on_translation_thread(frame_thread);
         }
@@ -3152,6 +3411,7 @@ pub fn start() {
         return;
     }
     if bound_to().is_some() || frame_cache_mask().is_some() {
+        place_texture_threads();
         xiaohu_gpu::on_frame_thread(frame_thread);
         #[cfg(feature = "diagnostics")]
         xiaohu_gpu::on_report(report);
@@ -3403,7 +3663,7 @@ fn frame_thread() {
     if mode() == Mode::Hybrid {
         let topo = topology();
         if topo.is_hybrid {
-            let target = hybrid_frame_thread_sets(topo, hybrid_pools_policy());
+            let target = frame_sets_with_room(topo, hybrid_pools_policy(), frame_room());
             if apply_selected_cpu_sets(current_thread(), target) {
                 BOUND_THREADS[Side::Layer as usize].fetch_add(1, Relaxed);
             }
@@ -3411,6 +3671,23 @@ fn frame_thread() {
         return;
     }
     bind(current_thread(), Side::Layer);
+}
+
+/// With [`texture_room`], and only where [`frame_thread`] would place them.
+fn place_texture_threads() {
+    if texture_room() {
+        tracing::info!("thread placement: texture workers may use every core but low-power ones (XIAOHU_TEX_WORKER_ROOM)");
+        xiaohu_gpu::on_texture_thread(texture_thread);
+    }
+}
+
+/// [`frame_thread`] for a texture worker with [`texture_room`]: bound nowhere.
+fn texture_thread() {
+    register_protected_tid(current_thread_id());
+    crate::runtime::disable_current_thread_ecoqos();
+    if let Some(sets) = texture_room_sets(topology()) {
+        let _ = apply_selected_cpu_sets(current_thread(), sets);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -3947,6 +4224,9 @@ pub extern "system" fn SetThreadGroupAffinity(
                             said(raw as u64, Some(asked.mask as u64), done != 0);
                             return done;
                         }
+                        // (Not for `legacy`: 0 leaves the thread every core there, which
+                        // is right, and the whole mask would go through the console remap.)
+                        let raw = mended_any_mask(raw).unwrap_or(raw);
                         let role = if raw.count_ones() <= 1 {
                             TitlePoolRole::SingleCorePin
                         } else {
@@ -3995,6 +4275,16 @@ pub extern "system" fn SetThreadGroupAffinity(
             };
         }
     }
+    // The title's "any processor" on a host with more than 32: `title` would
+    // read it as the first few processors. (0 is passed on as it is.)
+    if mode() == Mode::Title && asked.group == 0 && asked.mask != 0
+        && let Some(all) = mended_any_mask(asked.mask)
+    {
+        let host = GroupAffinity { mask: clamp_to_process(all), ..asked };
+        let done = set(thread, &host, previous);
+        said(asked.mask as u64, Some(host.mask as u64), done != 0);
+        return done;
+    }
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
@@ -4008,12 +4298,17 @@ pub extern "system" fn SetThreadGroupAffinity(
         }
         Placed::Dropped => {
             said(asked.mask as u64, None, true);
-            if previous.is_null() {
-                return 1;
+            let done = if previous.is_null() {
+                1
+            } else {
+                // What the thread has, as the call would have told it.
+                let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+                get(thread, previous)
+            };
+            if asked.group == 0 {
+                give_job_room(thread, asked.mask);
             }
-            // What the thread has, as the call would have told it.
-            let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
-            get(thread, previous)
+            done
         }
     }
 }
@@ -4038,6 +4333,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_sets_are_said_as_processors_of_the_first_group() {
+        let set = |id, group, logical_processor| CpuSetEntry {
+            id,
+            group,
+            logical_processor,
+            core_index: 0,
+            last_level_cache: 0,
+            efficiency_class: 0,
+        };
+        let entries = [set(256, 0, 0), set(257, 0, 1), set(258, 0, 5), set(320, 1, 2)];
+        assert_eq!(processors_of_sets(&entries, &[256, 258, 320, 999]), 0b10_0001);
+        assert_eq!(processors_of_sets(&entries, &[]), 0);
+    }
 
     #[test]
     fn critical_ideals_retry_until_accepted() {
@@ -4293,6 +4603,21 @@ mod tests {
         assert_eq!(parse_title_affinity_mode(None), TitleAffinityMode::Remap);
         assert_eq!(parse_title_affinity_mode(Some("free")), TitleAffinityMode::Free);
         assert_eq!(parse_title_affinity_mode(Some("KEEP")), TitleAffinityMode::Keep);
+    }
+
+    #[test]
+    fn the_sound_decoder_is_only_kept_off_low_power_cores() {
+        let topo = classify_topology(&synthetic_ultra_9_185h_3tier());
+        for mode in [Mode::Fast, Mode::Hybrid, Mode::Title] {
+            let sets = sound_worker_sets(&topo, mode).expect("this processor has low-power cores");
+            assert_eq!(sets.len(), 20);
+            assert!(topo.lpe_core_sets.iter().all(|set| !sets.contains(set)));
+        }
+        assert_eq!(sound_worker_sets(&topo, Mode::Free), None);
+        for (p, e) in [(8, 0), (8, 16)] {
+            let topo = classify_topology(&made_up(p, false, e, 0));
+            assert_eq!(sound_worker_sets(&topo, Mode::Fast), None, "{p}+{e}");
+        }
     }
 
     #[test]
@@ -4748,6 +5073,36 @@ mod tests {
     }
 
     #[test]
+    fn the_pin_on_a_slow_core_gets_all_of_them_and_the_others_stay() {
+        let of = |p, two, e, lpe| classify_topology(&made_up(p, two, e, lpe));
+        let widened = |topo: &CpuTopology, mask| {
+            widen_slow_pin(topo, mask, remap_title_affinity_mask_for(topo, mask))
+        };
+        // 6+4, 6+8, 8+12 and 8+16 without halves, 4+8+2 with halves; in the last
+        // but one row the pin was on a low-power core.
+        for (topo, slow) in [
+            (of(6, true, 4, 0), 0xF000_usize),
+            (of(6, true, 8, 0), 0xF_F000),
+            (of(8, false, 12, 0), 0xF_FF00),
+            (of(8, false, 16, 0), 0xFF_FF00),
+            (of(2, true, 8, 2), 0xFF0),
+            (of(4, true, 8, 2), 0xFF00),
+        ] {
+            assert_eq!(remap_title_affinity_mask_for(&topo, 1 << 13).count_ones(), 1);
+            assert_eq!(widened(&topo, 1 << 13), slow);
+            for mask in [1, 1 << 1] {
+                assert_eq!(widened(&topo, mask), remap_title_affinity_mask_for(&topo, mask), "{mask:#x}");
+            }
+        }
+        // A P-core's second half (8+8), a processor the host has not (4+4 has
+        // twelve), one kind of core.
+        for topo in [of(8, true, 8, 0), of(4, true, 4, 0), of(8, true, 0, 0)] {
+            assert_eq!(widened(&topo, 1 << 13), remap_title_affinity_mask_for(&topo, 1 << 13));
+        }
+        assert_eq!(widened(&of(4, true, 4, 0), 1 << 13), 1 << 13);
+    }
+
+    #[test]
     fn second_halves_go_only_to_pools_on_too_few_slow_cores() {
         let halves = |topo: &CpuTopology, mask| {
             widen_short_pool(topo, mask, remap_title_affinity_mask_for(topo, mask), PoolRoom::Halves)
@@ -4844,6 +5199,67 @@ mod tests {
         assert_eq!(any_processor_mask(&classify_topology(&made_up(8, true, 0, 0)), 0xFFFF), None);
     }
 
+    /// "Any processor" by the host's count: what the title asks, what it is
+    /// mended to, and, from 32 processors on, what `title` placement made of
+    /// it before (sixteen or more cores with two halves each).
+    #[test]
+    fn the_titles_any_processor_that_wrapped_is_every_processor_again() {
+        let cores: Result<[u64; CONSOLE_PROCESSORS], NoCores> = Ok(std::array::from_fn(|k| 3 << (2 * k)));
+        for (host, asked, mended, title_before) in [
+            (12, 0xFFF_usize, None, None),
+            (16, 0xFFFF, None, None),
+            (20, 0xF_FFFF, None, None),
+            (24, 0xFF_FFFF, None, None),
+            (28, 0xFFF_FFFF, None, None),
+            (32, 0, Some(0xFFFF_FFFF_usize), Some(Placed::AsItIs)),
+            (36, 0xF, Some(0xF_FFFF_FFFF), Some(Placed::Host(0xFF))),
+            (40, 0xFF, None, Some(Placed::Host(0xFFFF))),
+            (48, 0xFFFF, Some(0xFFFF_FFFF_FFFF), Some(Placed::AsItIs)),
+            (56, 0xFF_FFFF, Some(0xFF_FFFF_FFFF_FFFF), Some(Placed::AsItIs)),
+            (64, 0, Some(usize::MAX), Some(Placed::AsItIs)),
+        ] {
+            assert_eq!(title_mask_of_all(host), asked, "{host}");
+            assert_eq!(wrapped_any_mask(host, asked), mended, "{host}");
+            if let Some(before) = title_before {
+                assert_eq!(unpack_console_mask(&cores, asked as u64), before, "{host}");
+            }
+            // The console's pools and pins are never taken for it.
+            for mask in CONSOLE_POOLS.into_iter().chain([1, 1 << 1, 1 << 13]) {
+                assert_eq!(wrapped_any_mask(host, mask), None, "{host} {mask:#x}");
+            }
+        }
+        // 33 and 46 would read as a single pin and the movie threads' mask; past one group nothing is known.
+        for host in [0, 33, 46, 96, 128] {
+            assert_eq!(wrapped_any_mask(host, title_mask_of_all(host)), None, "{host}");
+        }
+    }
+
+    /// 8P+16E with halves, 32 processors: the empty mask got no plan at all,
+    /// so a background thread kept the fast cores it was made for.
+    #[test]
+    fn the_wrapped_any_processor_gets_the_plan_of_its_pool_on_32_processors() {
+        let topo = classify_topology(&synthetic_i9_14900k());
+        let mended = wrapped_any_mask(topo.logical_count, title_mask_of_all(topo.logical_count)).unwrap();
+        for policy in [HybridPoolsPolicy::PcoreFirst, HybridPoolsPolicy::Soft, HybridPoolsPolicy::Wide] {
+            let hard_mask = (policy == HybridPoolsPolicy::PcoreFirst).then_some(0xFFFF_FFFF_usize);
+            let usual = if policy == HybridPoolsPolicy::Wide {
+                SoftCpuSetTarget::ComputeTile
+            } else {
+                SoftCpuSetTarget::PCores
+            };
+            for (priority, soft_target) in [(0, usual), (-1, SoftCpuSetTarget::ECores)] {
+                let plan = |mask| plan_hybrid_affinity(&topo, mask, policy, classify_title_pool(mask, Some(priority), None));
+                assert_eq!(plan(0), HybridAffinityPlan { hard_mask: Some(0), soft_target: SoftCpuSetTarget::None });
+                assert_eq!(plan(mended), HybridAffinityPlan { hard_mask, soft_target }, "{policy:?} {priority}");
+            }
+        }
+        // `legacy` keeps the empty mask: the whole one would lose the second halves (24 of 32).
+        assert_eq!(remap_title_affinity_mask_for(&topo, 0), 0);
+        assert_eq!(remap_title_affinity_mask_for(&topo, mended).count_ones(), 24);
+        // Telling the title the console's 14 instead would do the same to every such thread.
+        assert_eq!(remap_title_affinity_mask_for(&topo, title_mask_of_all(14)).count_ones(), 24);
+    }
+
     #[test]
     fn wide_pools_use_both_kinds_of_core_and_never_the_low_power_ones() {
         for (p, halves, e, lpe) in [(8, false, 16, 0), (8, true, 16, 0), (6, true, 8, 0), (4, true, 8, 2)] {
@@ -4871,6 +5287,23 @@ mod tests {
     }
 
     #[test]
+    fn frame_room_gives_the_layers_threads_the_second_halves_the_job_pool_leaves() {
+        // Three with halves, and one without, where nothing changes.
+        for (p, halves, e) in [(6, true, 4), (8, true, 8), (8, true, 16), (8, false, 12)] {
+            let topo = classify_topology(&made_up(p, halves, e, 0));
+            let jobs = remap_title_affinity_mask_for(&topo, CONSOLE_MASK_JOB_WORKERS) & lp_mask(&topo.p_core_lps);
+            assert_eq!(jobs, lp_mask(&topo.p_core_primary_lps), "{p}+{e}");
+            let legacy = HybridPoolsPolicy::Legacy;
+            assert_eq!(frame_sets_with_room(&topo, legacy, false), topo.p_core_primary_sets.as_slice());
+            let roomy = frame_sets_with_room(&topo, legacy, true);
+            assert_eq!(roomy, topo.p_core_sets.as_slice());
+            assert_eq!(roomy.len(), if halves { 2 * usize::from(p) } else { usize::from(p) });
+            // The other policies give the frame threads that room already.
+            assert_eq!(frame_sets_with_room(&topo, HybridPoolsPolicy::Soft, false), roomy);
+        }
+    }
+
+    #[test]
     fn fast_cores_are_called_tight_only_below_what_the_game_keeps_busy_in_fast_mode() {
         let of = |p, halves, e, lpe| classify_topology(&made_up(p, halves, e, lpe));
         assert_eq!(tight_fast_cores(Mode::Fast, &of(8, false, 16, 0)), Some((8, 24)));
@@ -4879,6 +5312,78 @@ mod tests {
         assert_eq!(tight_fast_cores(Mode::Fast, &of(8, true, 16, 0)), None);
         assert_eq!(tight_fast_cores(Mode::Hybrid, &of(8, false, 16, 0)), None);
         assert_eq!(tight_fast_cores(Mode::Fast, &of(8, false, 0, 0)), None);
+    }
+
+    /// Without frame generation, by processor: what every title thread was held
+    /// to, and what its job and background threads may use with the switch.
+    #[test]
+    fn job_threads_may_use_the_slow_cores_only_where_the_fast_ones_are_few() {
+        // Name; fast cores, with halves, slow, low-power; processors without the switch, and with it.
+        type Row<'a> = (&'a str, (u8, bool, u8, u8), u32, u32);
+        let rows: &[Row] = &[
+            ("i3-1215U", (2, true, 4, 0), 4, 8),
+            ("i5-1235U, i7-1255U, i5-1335U", (2, true, 8, 0), 4, 12),
+            ("Core Ultra 5 125U, 7 155U", (2, true, 8, 2), 4, 12),
+            ("Core Ultra 7 258V", (4, false, 4, 0), 4, 8),
+            ("Core Ultra 5 225H", (4, false, 8, 2), 4, 12),
+            ("i5-12450H, i5-13420H", (4, true, 4, 0), 8, 12),
+            ("i5-1240P, i7-1260P, i5-1340P, i5-12500H", (4, true, 8, 0), 8, 16),
+            ("Core Ultra 5 125H", (4, true, 8, 2), 8, 16),
+            ("Core Ultra 5 225", (6, false, 4, 0), 6, 10),
+            ("Core Ultra 5 245K", (6, false, 8, 0), 6, 14),
+            ("Core Ultra 7 255H", (6, false, 8, 2), 6, 14),
+            ("Core Ultra 7 265K", (8, false, 12, 0), 8, 20),
+            ("Core Ultra 9 285K, 275HX", (8, false, 16, 0), 8, 24),
+            ("i5-12600K, i5-13400, i7-12650H", (6, true, 4, 0), 12, 12),
+            ("Core Ultra 7 155H", (6, true, 8, 2), 12, 12),
+            ("i7-13700K", (8, true, 8, 0), 16, 16),
+            ("i9-14900K", (8, true, 16, 0), 16, 16),
+        ];
+        for &(name, (p, halves, e, lpe), before, with_1) in rows {
+            let topo = classify_topology(&made_up(p, halves, e, lpe));
+            let fast = lp_mask(&topo.p_core_lps);
+            let room = job_room_for(Mode::Fast, &topo).unwrap_or(fast);
+            assert_eq!(fast.count_ones(), before, "{name}, before");
+            assert_eq!(room.count_ones(), with_1, "{name}, with the switch");
+            assert_eq!(room & fast, fast, "{name}: every fast processor stays");
+            assert_eq!(room & lp_mask(&topo.lpe_core_lps), 0, "{name}: no low-power core");
+            // With frame generation (`hybrid`), and where the player asks for another placement, nothing changes.
+            for mode in [Mode::Hybrid, Mode::Title, Mode::Free] {
+                assert_eq!(job_room_for(mode, &topo), None, "{name} {mode:?}");
+            }
+        }
+        // One kind of core.
+        for cores in [4, 6, 8] {
+            let topo = classify_topology(&made_up(cores, true, 0, 0));
+            assert_eq!(job_room_for(Mode::Fast, &topo), None, "{cores}");
+        }
+    }
+
+    #[test]
+    fn only_job_and_background_threads_leave_the_fast_cores() {
+        const ANY: usize = 0xFFF;
+        for (thread, mask, priority, leaves) in [
+            ("job threads", 0x00FF, 0, true),
+            ("job threads without the priority cap", 0x00FF, 2, true),
+            ("the sound mixer among the job pools", 0x00FF, 15, false),
+            ("recording", 0x1F00, 0, false),
+            ("update, on itself", 0x1F00, 15, false),
+            ("render", ANY, 0, false),
+            ("submit", ANY, 15, false),
+            ("sound", 0x3F00, 15, false),
+            ("sound timer", 0x3F00, 0, false),
+            ("sound, pinned", 1 << 13, 15, false),
+            ("streaming", ANY, -1, true),
+            ("films", 0x3FFF, -1, true),
+        ] {
+            assert_eq!(may_leave_fast_cores(mask, Some(priority), 12), leaves, "{thread}");
+        }
+        // A priority Windows would not tell: held, as before.
+        assert!(!may_leave_fast_cores(0x00FF, None, 12));
+        // With eight processors render's "any" is the job pool's mask.
+        assert_eq!(title_mask_of_all(8), 0x00FF);
+        assert!(!may_leave_fast_cores(0x00FF, Some(0), 8));
+        assert!(may_leave_fast_cores(0x00FF, Some(-1), 8));
     }
 
     #[test]
@@ -5037,8 +5542,13 @@ mod tests {
         let selected = select_background_offload_sets(&u185h, &no_ccd, Mode::Fast, false, true);
         assert_eq!(selected, Some(u185h.e_core_sets.as_slice()));
         assert_eq!(selected.unwrap().len(), 8);
+        // XIAOHU_TEX_WORKER_ROOM: fast and slow cores, never low-power ones; any where all are alike.
+        let room = texture_room_sets(&u185h).expect("a processor with slow cores");
+        assert_eq!(room.len(), u185h.p_core_sets.len() + u185h.e_core_sets.len());
+        assert_eq!(texture_room_sets(&classify_topology(&synthetic_ryzen_9955hx3d())), None);
         for lpe in &u185h.lpe_core_sets {
             assert!(!selected.unwrap().contains(lpe), "LP-E set {lpe} must be excluded");
+            assert!(!room.contains(lpe), "LP-E set {lpe} must be excluded");
         }
         // Opt-out or Mode::Free disables offloading.
         assert_eq!(select_background_offload_sets(&u185h, &no_ccd, Mode::Fast, false, false), None);

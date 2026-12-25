@@ -53,6 +53,10 @@ A source that reads a ray query's committed hit has those reads twice: as they w
 preprocesses to what it was: the files of the other folders do not change with it. Keep both forms in
 step when editing such a read.
 
+Twenty of these programs count into bins with raw atomics through a typed `R32_UINT` view (`RAY_BIN_COUNTERS` in
+`shader_replace.rs`), which Intel's Xe2 driver drops from element 64 on. On an Intel card under Windows they are left
+out and the translations run (`XIAOHU_INTEL_RAY_BINS=0` loads them). Give a new atomic of that kind a typed view.
+
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
@@ -87,7 +91,7 @@ the loop, or `XIAOHU_AT_LEAST` for a first turn that can be negative: one frame 
 turns, and a removed device. Pick the cap from the data's own shape where it has one (a light cell is 13 dwords: 12
 words), else 4,096. The macros are in `loop_bounds.hlsli`; a source that includes it (in the `.hlsl` itself) is
 compiled once more with `XIAOHU_LOOP_BOUNDS` into `loop-bounds/` and `heap-2097152/loop-bounds/`, which
-`XIAOHU_REPLACE_LOOP_BOUNDS=1` loads. Without the define each macro is its first argument.
+`XIAOHU_REPLACE_LOOP_BOUNDS=1` (the default on Intel cards) loads. Without the define each macro is its first argument.
 
 ## The one rule: you replace the code, not the interface
 

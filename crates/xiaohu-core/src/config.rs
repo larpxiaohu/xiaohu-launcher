@@ -570,6 +570,8 @@ struct StartupSources {
     cleared_file_keys: BTreeSet<String>,
     profile_keys: BTreeSet<String>,
     ignored_keys: Vec<String>,
+    /// What the start set in the environment: the file's lines, and names taken over from other names.
+    applied: BTreeMap<String, String>,
 }
 
 static STARTUP_SOURCES: std::sync::Mutex<Option<StartupSources>> = std::sync::Mutex::new(None);
@@ -844,6 +846,12 @@ pub fn resolve_settings_updates(
             file_map.insert(k.clone(), v.clone());
         }
     }
+    // One switch has two names. Where the environment gives the old one, the file's line under the new one, which
+    // every reader asks first, would win over it: the launcher takes such a line out when the player chose
+    // otherwise (`Clear-ShadowedXiaohuSettings`), and here it came back.
+    file_map.retain(|k, _| {
+        k.strip_prefix("XIAOHU_").is_none_or(|rest| !has_non_empty(process_env, &format!("VICTORY_{rest}")))
+    });
 
     // Effective view: explicit non-blank process env always wins over file entries.
     // A blank variable (empty or whitespace-only, e.g. cmd's `set VAR= && ...`)
@@ -940,6 +948,7 @@ pub fn resolve_settings_updates(
         ("VICTORY_SIMULATE_VRAM_MB", "XIAOHU_SIMULATE_VRAM_MB"),
         ("VICTORY_BVH_MISS", "XIAOHU_BVH_MISS"),
         ("VICTORY_RAYLESS_HITS_SKIP", "XIAOHU_RAYLESS_HITS_SKIP"),
+        ("VICTORY_PREPARE_QUICK_FIRST", "XIAOHU_PREPARE_QUICK_FIRST"),
         ("VICTORY_HW_RT_LIFT", "XIAOHU_HW_RT_LIFT"),
         ("VICTORY_HWRT_MIN_T", "XIAOHU_HWRT_MIN_T"),
         ("VICTORY_DLSS_PRESET", "XIAOHU_DLSS_PRESET"),
@@ -987,15 +996,22 @@ pub fn resolve_settings_updates(
         ("VICTORY_INTEL_IGC_LOCK", "XIAOHU_INTEL_IGC_LOCK"),
         ("VICTORY_INTEL_MAX_CS_DXIL_KB", "XIAOHU_INTEL_MAX_CS_DXIL_KB"),
         ("VICTORY_INTEL_SINGLE_SUBMIT", "XIAOHU_INTEL_SINGLE_SUBMIT"),
+        ("VICTORY_INTEL_FRAME_COMPILES", "XIAOHU_INTEL_FRAME_COMPILES"),
+        ("VICTORY_INTEL_CLAMP_RESTS", "XIAOHU_INTEL_CLAMP_RESTS"),
+        ("VICTORY_INTEL_ALLOCATOR_HOMES", "XIAOHU_INTEL_ALLOCATOR_HOMES"),
         ("VICTORY_INTEL_COPY_GUARD", "XIAOHU_INTEL_COPY_GUARD"),
         ("VICTORY_INTEL_CMD_SIG_UNLOCK", "XIAOHU_INTEL_CMD_SIG_UNLOCK"),
         ("VICTORY_INTEL_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
         ("VICTORY_MESH_REST", "XIAOHU_INTEL_MESH_REST"),
         ("VICTORY_INTEL_INDIRECT_CUT", "XIAOHU_INTEL_INDIRECT_CUT"),
+        ("VICTORY_INTEL_CUT_BARRIERS", "XIAOHU_INTEL_CUT_BARRIERS"),
         ("VICTORY_INTEL_HEAP_RETIRE", "XIAOHU_INTEL_HEAP_RETIRE"),
+        ("VICTORY_INTEL_REFIT_FAST_BUILD", "XIAOHU_INTEL_REFIT_FAST_BUILD"),
         ("VICTORY_INTEL_EVERY_THREAD_WAITS", "XIAOHU_INTEL_EVERY_THREAD_WAITS"),
         ("VICTORY_INTEL_MESH_FOLD", "XIAOHU_INTEL_MESH_FOLD"),
         ("VICTORY_INTEL_SHARED_ROOTS", "XIAOHU_INTEL_SHARED_ROOTS"),
+        ("VICTORY_INTEL_RAY_BINS", "XIAOHU_INTEL_RAY_BINS"),
+        ("VICTORY_DEPTH_ONLY_PIXELS", "XIAOHU_DEPTH_ONLY_PIXELS"),
         ("VICTORY_HEAP_PASS_OWN_FRAME", "XIAOHU_HEAP_PASS_OWN_FRAME"),
         ("VICTORY_PIPELINE_LATER", "XIAOHU_PIPELINE_LATER"),
         ("VICTORY_TEST_VENDOR", "XIAOHU_TEST_VENDOR"),
@@ -1007,10 +1023,30 @@ pub fn resolve_settings_updates(
         ("VICTORY_MNK_PRESET", "XIAOHU_MNK_PRESET"),
         ("VICTORY_AUDIO_RETRY", "XIAOHU_AUDIO_RETRY"),
         ("VICTORY_AUDIO_51", "XIAOHU_AUDIO_51"),
+        ("VICTORY_DSP_SILENT_FIT", "XIAOHU_DSP_SILENT_FIT"),
+        ("VICTORY_XMA_DECODER_POOL", "XIAOHU_XMA_DECODER_POOL"),
+        ("VICTORY_XMA_CORES", "XIAOHU_XMA_CORES"),
         ("VICTORY_CORES", "XIAOHU_CORES"),
+        ("VICTORY_KEEP_ONE_SHOT_YIELD", "XIAOHU_KEEP_ONE_SHOT_YIELD"),
+        ("VICTORY_KEEP_LIGHT_PRIORITY", "XIAOHU_KEEP_LIGHT_PRIORITY"),
+        ("VICTORY_MAP_LOCK_CEILING", "XIAOHU_MAP_LOCK_CEILING"),
+        ("VICTORY_DSTORAGE_LOAD_PRIORITY", "XIAOHU_DSTORAGE_LOAD_PRIORITY"),
+        ("VICTORY_HYBRID_PIN_ROOM", "XIAOHU_HYBRID_PIN_ROOM"),
+        ("VICTORY_TEX_LEND", "XIAOHU_TEX_LEND"),
+        ("VICTORY_TEX_WORKER_ROOM", "XIAOHU_TEX_WORKER_ROOM"),
+        ("VICTORY_BORDERLESS_FOLLOW", "XIAOHU_BORDERLESS_FOLLOW"),
+        ("VICTORY_BORDERLESS_FOLLOW_CORNER", "XIAOHU_BORDERLESS_FOLLOW_CORNER"),
+        ("VICTORY_TEARING_REFUSALS", "XIAOHU_TEARING_REFUSALS"),
+        ("VICTORY_SESSION_END", "XIAOHU_SESSION_END"),
         ("VICTORY_HYBRID_POOLS", "XIAOHU_HYBRID_POOLS"),
+        ("VICTORY_HYBRID_JOB_ROOM", "XIAOHU_HYBRID_JOB_ROOM"),
         ("VICTORY_HYBRID_ANY_PROCESSOR", "XIAOHU_HYBRID_ANY_PROCESSOR"),
+        ("VICTORY_ANY_PROCESSOR_WRAP", "XIAOHU_ANY_PROCESSOR_WRAP"),
         ("VICTORY_ACCESS_KEYS_GUARD", "XIAOHU_ACCESS_KEYS_GUARD"),
+        ("VICTORY_SAVE_ASYNC", "XIAOHU_SAVE_ASYNC"),
+        ("VICTORY_CONTROLS_SAVE_SOON", "XIAOHU_CONTROLS_SAVE_SOON"),
+        ("VICTORY_WINDOW_GHOST", "XIAOHU_WINDOW_GHOST"),
+        ("VICTORY_WINDOW_HOLD_FEED", "XIAOHU_WINDOW_HOLD_FEED"),
         ("VICTORY_DUALSENSE", "XIAOHU_DUALSENSE"),
         ("VICTORY_DUALSENSE_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
         ("VICTORY_DS5_TRIGGERS", "XIAOHU_DS_TRIGGERS"),
@@ -1055,10 +1091,14 @@ pub fn resolve_settings_updates(
         ("VICTORY_PERF_OVERLAY", "XIAOHU_PERF_OVERLAY"),
         ("VICTORY_PANEL", "XIAOHU_PERF_OVERLAY"),
         ("VICTORY_DSTORAGE_STAGING_MB", "XIAOHU_DSTORAGE_STAGING_MB"),
+        ("VICTORY_DSTORAGE_STAGING_YIELDS", "XIAOHU_DSTORAGE_STAGING_YIELDS"),
         ("VICTORY_DSTORAGE_STAGING_CAP_MB", "XIAOHU_DSTORAGE_STAGING_CAP_MB"),
         ("VICTORY_DISPLAY_MODE", "XIAOHU_DISPLAY_MODE"),
         ("VICTORY_PIPELINE_WORKERS", "XIAOHU_PRELOAD_THREADS"),
         ("VICTORY_CVV", "XIAOHU_CVV"),
+        ("VICTORY_RESET_NEXT_START", "XIAOHU_RESET_NEXT_START"),
+        ("VICTORY_CARRY_CHOICES", "XIAOHU_CARRY_CHOICES"),
+        ("VICTORY_UPSCALER_REST_MS", "XIAOHU_UPSCALER_REST_MS"),
         ("VICTORY_ANISO_16", "XIAOHU_ANISO_16"),
         ("VICTORY_HDR", "XIAOHU_HDR"),
         ("VICTORY_VSYNC", "XIAOHU_VSYNC"),
@@ -1076,19 +1116,46 @@ pub fn resolve_settings_updates(
         ("VICTORY_FAST_DETAIL", "XIAOHU_FAST_DETAIL"),
         ("VICTORY_ROAD_AHEAD", "XIAOHU_ROAD_AHEAD"),
         ("VICTORY_BIND_SCOUT", "XIAOHU_BIND_SCOUT"),
+        ("VICTORY_FENCE_WAIT_IN_HAND", "XIAOHU_FENCE_WAIT_IN_HAND"),
+        ("VICTORY_LOADED_TEX_BG", "XIAOHU_LOADED_TEX_BG"),
+        ("VICTORY_TEX_AHEAD_EARLY", "XIAOHU_TEX_AHEAD_EARLY"),
+        ("VICTORY_BG_TEX_RETRY", "XIAOHU_BG_TEX_RETRY"),
+        ("VICTORY_STREAM_RING_WAIT", "XIAOHU_STREAM_RING_WAIT"),
+        ("VICTORY_PAGER_WARM_SMALL", "XIAOHU_PAGER_WARM_SMALL"),
         ("VICTORY_TIMER_CARRY", "XIAOHU_TIMER_CARRY"),
         ("VICTORY_SHORT_STEPS", "XIAOHU_SHORT_STEPS"),
+        ("VICTORY_TIMED_CALLS_SHARE", "XIAOHU_TIMED_CALLS_SHARE"),
+        ("VICTORY_TITLE_LIMIT_COUNTS", "XIAOHU_TITLE_LIMIT_COUNTS"),
         ("VICTORY_NGX_PRIORITY", "XIAOHU_NGX_PRIORITY"),
+        ("VICTORY_REUSE_TITLE_IMAGE", "XIAOHU_REUSE_TITLE_IMAGE"),
+        ("VICTORY_LOAD_POLLS_FIRST", "XIAOHU_LOAD_POLLS_FIRST"),
         ("VICTORY_RUMBLE_IDLE_PAD", "XIAOHU_RUMBLE_IDLE_PAD"),
+        ("VICTORY_INPUT_LONG_FRAMES", "XIAOHU_INPUT_LONG_FRAMES"),
+        ("VICTORY_INPUT_PRIORITY", "XIAOHU_INPUT_PRIORITY"),
+        ("VICTORY_PAD_TAPS", "XIAOHU_PAD_TAPS"),
+        ("VICTORY_MENU_KEY_LATE", "XIAOHU_MENU_KEY_LATE"),
+        ("VICTORY_CLICK_TO_FRONT", "XIAOHU_CLICK_TO_FRONT"),
+        ("VICTORY_PS_SILENT_USB", "XIAOHU_PS_SILENT_USB"),
+        ("VICTORY_MOD_KEYS", "XIAOHU_MOD_KEYS"),
         ("VICTORY_BVH_FULL_ROOM", "XIAOHU_BVH_FULL_ROOM"),
         ("VICTORY_ALLOC_PACE", "XIAOHU_ALLOC_PACE"),
         ("VICTORY_MIP_RELEASE_APART", "XIAOHU_MIP_RELEASE_APART"),
         ("VICTORY_RAM_LEAVE_START", "XIAOHU_RAM_LEAVE_START"),
+        ("VICTORY_UPLOAD_AHEAD_SHORT", "XIAOHU_UPLOAD_AHEAD_SHORT"),
         ("VICTORY_HEAP_GIVE_BACK", "XIAOHU_HEAP_GIVE_BACK"),
         ("VICTORY_PLACED_PAGES_RESET", "XIAOHU_PLACED_PAGES_RESET"),
+        ("VICTORY_PLACED_FAULT_WAIT", "XIAOHU_PLACED_FAULT_WAIT"),
+        ("VICTORY_XMEM_SEARCH_RESUME", "XIAOHU_XMEM_SEARCH_RESUME"),
+        ("VICTORY_CPU_MEMORY_UNWATCHED", "XIAOHU_CPU_MEMORY_UNWATCHED"),
+        ("VICTORY_DSTORAGE_POOL_DRAIN", "XIAOHU_DSTORAGE_POOL_DRAIN"),
+        ("VICTORY_DSTORAGE_GROUP_SPREAD", "XIAOHU_DSTORAGE_GROUP_SPREAD"),
+        ("VICTORY_PAGE_COMMIT_WAIT", "XIAOHU_PAGE_COMMIT_WAIT"),
+        ("VICTORY_SLEEP_GUARD", "XIAOHU_SLEEP_GUARD"),
         ("VICTORY_DRED_AFTER_HANG", "XIAOHU_DRED_AFTER_HANG"),
         ("VICTORY_INDIRECT_CPU_GATE", "XIAOHU_INDIRECT_CPU_GATE"),
         ("VICTORY_READ_BOUNCE", "XIAOHU_READ_BOUNCE"),
+        ("VICTORY_READ_REFUSED_NAP", "XIAOHU_READ_REFUSED_NAP"),
+        ("VICTORY_INSN_STUB_UNWIND", "XIAOHU_INSN_STUB_UNWIND"),
         ("VICTORY_INDIRECT_BATCH_CLAMP", "XIAOHU_INDIRECT_BATCH_CLAMP"),
         ("VICTORY_INDIRECT_BATCH_CLAMP_LIGHT", "XIAOHU_INDIRECT_BATCH_CLAMP_LIGHT"),
         ("VICTORY_CACHE_ON_GAME_VOLUME", "XIAOHU_CACHE_ON_GAME_VOLUME"),
@@ -1562,6 +1629,7 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
             cleared_file_keys,
             profile_keys: BTreeSet::new(),
             ignored_keys: ignored_keys.clone(),
+            applied: updates.clone(),
         });
     }
 
@@ -1576,17 +1644,69 @@ pub unsafe fn load_victory_settings_at_startup() -> SettingsLoadReport {
 }
 
 /// Applies `VICTORY_*` -> `XIAOHU_*` alias mappings for the current process
-/// environment (for example after CLI `--set VICTORY_...=...` overrides).
+/// environment after the command line set the names `set_now` in it
+/// (`--set VICTORY_...=...`), which win over what the start took from
+/// `victory-settings.txt`.
 ///
 /// # Safety
 /// Must be called on the main thread before spawning worker threads.
-pub unsafe fn apply_victory_env_aliases() {
+pub unsafe fn apply_victory_env_aliases(set_now: &[String]) {
     let process_env: BTreeMap<String, String> = std::env::vars().collect();
-    let updates = resolve_settings_updates(&process_env, &[]);
+    let mut guard = STARTUP_SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut none = StartupSources::default();
+    let sources = guard.as_mut().unwrap_or(&mut none);
+    let (updates, dropped) = resolve_set_now(&process_env, set_now, &sources.applied);
     for (k, v) in &updates {
         // SAFETY: caller guarantees single-threaded startup before threads exist.
         unsafe { std::env::set_var(k, v) };
     }
+    for k in &dropped {
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(k) };
+    }
+    // They are the command line's now, not the file's.
+    for k in updates.keys().chain(&dropped).chain(set_now) {
+        sources.file_applied_keys.remove(k);
+    }
+}
+
+/// The variables to set, and those to remove, once the command line gave the
+/// names `set_now` their values in `process_env`. The start had mapped the
+/// file's lines before that (`applied`), so `--set VICTORY_HW_RT=0` met an
+/// `XIAOHU_HW_RT=1` that looked like the player's own and was silently
+/// ignored. A name the start set, and that still has that value, gives way to
+/// a `VICTORY_*` name on the command line that means the same; one the player
+/// gave from outside stays.
+fn resolve_set_now(
+    process_env: &BTreeMap<String, String>,
+    set_now: &[String],
+    applied: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut env = process_env.clone();
+    let mut given_up = Vec::new();
+    for key in set_now {
+        let Some(rest) = key.strip_prefix("VICTORY_") else { continue };
+        let twin = format!("XIAOHU_{rest}");
+        // Set to nothing (`--set VICTORY_...=`): what the file's value stood for goes, and nothing takes its place.
+        let value = process_env.get(key);
+        let alone: BTreeMap<_, _> =
+            value.or_else(|| applied.get(key)).map(|v| (key.clone(), v.clone())).into_iter().collect();
+        for name in resolve_settings_updates(&alone, &[]).into_keys().chain([twin.clone()]) {
+            // (The folder of Streamline is only a second place to look for DLSS: a path named for it stays.)
+            let second_place = name == "XIAOHU_DLSS_PATH" && name != twin;
+            let ours = applied.get(&name).is_some_and(|v| env.get(&name) == Some(v));
+            if ours && !second_place && !set_now.contains(&name) {
+                env.remove(&name);
+                if name == twin || value.is_none() {
+                    given_up.push(name);
+                }
+            }
+        }
+    }
+    let updates = resolve_settings_updates(&env, &[]);
+    // Most switches have no line in the table of names: their readers ask for both, the new one first.
+    given_up.retain(|name| !updates.contains_key(name));
+    (updates, given_up)
 }
 
 #[cfg(test)]
@@ -1887,6 +2007,70 @@ mod tests {
         );
         let u6 = resolve_settings_updates(&empty, &native_out);
         assert_eq!(u6.get("XIAOHU_RESOLUTION"), None);
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+    }
+
+    /// The old name in the environment and the new one in the file are one
+    /// switch, and the environment wins, whichever name it uses.
+    #[test]
+    fn a_line_of_the_file_does_not_beat_the_environment_under_its_other_name() {
+        let file = parse_settings_file("XIAOHU_HW_RT=1\nXIAOHU_FRAME_INTERVAL_US=33333\nXIAOHU_ANISO_16=1\n");
+        let updates = resolve_settings_updates(
+            &vars(&[("VICTORY_HW_RT", "0"), ("VICTORY_FRAME_INTERVAL_US", "16667"), ("VICTORY_ANISO_16", " ")]),
+            &file,
+        );
+        assert_eq!(updates.get("XIAOHU_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(updates.get("XIAOHU_FRAME_INTERVAL_US"), None, "its reader finds the environment's");
+        assert_eq!(updates.get("XIAOHU_ANISO_16").map(String::as_str), Some("1"), "a blank value says nothing");
+        // The launcher hands the file's line on beside a value of its own: as before, the new name is asked first.
+        let updates = resolve_settings_updates(&vars(&[("VICTORY_HW_RT", "0"), ("XIAOHU_HW_RT", "1")]), &file);
+        assert_eq!(updates.get("XIAOHU_HW_RT"), None);
+    }
+
+    #[test]
+    fn a_name_set_on_the_command_line_beats_what_the_start_took_from_the_file() {
+        // What `--set` does, on what the start made of `file` and `shell`.
+        let after = |file: &str, shell: &[(&str, &str)], set: &[(&str, &str)]| {
+            let mut env = vars(shell);
+            let applied = resolve_settings_updates(&env, &parse_settings_file(file));
+            env.extend(applied.clone());
+            for &(k, v) in set {
+                if v.is_empty() { env.remove(k) } else { env.insert(k.to_owned(), v.to_owned()) };
+            }
+            let named: Vec<String> = set.iter().map(|(k, _)| (*k).to_owned()).collect();
+            let (updates, dropped) = resolve_set_now(&env, &named, &applied);
+            env.extend(updates);
+            for k in &dropped {
+                env.remove(k);
+            }
+            move |name: &str| env.get(name).cloned().unwrap_or_default()
+        };
+        for file in ["VICTORY_HW_RT=1", "XIAOHU_HW_RT=1"] {
+            assert_eq!(after(file, &[], &[("VICTORY_HW_RT", "0")])("XIAOHU_HW_RT"), "0", "{file}");
+            assert_eq!(after(file, &[], &[("XIAOHU_HW_RT", "0")])("XIAOHU_HW_RT"), "0", "{file}");
+        }
+        // A name that is worked out from others.
+        let fg = after("VICTORY_FRAMEGEN=3", &[], &[("VICTORY_FRAMEGEN", "0")]);
+        assert_eq!(fg("XIAOHU_FRAME_GENERATION"), "off");
+        // A switch without a line in the table: its reader asks for XIAOHU_ first.
+        let plain = after("XIAOHU_NO_SUCH_SWITCH=1", &[], &[("VICTORY_NO_SUCH_SWITCH", "0")]);
+        assert_eq!((plain("XIAOHU_NO_SUCH_SWITCH"), plain("VICTORY_NO_SUCH_SWITCH")), (String::new(), "0".to_owned()));
+        // Set to nothing: back to the default.
+        assert_eq!(after("VICTORY_HW_RT=1", &[], &[("VICTORY_HW_RT", "")])("XIAOHU_HW_RT"), "");
+        let fg = after("VICTORY_FRAMEGEN=3", &[], &[("VICTORY_FRAMEGEN", "")]);
+        assert_eq!(fg("XIAOHU_FRAME_GENERATION"), "");
+        // What the player gave from outside stays, and so does the file where nothing was set.
+        assert_eq!(after("", &[("XIAOHU_HW_RT", "1")], &[("VICTORY_HW_RT", "0")])("XIAOHU_HW_RT"), "1");
+        assert_eq!(after("VICTORY_HW_RT=1", &[], &[("VICTORY_ANISO_16", "0")])("XIAOHU_HW_RT"), "1");
+        // Both names on the command line: the new one is asked first, as everywhere.
+        let both = after("XIAOHU_HW_RT=1", &[], &[("XIAOHU_HW_RT", "1"), ("VICTORY_HW_RT", "0")]);
+        assert_eq!(both("XIAOHU_HW_RT"), "1");
+        // The folder of Streamline does not take the place of a path named for DLSS.
+        let path = after("XIAOHU_DLSS_PATH=D:\\dlss", &[], &[("VICTORY_STREAMLINE_DIR", "D:\\sl")]);
+        assert_eq!((path("XIAOHU_DLSS_PATH"), path("XIAOHU_STREAMLINE_DIR")), ("D:\\dlss".to_owned(), "D:\\sl".to_owned()));
     }
 
     #[test]
@@ -2197,7 +2381,7 @@ mod pipeline_dir_tests {
         env_vic.insert("VICTORY_MFG_UNLOCKER".to_owned(), "1".to_owned());
         let file_off = vec![("XIAOHU_MFG_UNLOCKER".to_owned(), "0".to_owned())];
         let u2 = resolve_settings_updates(&env_vic, &file_off);
-        assert_eq!(u2.get("XIAOHU_MFG_UNLOCKER"), None);
+        assert_eq!(u2.get("XIAOHU_MFG_UNLOCKER").map(String::as_str), Some("1"));
 
         // Explicit shell XIAOHU_MFG_UNLOCKER=0 must not be overridden by saved VICTORY_MFG_UNLOCKER=1.
         let mut env_xh = BTreeMap::new();
@@ -2766,6 +2950,6 @@ mod pipeline_dir_tests {
             &explicit_alias,
             &[("XIAOHU_SKIP_INTRO".to_owned(), "on".to_owned())],
         );
-        assert_eq!(updates.get("XIAOHU_SKIP_INTRO"), None, "the shell's own 0 stands alone");
+        assert_eq!(updates.get("XIAOHU_SKIP_INTRO").map(String::as_str), Some("0"), "the shell's own 0");
     }
 }

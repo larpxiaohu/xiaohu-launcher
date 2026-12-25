@@ -8,8 +8,8 @@
 //! it on a non-Intel host for testing.
 
 use std::cell::Cell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// PCI vendor ID for Intel GPUs.
 pub(crate) const PCI_VENDOR_INTEL: u32 = 0x8086;
@@ -17,13 +17,22 @@ pub(crate) const PCI_VENDOR_INTEL: u32 = 0x8086;
 /// Default maximum compute DXIL size (KiB) allowed into Intel IGC before skipping.
 pub(crate) const DEFAULT_MAX_CS_DXIL_KB: usize = 1536;
 
-/// Number of initial 3D world frames kept in single-list submit mode under `auto`.
+/// Frames kept in single-list submit mode under `auto`: the first of the run, and the first of
+/// each world after a loading screen.
 const WORLD_ENTRY_FRAMES: u64 = 10;
+
+/// The screen shows no world after this many presents in a row without one (`loadwatch.rs` goes
+/// by the same number, and says why it is not one).
+const DARK_PRESENTS: u64 = 4;
+
+/// A world that stood still for longer than this may be another one: a journey, a death and a
+/// mission's start need not show a dark screen in between.
+const WORLD_GAP_MS: u64 = 500;
 
 /// Cooldown window (ms) after a slow (>800 ms) submission under `auto`.
 const SLOW_SUBMIT_COOLDOWN_MS: u64 = 5_000;
 
-/// Discrete Intel Arc generation, identified by PCI device ID.
+/// Intel Arc generation, identified by PCI device ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntelGen {
     Alchemist,
@@ -39,15 +48,37 @@ impl IntelGen {
     }
 }
 
-/// Identifies the discrete Intel Arc generation from the adapter's PCI `DeviceId`.
+/// Identifies the Intel Arc generation from the adapter's PCI `DeviceId`: the cards the driver
+/// rules of `host.rs` (`is_xe_hpg_device`, `is_battlemage_device`) take for the same.
 pub(crate) fn generation(device_id: u32) -> Option<IntelGen> {
-    match device_id {
-        // DG2 / Alchemist (Arc A380/A580/A750/A770, Pro A40/A50/A60, A-M)
-        0x5690..=0x56cf => Some(IntelGen::Alchemist),
-        // BMG / Battlemage (Arc B580 0xe20b, B570 0xe20c, Pro B50/B60)
-        0xe200..=0xe22f => Some(IntelGen::Battlemage),
+    match device_id & 0xff00 {
+        // DG2 / Alchemist (Arc A380/A580/A750/A770, Pro A40/A50/A60, A-M), and the Arc
+        // graphics built into Meteor Lake and Arrow Lake.
+        0x5600 | 0x7d00 => Some(IntelGen::Alchemist),
+        // BMG / Battlemage (Arc B580 0xe20b, B570 0xe20c, Pro B50/B60), and Lunar Lake's
+        // built-in Arc 130V and 140V.
+        0xe200 | 0x6400 => Some(IntelGen::Battlemage),
         _ => None,
     }
+}
+
+/// Whether the card's maker is known. Before that a switch that asks for it may still change.
+fn card_known() -> bool {
+    crate::device::adapter_vendor_id() != 0
+}
+
+/// `read()`, and from the time the card is `known` on always the same value: some of these are
+/// asked at every submission and copy, and each reading of the environment is up to eight calls
+/// into Windows.
+fn kept<T: Copy>(cell: &OnceLock<T>, known: bool, read: impl FnOnce() -> T) -> T {
+    if let Some(value) = cell.get() {
+        return *value;
+    }
+    let value = read();
+    if known {
+        let _ = cell.set(value);
+    }
+    value
 }
 
 /// Parses `XIAOHU_TEST_VENDOR` / `VICTORY_TEST_VENDOR` for forcing Intel vendor defaults
@@ -62,11 +93,38 @@ pub(crate) fn parse_test_vendor_intel(raw: Option<&str>) -> bool {
 /// Whether the test switch `XIAOHU_TEST_VENDOR=intel` (alias `VICTORY_TEST_VENDOR=intel`)
 /// is forcing Intel defaults on this run.
 pub(crate) fn test_vendor_intel() -> bool {
-    let raw = std::env::var("XIAOHU_TEST_VENDOR")
-        .ok()
-        .or_else(|| std::env::var("VICTORY_TEST_VENDOR").ok());
-    parse_test_vendor_intel(raw.as_deref())
+    static POSES: OnceLock<bool> = OnceLock::new();
+    kept(&POSES, card_known(), || {
+        let raw = std::env::var("XIAOHU_TEST_VENDOR")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_TEST_VENDOR").ok());
+        parse_test_vendor_intel(raw.as_deref())
+    })
 }
+
+/// The maker whose rules this run goes by: `vendor_id`, or Intel's while
+/// `XIAOHU_TEST_VENDOR=intel` poses as an Arc card. For defaults that ask for the maker by its
+/// id: with the card's own id a run that poses would keep NVIDIA's. Not for what the card's own
+/// driver needs or offers ([`POSE_KEEPS`]).
+pub(crate) fn rules_vendor(vendor_id: u32) -> u32 {
+    // Asked at every dispatch by some: the switch is read once.
+    static POSES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    rules_vendor_for(vendor_id, *POSES.get_or_init(test_vendor_intel))
+}
+
+/// [`rules_vendor`] from whether the test switch is set.
+fn rules_vendor_for(vendor_id: u32, test_vendor: bool) -> u32 {
+    if test_vendor {
+        PCI_VENDOR_INTEL
+    } else {
+        vendor_id
+    }
+}
+
+/// What a run that poses as an Arc card still does by the card it is on.
+const POSE_KEEPS: &str = "the driver and its shader compiler, the translator's forms for this card's maker \
+     (XIAOHU_NVIDIA_USER_ZERO, XIAOHU_HOST_FLOAT), the default upscaler, Reflex, frame generation, XeLL, and the \
+     rules by device id (Arc A: XIAOHU_DEPTH_ONLY_PIXELS, no-op blend, list cuts; Arc B: 16-bit depth)";
 
 /// Whether Windows Intel (`igc-default64.dll` / `igd12um64xeh`) runtime
 /// workarounds default ON: true on native Windows Intel adapters (`!on_wine`)
@@ -110,19 +168,42 @@ pub(crate) fn parse_intel_bool(xiaohu: &str, victory: &str, is_intel: bool) -> b
 /// Default: ON on Intel, OFF on NVIDIA/AMD.
 /// Override: `XIAOHU_INTEL_NO_BACKGROUND_WORK=0|1`.
 pub(crate) fn intel_no_background_work() -> bool {
-    parse_intel_bool(
-        "XIAOHU_INTEL_NO_BACKGROUND_WORK",
-        "VICTORY_INTEL_NO_BACKGROUND_WORK",
-        is_intel_host(),
-    )
+    static ON: OnceLock<bool> = OnceLock::new();
+    kept(&ON, card_known(), || {
+        parse_intel_bool(
+            "XIAOHU_INTEL_NO_BACKGROUND_WORK",
+            "VICTORY_INTEL_NO_BACKGROUND_WORK",
+            is_intel_host(),
+        )
+    })
 }
 
-/// `XIAOHU_INTEL_WORKER_CAP=1` (off by default): several pipelines are compiled at a time on an
+/// `XIAOHU_INTEL_WORKER_CAP` (on for Intel; `0`: one at a time): several pipelines are compiled at a time on an
 /// Intel card, as many as the PC's memory allows (`pipeline/make.rs`, `intel_ram_worker_cap`).
 /// The one switch for it: it also takes the place of `XIAOHU_INTEL_PARALLEL_PSO=1` and leaves
 /// [`intel_igc_lock`] off, behind which the workers would wait for each other.
 pub(crate) fn intel_worker_cap() -> bool {
-    parse_intel_bool("XIAOHU_INTEL_WORKER_CAP", "VICTORY_INTEL_WORKER_CAP", false)
+    static ON: OnceLock<bool> = OnceLock::new();
+    kept(&ON, card_known(), || {
+        parse_intel_bool("XIAOHU_INTEL_WORKER_CAP", "VICTORY_INTEL_WORKER_CAP", is_intel_host())
+    })
+}
+
+/// `XIAOHU_INTEL_FRAME_COMPILES=1` (off): the game's own threads compile the pipelines they wait
+/// for, however many compiles run already, as they do on other makers' cards. Off, the number of
+/// compiles at a time that [`intel_worker_cap`] allows by the PC's memory holds for them too
+/// (`pipeline/make.rs`, `claim`).
+pub(crate) fn intel_frame_compiles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_intel_bool("XIAOHU_INTEL_FRAME_COMPILES", "VICTORY_INTEL_FRAME_COMPILES", false))
+}
+
+/// `XIAOHU_UPLOAD_AHEAD_SHORT` (on for Intel, off elsewhere): on a PC with less than 4 GiB of
+/// memory free one upload heap is still made ahead, off the frame threads, down to 1 GiB free
+/// (`upload_keep.rs`, `one_ahead`).
+pub(crate) fn upload_ahead_short() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_intel_bool("XIAOHU_UPLOAD_AHEAD_SHORT", "VICTORY_UPLOAD_AHEAD_SHORT", is_intel_host()))
 }
 
 /// `XIAOHU_INTEL_SHARED_ROOTS=1` (off by default, never on an AMD card): pipelines take one of
@@ -143,11 +224,14 @@ pub(crate) fn intel_shared_roots() -> bool {
 /// OFF on NVIDIA/AMD.
 /// Override: `XIAOHU_INTEL_IGC_LOCK=0|1`.
 pub(crate) fn intel_igc_lock() -> bool {
-    parse_intel_bool(
-        "XIAOHU_INTEL_IGC_LOCK",
-        "VICTORY_INTEL_IGC_LOCK",
-        igc_lock_default(is_intel_host(), intel_worker_cap()),
-    )
+    static ON: OnceLock<bool> = OnceLock::new();
+    kept(&ON, card_known(), || {
+        parse_intel_bool(
+            "XIAOHU_INTEL_IGC_LOCK",
+            "VICTORY_INTEL_IGC_LOCK",
+            igc_lock_default(is_intel_host(), intel_worker_cap()),
+        )
+    })
 }
 
 /// [`intel_igc_lock`] where its own switch says nothing.
@@ -179,10 +263,13 @@ pub(crate) fn parse_max_cs_dxil_kb(raw: Option<&str>, is_intel: bool) -> usize {
 /// Default: `1536` on Intel, `0` on NVIDIA/AMD.
 /// Override: `XIAOHU_INTEL_MAX_CS_DXIL_KB=0|1|<KiB>`.
 pub(crate) fn intel_max_cs_dxil_kb() -> usize {
-    let raw = std::env::var("XIAOHU_INTEL_MAX_CS_DXIL_KB")
-        .ok()
-        .or_else(|| std::env::var("VICTORY_INTEL_MAX_CS_DXIL_KB").ok());
-    parse_max_cs_dxil_kb(raw.as_deref(), is_intel_host())
+    static KB: OnceLock<usize> = OnceLock::new();
+    kept(&KB, card_known(), || {
+        let raw = std::env::var("XIAOHU_INTEL_MAX_CS_DXIL_KB")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_INTEL_MAX_CS_DXIL_KB").ok());
+        parse_max_cs_dxil_kb(raw.as_deref(), is_intel_host())
+    })
 }
 
 /// Mode for anti-TDR single-list submission during world entry (`XIAOHU_INTEL_SINGLE_SUBMIT`).
@@ -190,6 +277,8 @@ pub(crate) fn intel_max_cs_dxil_kb() -> usize {
 pub(crate) enum SingleSubmitMode {
     Off,
     Auto,
+    /// As `auto` was before 3.5.2: also in play, whenever eight pipelines wait to be made.
+    Warm,
     Always,
 }
 
@@ -198,6 +287,7 @@ impl SingleSubmitMode {
         match self {
             SingleSubmitMode::Off => "0",
             SingleSubmitMode::Auto => "auto",
+            SingleSubmitMode::Warm => "warm",
             SingleSubmitMode::Always => "always",
         }
     }
@@ -208,6 +298,7 @@ pub(crate) fn parse_single_submit_mode(raw: Option<&str>, is_intel: bool) -> Sin
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("0" | "off" | "false" | "no") => SingleSubmitMode::Off,
         Some("always" | "force") => SingleSubmitMode::Always,
+        Some("warm") => SingleSubmitMode::Warm,
         Some("1" | "auto" | "on" | "true" | "yes") => SingleSubmitMode::Auto,
         _ => {
             if is_intel {
@@ -221,12 +312,15 @@ pub(crate) fn parse_single_submit_mode(raw: Option<&str>, is_intel: bool) -> Sin
 
 /// Active single-submit mode.
 /// Default: `auto` on Intel, `0` (`Off`) on NVIDIA/AMD.
-/// Override: `XIAOHU_INTEL_SINGLE_SUBMIT=0|auto|1|always`.
+/// Override: `XIAOHU_INTEL_SINGLE_SUBMIT=0|auto|1|warm|always`.
 pub(crate) fn intel_single_submit_mode() -> SingleSubmitMode {
-    let raw = std::env::var("XIAOHU_INTEL_SINGLE_SUBMIT")
-        .ok()
-        .or_else(|| std::env::var("VICTORY_INTEL_SINGLE_SUBMIT").ok());
-    parse_single_submit_mode(raw.as_deref(), is_intel_host())
+    static MODE: OnceLock<SingleSubmitMode> = OnceLock::new();
+    kept(&MODE, card_known(), || {
+        let raw = std::env::var("XIAOHU_INTEL_SINGLE_SUBMIT")
+            .ok()
+            .or_else(|| std::env::var("VICTORY_INTEL_SINGLE_SUBMIT").ok());
+        parse_single_submit_mode(raw.as_deref(), is_intel_host())
+    })
 }
 
 /// Whether `CopyResource` fast-path enforces strict plane-count, sample-count,
@@ -234,11 +328,14 @@ pub(crate) fn intel_single_submit_mode() -> SingleSubmitMode {
 /// Default: ON on Intel, OFF on NVIDIA/AMD.
 /// Override: `XIAOHU_INTEL_COPY_GUARD=0|1`.
 pub(crate) fn intel_copy_guard() -> bool {
-    parse_intel_bool(
-        "XIAOHU_INTEL_COPY_GUARD",
-        "VICTORY_INTEL_COPY_GUARD",
-        is_intel_host(),
-    )
+    static ON: OnceLock<bool> = OnceLock::new();
+    kept(&ON, card_known(), || {
+        parse_intel_bool(
+            "XIAOHU_INTEL_COPY_GUARD",
+            "VICTORY_INTEL_COPY_GUARD",
+            is_intel_host(),
+        )
+    })
 }
 
 /// Whether `CreateCommandSignature` is invoked outside the `MADE` mutex so slow
@@ -246,11 +343,14 @@ pub(crate) fn intel_copy_guard() -> bool {
 /// Default: ON on Intel, OFF on NVIDIA/AMD.
 /// Override: `XIAOHU_INTEL_CMD_SIG_UNLOCK=0|1`.
 pub(crate) fn intel_cmd_sig_unlock() -> bool {
-    parse_intel_bool(
-        "XIAOHU_INTEL_CMD_SIG_UNLOCK",
-        "VICTORY_INTEL_CMD_SIG_UNLOCK",
-        is_intel_host(),
-    )
+    static ON: OnceLock<bool> = OnceLock::new();
+    kept(&ON, card_known(), || {
+        parse_intel_bool(
+            "XIAOHU_INTEL_CMD_SIG_UNLOCK",
+            "VICTORY_INTEL_CMD_SIG_UNLOCK",
+            is_intel_host(),
+        )
+    })
 }
 
 /// Whether `ExecuteIndirect`'s fast path (`XIAOHU_FAST_INDIRECT`) and GPU-owned
@@ -271,6 +371,17 @@ pub(crate) fn intel_indirect_cut() -> bool {
     })
 }
 
+/// Whether `XIAOHU_LIST_CUT` counts a barrier call by its barriers, and a fresh part by the
+/// state recorded into it again, instead of 1 and 0: a call of sixty barriers takes more
+/// command memory than a call of one.
+/// Default: OFF on every card (a tester's switch).
+/// Override: `XIAOHU_INTEL_CUT_BARRIERS=0|1`.
+#[inline]
+pub(crate) fn intel_cut_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_intel_bool("XIAOHU_INTEL_CUT_BARRIERS", "VICTORY_INTEL_CUT_BARRIERS", false))
+}
+
 /// Whether placed-buffer slices returned in `heaps::put_back` wait for in-flight
 /// submissions (`HeapSlots::retire`) before reuse and release empty `ID3D12Heap`s
 /// outside `Piece::release` (`host::retire` / `host::drop_later`) instead of
@@ -284,6 +395,23 @@ pub(crate) fn intel_heap_retire() -> bool {
         parse_intel_bool(
             "XIAOHU_INTEL_HEAP_RETIRE",
             "VICTORY_INTEL_HEAP_RETIRE",
+            is_intel_host(),
+        )
+    })
+}
+
+/// Whether bottom-level ray tracing structures that are updated in place are built for a quick
+/// build instead of a quick trace ([`crate::rt_flags`]): with the title's flags for them
+/// (`0x07`, updated with `0x27`) an Arc B580 is said to stop (`0x887A0006`).
+/// Default: ON on Intel, OFF on NVIDIA/AMD.
+/// Override: `XIAOHU_INTEL_REFIT_FAST_BUILD=0|1`.
+#[inline]
+pub(crate) fn intel_refit_fast_build() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_intel_bool(
+            "XIAOHU_INTEL_REFIT_FAST_BUILD",
+            "VICTORY_INTEL_REFIT_FAST_BUILD",
             is_intel_host(),
         )
     })
@@ -388,11 +516,80 @@ pub(crate) fn blob_load_lock() -> Option<BlobLoadGuard> {
 
 static PRESENTED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static LAST_SLOW_SUBMIT_MS: AtomicU64 = AtomicU64::new(0);
-static SINGLE_SUBMIT_LOGGED: AtomicBool = AtomicBool::new(false);
+/// Whether the last batch went out list by list, and how often that changed.
+static SINGLE_NOW: AtomicBool = AtomicBool::new(false);
+static SINGLE_CHANGES: AtomicU64 = AtomicU64::new(0);
+/// The changes that get a line in the log.
+const SINGLE_CHANGES_SAID: u64 = 64;
+
+/// The frames of the world on the screen. A pass over the view heap is the sign of one
+/// (`crate::draw::last_heap_pass`): it comes when a world frame's first list is recorded, before
+/// anything of the frame is submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorldFrames {
+    /// The last pass a present saw.
+    pass: u64,
+    /// Presents in a row without a new pass.
+    quiet: u64,
+    /// World frames presented since the screen last showed none, or since the world last stood
+    /// still ([`WORLD_GAP_MS`], or the title held the game for its streaming).
+    shown: u64,
+    /// When the last frame was presented.
+    last_ms: u64,
+}
+
+impl WorldFrames {
+    const NONE: WorldFrames = WorldFrames { pass: 0, quiet: 0, shown: 0, last_ms: 0 };
+
+    fn dark(&self) -> bool {
+        self.shown == 0 || self.quiet >= DARK_PRESENTS
+    }
+
+    fn stood_still(&self, now_ms: u64, held: bool) -> bool {
+        held || now_ms.saturating_sub(self.last_ms) > WORLD_GAP_MS
+    }
+
+    /// A frame was presented; `pass` is the last pass so far, `held` whether the title holds the
+    /// game for its streaming.
+    fn presented(&mut self, pass: u64, now_ms: u64, held: bool) {
+        if self.stood_still(now_ms, held) || (pass != self.pass && self.dark()) {
+            self.shown = 0;
+        }
+        self.last_ms = now_ms;
+        if pass == self.pass {
+            self.quiet = self.quiet.saturating_add(1);
+        } else {
+            (self.pass, self.quiet) = (pass, 0);
+            self.shown = self.shown.saturating_add(1);
+        }
+    }
+
+    /// World frames shown before the one submitted now, with the last pass at `pass`; `None`
+    /// while there is no world: a menu, a movie, a loading screen.
+    fn before_this_one(&self, pass: u64, now_ms: u64, held: bool) -> Option<u64> {
+        if self.dark() {
+            return (pass != self.pass).then_some(0);
+        }
+        Some(if self.stood_still(now_ms, held) { 0 } else { self.shown })
+    }
+}
+
+static WORLD_FRAMES: Mutex<WorldFrames> = Mutex::new(WorldFrames::NONE);
 
 /// Records a presented frame (called from `Host::present` after `SwapChain::Present`).
 pub(crate) fn note_frame_presented() {
     PRESENTED_FRAMES.fetch_add(1, Ordering::Relaxed);
+    if watches_submits() {
+        let pass = crate::draw::last_heap_pass();
+        let (now_ms, held) = (crate::host::now_us() / 1000, crate::pager::held_for_streaming());
+        WORLD_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).presented(pass, now_ms, held);
+    }
+}
+
+/// Whether a submission's time matters here: only where a slow one is answered by single
+/// submits ([`note_submit_elapsed_ms`]).
+pub(crate) fn watches_submits() -> bool {
+    matches!(intel_single_submit_mode(), SingleSubmitMode::Auto | SingleSubmitMode::Warm)
 }
 
 /// Records a slow (>800 ms) submission duration so `auto` single-submit engages
@@ -405,10 +602,18 @@ pub(crate) fn note_submit_elapsed_ms(elapsed_ms: u64, now_ms: u64) {
 
 /// Pure evaluator for whether a batch of `list_count` command lists should be
 /// submitted one list per `ExecuteCommandLists` call.
+///
+/// What it is for: Windows resets a card that is over two seconds at one packet, and a large
+/// batch of a world's first frames was such a packet. `world` is the world frames shown before
+/// this one, `None` without a world ([`WorldFrames::before_this_one`]). Pipelines that wait to
+/// be made (`making`) say that a world is being got ready, but only while none is shown: they
+/// are the processor's work and make no batch longer. In play eight of them wait for minutes on
+/// end, and each frame went out as 150 to 300 submissions.
 pub(crate) fn single_submit_eval(
     mode: SingleSubmitMode,
     list_count: usize,
     presented_frames: u64,
+    world: Option<u64>,
     making: u64,
     now_ms: u64,
     last_slow_ms: u64,
@@ -419,12 +624,14 @@ pub(crate) fn single_submit_eval(
     match mode {
         SingleSubmitMode::Off => None,
         SingleSubmitMode::Always => Some("always"),
-        SingleSubmitMode::Auto => {
+        SingleSubmitMode::Auto | SingleSubmitMode::Warm => {
             if presented_frames == 0 && list_count >= 8 {
                 Some("first-world-frame")
-            } else if presented_frames > 0 && presented_frames <= WORLD_ENTRY_FRAMES {
+            } else if (1..=WORLD_ENTRY_FRAMES).contains(&presented_frames) {
+                Some("first-frames")
+            } else if world.is_some_and(|shown| shown < WORLD_ENTRY_FRAMES) {
                 Some("world-entry-frames")
-            } else if making >= 8 {
+            } else if making >= 8 && (world.is_none() || mode == SingleSubmitMode::Warm) {
                 Some("shader-warm-burst")
             } else if last_slow_ms != 0
                 && now_ms.saturating_sub(last_slow_ms) <= SLOW_SUBMIT_COOLDOWN_MS
@@ -444,22 +651,26 @@ pub(crate) fn single_submit_active(list_count: usize, now_ms: u64) -> bool {
     if mode == SingleSubmitMode::Off || list_count <= 1 {
         return false;
     }
+    let (pass, held) = (crate::draw::last_heap_pass(), crate::pager::held_for_streaming());
     let reason = single_submit_eval(
         mode,
         list_count,
         PRESENTED_FRAMES.load(Ordering::Relaxed),
+        WORLD_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).before_this_one(pass, now_ms, held),
         crate::pipeline::making(),
         now_ms,
         LAST_SLOW_SUBMIT_MS.load(Ordering::Relaxed),
     );
-    if let Some(why) = reason
-        && !SINGLE_SUBMIT_LOGGED.swap(true, Ordering::Relaxed)
+    if SINGLE_NOW.swap(reason.is_some(), Ordering::Relaxed) != reason.is_some()
+        && SINGLE_CHANGES.fetch_add(1, Ordering::Relaxed) < SINGLE_CHANGES_SAID
     {
         tracing::info!(
             mode = mode.label(),
-            reason = why,
+            reason = reason.unwrap_or("over"),
             lists = list_count,
-            "intel single-submit: submitting command lists individually during world entry / warmup (XIAOHU_INTEL_SINGLE_SUBMIT=0 disables)"
+            pipelines_waiting = crate::pipeline::making(),
+            "intel single-submit: command lists go out {} from here on (XIAOHU_INTEL_SINGLE_SUBMIT)",
+            if reason.is_some() { "one by one" } else { "together" }
         );
     }
     reason.is_some()
@@ -522,11 +733,20 @@ pub(crate) fn log_intel_switches(is_intel: bool, device_id: u32) {
         heap_retire = u8::from(intel_heap_retire()),
         mesh_rest = crate::mesh_rest::mode().label(),
         worker_cap = u8::from(intel_worker_cap()),
+        frame_compiles = u8::from(intel_frame_compiles()),
         shared_roots = u8::from(intel_shared_roots()),
+        upload_ahead_short = u8::from(upload_ahead_short()),
+        ray_bins = u8::from(crate::shader_replace::ray_bins_translated()),
+        depth_only_pixels = u8::from(crate::depth_pixel::on()),
         every_thread_waits = u8::from(xiaohu_shader::emit::every_thread_waits()),
         mesh_fold = u8::from(xiaohu_shader::emit::intel_mesh_fold()),
         "intel switches: effective settings"
     );
+    if test_vendor && !is_intel {
+        tracing::info!(
+            "intel pose (XIAOHU_TEST_VENDOR=intel): still by this PC's own card: {POSE_KEEPS}"
+        );
+    }
 }
 
 /// Compact summary of every `XIAOHU_INTEL_*` workaround switch currently active
@@ -566,8 +786,17 @@ pub(crate) fn active_intel_switches_summary() -> String {
     if intel_worker_cap() {
         active.push("worker_cap=1".to_owned());
     }
+    if intel_frame_compiles() {
+        active.push("frame_compiles=1".to_owned());
+    }
     if intel_shared_roots() {
         active.push("shared_roots=1".to_owned());
+    }
+    if crate::shader_replace::ray_bins_translated() {
+        active.push("ray_bins=1".to_owned());
+    }
+    if crate::depth_pixel::on() {
+        active.push("depth_only_pixels=1".to_owned());
     }
     if xiaohu_shader::emit::every_thread_waits() {
         active.push("every_thread_waits=1".to_owned());
@@ -593,8 +822,20 @@ mod tests {
         assert_eq!(generation(0x56a5), Some(IntelGen::Alchemist)); // Arc A380
         assert_eq!(generation(0xe20b), Some(IntelGen::Battlemage)); // Arc B580
         assert_eq!(generation(0xe20c), Some(IntelGen::Battlemage)); // Arc B570
+        assert_eq!(generation(0x7d55), Some(IntelGen::Alchemist)); // Meteor Lake, built in
+        assert_eq!(generation(0x64a0), Some(IntelGen::Battlemage)); // Arc 140V, built in
         assert_eq!(generation(0x2786), None); // NVIDIA RTX 4070
         assert_eq!(generation(0x7590), None); // AMD RX 9060 XT
+        assert_eq!(generation(0), None);
+    }
+
+    #[test]
+    fn a_switch_is_read_once_from_the_time_the_card_is_known() {
+        let cell = OnceLock::new();
+        assert!(!kept(&cell, false, || false), "no card yet");
+        assert!(kept(&cell, false, || true), "read again");
+        assert!(kept(&cell, true, || true));
+        assert!(kept(&cell, true, || panic!("read again")));
     }
 
     #[test]
@@ -632,6 +873,14 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_poses_goes_by_intels_rules_on_any_card() {
+        for vendor in [0, 0x10de, 0x1002, 0x8086] {
+            assert_eq!(rules_vendor_for(vendor, false), vendor, "{vendor:#06x} as it is");
+            assert_eq!(rules_vendor_for(vendor, true), PCI_VENDOR_INTEL, "{vendor:#06x} posing");
+        }
+    }
+
+    #[test]
     fn several_compiles_at_a_time_need_the_compiler_lock_off() {
         assert!(igc_lock_default(true, false), "Intel: one compile at a time");
         assert!(!igc_lock_default(true, true), "the workers would wait for each other");
@@ -663,37 +912,121 @@ mod tests {
             SingleSubmitMode::Always
         );
 
-        // Off never splits; single list never splits.
-        assert_eq!(single_submit_eval(SingleSubmitMode::Off, 16, 0, 50, 1000, 900), None);
-        assert_eq!(single_submit_eval(SingleSubmitMode::Always, 1, 0, 50, 1000, 900), None);
-        assert_eq!(
-            single_submit_eval(SingleSubmitMode::Always, 4, 100, 0, 99_000, 0),
-            Some("always")
-        );
+        assert_eq!(parse_single_submit_mode(Some("warm"), true), SingleSubmitMode::Warm);
 
-        // Auto: first world frame (>=8 lists before first present), world entry frames, steady state off.
-        assert_eq!(single_submit_eval(SingleSubmitMode::Auto, 4, 0, 0, 1000, 0), None);
-        assert_eq!(
-            single_submit_eval(SingleSubmitMode::Auto, 8, 0, 0, 1000, 0),
-            Some("first-world-frame")
-        );
-        assert_eq!(
-            single_submit_eval(SingleSubmitMode::Auto, 3, 5, 0, 1000, 0),
-            Some("world-entry-frames")
-        );
-        assert_eq!(single_submit_eval(SingleSubmitMode::Auto, 16, 20, 0, 10_000, 0), None);
-        assert_eq!(
-            single_submit_eval(SingleSubmitMode::Auto, 16, 20, 8, 10_000, 0),
-            Some("shader-warm-burst")
-        );
-        assert_eq!(
-            single_submit_eval(SingleSubmitMode::Auto, 16, 20, 0, 12_000, 10_000),
-            Some("slow-submit-cooldown")
-        );
-        assert_eq!(
-            single_submit_eval(SingleSubmitMode::Auto, 16, 20, 0, 16_000, 10_000),
-            None
-        );
+        // Off never splits; single list never splits.
+        let eval = single_submit_eval;
+        assert_eq!(eval(SingleSubmitMode::Off, 16, 0, None, 50, 1000, 900), None);
+        assert_eq!(eval(SingleSubmitMode::Always, 1, 0, None, 50, 1000, 900), None);
+        assert_eq!(eval(SingleSubmitMode::Always, 4, 100, Some(90), 0, 99_000, 0), Some("always"));
+
+        // Auto: the run's first frames.
+        let auto = SingleSubmitMode::Auto;
+        assert_eq!(eval(auto, 4, 0, None, 0, 1000, 0), None);
+        assert_eq!(eval(auto, 8, 0, None, 0, 1000, 0), Some("first-world-frame"));
+        assert_eq!(eval(auto, 3, 5, None, 0, 1000, 0), Some("first-frames"));
+        assert_eq!(eval(auto, 16, 20, None, 0, 10_000, 0), None, "a menu with nothing to make");
+        // While the world loads, and its first ten frames, however late in the run.
+        assert_eq!(eval(auto, 16, 20, None, 8, 10_000, 0), Some("shader-warm-burst"));
+        assert_eq!(eval(auto, 16, 9_000, Some(0), 0, 10_000, 0), Some("world-entry-frames"));
+        assert_eq!(eval(auto, 16, 9_000, Some(9), 0, 10_000, 0), Some("world-entry-frames"));
+        // In play, however many pipelines wait.
+        assert_eq!(eval(auto, 16, 9_000, Some(10), 5_000, 10_000, 0), None);
+        // Behind a slow submission, there too.
+        assert_eq!(eval(auto, 16, 9_000, Some(500), 0, 12_000, 10_000), Some("slow-submit-cooldown"));
+        assert_eq!(eval(auto, 16, 9_000, Some(500), 0, 16_000, 10_000), None);
+        // The rule before 3.5.2.
+        assert_eq!(eval(SingleSubmitMode::Warm, 16, 9_000, Some(500), 8, 10_000, 0), Some("shader-warm-burst"));
+    }
+
+    /// Presents and submissions 16 ms apart, unless a test moves the clock itself.
+    struct Screen {
+        world: WorldFrames,
+        now_ms: u64,
+        held: bool,
+    }
+
+    impl Screen {
+        fn new() -> Self {
+            Screen { world: WorldFrames::NONE, now_ms: 1_000, held: false }
+        }
+
+        fn present(&mut self, pass: u64) {
+            self.now_ms += 16;
+            self.world.presented(pass, self.now_ms, self.held);
+        }
+
+        fn before(&self, pass: u64) -> Option<u64> {
+            self.world.before_this_one(pass, self.now_ms + 8, self.held)
+        }
+
+        /// `frames` frames of a world, the last one's pass.
+        fn play(&mut self, from: u64, frames: u64) -> u64 {
+            for pass in from..from + frames {
+                self.present(pass);
+            }
+            from + frames - 1
+        }
+    }
+
+    #[test]
+    fn a_world_begins_with_the_first_pass_after_a_dark_screen() {
+        let mut s = Screen::new();
+        // The menus: no pass at all.
+        for _ in 0..300 {
+            s.present(0);
+            assert_eq!(s.before(0), None);
+        }
+        // The first world frame is recorded: known before it is submitted.
+        assert_eq!(s.before(301), Some(0));
+        for n in 1..=20 {
+            s.present(300 + n);
+            assert_eq!(s.before(301 + n), Some(n));
+        }
+        // One present may see two passes and the next ones none: still play.
+        for _ in 0..DARK_PRESENTS - 1 {
+            s.present(320);
+            assert_eq!(s.before(320), Some(20));
+        }
+        s.present(325);
+        assert_eq!(s.before(325), Some(21));
+        // A loading screen, and the next world counts from the start.
+        for _ in 0..DARK_PRESENTS {
+            s.present(325);
+        }
+        assert_eq!(s.before(325), None);
+        assert_eq!(s.before(700), Some(0));
+        s.present(700);
+        assert_eq!(s.before(701), Some(1));
+    }
+
+    #[test]
+    fn a_world_that_stood_still_counts_from_the_start_without_a_dark_screen() {
+        // A journey: the old world on the screen, one long frame, the new one.
+        let mut s = Screen::new();
+        let last = s.play(1, 500);
+        assert_eq!(s.before(last + 1), Some(500));
+        s.now_ms += WORLD_GAP_MS + 1;
+        assert_eq!(s.before(last + 1), Some(0), "its first frame, before it is submitted");
+        assert_eq!(s.before(last), Some(0), "also where the present before saw its pass");
+        s.present(last + 1);
+        assert_eq!(s.before(last + 2), Some(1));
+        let last = s.play(last + 2, 9);
+        assert_eq!(s.before(last + 1), Some(WORLD_ENTRY_FRAMES), "and ten frames later it is over");
+        // A short hitch is none.
+        s.now_ms += WORLD_GAP_MS / 2;
+        assert_eq!(s.before(last + 1), Some(WORLD_ENTRY_FRAMES));
+
+        // The title holds the game for its streaming, with a picture on the screen.
+        let last = s.play(last + 1, 300);
+        s.held = true;
+        assert_eq!(s.before(last + 1), Some(0));
+        let last = s.play(last + 1, 60);
+        assert_eq!(s.before(last + 1), Some(0), "as long as it holds");
+        s.held = false;
+        assert_eq!(s.before(last + 1), Some(1), "and the first frames behind it");
+        let last = s.play(last + 1, 9);
+        assert_eq!(s.before(last + 1), Some(WORLD_ENTRY_FRAMES));
     }
 
     #[test]

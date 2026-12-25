@@ -372,7 +372,7 @@ pub(crate) fn on_device_created(
                         result_name(res)
                     ))
                 } else {
-                    let min_interval_us = interval_us_for_fps_cap(crate::frame::fps_cap());
+                    let min_interval_us = interval_us_for_fps_cap(crate::frame::fps_cap_beside_clock());
                     let params = XellSleepParams::new(min_interval_us, true);
                     // SAFETY: live XeLL context and valid sleep params.
                     let sres = unsafe { (api.set_sleep_mode)(ctx, &params) };
@@ -462,7 +462,7 @@ pub fn tick_begin() {
 
     // Update minimum interval if the user changed the FPS cap live.
     if active.sleep_enabled {
-        let wanted_us = interval_us_for_fps_cap(crate::frame::fps_cap());
+        let wanted_us = interval_us_for_fps_cap(crate::frame::fps_cap_beside_clock());
         let mut last = active
             .last_interval_us
             .lock()

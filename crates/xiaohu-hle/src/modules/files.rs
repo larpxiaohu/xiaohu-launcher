@@ -903,6 +903,129 @@ fn try_read_file_bounced(
         })
 }
 
+// Reads that fail. The title asks for a refused read again without end: the
+// read at a position (title+0x314200) gives up at the errors 6, 38 and 87 only
+// and else asks again after a `Sleep(1)`, the plain one (title+0x3142e0) at
+// once and at any error. A bad sector or a drive that dropped off is then a
+// loading picture that never ends, or a processor held for ever.
+
+/// From this many refusals of the same read on, each waits a little before the
+/// title hears of it, and a page that is only guarded again is worth a line.
+const REFUSED_FOR_LONG: u32 = 64;
+const REFUSED_NAP: std::time::Duration = std::time::Duration::from_millis(10);
+/// Lines about refused reads in one run of the game, at most.
+const REFUSED_LINES: u32 = 100;
+
+/// The last read of a thread, if it was refused: what was asked for (file,
+/// buffer, bytes), and how often in a row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RefusedRead {
+    asked: (usize, usize, u32),
+    times: u32,
+}
+
+impl RefusedRead {
+    const NONE: Self = Self { asked: (0, 0, 0), times: 0 };
+
+    /// This one after a read of `asked` that ended with `error`.
+    fn after(self, asked: (usize, usize, u32), error: u32) -> Self {
+        use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING};
+        // The end of the file, and a read still under way: nothing was refused.
+        if matches!(error, ERROR_HANDLE_EOF | ERROR_IO_PENDING) {
+            return Self::NONE;
+        }
+        let before = if self.asked == asked { self.times } else { 0 };
+        Self { asked, times: before.saturating_add(1) }
+    }
+
+    /// Whether this refusal is worth a line. The first ones at a page guarded
+    /// again are ours, and the title's next try cures them.
+    fn worth_a_line(self, error: u32) -> bool {
+        self.times.is_power_of_two()
+            && (error != windows_sys::Win32::Foundation::ERROR_NOACCESS
+                || self.times >= REFUSED_FOR_LONG)
+    }
+
+    fn worth_a_nap(self) -> bool {
+        self.times >= REFUSED_FOR_LONG
+    }
+}
+
+/// Whether a read refused again and again waits a little each time
+/// (`XIAOHU_READ_REFUSED_NAP` / `VICTORY_READ_REFUSED_NAP`, on unless an off
+/// word is given).
+fn read_refused_nap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_READ_REFUSED_NAP", "VICTORY_READ_REFUSED_NAP")
+            .unwrap_or(true)
+    })
+}
+
+/// The name of an open file, without its folders.
+fn file_name_of(file: *mut c_void) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_TYPE_DISK, FileNameInfo, GetFileInformationByHandleEx, GetFileType,
+    };
+    // `FILE_NAME_INFO`: the bytes of the name, then the name in UTF-16.
+    let mut info = [0u32; 1 + 512];
+    // SAFETY: plain calls on the caller's handle, with a buffer of that size.
+    let named = unsafe {
+        GetFileType(file) == FILE_TYPE_DISK
+            && GetFileInformationByHandleEx(
+                file,
+                FileNameInfo,
+                info.as_mut_ptr().cast(),
+                size_of_val(&info) as u32,
+            ) != 0
+    };
+    if !named {
+        return None;
+    }
+    let units = (info[0] as usize / 2).min((info.len() - 1) * 2);
+    // SAFETY: two units to each dword behind the first.
+    let path = unsafe { std::slice::from_raw_parts(info.as_ptr().add(1).cast::<u16>(), units) };
+    path.rsplit(|&unit| unit == u16::from(b'\\')).next().map(String::from_utf16_lossy)
+}
+
+/// Notes how a `ReadFile` ended, before the title hears of it. Its last error
+/// stays as it is.
+fn read_ended(file: *mut c_void, buffer: *mut u8, len: u32, done: i32) {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    thread_local! {
+        static REFUSED: std::cell::Cell<RefusedRead> =
+            const { std::cell::Cell::new(RefusedRead::NONE) };
+    }
+    if done != 0 {
+        if REFUSED.get().times != 0 {
+            REFUSED.set(RefusedRead::NONE);
+        }
+        return;
+    }
+    // SAFETY: plain call.
+    let error = unsafe { GetLastError() };
+    let refused = REFUSED.get().after((file as usize, buffer as usize, len), error);
+    REFUSED.set(refused);
+    if refused.times == 0 {
+        return;
+    }
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if refused.worth_a_line(error) && LINES.fetch_add(1, Ordering::Relaxed) < REFUSED_LINES {
+        tracing::warn!(
+            times = refused.times,
+            error,
+            len,
+            name = ?file_name_of(file).unwrap_or_default(),
+            "ReadFile: Windows refused a read of a file, and the game asks for the same piece again (times: in a row)"
+        );
+    }
+    if refused.worth_a_nap() && read_refused_nap() {
+        std::thread::sleep(REFUSED_NAP);
+    }
+    // SAFETY: plain call.
+    unsafe { SetLastError(error) };
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -919,6 +1042,7 @@ pub extern "system" fn ReadFile(
     {
         note_large_bounce(len);
         if let Some(done) = try_read_file_bounced(file, buffer, len, read, host_read) {
+            read_ended(file, buffer, len, done);
             return done;
         }
     }
@@ -966,6 +1090,7 @@ pub extern "system" fn ReadFile(
     // The title reads the read's own error, not one of the telling's.
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
+    read_ended(file, buffer, len, done);
     done
 }
 
@@ -1549,6 +1674,62 @@ mod tests {
             title_io::sent(GENERIC_READ, OVERLAPPED | NO_BUFFERING, true),
             OVERLAPPED | NO_BUFFERING
         );
+    }
+
+    #[test]
+    fn a_refused_read_is_said_at_powers_of_two_and_waits_from_the_64th_on() {
+        let asked = (4, 0x1000, 512);
+        let mut refused = RefusedRead::NONE;
+        let (mut said, mut naps) = (Vec::new(), 0);
+        for _ in 0..100 {
+            refused = refused.after(asked, 23);
+            if refused.worth_a_line(23) {
+                said.push(refused.times);
+            }
+            naps += u32::from(refused.worth_a_nap());
+        }
+        assert_eq!(said, [1, 2, 4, 8, 16, 32, 64]);
+        assert_eq!(naps, 37);
+        // Another read counts anew; the end of a file and a read still under
+        // way are no refusals.
+        assert_eq!(refused.after((4, 0x2000, 512), 23).times, 1);
+        assert_eq!(refused.after(asked, 38), RefusedRead::NONE);
+        assert_eq!(refused.after(asked, 997), RefusedRead::NONE);
+    }
+
+    #[test]
+    fn a_page_guarded_again_is_said_only_when_it_lasts() {
+        let mut refused = RefusedRead::NONE;
+        let said: Vec<u32> = (0..200)
+            .filter_map(|_| {
+                refused = refused.after((4, 0x1000, 512), 998);
+                refused.worth_a_line(998).then_some(refused.times)
+            })
+            .collect();
+        assert_eq!(said, [64, 128]);
+    }
+
+    #[test]
+    fn a_noted_read_keeps_its_error_and_an_open_file_has_a_name() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        let path = std::env::temp_dir().join(format!("xiaohu-refused-{}.bin", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        let handle = file.as_raw_handle();
+        let mut into = [0u8; 16];
+        let began = std::time::Instant::now();
+        for _ in 0..66 {
+            // SAFETY: plain calls.
+            unsafe { SetLastError(23) };
+            read_ended(handle, into.as_mut_ptr(), 16, 0);
+            assert_eq!(unsafe { GetLastError() }, 23);
+        }
+        // The last three waited 10 ms each.
+        assert!(began.elapsed() >= REFUSED_NAP * 2);
+        assert_eq!(file_name_of(handle), path.file_name().map(|n| n.to_string_lossy().into_owned()));
+        assert_eq!(file_name_of(std::ptr::null_mut()), None);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

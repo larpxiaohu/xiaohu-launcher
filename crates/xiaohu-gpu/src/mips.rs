@@ -1094,7 +1094,7 @@ fn ahead_pool() -> Option<&'static AheadQueue> {
             AHEAD_BACKLOG,
             |name| {
                 xiaohu_tracy::thread_name(name);
-                crate::host::frame_thread();
+                crate::host::texture_thread();
                 crate::work_queue::set_below_normal_priority();
                 crate::ceiling::joins(crate::ceiling::Work::Lands);
             },
@@ -1130,7 +1130,7 @@ fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> 
     let thread = THREAD.get_or_init(|| {
         let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
         let work = move || {
-            crate::host::frame_thread();
+            crate::host::texture_thread();
             let _bg = crate::hitch::bg_alloc_scope();
             for hosted in receive {
                 if let Err(skip) = make_ahead_of(
@@ -1475,6 +1475,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
+    let mut early = None;
     let trim = with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             premise(kind, || format!("issued({handle:#x})"));
@@ -1482,7 +1483,14 @@ pub fn issued(handle: u64) {
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return false };
         match r.changes.iter_mut().rev().find(|c| !c.issued) {
-            Some(c) => c.issued = true,
+            Some(c) => {
+                c.issued = true;
+                if let Some(hosted) = &c.hosted
+                    && makes_early(crate::perf_flags::tex_ahead_early(), c.open, c.found, hosted.settled())
+                {
+                    early = Some(Arc::downgrade(hosted));
+                }
+            }
             None => {
                 premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open"));
                 return false;
@@ -1490,9 +1498,19 @@ pub fn issued(handle: u64) {
         }
         advance(&mut m.store, handle, r)
     });
+    if let Some(hosted) = early {
+        crate::alloc_bg::enqueue_early_texture(hosted);
+    }
     if trim {
         trim_store();
     }
+}
+
+/// Whether the texture of a change just asked for is made while its reads are
+/// under way (`XIAOHU_TEX_AHEAD_EARLY`): reads are open, it is no texture of
+/// the store's and none has made it.
+fn makes_early(on: bool, open: u32, found: bool, settled: bool) -> bool {
+    on && open > 0 && !found && !settled
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -4016,7 +4034,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         if has_upload
             && !crate::perf_flags::loaded_tex_ahead()
             && !crate::perf_flags::mip_handles_ahead()
-            && crate::perf_flags::alloc_off_frame()
+            && crate::perf_flags::loaded_tex_bg()
             && let Some(hosted) = &hosted
         {
             crate::alloc_bg::enqueue_texture(Arc::downgrade(hosted));
@@ -6300,6 +6318,15 @@ mod tests {
         assert!(usable_card_figures(None).is_none());
         assert!(usable_card_figures(Some(zero_budget)).is_none());
         assert_eq!(usable_card_figures(Some(valid_budget)).map(|f| f.budget), Some(8 * GIB));
+    }
+
+    #[test]
+    fn only_a_change_with_open_reads_has_its_texture_made_early() {
+        assert!(makes_early(true, 1, false, false));
+        assert!(!makes_early(false, 1, false, false), "switched off");
+        assert!(!makes_early(true, 0, false, false), "nothing to wait for: its completion makes it");
+        assert!(!makes_early(true, 1, true, false), "the store's texture");
+        assert!(!makes_early(true, 1, false, true), "made already");
     }
 
     #[test]

@@ -8162,6 +8162,7 @@ fn try_rearm_retired_heaps() -> bool {
         if host.has_buffer_changes() && FRAME_PASS_WAITING.load(Ordering::Acquire) == 0 {
             let pending = host.buffer_changes_len();
             if pending >= PRERESOLVE_WORLD_GATE_MIN_WRITES {
+                let _raised = crate::ceiling::raise();
                 let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&host_ptr))
                     && picks.foreground_passed
@@ -8253,6 +8254,9 @@ fn preresolve_worker_loop() {
         }
     }
     crate::shadow::set_preresolve_worker_thread();
+    // With `XIAOHU_LOCK_CEILING=2`: normal priority while it holds `HEAP_PICKS`,
+    // which a list's first pass over the heap waits for.
+    crate::ceiling::joins(crate::ceiling::Work::Keeps);
 
     let mut rr = 0usize;
     let mut idle_streak = 0usize;
@@ -8380,6 +8384,7 @@ fn preresolve_step(
     let host_ptr = std::ptr::from_ref(host) as usize;
     let opt_pass = crate::perf_flags::opt_heap_pass_opt();
     let popped = {
+        let _raised = crate::ceiling::raise();
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         if FRAME_PASS_WAITING.load(Ordering::Acquire) > 0 {
             return Idle;
@@ -8541,6 +8546,7 @@ fn preresolve_step(
     let deferred_count = deferred_out.len() as u64;
 
     let applied = {
+        let _raised = crate::ceiling::raise();
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&host_ptr)) else {
             return Idle;
@@ -13931,6 +13937,12 @@ impl State {
                 }
                 verify_skip_emitted = Some(self.sent.emitted);
             }
+            // What the list holds of the stage changes from here on, and this
+            // may end early: until it is whole again no pipeline that shares
+            // the root signature may count on what it set before.
+            if stage_skip_mode.active() && stage_idx < 2 {
+                self.last_stage[bp][stage_idx] = None;
+            }
             let plan = &stage.plan;
             if crate::perf_flags::full_view_clear()
                 && list.has_synced_twins()
@@ -17432,6 +17444,11 @@ impl State {
         let Some(host_heap) = crate::descriptor::heap(heap_key as This).host() else {
             return false;
         };
+        // The pass that draws a twin into its plane leaves a heap of its own
+        // on the list, which `ensure_heaps` does not know of.
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
         if !self.ensure_heaps(list) {
             return false;
         }
@@ -22606,7 +22623,17 @@ impl State {
         } else if !self.input_buffers(list, p.slots, indexed) {
             return None;
         }
-        self.targets_used(list);
+        // As in `prepare_resolved`: a target that changes hands can take the
+        // mesh pipeline off the list (`crate::mesh_rest`, Intel cards).
+        if prep_fast && crate::mesh_rest::mode() == crate::mesh_rest::Mode::Off {
+            self.targets_used(list);
+        } else {
+            let rests_before_targets = list.rests();
+            self.targets_used(list);
+            if list.rests() != rests_before_targets && !self.bind::<CAMERA>(list, p, false, draw_kind) {
+                return None;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if crate::copystat::deep_checks() {
             use std::hash::{Hash, Hasher};

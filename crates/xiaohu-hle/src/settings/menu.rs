@@ -466,6 +466,8 @@ pub(super) struct Menu {
     /// Earliest instant a debounced `When::Reset` block change may be handed
     /// over while the settings menu remains open (`None` when idle or flushed on close).
     pub(super) reset_hold_until: Option<Instant>,
+    /// When a step in the upscaler's rows is handed on ([`give_or_rest`]); `None` with none waiting.
+    upscaler_hold_until: Option<Instant>,
     /// The session and total minutes shown last (the menu is shown again when
     /// they change while it is open).
     playtime: Option<crate::playtime::Minutes>,
@@ -521,7 +523,7 @@ fn recorder_offered() -> bool {
 /// settings block touches them, but for the copies of the whole block, and no
 /// listener compares them (build 1.0.2.1, read 24 Dec 2026). They have no row.
 /// Their keys are still read, kept in the files, and cleared by a reset; the
-/// draw distance scale and the performance preset still set `grass_lod`.
+/// draw distance scale still sets `grass_lod`.
 pub(super) const UNREAD: [&str; 5] =
     ["grass_lod", "texture_quality", "desired_fps", "graphics_quality_preset", "sharpen_intensity"];
 
@@ -677,6 +679,14 @@ pub(super) fn set_open_for_test(open: bool) {
     OPEN.store(open, Ordering::Relaxed);
 }
 
+/// The menu itself, open: [`input_take`] then closes and opens it as in play.
+/// For a test in a process of its own, as the menu is the process's.
+#[cfg(test)]
+pub(super) fn open_real_for_test() {
+    *state() = Some(tests::sample_state());
+    OPEN.store(true, Ordering::Release);
+}
+
 #[allow(dead_code)]
 pub fn input(held: u32, anything: bool) -> bool {
     input_with_keys(held, anything, &[])
@@ -710,6 +720,11 @@ pub(crate) fn input_take(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputTa
         return InputTake::None;
     };
     let now = Instant::now();
+    if s.menu.upscaler_hold_until.is_some_and(|due| now >= due) {
+        give_rested(s);
+        // The row says what the upscaler does now.
+        show(s);
+    }
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
@@ -970,6 +985,9 @@ fn close(s: &mut State) {
     crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.reset_hold_until = None;
+    if s.menu.upscaler_hold_until.is_some() {
+        give_rested(s);
+    }
     let sw = Swallow::start(
         s.menu.held,
         s.menu.last_pad_buttons,
@@ -1811,6 +1829,17 @@ fn restart_env_keys_to_clear(startup: &[(String, String)], now: &[(String, Strin
     keys.into_iter().collect()
 }
 
+/// What this start gave itself ([`super::START_FILLED`]), to be cleared as well: the next start decides on it anew.
+/// Only names of ours count, whatever the mark holds.
+fn start_filled_keys(mark: Option<&str>) -> Vec<String> {
+    mark.unwrap_or_default()
+        .split_whitespace()
+        .filter(|name| name.starts_with("XIAOHU_") || name.starts_with("VICTORY_"))
+        .chain([super::START_FILLED])
+        .map(str::to_owned)
+        .collect()
+}
+
 const RESTART_WAIT_OLD_PRIMARY: &str = "XIAOHU_RESTART_WAIT_OLD";
 const RESTART_WAIT_OLD_ALIAS: &str = "VICTORY_RESTART_WAIT_OLD";
 const RESTART_WAIT_TIMEOUT_SECS: u32 = 30;
@@ -1859,7 +1888,8 @@ fn restart_powershell_command_with_wait(
         "Remove-Item Env:VICTORY_PRELOAD -ErrorAction SilentlyContinue; "
     };
     format!(
-        "{wait_prefix}$env:VICTORY_MENU_RESTART='1'; $env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'; {preload_env}& '{}' {args}",
+        "{wait_prefix}$env:VICTORY_MENU_RESTART='{}'; $env:XIAOHU_LAUNCHED_BY='xiaohu-launcher'; {preload_env}& '{}' {args}",
+        crate::modules::lifecycle::hand_over::restart_mark(),
         esc(play)
     )
 }
@@ -1886,8 +1916,9 @@ fn spawn_launcher_restart(play: String, args: String, preload: bool) {
     let flags = restart_creation_flags(xiaohu_core::threads::process_priority_raised());
     let wait_pid = restart_wait_old().then(std::process::id);
     let ps_cmd = restart_powershell_command_with_wait(&play, &args, preload, wait_pid);
-    let clear_keys =
+    let mut clear_keys =
         restart_env_keys_to_clear(super::startup_victory(), &file::victory_txt::read_all());
+    clear_keys.extend(start_filled_keys(std::env::var(super::START_FILLED).ok().as_deref()));
     let mut launched = false;
     for shell in ["pwsh.exe", "powershell.exe"] {
         let mut cmd = std::process::Command::new(shell);
@@ -1933,14 +1964,51 @@ fn trigger_restart(s: &mut State, preload: bool) {
     );
 }
 
+/// Whether a row holds what the player made by hand and no choice between settings: the controller's sticks, dead zones
+/// and vibration. As the buttons' actions, "Reset to Defaults" leaves them, and says so.
+fn is_own_work(def: &super::ExtraDef) -> bool {
+    file::victory_txt::is_controller_line(def.victory_var)
+}
+
+/// Sets every row's value in `settings.ini` to its default. A row can stand on its default over an older choice
+/// there: the launcher empties the row's line in `victory-settings.txt`, and with that line gone the older choice
+/// would be back at the next start. The caller saves the file.
+fn forget_saved_choices(s: &mut State) {
+    for o in &s.opts {
+        if s.file.get(o.def.key).is_some_and(|v| !v.eq_ignore_ascii_case("default")) {
+            s.file.set(o.def.key, "default", o.def.page);
+        }
+    }
+    for ex in s.extras.iter().filter(|ex| !is_own_work(ex.def)) {
+        let default = ex.def.default_idx;
+        if s.file.get(ex.def.key).is_some_and(|v| super::parse_extra(ex.def, v) != Some(default)) {
+            s.file.set_in_section(ex.def.key, ex.def.choices[default].0, "xiaohu");
+        }
+    }
+}
+
+/// Whether a changed row is written to the files at once, or by a caller that changes many.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Files {
+    Write,
+    Leave,
+}
+
+/// Every row to its default. Each file is written once, at the end: one row's change writes both, each write waits for
+/// the drive, and the title's main thread may wait for these settings meanwhile (`super::asking`).
+/// What the player made by hand stays: the controller ([`is_own_work`], and the buttons' actions, which the controller
+/// page resets), the keys in `controls.ini`, folders and other lines of `victory-settings.txt` that are no row's.
 fn reset_all_settings(s: &mut State) {
     for i in 0..s.opts.len() {
         s.opts[i].env = None;
         if s.opts[i].wanted.is_some() {
-            change_opt(s, i, None);
+            set_opt(s, i, None, Files::Leave);
         }
     }
     for i in 0..s.extras.len() {
+        if is_own_work(s.extras[i].def) {
+            continue;
+        }
         s.extras[i].env_fixed = None;
         let def_idx = s.extras[i].def.default_idx;
         // A window an older version left in the files is no choice of the row's (`super::window_of_old`), but
@@ -1948,15 +2016,22 @@ fn reset_all_settings(s: &mut State) {
         let old_window = s.extras[i].def.key == "display_mode"
             && (s.extras[i].current_live_idx() != def_idx || super::window_of_old(s.file.get("display_mode"), &[]));
         if s.extras[i].wanted != def_idx || old_window {
-            change_extra(s, i, def_idx);
+            set_extra(s, i, def_idx, Files::Leave);
         }
     }
-    crate::modules::gameinput::bindings::reset_all();
-    clear_controller_bindings(s);
+    forget_saved_choices(s);
+    if !s.path.as_os_str().is_empty()
+        && let Err(e) = super::save_file(&s.path, &mut s.file)
+    {
+        tracing::warn!("settings: reset: {} not saved ({e})", s.path.display());
+    }
+    // The rows' own lines and their aliases all go, whatever stood in them.
     let managed = super::schema::all_reset_keys();
     let managed_refs: Vec<&str> = managed.iter().map(String::as_str).collect();
-    let _ = file::victory_txt::remove_keys(&managed_refs);
-    s.menu.note = Some("Reset to defaults (live changes applied; restart for resolution/console).".to_owned());
+    if let Err(e) = file::victory_txt::remove_keys(&managed_refs) {
+        tracing::warn!("settings: reset: victory-settings.txt not saved ({e})");
+    }
+    s.menu.note = Some(xiaohu_core::i18n::text("menu.reset.done").to_owned());
 }
 
 fn act_on(s: &mut State, act: u32) {
@@ -2150,7 +2225,7 @@ fn act_on(s: &mut State, act: u32) {
                     return;
                 }
                 s.menu.confirm_action = Some(Action::ResetDefaults);
-                s.menu.note = Some("Confirm RESET TO DEFAULTS? Press Enter / A again (Esc / B cancels).".to_owned());
+                s.menu.note = Some(xiaohu_core::i18n::text("menu.reset.confirm").to_owned());
                 return;
             }
             Entry::Action(Action::ExportSave) => {
@@ -2317,14 +2392,12 @@ fn restore_performance_preset(s: &mut State) {
             sync_victory_for_opt("upscaler_mode", mode_text);
         }
         let menu_open = s.menu.open;
-        let opt = &mut s.opts[index];
-        match opt.when(s.live) {
+        match s.opts[index].when(s.live) {
             When::Now | When::Reset if !def.target.in_block() => {
-                opt.running = value;
-                super::ours(def.target, value.map(|i| def.choices[i].value));
+                give_or_rest(s, index, super::upscaler_rest(), Instant::now());
             }
             w @ (When::Now | When::Reset) => {
-                opt.queued = Some(value);
+                s.opts[index].queued = Some(value);
                 if w == When::Reset && menu_open {
                     s.menu.reset_hold_until = Some(Instant::now() + super::RESET_DEBOUNCE);
                 }
@@ -2405,7 +2478,57 @@ fn follow_legacy_screen_gradient(s: &mut State) {
     );
 }
 
+/// The two rows whose value the title takes with a frame reset of its own that
+/// [`xiaohu_gpu::dlss`] asks for: each makes its render targets anew.
+fn is_upscaler_row(target: Target) -> bool {
+    matches!(target, Target::Upscaler | Target::UpscalerScale)
+}
+
+/// Gives the layer the choice of a row of its own (`wanted`). A choice of the
+/// upscaler's two rows in the open menu waits instead until `rest` has passed
+/// without another step in either, or the menu closes ([`give_rested`]): the
+/// steps in between are no choice, and each would cost a frame of up to 0.8 s
+/// and half a gigabyte or more of new render targets beside the old ones.
+/// Returns whether it waits.
+fn give_or_rest(s: &mut State, o: usize, rest: Duration, now: Instant) -> bool {
+    let opt = &mut s.opts[o];
+    if s.menu.open && is_upscaler_row(opt.def.target) && !rest.is_zero() {
+        s.menu.upscaler_hold_until = Some(now + rest);
+        return true;
+    }
+    opt.running = opt.wanted;
+    super::ours(opt.def.target, opt.wanted.map(|i| opt.def.choices[i].value));
+    false
+}
+
+/// Hands on what [`give_or_rest`] let wait; a row that is back at the value in
+/// force gives nothing. Returns the rows given.
+fn give_rested(s: &mut State) -> Vec<&'static str> {
+    s.menu.upscaler_hold_until = None;
+    let mut given = Vec::new();
+    // A row still held by the environment (`env`) was not stepped.
+    for opt in s.opts.iter_mut().filter(|o| is_upscaler_row(o.def.target) && o.env.is_none()) {
+        let def = opt.def;
+        let value = |pick: Pick| pick.map(|i| def.choices[i].value);
+        let asked = value(opt.wanted);
+        let in_force = opt.running_env.take().map(|(_, v)| v).or(value(opt.running));
+        opt.running = opt.wanted;
+        if asked != in_force {
+            super::ours(def.target, asked);
+            given.push(def.key);
+        }
+    }
+    if !given.is_empty() {
+        tracing::info!("settings: given after the last step: {}", given.join(", "));
+    }
+    given
+}
+
 fn change_opt(s: &mut State, o: usize, to: Pick) {
+    set_opt(s, o, to, Files::Write);
+}
+
+fn set_opt(s: &mut State, o: usize, to: Pick, files: Files) {
     let same_inherited_gradient = s.opts[o].def.key == "screen_gradient"
         && super::legacy_screen_gradient_pick(&s.file, &s.opts).is_some();
     let opt = &mut s.opts[o];
@@ -2419,12 +2542,17 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
     let pick_text = to.map(|i| def.choices[i].text);
     let text = pick_text.unwrap_or("default");
     s.file.set(def.key, text, def.page);
-    let saved = match super::save_file(&s.path, &mut s.file) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = match files {
+        Files::Leave => "written with the other rows".to_owned(),
+        Files::Write => match super::save_file(&s.path, &mut s.file) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        },
     };
-    sync_victory_for_opt(def.key, pick_text);
-    if def.key == "upscaler" && pick_text != Some("off") {
+    if files == Files::Write {
+        sync_victory_for_opt(def.key, pick_text);
+    }
+    if files == Files::Write && def.key == "upscaler" && pick_text != Some("off") {
         // Re-sync `upscaler_mode` so a stale `VICTORY_MENU_DLSS=off` left from an earlier
         // `upscaler = off` does not conflict with `VICTORY_UPSCALER=dlss|fsr` on next launch.
         let mode_text = s
@@ -2435,14 +2563,14 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         sync_victory_for_opt("upscaler_mode", mode_text);
     }
     if def.key == "frame_rate" {
-        super::apply_frame_rate_pacing(to.map(|i| def.choices[i].value));
+        super::apply_frame_rate_pacing(to.map(|i| def.choices[i].value), true);
     }
     if def.key == "upscaler_mode"
         && to.is_some()
         && let Some(u_idx) = s.opts.iter().position(|x| x.def.key == "upscaler")
         && s.opts[u_idx].wanted.is_some_and(|i| s.opts[u_idx].def.choices[i].text == "off")
     {
-        change_opt(s, u_idx, None);
+        set_opt(s, u_idx, None, files);
     }
     let upscaler_is_off = s
         .opts
@@ -2465,12 +2593,12 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
     }
 
     let menu_open = s.menu.open;
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    let takes_effect = s.opts[o].when(s.live);
+    let when = match takes_effect {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
+            if give_or_rest(s, o, super::upscaler_rest(), Instant::now()) {
+                "at the title's frame reset, which Xiaohu asks for once the row is left alone or the menu closed"
+            } else if w == When::Now {
                 "at once, by Xiaohu"
             } else {
                 "at the title's frame reset, which Xiaohu asks for"
@@ -2478,7 +2606,7 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
+            s.opts[o].queued = Some(to);
             if w == When::Reset && menu_open {
                 s.menu.reset_hold_until = Some(Instant::now() + super::RESET_DEBOUNCE);
             }
@@ -2492,11 +2620,11 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
-    let when_short = match opt.when(s.live) {
+    let when_short = match takes_effect {
         When::Now | When::Reset => "now",
         When::Start(_) => "next start",
     };
-    let now_text = opt.text(to);
+    let now_text = s.opts[o].text(to);
     tracing::info!(
         "in effect: changed: key={}; was={}; now={}; source=F1 menu; when={}",
         def.key,
@@ -2516,6 +2644,10 @@ fn change_opt(s: &mut State, o: usize, to: Pick) {
 }
 
 fn change_extra(s: &mut State, idx: usize, to: usize) {
+    set_extra(s, idx, to, Files::Write);
+}
+
+fn set_extra(s: &mut State, idx: usize, to: usize, files: Files) {
     let ex = &mut s.extras[idx];
     let to = to.min(ex.def.choices.len() - 1);
     let def = ex.def;
@@ -2535,6 +2667,10 @@ fn change_extra(s: &mut State, idx: usize, to: usize) {
         if def.live { "now" } else { "next start" }
     );
     s.file.set_in_section(def.key, ini_val, "xiaohu");
+    if files == Files::Leave {
+        println!("settings       menu: {}={ini_val}; written with the other rows", def.key);
+        return;
+    }
     let _ = super::save_file(&s.path, &mut s.file);
     match super::sync_victory_for_extra(def, victory_val) {
         Ok(p) => {
@@ -2901,7 +3037,7 @@ fn action_about(a: Action) -> String {
         Action::PreloadShaders => format!(
             "Saves, closes cleanly, and runs {brand} shader/pipeline preload before restarting the game. Press Enter/A twice."
         ),
-        Action::ResetDefaults => "Resets all F1 menu overrides back to Xiaohu defaults and clears victory-settings.txt. Press Enter/A twice.".to_owned(),
+        Action::ResetDefaults => xiaohu_core::i18n::text("menu.reset.about").to_owned(),
         Action::ExportSave => "Creates a timestamped .zip of your save in Saves beside the game exe (excludes local profile settings).".to_owned(),
         Action::RecordReflections => "Records what the reflections are made of, to find a flicker: closes the menu, 30 frames while you stand still, then 60 while you turn the camera slowly. Notices say when. Up to 3 GB, into the folder the last notice names.".to_owned(),
         Action::ImportSave => "Pick a save .zip or folder from Saves; backs up your current save first and stages the import for next start.".to_owned(),
@@ -3512,6 +3648,10 @@ fn build_pad_bindings_editor_view(s: &State, ed: &PadBindingsEditor) -> MenuView
         } else if ed.cursor < single_end {
             let label = pad_button_label(ed.cursor - 1);
             let mut text = xiaohu_core::i18n::format("pad_bind.menu.row_about", &[&label]);
+            if bindings::BUTTONS[ed.cursor - 1].bit & bindings::EXTRA_BITS != 0 {
+                text.push(' ');
+                text.push_str(xiaohu_core::i18n::text("pad_bind.menu.not_xbox"));
+            }
             if bindings::switched_off() {
                 text.push(' ');
                 text.push_str(xiaohu_core::i18n::text("pad_bind.menu.inactive_note"));
@@ -3987,7 +4127,7 @@ mod tests {
     use std::path::PathBuf;
     use xiaohu_game::settings::SETTINGS;
 
-    fn sample_state() -> State {
+    pub(super) fn sample_state() -> State {
         let mut opts: Vec<super::super::Opt> = SETTINGS
             .iter()
             .map(|def| super::super::Opt {
@@ -4267,13 +4407,18 @@ mod tests {
     #[test]
     fn performance_caps_only_lower_selected_title_values() {
         use super::super::performance_cap;
-        assert_eq!(performance_cap("grass_lod", 1.0), Some(0.5));
-        assert_eq!(performance_cap("grass_lod", 0.25), None);
-        for key in ["directional_shadow_quality", "local_shadow_quality", "water_simulation_quality"] {
+        assert_eq!(performance_cap("object_detail_distance", 1.0), Some(0.75));
+        assert_eq!(performance_cap("object_detail_distance", 0.75), None);
+        assert_eq!(performance_cap("object_detail_distance", 0.5), None);
+        // The sun's map is larger at low (0) than at medium (1), which Series S has.
+        for (title, cap) in [(3.0, Some(1.0)), (2.0, Some(1.0)), (1.0, None), (0.0, None)] {
+            assert_eq!(performance_cap("directional_shadow_quality", title), cap, "{title}");
+        }
+        for key in ["local_shadow_quality", "water_simulation_quality"] {
             assert_eq!(performance_cap(key, 2.0), Some(0.0));
             assert_eq!(performance_cap(key, 0.0), None);
         }
-        for key in ["texture_detail", "texture_quality", "upscaler_mode", "bvh_quality"] {
+        for key in ["grass_lod", "texture_detail", "texture_quality", "upscaler_mode", "bvh_quality"] {
             assert_eq!(performance_cap(key, 3.0), None);
         }
     }
@@ -5574,6 +5719,7 @@ mod tests {
 #[cfg(test)]
 mod swallow_tests {
     use super::*;
+    use super::tests::sample_state;
 
     #[test]
     fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
@@ -6256,6 +6402,68 @@ mod swallow_tests {
     }
 
     #[test]
+    fn steps_in_the_upscalers_rows_are_given_once_when_they_rest() {
+        let _guard = crate::settings::test_globals();
+        let mut s = sample_state();
+        let row = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let (upscaler, mode, sharpening) =
+            (row(&s, "upscaler"), row(&s, "upscaler_mode"), row(&s, "upscaler_sharpening"));
+        let before = (s.opts[upscaler].running, s.opts[mode].running);
+        let rest = Duration::from_millis(1500);
+        let t0 = Instant::now();
+        let step = |s: &mut State, o: usize, to: Pick, at: Instant| {
+            s.opts[o].env = None;
+            s.opts[o].wanted = to;
+            give_or_rest(s, o, rest, at)
+        };
+
+        // Five steps half a second apart in both rows: each puts the hand-over off, none is one.
+        for (n, (o, to)) in [(upscaler, 0), (upscaler, 1), (upscaler, 2), (mode, 0), (mode, 1)].into_iter().enumerate() {
+            let at = t0 + Duration::from_millis(500) * n as u32;
+            assert!(step(&mut s, o, Some(to), at));
+            assert_eq!(s.menu.upscaler_hold_until, Some(at + rest));
+            assert_eq!((s.opts[upscaler].running, s.opts[mode].running), before);
+        }
+        assert_eq!(give_rested(&mut s), ["upscaler", "upscaler_mode"]);
+        assert_eq!((s.opts[upscaler].running, s.opts[mode].running), (Some(2), Some(1)));
+        assert_eq!(s.menu.upscaler_hold_until, None);
+        assert!(give_rested(&mut s).is_empty(), "given once");
+
+        // Round the list and back: nothing.
+        for to in [Some(3), None, Some(0), Some(1), Some(2)] {
+            assert!(step(&mut s, upscaler, to, t0));
+        }
+        assert!(give_rested(&mut s).is_empty());
+
+        // A size from the environment that is no choice of the row's: back at "default" is a change from it, and a
+        // row nobody stepped keeps it.
+        s.opts[mode].env = Some(("0.58".to_owned(), 0.58));
+        s.opts[mode].running_env = s.opts[mode].env.clone();
+        (s.opts[mode].wanted, s.opts[mode].running) = (None, None);
+        assert!(step(&mut s, upscaler, Some(1), t0));
+        assert_eq!(give_rested(&mut s), ["upscaler"]);
+        assert!(step(&mut s, mode, Some(1), t0) && step(&mut s, mode, None, t0));
+        assert_eq!(give_rested(&mut s), ["upscaler_mode"]);
+
+        // Closing the menu does not wait.
+        assert!(step(&mut s, upscaler, Some(2), t0));
+        close(&mut s);
+        assert_eq!(s.opts[upscaler].running, Some(2));
+        assert_eq!(s.menu.upscaler_hold_until, None);
+
+        // At once: with the menu closed, for the other rows, and with the wait switched off.
+        assert!(!step(&mut s, upscaler, Some(1), t0));
+        s.menu.open = true;
+        assert!(!step(&mut s, sharpening, Some(1), t0));
+        assert!(!give_or_rest(&mut s, upscaler, Duration::ZERO, t0));
+        assert_eq!(s.menu.upscaler_hold_until, None);
+
+        super::super::ours(Target::Upscaler, None);
+        super::super::ours(Target::UpscalerScale, None);
+        super::super::ours(Target::Sharpening, None);
+    }
+
+    #[test]
     fn a_setting_nothing_reads_has_no_row_but_is_still_reset_and_cleared() {
         for key in UNREAD {
             assert!(!opt_offered(key), "{key}");
@@ -6313,6 +6521,84 @@ mod swallow_tests {
     }
 
     #[test]
+    fn restart_leaves_out_what_the_start_gave_itself() {
+        let mark = "XIAOHU_COMMON_PIPELINES VICTORY_COMMON_PIPELINES";
+        let mark = super::super::start_filled_with(Some(mark), "XIAOHU_LOG_FILE");
+        assert_eq!(mark, "XIAOHU_COMMON_PIPELINES VICTORY_COMMON_PIPELINES XIAOHU_LOG_FILE");
+        assert_eq!(super::super::start_filled_with(Some(&mark), "XIAOHU_LOG_FILE"), mark, "named once");
+        assert_eq!(super::super::start_filled_with(None, "XIAOHU_LOG_FILE"), "XIAOHU_LOG_FILE");
+        assert_eq!(
+            start_filled_keys(Some(&mark)),
+            ["XIAOHU_COMMON_PIPELINES", "VICTORY_COMMON_PIPELINES", "XIAOHU_LOG_FILE", "XIAOHU_START_FILLED"]
+        );
+        // Set by the player, so not in the mark: they come along. Nothing but our own names is ever taken out.
+        assert_eq!(start_filled_keys(None), ["XIAOHU_START_FILLED"]);
+        assert_eq!(start_filled_keys(Some("PATH  LOCALAPPDATA ")), ["XIAOHU_START_FILLED"]);
+        for key in ["XIAOHU_COMMON_PIPELINES", "XIAOHU_LOG_FILE", "XIAOHU_TWO_TIER"] {
+            assert!(!restart_env_keys_to_clear(&[], &[]).iter().any(|k| k == key), "{key} was set by hand");
+        }
+    }
+
+    #[test]
+    fn a_reset_writes_each_file_once() {
+        let _guard = crate::settings::test_globals();
+        let _bind_lock = crate::modules::gameinput::bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = xiaohu_core::test_home::TestHome::new("reset-one-write");
+        let queued = QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+        std::fs::write(
+            home.victory_settings(),
+            "XIAOHU_SETTING_WATER_QUALITY=high\r\nXIAOHU_LOAD_TIP=short\r\nXIAOHU_PAD_LEFT_DEADZONE=10\r\n\
+             VICTORY_CUSTOM_KEEP=42\r\n",
+        )
+        .unwrap();
+        let mut s = sample_state();
+        s.menu.open = false;
+        s.path = home.path().join("settings.ini");
+        // The text's language is the whole process's.
+        for o in s.opts.iter_mut().filter(|o| o.def.key == "language") {
+            (o.wanted, o.running) = (None, None);
+        }
+        s.file = crate::settings::file::File::parse("[xiaohu]\npad_left_dead = 10\n[controller]\nbind_a = pad:b\n");
+        let dead = s.extras.iter().position(|e| e.def.key == "pad_left_dead").unwrap();
+        let ten = s.extras[dead].def.choices.iter().position(|c| c.0 == "10").unwrap();
+        s.extras[dead].wanted = ten;
+        let mut changed = 0;
+        for i in 0..s.extras.len() {
+            let def = s.extras[i].def;
+            // Rows that only take effect at the next start: nothing of this process is touched.
+            if !def.live && def.choices.len() > 1 && !is_own_work(def) {
+                s.extras[i].wanted = (def.default_idx + 1) % def.choices.len();
+                s.file.set_in_section(def.key, def.choices[s.extras[i].wanted].0, "xiaohu");
+                changed += 1;
+            }
+        }
+        changed += s.opts.iter().filter(|o| o.wanted.is_some()).count();
+        assert!(changed > 10, "{changed}");
+
+        crate::settings::INI_SAVES.with(|n| n.set(0));
+        reset_all_settings(&mut s);
+        assert_eq!(crate::settings::INI_SAVES.with(std::cell::Cell::get), 2, "settings.ini and victory-settings.txt");
+        QUEUED.store(queued, std::sync::atomic::Ordering::Relaxed);
+
+        assert!(s.opts.iter().all(|o| o.wanted.is_none()));
+        assert!(s.extras.iter().filter(|e| !is_own_work(e.def)).all(|e| e.wanted == e.def.default_idx));
+        assert_eq!(s.extras[dead].wanted, ten, "the dead zone is the player's own work");
+        let ini = std::fs::read_to_string(&s.path).unwrap();
+        assert!(ini.lines().any(|l| l == "upscaler = default"), "{ini:?}");
+        assert!(ini.contains("bind_a = pad:b") && ini.contains("pad_left_dead = 10"), "{ini:?}");
+        let lines = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(lines.contains("VICTORY_CUSTOM_KEEP=42") && lines.contains("XIAOHU_PAD_LEFT_DEADZONE=10"), "{lines:?}");
+        assert!(!lines.contains("WATER_QUALITY") && !lines.contains("LOAD_TIP"), "{lines:?}");
+
+        // One row alone is written at once, as before.
+        crate::settings::INI_SAVES.with(|n| n.set(0));
+        let load_tip = s.extras.iter().position(|e| e.def.key == "load_tip").unwrap();
+        let other = (s.extras[load_tip].def.default_idx + 1) % s.extras[load_tip].def.choices.len();
+        change_extra(&mut s, load_tip, other);
+        assert_eq!(crate::settings::INI_SAVES.with(std::cell::Cell::get), 2);
+    }
+
+    #[test]
     fn reset_all_settings_removes_shadowing_alias_keys_from_victory_settings() {
         let _guard = crate::settings::test_globals();
         let _bind_lock = crate::modules::gameinput::bindings::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6329,6 +6615,8 @@ mod swallow_tests {
                 "VICTORY_CUSTOM_KEEP=42\r\n",
                 "XIAOHU_PAD_BIND_A=pad:b\r\n",
                 "XIAOHU_PAD_RIGHT_CURVE=quadratic\r\n",
+                "XIAOHU_DATA_DIR=D:\\my saves\r\n",
+                "XIAOHU_CONTROLS_INI=D:\\my keys.ini\r\n",
                 "XIAOHU_DISPLAY_MODE=\r\n",
             ),
         )
@@ -6337,7 +6625,8 @@ mod swallow_tests {
             path: ini_path,
             // "Window" as an older version left it, with the empty line above.
             file: crate::settings::file::File::parse(
-                "[xiaohu]\ndisplay_mode = windowed\n[controller]\nbind_a = pad:b\n",
+                "[xiaohu]\ndisplay_mode = windowed\nhdr = on\nreflex = off\nsteady_fps = on\nload_tip = short\n\
+                 [controller]\nbind_a = pad:b\n",
             ),
             opts: xiaohu_game::settings::SETTINGS
                 .iter()
@@ -6376,8 +6665,21 @@ mod swallow_tests {
         assert!(!out.contains("XIAOHU_UPSCALER"), "{out:?}");
         assert!(out.contains("VICTORY_CUSTOM_KEEP=42"), "{out:?}");
         assert!(!out.contains("DISPLAY_MODE"), "{out:?}");
-        assert!(!out.contains("XIAOHU_PAD_"), "{out:?}");
-        assert_eq!(s.file.get("bind_a"), None, "a button's action does not come back either");
+        // What the player made by hand: the controller, the folder of the saves, the keys.
+        for own in [
+            "XIAOHU_PAD_BIND_A=pad:b",
+            "XIAOHU_PAD_RIGHT_CURVE=quadratic",
+            "XIAOHU_DATA_DIR=D:\\my saves",
+            "XIAOHU_CONTROLS_INI=D:\\my keys.ini",
+        ] {
+            assert!(out.lines().any(|l| l == own), "{own}: {out:?}");
+        }
+        assert_eq!(s.file.get("bind_a"), Some("pad:b"));
         assert_eq!(s.file.get("display_mode"), Some("automatic"), "the old window does not come back");
+        // Rows that stood on their default over an older choice of settings.ini.
+        let ini = std::fs::read_to_string(&s.path).unwrap();
+        for line in ["hdr = off", "reflex = default", "steady_fps = off", "load_tip = short"] {
+            assert!(ini.lines().any(|l| l == line), "{line}: {ini:?}");
+        }
     }
 }

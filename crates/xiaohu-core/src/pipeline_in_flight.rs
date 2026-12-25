@@ -34,6 +34,8 @@ const STATE_WRITING: u8 = 1;
 const STATE_ACTIVE: u8 = 2;
 
 const FLAG_REPLACED: u8 = 1 << 4;
+/// Beside a [`Kind`] in a slot of [`Recent`]: loaded from its blob.
+const FLAG_FROM_BLOB: u8 = 1 << 4;
 const STAGE_MASK: u8 = 0x0f;
 
 /// Shader stage recorded in an in-flight slot.
@@ -110,7 +112,7 @@ pub enum Kind {
 impl Kind {
     #[inline]
     pub fn from_u8(v: u8) -> Self {
-        match v {
+        match v & !FLAG_FROM_BLOB {
             1 => Self::RootSignature,
             _ => Self::Pipeline,
         }
@@ -180,6 +182,8 @@ pub struct Entry {
     pub count: u8,
     pub shaders: [ShaderRef; MAX_SHADERS],
     pub started_us: u64,
+    /// The driver was given what it compiled before (told in [`Recent`] alone).
+    pub from_blob: bool,
 }
 
 impl Entry {
@@ -280,6 +284,29 @@ impl Slot {
         }
     }
 
+    /// Describes one creation in this slot, which `thread_id` holds: only one thread may be in
+    /// here for a slot at a time. `kind`: a [`Kind`], with [`FLAG_FROM_BLOB`] or without.
+    #[inline]
+    fn fill(&self, thread_id: u32, kind: u8, shaders: &[ShaderRef], now_us: u64) {
+        let g = self.seq.load(Relaxed).wrapping_add(1);
+        self.seq.store(g, Release);
+        // Nothing below is seen before the odd number is.
+        std::sync::atomic::fence(Release);
+        self.state.store(STATE_WRITING, Relaxed);
+        self.owner_tid.store(thread_id, Relaxed);
+        self.kind.store(kind, Relaxed);
+        let n = shaders.len().min(MAX_SHADERS);
+        self.count.store(n as u8, Relaxed);
+        self.started_us.store(now_us, Relaxed);
+        self.slow_logged.store(false, Relaxed);
+        for (i, s) in shaders.iter().take(n).enumerate() {
+            self.shaders[i].meta.store(s.pack_meta(), Relaxed);
+            self.shaders[i].hash.store(s.hash, Relaxed);
+        }
+        self.state.store(STATE_ACTIVE, Release);
+        self.seq.store(g.wrapping_add(1), Release);
+    }
+
     /// Lock-free, bounded-retry snapshot of this slot (never spins indefinitely
     /// even if a writer thread crashed mid-update).
     fn read_consistent(&self) -> Option<(Entry, u64)> {
@@ -295,7 +322,7 @@ impl Slot {
             if tid == 0 {
                 return None;
             }
-            let kind = Kind::from_u8(self.kind.load(Relaxed));
+            let packed = self.kind.load(Relaxed);
             let count = self.count.load(Relaxed).min(MAX_SHADERS as u8);
             let started_us = self.started_us.load(Relaxed);
             let mut shaders = [ShaderRef::EMPTY; MAX_SHADERS];
@@ -311,10 +338,11 @@ impl Slot {
                 return Some((
                     Entry {
                         thread_id: tid,
-                        kind,
+                        kind: Kind::from_u8(packed),
                         count,
                         shaders,
                         started_us,
+                        from_blob: packed & FLAG_FROM_BLOB != 0,
                     },
                     g1,
                 ));
@@ -374,20 +402,7 @@ impl<const N: usize> Table<N> {
                 continue;
             }
             if slot.owner_tid.compare_exchange(0, tid, Acquire, Relaxed).is_ok() {
-                let g = slot.seq.load(Relaxed).wrapping_add(1);
-                slot.seq.store(g, Release);
-                slot.state.store(STATE_WRITING, Relaxed);
-                slot.kind.store(kind as u8, Relaxed);
-                let n = shaders.len().min(MAX_SHADERS);
-                slot.count.store(n as u8, Relaxed);
-                slot.started_us.store(now_us, Relaxed);
-                slot.slow_logged.store(false, Relaxed);
-                for (i, s) in shaders.iter().take(n).enumerate() {
-                    slot.shaders[i].meta.store(s.pack_meta(), Relaxed);
-                    slot.shaders[i].hash.store(s.hash, Relaxed);
-                }
-                slot.state.store(STATE_ACTIVE, Release);
-                slot.seq.store(g.wrapping_add(1), Release);
+                slot.fill(tid, kind as u8, shaders, now_us);
                 return Guard {
                     table: self,
                     slot: Some(idx),
@@ -493,6 +508,71 @@ impl<const N: usize> Drop for Guard<'_, N> {
 
 /// Process-wide table shared by `xiaohu-gpu` and `xiaohu-loader`.
 pub static IN_FLIGHT: Table<MAX_SLOTS> = Table::new();
+
+/// How many creations [`Recent`] remembers.
+pub const RECENT_MOST: usize = 16;
+
+/// The last creations handed to the driver, finished or not, for a crash record: what a log
+/// line before each of them was for, without the drive.
+pub struct Recent<const N: usize = RECENT_MOST> {
+    begun: AtomicU64,
+    /// Each with whether a thread writes it now.
+    slots: [(Slot, AtomicBool); N],
+}
+
+impl<const N: usize> Default for Recent<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Recent<N> {
+    pub const fn new() -> Self {
+        Self { begun: AtomicU64::new(0), slots: [const { (Slot::new(), AtomicBool::new(false)) }; N] }
+    }
+
+    /// `thread_id` hands a creation to the driver, `from_blob` with what it compiled before.
+    /// Never locks, allocates, or blocks: a slot another thread still writes, held up there while
+    /// the others went once round, is passed over.
+    #[inline]
+    pub fn note(&self, thread_id: u32, kind: Kind, from_blob: bool, shaders: &[ShaderRef], now_us: u64) {
+        let kind = kind as u8 | if from_blob { FLAG_FROM_BLOB } else { 0 };
+        for _ in 0..N {
+            let (slot, writing) = &self.slots[(self.begun.fetch_add(1, Relaxed) % N as u64) as usize];
+            if writing.compare_exchange(false, true, Acquire, Relaxed).is_ok() {
+                slot.fill(thread_id.max(1), kind, shaders, now_us);
+                writing.store(false, Release);
+                return;
+            }
+        }
+    }
+
+    /// One line each, the newest first.
+    pub fn format_crash_lines(&self) -> Vec<String> {
+        let begun = self.begun.load(Relaxed);
+        let mut lines = Vec::new();
+        for back in 1..=begun.min(N as u64) {
+            let (slot, _) = &self.slots[((begun - back) % N as u64) as usize];
+            let Some((entry, _)) = slot.read_consistent() else {
+                continue;
+            };
+            let what = match (entry.kind, entry.from_blob) {
+                (Kind::RootSignature, _) => "root signature",
+                (Kind::Pipeline, true) => "from its blob",
+                (Kind::Pipeline, false) => "compiled",
+            };
+            let mut line = format!("  begun before: thread {} [", entry.thread_id);
+            write_shaders(&mut line, entry.shaders());
+            let _ = write!(line, "] ({what})");
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+/// Filled where pipeline creations are traced (`XIAOHU_PIPELINE_TRACE`: on Intel cards), empty
+/// elsewhere.
+pub static RECENT: Recent = Recent::new();
 
 /// Formats every non-empty slot in `table` for the crash record, placing any
 /// slot owned by `faulting_thread` first. Returns an empty `Vec` (zero heap
@@ -677,6 +757,88 @@ mod tests {
         );
         assert!(lines.contains(&"  being made: thread 4220 [compute 191ecaed66eea3b1 (replacement)] (pipelines created: 17)".to_owned()));
         assert!(lines.contains(&"  being made: thread 4224 [vertex 0123456789abcdef] (root signature, pipelines created: 17)".to_owned()));
+    }
+
+    #[test]
+    fn the_last_creations_are_told_newest_first() {
+        let recent = Recent::<3>::new();
+        assert!(recent.format_crash_lines().is_empty(), "no trace: nothing in the record");
+        let cs = |n: u64| ShaderRef { stage: Stage::Compute, hash: n, replaced: false };
+        recent.note(7, Kind::Pipeline, false, &[cs(1)], 10);
+        recent.note(8, Kind::Pipeline, true, &[cs(2)], 20);
+        assert_eq!(
+            recent.format_crash_lines(),
+            [
+                "  begun before: thread 8 [compute 0000000000000002] (from its blob)",
+                "  begun before: thread 7 [compute 0000000000000001] (compiled)",
+            ]
+        );
+        recent.note(7, Kind::RootSignature, false, &[cs(3)], 30);
+        recent.note(9, Kind::Pipeline, false, &[cs(4)], 40);
+        assert_eq!(
+            recent.format_crash_lines(),
+            [
+                "  begun before: thread 9 [compute 0000000000000004] (compiled)",
+                "  begun before: thread 7 [compute 0000000000000003] (root signature)",
+                "  begun before: thread 8 [compute 0000000000000002] (from its blob)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_slot_another_thread_still_writes_is_passed_over() {
+        let recent = Recent::<3>::new();
+        let cs = |n: u64| ShaderRef { stage: Stage::Compute, hash: n, replaced: false };
+        // A thread held up in the middle of the first slot, while others go round twice.
+        recent.slots[0].1.store(true, Relaxed);
+        for n in 1..=4 {
+            recent.note(n as u32, Kind::Pipeline, false, &[cs(n)], n);
+        }
+        assert_eq!(recent.slots[0].0.seq.load(Relaxed), 0, "nobody else wrote there");
+        let lines = recent.format_crash_lines();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("thread 4 ")) && lines.iter().any(|l| l.contains("thread 3 ")));
+        // All of them held up: left out, and no thread waits.
+        for (_, writing) in &recent.slots {
+            writing.store(true, Relaxed);
+        }
+        recent.note(9, Kind::Pipeline, false, &[cs(9)], 9);
+        assert!(!recent.format_crash_lines().iter().any(|l| l.contains("thread 9 ")));
+    }
+
+    /// Many threads in a small ring: what is told of a creation is its own, and no slot is left
+    /// as if it were still written.
+    #[test]
+    fn creations_of_many_threads_are_never_mixed_up() {
+        let recent = Recent::<2>::new();
+        let told = |line: &str| {
+            // Thread n: compute n, from its blob where n is even.
+            (1..=8u64).any(|n| {
+                let how = if n % 2 == 0 { "from its blob" } else { "compiled" };
+                line == format!("  begun before: thread {n} [compute {n:016x}] ({how})")
+            })
+        };
+        std::thread::scope(|s| {
+            for n in 1..=8u64 {
+                let recent = &recent;
+                s.spawn(move || {
+                    let shader = ShaderRef { stage: Stage::Compute, hash: n, replaced: false };
+                    for _ in 0..20_000 {
+                        recent.note(n as u32, Kind::Pipeline, n % 2 == 0, &[shader], n);
+                    }
+                });
+            }
+            for _ in 0..2_000 {
+                for line in recent.format_crash_lines() {
+                    assert!(told(&line), "{line}");
+                }
+            }
+        });
+        for (slot, writing) in &recent.slots {
+            assert_eq!(slot.seq.load(Relaxed) % 2, 0);
+            assert!(!writing.load(Relaxed));
+        }
+        assert_eq!(recent.format_crash_lines().len(), 2);
     }
 
     #[test]

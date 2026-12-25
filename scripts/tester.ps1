@@ -369,9 +369,7 @@ function Read-Pc {
     $map = Read-VictorySettingsMap $settingsFile
     $pc = @{ CardName = ''; Card = ''; CardMB = 0; Driver = ''; RamGB = 0; CpuName = ''; Cpu = ''; FastCores = 0; SlowCores = 0; FastHalves = $false
         Threads = [Environment]::ProcessorCount; Width = 0; Height = 0; Hz = 0; Window = $true; VSync = $false; Windows = ''; GameDir = '' }
-    $adapter = Get-Setting $map @('VICTORY_ADAPTER')
-    if (-not $adapter) { $adapter = "$($env:VICTORY_ADAPTER)" }
-    $card = Get-SelectedCard $adapter
+    $card = Get-SelectedCard (Get-NamedLine 'ADAPTER' $map)
     if ($card) { $pc.CardName = "$($card.Name)"; $pc.CardMB = [int64]$card.DedicatedMB; $pc.Driver = "$($card.DriverVersion)" }
     $pc.Card = if (Test-AmdCard $pc.CardName) { 'amd' } elseif (Test-IntelCard $pc.CardName) { 'intel' } elseif (Test-NvidiaCard $pc.CardName) { 'nvidia' } else { '' }
     try { $pc.RamGB = [math]::Round((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 5).TotalPhysicalMemory / 1GB, 1) } catch { }
@@ -521,13 +519,14 @@ function Get-LogDirs {
     if ($env:TEMP) { $d += (Join-Path $env:TEMP 'victory-logs') }
     return @($d | Where-Object { $_ -and [IO.Directory]::Exists($_) } | Select-Object -Unique)
 }
-# The run logs made between two times that belong to no earlier start of the session.
+# The run logs made between two times that belong to no earlier start of the session. launcher-*.log is what the
+# launcher did about a game still open, no log of a run.
 function Get-NewLogs($s, [datetime]$From, [datetime]$To) {
     $found = @()
     $old = @($s.tests | ForEach-Object { $_.starts } | ForEach-Object { $_.runs } | ForEach-Object { $_.logs })
     foreach ($d in Get-LogDirs) {
         foreach ($f in (New-Object IO.DirectoryInfo($d)).GetFiles('*.log')) {
-            if ($f.Name -notlike 'shader-build-*' -and $f.CreationTime -ge $From.AddSeconds(-2) -and $f.CreationTime -le $To -and $old -notcontains $f.FullName) { $found += $f }
+            if ($f.Name -notlike 'shader-build-*' -and $f.Name -notlike 'launcher-*' -and $f.CreationTime -ge $From.AddSeconds(-2) -and $f.CreationTime -le $To -and $old -notcontains $f.FullName) { $found += $f }
         }
     }
     return @($found | Sort-Object CreationTime | ForEach-Object { $_.FullName })

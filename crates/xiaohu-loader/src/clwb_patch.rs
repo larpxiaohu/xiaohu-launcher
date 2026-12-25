@@ -28,7 +28,9 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic};
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable,
+};
 use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect,
 };
@@ -850,14 +852,56 @@ pub(crate) fn emit_insertq_imm_stub(dst: usize, src: usize, imm_len: u8, imm_idx
     code
 }
 
+/// `XIAOHU_INSN_STUB_UNWIND` (alias `VICTORY_INSN_STUB_UNWIND`), on by
+/// default: the stubs have unwind data, so that a stack walk from inside one
+/// goes on to the title's code. `0`: none, as before.
+fn stub_unwind() -> bool {
+    xiaohu_core::switch::asked_either("XIAOHU_INSN_STUB_UNWIND", "VICTORY_INSN_STUB_UNWIND").unwrap_or(true)
+}
+
+/// Bytes of a RUNTIME_FUNCTION entry.
+const FUNCTION_ENTRY: usize = 12;
+
+/// The UNWIND_INFO (version 1, padded to four bytes) of a stub that starts
+/// with pushes and undoes them in reverse before its `ret`: what each push
+/// at its start put on the stack. `None` for a stub without any.
+fn unwind_info(stub: &[u8]) -> Option<Vec<u8>> {
+    let mut codes: Vec<[u8; 2]> = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let (len, code) = match stub.get(at..)? {
+            // pushfq: UWOP_ALLOC_SMALL (2) of eight bytes.
+            [0x9C, ..] => (1, 0x02),
+            // push reg: UWOP_PUSH_NONVOL (0) with the register's number.
+            [reg @ 0x50..=0x57, ..] => (1, (reg & 7) << 4),
+            [0x41, reg @ 0x50..=0x57, ..] => (2, ((reg & 7) | 8) << 4),
+            _ => break,
+        };
+        at += len;
+        codes.push([at as u8, code]);
+    }
+    if codes.is_empty() {
+        return None;
+    }
+    let mut info = vec![0x01, at as u8, codes.len() as u8, 0];
+    // The last push first.
+    for code in codes.iter().rev() {
+        info.extend_from_slice(code);
+    }
+    info.resize(info.len().next_multiple_of(4), 0);
+    Some(info)
+}
+
 /// Allocates a single executable block within `rel32` reach of
 /// `[base, base + size_of_image)` via `crate::tls::near_block`, writes each
 /// stub at 16-byte alignment, seals the block `PAGE_EXECUTE_READ`, and returns
-/// each stub's runtime address.
+/// each stub's runtime address. With `unwind` the stubs' unwind data lies
+/// behind them in the block (which is never freed) and is registered.
 unsafe fn install_near_stubs(
     base: usize,
     size_of_image: usize,
     stubs: &[Vec<u8>],
+    unwind: bool,
 ) -> Option<Vec<usize>> {
     if stubs.is_empty() {
         return Some(Vec::new());
@@ -868,6 +912,22 @@ unsafe fn install_near_stubs(
         offsets.push(total);
         total += s.len().next_multiple_of(16);
     }
+    // The table of functions, in the order of their addresses, then what each
+    // entry points to; all offsets are from the block's start.
+    let infos: Option<Vec<Vec<u8>>> = unwind.then(|| stubs.iter().map(|s| unwind_info(s)).collect::<Option<Vec<_>>>()).flatten();
+    let functions = total;
+    let mut table = Vec::new();
+    if let Some(infos) = &infos {
+        let mut info_at = functions + infos.len() * FUNCTION_ENTRY;
+        for ((stub, &off), info) in stubs.iter().zip(&offsets).zip(infos) {
+            for field in [off, off + stub.len(), info_at] {
+                table.extend_from_slice(&(field as u32).to_le_bytes());
+            }
+            info_at += info.len();
+        }
+        table.extend(infos.iter().flatten());
+        total += table.len();
+    }
     let alloc_len = total.next_multiple_of(PAGE_SIZE);
     let block = crate::tls::near_block(base, size_of_image, alloc_len).ok()?;
     // SAFETY: `block` is freshly allocated RW memory of `alloc_len` bytes.
@@ -876,11 +936,29 @@ unsafe fn install_near_stubs(
         for (stub, &off) in stubs.iter().zip(&offsets) {
             std::ptr::copy_nonoverlapping(stub.as_ptr(), block.add(off), stub.len());
         }
+        std::ptr::copy_nonoverlapping(table.as_ptr(), block.add(functions), table.len());
         let mut old = 0u32;
         if VirtualProtect(block as *const c_void, alloc_len, PAGE_EXECUTE_READ, &mut old) == 0 {
             return None;
         }
         FlushInstructionCache(GetCurrentProcess(), block as *const c_void, alloc_len);
+    }
+    if infos.is_some() {
+        // SAFETY: the entries lie at a multiple of 16 in the block, which holds
+        // them and the code they describe for the life of the process.
+        let taken = unsafe {
+            RtlAddFunctionTable(
+                block.add(functions) as *const IMAGE_RUNTIME_FUNCTION_ENTRY,
+                stubs.len() as u32,
+                block as u64,
+            )
+        };
+        if !taken {
+            tracing::warn!(
+                target: "xiaohu_loader::console_insn",
+                "insn_patch: the stubs' unwind data was refused; stack walks end inside them"
+            );
+        }
     }
     let block_addr = block as usize;
     Some(offsets.into_iter().map(|o| block_addr + o).collect())
@@ -1143,7 +1221,7 @@ pub(crate) unsafe fn patch_loaded_image(base: usize, info: &ImageInfo) {
     if !pending_detours.is_empty() {
         let stub_vecs: Vec<Vec<u8>> = pending_detours.iter().map(|d| d.3.clone()).collect();
         // SAFETY: `base` is a mapped image of `info.size_of_image` bytes.
-        match unsafe { install_near_stubs(base, info.size_of_image as usize, &stub_vecs) } {
+        match unsafe { install_near_stubs(base, info.size_of_image as usize, &stub_vecs, stub_unwind()) } {
             Some(addrs) => {
                 for ((site, patch_rva, patch_len, _), stub_addr) in
                     pending_detours.into_iter().zip(addrs)
@@ -1284,6 +1362,96 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
         VirtualFree,
     };
+
+    /// One stub of each kind, with low and high scratch registers.
+    fn stubs_of_each_kind() -> Vec<Vec<u8>> {
+        // clzero; add rax, 40h; cmp rax, rdx; jb; ret.
+        let head = [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x48, 0x39, 0xD0, 0x72, 0xF4, 0xC3];
+        let tail = [0x4C, 0x89, 0xD0, 0x49, 0x83, 0xC2, 0x40, 0x0F, 0x01, 0xFC, 0x4D, 0x39, 0xDA, 0x72, 0xF1];
+        let filter = ScanFilter { clzero: true, ..ScanFilter::default() };
+        let sites = find_insn_sites_in_slice(&head, 0, &[(0, head.len() as u32)], filter);
+        let Some(SiteDetour::ClzeroHeadLoop { loop_len, clzero_len, kind, .. }) = sites[0].detour else {
+            panic!("no head loop");
+        };
+        vec![
+            emit_clzero_head_loop_stub(&head[..loop_len], clzero_len, kind).unwrap(),
+            emit_clzero_tail_loop_stub(&tail, 3, 10, 11).unwrap(),
+            emit_clzero_tail_loop_stub(&tail, 3, 1, 2).unwrap(),
+            emit_insertq_imm_stub(3, 12, 16, 8),
+        ]
+    }
+
+    #[test]
+    fn a_stubs_unwind_data_undoes_its_pushes_last_first() {
+        // push rcx; push r9; xor ...
+        assert_eq!(unwind_info(&[0x51, 0x41, 0x51, 0x45, 0x31, 0xC9]).unwrap(), [1, 3, 2, 0, 3, 0x90, 1, 0x10]);
+        // push rax; push rcx; push rdx; pushfq; movq ...
+        assert_eq!(
+            unwind_info(&emit_insertq_imm_stub(0, 1, 8, 0)).unwrap(),
+            [1, 4, 4, 0, 4, 0x02, 3, 0x20, 2, 0x10, 1, 0x00]
+        );
+        // An odd count is padded; without a push there is nothing to say.
+        assert_eq!(unwind_info(&[0x50, 0x90]).unwrap(), [1, 1, 1, 0, 1, 0, 0, 0]);
+        assert_eq!(unwind_info(&[0x90, 0xC3]), None);
+    }
+
+    /// From every instruction of every stub, Windows' own walk finds the
+    /// caller and the stack as it was at the call.
+    #[test]
+    fn a_walk_from_inside_a_stub_reaches_its_caller() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+        };
+        let stubs = stubs_of_each_kind();
+        let near = unwind_info as *const () as usize & !0xFFFF;
+        // SAFETY: only an address to look for room near; nothing there is changed.
+        let addrs = unsafe { install_near_stubs(near, 0x1_0000, &stubs, true) }.expect("a block near the test");
+        const TOP: usize = 8;
+        const CALLER: u64 = 0x1234_5678_9ABC;
+        for (stub, &addr) in stubs.iter().zip(&addrs) {
+            // The stack at the call, the return address on top; below it what
+            // the stub's pushes wrote (their values do not matter here).
+            let mut stack = [0x7777_7777u64; TOP + 2];
+            stack[TOP] = CALLER;
+            let mut depth = 0usize;
+            let mut deepest = 0;
+            let mut decoder = Decoder::with_ip(64, stub, addr as u64, DecoderOptions::NONE);
+            while decoder.can_decode() {
+                let insn: Instruction = decoder.decode();
+                // SAFETY: zeroed is a valid CONTEXT; the walk reads `stack` only.
+                unsafe {
+                    let mut context = crate::crash::Aligned16(std::mem::zeroed());
+                    context.0.Rip = insn.ip();
+                    context.0.Rsp = &stack[TOP - depth] as *const u64 as u64;
+                    let mut image = 0;
+                    let entry = RtlLookupFunctionEntry(insn.ip(), &mut image, std::ptr::null_mut());
+                    assert!(!entry.is_null(), "no entry at +{:#x}", insn.ip() - addr as u64);
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image,
+                        insn.ip(),
+                        entry,
+                        &mut context.0,
+                        &mut data,
+                        &mut frame,
+                        std::ptr::null_mut(),
+                    );
+                    let at = insn.ip() - addr as u64;
+                    assert_eq!(context.0.Rip, CALLER, "+{at:#x}");
+                    assert_eq!(context.0.Rsp, &stack[TOP + 1] as *const u64 as u64, "+{at:#x}");
+                }
+                match insn.mnemonic() {
+                    Mnemonic::Push | Mnemonic::Pushfq => depth += 1,
+                    Mnemonic::Pop | Mnemonic::Popfq => depth -= 1,
+                    _ => {}
+                }
+                deepest = deepest.max(depth);
+            }
+            assert_eq!(depth, 0);
+            assert!((2..=4).contains(&deepest));
+        }
+    }
 
     #[test]
     fn write_nops_decodes_cleanly_for_every_length_1_to_15() {

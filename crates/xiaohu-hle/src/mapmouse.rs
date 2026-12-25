@@ -90,8 +90,24 @@ const MAP_MARK_PANNED: usize = 0x0232_4120;
 const MAP_MARK_PANNED_PROLOGUE: [u8; 8] = [0x38, 0x91, 0x5b, 0x01, 0x00, 0x00, 0x75, 0x01];
 const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
+/// The title's cursor in its handler, x and y: `MAP_SET_CURSOR_NORM` stores it there in pixels of
+/// the interface's 3840x2160 plane. The marker under the cursor, the waypoint and the map's own
+/// renderer read it as a place in the map camera's picture; the interface draws the ring at it.
+const MAP_CURSOR_POS: u64 = 0x140;
+const INTERFACE_SIZE: [f32; 2] = [3840.0, 2160.0];
+/// The interface's copy of a bound value into a float of its own: `rcx` the value, `r8b` its type.
+const UI_BIND_FLOAT_SITE: usize = 0x0059_2e7e;
+const UI_BIND_FLOAT: usize = 0x00a2_deb0;
+const UI_BIND_FLOAT_PROLOGUE: [u8; 12] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x48, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x30];
+/// `cmp r8b, 7`, for a float, and further on `vmovss xmm0, [rcx]`.
+const UI_BIND_TYPE_CHECK: [u8; 4] = [0x41, 0x80, 0xf8, 0x07];
+const UI_BIND_FLOAT_READ: [u8; 4] = [0xc5, 0xfa, 0x10, 0x01];
+const UI_TYPE_FLOAT: u64 = 7;
 /// The map counts as open while its handler updated this recently.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
+/// It does for this long while the title is still in that one frame
+/// ([`crate::long_frame`]).
+const MAP_LONG_FRAME_US: u64 = 5_000_000;
 
 const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
@@ -174,6 +190,9 @@ static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 /// Zero means inactive. A nonzero value is the last confirmed active time.
 static PUBLISHED_ACTIVE_US: AtomicU64 = AtomicU64::new(0);
+/// The title's frame then ([`crate::long_frame::now`]). Stored first: read with
+/// an older time it only says that the map was open since.
+static PUBLISHED_FRAME: AtomicU64 = AtomicU64::new(0);
 static ZOOM_OK: AtomicBool = AtomicBool::new(false);
 static HELPERS_OK: AtomicBool = AtomicBool::new(false);
 static RAYCAST_OK: AtomicBool = AtomicBool::new(false);
@@ -192,6 +211,13 @@ static PRESERVE_SELECTION: LazyLock<bool> = LazyLock::new(|| var_is(&["XIAOHU_MA
 static PAD_RESET_PENDING: AtomicBool = AtomicBool::new(false);
 static FOCUS_HANDOVER: LazyLock<bool> =
     LazyLock::new(|| !var_is(&["XIAOHU_MAP_FOCUS_HANDOVER"], "0"));
+/// Off until somebody has seen it on a screen that is not 16:9.
+static RING_PLACE: LazyLock<bool> = LazyLock::new(|| {
+    xiaohu_core::switch::asked_either("XIAOHU_MAP_RING_PLACE", "VICTORY_MAP_RING_PLACE").unwrap_or(false)
+});
+/// Where the interface is told to draw the ring (x, y), in place of the title's cursor.
+static RING_AT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+static LOGGED_RING: AtomicBool = AtomicBool::new(false);
 /// The marker of the title's own pan under way, once seen (0: no such pan).
 static FOCUS_PAN_SEEN: AtomicU32 = AtomicU32::new(0);
 /// The title got its cursor back for such a pan, and the mouse has not moved since.
@@ -408,11 +434,19 @@ pub fn is_map_active() -> bool {
     // Acquire pairs with publish_map_activity's Release. Activity and its
     // timestamp come from the same observation, even across a close and reopen.
     let last = PUBLISHED_ACTIVE_US.load(Ordering::Acquire);
-    last != 0 && !crate::settings::is_open() && now_us().saturating_sub(last) <= MAP_UPDATE_STALE_US
+    if last == 0 || crate::settings::is_open() {
+        return false;
+    }
+    let age = now_us().saturating_sub(last);
+    age <= MAP_UPDATE_STALE_US
+        || (age <= MAP_LONG_FRAME_US && crate::long_frame::still(PUBLISHED_FRAME.load(Ordering::Relaxed)))
 }
 
 fn publish_map_activity(active: bool) {
     let last = if active { now_us().max(1) } else { 0 };
+    if active {
+        PUBLISHED_FRAME.store(crate::long_frame::now(), Ordering::Relaxed);
+    }
     // Release publishes the entire observation to the Acquire in is_map_active.
     PUBLISHED_ACTIVE_US.store(last, Ordering::Release);
 }
@@ -526,6 +560,82 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
             let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
             set_active(regs.rcx, 1);
         }
+    }
+}
+
+/// The axis (0: x, 1: y) if `source` is the cursor of the live map `handler` (0: none).
+fn cursor_axis(source: u64, handler: usize) -> Option<usize> {
+    if handler == 0 {
+        return None;
+    }
+    match source.wrapping_sub(handler as u64 + MAP_CURSOR_POS) {
+        0 => Some(0),
+        4 => Some(1),
+        _ => None,
+    }
+}
+
+/// Where on the interface's plane the ring belongs for the title's cursor `at`, both in the
+/// plane's pixels: the cursor is a place in the picture, which is `shrink` times as large as the
+/// plane on screen. Beside the plane the ring waits at its edge.
+fn ring_on_plane(at: f32, axis: usize, shrink: [f32; 2]) -> Option<f32> {
+    let whole = INTERFACE_SIZE[axis];
+    let middle = whole * 0.5;
+    (0.0..=whole).contains(&at).then(|| ((at - middle) * shrink[axis] + middle).clamp(0.0, whole))
+}
+
+/// Before the interface copies a bound float: for the map's cursor it is handed the ring's place.
+/// The title's own value stays as it is, for everything that picks a place on the map with it.
+///
+/// # Safety
+/// The call hook supplies saved registers; `rcx` is the value the call is about to read.
+unsafe extern "C" fn ui_bind_float_before(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers.
+    let regs = unsafe { &mut *regs };
+    let Some(axis) = cursor_axis(regs.rcx, LIVE_MAP_HANDLER.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if regs.r8 & 0xff != UI_TYPE_FLOAT {
+        return;
+    }
+    let Some(shrink) = xiaohu_gpu::planes::interface_shrink() else {
+        return;
+    };
+    // SAFETY: a float the replaced call reads next.
+    let at = unsafe { (regs.rcx as *const f32).read() };
+    let Some(ring) = ring_on_plane(at, axis, shrink) else {
+        return;
+    };
+    RING_AT[axis].store(ring.to_bits(), Ordering::Relaxed);
+    regs.rcx = RING_AT[axis].as_ptr() as u64;
+    if !LOGGED_RING.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            axis,
+            at,
+            ring,
+            ?shrink,
+            "mouse and keyboard: the map's ring is drawn under the pointer (XIAOHU_MAP_RING_PLACE)"
+        );
+    }
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn install_ring_place(base: usize) {
+    if !*RING_PLACE || xiaohu_core::NATIVE_OUTPUT.get().is_none() {
+        return;
+    }
+    if !bytes_match(base, UI_BIND_FLOAT, &UI_BIND_FLOAT_PROLOGUE)
+        || !bytes_match(base, UI_BIND_FLOAT + 0x1c, &UI_BIND_TYPE_CHECK)
+        || !bytes_match(base, UI_BIND_FLOAT + 0x39, &UI_BIND_FLOAT_READ)
+    {
+        tracing::warn!("mouse and keyboard: the interface's binding differs: map ring hook not placed");
+        return;
+    }
+    // SAFETY: the caller's promise; `redirect_call` checks the call's target.
+    match unsafe { callhook::redirect_call(base + UI_BIND_FLOAT_SITE, base + UI_BIND_FLOAT, ui_bind_float_before) } {
+        Ok(()) => tracing::info!("mouse and keyboard: map ring hook installed (XIAOHU_MAP_RING_PLACE)"),
+        Err(e) => tracing::warn!(error = %e, "mouse and keyboard: map ring hook not placed"),
     }
 }
 
@@ -1577,6 +1687,10 @@ pub unsafe fn install(base: usize) {
                 false
             }
         };
+    if helpers_ok {
+        // SAFETY: the caller's promise.
+        unsafe { install_ring_place(base) };
+    }
     tracing::info!(
         at = format_args!("{:#x}", PREFERRED + MAP_GET_CAM_SITE),
         zoom_ok,
@@ -2073,6 +2187,36 @@ mod tests {
             assert_eq!(take_map_inputs(), (None, 0));
             assert_eq!(LIVE_MAP_HANDLER.load(Ordering::Relaxed), 0);
             assert_eq!(PUBLISHED_ACTIVE_US.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn one_long_frame_does_not_close_the_map() {
+        use crate::long_frame::tests::{FRAME, with_frames};
+        with_bound_map(|_, regs, _| {
+            with_frames(100, || {
+                MAP_CLOCK_US.set(Some(10));
+                publish_map_activity(true);
+                // 400 ms on, two frames that were under way have gone out.
+                MAP_CLOCK_US.set(Some(400_010));
+                FRAME.set(Some(102));
+                assert!(is_map_active());
+                // The title goes on without its map.
+                FRAME.set(Some(104));
+                assert!(!is_map_active());
+                // Frames alone say nothing: at 200 fps they are soon there.
+                MAP_CLOCK_US.set(Some(250_010));
+                assert!(is_map_active());
+                // Not for ever, and not once the title has closed it.
+                FRAME.set(Some(100));
+                MAP_CLOCK_US.set(Some(5_000_011));
+                assert!(!is_map_active());
+                MAP_CLOCK_US.set(Some(400_010));
+                assert!(is_map_active());
+                // SAFETY: the fixture's live handler enters unbind.
+                unsafe { map_unbind_or_dtor_entered(regs) };
+                assert!(!is_map_active());
+            });
         });
     }
 
@@ -2668,6 +2812,48 @@ mod tests {
         assert!((d[0] + 10.0).abs() < 1e-4 && d[1].abs() < 1e-4);
         let d = map_drag_world_delta(10, 0, 90.0, 1.0, 1.0, false);
         assert!(d[0].abs() < 1e-3 && (d[1] - 10.0).abs() < 1e-3);
+    }
+
+    /// The title's cursor stays the pointer's place in the picture, which its picks go by; only the
+    /// ring moves, so that it shows under the pointer where the interface is laid in the middle.
+    #[test]
+    fn the_ring_is_drawn_under_the_pointer_beside_16_9() {
+        let full = [0.0, 0.0, 1.0, 1.0];
+        let ring = |x: i32, y: i32, [w, h]: [i32; 2], shrink: [f32; 2]| {
+            let cursor = map_client_to_picture_norm(x, y, w, h, full).unwrap();
+            [0, 1].map(|axis| ring_on_plane(cursor[axis] * INTERFACE_SIZE[axis], axis, shrink).unwrap())
+        };
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 0.01 && (a[1] - b[1]).abs() < 0.01;
+        // 21:9: the interface covers the client's x from 440 to 3000.
+        let wide = ([3440, 1440], [1.34375, 1.0]);
+        assert!(near(ring(440, 0, wide.0, wide.1), [0.0, 0.0]));
+        assert!(near(ring(1720, 720, wide.0, wide.1), [1920.0, 1080.0]));
+        assert!(near(ring(1080, 360, wide.0, wide.1), [960.0, 540.0]));
+        assert!(near(ring(3000, 1440, wide.0, wide.1), [3840.0, 2160.0]));
+        // Beside it the ring waits at the edge.
+        assert!(near(ring(0, 720, wide.0, wide.1), [0.0, 1080.0]));
+        assert!(near(ring(3440, 720, wide.0, wide.1), [3840.0, 1080.0]));
+        // 16:10: from 80 to 1520 down.
+        let tall = ([2560, 1600], [1.0, 10.0 / 9.0]);
+        assert!(near(ring(0, 80, tall.0, tall.1), [0.0, 0.0]));
+        assert!(near(ring(2560, 1520, tall.0, tall.1), [3840.0, 2160.0]));
+        assert!(near(ring(640, 440, tall.0, tall.1), [960.0, 540.0]));
+        // What is no place on the plane is left alone.
+        for at in [f32::NAN, f32::INFINITY, -1.0, 3841.0] {
+            assert_eq!(ring_on_plane(at, 0, wide.1), None);
+        }
+    }
+
+    #[test]
+    fn only_the_live_maps_cursor_is_the_rings() {
+        let handler = 0x2_0000_0000usize;
+        let at = handler as u64 + MAP_CURSOR_POS;
+        assert_eq!(cursor_axis(at, handler), Some(0));
+        assert_eq!(cursor_axis(at + 4, handler), Some(1));
+        for other in [0, handler as u64, at - 4, at + 1, at + 8] {
+            assert_eq!(cursor_axis(other, handler), None, "{other:#x}");
+        }
+        assert_eq!(cursor_axis(MAP_CURSOR_POS, 0), None);
     }
 
     #[test]

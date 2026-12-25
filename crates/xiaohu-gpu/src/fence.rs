@@ -560,6 +560,21 @@ pub(crate) fn targeted_wait() -> bool {
     crate::perf_flags::env_bool(&ON, "XIAOHU_TARGETED_FENCE_WAIT", "wait for the queued title fence signal")
 }
 
+/// `XIAOHU_FENCE_WAIT_IN_HAND` (alias `VICTORY_FENCE_WAIT_IN_HAND`, default
+/// on): a wait whose signal the relay already holds in hand waits for that
+/// signal too, instead of settling every newer flight with the submission lock
+/// held. A signal is in hand only until just before it is published
+/// (`crate::host::land_signal`).
+pub(crate) fn wait_in_hand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_alias(
+        &ON,
+        "XIAOHU_FENCE_WAIT_IN_HAND",
+        "VICTORY_FENCE_WAIT_IN_HAND",
+        "wait for the title fence signal the relay holds in hand",
+    )
+}
+
 pub(crate) fn fence_settle_recheck() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     crate::perf_flags::env_bool_default_off(
@@ -596,7 +611,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
                     fence.value.load(Ordering::Acquire) >= value
                 });
             }
-            if crate::host::late() && !(targeted_wait() && crate::host::signal_pending(this as usize, value)) {
+            if crate::host::late() && !(targeted_wait() && crate::host::signal_pending(this as usize, value, wait_in_hand())) {
                 if fence_settle_recheck() {
                     return crate::host::settle_unless_fence_reached(|| fence.value.load(Ordering::Acquire) >= value);
                 }
@@ -1039,6 +1054,79 @@ mod tests {
             CloseHandle(ev_already);
             CloseHandle(ev_later);
         }
+    }
+
+    #[test]
+    fn a_wait_for_a_signal_in_hand_returns_though_the_fence_is_wound_back() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_wait_for_a_signal_in_hand_returns_though_the_fence_is_wound_back",
+            &[],
+            || {
+                use crate::host::{land_signal, set_line_landing, set_signals_in_hand, signal_pending};
+                // A settle would stand for as long as the landing lasts: the
+                // wait blocks on the fence only if it found the signal.
+                set_line_landing(true);
+                let f = Arc::new(TestFence::new(0));
+                let at = f.ptr() as usize;
+                set_signals_in_hand(vec![(at, 10), (at, 12)]);
+                let waiter = Waiter::spawn(&f, 10);
+                f.wait_until_blocked(1);
+                land_signal(SignalFence::retain(at), 10, None);
+                set(f.ptr(), 0);
+                waiter.assert_returns_ok();
+
+                // Published ones are counted on by nobody, though the landing
+                // goes on.
+                assert!(signal_pending(at, 10, true), "the signal of 12 is still to come");
+                land_signal(SignalFence::retain(at), 12, None);
+                set(f.ptr(), 0);
+                assert!(!signal_pending(at, 10, true));
+                set_line_landing(false);
+            },
+        );
+    }
+
+    /// The relay's steps and a wait's beside each other, in whatever order
+    /// they fall: a wait that found the signal in hand has been reached by it
+    /// once the relay is done, though the fence was wound back at once.
+    #[test]
+    fn a_wait_that_finds_a_signal_in_hand_is_always_reached_by_it() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_wait_that_finds_a_signal_in_hand_is_always_reached_by_it",
+            &[],
+            || {
+                const ROUNDS: usize = 20_000;
+                let f = Arc::new(TestFence::new(0));
+                let step = Arc::new(std::sync::Barrier::new(2));
+                let relay = {
+                    let (f, step) = (Arc::clone(&f), Arc::clone(&step));
+                    std::thread::spawn(move || {
+                        let at = f.ptr() as usize;
+                        for _ in 0..ROUNDS {
+                            crate::host::set_signals_in_hand(vec![(at, 10)]);
+                            step.wait();
+                            crate::host::land_signal(SignalFence::retain(at), 10, None);
+                            set(f.ptr(), 0);
+                            step.wait();
+                        }
+                    })
+                };
+                for round in 0..ROUNDS {
+                    step.wait();
+                    let wait = FenceWait::register(f.ptr(), 10, false);
+                    let found = crate::host::signal_pending(f.ptr() as usize, 10, true);
+                    step.wait();
+                    if let Some(wait) = &wait
+                        && found
+                    {
+                        assert!(wait.met(), "round {round}: this wait would never end");
+                    }
+                }
+                relay.join().unwrap();
+            },
+        );
     }
 
     #[test]

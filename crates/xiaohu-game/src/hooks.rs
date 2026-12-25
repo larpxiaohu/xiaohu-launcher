@@ -1410,10 +1410,13 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
-    /// The jump taken when the camera turned further since the last frame than
-    /// about 330 degrees a second allow. Its way moves the last frame's camera
-    /// towards this one's, and motion vectors are made from the two. Made
-    /// nops, a fast turn takes the way of a slow one.
+    /// The start values of the title's motion blur settings, the last of them
+    /// (+0x92c769c) whether a turn of the camera is cut short. Where it is 1, a
+    /// frame that turned further than about 330 degrees a second allow gets the
+    /// last frame's camera moved towards its own (+0x8752d4), and motion vectors
+    /// are made from the two. Where it is 0, that camera is left alone and the
+    /// motion blur is told of the fast turn instead (+0xca4873), so that it
+    /// keeps its limit. Nothing else reads the flag or writes it.
     pub turn_limit: Option<Load>,
     pub first_person: Option<FirstPerson>,
     pub audio_lock_fix: Option<AudioLockFix>,
@@ -2260,8 +2263,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
         prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
     }),
-    // ja +326h.
-    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // mov dword [rip+36C9F48h], 1010001h: four flags, the last one's 1 becomes 0.
+    turn_limit: Some(Load {
+        rva: 0x5BF_D747,
+        old: &[0xC7, 0x05, 0x48, 0x9F, 0x6C, 0x03, 0x01, 0x00, 0x01, 0x01],
+        new: &[0xC7, 0x05, 0x48, 0x9F, 0x6C, 0x03, 0x01, 0x00, 0x01, 0x00],
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
@@ -2493,17 +2500,21 @@ mod tests {
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
 
-    /// The turn limit's `ja` becomes nops of its length, nothing beside it.
+    /// Of the flags stored at the turn limit's place only the last changes, from
+    /// 1 to 0, and it is the one the title asks before it cuts a turn short.
     #[test]
-    fn the_turn_limit_is_one_jump() {
+    fn the_turn_limit_is_one_flag() {
         for l in HOOKS.iter().filter_map(|h| h.turn_limit) {
-            assert_eq!((l.old.len(), &l.old[..2]), (6, &[0x0F, 0x87][..]), "a ja rel32");
-            assert_eq!(l.new, [0x90; 6]);
+            assert_eq!((l.old.len(), &l.old[..2]), (10, &[0xC7, 0x05][..]), "a mov dword [rip+disp32], imm32");
+            assert_eq!((l.new.len(), &l.new[..9]), (10, &l.old[..9]));
+            assert_eq!((l.old[9], l.new[9]), (1, 0));
         }
         let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.turn_limit)
             .expect("the build's entry");
-        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.rva, 0x5BF_D747);
+        let to_flags = i32::from_le_bytes([l.old[2], l.old[3], l.old[4], l.old[5]]);
+        assert_eq!((l.rva + l.old.len() + 3).checked_add_signed(to_flags as isize), Some(0x92C_769C));
     }
 
     #[test]

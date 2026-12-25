@@ -241,6 +241,20 @@ function Remove-SettingEntry($Entries, [string]$Raw, [string]$Name) {
     return $false
 }
 
+# "Remove selected" on a line. A row of the F1 menu may have an older choice in the game's settings.ini, which counts as
+# soon as this file says nothing of the row: its line is emptied then (`NAME=`: the default) and not taken out.
+# VICTORY_MENU_* and VICTORY_PC_FSR go: for them an empty value is a choice of its own. Returns removed, emptied or
+# missing.
+function Remove-SettingChoice($Entries, [string]$Raw, [string]$Name) {
+    if ($script:ManagedKeys.Contains($Name) -and $Name -notlike 'VICTORY_MENU_*' -and $Name -ne 'VICTORY_PC_FSR') {
+        if (-not @($Entries | Where-Object { $_.Kind -eq 'setting' -and $_.Name -ieq $Name }).Count) { return 'missing' }
+        [void](Set-SettingEntry $Entries $Name '')
+        return 'emptied'
+    }
+    if (Remove-SettingEntry $Entries $Raw $Name) { return 'removed' }
+    return 'missing'
+}
+
 # One typed or pasted line: Ok with Name/Value/Notes, or not Ok with Why. Forgiving where the meaning is clear (cmd's
 # "set", PowerShell's "$env:", quotes, lower case), strict where it is not.
 function ConvertFrom-SettingLine([string]$Line) {
@@ -276,16 +290,118 @@ function ConvertFrom-PastedLines([string]$Text) {
     return @{ Good = $good; Bad = $bad; Skipped = $skipped }
 }
 
-# Back to the defaults: the file copied to victory-settings.backup-<time>.txt first (beside it; git ignores that
-# name), then removed. Returns the backup's path ('' when there was no file).
-function Reset-SettingsFile([string]$Path) {
+# A line of victory-settings.txt that is the player's own work and no choice between settings: what the controller's buttons
+# do, its sticks, dead zones and vibration (XIAOHU_PAD_*), and a folder or file named by hand, such as XIAOHU_DATA_DIR (where
+# the saves lie) and XIAOHU_CONTROLS_INI (the keyboard's keys). Not the switches whose names end alike (XIAOHU_STABLE_PATH=1).
+function Test-OwnSettingLine([string]$Name, [string]$Value) {
+    # Of the controller an empty line too: it says that the button or stick is back at its default, over a choice settings.ini
+    # still has. Without the line that choice counts again.
+    if ($Name -match '^(?:XIAOHU|VICTORY)_PAD_') { return $true }
+    $v = $Value.Trim().Trim('"').Trim()
+    if (-not $v) { return $false }
+    if ($v -match '^(?:0|1|on|off|true|false|yes|no|auto|default)$') { return $false }
+    return $Name -match '^(?:XIAOHU|VICTORY)_(?:MNK_BINDINGS|SAVE_BACKUPS|(?:.+_)?(?:DIR|PATH|INI|FILE|HOME|CONFIG|DLL|RUNTIME))$'
+}
+
+# What Reset leaves in victory-settings.txt: those lines, each as it counts (the last of its name), and the comments.
+# Where this folder has no such file the game takes an old one ($OldFile). Of that only the controller and the folder of the
+# compiled pipelines count: the launcher itself names the folders of the saves, the cache and the keys, and taking an old
+# line for them over would send the player to other saves.
+function Get-OwnSettingLines([string]$Path, [string]$OldFile = '') {
+    $here = Test-Path -LiteralPath $Path -PathType Leaf
+    $from = if ($here) { $Path } else { $OldFile }
+    if (-not $from) { return @() }
+    $entries = Read-SettingsFile $from
+    $last = @{}
+    for ($i = 0; $i -lt $entries.Count; $i++) { if ($entries[$i].Kind -eq 'setting') { $last[$entries[$i].Name.ToUpperInvariant()] = $i } }
+    $keep = @()
+    for ($i = 0; $i -lt $entries.Count; $i++) {
+        $e = $entries[$i]
+        if ($e.Kind -ne 'setting') {
+            if ($here -and $e.Raw -match '^\s*[#;]' -and -not (Test-SettingsHeaderLine $e.Raw)) { $keep += $e.Raw }
+            continue
+        }
+        if ($last[$e.Name.ToUpperInvariant()] -ne $i -or -not (Test-OwnSettingLine $e.Name $e.Value)) { continue }
+        if ($here -or $e.Name -match '_(?:PAD_.+|PIPELINE_CACHE_DIR)$') { $keep += $e.Raw }
+    }
+    return $keep
+}
+
+# The words of Reset where no locales\*.json can be read (left out by a virus scanner): those of locales\en.json.
+$ResetEnglish = @{
+    title = 'Reset to defaults'
+    ask = 'Back to the defaults?'
+    about = 'Every choice goes back to its default: the lines here, and what was chosen in the F1 menu (the game keeps that in settings.ini beside the saves). What you made yourself stays: controller buttons, sticks, dead zones and vibration, keyboard keys, your own folders, comments and your saves. The mode on the Play page stays too. Both files are copied first, with the date in the name.'
+}
+
+# The victory-settings.txt the game takes where the launcher's folder has none (home_dir in crates\xiaohu-core\src\config.rs).
+function Get-OldSettingsFile {
+    foreach ($d in $env:XIAOHU_HOME, $env:VICTORY_HOME, $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' })) {
+        $d = "$d".Trim().Trim('"').Trim()
+        if ($d) { return (Join-Path $d $SettingsName) }
+    }
+    return ''
+}
+
+# The game's own settings.ini with every choice at its default. The F1 menu keeps its choices there too, and they count in
+# every version's folder. Kept as they are, in whatever section: what the player made by hand (the controller's buttons,
+# bind_*, and its sticks, dead zones and vibration, pad_*), the layer's own keys (where the pipeline cache lies, worker
+# threads) and every comment. The title's own options say `default`, as the game writes them; the rows of [xiaohu] go, as in
+# a file that never had them (not every one of them knows the word), and so do the values the Performance preset would
+# bring back.
+function ConvertTo-DefaultGameIni([string]$Text) {
+    $own = '^(?:bind_.+|pad_.+|pipeline_cache_dir|keep_graphics_pipelines|preload_threads)$'
+    $section = ''
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in ($Text -split "`n")) {
+        $line = $raw.TrimEnd("`r")
+        if ($line -match '^\s*\[([^\]]+)\]') { $section = $Matches[1].Trim().ToLowerInvariant() }
+        elseif ($section -ne 'controller' -and $line -match '^\s*([^=;#\[\s][^=]*?)\s*=(.*)$') {
+            $key = $Matches[1]; $value = $Matches[2].Trim()
+            if ($key -notmatch $own) {
+                if ($section -eq 'xiaohu' -or $key -like 'performance_preset_backup*' -or $key -eq 'load_tip') { continue }
+                $at = if ($value.StartsWith('"')) { -1 } else { $value.IndexOfAny([char[]]';#') }
+                $line = "$key = default$(if ($at -ge 0) { " $($value.Substring($at))" })"
+            }
+        }
+        $out.Add($line)
+    }
+    return ($out -join "`r`n")
+}
+
+# The settings.ini of the game under $DataDir, one in each title's folder.
+function Get-GameIniFiles([string]$DataDir) {
+    if (-not $DataDir -or -not (Test-Path -LiteralPath $DataDir -PathType Container)) { return @() }
+    return @(Get-ChildItem -LiteralPath $DataDir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^[0-9A-Fa-f]{8}$' } |
+        ForEach-Object { Join-Path $_.FullName 'settings.ini' } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+}
+
+# Back to the defaults, with a dated copy beside each file first (git ignores those of victory-settings.txt):
+# - the game's settings.ini under $DataDir (Get-GameDataDir; '' leaves it out): ConvertTo-DefaultGameIni;
+# - victory-settings.txt: its first comment line and Get-OwnSettingLines. The file stays, also where there was none: without
+#   one in this folder the game takes an old one ($OldFile). No other `NAME=` lines either: an empty VICTORY_MENU_FRAMEGEN= would
+#   switch frame generation off, an empty VICTORY_PC_FSR= takes FSR away.
+# Returns the copies made: Settings ('' when there was no file) and Ini. Nothing is changed when a copy fails.
+function Reset-SettingsFile([string]$Path, [string]$DataDir = '', [string]$OldFile = '') {
     if ($script:ReadOnlyMode) { throw 'refusing to reset settings file in read-only snapshot mode' }
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
-    $backup = Join-Path ([IO.Path]::GetDirectoryName($Path)) ('victory-settings.backup-{0:yyyyMMdd-HHmmss}.txt' -f (Get-Date))
-    Copy-Item -LiteralPath $Path -Destination $backup -Force
-    if ((Get-FileHash -LiteralPath $backup).Hash -ne (Get-FileHash -LiteralPath $Path).Hash) { throw 'the backup copy does not match: nothing removed' }
-    Remove-Item -LiteralPath $Path -Force
-    return $backup
+    if ([IO.Path]::GetFileName($Path) -cne $SettingsName) { throw "refusing to write '$Path': the settings file is named $SettingsName" }
+    $own = @(Get-OwnSettingLines $Path $OldFile)
+    $stamp = '{0:yyyyMMdd-HHmmss}' -f (Get-Date)
+    $copy = {
+        param([string]$From, [string]$To)
+        Copy-Item -LiteralPath $From -Destination $To -Force
+        if ((Get-FileHash -LiteralPath $To).Hash -ne (Get-FileHash -LiteralPath $From).Hash) { throw "the backup copy of $([IO.Path]::GetFileName($From)) does not match: nothing changed" }
+        $To
+    }
+    $done = @{ Settings = ''; Ini = @() }
+    $inis = @(Get-GameIniFiles $DataDir)
+    foreach ($ini in $inis) { $done.Ini += (& $copy $ini (Join-Path ([IO.Path]::GetDirectoryName($ini)) "settings.backup-$stamp.ini")) }
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $done.Settings = & $copy $Path (Join-Path ([IO.Path]::GetDirectoryName($Path)) "victory-settings.backup-$stamp.txt")
+    }
+    foreach ($ini in $inis) { Write-AtomicUtf8File $ini (ConvertTo-DefaultGameIni (Read-VictorySettingsText $ini)) }
+    Write-AtomicUtf8File $Path (((@($DefaultSettingsHeader) + $own) -join "`r`n") + "`r`n")
+    return $done
 }
 
 # Settings files the game never reads: the names Windows' hidden extensions and Notepad make, or the right name in the
@@ -682,6 +798,9 @@ function Read-LastRunSummary {
                 }
             }
             $logLeaf = if ($map.ContainsKey('log') -and $map['log']) { $map['log'] } elseif ($logItem) { $logItem.Name } else { '' }
+            # The log the record names, not a newer one of something else.
+            $ownLog = if ($map['log']) { Join-Path $lastRunFileItem.DirectoryName ([IO.Path]::GetFileName($map['log'])) } else { '' }
+            if ($ownLog -and (Test-Path -LiteralPath $ownLog -PathType Leaf)) { $logItem = Get-Item -LiteralPath $ownLog }
             $fpsInfo = if ($logItem) { Read-LastRunFpsFromLines (Read-LogTailLines $logItem.FullName) } else { @{ HostFps = $null; ShownFps = $null; Fps = $null; Text = '' } }
             $kind = if ($code -eq 0) { 'ok' } else { 'crash' }
             $title = if ($code -eq 0) { 'Last run ended normally.' } else { "Last run crashed with code $(Format-ExitCodeText $code)." }
@@ -713,7 +832,7 @@ function Read-LastRunSummary {
     foreach ($l in $lines) {
         if ($l -match '^# (?:victory|xiaohu) exit code: (-?\d+)$') {
             $exitCode = [int]$Matches[1]
-        } elseif ($l -match '^host abort \(the process exits with code 3\)') {
+        } elseif ($l -match '^host abort \(the process (?:exits with|ends with exit) code 3\b') {
             $sawCrash = $true
             if ($null -eq $exitCode) { $exitCode = 3 }
         } elseif ($l -match '^(?:VIctory|xiaohu|Xiaohu): (?:unhandled exception|host GPU failure)(.*)$') {
@@ -750,12 +869,15 @@ $Modes = @(
     @{ Id = '9'; Num = '9'; Title = 'Series X 1080p + frame gen'; Sub = 'Series X detail at 1920x1080 output with frame generation 2x.'; Tag = '1080P'; Kind = '' }
     @{ Id = '3'; Num = '3'; Title = 'Series S 1080p + frame gen'; Sub = '1080p output with frame generation.'; Tag = ''; Kind = '' }
     @{ Id = '4'; Num = '4'; Title = 'Series X 1440p + frame gen (alt)'; Sub = 'Same as Mode 1 (uses Render scale above).'; Tag = ''; Kind = '' }
-    @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S 1080p'; Sub = '1080p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
-    @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = '1440p + frame gen + uncapped FPS + big pools + High priority.'; Tag = 'EXTREME'; Kind = 'hot' }
+    @{ Id = '5'; Num = '5'; Title = 'EXTREME Series S 1080p'; Sub = '1080p + frame gen + uncapped FPS + big pools.'; Tag = 'EXTREME'; Kind = 'hot' }
+    @{ Id = '6'; Num = '6'; Title = 'EXTREME Series X 1440p'; Sub = '1440p + frame gen + uncapped FPS + big pools.'; Tag = 'EXTREME'; Kind = 'hot' }
     @{ Id = '7'; Num = '7'; Title = 'LOW SPEC (8 GB cards)'; Sub = 'Series S 1080p + frame gen, less texture memory.'; Tag = 'LOW SPEC 8 GB'; Kind = '' }
     @{ Id = '16'; Num = '16'; Title = '16 GB RAM profile'; Sub = 'Series S 1080p, no frame gen, lower memory caps (PLAY_16GB.cmd).'; Tag = '16 GB RAM'; Kind = '' }
 )
 $ModeIds = @($Modes | ForEach-Object { $_.Id })
+
+# Whether a mode starts with frame generation (2 and the 16 GB profile do not; the F1 menu can still change it).
+function Test-ModeFrameGen([string]$Mode) { return $Mode -notin '2', '16' }
 
 function Get-RecommendedMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [int]$PhysicalCores) {
     if ($env:XIAOHU_AUTO_PROFILE -eq '1' -and (Get-Command Get-AutoProfileMode -ErrorAction SilentlyContinue)) {
@@ -785,7 +907,7 @@ function Save-Mode([string]$Dir = $script:SettingsDir, [string]$Mode = $script:M
 function Get-PlayCommand([string]$Mode, [switch]$Check, [switch]$Preload, [string]$RenderScale = 'medium', [string]$FlipCover = 'on', [string]$PipelineLruCap = 'off', [bool]$PipelineLruCapEligible = $true) {
     $file = if ($Mode -eq '16' -and -not $Preload) { 'PLAY_16GB.cmd' } else { 'PLAY_FRAMEGEN.cmd' }
     $path = Join-Path $repo $file
-    $arg = if ($Preload) { if ($Mode -eq '16') { 'preload' } else { "preload $Mode" } } elseif ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
+    $arg = if ($Preload) { if ($Mode -eq '16') { 'preload 16' } else { "preload $Mode" } } elseif ($Check) { 'check' } elseif ($Mode -eq '16') { '' } else { $Mode }
     $inner = if ($arg) { "`"$path`" $arg" } else { "`"$path`"" }
     $rs = Resolve-RenderScale $RenderScale
     $rsVal = Get-RenderScaleValue $rs
@@ -1281,6 +1403,15 @@ function Get-FgNeedsUpscalerHint([string]$UpscalerId, [string]$FrameGenId) {
     return ''
 }
 
+# XeSS is chosen and its file is in none of the folders the game looks in ('' where it is, or $Root is not known).
+function Get-XessFileHint([string]$UpscalerId, [string]$Root) {
+    if ($UpscalerId -ine 'xess' -or -not $Root) { return '' }
+    foreach ($d in @($env:XIAOHU_XESS_PATH, $env:VICTORY_XESS_PATH, $Root, (Join-Path $Root 'xess'), (Join-Path $Root 'xess\bin'), (Join-Path $Root 'target\release'))) {
+        if ($d -and (Test-Path -LiteralPath (Join-Path $d 'libxess.dll') -PathType Leaf)) { return '' }
+    }
+    return 'The file for XeSS (libxess.dll) is not in the folder xess, so another upscaler takes its place: AMD FSR, or DLSS on an RTX card. Get-Intel-XeSS.cmd fetches the file from Intel.'
+}
+
 # A hint only (no setting changes): on a card with under 10 GB of its own memory, ray tracing on takes card memory
 # that streamed textures could use. $CardMB 0 = not known yet (no hint).
 function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10000, [int64]$Card6BelowMB = 7000) {
@@ -1309,7 +1440,7 @@ function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6B
 }
 
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
-function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000) {
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000, [string]$XessRoot = '') {
     $msgs = $LocaleInfo.Messages
     $keyMap = Get-EntriesKeyMap $Entries
     $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1415,6 +1546,9 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
     if ($itemsById.ContainsKey('frame_generation')) {
         $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB }
+    }
+    if ($itemsById.ContainsKey('upscaler')) {
+        $itemsById['upscaler'].Hint = Get-XessFileHint $upCurId $XessRoot
     }
     if ($itemsById.ContainsKey('ray_tracing')) {
         $itemsById['ray_tracing'].Hint = Get-RtSmallCardHint ([string]$itemsById['ray_tracing'].CurrentId) $CardMB $Card8BelowMB
@@ -1731,7 +1865,10 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_FPS", "value": ""}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "30", "value": "30", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "30", "aliases": ["30"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "30"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
+        {"id": "40", "value": "40", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "40", "aliases": ["40"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "40"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "60", "value": "60", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "60", "aliases": ["60"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "60"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
+        {"id": "90", "value": "90", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "90", "aliases": ["90"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "90"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
+        {"id": "120", "value": "120", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "120", "aliases": ["120"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "120"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "uncapped", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
       ]
     },
@@ -2306,6 +2443,13 @@ function Install-ModFromPath([string]$SourcePath, [string]$TargetModsDir, [strin
             [void]$allFiles.Add([pscustomobject]@{ Entry = $entry; Segments = $segs })
         }
 
+        # One folder around everything (MyMod-1.2\mods\x.asi): left out, as if the zip had been made inside it.
+        $inside = @($allFiles | Where-Object { $_.Segments[0] -ine '__MACOSX' })
+        $outer = @($inside | ForEach-Object { $_.Segments[0].ToLowerInvariant() } | Select-Object -Unique)
+        if ($outer.Count -eq 1 -and $outer[0] -notin 'mods', 'bin' -and @($inside | Where-Object { $_.Segments.Count -lt 2 }).Count -eq 0) {
+            foreach ($item in $inside) { $item.Segments = @($item.Segments[1..($item.Segments.Count - 1)]) }
+        }
+
         $hasTopMods = (@($allFiles | Where-Object { $_.Segments.Count -ge 2 -and $_.Segments[0] -ieq 'mods' })).Count -gt 0
         $toInstall = New-Object System.Collections.ArrayList
         $skipped = New-Object System.Collections.ArrayList
@@ -2400,7 +2544,7 @@ function Install-ModFromPath([string]$SourcePath, [string]$TargetModsDir, [strin
 
 function Format-ModLoadError([int]$Code) {
     switch ($Code) {
-        126 { return 'Windows error 126: a file it needs is missing (often its hook DLL is not in the same folder).' }
+        126 { return 'Windows error 126: a DLL this mod needs is missing on this PC. Put every DLL that came with the mod beside it in the mods folder, and look on its page for what else it wants (often the Microsoft Visual C++ runtime).' }
         193 { return 'Windows error 193: not a 64-bit Windows program.' }
         5   { return 'Windows error 5: blocked (check antivirus).' }
         default { return "Windows error $Code." }
@@ -2429,7 +2573,7 @@ function Find-LatestRunLog([string]$LocalAppData = '', [switch]$CheckEnvLog) {
         @($d0 | Select-Object -Unique)
     }
     foreach ($d in $dirs) {
-        try { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'shader-build-*.log' }) } } catch { }
+        try { if ($d -and (Test-Path -LiteralPath $d -PathType Container)) { $c += @(Get-ChildItem -LiteralPath $d -Filter *.log -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'shader-build-*.log' -and $_.Name -notlike 'launcher-*.log' }) } } catch { }
     }
     $newest = $c | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if ($newest) { return $newest.FullName }
@@ -3566,6 +3710,291 @@ function Invoke-PrepareAndApplyUpdate {
     }
 }
 
+# The table of the self test: under which names each way to prepare shaders makes them, and under which the game asks for
+# them. The real start scripts run whole, in a copy of the scripts folder under $Root with a LOCALAPPDATA of its own, where
+# a small script stands in for victory.exe and the card and the memory of the PC are made up. What victory.exe makes of the
+# environment it gets and of the two settings files is worked out by $nameOf, by its own rules (resolve_settings_updates,
+# hwrt_policy, pipelines_override). Returns what is wrong, one line each; $Table gets the rows.
+function Test-ShaderNameTable([string]$Root, $Table = (New-Object System.Collections.ArrayList)) {
+    $wrong = @()
+    $box = Join-Path $Root 'shader names'
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $game = Join-Path $box 'game'; $local = Join-Path $box 'local'; $iniDir = Join-Path $local 'victory\data\7952987A'
+    $moved = Join-Path $box 'moved pipelines'; $cache = Join-Path $box 'moved cache'; $usual = Join-Path $local 'victory\cache\pipelines'
+    $dlss = Join-Path $box 'nvidia-sdk\Streamline\bin\x64'; $fsr = Join-Path $box 'amd-sdk\FidelityFX\bin'
+    New-Item -ItemType Directory -Force (Join-Path $box 'scripts'), (Join-Path $local 'Temp'), (Join-Path $box 'D3D12'), $game, $dlss, $fsr | Out-Null
+    foreach ($f in 'launch-checks.ps1', 'play-foxhound.ps1', 'play-gta6-framegen.ps1', 'prepare-shaders.ps1') { Copy-Item -LiteralPath (Join-Path $scripts $f) -Destination (Join-Path $box 'scripts') }
+    foreach ($f in (Join-Path $game 'game_scarlett_master.exe'), (Join-Path $game 'shaders.rpf'), (Join-Path $box 'D3D12\D3D12Core.dll'), (Join-Path $dlss 'nvngx_dlss.dll'), (Join-Path $dlss 'sl.interposer.dll'),
+        (Join-Path $fsr 'amd_fidelityfx_loader_dx12.dll'), (Join-Path $fsr 'amd_fidelityfx_upscaler_dx12.dll'), (Join-Path $fsr 'amd_fidelityfx_framegeneration_dx12.dll')) { [IO.File]::WriteAllText($f, 'x', $utf8) }
+    [IO.File]::WriteAllText((Join-Path $box 'scripts\cpu-check.ps1'), "exit 0`r`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $box 'victory.ps1'), 'if ($args[0] -in ''preload'', ''run'') { $global:XiaohuNames.Seen = @{ __ARGS = "$args" }; Get-ChildItem Env: | ForEach-Object { $global:XiaohuNames.Seen[$_.Name] = $_.Value } }; exit 0', $utf8)
+    [IO.File]::AppendAllText((Join-Path $box 'scripts\launch-checks.ps1'), @'
+
+function Resolve-XiaohuExe { Join-Path $global:XiaohuNames.Box 'victory.ps1' }
+function Get-SelectedCard([string]$Named) { [pscustomobject]@{ Name = $(if ($Named) { $Named } else { $global:XiaohuNames.Card }); DedicatedMB = [int64]12282; DriverVersion = ''; IsIntegrated = $false } }
+function Get-CardOwnMB([string]$Named, [switch]$NameOnly) { if ($NameOnly) { (Get-SelectedCard $Named).Name } else { [int64]12282 } }
+function Get-LaunchReadings { @{ RamMB = [int64]$global:XiaohuNames.Ram; CommitMB = [int64]90000; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'on' } }
+function Get-CimInstance { [pscustomobject]@{ TotalPhysicalMemory = [int64]$global:XiaohuNames.Ram * 1MB; NumberOfCores = 8 } }
+function Get-Process { }
+function Read-Host { '' }
+function Get-NvidiaDriverAdvice { }
+function Get-MissingRuntimeLine { '' }
+function Initialize-FsrFiles { }
+function Get-DriverShaderCacheDriveInfo { @{ DriverDrive = 'C:'; DriverFreeMB = 90000; CacheDrive = 'C:'; CacheFreeMB = 90000; SameDrive = $true; Summary = ''; Warning = ''; TooLow = '' } }
+function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo, [string]$CacheDir, [switch]$ProbeCache, [switch]$Ram16, [string]$GpuName, [switch]$EnvReady) {
+    $now = @{}; Get-ChildItem Env: | ForEach-Object { $now[$_.Name] = $_.Value }
+    if ($CacheDir) { $now['XIAOHU_CACHE_DIR'] = $CacheDir }
+    @{ Ok = $true; Hash = ('a' * 64); Short = 'aaaaaaaa'; PipelinesDir = (& $global:XiaohuNames.NameOf $now).Dir; Error = ''; LegacyHits = 0; V3Blobs = 0; V3Listed = 0; WarmCount = 0; ListedTotal = 0; DriverChanged = $false }
+}
+'@, $utf8)
+    $file = Join-Path $box $SettingsName; $ini = Join-Path $iniDir 'settings.ini'
+    $nameOf = {
+        param([hashtable]$Env)
+        $said = Read-VictorySettingsMap $file
+        $get = {
+            param([string[]]$Names)
+            foreach ($n in $Names) {
+                $v = "$($Env[$n])".Trim()
+                # A XIAOHU_ line of the file is dropped where the environment has the VICTORY_ name.
+                if (-not $v -and -not ($n -like 'XIAOHU_*' -and "$($Env[$n -replace '^XIAOHU_', 'VICTORY_'])".Trim())) { $v = "$($said[$n])".Trim() }
+                if ($v) { return $v }
+            }
+            ''
+        }
+        $rows = @{}
+        if (Test-Path -LiteralPath $ini) { foreach ($l in [IO.File]::ReadAllLines($ini)) { if ($l -match '^\s*(\w+)\s*=\s*(.*?)\s*$') { $rows[$Matches[1]] = $Matches[2] } } }
+        $rt = & $get @('XIAOHU_HW_RT', 'VICTORY_HW_RT')
+        $cleared = @('XIAOHU_HW_RT', 'VICTORY_HW_RT' | Where-Object { $said.Contains($_) -and -not "$($said[$_])".Trim() }).Count -gt 0
+        if (-not $rt -and -not $cleared) { $rt = "$($rows['ray_tracing'])" }
+        if (-not $rt) { $rt = if ((& $get @('XIAOHU_HW_RT_DEFAULT', 'VICTORY_HW_RT_DEFAULT')) -ne '0' -and $global:XiaohuNames.Card -match 'RTX 50') { '1' } else { '0' } }
+        $dir = & $get @('XIAOHU_PIPELINE_CACHE_DIR', 'VICTORY_PIPELINE_CACHE_DIR')
+        if (-not $dir) { $dir = "$($rows['pipeline_cache_dir'])" }
+        if (-not $dir) { $dir = Join-Path "$($Env['XIAOHU_CACHE_DIR'])" 'pipelines' }
+        $bvh = & $get @('XIAOHU_BVH_MISS', 'VICTORY_BVH_MISS')
+        @{
+            Dir = $dir
+            Name = "rays=$(if ($rt -in '1', 'on') { 'on' } else { 'off' }) scrub=$(& $get @('XIAOHU_NAN_SCRUB'))/$(& $get @('VICTORY_NAN_SCRUB')) leave_out=$(& $get @('XIAOHU_LEAVE_OUT'))/$(& $get @('VICTORY_LEAVE_OUT')) glass=$(& $get @('XIAOHU_AMD_GLASS_PREPASS', 'VICTORY_AMD_GLASS_PREPASS')) bvh_miss=$(if ($bvh -eq '0') { '0' } else { '1' }) replace=$(& $get @('XIAOHU_SHADER_REPLACE', 'VICTORY_SHADER_REPLACE')) dxil=$(& $get @('XIAOHU_DXIL_OPT', 'VICTORY_DXIL_OPT'))"
+        }
+    }
+    $n4070 = 'NVIDIA GeForce RTX 4070'; $n5070 = 'NVIDIA GeForce RTX 5070'; $amd = 'AMD Radeon RX 7800 XT'; $arc = 'Intel(R) Arc(TM) B580 Graphics'; $n4050 = 'NVIDIA GeForce RTX 4050 Laptop GPU'
+    $glass = 'cad3ecfdcdcf2a7d'
+    $rowsToRun = @()
+    foreach ($card in $n4070, $n5070, $amd, $arc) {
+        foreach ($ram in 16282, 32600) {
+            foreach ($rt in 'unset', 'on', 'off') {
+                $on = $rt -eq 'on' -or ($rt -eq 'unset' -and $card -eq $n5070 -and $ram -gt 20480)
+                $rowsToRun += @{ Card = $card; Ram = $ram; What = "rays $rt"; File = $(if ($rt -eq 'unset') { '' } else { "VICTORY_HW_RT=$(if ($rt -eq 'on') { '1' } else { '0' })" })
+                    Want = "rays=$(if ($on) { 'on' } else { 'off' }) scrub=/1 leave_out=/$(if ($card -eq $amd) { $glass }) *" }
+            }
+        }
+    }
+    $rowsToRun += @(
+        @{ Card = $n5070; Ram = 16282; What = 'NAN_SCRUB off by its new name'; File = 'XIAOHU_NAN_SCRUB=0'; Want = 'rays=off scrub=0/1 *' }
+        @{ Card = $amd; Ram = 32600; What = 'NAN_SCRUB off by its old name'; File = 'VICTORY_NAN_SCRUB=0'; Want = "rays=off scrub=/0 leave_out=/$glass *" }
+        @{ Card = $n4070; Ram = 32600; What = 'NAN_SCRUB put back by an empty line'; File = 'VICTORY_NAN_SCRUB='; Want = 'rays=off scrub=/ *' }
+        @{ Card = $n5070; Ram = 16282; What = 'rays on in settings.ini'; Ini = 'ray_tracing = on'; Want = 'rays=on scrub=/1 *' }
+        @{ Card = $n5070; Ram = 32600; What = 'rays off in settings.ini'; Ini = 'ray_tracing = off'; Want = 'rays=off scrub=/1 *' }
+        @{ Card = $n5070; Ram = 16282; What = 'mode 3 chosen in the launcher'; Launcher = "mode=3`r`nmode_chosen=1"; Want = 'rays=on *' }
+        @{ Card = $n5070; Ram = 16282; What = 'mode=3 that came with the package'; Launcher = 'mode=3'; Want = 'rays=off *' }
+        @{ Card = $n5070; Ram = 32600; What = 'the 16 GB profile chosen in the launcher'; Launcher = "mode=16`r`nmode_chosen=1"; Want = 'rays=off *' }
+        @{ Card = $n4070; Ram = 32600; What = 'pipelines moved by a line'; File = "XIAOHU_PIPELINE_CACHE_DIR=$moved"; Dir = $moved; Want = '*' }
+        @{ Card = $n4070; Ram = 32600; What = 'the cache moved by its new name, in quotes'; File = "XIAOHU_CACHE_DIR=`"$cache`""; Env = @{ VICTORY_CACHE_DIR = 'E:\another' }; Cache = $cache; Dir = (Join-Path $cache 'pipelines'); Want = '*' }
+        @{ Card = $n4070; Ram = 32600; What = 'the cache moved by its old name'; File = "VICTORY_CACHE_DIR=$cache"; Cache = $cache; Dir = (Join-Path $cache 'pipelines'); Want = '*' }
+        @{ Card = $arc; Ram = 16282; What = 'pipelines moved in settings.ini'; Ini = "pipeline_cache_dir = $moved"; Dir = $moved; Want = '*' }
+        @{ Card = $n4070; Ram = 32600; What = 'old switches left in the window'; File = "XIAOHU_HW_RT=1`r`nXIAOHU_DXIL_OPT=0"; Env = @{ VICTORY_NAN_SCRUB = '0'; VICTORY_DXIL_OPT = '1'; VICTORY_LEAVE_OUT = '1111222233334444'; VICTORY_HW_RT = '0' }; Want = 'rays=on scrub=/1 leave_out=/ * dxil=0' }
+        @{ Card = $amd; Ram = 32600; What = 'glass kept, a shader left out, replacements off'; File = "XIAOHU_AMD_GLASS_PREPASS=1`r`nXIAOHU_LEAVE_OUT=1111222233334444`r`nXIAOHU_SHADER_REPLACE=off`r`nVICTORY_BVH_MISS=0"; Want = 'rays=off scrub=/1 leave_out=1111222233334444/ glass=1 bvh_miss=0 replace=off dxil=' }
+        # Start: what else the game must get ('' : nothing), and its command line.
+        @{ Card = $n4070; Ram = 32600; What = 'mode 1'; Launcher = "mode=1`r`nmode_chosen=1"; Want = '*'
+            Start = @{ VICTORY_NATIVE_1440P = '1'; VICTORY_MENU_RES = '1440'; VICTORY_FRAMEGEN = '1'; XIAOHU_UPSCALER_SCALE = '0.58'; __ARGS = '*--console series-x*' } }
+        @{ Card = $arc; Ram = 32600; What = 'mode 1'; Launcher = "mode=1`r`nmode_chosen=1"; Want = '*'
+            Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '1080'; VICTORY_MENU_CONSOLE = 'series-s'; __ARGS = '*--console series-s*' } }
+        @{ Card = $arc; Ram = 32600; What = 'mode 2, 2560x1440 chosen in F1'; Launcher = "mode=2`r`nmode_chosen=1"; File = "VICTORY_MENU_RES=1440`r`nVICTORY_RESOLUTION=2560x1440"; Want = '*'
+            Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '1440'; VICTORY_RESOLUTION = '2560x1440'; __ARGS = '*--console series-s*' } }
+        @{ Card = $n4050; Ram = 32600; What = 'mode 1 with the 6 GB profile by hand'; Launcher = "mode=1`r`nmode_chosen=1"; File = 'XIAOHU_CARD6_PROFILE=1'; Want = '*'
+            Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '1080'; VICTORY_FRAMEGEN = ''; VICTORY_MENU_FRAMEGEN = '0'; XIAOHU_UPSCALER_SCALE = '0.5'; XIAOHU_CARD6_PROFILE = '1'; __ARGS = '*--console series-s*' } }
+        @{ Card = $n4050; Ram = 32600; What = 'the 6 GB profile, and what the player named'; File = "VICTORY_CARD6_PROFILE=1`r`nVICTORY_MENU_CONSOLE=series-x`r`nVICTORY_MENU_FRAMEGEN=2`r`nXIAOHU_UPSCALER_SCALE=0.67"; Want = '*'
+            Start = @{ VICTORY_FRAMEGEN = '1'; VICTORY_FRAMEGEN_X = '2'; XIAOHU_UPSCALER_SCALE = '0.67'; __ARGS = '*--console series-x*' } }
+        @{ Card = $n4070; Shown = $amd; Ram = 32600; What = 'the other card by its new name'; File = "XIAOHU_ADAPTER=$amd"; Env = @{ VICTORY_ADAPTER = $n4070 }; Want = "rays=off scrub=/1 leave_out=/$glass *"
+            Start = @{ VICTORY_DLSS = ''; VICTORY_PC_FSR = '1' } }
+        @{ Card = $n4070; Ram = 32600; What = 'common shaders prepared, no list yet'; Choice = 'common'; NoList = $true; Want = '*'; Start = @{ XIAOHU_TWO_TIER = ''; XIAOHU_COMMON_PIPELINES = '' } }
+        @{ Card = $n4070; Ram = 32600; What = 'all shaders asked for, no list yet'; Choice = 'all'; NoList = $true; Want = '*'; Start = @{ XIAOHU_TWO_TIER = '0' } }
+    )
+    $before = @{}; Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+    $cleanEnv = {
+        foreach ($v in @(Get-ChildItem Env:)) { if (-not $before.ContainsKey($v.Name) -or $v.Name -match '^(?:XIAOHU|VICTORY|GTA6)_') { Remove-Item -LiteralPath "Env:$($v.Name)" -ErrorAction SilentlyContinue } }
+    }
+    $wasOwn = $global:XiaohuOwnFrameGen; $wasExit = $global:LASTEXITCODE; $wasPref = $ErrorActionPreference
+    $global:XiaohuNames = @{ Box = $box; NameOf = $nameOf; Card = ''; Ram = 0; Seen = $null }
+    $run = { param([string]$Script, [hashtable]$With) $global:XiaohuNames.Seen = $null; & (Join-Path $box "scripts\$Script") @With *> $null; $global:XiaohuNames.Seen }
+    try {
+        foreach ($r in $rowsToRun) {
+            $global:XiaohuNames.Card = $r.Card; $global:XiaohuNames.Ram = $r.Ram
+            $dir = if ($r.Dir) { $r.Dir } else { $usual }
+            foreach ($d in $local, $moved, $cache) { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+            New-Item -ItemType Directory -Force $iniDir, (Join-Path $local 'Temp'), $dir | Out-Null
+            foreach ($f in @(@($file, $r.File), @((Join-Path $box $IniName), $r.Launcher))) { if ($f[1]) { [IO.File]::WriteAllText($f[0], "$($f[1])`r`n", $utf8) } else { Remove-Item -LiteralPath $f[0] -ErrorAction SilentlyContinue } }
+            if ($r.Ini) { [IO.File]::WriteAllText($ini, "[picture]`r`n$($r.Ini)`r`n", $utf8) }
+            # The pipelines are there already: the start must see them where they lie.
+            if (-not $r.NoList) { [IO.File]::WriteAllText((Join-Path $dir 'created-pipelines.bin'), 'x', $utf8) }
+            $launcher = Read-LauncherIni $box
+            $mode = if (Test-SavedModeChoice $launcher) { $launcher['mode'] } else { Get-RecommendedMode $r.Ram $r.Card 12282 8 }
+            $seen = [ordered]@{}
+            foreach ($way in 'game', 'window', 'PREPARE-SHADERS.cmd', 'PLAY_FRAMEGEN.cmd preload') {
+                & $cleanEnv
+                $env:LOCALAPPDATA = $local; $env:TEMP = Join-Path $local 'Temp'; $env:TMP = $env:TEMP
+                foreach ($k in 'XIAOHU_AUTO_PROFILE', 'VICTORY_DRIVER_ADVICE_SHOWN', 'VICTORY_NO_NV_HEAP_AUTO') { Set-Item "Env:$k" $(if ($k -eq 'XIAOHU_AUTO_PROFILE') { '0' } else { '1' }) }
+                if ($r.Env) { foreach ($k in $r.Env.Keys) { Set-Item "Env:$k" $r.Env[$k] } }
+                $got = switch ($way) {
+                    'game' {
+                        $env:VICTORY_PREBUILD_HANDLED = '1'; $env:VICTORY_PREBUILD_MODE = $(if ($r.Choice) { $r.Choice } else { 'all' })
+                        $with = @{ GameDir = $game; NoBackup = $true }
+                        if ($mode -eq '16') { $with.Ram16 = $true } else { $with.Mode = $mode }
+                        & $run 'play-gta6-framegen.ps1' $with
+                    }
+                    'window' {
+                        $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, '/c exit')
+                        $psi.EnvironmentVariables['XIAOHU_CACHE_DIR'] = $(if ($r.Cache) { $r.Cache } else { Join-Path $local 'victory\cache' })
+                        Set-ShaderKeyEnv $psi $file $box -Ram16:($mode -eq '16') -GpuName $(if ($r.Shown) { $r.Shown } else { $r.Card })
+                        $h = @{}; foreach ($k in $psi.EnvironmentVariables.Keys) { $h[$k] = $psi.EnvironmentVariables[$k] }
+                        $h
+                    }
+                    'PREPARE-SHADERS.cmd' { & $run 'prepare-shaders.ps1' @{ GameDir = $game; Yes = $true } }
+                    default { & $run 'play-gta6-framegen.ps1' @{ GameDir = $game; PreloadOnly = $true } }
+                }
+                $seen[$way] = $got
+                $row = "$($r.Card), $([Math]::Round($r.Ram / 1024)) GB, $($r.What), ${way}"
+                if (-not $got) { $wrong += "${row}: victory.exe was not started"; continue }
+                $name = & $nameOf $got
+                [void]$Table.Add(@{ Row = $r; Way = $way; Env = $got; Name = $name.Name; Dir = $name.Dir })
+                if ($name.Name -notlike $r.Want) { $wrong += "${row}: '$($name.Name)' instead of '$($r.Want)'" }
+                if ($seen['game'] -and $name.Name -cne (& $nameOf $seen['game']).Name) { $wrong += "${row}: '$($name.Name)', the game '$((& $nameOf $seen['game']).Name)'" }
+                if ($name.Dir -ne $dir) { $wrong += "${row}: pipelines in '$($name.Dir)' instead of '$dir'" }
+                if ($way -eq 'game' -and -not $r.NoList -and $got['XIAOHU_TWO_TIER']) { $wrong += "${row}: the pipelines on the disk were not seen" }
+                if ($way -eq 'game' -and $r.Start) {
+                    foreach ($k in $r.Start.Keys) { if ("$($got[$k])" -notlike $r.Start[$k]) { $wrong += "${row}: $k is '$($got[$k])' instead of '$($r.Start[$k])'" } }
+                }
+                if ($way -like 'P*' -and -not $r.NoList) {
+                    $stamp = Join-Path $dir 'preloaded-keys.txt'
+                    if (-not (Test-Path -LiteralPath $stamp)) { $wrong += "${row}: no stamp beside the pipelines" } else { Remove-Item -LiteralPath $stamp }
+                }
+                if ($dir -ne $usual -and (Test-Path -LiteralPath $usual)) { $wrong += "${row}: a folder of pipelines was made in the usual place too" }
+            }
+        }
+    } finally {
+        & $cleanEnv
+        foreach ($k in $before.Keys) { [Environment]::SetEnvironmentVariable($k, $before[$k]) }
+        $global:XiaohuOwnFrameGen = $wasOwn; $global:LASTEXITCODE = $wasExit; $ErrorActionPreference = $wasPref
+        Remove-Variable -Name XiaohuNames -Scope Global -ErrorAction SilentlyContinue
+    }
+    return $wrong
+}
+
+# What the window itself does before a start, tested without the window: the parts of this file that are only read after the
+# headless test has ended are taken from the file's text and run with stand-ins. Returns rows of What and Wrong ('' : right).
+function Test-WindowStart([string]$Root) {
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $tk = $null; $er = $null
+    $parts = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$tk, [ref]$er).EndBlock.Statements
+    $part = {
+        param([string]$Name)
+        foreach ($s in $parts) {
+            if ($s -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $s.Name -eq $Name) { return [scriptblock]::Create($s.Extent.Text) }
+            if ($s -is [System.Management.Automation.Language.AssignmentStatementAst] -and $s.Left.Extent.Text -eq $Name) { return [scriptblock]::Create($s.Extent.Text) }
+        }
+    }
+    $row = { param([string]$What, $Got, $Want) @{ What = $What; Wrong = $(if ("$Got" -cne "$Want") { "'$Got' instead of '$Want'" } else { '' }) } }
+
+    # Play: what is built already is told to the start.
+    . (& $part 'Start-Game')
+    $told = @{}
+    $wasStatus = $script:ShaderStatus
+    try {
+        function Confirm-ClearLeftoverGameProcesses { $true }
+        function Save-Mode { }
+        function Save-RenderScale { }
+        function Save-FlipCover { }
+        function Test-ShaderStatusFitsMode { $true }
+        function Get-SavedPrebuildChoice { $told.Saved }
+        function Start-PrebuildOverlay([string]$Choice) { $told.Got = "build $Choice" }
+        function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode) { $told.Got = "start $PrebuildMode" }
+        foreach ($c in @('used', 'common', 'start common'), @('all', 'common', 'start all'), @('all', 'ask', 'start all'), @('used', 'all', 'build all'), @('none', 'now', 'start now')) {
+            $script:ShaderStatus = @{ PrebuildScope = $c[0]; WarmCount = 8600; ListedTotal = 0; V3Listed = 0; DriverChanged = $false }
+            $told.Saved = $c[1]; $told.Got = ''
+            Start-Game
+            & $row "Play with '$($c[0])' built and '$($c[1])' remembered: $($c[2])" $told.Got $c[2]
+        }
+    } finally { $script:ShaderStatus = $wasStatus }
+
+    # Prepare shaders now: Windows' own reading of the command line.
+    . (& $part 'Get-PrepareArguments')
+    if (-not ('XiaohuArgv' -as [type])) {
+        Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class XiaohuArgv {
+[DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern IntPtr CommandLineToArgvW(string line, out int count);
+[DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+public static string[] Split(string line) { int n; IntPtr p = CommandLineToArgvW(line, out n); var a = new string[n];
+for (int i = 0; i < n; i++) a[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(p, i * IntPtr.Size)); LocalFree(p); return a; } }'
+    }
+    foreach ($d in 'D:\GTA VI', 'D:\GTA VI\', 'E:\', 'D:\GTA VI\\') {
+        $argv = [XiaohuArgv]::Split("victory.exe $(Get-PrepareArguments $d 'C:\a b\c.flag')")
+        & $row "Prepare shaders now with the game in $d" ($argv -join '|') "victory.exe|preload|$d|--used|--cancel-file|C:\a b\c.flag"
+    }
+
+    # This PC: the card, the folders and the program the game is started with.
+    $box = Join-Path $Root 'this pc'; $sdk = Join-Path $box 'my dlss'; $exe = Join-Path $box 'target\release\victory.exe'; $file = Join-Path $box $SettingsName
+    New-Item -ItemType Directory -Force (Join-Path $box 'scripts'), (Join-Path $box 'target\release'), (Join-Path $box 'game'), (Join-Path $box 'local'), $sdk | Out-Null
+    foreach ($f in $exe, (Join-Path $box 'game\game_scarlett_master.exe'), (Join-Path $box 'game\shaders.rpf'), (Join-Path $sdk 'nvngx_dlss.dll'), (Join-Path $sdk 'sl.interposer.dll')) { [IO.File]::WriteAllText($f, 'x', $utf8) }
+    [IO.File]::WriteAllText((Join-Path $box 'game_dir.txt'), (Join-Path $box 'game'), $utf8)
+    [IO.File]::WriteAllText((Join-Path $box 'scripts\cpu-check.ps1'), "exit 0`r`n", $utf8)
+    [IO.File]::WriteAllText((Join-Path $box 'scripts\launch-checks.ps1'), [IO.File]::ReadAllText((Join-Path $scripts 'launch-checks.ps1')) + @'
+
+function Get-SelectedCard([string]$Named) { [pscustomobject]@{ Name = "GeForce $Named"; DedicatedMB = [int64]12282; DriverVersion = ''; IsIntegrated = $false } }
+function Get-LaunchReadings { @{ RamMB = [int64]32600; CommitMB = [int64]90000; WindowsBuild = 26100; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'on' } }
+function Get-CimInstance { }
+function Get-ShaderCacheStatus { }
+function Get-NvidiaShaderHeapStatus([string]$VictoryExe) { @{ NeedsFix = $false; Exe = $VictoryExe } }
+function Get-CacheDriveSsdStatus([string]$Dir) { @{ IsSsd = $true; Reason = $Dir } }
+'@, $utf8)
+    $names = 'XIAOHU_ADAPTER', 'VICTORY_ADAPTER', 'XIAOHU_CACHE_DIR', 'VICTORY_CACHE_DIR', 'XIAOHU_PIPELINE_CACHE_DIR', 'VICTORY_PIPELINE_CACHE_DIR', 'XIAOHU_DLSS_PATH', 'VICTORY_STREAMLINE_DIR', 'XIAOHU_STABLE_PATH', 'VICTORY_STABLE_PATH', 'VICTORY_HOME', 'LOCALAPPDATA'
+    $was = @{}; foreach ($n in $names) { $was[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $null) }
+    $env:LOCALAPPDATA = Join-Path $box 'local'
+    $link = Join-Path $env:LOCALAPPDATA 'victory-run'
+    try {
+        . (& $part '$ReadPc')
+        # As Notepad saves it: with a mark in front, and paths in quotes.
+        [IO.File]::WriteAllText($file, "XIAOHU_ADAPTER=RTX 4070`r`nVICTORY_ADAPTER=RTX 3050`r`nXIAOHU_CACHE_DIR=`"D:\my cache`"`r`nXIAOHU_DLSS_PATH=`"$sdk`"`r`n", (New-Object Text.UTF8Encoding($true)))
+        $env:VICTORY_ADAPTER = 'RTX 2060'
+        $pc = & $ReadPc (Join-Path $box 'scripts') $box $file $exe
+        & $row 'This PC reads the card and the folders under their new names, with a mark and quotes' "$($pc.GpuName)|$($pc.Dlss)|$($pc.CacheSsd.Reason)|$($pc.NvHeap.Exe)" "GeForce RTX 4070|True|D:\my cache\pipelines|$exe"
+        [IO.File]::WriteAllText($file, "VICTORY_ADAPTER=RTX 3050`r`n", $utf8)
+        $env:XIAOHU_STABLE_PATH = 'auto'
+        $pc = & $ReadPc (Join-Path $box 'scripts') $box $file $exe
+        & $row 'This PC reads the old name too, and the NVIDIA profile of the program that is started (XIAOHU_STABLE_PATH=auto)' "$($pc.GpuName)|$($pc.Dlss)|$($pc.NvHeap.Exe)" "GeForce RTX 3050|False|$(Join-Path $link 'target\release\victory.exe')"
+        # The window's look at what is built takes the cache folder the game is given.
+        function Get-ShaderKey { @{ Hash = ''; Error = 'test' } }
+        $env:VICTORY_CACHE_DIR = 'E:\old window'
+        $at = foreach ($c in @('XIAOHU_CACHE_DIR="D:\new"', ''), @("XIAOHU_CACHE_DIR=D:\new`r`nVICTORY_CACHE_DIR=D:\old", ''), @('VICTORY_CACHE_DIR=D:\old', ''), @('VICTORY_CACHE_DIR=D:\old', 'D:\asked'), @('XIAOHU_CACHE_DIR=', '')) {
+            [IO.File]::WriteAllText($file, "$($c[0])`r`n", $utf8)
+            (Get-ShaderCacheStatus -Repo $box -SettingsFile $file -CacheNamed $c[1]).CacheDir
+        }
+        & $row 'the shader status looks into the cache folder of the game' ($at -join '|') 'D:\new|D:\new|D:\old|D:\asked|E:\old window'
+        $order = foreach ($c in @(@{}, ''), @(@{ VICTORY_ADAPTER = 'file' }, 'old file'), @(@{ VICTORY_ADAPTER = 'file'; XIAOHU_ADAPTER = ' ' }, 'blank')) { Get-NamedLine 'ADAPTER' $c[0] }
+        $env:XIAOHU_ADAPTER = 'window'
+        & $row 'the named card: new name before old, file before window' "$($order -join ',')|$(Get-NamedLine 'ADAPTER' @{ VICTORY_ADAPTER = 'file' })|$(Get-NamedLine 'ADAPTER' @{ XIAOHU_ADAPTER = 'file' })|$(Get-NamedLine 'ADAPTER' @{} @{ XIAOHU_ADAPTER = 'more' })" 'RTX 2060,file,file|window|file|more'
+    } finally {
+        if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
+        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $was[$n]) }
+    }
+    # Reset without a language file to read.
+    . (& $part 'Set-ResetTexts')
+    $wasTexts = $script:ResetTexts
+    $ui = @{ SetResetTitle = @{ Text = '' }; SetReset = @{ Content = '' }; SetResetAbout = @{ Text = '' } }
+    Set-ResetTexts @{ Tag = 'en'; Messages = @{} }
+    & $row 'Reset has its words without a language file' "$($ui.SetResetTitle.Text)|$($ui.SetReset.Content)|$($ui.SetResetAbout.Text)|$($script:ResetTexts.ask)" "$($ResetEnglish.title)|$($ResetEnglish.title)|$($ResetEnglish.about)|$($ResetEnglish.ask)"
+    $script:ResetTexts = $wasTexts
+    $fix = @($parts | Where-Object { $_.Extent.Text.StartsWith('$ui.NvHeapFixBtn.Add_Click(') })
+    & $row 'the button that mends the NVIDIA profile takes the same program' ($fix.Count -eq 1 -and $fix[0].Extent.Text.Contains('(Test-StablePathEnabled -Repo $repo)')) $true
+}
+
 function Invoke-SelfTestHeadless {
     $fails = New-Object System.Collections.Generic.List[string]
     $check = { param($cond, [string]$what) if ($cond) { Write-Host "ok: $what" } else { Write-Host "FAIL: $what"; $fails.Add($what) } }
@@ -3925,6 +4354,14 @@ function Invoke-SelfTestHeadless {
             ($aliasLines -ccontains 'VICTORY_MENU_FRAMEGEN=0') -and ($aliasLines -ccontains 'XIAOHU_FRAMEGEN=') -and ($aliasLines -ccontains 'XIAOHU_FRAMEGEN_X=') -and
             ($aliasLines -ccontains 'VICTORY_FRAME_INTERVAL_MS=0') -and ($aliasLines -ccontains 'XIAOHU_FRAME_INTERVAL_MS=') -and
             ($aliasLines -ccontains 'XIAOHU_RT_COUNTERS=1')) 'Apply-F1SettingToEntries clears stale XIAOHU_FPS_LINE, XIAOHU_FRAMEGEN/_X, and XIAOHU_FRAME_INTERVAL_MS on save'
+        # A frame-rate cap by number is written as that number, takes back the wait-free interval of "uncapped", and reads back.
+        foreach ($capId in @('40', '90', '120')) {
+            Apply-F1SettingToEntries $model0.ItemsById['frame_rate'].Spec $capId $aliasEntries $model0.Header
+            Write-SettingsFile $spAlias $aliasEntries
+            $capLines = @(([IO.File]::ReadAllText($spAlias)) -split "`r`n")
+            $capBack = (New-F1SettingsModel $schema (Read-SettingsFile $spAlias) $locEn @{}).ItemsById['frame_rate'].CurrentId
+            & $check (($capLines -ccontains "VICTORY_MENU_FPS=$capId") -and ($capLines -cnotcontains 'VICTORY_FRAME_INTERVAL_MS=0') -and $capBack -eq $capId) "frame_rate=$capId is written and reads back"
+        }
         $spLegacy = Join-Path $tmp 'legacy-tearing.txt'
         [IO.File]::WriteAllText($spLegacy, "XIAOHU_TEARING=0`r`n", (New-Object Text.UTF8Encoding($false)))
         $mLegacyVsync = New-F1SettingsModel $schema (Read-SettingsFile $spLegacy) $locEn @{}
@@ -3964,6 +4401,11 @@ function Invoke-SelfTestHeadless {
             (-not $mRt12.ItemsById['ray_tracing'].Hint) -and (-not $mRtUnknown.ItemsById['ray_tracing'].Hint) -and
             ($rtEntriesBefore -ceq $rtEntriesAfter)) 'ray-tracing small-card hint on the 8 GB model row only, entries untouched'
         & $check (((Get-FgNeedsUpscalerHint 'off' '2x') -match 'frame generation needs an upscaler') -and (-not (Get-FgNeedsUpscalerHint 'off' 'off')) -and (-not (Get-FgNeedsUpscalerHint 'off' 'default')) -and (-not (Get-FgNeedsUpscalerHint 'fsr' '2x'))) 'Get-FgNeedsUpscalerHint fires only when upscaler=off and frame_generation is enabled'
+        $xhDir = Join-Path $tmp 'xess-hint'
+        New-Item -ItemType Directory -Force (Join-Path $xhDir 'full\xess'), (Join-Path $xhDir 'none') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $xhDir 'full\xess\libxess.dll'), 'x')
+        & $check (((Get-XessFileHint 'xess' (Join-Path $xhDir 'none')) -match 'Get-Intel-XeSS.cmd') -and (-not (Get-XessFileHint 'xess' (Join-Path $xhDir 'full'))) -and
+            (-not (Get-XessFileHint 'fsr' (Join-Path $xhDir 'none'))) -and (-not (Get-XessFileHint 'xess' ''))) 'Get-XessFileHint fires only when XeSS is chosen and libxess.dll is missing'
         # Dedicated 6 GB card profile (opt-in, default OFF) + better 6 GB / 8 GB advice tests.
         & $check (((Get-RtSmallCardHint 'on' 6144) -match 'turn ray tracing off first') -and ((Get-RtSmallCardHint 'on' 6144) -match 'frame generation off') -and ((Get-RtSmallCardHint 'on' 8188) -match 'Texture Detail')) 'Get-RtSmallCardHint differentiates 6 GB (RT off first + FG off) and 8 GB advice'
         & $check (((Get-FgSmallCardHint '2x' 6144) -match 'turn ray tracing off first') -and ((Get-FgSmallCardHint '2x' 6144) -match 'turn frame generation off') -and ((Get-FgSmallCardHint '4x' 8188) -match 'capped at 2x') -and ((Get-FgSmallCardHint '2x' 8188) -match 'Series S 1080p') -and (-not (Get-FgSmallCardHint 'off' 6144)) -and (-not (Get-FgSmallCardHint '2x' 12288)) -and (-not (Get-FgSmallCardHint '2x' 0))) 'Get-FgSmallCardHint warns 6 GB cards, notes 8 GB 2x cap, and leaves 12 GB+ / off / unknown empty'
@@ -4061,6 +4503,123 @@ function Invoke-SelfTestHeadless {
         & $check ($movedCount -eq 2 -and $iniAfter['mode'] -eq '7' -and (-not $iniAfter.ContainsKey('ray_tracing')) -and (-not $iniAfter.ContainsKey('victory_mnk'))) 'legacy launcher.ini keys migrated once and removed while preserving mode=7'
         & $check ($afterMigModel.ItemsById['ray_tracing'].CurrentId -eq 'on' -and (-not $afterMigModel.ItemsById['ray_tracing'].FromLegacyIni) -and $afterMigModel.ItemsById['mnk_mode'].CurrentId -eq 'mapper') 'migrated settings now read from victory-settings.txt as single source of truth'
 
+        & $check ((ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB)" $true 6144).TargetMB -eq 1024 -and (ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap not set (the driver's 512 MiB)" $true 8192).TargetMB -eq 2048 -and (ConvertFrom-NvidiaShaderHeapOutput "victory.exe: in no profile, shader heap 2048 MiB (0x80000000)" $true 6144).NeedsFix -eq $false) 'a 6 GB card is offered 1024 MiB of shader heap, an 8 GB card 2048, and 2048 set before stays'
+        & $check ([IO.File]::ReadAllText((Join-Path $scripts 'play-foxhound.ps1')) -match '-GpuName \$gpuName -CardMB \$realMB' ) 'the start gives the shader heap step the size of the card'
+        $g6Raw = [IO.File]::ReadAllText((Join-Path $scripts 'play-gta6-framegen.ps1'))
+        & $check ($g6Raw -notmatch 'PriorityClass' -and $g6Raw -notmatch 'VICTORY_PIPELINE_WORKERS') 'no mode raises the priority itself or takes shader workers away'
+        # A zip with one folder around everything installs like one without it; two folders stay as they are.
+        $zipIn = {
+            param([string]$Name, [string[]]$Files)
+            $zp = Join-Path $tmp "$Name.zip"
+            Add-Type -AssemblyName System.IO.Compression
+            $zs = [IO.File]::Open($zp, [IO.FileMode]::Create)
+            $za = New-Object IO.Compression.ZipArchive($zs, [IO.Compression.ZipArchiveMode]::Create)
+            try { foreach ($zf in $Files) { $st = $za.CreateEntry($zf).Open(); $st.WriteByte(1); $st.Dispose() } } finally { $za.Dispose(); $zs.Dispose() }
+            $res = Install-ModFromPath -SourcePath $zp -TargetModsDir (Join-Path $tmp "$Name-mods") -DateStamp '2026-12-24'
+            "$($res.Ok): $(@($res.Installed | Sort-Object) -join ' ')"
+        }
+        $zipBad = @(
+            @('mods inside', 'True: cfg\x.ini x.asi', (& $zipIn 'outer1' @('MyMod-1.2/mods/x.asi', 'MyMod-1.2/mods/cfg/x.ini', 'MyMod-1.2/readme.txt', '__MACOSX/MyMod-1.2/._x'))),
+            @('dll inside', 'True: x.dll', (& $zipIn 'outer2' @('MyMod/x.dll', 'MyMod/readme.txt'))),
+            @('two folders', 'False: ', (& $zipIn 'outer3' @('A/x.dll', 'B/y.dll'))),
+            @('no mod inside', 'False: ', (& $zipIn 'outer4' @('A/readme.txt'))),
+            @('mods at the top', 'True: x.asi', (& $zipIn 'outer5' @('mods/x.asi')))
+        ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): '$($_[2])'" }
+        & $check (@($zipBad).Count -eq 0) "'Add a mod' takes a zip with one folder around everything$(if ($zipBad) { ': ' + ($zipBad -join '; ') })"
+        # The window's own log is no run of the game, and a host abort of today's wording is a crash.
+        $lrRoot = Join-Path $tmp 'last-run-logs'
+        $lrDir = Join-Path $lrRoot 'victory\logs'
+        New-Item -ItemType Directory -Force $lrDir | Out-Null
+        $lrRun = Join-Path $lrDir 'xiaohu-v3-20261224-200000-1.log'
+        $lrOwn = Join-Path $lrDir 'launcher-leftover.log'
+        [IO.File]::WriteAllText($lrRun, "start`r`nhost abort (the process ends with exit code 3, or 0xC0000409 if the C runtime reports it): a < b`r`n")
+        [IO.File]::WriteAllText($lrOwn, "2026-12-24 decision=allow`r`n")
+        (Get-Item -LiteralPath $lrRun).LastWriteTime = (Get-Date).AddMinutes(-5)
+        & $check ((Find-LatestRunLog $lrRoot) -eq $lrRun) 'the newest run log is never the launcher''s own (launcher-*.log)'
+        $lrSum = Read-LastRunSummary -LocalAppData $lrRoot
+        & $check ($lrSum.Kind -eq 'crash' -and $lrSum.ExitCode -eq 3) "a host abort (exit code 3) reads as a crash (got $($lrSum.Kind) $($lrSum.ExitCode))"
+
+        # Advice only where it is true: GPU scheduling for NVIDIA's own frame generation, and no preset without a reader.
+        $hagsBad = @(
+            @('NVIDIA GeForce RTX 4070', 'auto', $true), @('NVIDIA GeForce RTX 5060', 'auto', $true), @('NVIDIA GeForce RTX 3060', 'auto', $false),
+            @('NVIDIA GeForce RTX 3060', 'dlss', $true), @('NVIDIA GeForce RTX 4070', 'fsr', $false), @('NVIDIA GeForce RTX 4070', 'mvfg', $false),
+            @('AMD Radeon RX 6700 XT', 'auto', $false), @('Intel(R) Arc(TM) B580 Graphics', 'auto', $false)
+        ) | Where-Object { (Test-NeedsHags $_[0] $_[1]) -ne $_[2] } | ForEach-Object { "$($_[0]) $($_[1])" }
+        & $check (@($hagsBad).Count -eq 0) "GPU scheduling is asked for only where DLSS frame generation runs$(if ($hagsBad) { ': wrong for ' + ($hagsBad -join ', ') })"
+        $hagsRead = @{ RamMB = 32768; CommitMB = 65536; TotalCommitMB = 65536; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'off'; OnBattery = $false; PowerSaver = $false; Cold = $false; NvHeap = $null; DriverAdvice = $null }
+        & $check (@(Format-LaunchChecks $hagsRead $true 12288 $false '' $false $true | Where-Object { $_ -like 'Hardware-accelerated GPU scheduling is off*' }).Count -eq 1 -and @(Format-LaunchChecks $hagsRead $true 12288 $false '' $false $false).Count -eq 0) 'Format-LaunchChecks leaves GPU scheduling out for AMD frame generation'
+        & $check ((Test-ModeFrameGen '3') -and (Test-ModeFrameGen '7') -and -not (Test-ModeFrameGen '2') -and -not (Test-ModeFrameGen '16')) 'modes 2 and 16 start without frame generation'
+        $srcDirs = @('crates', 'apps' | ForEach-Object { Join-Path $repo $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+        if ($srcDirs.Count -eq 2) {
+            # In a checkout: the switch of each preset is read by the engine, or by the start script that acts on it.
+            $presetText = ([regex]::Match([IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1')), '(?s)\r?\n\$Presets = @\((.+?)\r?\n\)')).Groups[1].Value
+            $presetNames = @([regex]::Matches($presetText, "Line = '((?:XIAOHU|VICTORY)_[A-Z0-9_]+)=") | ForEach-Object { $_.Groups[1].Value })
+            $readers = [IO.File]::ReadAllText((Join-Path $scripts 'play-foxhound.ps1'))
+            $dead = @($presetNames | Where-Object { $readers -notmatch "\`$menu\['$_'\]" })
+            if ($dead.Count) {
+                $rust = @(Get-ChildItem -LiteralPath $srcDirs -Recurse -Filter '*.rs' -File)
+                $dead = @($dead | Where-Object { -not ($rust | Select-String -SimpleMatch "`"$_`"" -List | Select-Object -First 1) })
+            }
+            & $check ($presetNames.Count -ge 2 -and $dead.Count -eq 0) "every tester preset has a reader ($($presetNames -join ', '))$(if ($dead.Count) { ': none for ' + ($dead -join ', ') })"
+        }
+
+        # The folder of the compiled pipelines: a named one, saved before -More before the environment, else the cache's.
+        $pdNames = 'XIAOHU_PIPELINE_CACHE_DIR', 'VICTORY_PIPELINE_CACHE_DIR'
+        $pdOld = @{}; foreach ($k in $pdNames) { $pdOld[$k] = [Environment]::GetEnvironmentVariable($k); Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
+        try {
+            $pdOk = (Get-PipelinesDir 'C:\c' ([ordered]@{}) @{}) -eq 'C:\c\pipelines' -and (Get-PipelinesDir '' $null $null) -eq ''
+            $env:VICTORY_PIPELINE_CACHE_DIR = '"D:\my pso"'
+            $pdOk = $pdOk -and (Get-PipelinesDir 'C:\c' ([ordered]@{}) @{}) -eq 'D:\my pso' -and
+                (Get-PipelinesDir 'C:\c' ([ordered]@{ XIAOHU_PIPELINE_CACHE_DIR = '' }) @{ VICTORY_PIPELINE_CACHE_DIR = 'E:\more' }) -eq 'E:\more' -and
+                (Get-PipelinesDir 'C:\c' ([ordered]@{ XIAOHU_PIPELINE_CACHE_DIR = 'F:\saved' }) @{ VICTORY_PIPELINE_CACHE_DIR = 'E:\more' }) -eq 'F:\saved'
+        } finally { foreach ($k in $pdNames) { if ($null -ne $pdOld[$k]) { Set-Item "Env:$k" $pdOld[$k] } else { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } } }
+        $pdMoved = Join-Path $tmp 'pipelines-elsewhere'
+        New-Item -ItemType Directory -Force $pdMoved | Out-Null
+        [IO.File]::WriteAllText((Join-Path $pdMoved 'preloaded-keys.txt'), ('c' * 64))
+        & $check ($pdOk -and (Get-ShaderPreloadStatus -Hash ('c' * 64) -CacheDir $tmp -PipelinesDir $pdMoved).State -eq 'UpToDate' -and
+            (Get-ShaderPreloadStatus -Hash ('c' * 64) -CacheDir $tmp).State -eq 'NotPreloaded') 'compiled pipelines moved with XIAOHU_PIPELINE_CACHE_DIR are looked for in that folder'
+
+        # What a shader build and the status check are started with: what play-foxhound.ps1 hands to the game.
+        $keyDir = Join-Path $tmp 'shader-key-env'
+        New-Item -ItemType Directory -Force $keyDir | Out-Null
+        $keyFile = Join-Path $keyDir $SettingsName
+        $keyNames = 'VICTORY_NAN_SCRUB', 'XIAOHU_HW_RT', 'VICTORY_HW_RT', 'XIAOHU_HW_RT_DEFAULT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_LEAVE_OUT', 'XIAOHU_LEAVE_OUT', 'XIAOHU_AMD_GLASS_PREPASS', 'VICTORY_AMD_GLASS_PREPASS'
+        $keyEnv = {
+            param([string]$Lines, [bool]$Mode16 = $false, [string]$Card = 'NVIDIA GeForce RTX 5060', [hashtable]$Window = @{})
+            [IO.File]::WriteAllText($keyFile, $Lines)
+            $psi = New-Object Diagnostics.ProcessStartInfo($env:ComSpec, '/c exit')
+            foreach ($k in $keyNames) { if ($psi.EnvironmentVariables.ContainsKey($k)) { $psi.EnvironmentVariables.Remove($k) } }
+            foreach ($k in $Window.Keys) { $psi.EnvironmentVariables[$k] = $Window[$k] }
+            Set-ShaderKeyEnv $psi $keyFile $keyDir -Ram16:$Mode16 -GpuName $Card
+            (@($keyNames | Where-Object { $psi.EnvironmentVariables.ContainsKey($_) } | ForEach-Object { "$_=$($psi.EnvironmentVariables[$_])" }) -join ' ')
+        }
+        $keyBad = @(
+            @('nothing saved', 'VICTORY_NAN_SCRUB=1', (& $keyEnv '')),
+            @('the window has it off', 'VICTORY_NAN_SCRUB=1', (& $keyEnv '' $false 'NVIDIA GeForce RTX 5060' @{ VICTORY_NAN_SCRUB = '0' })),
+            @('off in the file', 'VICTORY_NAN_SCRUB=0', (& $keyEnv "VICTORY_NAN_SCRUB=0`r`n")),
+            @('empty in the file', '', (& $keyEnv "VICTORY_NAN_SCRUB=`r`n" $false 'NVIDIA GeForce RTX 5060' @{ VICTORY_NAN_SCRUB = '1' })),
+            @('16 GB profile', 'VICTORY_NAN_SCRUB=1 XIAOHU_HW_RT_DEFAULT=0', (& $keyEnv '' $true)),
+            @('16 GB profile, ray tracing chosen', 'VICTORY_NAN_SCRUB=1 VICTORY_HW_RT=1', (& $keyEnv "VICTORY_HW_RT=1`r`n" $true)),
+            @('16 GB profile, row put back', 'VICTORY_NAN_SCRUB=1 XIAOHU_HW_RT_DEFAULT=0', (& $keyEnv "VICTORY_HW_RT=`r`n" $true)),
+            @('16 GB profile, default named', 'VICTORY_NAN_SCRUB=1 XIAOHU_HW_RT_DEFAULT=1', (& $keyEnv '' $true 'NVIDIA GeForce RTX 5060' @{ XIAOHU_HW_RT_DEFAULT = '1' })),
+            @('AMD card', 'VICTORY_NAN_SCRUB=1 VICTORY_LEAVE_OUT=cad3ecfdcdcf2a7d', (& $keyEnv '' $false 'AMD Radeon RX 7800 XT')),
+            @('AMD card, a hash of the player', 'VICTORY_NAN_SCRUB=1 VICTORY_LEAVE_OUT=1111222233334444,cad3ecfdcdcf2a7d', (& $keyEnv "VICTORY_LEAVE_OUT=1111222233334444`r`n" $false 'AMD Radeon RX 7800 XT')),
+            @('AMD card, glass kept', 'VICTORY_NAN_SCRUB=1 VICTORY_AMD_GLASS_PREPASS=1', (& $keyEnv "VICTORY_AMD_GLASS_PREPASS=1`r`n" $false 'AMD Radeon RX 7800 XT'))
+        ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): '$($_[2])' instead of '$($_[1])'" }
+        & $check (@($keyBad).Count -eq 0) "shader builds and the status check name the shaders as the game does$(if ($keyBad) { ': ' + ($keyBad -join '; ') })"
+        # The game's side of the same rule: were its value to change, the window would have to follow.
+        $pfRaw = [IO.File]::ReadAllText((Join-Path $scripts 'play-foxhound.ps1'))
+        & $check ($pfRaw -match "(?m)^\s+VICTORY_NAN_SCRUB = '1'\r?$") 'play-foxhound.ps1 still gives every game VICTORY_NAN_SCRUB=1, as Set-ShaderKeyEnv does'
+        $guiRaw = [IO.File]::ReadAllText((Join-Path $scripts 'launcher-gui.ps1'))
+        $tableRows = New-Object System.Collections.ArrayList
+        $tableWrong = @(Test-ShaderNameTable $tmp $tableRows)
+        & $check ($tableRows.Count -ge 184 -and $tableWrong.Count -eq 0) "the game, the window, PREPARE-SHADERS.cmd and PLAY_FRAMEGEN.cmd name the same shaders ($($tableRows.Count) starts)$(if ($tableWrong) { ': ' + ($tableWrong -join '; ') })"
+        foreach ($bad in @(Test-WindowStart $tmp)) { & $check (-not $bad.Wrong) "$($bad.What)$(if ($bad.Wrong) { ": $($bad.Wrong)" })" }
+        $keptThere = if ($pfRaw -match '(?m)^\$paths = (.+?)\r?$') { $Matches[1] } else { '' }
+        & $check ($keptThere -ceq "'$($VictoryNamesKept -join "', '")'") 'the window clears the same VICTORY_ names as play-foxhound.ps1'
+        & $check (@([regex]::Matches($guiRaw, '(?m)^    Set-OverlayShaderEnv \$psi \$settingsPath\r?$')).Count -eq 2) 'both shader builds of the window go through Set-ShaderKeyEnv'
+        & $check ((Get-PlayCommand '16' -Preload).Arguments -like '*PLAY_FRAMEGEN.cmd" preload 16"' -and (Get-PlayCommand '3' -Preload).Arguments -like '*PLAY_FRAMEGEN.cmd" preload 3"') 'Preload Shaders passes the 16 GB profile on (preload 16)'
+
         # 8. Play commands, render scale persistence, paste validation, stray merge, reset backup, game_dir.txt.
         $c3 = Get-PlayCommand '3'; $c16 = Get-PlayCommand '16'
         & $check ((Get-RecommendedMode 16282) -eq '16' -and (Get-RecommendedMode 20479) -eq '16' -and (Get-RecommendedMode 20480) -eq '3' -and (Get-RecommendedMode 0) -eq '3') 'physical RAM below 20 GiB recommends the 16 GB mode independently of commit'
@@ -4137,8 +4696,66 @@ function Invoke-SelfTestHeadless {
         & $check ((Resolve-FlipCoverChoice '') -and (Resolve-FlipCoverChoice '1') -and (-not (Resolve-FlipCoverChoice '0')) -and (-not (Resolve-FlipCoverChoice 'off'))) 'launch-checks Resolve-FlipCoverChoice defaults true and maps 0/off to false'
         $paste = ConvertFrom-PastedLines "VICTORY_A=1`r`nXIAOHU_HDR=1`r`n# comment`r`nBAD_LINE"
         & $check ($paste.Good.Count -eq 2 -and $paste.Bad.Count -eq 1 -and $paste.Skipped -eq 1) 'ConvertFrom-PastedLines parses VICTORY_* and XIAOHU_* lines and skips comments'
-        $backup = Reset-SettingsFile $sp
-        & $check ($backup -and (Test-Path -LiteralPath $backup) -and (-not (Test-Path -LiteralPath $sp))) 'Reset-SettingsFile backs up before removing'
+        $backup = (Reset-SettingsFile $sp).Settings
+        & $check ($backup -and (Test-Path -LiteralPath $backup) -and @(Read-SettingsFile $sp | Where-Object Kind -eq 'setting').Count -eq 0) 'Reset-SettingsFile backs up before clearing'
+        $rmFile = Join-Path $tmp 'remove-choice.txt'
+        [IO.File]::WriteAllText($rmFile, "VICTORY_HW_RT=1`r`nVICTORY_MENU_FRAMEGEN=0`r`nXIAOHU_NOT_IN_THE_MENU=1`r`n")
+        $rmEntries = Read-SettingsFile $rmFile
+        $rmKeysBefore = $script:ManagedKeys
+        $script:ManagedKeys = $model0.ManagedKeys   # as the window has them once it knows the menu
+        $rmHow = @(foreach ($rmName in 'VICTORY_HW_RT', 'VICTORY_MENU_FRAMEGEN', 'XIAOHU_NOT_IN_THE_MENU', 'VICTORY_ANISO_16_NONE') { Remove-SettingChoice $rmEntries '' $rmName }) -join ' '
+        $script:ManagedKeys = $rmKeysBefore
+        $rmLeft = @($rmEntries | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '
+        & $check ($rmHow -ceq 'emptied removed removed missing' -and $rmLeft -ceq 'VICTORY_HW_RT=') "removing a line of an F1 row leaves it empty, any other goes (got '$rmHow', left '$rmLeft')"
+        # The F1 menu's choices lie in settings.ini as well. Reset puts both back and leaves a file without lines, so that
+        # an old victory-settings.txt under LOCALAPPDATA stays out; also where this folder had none.
+        $rsDir = Join-Path $tmp 'reset-all'
+        $rsData = Join-Path $rsDir 'data'
+        $rsIni = Join-Path $rsData '7952987A\settings.ini'
+        New-Item -ItemType Directory -Force (Split-Path -Parent $rsIni) | Out-Null
+        New-Item -ItemType Directory -Force (Join-Path $rsData 'save-backups') | Out-Null
+        [IO.File]::WriteAllText((Join-Path $rsData 'save-backups\settings.ini'), "hdr = on`n")
+        $rsText = "; mine`n[picture]`nframe_rate = 30 ; for the TV`nmotion_blur = default`nray_tracing = off`n`n[xiaohu]`nload_tip = keep`nray_tracing = on`nperformance_preset = on`nperformance_preset_backup = 1`nperformance_preset_backup_lod = 2`npad_left_dead = 10`n`n[controller] ; mine`n; for the left hand`nbind_a = x`n; the layer`n[layer] # of the program`npipeline_cache_dir = `"D:\My #1 games\pipelines`"`npreload_threads = low`n"
+        [IO.File]::WriteAllText($rsIni, $rsText)
+        $rsPath = Join-Path $rsDir $SettingsName
+        $rsDone = Reset-SettingsFile $rsPath $rsData
+        $rsWant = @('; mine', '[picture]', 'frame_rate = default ; for the TV', 'motion_blur = default', 'ray_tracing = default', '', '[xiaohu]', 'pad_left_dead = 10', '', '[controller] ; mine', '; for the left hand', 'bind_a = x', '; the layer', '[layer] # of the program', 'pipeline_cache_dir = "D:\My #1 games\pipelines"', 'preload_threads = low', '') -join "`r`n"
+        $rsGot = [IO.File]::ReadAllText($rsIni)
+        & $check ($rsGot -ceq $rsWant) "reset puts settings.ini to its defaults and keeps [layer], the buttons, dead zones and comments$(if ($rsGot -cne $rsWant) { ": $rsGot" })"
+        & $check ($rsDone.Settings -eq '' -and @($rsDone.Ini).Count -eq 1 -and [IO.File]::ReadAllText($rsDone.Ini[0]) -ceq $rsText -and [IO.File]::ReadAllText((Join-Path $rsData 'save-backups\settings.ini')) -ceq "hdr = on`n") 'reset copies settings.ini first and touches the title folders only'
+        & $check ([IO.File]::ReadAllText($rsPath) -ceq "$DefaultSettingsHeader`r`n") 'reset leaves victory-settings.txt with its first line alone, also where there was none'
+        # What the player made by hand stays, as it counted: the controller, folders (the saves lie in one) and comments.
+        $rsKeep = "# my notes`r`nVICTORY_HW_RT=1`r`nXIAOHU_DATA_DIR=E:\one`r`nXIAOHU_DATA_DIR=D:\my saves`r`nXIAOHU_CONTROLS_INI=D:\keys.ini`r`nXIAOHU_PAD_BIND_A=pad:b`r`nXIAOHU_PAD_BIND_B=`r`nVICTORY_PAD_LEFT_DEADZONE=10`r`nXIAOHU_STABLE_PATH=1`r`nXIAOHU_CACHE_DIR=E:\gone`r`nXIAOHU_CACHE_DIR=`r`nVICTORY_MENU_FILE_X=1`r`n"
+        $rsMine = "$DefaultSettingsHeader`r`n# my notes`r`nXIAOHU_DATA_DIR=D:\my saves`r`nXIAOHU_CONTROLS_INI=D:\keys.ini`r`nXIAOHU_PAD_BIND_A=pad:b`r`nXIAOHU_PAD_BIND_B=`r`nVICTORY_PAD_LEFT_DEADZONE=10`r`n"
+        [IO.File]::WriteAllText($rsPath, $rsKeep)
+        $null = Reset-SettingsFile $rsPath $rsData
+        $rsGot = [IO.File]::ReadAllText($rsPath)
+        & $check ($rsGot -ceq $rsMine -and (Get-GameDataDir (Read-VictorySettingsMap $rsPath) $rsDir) -eq 'D:\my saves') "reset keeps the controller's lines, the player's folders and comments: the saves are found where they were$(if ($rsGot -cne $rsMine) { ": $rsGot" })"
+        # Without a file here the game took an old one. Its folder of the saves did not count (the launcher names it).
+        $rsOld = Join-Path $rsDir 'old.txt'
+        [IO.File]::WriteAllText($rsOld, $rsKeep)
+        Remove-Item -LiteralPath $rsPath
+        $null = Reset-SettingsFile $rsPath $rsData $rsOld
+        $rsGot = [IO.File]::ReadAllText($rsPath)
+        & $check ($rsGot -ceq "$DefaultSettingsHeader`r`nXIAOHU_PAD_BIND_A=pad:b`r`nXIAOHU_PAD_BIND_B=`r`nVICTORY_PAD_LEFT_DEADZONE=10`r`n") "reset without a file in the folder takes the controller over from the old one, and no folder"
+        $rsTold = @(foreach ($tag in $SupportedLocales) {
+                $own = ([IO.File]::ReadAllText((Join-Path $repo "locales\$tag.json"), [Text.Encoding]::UTF8) | ConvertFrom-Json).messages
+                foreach ($k in 'launcher.reset.title', 'launcher.reset.ask', 'launcher.reset.about', 'menu.reset.about', 'menu.reset.confirm', 'menu.reset.done') { if (-not $own.$k) { "${tag}:$k" } }
+            })
+        & $check ($rsTold.Count -eq 0) "what a reset takes and leaves is said in $($SupportedLocales.Count) languages$(if ($rsTold) { ": missing $($rsTold -join ', ')" })"
+        & $check (@('title', 'ask', 'about' | Where-Object { $ResetEnglish[$_] -cne $locEn.Messages["launcher.reset.$_"] }).Count -eq 0) 'the words of Reset without a language file are those of en.json'
+        $prepCases = @(
+            @{ Ini = ''; Ram = 16282; Want = $true }, @{ Ini = ''; Ram = 20480; Want = $false }, @{ Ini = ''; Ram = 0; Want = $false }
+            @{ Ini = 'mode=9'; Ram = 16282; Want = $false }, @{ Ini = 'mode=16'; Ram = 32600; Want = $true }, @{ Ini = 'mode=3'; Ram = 16282; Want = $true }
+        )
+        $prepBad = @(foreach ($c in $prepCases) {
+                [IO.File]::WriteAllText((Join-Path $rsDir $IniName), $c.Ini)
+                if ((Resolve-PrepareProfile $rsDir $c.Ram).Ram16 -ne $c.Want) { "'$($c.Ini)' with $($c.Ram) MB" }
+            })
+        & $check ($prepBad.Count -eq 0 -and (Resolve-PrepareProfile $rsDir 32600 $true).Ram16 -and -not (Resolve-PrepareProfile $rsDir 16282 $false $true).Ram16) "shaders are prepared for the start the launcher makes, or the one named$(if ($prepBad) { ": wrong for $($prepBad -join ', ')" })"
+        $rsNo = $false
+        try { $null = Reset-SettingsFile (Join-Path $rsDir 'other.txt') $rsData } catch { $rsNo = $true }
+        & $check $rsNo 'reset refuses any other file name'
         $fake = Join-Path $tmp 'Fake Game [Test]'
         New-Item -ItemType Directory -Force $fake | Out-Null
         foreach ($f in 'game_scarlett_master.exe', 'shaders.rpf') { [IO.File]::WriteAllText((Join-Path $fake $f), '') }
@@ -4289,13 +4906,71 @@ function Invoke-SelfTestHeadless {
                     ($sAmd3['XIAOHU_LEAVE_OUT'] -eq '1111222233334444,cad3ecfdcdcf2a7d') -and
                     (-not $sAmdOptOut.ContainsKey('VICTORY_LEAVE_OUT')))
 
+                # Worker counts: ours, or the player's whichever of the names it carries.
+                $wkRun = {
+                    param([hashtable]$Saved, [bool]$Few, [hashtable]$FromMore = @{})
+                    $st = @{ VICTORY_PIPELINE_WORKERS = '4' }
+                    $sv = [ordered]@{}; foreach ($k in $Saved.Keys) { $sv[$k] = $Saved[$k] }
+                    Join-Settings $st $sv $FromMore
+                    Set-WorkerSettings $st $sv $FromMore $Few
+                    "$($st['VICTORY_PIPELINE_WORKERS'])/$($st['XIAOHU_PRELOAD_THREADS'])$($st['VICTORY_PRELOAD_THREADS'])/$($st['XIAOHU_WORKERS_BY_LAUNCHER'])"
+                }
+                $wkNames = 'XIAOHU_PIPELINE_WORKERS', 'VICTORY_PIPELINE_WORKERS', 'XIAOHU_PRELOAD_THREADS', 'VICTORY_PRELOAD_THREADS', 'XIAOHU_PRELOAD_CPU', 'VICTORY_PRELOAD_CPU', 'XIAOHU_WORKERS_BY_LAUNCHER', 'XIAOHU_START_FILLED', 'XIAOHU_TWO_TIER', 'VICTORY_TWO_TIER', 'XIAOHU_COMMON_PIPELINES', 'VICTORY_COMMON_PIPELINES'
+                $wkOld = @{}; foreach ($k in $wkNames) { $wkOld[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $null) }
+                try {
+                    $workersBad = @(
+                        @('nothing named, few', '4/4/1', (& $wkRun @{} $true)),
+                        @('nothing named, many', '4//1', (& $wkRun @{} $false)),
+                        @('threads named', '/6/0', (& $wkRun @{ XIAOHU_PRELOAD_THREADS = '6' } $true)),
+                        @('threads named the old way', '/6/0', (& $wkRun @{ VICTORY_PRELOAD_THREADS = '6' } $true)),
+                        @('workers named', '7/7/0', (& $wkRun @{ VICTORY_PIPELINE_WORKERS = '7' } $true)),
+                        @('threads from -More', '/6/0', (& $wkRun @{} $true @{ XIAOHU_PRELOAD_THREADS = '6' }))
+                    ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): '$($_[2])' instead of '$($_[1])'" }
+                    $env:XIAOHU_TWO_TIER = '1'
+                    Set-StartFilled @{ VICTORY_TWO_TIER = '0'; XIAOHU_TWO_TIER = '0' }
+                    $fillOk = $env:XIAOHU_TWO_TIER -eq '1' -and $env:VICTORY_TWO_TIER -eq '0' -and $env:XIAOHU_START_FILLED -ceq 'VICTORY_TWO_TIER'
+                    Set-StartFilled @{ VICTORY_COMMON_PIPELINES = 'off'; XIAOHU_COMMON_PIPELINES = 'off' }
+                    $fillOk = $fillOk -and $env:XIAOHU_START_FILLED -ceq 'VICTORY_TWO_TIER VICTORY_COMMON_PIPELINES XIAOHU_COMMON_PIPELINES'
+                } finally { foreach ($k in $wkNames) { [Environment]::SetEnvironmentVariable($k, $wkOld[$k]) } }
+
+                # Frame generation named in the environment: victory.exe's own words, and what is none of them.
+                $fgWord = { param($r, $k) $n = Read-NamedFrameGen $r $k; "$(if ($null -eq $n.Rate) { '-' } else { $n.Rate })/$($n.Kind)/$(@($n.Unknown).Count)" }
+                $fgNamedOk = (& $fgWord '' '') -ceq '-//0' -and (& $fgWord 'off' '') -ceq '0//0' -and (& $fgWord '0' 'auto') -ceq '0//0' -and (& $fgWord ' 2X ' 'FSR4') -ceq '2/fsr/0' -and
+                    (& $fgWord 'on' 'dlss') -ceq '2/dlss/0' -and (& $fgWord '6' '3') -ceq '6/mvfg/0' -and (& $fgWord '7x' 'other') -ceq '-//2'
+
+                # The memory profiles give the game only what it reads: these belonged to version 2.
+                $memDead = @('TEXTURE_ROOM_PERCENT', 'TEXTURE_KEEP_FREE_MB', 'FRAMEGEN_ROOM_RESERVE', 'FIRST_UPLOAD_UNDER_BUDGET_MB', 'VRAM_TIGHT', 'WINDOWS_UNPOOLED',
+                    'WINDOWS_BAR_CEIL_PERCENT', 'RENDER_1080P', 'AMD_SIZE_HANDLE', 'SEND_MOST_MB', 'EXACT_POOL_MB') | Where-Object { @($pfLines | Where-Object { $_ -notmatch '^\s*#' }) -match "VICTORY_$_\b" }
+                $barRun = {
+                    param([int64]$CardMB, [bool]$Small, [bool]$FgOn)
+                    $st = @{}
+                    Set-Ram16Settings $st ([ordered]@{ VICTORY_PIPELINE_WORKERS = '4' }) $CardMB $Small $FgOn
+                    "$($st.VICTORY_WINDOWS_BAR_MB)/$($st.VICTORY_PIPELINE_WORKERS)/$($st.Count)"
+                }
+                $smallCard = @{}; Set-SmallCardSettings $smallCard
+                $memOk = @($memDead).Count -eq 0 -and $smallCard.Count -eq 1 -and $smallCard.VICTORY_WINDOWS_BAR_MB -eq '0' -and
+                    (& $barRun 6144 $true $false) -eq '0/4/2' -and (& $barRun 8188 $true $false) -eq '256/4/2' -and (& $barRun 10053 $false $false) -eq '512/4/2' -and
+                    (& $barRun 12010 $false $false) -eq '1536/4/2' -and (& $barRun 16376 $false $false) -eq '2048/4/2' -and (& $barRun 0 $false $false) -eq '512/4/2' -and
+                    (& $barRun 16376 $false $true) -eq '0/4/2'
+
+                # What victory.exe writes is UTF-8, whatever code page the console has; that comes back afterwards.
+                $u8File = Join-Path $tmp 'pf-utf8-output.txt'
+                $u8Text = -join [char[]](0x041F, 0x0430, 0x043C, 0x044F, 0x0442, 0x044C, 0x20, 0x4E2D, 0x20, 0xFC)
+                [IO.File]::WriteAllText($u8File, "$u8Text`r`n", (New-Object Text.UTF8Encoding($false)))
+                $u8Before = [Console]::OutputEncoding.CodePage
+                $u8Code = 0
+                $u8Got = @(Invoke-WithUtf8Output { & $env:ComSpec /c "type `"$u8File`"& exit 5" 2>&1 | ForEach-Object { "$_" } }) -join ''
+                $u8Code = $LASTEXITCODE
+                $utf8OutOk = ($u8Got.Trim() -ceq $u8Text) -and $u8Code -eq 5 -and [Console]::OutputEncoding.CodePage -eq $u8Before
+
                 # Resolve-UpscalerSettings through the real order (options, Join-Settings, repair): what the start hands to
                 # victory.exe for each saved Upscaler choice. Off and a hand-set XIAOHU_UPSCALER must come out untouched.
                 $upRun = {
-                    param($Base, $Saved, $PcFsr, $Dlss, $EnvUp = '')
+                    param($Base, $Saved, $PcFsr, $Dlss, $EnvUp = '', $IntelXess = $false)
                     $st = @{}; foreach ($k in $Base.Keys) { $st[$k] = $Base[$k] }
                     Join-Settings $st $Saved @{}
                     Resolve-UpscalerSettings $st @{} $PcFsr $Dlss $EnvUp
+                    Set-IntelXessDefault $st $IntelXess $Dlss $EnvUp
                     "$($st['XIAOHU_UPSCALER'])/$($st['VICTORY_PC_FSR'])"
                 }
                 $amdBase = @{ VICTORY_PC_FSR = '1' }
@@ -4314,6 +4989,12 @@ function Invoke-SelfTestHeadless {
                     @('PC FSR card, FSR', '/1', (& $upRun $amdBase $svFsr $true 'quality')),
                     @('PC FSR card, Off', '/', (& $upRun $amdBase $svDefault $true 'off')),
                     @('PC FSR card, off by hand', 'off/', (& $upRun $amdBase $svHandOff $true 'quality')),
+                    @('Intel with libxess.dll, nothing saved', 'xess/1', (& $upRun $amdBase ([ordered]@{}) $true 'quality' '' $true)),
+                    @('Intel with libxess.dll, Default', 'xess/1', (& $upRun $amdBase $svDefault $true 'quality' '' $true)),
+                    @('Intel with libxess.dll, FSR', '/1', (& $upRun $amdBase $svFsr $true 'quality' '' $true)),
+                    @('Intel with libxess.dll, Off', '/', (& $upRun $amdBase $svDefault $true 'off' '' $true)),
+                    @('Intel with libxess.dll, off by hand', 'off/', (& $upRun $amdBase $svHandOff $true 'quality' '' $true)),
+                    @('Intel with libxess.dll, FSR in the environment', '/1', (& $upRun $amdBase $svDefault $true 'quality' 'fsr' $true)),
                     @('NVIDIA, Default', '/', (& $upRun $nvBase $svDefault $false 'quality')),
                     @('NVIDIA, DLSS', '/', (& $upRun $nvBase $svDlss $false 'quality')),
                     @('NVIDIA, XeSS', 'xess/', (& $upRun $nvBase $svXess $false 'quality')),
@@ -4322,7 +5003,19 @@ function Invoke-SelfTestHeadless {
                     @('hand-set environment wins', '/', (& $upRun $nvBase $svXess $false 'quality' 'fsr'))
                 ) | Where-Object { $_[1] -cne $_[2] } | ForEach-Object { "$($_[0]): expected $($_[1]), got $($_[2])" }
 
-                @{ AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; UpscalerBad = @($upscalerBad) }
+                # XeSS chosen without its file is said, and only then.
+                $xnDir = Join-Path $tmp 'xess-note'
+                New-Item -ItemType Directory -Force (Join-Path $xnDir 'full\xess'), (Join-Path $xnDir 'none') | Out-Null
+                [IO.File]::WriteAllText((Join-Path $xnDir 'full\xess\libxess.dll'), 'x')
+                $xnFull = Join-Path $xnDir 'full'; $xnNone = Join-Path $xnDir 'none'
+                $xessNoteOk = ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'xess' } '' @($null, '', $xnNone) 'AMD FSR') -like 'XeSS is chosen*AMD FSR upscales instead*Get-Intel-XeSS.cmd*') -and
+                    ((Get-XessMissingNote @{ VICTORY_UPSCALER = 'xess' } '' @($xnNone) 'AMD FSR') -ne '') -and
+                    ((Get-XessMissingNote @{} 'xess' @($xnNone) 'AMD FSR') -ne '') -and
+                    ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'xess' } '' @($xnNone, $xnFull) 'AMD FSR') -eq '') -and
+                    ((Get-XessMissingNote @{ XIAOHU_UPSCALER = 'fsr'; VICTORY_UPSCALER = 'xess' } '' @($xnNone) 'AMD FSR') -eq '') -and
+                    ((Get-XessMissingNote @{} '' @($xnNone) 'AMD FSR') -eq '')
+
+                @{ MemOk = $memOk; FgNamedOk = $fgNamedOk; XessNoteOk = $xessNoteOk; AllModes = $allOk; UpAlias = $upAlias; UpEmpty = $upEmpty; DefKeepsBoost = $defKeepsBoost; ExplicitOnWins = $explicitOnWins; ExplicitBoostKept = $explicitBoostKept; NoModsSet = $noModsSet; NoModsCleared = $noModsCleared; RenderScaleOk = $rsOk; BomMenuOk = $bomOk; Utf16MenuOk = $u16Ok; ShadowedOk = ($shUncapOk -and $shFixedOk -and $shMoreOk); AmdLeaveOk = $amdLeaveOk; WorkersBad = @($workersBad); FillOk = $fillOk; Utf8OutOk = $utf8OutOk; UpscalerBad = @($upscalerBad) }
             }
             & $check ($pfTestRes.AllModes -and $pfTestRes.UpAlias -and $pfTestRes.UpEmpty) 'play-foxhound.ps1 Resolve-MenuDlssMode passes through ultraperformance and every F1 upscaler_mode value'
             & $check ($pfTestRes.DefKeepsBoost -and $pfTestRes.ExplicitOnWins -and $pfTestRes.ExplicitBoostKept) 'play-foxhound.ps1 Resolve-ReflexSettings keeps default boost and lets explicit VICTORY_REFLEX win'
@@ -4330,8 +5023,14 @@ function Invoke-SelfTestHeadless {
             & $check ($pfTestRes.RenderScaleOk) 'play-foxhound.ps1 RenderScale helpers set XIAOHU_UPSCALER_SCALE for 0.5/0.75, respect victory-settings.txt, and survive F1 restart args'
             & $check ($pfTestRes.BomMenuOk -and $pfTestRes.Utf16MenuOk) 'play-foxhound.ps1 Read-SettingsMenuFile reads UTF-8 BOM line 1, UTF-16LE, quoted values, and lowercase keys into Join-Settings'
             & $check ($pfTestRes.ShadowedOk) 'play-foxhound.ps1 Clear-ShadowedXiaohuSettings clears stale XIAOHU_FRAME_INTERVAL_MS/_US and XIAOHU_FRAMEGEN/_X while respecting -More'
+            & $check ($pfTestRes.Utf8OutOk) 'play-foxhound.ps1 reads what victory.exe writes as UTF-8, keeps its exit code and puts the console back'
+            & $check ($pfTestRes.WorkersBad.Count -eq 0) "a worker count the player names wins over the launcher's, under each of its names$(if ($pfTestRes.WorkersBad.Count) { ': ' + ($pfTestRes.WorkersBad -join '; ') })"
+            & $check ($pfTestRes.FgNamedOk) 'play-foxhound.ps1 Read-NamedFrameGen reads the frame generation a player names in the environment'
+            & $check ($pfTestRes.MemOk) 'play-foxhound.ps1 memory profiles (6, 8, 10, 12, 16 GB cards, 16 GB of RAM) set only what the game reads'
+            & $check ($pfTestRes.FillOk) 'first-start values are named in XIAOHU_START_FILLED, and one the player set stays'
             & $check ($pfTestRes.AmdLeaveOk) 'play-foxhound.ps1 Merge-AmdGlassLeaveOut merges cad3ecfdcdcf2a7d into XIAOHU_LEAVE_OUT when set and honors XIAOHU_AMD_GLASS_PREPASS=1'
             & $check (@($pfTestRes.UpscalerBad).Count -eq 0) "play-foxhound.ps1 Resolve-UpscalerSettings: Default keeps PC FSR, XeSS sticks, Off and hand-set XIAOHU_UPSCALER untouched $(@($pfTestRes.UpscalerBad) -join '; ')"
+            & $check ($pfTestRes.XessNoteOk) 'play-foxhound.ps1 Get-XessMissingNote tells a player who chose XeSS that its file is missing, and nobody else'
         } else {
             & $check $false 'could not locate play-foxhound.ps1 helper block'
         }
@@ -5521,9 +6220,9 @@ try {
 
 # This PC, as the launch scripts read it. Runs in its own runspace; returns a hashtable.
 $ReadPc = {
-    param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '')
+    param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '', [bool]$Ram16 = $false, [string]$Mode = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
+    $o = @{ Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
         Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; GameExeState = ''; GameExeBytes = [int64]0; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
@@ -5534,17 +6233,17 @@ $ReadPc = {
         if ($card6BelowMB -gt 0) { $o.Card6BelowMB = $card6BelowMB }
         $o.Card8BelowMB = $card8BelowMB
     }
-    # The card the game takes: VICTORY_ADAPTER in victory-settings.txt, else this window's (play-gta6-framegen.ps1).
-    $adapter = $env:VICTORY_ADAPTER; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR; $simVramFile = ''; $card6File = ''
+    # The card and the folders the game takes: the lines in victory-settings.txt, else this window's environment.
+    $adapter = ''; $cacheNamed = $env:VICTORY_CACHE_DIR; $slNamed = $env:VICTORY_STREAMLINE_DIR; $simVramFile = ''; $card6File = ''
     try {
-        if (Test-Path -LiteralPath $SettingsFile) {
-            foreach ($line in Get-Content -LiteralPath $SettingsFile -ErrorAction SilentlyContinue) {
-                if ($line -match '^\s*VICTORY_ADAPTER\s*=(.+)$') { $adapter = $Matches[1].Trim() }
-                if ($line -match '^\s*VICTORY_CACHE_DIR\s*=(.+)$') { $cacheNamed = $Matches[1].Trim() }
-                if ($line -match '^\s*VICTORY_STREAMLINE_DIR\s*=(.*)$') { $v = $Matches[1].Trim(); $slNamed = if ($v) { $v } else { $env:VICTORY_STREAMLINE_DIR } }
-                if ($line -match '^\s*(?:XIAOHU|VICTORY)_SIMULATE_VRAM_MB\s*=(.+)$') { $simVramFile = $Matches[1].Trim() }
-                if ($line -match '^\s*(?:XIAOHU|VICTORY)_CARD6_PROFILE\s*=(.*)$') { $card6File = $Matches[1].Trim() }
-            }
+        if ($o.Checks) {
+            $said = Read-VictorySettingsMap $SettingsFile
+            $first = { param([string[]]$Names) foreach ($n in $Names) { $v = "$($said[$n])".Trim(); if ($v) { return $v } } }
+            $adapter = Get-NamedLine 'ADAPTER' $said
+            $cacheNamed = Get-NamedLine 'CACHE_DIR' $said
+            $v = & $first @('VICTORY_STREAMLINE_DIR', 'XIAOHU_DLSS_PATH'); if ($v) { $slNamed = $v }
+            $simVramFile = "$(& $first @('XIAOHU_SIMULATE_VRAM_MB', 'VICTORY_SIMULATE_VRAM_MB'))"
+            $card6File = "$(& $first @('XIAOHU_CARD6_PROFILE', 'VICTORY_CARD6_PROFILE'))"
         }
     } catch { }
     if ($o.Checks -and (Get-Command Test-Card6ProfileSwitch -ErrorAction SilentlyContinue)) {
@@ -5583,6 +6282,8 @@ $ReadPc = {
             $o.NoMeshAdvice = Get-NoMeshShaderAdvice $o.GpuName
         }
         $o.NoDlss = [bool](Test-CardWithoutDlss $o.GpuName)
+        $o.AmdFsr4 = [bool](Test-AmdFsr4Card $o.GpuName)
+        $o.NeedsHags = [bool](Test-NeedsHags $o.GpuName)
         $o.IsIntel = [bool]((Get-Command Test-IntelCard -ErrorAction SilentlyContinue) -and (Test-IntelCard $o.GpuName))
         $o.VfgAuto = [bool](Test-VfgAutoCard $o.GpuName)
     }
@@ -5645,7 +6346,10 @@ $ReadPc = {
             }
             $o.RamMB = [int64]$r.RamMB; $o.CommitMB = [int64]$r.CommitMB; $o.Hags = [string]$r.Hags
             $small = $o.CardMB -gt 0 -and $o.CardMB -lt $card8BelowMB
-            $o.CheckLines = @(Format-LaunchChecks $r $true $o.CardMB $small '(the launcher turns it on by itself)' ([bool]$o.Card6ProfileOn))
+            # Frame generation of the mode chosen before, else of the one this PC will be given.
+            $fgHere = if ($Mode) { $Mode -notin '2', '16' } else { -not ($o.RamMB -gt 0 -and $o.RamMB -lt $ram16BelowMB) }
+            if ((Read-VictorySettingsMap $SettingsFile)['VICTORY_MENU_FRAMEGEN'] -eq '0') { $fgHere = $false }
+            $o.CheckLines = @(Format-LaunchChecks $r $fgHere $o.CardMB $small '(the launcher turns it on by itself)' ([bool]$o.Card6ProfileOn) ([bool]$o.NeedsHags))
         } catch { $o.Errors += "readings: $($_.Exception.Message)" }
     }
     if (-not $o.RamMB) { try { $o.RamMB = [int64]((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { } }
@@ -5704,7 +6408,7 @@ $ReadPc = {
     if ($o.Checks -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
         try {
             $nvExe = $exePath
-            if ($nvExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+            if ($nvExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled -Repo $Repo) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
                 $nvExe = Get-StableExe $nvExe $Repo
             }
             $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $nvExe -GpuName $o.GpuName -CardMB $o.CardMB
@@ -5722,7 +6426,7 @@ $ReadPc = {
     }
     $o.ShaderStatus = $null
     if ($o.Checks -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
-        try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed } catch { }
+        try { $o.ShaderStatus = Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -CacheNamed $cacheNamed -Ram16:$Ram16 -GpuName $o.GpuName } catch { }
     }
     $o.CacheSsd = @{ IsSsd = $false; Reason = 'unknown drive' }
     if ($o.Checks -and (Get-Command Get-CacheDriveSsdStatus -ErrorAction SilentlyContinue)) {
@@ -5744,12 +6448,12 @@ $ReadPc = {
 
 # Fast (<50 ms) shader cache status check via scripts\launch-checks.ps1 and `victory.exe shader-key`.
 $ReadShaders = {
-    param([string]$Scripts, [string]$Repo, [string]$SettingsFile)
+    param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [bool]$Ram16 = $false, [string]$GpuName = '')
     $ErrorActionPreference = 'Continue'
     try {
         . (Join-Path $Scripts 'launch-checks.ps1')
         if (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue) {
-            return Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile
+            return Get-ShaderCacheStatus -Repo $Repo -SettingsFile $SettingsFile -Ram16:$Ram16 -GpuName $GpuName
         }
     } catch { }
     return $null
@@ -5850,7 +6554,7 @@ $RunSdkCmd = {
 
 # Runs `victory.exe import-save <chosen>` in the background and returns stdout/stderr and exit code.
 $RunImportSave = {
-    param([string]$ExePath, [string]$SourcePath, [string]$Repo)
+    param([string]$ExePath, [string]$SourcePath, [string]$Repo, [string]$GameDir)
     $ErrorActionPreference = 'Continue'
     try {
         $safe = "$SourcePath".TrimEnd('\')
@@ -5861,6 +6565,14 @@ $RunImportSave = {
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        # Its manifest says which folder of saves the game will look in.
+        if ($GameDir) {
+            $psi.EnvironmentVariables['XIAOHU_GAME_DIR'] = $GameDir
+            $psi.EnvironmentVariables['VICTORY_GAME_DIR'] = $GameDir
+        }
+        # Paths, and the answers in the player's language.
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
         $p = [Diagnostics.Process]::Start($psi)
         $out = $p.StandardOutput.ReadToEndAsync()
         $err = $p.StandardError.ReadToEndAsync()
@@ -6020,8 +6732,6 @@ function New-SysRowXaml($r) {
 $Presets = @(
     @{ Id = 'PresetCard6'; Text = '6 GB VRAM profile'; Line = 'XIAOHU_CARD6_PROFILE=1'; Tip = 'Opt-in 6 GB card bundle: Series S 1080p, ray tracing off, frame generation off, Texture Detail 1 level down, stream budget 2500 MB, Performance scale (0.5)' }
     @{ Id = 'PresetRam16'; Text = '16 GB RAM profile'; Line = 'VICTORY_RAM16_PROFILE=1'; Tip = 'Series S, frame generation off, lower memory caps, with every mode' }
-    @{ Id = 'PresetSmallRam'; Text = 'Small-RAM windows'; Line = 'VICTORY_SMALL_RAM_WINDOWS=1'; Tip = 'Smaller memory windows on PCs with 16 GB of RAM or less' }
-    @{ Id = 'PresetWater'; Text = 'Darker water (faster)'; Line = 'VICTORY_WATER_LIGHT=0'; Tip = 'Darker water, faster on PCs held back by the card' }
 )
 $presetXaml = ($Presets | ForEach-Object { "<Button x:Name=`"$($_.Id)`" Content=`"$(ConvertTo-XmlText $_.Text)`" ToolTip=`"$(ConvertTo-XmlText "$($_.Line): $($_.Tip)")`" Margin=`"0,0,8,8`"/>" }) -join "`r`n"
 
@@ -7026,7 +7736,7 @@ $Xaml = @'
                     <TextBlock DockPanel.Dock="Top" x:Name="SetCount" Style="{StaticResource Muted}" FontSize="13" Margin="0,3,0,10"/>
                     <TextBlock DockPanel.Dock="Bottom" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,10,0,0" Text="Select a line to change or remove it. NAME= with nothing after it puts that switch back to its default."/>
                     <Grid>
-                    <TextBlock x:Name="SetEmpty" Text="No lines yet: the game uses its defaults." Style="{StaticResource Muted}" Margin="10,8,0,0" Visibility="Collapsed"/>
+                    <TextBlock x:Name="SetEmpty" Text="No lines here. What was chosen in the game's F1 menu still counts; Reset to defaults clears that too." Style="{StaticResource Muted}" Margin="10,8,0,0" Visibility="Collapsed"/>
                     <ListBox x:Name="SetList" MinHeight="280" MaxHeight="560" Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                       <ListBox.ItemTemplate>
                         <DataTemplate>
@@ -7064,7 +7774,7 @@ $Xaml = @'
                   <Border Style="{StaticResource Card}" Margin="0,14,0,0">
                     <StackPanel>
                       <TextBlock Text="Paste lines" Style="{StaticResource H2}"/>
-                      <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,8" Text="One NAME=value a line, as you were sent them, e.g. VICTORY_WATER_LIGHT=0. Lines starting with # are skipped. NAME= with no value: back to the default."/>
+                      <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,8" Text="One NAME=value a line, as you were sent them, e.g. XIAOHU_HDR=1. Lines starting with # are skipped. NAME= with no value: back to the default."/>
                       <TextBox x:Name="PasteBox" AcceptsReturn="True" TextWrapping="NoWrap" MinHeight="100" MaxHeight="220" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="13" AutomationProperties.Name="Lines to paste"/>
                       <WrapPanel Margin="0,10,0,0">
                         <Button x:Name="PasteCheck" Content="Check" Margin="0,0,8,6"/>
@@ -7084,8 +7794,8 @@ $Xaml = @'
                   </Border>
                   <Border Style="{StaticResource Card}" Margin="0,14,0,0">
                     <StackPanel>
-                      <TextBlock Text="Reset to defaults" Style="{StaticResource H2}"/>
-                      <TextBlock Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,10" Text="The file is copied to victory-settings.backup-(date).txt beside it first, then removed: every line goes, the F1 menu's too."/>
+                      <TextBlock x:Name="SetResetTitle" Text="Reset to defaults" Style="{StaticResource H2}"/>
+                      <TextBlock x:Name="SetResetAbout" Text="@@RESETABOUT@@" Style="{StaticResource Muted}" FontSize="13" Margin="0,4,0,10"/>
                       <Button x:Name="SetReset" Style="{StaticResource DangerBtn}" Content="Reset to defaults" HorizontalAlignment="Left"/>
                     </StackPanel>
                   </Border>
@@ -7289,6 +7999,7 @@ $Xaml = $Xaml.Replace('@@XIAOHU_BRAND@@', (ConvertTo-XmlText $script:XiaohuBrand
 $Xaml = $Xaml.Replace('@@SYSROWS@@', (($SysRows | ForEach-Object { New-SysRowXaml $_ }) -join "`r`n"))
 $Xaml = $Xaml.Replace('@@MODECARDS@@', (($Modes | ForEach-Object { New-ModeCardXaml $_ }) -join "`r`n"))
 $Xaml = $Xaml.Replace('@@PRESETS@@', $presetXaml)
+$Xaml = $Xaml.Replace('@@RESETABOUT@@', (ConvertTo-XmlText $ResetEnglish.about))
 
 try {
     $window = [Windows.Markup.XamlReader]::Parse($Xaml)
@@ -7707,7 +8418,8 @@ function Start-SaveImport([string]$ChosenPath) {
     $ui.SavesStatus.Foreground = $Brush.accent
     $ui.SavesOutput.Text = ''
     Set-Status 'Running victory.exe import-save...'
-    Start-Background $RunImportSave @($exe, $ChosenPath, $repo) {
+    $gameDir = if ($script:Readings -and $script:Readings.GameDir) { [string]$script:Readings.GameDir } else { '' }
+    Start-Background $RunImportSave @($exe, $ChosenPath, $repo, $gameDir) {
         param($res, $err)
         $ui.SavesImportFolderBtn.IsEnabled = $true
         $ui.SavesImportZipBtn.IsEnabled = $true
@@ -7908,7 +8620,7 @@ function Update-GlanceStrip {
         } else {
             $issues = 0
             if (-not $r.GameDir) { $issues++ }
-            if ($r.Hags -eq 'off') { $issues++ }
+            if ($r.Hags -eq 'off' -and $r.NeedsHags -and (Test-ModeFrameGen $script:Mode)) { $issues++ }
             if ($r.Avx2 -eq 'no') { $issues++ }
             if (-not $r.D3d12) { $issues++ }
             if ($r.NvHeap -and $r.NvHeap.NeedsFix) { $issues++ }
@@ -8382,10 +9094,15 @@ function Show-ShaderStatus($s) {
     Update-GlanceStrip
 }
 
+# Whether a shader status was asked for the mode chosen now (the 16 GB profile leaves ray tracing off).
+function Test-ShaderStatusFitsMode($s) { return (-not $s) -or ([bool]$s.Ram16 -eq ($script:Mode -eq '16')) }
+# The card's name as This PC read it ('' before that).
+function Get-ReadGpuName { if ($script:Readings) { return [string]$script:Readings.GpuName }; return '' }
+
 function Start-ShaderStatusRefresh {
     $ui.ShaderPillText.Text = 'CHECKING'
     $ui.SetShaderText.Text = 'Checking shader cache status...'
-    Start-Background $ReadShaders @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName)) { param($s, $err) Show-ShaderStatus $s }
+    Start-Background $ReadShaders @($scripts, $repo, (Join-Path $script:SettingsDir $SettingsName), ($script:Mode -eq '16'), (Get-ReadGpuName)) { param($s, $err) Show-ShaderStatus $s }
 }
 
 function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0) {
@@ -8479,7 +9196,7 @@ function Start-Readings {
     $ovBuild = if ($Snapshot) { $SnapshotWinBuild } else { 0 }
     $ovDrv = if ($Snapshot) { $SnapshotDriver } else { '' }
     $ovCard = if ($Snapshot) { $SnapshotCard } else { '' }
-    Start-Background $ReadPc @($scripts, $repo, (Get-SettingsPath), (Resolve-VictoryBinary), $ovBuild, $ovDrv, $ovCard) { param($r, $err) Show-Readings $r $err }
+    Start-Background $ReadPc @($scripts, $repo, (Get-SettingsPath), (Resolve-VictoryBinary), $ovBuild, $ovDrv, $ovCard, ($script:Mode -eq '16'), $(if ($script:ModeFromUser -or $script:ModeSaved) { $script:Mode } else { '' })) { param($r, $err) Show-Readings $r $err }
 }
 
 function Show-Readings($r, $err) {
@@ -8513,6 +9230,7 @@ function Show-Readings($r, $err) {
     if ($r.IsIntel) {
         $gpuSub += if ($r.HasXess) { "Intel card: runs as Series S with Intel XeSS (DLSS and Reflex off)" } else { "Intel card: runs as Series S with AMD FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS and Reflex off)" }
     }
+    elseif ($r.AmdFsr4) { $gpuSub += 'AMD card: every mode runs, with AMD FSR 3.1 / FSR 4 upscaling and frame generation up to 2x (DLSS and Reflex off)' }
     elseif ($r.NoDlss) { $gpuSub += "no DLSS on this card: every mode runs as Series S with the game's upscaling"; $gpuState = 'warn' }
     if ($r.NoMeshAdvice) { $gpuSub = @($r.NoMeshAdvice) + $gpuSub; $gpuState = 'warn' }
     if ($r.NoRtAdvice) { $gpuSub += $r.NoRtAdvice; $gpuState = 'warn' }
@@ -8538,7 +9256,10 @@ function Show-Readings($r, $err) {
     switch ($r.Hags) {
         'on' { Set-Row 'Hags' 'ok' 'On' '' }
         'default' { Set-Row 'Hags' 'ok' 'Default (on in Windows 11)' '' }
-        'off' { Set-Row 'Hags' 'bad' 'Off' 'Frame generation needs it: Settings > System > Display > Graphics, then restart Windows.' }
+        'off' {
+            if ($r.NeedsHags) { Set-Row 'Hags' 'bad' 'Off' 'DLSS frame generation needs it: Settings > System > Display > Graphics, then restart Windows.' }
+            else { Set-Row 'Hags' 'ok' 'Off (not needed)' "This card uses AMD's frame generation, which runs without it." }
+        }
         default { Set-Row 'Hags' 'none' 'Not read' '' }
     }
     # AVX2
@@ -8631,17 +9352,20 @@ function Show-Readings($r, $err) {
     if ($r.IsIntel) {
         $why += if ($r.HasXess) { 'This Intel card uses Series S with Intel XeSS (falls back to AMD FidelityFX FSR 3.1; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' } else { 'This Intel card uses Series S with AMD FidelityFX FSR 3.1 (run Get-Intel-XeSS.cmd for Intel XeSS; DLSS, DLSS frame generation, and NVIDIA Reflex are off).' }
     }
+    elseif ($r.AmdFsr4) { $why += 'This AMD card uses AMD FSR 3.1 / FSR 4 for upscaling and frame generation (up to 2x) in every mode.' }
     elseif ($r.NoDlss) { $why += 'This card has no DLSS: every mode runs as Series S with the game''s own upscaling.' }
     if ($r.VfgAuto -and $r.Vfg) {
         $why += 'Optional NVIDIA VFG files are installed (selectable in F1 > Frame Gen Type).'
     }
-    if ($script:Recommended -ne '16' -and $r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
+    if ($script:Recommended -ne '16' -and $r.NeedsHags -and $r.Hags -eq 'off') { $why += 'Turn GPU scheduling on first, or frame generation stays off.' }
     $ui.RecTitle.Text = $title; $ui.RecWhy.Text = ($why -join ' ')
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     if (-not $script:ModeFromUser -and -not $script:ModeSaved) { Select-Mode $script:Recommended }
     Update-ModeVisuals
     $ui.RecUse.IsEnabled = $script:Mode -ne $script:Recommended
     Show-ShaderStatus $r.ShaderStatus
+    # Read before the mode was known, and the 16 GB profile has shaders of its own on an RTX 50: ask once more.
+    if (-not (Test-ShaderStatusFitsMode $r.ShaderStatus)) { Start-ShaderStatusRefresh }
     Update-GlanceStrip
     if ($null -eq $script:F1Schema -and $r.BuiltFullPath -and $r.BuiltFullPath -ne $script:F1SchemaTriedExe) { Start-F1SchemaLoad }
     elseif ($null -ne $script:F1Schema) { Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath)) }
@@ -8936,15 +9660,25 @@ function Get-F1CardMB {
     return @{ CardMB = $mb; BelowMB = $below }
 }
 
+# The card and the question of Reset, in the language of the F1 rows beside it.
+function Set-ResetTexts($Locale) {
+    $script:ResetTexts = @{}
+    foreach ($k in 'title', 'about', 'ask') { $script:ResetTexts[$k] = Resolve-LocaleText $Locale.Messages "launcher.reset.$k" $ResetEnglish[$k] }
+    $ui.SetResetTitle.Text = $script:ResetTexts.title
+    $ui.SetReset.Content = $script:ResetTexts.title
+    $ui.SetResetAbout.Text = $script:ResetTexts.about
+}
+
 function Build-F1SettingsUi($Entries) {
     if (-not $script:F1Schema) { return }
     $langReq = Get-DesiredLocaleTag $Entries
     $loc = Read-LocaleCatalog $repo $langReq
     $script:F1LocaleTag = $loc.Tag
+    Set-ResetTexts $loc
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
-    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+    $model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir
 
     # One-time migration of any F1 setting previously stored in launcher.ini (never in read-only snapshot mode).
     if (-not $script:ReadOnlyMode -and $model.LegacyMigrations -and $model.LegacyMigrations.Count -gt 0) {
@@ -8952,7 +9686,7 @@ function Build-F1SettingsUi($Entries) {
             $moved = Invoke-LegacyIniMigration $script:SettingsDir $model $Entries
             if ($moved -gt 0) {
                 $Entries = Read-SettingsFile (Get-SettingsPath)
-                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+                $model = New-F1SettingsModel $script:F1Schema $Entries $loc (Read-LauncherIni $script:SettingsDir) $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir
                 $ui.SetStatus.Text = "Moved $moved setting(s) from launcher.ini into victory-settings.txt."
             }
         } catch { }
@@ -9002,7 +9736,7 @@ function Sync-F1ControlsFromEntries($Entries) {
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
     $cardMbForUi = Get-F1CardMB
-    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB
+    $script:F1Model = New-F1SettingsModel $script:F1Schema $Entries $loc $ini $gpuNameForUi -CardMB $cardMbForUi.CardMB -Card8BelowMB $cardMbForUi.BelowMB -XessRoot $script:SettingsDir
     $script:F1Syncing = $true
     try {
         foreach ($shown in @(@($script:F1Controls, $script:PadControls) | ForEach-Object { $_.GetEnumerator() })) {
@@ -9114,7 +9848,7 @@ function Update-SettingsUi([switch]$IfChanged) {
     $ui.SetEmpty.Visibility = if ($settings.Count) { 'Collapsed' } else { 'Visible' }
     $others = @($entries | Where-Object { $_.Kind -eq 'text' -and $_.Raw.Trim() }).Count
     $ui.SetCount.Text = "$($settings.Count) setting line(s)$(if ($others) { "; $others other line(s) (comments) kept as they are" })"
-    $ui.SetFileState.Text = if (-not $info.Exists) { 'No file yet: the game uses its defaults. Changing a setting makes the file here.' }
+    $ui.SetFileState.Text = if (-not $info.Exists) { 'No file in this folder yet: choices made earlier in the F1 menu still count. Changing a setting makes the file here.' }
     elseif ($info.Bom) { 'Saved with a byte-order mark (Notepad''s "UTF-8 with BOM"): the next change here writes it as plain UTF-8.' }
     else { 'Plain UTF-8, as the game and the F1 menu read it.' }
     $ui.SetRemove.IsEnabled = $false
@@ -9413,6 +10147,18 @@ function Show-PrepareShadersDialog {
     $ui.PrebuildOverlay.Visibility = 'Visible'
 }
 
+# What the game will be started with, as far as it names shaders (launch-checks.ps1), for both builds of this window.
+function Set-OverlayShaderEnv([Diagnostics.ProcessStartInfo]$Psi, [string]$SettingsPath) {
+    if (-not (Get-Command Set-ShaderKeyEnv -ErrorAction SilentlyContinue)) { return }
+    Set-ShaderKeyEnv $Psi $SettingsPath $repo -Ram16:($script:Mode -eq '16') -GpuName (Get-ReadGpuName)
+}
+
+# The command line of "Prepare shaders now". A backslash at the end of the folder (a game at E:\, or one typed into
+# game_dir.txt) is doubled: alone before the quote it makes the quote, and the rest of the line, part of the folder's name.
+function Get-PrepareArguments([string]$GameDir, [string]$CancelFile) {
+    "preload `"$($GameDir -replace '(\\+)$', '$1$1')`" --used --cancel-file `"$CancelFile`""
+}
+
 function Start-PrepareShadersOverlay {
     $exe = Resolve-VictoryBinary
     $gameDir = if ($script:Readings -and $script:Readings.GameDir) { [string]$script:Readings.GameDir } else { '' }
@@ -9428,7 +10174,7 @@ function Start-PrepareShadersOverlay {
         $prepCmd = Join-Path $repo 'PREPARE-SHADERS.cmd'
         if (Test-Path -LiteralPath $prepCmd -PathType Leaf) {
             try {
-                $script:PreloadCmd = Start-CmdWindow "/c `"`"$prepCmd`"`"" $repo
+                $script:PreloadCmd = Start-CmdWindow "/c `"`"$prepCmd`" $(if ($script:Mode -eq '16') { '16' } else { '-NoRam16' })`"" $repo
                 Set-LaunchButtonsEnabled $false
                 Set-GameState 'warn' 'Preparing shaders (see the console window)'
                 Set-Status 'Opened PREPARE-SHADERS.cmd in a console window (optional; does not start the game).'
@@ -9460,7 +10206,7 @@ function Start-PrepareShadersOverlay {
     $script:PbCancelFile = Join-Path $tmpDir ('preload-cancel-' + $PID + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.flag')
     Remove-Item -LiteralPath $script:PbCancelFile -Force -ErrorAction SilentlyContinue
 
-    $argStr = "preload `"$gameDir`" --used --cancel-file `"$($script:PbCancelFile)`""
+    $argStr = Get-PrepareArguments $gameDir $script:PbCancelFile
     $pbDir = $repo
     $pbStable = if (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) { Test-StablePathEnabled -Repo $repo } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
     if ($pbStable -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
@@ -9485,13 +10231,7 @@ function Start-PrepareShadersOverlay {
     $psi.EnvironmentVariables['XIAOHU_FIRST_USE_MANIFEST'] = '1'
     $psi.EnvironmentVariables['XIAOHU_PRELOAD_USED'] = '1'
     $psi.EnvironmentVariables['VICTORY_PRELOAD_USED'] = '1'
-    if ($script:Mode -eq '16') {
-        $psi.EnvironmentVariables['XIAOHU_HW_RT_DEFAULT'] = '0'
-    }
-    $srDir = Join-Path $repo 'target\shader-replace'
-    if ((Test-Path -LiteralPath $srDir -PathType Container) -and (Get-ChildItem -LiteralPath $srDir -Filter '*.dxil' -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-        $psi.EnvironmentVariables['XIAOHU_SHADER_REPLACE'] = $srDir
-    }
+    Set-OverlayShaderEnv $psi $settingsPath
 
     try {
         $proc = New-Object Diagnostics.Process
@@ -9769,6 +10509,8 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     }
     $prevHandled = $env:VICTORY_PREBUILD_HANDLED
     $prevMode = $env:VICTORY_PREBUILD_MODE
+    $prevPipes = $env:VICTORY_PREBUILD_PIPELINES
+    $pipes = if ($PrebuildHandled -and $script:ShaderStatus) { "$($script:ShaderStatus.PipelinesDir)" } else { '' }
     $prevAdviceShown = $env:VICTORY_DRIVER_ADVICE_SHOWN
     $prevRenderScale = $env:GTA6_RENDER_SCALE
     $prevFlipCover = $env:XIAOHU_FLIP_COVER
@@ -9777,6 +10519,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     try {
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
+        if ($pipes) { $env:VICTORY_PREBUILD_PIPELINES = $pipes } else { Remove-Item Env:VICTORY_PREBUILD_PIPELINES -ErrorAction SilentlyContinue }
         $env:VICTORY_DRIVER_ADVICE_SHOWN = '1'
         if ($launch.Env.ContainsKey('GTA6_RENDER_SCALE')) { $env:GTA6_RENDER_SCALE = $launch.Env['GTA6_RENDER_SCALE'] } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
         $env:XIAOHU_LAUNCHED_BY = 'xiaohu-launcher'
@@ -9789,6 +10532,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     } finally {
         if ($null -ne $prevHandled) { $env:VICTORY_PREBUILD_HANDLED = $prevHandled } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($null -ne $prevMode) { $env:VICTORY_PREBUILD_MODE = $prevMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
+        if ($null -ne $prevPipes) { $env:VICTORY_PREBUILD_PIPELINES = $prevPipes } else { Remove-Item Env:VICTORY_PREBUILD_PIPELINES -ErrorAction SilentlyContinue }
         if ($null -ne $prevAdviceShown) { $env:VICTORY_DRIVER_ADVICE_SHOWN = $prevAdviceShown } else { Remove-Item Env:VICTORY_DRIVER_ADVICE_SHOWN -ErrorAction SilentlyContinue }
         if ($null -ne $prevRenderScale) { $env:GTA6_RENDER_SCALE = $prevRenderScale } else { Remove-Item Env:GTA6_RENDER_SCALE -ErrorAction SilentlyContinue }
         if ($null -ne $prevFlipCover) { $env:XIAOHU_FLIP_COVER = $prevFlipCover } else { Remove-Item Env:XIAOHU_FLIP_COVER -ErrorAction SilentlyContinue }
@@ -9811,7 +10555,7 @@ function Start-PrebuildOverlay([string]$Choice) {
     $st = $script:ShaderStatus
     $hasListed = ($st -and [int]$st.V3Listed -ne 0)
     if (-not $hasListed -and $st -and $st.CacheDir) {
-        $hasListed = Test-Path -LiteralPath (Join-Path $st.CacheDir 'pipelines\created-pipelines.bin') -PathType Leaf
+        $hasListed = Test-Path -LiteralPath (Join-Path $(if ($st.PipelinesDir) { $st.PipelinesDir } else { Join-Path $st.CacheDir 'pipelines' }) 'created-pipelines.bin') -PathType Leaf
     }
     if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf) -or -not $hasListed) {
         # Brand-new install (no created-pipelines.bin yet) or exe not built yet: pass mode through to play-foxhound.ps1.
@@ -9861,10 +10605,7 @@ function Start-PrebuildOverlay([string]$Choice) {
         $psi.EnvironmentVariables['XIAOHU_CACHE_DIR'] = [string]$st.CacheDir
         $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = [string]$st.CacheDir
     }
-    $srDir = Join-Path $repo 'target\shader-replace'
-    if ((Test-Path -LiteralPath $srDir -PathType Container) -and (Get-ChildItem -LiteralPath $srDir -Filter '*.dxil' -File -ErrorAction SilentlyContinue | Select-Object -First 1)) {
-        $psi.EnvironmentVariables['XIAOHU_SHADER_REPLACE'] = $srDir
-    }
+    Set-OverlayShaderEnv $psi $settingsPath
 
     try {
         $proc = New-Object Diagnostics.Process
@@ -10091,14 +10832,15 @@ function Start-Game {
 
     if (Get-Command Resolve-PrebuildDecision -ErrorAction SilentlyContinue) {
         $st = $script:ShaderStatus
-        if (-not $st -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
-            $st = Get-ShaderCacheStatus -Repo $repo -SettingsFile (Get-SettingsPath)
+        if ((-not $st -or -not (Test-ShaderStatusFitsMode $st)) -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
+            $st = Get-ShaderCacheStatus -Repo $repo -SettingsFile (Get-SettingsPath) -Ram16:($script:Mode -eq '16') -GpuName (Get-ReadGpuName)
             if ($st) { Show-ShaderStatus $st }
         }
         $saved = Get-SavedPrebuildChoice $script:SettingsDir
         $dec = Resolve-PrebuildDecision $st $saved
         switch ($dec.Action) {
-            'launch'       { Start-GameNow -PrebuildHandled -PrebuildMode 'all'; return }
+            # What is built already, 'all' or 'common': 'all' for both made every pipeline at the start on a PC with no list yet.
+            'launch'       { Start-GameNow -PrebuildHandled -PrebuildMode $dec.Choice; return }
             'launch_now'   { Start-GameNow -PrebuildHandled -PrebuildMode 'now'; return }
             'build_all'    { Start-PrebuildOverlay 'all'; return }
             'build_common' { Start-PrebuildOverlay 'common'; return }
@@ -10464,8 +11206,7 @@ $ui.Card6ApplyBtn.Add_Click({
             'Opt-in 6 GB VRAM profile applied (Series S, RT off, frame gen off, Texture Detail -1, stream budget 2500 MB, Performance scale).'
         }
         $script:ModeChangedInSession = $true
-        $script:ModeFromUser = $true
-        Select-Mode '7'
+        Select-Mode '7' -FromUser
         Save-Mode
         $script:RenderScaleChangedInSession = $true
         Select-RenderScale 'medium'
@@ -10482,7 +11223,7 @@ $ui.NvHeapFixBtn.Add_Click({
         $targetMB = if ("$($ui.NvHeapFixBtn.Tag)" -eq '1024') { 1024 } else { 2048 }
         $targetLabel = if ($targetMB -eq 1024) { '1 GB' } else { '2 GB' }
         $fixExe = Resolve-VictoryBinary
-        if ($fixExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
+        if ($fixExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled -Repo $repo) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
             $fixExe = Get-StableExe $fixExe $repo
         }
         $ui.NvHeapFixBtn.IsEnabled = $false
@@ -10530,7 +11271,14 @@ $ui.SetRemove.Add_Click({
         $row = $ui.SetList.SelectedItem
         if (-not $row) { return }
         $raw = [string]$row.Row['Raw']; $name = [string]$row.Row['Name']
-        Invoke-SettingsChange { param($en) if (Remove-SettingEntry $en $raw $name) { "Removed $name." } else { "$name was no longer in the file." } }
+        Invoke-SettingsChange {
+            param($en)
+            switch (Remove-SettingChoice $en $raw $name) {
+                'removed' { "Removed $name." }
+                'emptied' { "$name is back at its default. The empty line stays: it keeps out what was chosen earlier in the F1 menu." }
+                default { "$name was no longer in the file." }
+            }
+        }
     })
 $ui.SetClear.Add_Click({ $ui.SetName.Text = ''; $ui.SetValue.Text = ''; $ui.SetList.SelectedItem = $null })
 $ui.PasteCheck.Add_Click({ Show-PasteResult (ConvertFrom-PastedLines $ui.PasteBox.Text) })
@@ -10559,10 +11307,22 @@ foreach ($pr in $Presets) {
 }
 $ui.SetReset.Add_Click({
         $p = Get-SettingsPath
-        if (-not (Test-Path -LiteralPath $p)) { $ui.SetStatus.Text = 'There is no file: the game already uses its defaults.'; return }
-        $answer = [System.Windows.MessageBox]::Show($window, "Back to the defaults?`n`n$p is copied to victory-settings.backup-(date).txt first, then removed. Every line goes, the F1 menu's choices too.", 'Reset to defaults', 'YesNo', 'Warning')
-        if ($answer -ne 'Yes') { return }
-        try { $b = Reset-SettingsFile $p; Update-SettingsUi; $ui.SetStatus.Text = "Reset. The old file is kept as $([IO.Path]::GetFileName($b)) beside it."; Start-ShaderStatusRefresh }
+        # The game writes both files itself while it runs, and at its end.
+        $running = { if (@(Get-GameProcesses).Count) { $ui.SetStatus.Text = 'Not reset: the game is running. Close it first.'; $true } else { $false } }
+        if (& $running) { return }
+        $data = if (Get-Command Get-GameDataDir -ErrorAction SilentlyContinue) { Get-GameDataDir (Read-VictorySettingsMap $p) $repo } else { '' }
+        $inis = @(Get-GameIniFiles $data)
+        $what = "$p$(if ($inis.Count) { "`n$($inis -join "`n")" })"
+        if (-not $script:ResetTexts) { Set-ResetTexts (Read-LocaleCatalog $repo (Get-DesiredLocaleTag (Read-SettingsFile $p))) }
+        $answer = [System.Windows.MessageBox]::Show($window, "$($script:ResetTexts.ask)`n`n$what`n`n$($script:ResetTexts.about)", $script:ResetTexts.title, 'YesNo', 'Warning')
+        if ($answer -ne 'Yes' -or (& $running)) { return }
+        try {
+            $b = Reset-SettingsFile $p $data (Get-OldSettingsFile)
+            Update-SettingsUi
+            $kept = @(@($b.Settings) + @($b.Ini) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFileName($_) }) -join ' and '
+            $ui.SetStatus.Text = "Reset.$(if ($kept) { " The old choices are kept as $kept." })"
+            Start-ShaderStatusRefresh
+        }
         catch { $ui.SetStatus.Text = "Not reset: $($_.Exception.Message)" }
     })
 $ui.StrayMerge.Add_Click({
@@ -10731,7 +11491,7 @@ function Invoke-SelfTest {
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
-        'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
+        'SetPath', 'SetList', 'SetName', 'SetValue', 'SetAdd', 'SetRemove', 'PasteBox', 'PasteAdd', 'SetReset', 'SetResetTitle', 'SetResetAbout', 'StrayBox', 'RepMake', 'RepCopy', 'RepText',
         'LinkLogs', 'LinkCache', 'LinkGuide', 'LinkKbm', 'GameBrowse', 'Card6Actions', 'Card6ApplyBtn', 'NvHeapActions', 'NvHeapFixBtn', 'DriverNoticeCard', 'DriverNoticeText', 'DriverDownloadBtn', 'DriverPlayAnywayBtn', 'DriverSuppressChk', 'StatusText', 'GameState')
     $need += @($SysRows | ForEach-Object { "Val$($_.Id)" }) + @($Modes | ForEach-Object { "Mode$($_.Id)" }) + @($Presets | ForEach-Object { $_.Id })
     $missing = @($need | Where-Object { -not $ui.ContainsKey($_) })
@@ -10935,10 +11695,10 @@ function Invoke-SelfTest {
         Update-SettingsUi
         $shown = @($ui.SetList.ItemsSource).Count
         & $check ($shown -eq @($after | Where-Object Kind -eq 'setting').Count -and $ui.SetPath.Text -eq $sp) "Settings page lists the file's $shown setting lines"
-        # Reset: a backup first, then no file.
+        # Reset: a backup first, then a file without lines.
         $before = (Get-FileHash -LiteralPath $sp).Hash
-        $backup = Reset-SettingsFile $sp
-        & $check ($backup -and (Test-Path -LiteralPath $backup) -and (Get-FileHash -LiteralPath $backup).Hash -eq $before -and -not (Test-Path -LiteralPath $sp) -and [IO.Path]::GetFileName($backup) -like 'victory-settings.backup-*.txt') "reset backs up first ($([IO.Path]::GetFileName($backup))), then removes the file"
+        $backup = (Reset-SettingsFile $sp).Settings
+        & $check ($backup -and (Test-Path -LiteralPath $backup) -and (Get-FileHash -LiteralPath $backup).Hash -eq $before -and @(Read-SettingsFile $sp | Where-Object Kind -eq 'setting').Count -eq 0 -and [IO.Path]::GetFileName($backup) -like 'victory-settings.backup-*.txt') "reset backs up first ($([IO.Path]::GetFileName($backup))), then clears the file"
         & $check (@(Get-ChildItem -LiteralPath $tmp -File | Where-Object { $_.Name -like '*.txt.txt' }).Count -eq 0) 'never a .txt.txt in the folder'
         # A real file, if there is one: a TEMP copy read and written back loses nothing.
         $real = Join-Path $realDir $SettingsName

@@ -81,6 +81,23 @@ fn per_list() -> bool {
     })
 }
 
+/// `XIAOHU_INTEL_ALLOCATOR_HOMES=1` (off), for testers with an Arc B card: with one allocator a
+/// list each recording thread keeps its own free ones too ([`Home`]) and takes from the pool
+/// they all share only when it has none. No allocator is let go when a thread ends: releasing
+/// command memory is what an Arc card lost its device over
+/// ([`crate::list::keep_command_memory`]).
+fn per_list_homes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        per_list()
+            && crate::intelgen::parse_intel_bool(
+                "XIAOHU_INTEL_ALLOCATOR_HOMES",
+                "VICTORY_INTEL_ALLOCATOR_HOMES",
+                false,
+            )
+    })
+}
+
 /// Parses `XIAOHU_ALLOCATOR_AFFINE` (with `VICTORY_ALLOCATOR_AFFINE` alias).
 /// Default is on (`true`); `0`/`off`/`false`/`no` turn it off.
 fn parse_affine(primary: Option<&OsStr>, alias: Option<&OsStr>) -> bool {
@@ -316,6 +333,11 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// The list opened on it has not been closed yet.
+    pub(crate) fn recording(&self) -> bool {
+        self.recording.load(Relaxed)
+    }
+
     /// The list was closed: the allocator may take another list.
     #[inline]
     pub(crate) fn closed(&self) {
@@ -409,6 +431,10 @@ fn ensure_reset_worker() {
                             match &pooled.target {
                                 PoolTarget::Home(weak) => {
                                     let Some(home) = weak.upgrade() else {
+                                        if per_list_homes() {
+                                            reset_one(&pooled);
+                                            global_ready[kind].push(pooled);
+                                        }
                                         continue;
                                     };
                                     reset_one(&pooled);
@@ -418,8 +444,13 @@ fn ensure_reset_worker() {
                                         crate::list::keep_command_memory(),
                                         &FREE_COUNT,
                                     ) {
-                                        drop(excess);
-                                        COUNTS[DROPPED].fetch_add(1, Relaxed);
+                                        if per_list_homes() {
+                                            // (Its thread ended meanwhile.)
+                                            global_ready[kind].push(excess);
+                                        } else {
+                                            drop(excess);
+                                            COUNTS[DROPPED].fetch_add(1, Relaxed);
+                                        }
                                     }
                                 }
                                 PoolTarget::Global => {
@@ -450,7 +481,7 @@ fn ensure_reset_worker() {
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     match &pooled.target {
-        PoolTarget::Home(weak) if weak.strong_count() == 0 => return,
+        PoolTarget::Home(weak) if weak.strong_count() == 0 && !per_list_homes() => return,
         PoolTarget::DropOnFree => return,
         _ => {}
     }
@@ -814,7 +845,13 @@ impl Taken {
 impl Drop for Taken {
     fn drop(&mut self) {
         if let Some(home) = self.home.take() {
-            drop(home.drain_all(&FREE_COUNT));
+            let free_ones = home.drain_all(&FREE_COUNT);
+            if per_list_homes() {
+                let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+                for pooled in free_ones {
+                    free[pooled.kind].push(pooled);
+                }
+            }
         }
         self.let_go();
     }
@@ -837,7 +874,15 @@ fn open_with<T>(
     let is_per_list = per_list();
     let use_affine = affine();
     let pooled = if is_per_list {
-        let p = take(kind, false, None, true)?;
+        // (No home for a thread that ends: the shared pool.)
+        let home = per_list_homes()
+            .then(|| {
+                TAKEN
+                    .try_with(|taken| taken.borrow_mut().home.get_or_insert_with(|| Arc::new(Home::new())).clone())
+                    .ok()
+            })
+            .flatten();
+        let p = take(kind, false, home.as_ref(), true)?;
         claim(&p, frame);
         p
     } else {
@@ -911,8 +956,10 @@ fn take(
     home: Option<&Arc<Home<Arc<Pooled>>>>,
     use_global: bool,
 ) -> windows::core::Result<Arc<Pooled>> {
-    let kept = if let Some(h) = home {
-        h.pop(kind, &FREE_COUNT)
+    // (Both are given with `XIAOHU_INTEL_ALLOCATOR_HOMES` alone.)
+    let own = home.and_then(|h| h.pop(kind, &FREE_COUNT));
+    let kept = if own.is_some() {
+        own
     } else if use_global {
         crate::lockzone::lock_zone!(&FREE, "wait: alloc FREE", "hold: alloc FREE")[kind].pop()
     } else {

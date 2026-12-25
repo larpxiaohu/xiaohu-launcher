@@ -298,7 +298,7 @@ $card6BelowMB = 7000
 $card4BelowMB = 5000
 # Below this much it is a processor's graphics, which take the rest from the PC's memory (cards the game starts on begin at 4 GB).
 $cardOwnBelowMB = 3000
-# Below this much of the card's own memory (MB) the 8 GB profile is on (play-foxhound.ps1's $card8). The same limit
+# Below this much of the card's own memory (MB) the 8 GB profile is on (play-foxhound.ps1's $card8On). The same limit
 # is CARD8_BELOW_MB in apps\victory\src\play.rs (a test there reads this file).
 $card8BelowMB = 10000
 # Below this much physical RAM (MB, 20 GiB) automatic 16 GB RAM savings turn on (play-foxhound.ps1's $ram16Auto).
@@ -324,10 +324,6 @@ $coldStartLine = 'First start on this PC: the first load takes longer (here it t
 $nvidiaMinDriverVersion = '621.47'
 # Official NVIDIA driver download page (opened only on click in the launcher; printed in the console path).
 $nvidiaDriverDownloadUrl = 'https://www.nvidia.com/Download/index.aspx'
-
-function Test-SmallRamWindows([double]$RamGiB) {
-    $RamGiB -gt 0 -and $RamGiB -le 16.5
-}
 
 # Friendly commit-headroom advisory for 16 GB PCs (total physical RAM <= 20 GB) whose Windows total commit limit
 # (RAM + page file, TotalVirtualMemorySize) is below 36 GB.
@@ -590,6 +586,9 @@ function Get-CardLink([string]$Name) {
         }
     }
     catch { }
+    # An Arc card says one lane of the first generation of itself, whatever it has: its real link is that of the bridge
+    # above it (Intel, article 000094587). So nothing is known here.
+    if ($Name -match 'Intel' -and $r.MaxLanes -le 1 -and $r.MaxGen -le 1) { return @{ Lanes = 0; MaxLanes = 0; MaxGen = 0 } }
     return $r
 }
 
@@ -666,6 +665,34 @@ function Get-AutoProfileMode([int64]$RamMB, [string]$GpuName, [int64]$CardMB, [i
     if ($GpuName -match '\bGTX\s*16\d\d' -or ($CardMB -gt 0 -and $CardMB -lt $card8BelowMB)) { return '7' }
     if ($RamMB -ge $ram16BelowMB -and $PhysicalCores -gt 6 -and $CardMB -ge 15000 -and $GpuName -match '\bRTX\s*\d') { return '9' }
     return '3'
+}
+
+# Whether shaders are to be prepared for the 16 GB RAM profile, where nobody named a mode: as the launcher window starts the
+# game. The mode chosen there (launcher.ini) counts, else the memory of the PC. That profile leaves ray tracing off, also
+# on RTX 50 cards, where it is on by itself otherwise: shaders of the other kind would all be built again at the start.
+# Ram16; Why: what the player is told.
+function Resolve-PrepareProfile([string]$Repo, [int64]$RamMB, [bool]$Ram16 = $false, [bool]$NoRam16 = $false) {
+    if ($NoRam16) { return @{ Ram16 = $false; Why = 'a start without the 16 GB RAM profile (as asked)' } }
+    if ($Ram16) { return @{ Ram16 = $true; Why = 'the 16 GB RAM profile (as asked)' } }
+    $ini = @{}
+    try {
+        $p = if ($Repo) { Join-Path $Repo 'launcher.ini' } else { '' }
+        if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) {
+            foreach ($l in [IO.File]::ReadAllLines($p)) {
+                if ($l -match '^\s*(mode|mode_chosen)\s*=(.*)$') { $ini[$Matches[1].ToLowerInvariant()] = $Matches[2].Trim() }
+            }
+        }
+    } catch { }
+    $mode = "$($ini['mode'])"
+    if ($mode -eq '16') { return @{ Ram16 = $true; Why = 'the 16 GB RAM profile (chosen in the launcher)' } }
+    # mode=3 alone came with some packages: nobody's choice.
+    if ($mode -in '1', '2', '4', '5', '6', '7', '9' -or ($mode -eq '3' -and $ini['mode_chosen'] -eq '1')) {
+        return @{ Ram16 = $false; Why = "mode $mode (chosen in the launcher)" }
+    }
+    if ($RamMB -gt 0 -and $RamMB -lt $ram16BelowMB) {
+        return @{ Ram16 = $true; Why = 'the 16 GB RAM profile, as the launcher starts the game on this PC (for another mode: PLAY_FRAMEGEN.cmd prepare 3)' }
+    }
+    return @{ Ram16 = $false; Why = 'a start without the 16 GB RAM profile' }
 }
 
 # Unknown adapters keep the existing launcher defaults.
@@ -809,6 +836,12 @@ function Test-NeedsFsrFiles([string]$Name, [string]$FgType) {
     if ($FgType -eq 'dlss' -or $FgType -eq 'vfg' -or $Name -notmatch 'NVIDIA|GeForce|Quadro') { return $false }
     # Match streamline::dlss_framegen_card, including workstation cards.
     return $Name -match 'Quadro' -or $Name -notmatch ' Ada|Blackwell|RTX PRO|RTX\s*(40|50)\d\d(?!\d)'
+}
+
+# Whether frame generation of this kind needs Windows' hardware-accelerated GPU scheduling on this card: only NVIDIA's
+# DLSS Frame Generation does. AMD's (every AMD and Intel card, RTX 20/30 with `auto`) and MVFG run without it.
+function Test-NeedsHags([string]$Name, [string]$FgType = 'auto') {
+    return ($FgType -notin 'mvfg', 'vfg') -and -not (Test-NeedsFsrFiles $Name $FgType)
 }
 
 # NVIDIA VFG (`nvidia-vfx` 0.2.0.0) only ships Ada/Blackwell models, so `auto` on RTX 20/30 must NOT
@@ -1145,7 +1178,8 @@ function Get-VramCardAdvice([int64]$CardMB, [bool]$Card8On, [string]$Card8How, [
 
 # The lines to show (none when all is well). $R: Get-LaunchReadings. $CardMB: the card's own memory (0 not read).
 # $Card8On, $Card8How: whether the 8 GB profile is on and how to change that, e.g. '(-NoCard8GB turns it off)'.
-function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On, [string]$Card8How, [bool]$Card6ProfileOn = $false) {
+# $NeedsHags: whether the frame generation of this start needs GPU scheduling (Test-NeedsHags).
+function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On, [string]$Card8How, [bool]$Card6ProfileOn = $false, [bool]$NeedsHags = $true) {
     $lines = @()
     try {
         $gb = { param($mb) ([double]$mb / 1024).ToString('0.#', [Globalization.CultureInfo]::InvariantCulture) }
@@ -1188,7 +1222,7 @@ function Format-LaunchChecks($R, [bool]$FrameGen, [int64]$CardMB, [bool]$Card8On
                 $lines += '6 GB card + frame generation: turn ray tracing off first and turn frame generation off to avoid VRAM overflow stutter or crashes (use the opt-in 6 GB VRAM profile button in This PC / Settings, or set XIAOHU_CARD6_PROFILE=1).'
             }
         }
-        if ($FrameGen -and $R.Hags -eq 'off') {
+        if ($FrameGen -and $NeedsHags -and $R.Hags -eq 'off') {
             $lines += 'Hardware-accelerated GPU scheduling is off: frame generation will not work until it is on (Settings > System > Display > Graphics).'
         }
         if ($R.OnBattery) {
@@ -1298,15 +1332,99 @@ function Get-FallbackShaderKey([string]$ExePath, [string]$SettingsFile) {
     } finally { $sha.Dispose() }
 }
 
+# Merges the AMD breakable-glass alpha prepass hash (cad3ecfdcdcf2a7d) into VICTORY_LEAVE_OUT and,
+# when XIAOHU_LEAVE_OUT is already set in $Settings or the environment, into XIAOHU_LEAVE_OUT too so
+# XIAOHU_-first lookup keeps both the player's hashes and the AMD workaround.
+function Merge-AmdGlassLeaveOut([hashtable]$Settings, [bool]$AmdCard, [string]$EnvXiaohuLeaveOut = '', [string]$EnvXiaohuGlass = '', [string]$EnvVictoryGlass = '') {
+    if (-not $AmdCard) { return }
+    if ($EnvXiaohuGlass -eq '1' -or $Settings['XIAOHU_AMD_GLASS_PREPASS'] -eq '1' -or $EnvVictoryGlass -eq '1' -or $Settings['VICTORY_AMD_GLASS_PREPASS'] -eq '1') { return }
+    $curLeave = "$($Settings['VICTORY_LEAVE_OUT'])".Trim()
+    $parts = @($curLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not ($parts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
+        $Settings['VICTORY_LEAVE_OUT'] = if ($parts.Count) { ($parts + 'cad3ecfdcdcf2a7d') -join ',' } else { 'cad3ecfdcdcf2a7d' }
+    }
+    $curXiaohuLeave = if ($Settings.ContainsKey('XIAOHU_LEAVE_OUT')) { "$($Settings['XIAOHU_LEAVE_OUT'])".Trim() } else { "$EnvXiaohuLeaveOut".Trim() }
+    if ($curXiaohuLeave) {
+        $xParts = @($curXiaohuLeave -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (-not ($xParts | Where-Object { $_.Equals('cad3ecfdcdcf2a7d', [StringComparison]::OrdinalIgnoreCase) })) {
+            $Settings['XIAOHU_LEAVE_OUT'] = ($xParts + 'cad3ecfdcdcf2a7d') -join ','
+        }
+    }
+}
+# The VICTORY_ names a start from play-foxhound.ps1 leaves in the environment; it clears every other ($paths there: the
+# launcher's self test compares the two lists).
+$VictoryNamesKept = 'VICTORY_REPORT_DETAILS', 'VICTORY_RAM16_PROFILE', 'VICTORY_WARM_GRAPHICS_CAP', 'VICTORY_CONFIG', 'VICTORY_HOME', 'VICTORY_LOG', 'VICTORY_ADAPTER', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_PIPELINE_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR', 'VICTORY_FIDELITYFX_DIR', 'VICTORY_VFG_RUNTIME', 'VICTORY_FG_NO_8GB_CAP', 'VICTORY_HW_RT', 'VICTORY_HW_RT_DEFAULT', 'VICTORY_HW_RT_FORCE_RTX50', 'VICTORY_CARD_BUDGET', 'VICTORY_SIMULATE_VRAM_MB'
+
+# Puts into $Psi, a start of victory.exe for `shader-key` or `preload`, what play-foxhound.ps1 hands to the game and what
+# enters the names of the shaders. Without it the window prepared shaders under names the game never asked for: every one
+# was translated a second time at the first start, and the window said "Shaders changed" again after each game.
+# The same rules as there, not friendlier ones: switches left over in this window's environment under a VICTORY_ name do
+# not count, VICTORY_NAN_SCRUB is 1, and a line in victory-settings.txt goes over both. Every line is handed on, not left
+# to victory.exe: that drops a XIAOHU_ line where the environment has the switch under its VICTORY_ name, as
+# VICTORY_NAN_SCRUB always is. The names themselves stay as they are, so what is on the disk stays good.
+# -Ram16: for a start of the 16 GB profile. $GpuName: the card, where the caller knows it (else it is read here).
+function Set-ShaderKeyEnv([Diagnostics.ProcessStartInfo]$Psi, [string]$SettingsFile = '', [string]$Repo = '', [switch]$Ram16, [string]$GpuName = '') {
+    $ev = $Psi.EnvironmentVariables
+    $map = Read-VictorySettingsMap $SettingsFile
+    $saved = { param($k) if ($map.Contains($k)) { "$($map[$k])".Trim() } else { '' } }
+    # Set by this launcher itself for the start in hand.
+    $own = 'VICTORY_MENU_FILE', 'VICTORY_PRELOAD_USED'
+    foreach ($k in @($ev.Keys)) {
+        if ($k -like 'VICTORY_*' -and $VictoryNamesKept -notcontains $k -and $own -notcontains $k) { [void]$ev.Remove($k) }
+    }
+    if (-not $map.Contains('VICTORY_NAN_SCRUB')) { $ev['VICTORY_NAN_SCRUB'] = '1' }
+    foreach ($k in $map.Keys) {
+        # The menu's own and the test names never reach the game; the folders and the kind of build are this start's.
+        if ($k -match '^(?:VICTORY|XIAOHU)_(?:MENU_|TEST_|(?:CACHE_DIR|GAME_DIR|DATA_DIR|ARCHIVE_PRECOMPILE|FIRST_USE_MANIFEST|PRELOAD_USED)$)') { continue }
+        $v = & $saved $k
+        if ($v) { $ev[$k] = $v }
+    }
+    if ($Ram16) {
+        # Ray tracing stays off in the 16 GB profile unless the player chose it: PLAY_16GB.cmd's rule. A choice made in
+        # the game's own settings.ini is read by victory.exe and wins over this.
+        $rtNamed = @('XIAOHU_HW_RT', 'VICTORY_HW_RT', 'XIAOHU_HW_RT_DEFAULT', 'VICTORY_HW_RT_DEFAULT' |
+            Where-Object { (& $saved $_) -or "$($ev[$_])".Trim() }).Count -gt 0
+        if (-not $rtNamed) { $ev['XIAOHU_HW_RT_DEFAULT'] = '0' }
+    }
+    # Where the game's settings.ini lies: ray tracing chosen in the F1 menu may stand only there.
+    $data = Get-GameDataDir $map $Repo
+    if ($data) { $ev['XIAOHU_DATA_DIR'] = $data }
+    $card = $GpuName
+    if (-not $card) { $card = Get-CardOwnMB (Get-NamedLine 'ADAPTER' $map) -NameOnly }
+    if (Test-AmdCard $card) {
+        $s = @{}
+        foreach ($k in 'VICTORY_LEAVE_OUT', 'XIAOHU_LEAVE_OUT', 'XIAOHU_AMD_GLASS_PREPASS', 'VICTORY_AMD_GLASS_PREPASS') {
+            $v = & $saved $k
+            if ($v) { $s[$k] = $v }
+        }
+        Merge-AmdGlassLeaveOut $s $true "$env:XIAOHU_LEAVE_OUT" "$env:XIAOHU_AMD_GLASS_PREPASS" "$env:VICTORY_AMD_GLASS_PREPASS"
+        foreach ($k in 'VICTORY_LEAVE_OUT', 'XIAOHU_LEAVE_OUT') { if ($s.ContainsKey($k)) { $ev[$k] = $s[$k] } }
+    }
+}
+
+# What the player named under either name of a switch, in the order victory.exe takes it: XIAOHU_ before VICTORY_, each in
+# victory-settings.txt ($Menu) and -More before this window's environment. '' for none.
+function Get-NamedLine([string]$Name, $Menu, $More) {
+    foreach ($n in "XIAOHU_$Name", "VICTORY_$Name") {
+        foreach ($from in @($Menu, $More)) {
+            if ($from) { $v = "$($from[$n])".Trim(); if ($v) { return $v } }
+        }
+        $v = "$([Environment]::GetEnvironmentVariable($n))".Trim()
+        if ($v) { return $v }
+    }
+    return ''
+}
+
 # Queries `<engine> shader-key` (no game launch) if supported, else computes a deterministic Xiaohu v3 key.
+# -EnvReady: asked by play-foxhound.ps1, whose environment is the game's already; everybody else gets Set-ShaderKeyEnv.
 # Never throws; returns @{ Ok; Hash; Short; LegacyHits; V3Blobs; V3Listed; DriverStamp; DriverChanged; PrebuildScope; ListedTotal; WarmCount; CommonTarget; CacheFreeMB; DriverCacheFreeMB; Error }.
-function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo = '', [string]$CacheDir = '', [switch]$ProbeCache) {
+function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo = '', [string]$CacheDir = '', [switch]$ProbeCache, [switch]$Ram16, [string]$GpuName = '', [switch]$EnvReady) {
     $out = @{
         Ok = $false; Hash = ''; Short = ''; LegacyHits = 0; V3Blobs = 0; V3Listed = 0
         DriverStamp = ''; DriverChanged = $false; PrebuildScope = 'none'
         ListedTotal = 0; WarmCount = 0; CommonTarget = 0
         CacheFreeMB = [int64]0; DriverCacheFreeMB = [int64]0
-        Error = ''
+        PipelinesDir = ''; Error = ''
     }
     try {
         if (-not $VictoryExe -or -not (Test-Path -LiteralPath $VictoryExe -PathType Leaf)) {
@@ -1321,11 +1439,13 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
         $psi.CreateNoWindow = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
         if ($Repo -and (Test-Path -LiteralPath $Repo -PathType Container)) { $psi.WorkingDirectory = $Repo }
         if ($CacheDir) {
             $psi.EnvironmentVariables['VICTORY_CACHE_DIR'] = $CacheDir
             $psi.EnvironmentVariables['XIAOHU_CACHE_DIR'] = $CacheDir
         }
+        if (-not $EnvReady) { Set-ShaderKeyEnv $psi $SettingsFile $Repo -Ram16:$Ram16 -GpuName $GpuName }
         $p = [Diagnostics.Process]::Start($psi)
         $stdoutTask = $p.StandardOutput.ReadToEndAsync()
         $stderrTask = $p.StandardError.ReadToEndAsync()
@@ -1341,6 +1461,9 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
             if ($t -match '^[0-9a-fA-F]{64}$') {
                 $out.Hash = $t.ToLowerInvariant()
                 $out.Short = $out.Hash.Substring(0, 8)
+            }
+            elseif ($t -match '^pipelines_dir=(.+)$') {
+                $out.PipelinesDir = $Matches[1]
             }
             elseif ($t -match '^legacy_hits=(\d+)$') {
                 $out.LegacyHits = [int]$Matches[1]
@@ -1412,10 +1535,38 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
     return $out
 }
 
-# Compares a 64-hex shader key against <CacheDir>\pipelines\preloaded-keys.txt.
+# The folder of the compiled pipelines as far as the launcher can tell: XIAOHU_PIPELINE_CACHE_DIR (or VICTORY_) of the
+# saved settings, of -More or of the environment, else <cache>\pipelines. pipeline_cache_dir in settings.ini only
+# victory.exe reads: Get-PipelinesDirInUse asks it.
+function Get-PipelinesDir([string]$CacheDir, $Menu, $More) {
+    $names = 'XIAOHU_PIPELINE_CACHE_DIR', 'VICTORY_PIPELINE_CACHE_DIR'
+    foreach ($from in @($Menu, $More)) {
+        foreach ($n in $names) {
+            if ($from) { $v = "$($from[$n])".Trim().Trim('"').Trim(); if ($v) { return $v } }
+        }
+    }
+    foreach ($n in $names) {
+        $v = "$([Environment]::GetEnvironmentVariable($n))".Trim().Trim('"').Trim()
+        if ($v) { return $v }
+    }
+    if ($CacheDir) { Join-Path $CacheDir 'pipelines' } else { '' }
+}
+
+# The folder of the compiled pipelines the game itself will use, where it matters what lies in it. $Told: what the window
+# found out before this start. Else victory.exe is asked (about a second), which also knows pipeline_cache_dir of
+# settings.ini; $Guess, Get-PipelinesDir's, where it does not answer. For play-foxhound.ps1, whose environment is ready.
+function Get-PipelinesDirInUse([string]$Guess, [string]$Told, [string]$VictoryExe, [string]$SettingsFile, [string]$Repo, [string]$CacheDir) {
+    if ("$Told".Trim()) { return "$Told".Trim() }
+    if (-not $CacheDir) { return $Guess }
+    $k = Get-ShaderKey -VictoryExe $VictoryExe -SettingsFile $SettingsFile -Repo $Repo -CacheDir $CacheDir -ProbeCache -EnvReady
+    if ($k.PipelinesDir) { return $k.PipelinesDir }
+    return $Guess
+}
+
+# Compares a 64-hex shader key against preloaded-keys.txt in $PipelinesDir, else in <CacheDir>\pipelines.
 # States: UpToDate | Changed | NotPreloaded | Unknown. Pure and self-testable.
-function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyHits = 0, [string]$Reason = '', [int]$V3Blobs = 0, [string]$Brand = 'Xiaohu') {
-    $preloadedFile = if ($CacheDir) { Join-Path $CacheDir 'pipelines\preloaded-keys.txt' } else { '' }
+function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyHits = 0, [string]$Reason = '', [int]$V3Blobs = 0, [string]$Brand = 'Xiaohu', [string]$PipelinesDir = '') {
+    $preloadedFile = if ($PipelinesDir) { Join-Path $PipelinesDir 'preloaded-keys.txt' } elseif ($CacheDir) { Join-Path $CacheDir 'pipelines\preloaded-keys.txt' } else { '' }
     if (-not $Hash -or $Hash -notmatch '^[0-9a-fA-F]{64}$') {
         $label = if ($Brand) { $Brand } else { 'Xiaohu' }
         $detail = if ($Reason) { $Reason } else { "Build $label (victory.exe) first to check shader cache status." }
@@ -1472,25 +1623,17 @@ function Get-ShaderPreloadStatus([string]$Hash, [string]$CacheDir, [int]$LegacyH
 }
 
 # Resolves VICTORY_CACHE_DIR / XIAOHU_CACHE_DIR from victory-settings.txt / env, resolves shader key, and returns status.
-function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [string]$CacheNamed = '', [string]$VictoryExe = '') {
-    $cacheEff = if ($CacheNamed) { $CacheNamed } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { $env:XIAOHU_CACHE_DIR }
-    try {
-        if ($SettingsFile -and (Test-Path -LiteralPath $SettingsFile -PathType Leaf)) {
-            foreach ($line in (Read-VictorySettingsLines $SettingsFile)) {
-                if ($line -match '^\s*(?:VICTORY|XIAOHU)_CACHE_DIR\s*=(.*)$') {
-                    $v = $Matches[1].Trim()
-                    $cacheEff = if ($v) { $v } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { $env:XIAOHU_CACHE_DIR }
-                }
-            }
-        }
-    }
-    catch { }
+function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [string]$CacheNamed = '', [string]$VictoryExe = '', [switch]$Ram16, [string]$GpuName = '', [switch]$EnvReady) {
+    $cacheEff = $CacheNamed
+    try { $cacheEff = Get-NamedLine 'CACHE_DIR' $(if ($SettingsFile) { Read-VictorySettingsMap $SettingsFile }) @{ XIAOHU_CACHE_DIR = $CacheNamed } } catch { }
     $cacheDir = Get-CacheDir $cacheEff $Repo
     $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Resolve-XiaohuExe $Repo 'release' } else { '' }
     $needProbe = [bool]$cacheDir
-    $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe
-    $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs -Brand (Get-XiaohuBrand $Repo)
+    $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe -Ram16:$Ram16 -GpuName $GpuName -EnvReady:$EnvReady
+    $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs -Brand (Get-XiaohuBrand $Repo) -PipelinesDir $k.PipelinesDir
     $st.CacheDir = $cacheDir
+    $st.PipelinesDir = if ($k.PipelinesDir) { $k.PipelinesDir } elseif ($cacheDir) { Join-Path $cacheDir 'pipelines' } else { '' }
+    $st.Ram16 = [bool]$Ram16
     $st.Error = $k.Error
     $st.V3Listed = $k.V3Listed
     $st.V3Blobs = $k.V3Blobs

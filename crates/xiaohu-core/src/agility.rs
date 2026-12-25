@@ -164,12 +164,12 @@ fn loadable_here(dll: &[u8]) -> bool {
         && u16_at(pe + 22).is_some_and(|c| c & 0x2002 == 0x2002)
 }
 
-/// The SDK version of an Agility SDK runtime a test program may ask for: the
+/// The SDK version of an Agility SDK runtime this program may ask for: the
 /// one its `D3D12Core.dll` exports, which Direct3D 12 checks the request
 /// against, in a DLL this program can load. The file version is a byte
 /// scan, which data that only looks like a version resource can pass, so
 /// it has to agree too.
-fn test_agility_version(dll: &[u8]) -> Option<u32> {
+pub fn usable_agility_version(dll: &[u8]) -> Option<u32> {
     if !loadable_here(dll) {
         return None;
     }
@@ -198,7 +198,7 @@ pub fn choose_for_tests(asked: &std::sync::atomic::AtomicU32) {
         let agility = match system {
             Some(system) if system < SHADER_MODEL_6_6 => beside_program()
                 .and_then(|folder| std::fs::read(folder.join("D3D12Core.dll")).ok())
-                .and_then(|dll| test_agility_version(&dll)),
+                .and_then(|dll| usable_agility_version(&dll)),
             _ => None,
         };
         choose_test_runtime(system, agility)
@@ -374,9 +374,9 @@ mod tests {
 
     #[test]
     fn a_test_runtime_is_read_by_its_export_and_file_version_both() {
-        assert_eq!(test_agility_version(&runtime(620, 620)), Some(620));
+        assert_eq!(usable_agility_version(&runtime(620, 620)), Some(620));
         assert!(matches!(
-            choose_test_runtime(Some(2), test_agility_version(&runtime(620, 620))),
+            choose_test_runtime(Some(2), usable_agility_version(&runtime(620, 620))),
             TestRuntime::Agility(620)
         ));
     }
@@ -385,13 +385,13 @@ mod tests {
     fn a_test_runtime_must_be_a_pe_that_exports_its_version() {
         // A version resource's bytes alone, as stray data in any file can
         // hold them: Direct3D 12 would refuse to load it.
-        assert_eq!(test_agility_version(&fixed(1, 620)), None);
+        assert_eq!(usable_agility_version(&fixed(1, 620)), None);
         assert!(matches!(
-            choose_test_runtime(Some(2), test_agility_version(&fixed(1, 620))),
+            choose_test_runtime(Some(2), usable_agility_version(&fixed(1, 620))),
             TestRuntime::Lacking(2)
         ));
         let whole = runtime(620, 620);
-        assert_eq!(test_agility_version(&whole[..0x220]), None);
+        assert_eq!(usable_agility_version(&whole[..0x220]), None);
     }
 
     #[test]
@@ -404,9 +404,9 @@ mod tests {
             ("no DLL", with(&whole, 0x80 + 22, &0x0022u16.to_le_bytes())),
             ("not executable", with(&whole, 0x80 + 22, &0x2020u16.to_le_bytes())),
         ] {
-            assert_eq!(test_agility_version(&refused), None, "{what}");
+            assert_eq!(usable_agility_version(&refused), None, "{what}");
             assert!(
-                matches!(choose_test_runtime(Some(2), test_agility_version(&refused)), TestRuntime::Lacking(2)),
+                matches!(choose_test_runtime(Some(2), usable_agility_version(&refused)), TestRuntime::Lacking(2)),
                 "{what}"
             );
         }
@@ -414,15 +414,15 @@ mod tests {
 
     #[test]
     fn a_test_runtime_whose_versions_disagree_is_refused() {
-        assert_eq!(test_agility_version(&runtime(620, 618)), None);
-        assert_eq!(test_agility_version(&runtime(618, 620)), None);
+        assert_eq!(usable_agility_version(&runtime(620, 618)), None);
+        assert_eq!(usable_agility_version(&runtime(618, 620)), None);
     }
 
     #[test]
     fn a_test_runtime_older_than_1_600_is_refused() {
         // Agility SDK 1.4 (SDK version 4, file version 1.4.x) has Shader
         // Model 6.6, but the tests ask for 1.600 or newer (CONTRIBUTING.md).
-        assert_eq!(test_agility_version(&runtime(4, 4)), None);
+        assert_eq!(usable_agility_version(&runtime(4, 4)), None);
     }
 
     #[test]

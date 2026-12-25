@@ -222,6 +222,37 @@ pub fn norm_trigger_axis(val: i32, min: i32, max: i32) -> f32 {
     (((f64::from(val) - f64::from(min)) / span) as f32).clamp(0.0, 1.0)
 }
 
+/// HID usages of the Generic Desktop page that are the right stick or the triggers.
+#[cfg(any(windows, test))]
+const USAGE_Z: u16 = 0x32;
+#[cfg(any(windows, test))]
+const USAGE_RX: u16 = 0x33;
+#[cfg(any(windows, test))]
+const USAGE_RY: u16 = 0x34;
+#[cfg(any(windows, test))]
+const USAGE_RZ: u16 = 0x35;
+
+/// Whether a pad's Rx and Ry are its right stick, by the Generic Desktop axes
+/// it has. As a rule Z and Rz are the stick and Rx and Ry the triggers; a pad
+/// with Rx and Ry but neither of the others has its stick there. At rest
+/// in the middle, they read as two triggers half pulled for good.
+#[cfg(any(windows, test))]
+fn stick_on_rx_ry(axes: &[u16]) -> bool {
+    let has = |usage| axes.contains(&usage);
+    has(USAGE_RX) && has(USAGE_RY) && !has(USAGE_Z) && !has(USAGE_RZ)
+}
+
+/// `path` as Windows wants it, with a zero at its end
+/// ([`super::playstation::hid_paths`] gives it without).
+#[cfg(any(windows, test))]
+fn terminated(path: &[u16]) -> Vec<u16> {
+    path.iter()
+        .copied()
+        .take_while(|&c| c != 0)
+        .chain([0])
+        .collect()
+}
+
 /// Places generic HID pads into slots left empty by XInput and PlayStation HID, keeping
 /// stable pad-ID to slot assignments while connected.
 pub(super) fn fill_empty_slots(
@@ -270,7 +301,7 @@ pub(super) fn pads() -> Vec<(u64, PadState)> {
 
 #[cfg(windows)]
 mod win {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock, Mutex};
     use std::time::Duration;
@@ -304,10 +335,6 @@ mod win {
     const USAGE_GAMEPAD: u16 = 0x05;
     const USAGE_X: u16 = 0x30;
     const USAGE_Y: u16 = 0x31;
-    const USAGE_Z: u16 = 0x32;
-    const USAGE_RX: u16 = 0x33;
-    const USAGE_RY: u16 = 0x34;
-    const USAGE_RZ: u16 = 0x35;
     const USAGE_HAT: u16 = 0x39;
     const USAGE_BRAKE: u16 = 0xC5;
     const USAGE_ACCEL: u16 = 0xC4;
@@ -339,6 +366,8 @@ mod win {
     }
 
     fn scan_loop(shared: Arc<SharedState>) {
+        // The devices that did not open, each looked at once for the log.
+        let mut refused: HashSet<String> = HashSet::new();
         loop {
             for wide_path in super::super::playstation::hid_paths() {
                 let key = String::from_utf16_lossy(
@@ -355,7 +384,16 @@ mod win {
                         continue;
                     }
                 }
-                if let Some((handle, vid, pid, preparsed, caps)) = try_open_generic(&wide_path) {
+                let handle = match open(&wide_path, GENERIC_READ) {
+                    Ok(handle) => handle,
+                    Err(error) => {
+                        if refused.insert(key) {
+                            note_refused(&wide_path, error);
+                        }
+                        continue;
+                    }
+                };
+                if let Some((vid, pid, preparsed, caps)) = pad_of(handle) {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
                     {
                         let mut opened =
@@ -396,23 +434,56 @@ mod win {
         }
     }
 
-    fn try_open_generic(
-        wide_path: &[u16],
-    ) -> Option<(HANDLE, u16, u16, PHIDP_PREPARSED_DATA, HIDP_CAPS)> {
-        // SAFETY: opening a present HID path read-only with overlapped I/O.
-        unsafe {
-            let handle = CreateFileW(
-                wide_path.as_ptr(),
-                GENERIC_READ,
+    /// The HID device at `path` opened with overlapped I/O, or Windows' error.
+    fn open(path: &[u16], access: u32) -> Result<HANDLE, u32> {
+        let name = terminated(path);
+        // SAFETY: a terminated path; no security attributes or template.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE {
-                return None;
-            }
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            // SAFETY: plain query.
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(handle)
+    }
+
+    /// Says so if the device that did not open is a pad. Windows refuses
+    /// every keyboard and mouse too; without a right to read it still tells
+    /// what a device is.
+    fn note_refused(path: &[u16], error: u32) {
+        let Ok(handle) = open(path, 0) else {
+            return;
+        };
+        let Some((vid, pid, preparsed, _)) = pad_of(handle) else {
+            return;
+        };
+        // SAFETY: both given to us just now, used by nobody else.
+        unsafe {
+            HidD_FreePreparsedData(preparsed);
+            CloseHandle(handle);
+        }
+        tracing::warn!(
+            vid = format_args!("{vid:04X}"),
+            pid = format_args!("{pid:04X}"),
+            error,
+            "generic HID pad does not open: another program may have it to itself"
+        );
+    }
+
+    /// What the reader needs to know of an open pad; `None`, and `handle`
+    /// closed, for any other device and Sony's pads.
+    fn pad_of(handle: HANDLE) -> Option<(u16, u16, PHIDP_PREPARSED_DATA, HIDP_CAPS)> {
+        // SAFETY: queries of an open HID device into our own values.
+        unsafe {
             let mut attrs = HIDD_ATTRIBUTES {
                 Size: size_of::<HIDD_ATTRIBUTES>() as u32,
                 ..Default::default()
@@ -436,7 +507,7 @@ mod win {
                 CloseHandle(handle);
                 return None;
             }
-            Some((handle, attrs.VendorID, attrs.ProductID, preparsed, caps))
+            Some((attrs.VendorID, attrs.ProductID, preparsed, caps))
         }
     }
 
@@ -519,6 +590,12 @@ mod win {
     ) {
         let layout = configured_layout().unwrap_or_else(|| ButtonLayout::for_vendor(vid));
         let axes = collect_value_caps(preparsed, &caps);
+        let on_the_desktop_page: Vec<u16> = axes
+            .iter()
+            .filter(|cap| cap.page == USAGE_PAGE_GENERIC_DESKTOP)
+            .map(|cap| cap.usage)
+            .collect();
+        let stick_on_rx_ry = stick_on_rx_ry(&on_the_desktop_page);
         let report_len = caps.InputReportByteLength as usize;
         let mut report = vec![0u8; report_len];
         let mut usages = vec![0u16; 64];
@@ -624,6 +701,12 @@ mod win {
                         pad.right_x = norm_signed_axis(val, cap.min, cap.max);
                     }
                     (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RZ) => {
+                        pad.right_y = -norm_signed_axis(val, cap.min, cap.max);
+                    }
+                    (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RX) if stick_on_rx_ry => {
+                        pad.right_x = norm_signed_axis(val, cap.min, cap.max);
+                    }
+                    (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RY) if stick_on_rx_ry => {
                         pad.right_y = -norm_signed_axis(val, cap.min, cap.max);
                     }
                     (USAGE_PAGE_GENERIC_DESKTOP, USAGE_RX) if !sim_lt => {
@@ -736,6 +819,26 @@ mod tests {
         assert!(norm_signed_axis(128, 0, 255).abs() < 0.01);
         assert_eq!(norm_trigger_axis(0, 0, 255), 0.0);
         assert_eq!(norm_trigger_axis(255, 0, 255), 1.0);
+    }
+
+    #[test]
+    fn rx_and_ry_are_the_right_stick_only_of_a_pad_without_z_and_rz() {
+        let (x, y) = (0x30, 0x31);
+        assert!(stick_on_rx_ry(&[x, y, USAGE_RX, USAGE_RY]));
+        // Two sticks, and Rx and Ry the triggers.
+        assert!(!stick_on_rx_ry(&[
+            x, y, USAGE_Z, USAGE_RZ, USAGE_RX, USAGE_RY
+        ]));
+        assert!(!stick_on_rx_ry(&[x, y, USAGE_Z, USAGE_RZ]));
+        assert!(!stick_on_rx_ry(&[x, y, USAGE_Z, USAGE_RX, USAGE_RY]));
+        assert!(!stick_on_rx_ry(&[x, y, USAGE_RX]));
+    }
+
+    #[test]
+    fn a_device_path_ends_in_one_zero() {
+        let path = [0x5C, 0x5C, 0x3F];
+        assert_eq!(terminated(&path), [0x5C, 0x5C, 0x3F, 0]);
+        assert_eq!(terminated(&[0x5C, 0, 0x41]), [0x5C, 0]);
     }
 
     #[test]

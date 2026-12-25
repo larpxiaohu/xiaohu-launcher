@@ -13,6 +13,10 @@
 //!
 //! A pipeline is gone round for [`KEEP`] from its first real bind. With none
 //! left the thread sleeps. Off, one relaxed load a bind and no thread.
+//!
+//! Off unless asked for since 25 Dec 2026: as a world came in, NVIDIA's driver
+//! read a null pointer inside this thread's bind (`nvwgf2umx.dll`, once in 109
+//! runs with it), and the game ended. The waits it takes away are 5 to 12 ms.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,9 +36,6 @@ const CAUGHT: Duration = Duration::from_millis(1);
 const SAY_EVERY: Duration = Duration::from_secs(10);
 /// Fewer hardware threads than this have none to spare for it.
 const THREADS_LEAST: usize = 12;
-/// Unset it is on from this many, with an NVIDIA card: what it was measured on.
-const THREADS_BY_ITSELF: usize = 16;
-const NVIDIA: u32 = 0x10de;
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static ENDED: AtomicBool = AtomicBool::new(false);
@@ -43,9 +44,11 @@ static NEW: Mutex<Vec<ID3D12PipelineState>> = Mutex::new(Vec::new());
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(0, |n| n.get());
+        // Not the machine's: a simulated smaller PC, or a game held to a part
+        // of the processors, has none to spare.
+        let threads = xiaohu_core::sim_pc::usable_processors(0);
         let asked = std::env::var_os("XIAOHU_BIND_SCOUT").map(|_| xiaohu_core::switch::on("XIAOHU_BIND_SCOUT"));
-        let on = decide(asked, crate::device::adapter_vendor_id(), threads);
+        let on = decide(asked, threads);
         if on || asked.is_some() {
             tracing::info!(on, threads, chosen = asked.is_some(), "bind scout (XIAOHU_BIND_SCOUT)");
         }
@@ -53,11 +56,8 @@ pub(crate) fn on() -> bool {
     })
 }
 
-fn decide(asked: Option<bool>, vendor: u32, threads: usize) -> bool {
-    match asked {
-        Some(asked) => asked && threads >= THREADS_LEAST,
-        None => vendor == NVIDIA && threads >= THREADS_BY_ITSELF,
-    }
+fn decide(asked: Option<bool>, threads: usize) -> bool {
+    asked == Some(true) && threads >= THREADS_LEAST
 }
 
 /// A recorder binds `pso`; `seen` is the pipeline's own mark.
@@ -177,13 +177,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unset_it_is_on_where_it_was_measured() {
-        assert!(decide(None, NVIDIA, 16));
-        assert!(!decide(None, NVIDIA, 12));
-        assert!(!decide(None, 0x1002, 16));
-        assert!(!decide(Some(false), NVIDIA, 32));
-        assert!(decide(Some(true), 0x1002, 12));
-        assert!(!decide(Some(true), NVIDIA, 8));
+    fn it_runs_only_when_asked_for_and_with_processors_to_spare() {
+        assert!(!decide(None, 16));
+        assert!(!decide(Some(false), 32));
+        assert!(decide(Some(true), 12));
+        assert!(!decide(Some(true), 8));
     }
 
     #[test]

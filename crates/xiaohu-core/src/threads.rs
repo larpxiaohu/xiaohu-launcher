@@ -46,6 +46,58 @@ pub fn set_process_priority_raised() {
     PROCESS_PRIORITY_RAISED.store(true, Ordering::Release);
 }
 
+/// `XIAOHU_KEEP_LIGHT_PRIORITY` (alias `VICTORY_KEEP_LIGHT_PRIORITY`, default
+/// off): the title's few threads that ask for one step above normal get it
+/// under the cap at normal (`XIAOHU_TITLE_PRIORITY_MAX=0`), and so do the
+/// layer's threads they and the generated pictures wait for
+/// ([`stand_with_light_threads`]).
+///
+/// The cap is there for the title's thirteen job threads, which ask for two
+/// steps and on the console have eight processors of their own. It also takes
+/// the step from up to three threads that work a little and often, the sound
+/// engine's timer among them. They then stand in line behind the jobs, the
+/// recorders and every other program. The title's thread that hands the frame's
+/// lists to the card is not one of them: its table makes the step it asks for
+/// time critical (15), which the cap lets through.
+pub fn keep_light_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on =
+            crate::switch::on_either("XIAOHU_KEEP_LIGHT_PRIORITY", "VICTORY_KEEP_LIGHT_PRIORITY");
+        if on {
+            tracing::info!(
+                "threads: one step above normal is kept for the title's light threads \
+                 (XIAOHU_KEEP_LIGHT_PRIORITY)"
+            );
+        }
+        on
+    })
+}
+
+/// Puts the calling thread of the layer one step above normal where the
+/// title's light threads have that step, so that none of them waits for one
+/// that stands lower. Off, nothing.
+pub fn stand_with_light_threads() {
+    if !keep_light_priority() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        // SAFETY: the calling thread's pseudo-handle and a standard priority.
+        let set =
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) } != 0;
+        let thread = std::thread::current();
+        tracing::info!(
+            thread = thread.name(),
+            set,
+            "threads: one step above normal"
+        );
+    }
+}
+
 pub use crate::critical_threads::{
     CriticalThreadsMode, CriticalTier, MAX_JOB_MMCSS_SLOTS, critical_threads_enabled,
     critical_threads_status_line, init_critical_threads, is_critical_tid,

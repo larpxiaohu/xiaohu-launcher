@@ -11,14 +11,25 @@
 //!
 //! Mono 1024-sample convolution streams are computed on the CPU using
 //! partitioned frequency-domain convolution with a 2048-point radix-2 FFT.
-//! Unsupported stream kinds, channel counts, or block sizes output silence.
+//! Unsupported stream kinds, channel counts, or block sizes output silence,
+//! which is counted by form and said in the log ([`say_silent_answers`]).
+//!
+//! Stereo convolution stays among them on purpose. The title has code for it
+//! (two channels, an impulse response of two channels, options 2 and 8), but
+//! that code does not fit its own streams: it opens them for blocks of 1024
+//! frames, 8 KiB for two channels, while each of its 48 input and output
+//! buffers is 4 KiB, and it hands over one mixer round of 256 frames per
+//! channel (left, then right, the rest zero) without gathering four of them,
+//! as its mono code does. It also connects for one channel at most. Computing
+//! such a block would read and write past the buffers.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -1002,6 +1013,188 @@ fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
     }
 }
 
+/// How a stream was described, for the count of silent answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Form {
+    kind: u8,
+    options: u8,
+    channels: u8,
+    frames: u16,
+    /// Came with an impulse response.
+    response: bool,
+}
+
+impl Form {
+    fn of(desc: &StreamDesc) -> Self {
+        let (kind, options, frames, channels) =
+            (desc.kind, desc.options, desc.frames, desc.channels);
+        let (ir_floats, ir) = (desc.ir_floats, desc.ir);
+        let byte = |v: u32| u8::try_from(v).unwrap_or(u8::MAX);
+        Self {
+            kind: byte(kind),
+            options: byte(options),
+            channels: byte(channels),
+            frames: u16::try_from(frames).unwrap_or(u16::MAX),
+            response: ir_floats != 0 && !ir.is_null(),
+        }
+    }
+
+    /// Never 0, which marks a free place.
+    fn pack(self) -> u64 {
+        (1u64 << 63)
+            | (u64::from(self.response) << 40)
+            | (u64::from(self.frames) << 24)
+            | (u64::from(self.channels) << 16)
+            | (u64::from(self.options) << 8)
+            | u64::from(self.kind)
+    }
+
+    fn unpack(key: u64) -> Self {
+        Self {
+            kind: key as u8,
+            options: (key >> 8) as u8,
+            channels: (key >> 16) as u8,
+            frames: (key >> 24) as u16,
+            response: (key >> 40) & 1 != 0,
+        }
+    }
+}
+
+/// What came of the streams of one [`Form`] that is not computed here.
+struct SilentForm {
+    key: AtomicU64,
+    /// Streams opened, and streams refused.
+    opened: AtomicU32,
+    refused: AtomicU32,
+    /// Blocks answered with silence, and those of them with sound in them.
+    blocks: AtomicU32,
+    with_sound: AtomicU32,
+}
+
+impl SilentForm {
+    const fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            opened: AtomicU32::new(0),
+            refused: AtomicU32::new(0),
+            blocks: AtomicU32::new(0),
+            with_sound: AtomicU32::new(0),
+        }
+    }
+
+    /// One block answered with silence. The title's sound thread calls this:
+    /// it counts, and leaves the log to another thread.
+    fn block(&self, input: &[f32]) {
+        self.blocks.fetch_add(1, Ordering::Relaxed);
+        // About -120 dB.
+        if input.iter().any(|v| v.abs() > 1e-6) {
+            self.with_sound.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn events(&self) -> u32 {
+        [&self.opened, &self.refused, &self.blocks]
+            .into_iter()
+            .fold(0u32, |sum, count| {
+                sum.wrapping_add(count.load(Ordering::Relaxed))
+            })
+    }
+}
+
+/// The forms seen; a title uses very few, and those past the last are not counted.
+struct SilentForms([SilentForm; 8]);
+
+static SILENT: SilentForms = SilentForms::new();
+
+impl SilentForms {
+    const fn new() -> Self {
+        Self([const { SilentForm::new() }; 8])
+    }
+
+    fn of(&self, form: Form) -> Option<&SilentForm> {
+        let key = form.pack();
+        self.0.iter().find(|place| {
+            place
+                .key
+                .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+                .map_or_else(|found| found == key, |_| true)
+        })
+    }
+
+    fn seen(&self) -> impl Iterator<Item = (Form, &SilentForm)> {
+        self.0.iter().filter_map(|place| {
+            let key = place.key.load(Ordering::Acquire);
+            (key != 0).then(|| (Form::unpack(key), place))
+        })
+    }
+
+    fn events(&self) -> u32 {
+        self.0
+            .iter()
+            .fold(0u32, |sum, place| sum.wrapping_add(place.events()))
+    }
+}
+
+/// Says how many streams and blocks were answered with silence so far, a line
+/// per form: at once the first time, then at most every 30 s and only if there
+/// were more. For a thread that is not the title's.
+pub(crate) fn say_silent_answers(now: Instant) {
+    const EVERY: Duration = Duration::from_secs(30);
+    static SAID: Mutex<Option<(Instant, u32)>> = Mutex::new(None);
+    let events = SILENT.events();
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !silent_answers_due(*said, now, events, EVERY) {
+            return;
+        }
+        *said = Some((now, events));
+    }
+    for (form, place) in SILENT.seen() {
+        tracing::info!(
+            kind = form.kind,
+            options = form.options,
+            frames = form.frames,
+            channels = form.channels,
+            impulse_response = form.response,
+            streams = place.opened.load(Ordering::Relaxed),
+            refused = place.refused.load(Ordering::Relaxed),
+            silent_blocks = place.blocks.load(Ordering::Relaxed),
+            with_sound = place.with_sound.load(Ordering::Relaxed),
+            "audio DSP: silence given for a kind of stream that is not computed (totals so far; with_sound: blocks that were not silent before)"
+        );
+    }
+}
+
+fn silent_answers_due(
+    said: Option<(Instant, u32)>,
+    now: Instant,
+    events: u32,
+    every: Duration,
+) -> bool {
+    match said {
+        None => events != 0,
+        Some((at, before)) => events != before && now.saturating_duration_since(at) >= every,
+    }
+}
+
+/// Whether a silent answer stays within the title's 4 KiB output buffers
+/// (`XIAOHU_DSP_SILENT_FIT` / `VICTORY_DSP_SILENT_FIT`, on unless an off word
+/// is given). One block of a stereo stream as described is 8 KiB, and zeroing
+/// all of it clears the input of the buffer pair behind.
+fn silent_fit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_DSP_SILENT_FIT", "VICTORY_DSP_SILENT_FIT")
+            .unwrap_or(true)
+    })
+}
+
+/// The samples a silent answer writes for a stream's block.
+fn silent_samples(frames: u32, channels: u32, fit: bool) -> usize {
+    let block = frames as usize * channels as usize;
+    if fit { block.min(BLOCK_SIZE) } else { block }
+}
+
 pub struct Dsp {
     max_streams: u32,
     active: Arc<AtomicU32>,
@@ -1150,6 +1343,8 @@ struct Stream {
     status: std::sync::Arc<Status>,
     ahead: Option<Ahead>,
     convolution: Option<ConvolutionState>,
+    /// Where silent answers are counted, for a form that is not computed.
+    silent: Option<&'static SilentForm>,
 }
 
 /// One block of work.
@@ -1180,12 +1375,12 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
     if out.is_null() {
         return E_POINTER;
     }
-    tracing::debug!(
+    tracing::info!(
         base_length,
         ir_seconds,
         max_streams,
         max_channels,
-        "audio DSP: connected"
+        "audio DSP: connected (streams answered with silence would be counted in a line of their own)"
     );
     let dsp = Box::new(Dsp {
         max_streams,
@@ -1255,6 +1450,9 @@ pub extern "system" fn XDspActivate(
     // SAFETY: checked non-null; the title passes its description and connection.
     let (dsp, desc) = unsafe { (&*dsp, &*desc) };
     if !valid(desc) {
+        if let Some(form) = SILENT.of(Form::of(desc)) {
+            form.refused.fetch_add(1, Ordering::Relaxed);
+        }
         return E_INVALIDARG;
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
@@ -1277,6 +1475,10 @@ pub extern "system" fn XDspActivate(
     }
     let mut convolution = convolve_enabled()
         .then(|| ConvolutionState::from_desc(desc))
+        .flatten();
+    // Silence that was asked for (`XIAOHU_DSP_CONVOLVE=0`) is not counted.
+    let silent = (convolution.is_none() && convolve_enabled())
+        .then(|| SILENT.of(Form::of(desc)))
         .flatten();
     let ahead = if convolution.is_some() && reverb_enabled() {
         block_worker().map(|tx| {
@@ -1305,6 +1507,7 @@ pub extern "system" fn XDspActivate(
         }),
         ahead,
         convolution,
+        silent,
     });
     let status_ptr = Arc::as_ptr(&new.status);
     let handle = Box::new(StreamHandle {
@@ -1318,6 +1521,9 @@ pub extern "system" fn XDspActivate(
         return E_OUTOFMEMORY;
     }
     dsp.handles.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+    if let Some(form) = silent {
+        form.opened.fetch_add(1, Ordering::Relaxed);
+    }
     // SAFETY: both out pointers were checked; the status allocation and handle
     // shell are stable in their Boxes until stream deactivation / disconnect.
     unsafe {
@@ -1413,8 +1619,18 @@ pub extern "system" fn XDspSubmitCommand(
                 dry_passthrough(&input, output, command.gains);
             }
         } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
+            let samples = silent_samples(stream.frames, stream.channels, silent_fit());
+            if let Some(form) = stream.silent {
+                let input: &[f32] = if command.input.is_null() {
+                    &[]
+                } else {
+                    // SAFETY: the title supplies a readable, aligned block; no
+                    // more of it than its 4 KiB buffers hold is looked at.
+                    unsafe { std::slice::from_raw_parts(command.input, samples.min(BLOCK_SIZE)) }
+                };
+                form.block(input);
+            }
+            // SAFETY: the title's output buffer holds this much (see `silent_fit`).
             unsafe { std::ptr::write_bytes(command.output, 0, samples) };
         }
     }
@@ -1649,6 +1865,63 @@ mod tests {
     }
 
     #[test]
+    fn silent_answers_stay_within_the_titles_buffers() {
+        assert_eq!(silent_samples(1024, 2, true), 1024);
+        assert_eq!(silent_samples(1024, 2, false), 2048);
+        assert_eq!(silent_samples(1024, 1, true), 1024);
+        assert_eq!(silent_samples(512, 1, true), 512);
+        assert_eq!(silent_samples(512, 2, true), 1024);
+    }
+
+    #[test]
+    fn silent_answers_are_counted_by_form() {
+        let forms = SilentForms::new();
+        let desc = make_desc(CONVOLUTION, 1024, 2, &[1.0]);
+        let stereo = Form::of(&desc);
+        assert_eq!(
+            stereo,
+            Form { kind: 1, options: 0, channels: 2, frames: 1024, response: true }
+        );
+        let transform = Form::of(&make_desc(2, 1024, 1, &[]));
+        for form in [stereo, transform] {
+            assert_eq!(Form::unpack(form.pack()), form);
+        }
+        assert_eq!(forms.seen().count(), 0);
+        assert_eq!(forms.events(), 0);
+
+        let place = forms.of(stereo).unwrap();
+        place.block(&[0.0, 1e-9, f32::NAN]);
+        place.block(&[0.0, -0.1]);
+        place.block(&[]);
+        forms.of(transform).unwrap().refused.fetch_add(1, Ordering::Relaxed);
+        assert!(std::ptr::eq(place, forms.of(stereo).unwrap()));
+        assert_eq!(place.blocks.load(Ordering::Relaxed), 3);
+        assert_eq!(place.with_sound.load(Ordering::Relaxed), 1);
+        assert_eq!(forms.seen().map(|(form, _)| form).collect::<Vec<_>>(), [stereo, transform]);
+        assert_eq!(forms.events(), 4);
+
+        // A full table counts no further forms, and keeps the ones it has.
+        for options in 1..=u8::MAX {
+            let _ = forms.of(Form { options, ..stereo });
+        }
+        assert_eq!(forms.seen().count(), 8);
+        assert!(forms.of(Form { options: u8::MAX, ..stereo }).is_none());
+        assert!(std::ptr::eq(place, forms.of(stereo).unwrap()));
+    }
+
+    #[test]
+    fn silent_answers_are_said_at_once_and_then_now_and_again() {
+        let every = Duration::from_secs(30);
+        let start = Instant::now();
+        assert!(!silent_answers_due(None, start, 0, every), "nothing to say");
+        assert!(silent_answers_due(None, start, 1, every));
+        let said = Some((start, 5));
+        assert!(!silent_answers_due(said, start + every / 2, 9, every), "too soon");
+        assert!(!silent_answers_due(said, start + every * 2, 5, every), "nothing new");
+        assert!(silent_answers_due(said, start + every, 6, every));
+    }
+
+    #[test]
     fn unsupported_modes_output_silence_and_publish_completion() {
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
@@ -1686,7 +1959,10 @@ mod tests {
             let mut ticket = 0u32;
             assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
             assert_eq!(ticket, 1);
-            assert!(output.iter().all(|&s| s == 0.0));
+            // Past 4 KiB lies another buffer of the title's.
+            let written = silent_samples(BLOCK_SIZE as u32, channels, silent_fit());
+            assert!(output[..written].iter().all(|&s| s == 0.0));
+            assert!(output[written..].iter().all(|&s| s == 1.0));
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
             let status = unsafe { &*status_ptr };

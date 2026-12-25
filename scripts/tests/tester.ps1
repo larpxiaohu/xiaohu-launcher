@@ -117,6 +117,7 @@ $own = @("2026-12-24T01:02:03.000001Z  INFO xiaohu_gpu: started do=$do", '2026-1
     "2026-12-24T01:02:03.000003Z  INFO xiaohu: user $env:USERNAME says hello to sam@example.com", '2026-12-24T01:02:03.000004Z  INFO xiaohu_gpu: frame ms=16.6 no slash here')
 [IO.File]::WriteAllLines((Join-Path $logs "xiaohu-v3-$stamp-1.log"), [string[]]$own)
 [IO.File]::WriteAllLines((Join-Path $logs "victory-nvidia-$stamp-2.log"), [string[]](@("# xiaohu=v9 exe=victory.exe switches: X='D:\Private\x'") + @($own | ForEach-Object { "$([char]27)[2m$_$([char]27)[0m" })))
+[IO.File]::AppendAllText((Join-Path $logs 'launcher-leftover.log'), "2026-12-24T01:02:03.000Z decision=none`n")
 [IO.File]::WriteAllText((Join-Path $repo 'xiaohu-v3-logs-1.zip'), 'the launcher''s own bundle')
 if ($do -eq 'save') {
     [IO.File]::WriteAllText($file, "VICTORY_MENU_FPS=30`n")
@@ -156,6 +157,7 @@ exit $LASTEXITCODE
     $in = Read-Zip $z[0]
     $text = ($in.Values -join "`n")
     Check ($in.ContainsKey('answers.txt') -and $in.ContainsKey('pc.txt') -and @($in.Keys | Where-Object { $_ -like 'logs/*.log' -and $_ -notlike '*-window*' }).Count -eq 5) "answers, PC and five logs in the zip: $($in.Keys -join ', ')"
+    Check ([IO.File]::Exists((Join-Path $local 'victory\logs\launcher-leftover.log')) -and $text -notmatch 'decision=none') 'the launcher''s own log is not taken for a run''s'
     Check ($in['answers.txt'] -match 'crash or freeze' -and $in['answers.txt'] -match 'anything wrong: black boxes' -and $in['answers.txt'] -match 'which was better: the first start' -and $in['answers.txt'] -match 'step before the start: left out') 'the answers are in it'
     $order = @([regex]::Matches($in['answers.txt'], 'start (\d), (WITHOUT|WITH)') | ForEach-Object { $_.Groups[2].Value })
     Check ($order.Count -eq 4 -and ($order[0] -eq 'WITH') -eq ($seen[0].amd -eq 'safe') -and ($order[2] -eq 'WITH') -eq ($seen[2].first -eq '1')) "the zip says which start had it ($($order -join ' '))"

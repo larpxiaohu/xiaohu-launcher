@@ -1051,9 +1051,22 @@ impl<D, T, B, P> Queue<D, T, B, P> {
     }
 }
 
+/// A mip or loaded handle's texture to make.
+struct TextureJob {
+    hosted: Weak<crate::texevents::Hosted>,
+    /// Its bytes are not there yet (`XIAOHU_TEX_AHEAD_EARLY`): made only with
+    /// room on the card, since many reads may wait in the storage queue.
+    early: bool,
+}
+
+/// Whether a texture whose bytes are still being read may be made now.
+fn early_allowed(room: bool, pressure: crate::commit_pressure::CommitPressure) -> bool {
+    room && pressure == crate::commit_pressure::CommitPressure::Normal
+}
+
 type LiveQueue = Queue<
     ID3D12Device,
-    Weak<crate::texevents::Hosted>,
+    TextureJob,
     ((u64, usize), Weak<crate::bufobj::Object>),
     crate::dlss::PrecreateJob,
 >;
@@ -1188,14 +1201,13 @@ fn worker_loop() {
             Some(Job::HelperPrewarm) => {
                 crate::host::prewarm_helpers_from_bg();
             }
-            Some(Job::Texture(weak)) => {
-                if let Some(hosted) = weak.upgrade()
-                    && hosted.made().is_none()
+            Some(Job::Texture(TextureJob { hosted, early })) => {
+                if let Some(hosted) = hosted.upgrade()
+                    && !hosted.settled()
+                    && (!early || early_allowed(vram_headroom_allows(0), crate::commit_pressure::current()))
+                    && hosted.make_before_need()
                 {
-                    let (_, created) = hosted.texture_making(crate::texevents::Maker::Thread);
-                    if created {
-                        TEX_PREPPED.fetch_add(1, Relaxed);
-                    }
+                    TEX_PREPPED.fetch_add(1, Relaxed);
                 }
             }
             Some(Job::BufObj((key, weak))) => {
@@ -1384,12 +1396,22 @@ pub(crate) fn enqueue_tex_pregrow(pool_index: usize) -> bool {
 
 /// Enqueues a loaded texture's `Hosted` for background `ID3D12Resource` creation.
 pub(crate) fn enqueue_texture(hosted: Weak<crate::texevents::Hosted>) -> bool {
-    if !crate::perf_flags::alloc_off_frame() || !ensure_workers() {
+    crate::perf_flags::loaded_tex_bg() && push_texture_job(TextureJob { hosted, early: false })
+}
+
+/// Enqueues the texture of a streamed level set whose reads have just been
+/// asked for (`XIAOHU_TEX_AHEAD_EARLY`).
+pub(crate) fn enqueue_early_texture(hosted: Weak<crate::texevents::Hosted>) -> bool {
+    crate::perf_flags::tex_ahead_early() && push_texture_job(TextureJob { hosted, early: true })
+}
+
+fn push_texture_job(job: TextureJob) -> bool {
+    if !ensure_workers() {
         return false;
     }
     let queued = {
         let mut q = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_texture(hosted, MAX_TEXTURE_QUEUE)
+        q.push_texture(job, MAX_TEXTURE_QUEUE)
     };
     if queued {
         QUEUE.1.notify_one();
@@ -1688,6 +1710,14 @@ mod tests {
         assert_eq!(q.pop(), Some(Job::Texture(2)));
         assert_eq!(q.pop(), Some(Job::BufObj(20)));
         assert_eq!(q.pop(), None);
+    }
+
+    #[test]
+    fn a_texture_without_its_bytes_waits_for_room_and_calm() {
+        use crate::commit_pressure::CommitPressure;
+        assert!(early_allowed(true, CommitPressure::Normal));
+        assert!(!early_allowed(false, CommitPressure::Normal));
+        assert!(!early_allowed(true, CommitPressure::Critical));
     }
 
     #[test]

@@ -504,7 +504,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for (30, 40, 60), or uncapped to remove the frame-rate cap.",
+        about: "Frames a second the title aims for (15 to 120), or uncapped to remove the frame-rate cap.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply. "uncapped" (1000.0) writes 59 to the title so its
@@ -517,6 +517,8 @@ pub const SETTINGS: &[Setting] = &[
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
+            c("90", 90.0),
+            c("120", 120.0),
             c("uncapped", 1000.0),
         ],
         when: When::Now,
@@ -1020,7 +1022,7 @@ mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
 
     #[test]
-    fn frame_rate_offers_low_power_caps() {
+    fn frame_rate_offers_low_power_and_high_refresh_caps() {
         let setting = SETTINGS.iter().find(|setting| setting.key == "frame_rate").unwrap();
         assert_eq!(setting.env, Some("XIAOHU_FRAME_RATE"));
         assert_eq!(
@@ -1036,6 +1038,8 @@ mod renamed_tests {
                 ("30", 30.0),
                 ("40", 40.0),
                 ("60", 60.0),
+                ("90", 90.0),
+                ("120", 120.0),
                 ("uncapped", 1000.0),
             ]
         );

@@ -20,8 +20,14 @@
 //! card's queues are ([`crate::queuestand`]), and a second later whether
 //! anything moved ([`stand`]): the title ends itself after 30 s, and a card
 //! that stands without a driver reset leaves nothing else in the log.
+//!
+//! While the title starts, a frame may take a minute and nothing is wrong
+//! (its pipelines are made), so there the heartbeat of the title's own
+//! watchdog is looked at instead ([`watch_boot`]): it stands still only when
+//! the watchdog is about to end the title, as it is fed while pipelines are
+//! made. The same is said then, with every thread's stack, 10 s before it.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -318,13 +324,91 @@ fn stand_due(s: u64, frame: u64, looks: u32, stands: u32) -> bool {
     frame > BOOT_FRAMES && looks < 2 && s >= STAND_S + u64::from(looks) && (looks == 1 || stands < STANDS)
 }
 
-/// Says where the queues stand; with `before`, the look a second earlier,
-/// whether they moved since, and if not, the oldest submission in the air.
-fn stand(s: u64, frame: u64, before: Option<crate::queuestand::Look>) -> Option<crate::queuestand::Look> {
+/// Where the title keeps the heartbeat of its watchdog (0: not known).
+static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+/// Seconds the heartbeat stands still, with the title in its first frames,
+/// before that is said. The watchdog ends the title at 30.
+const BOOT_QUIET_S: u64 = 20;
+
+/// What is due once the heartbeat stood still for `quiet` seconds, `done`
+/// steps of it done: two looks at the queues a second apart (0 and 1), then
+/// the report with the stacks (2).
+fn boot_due(quiet: u64, done: u32) -> bool {
+    done < 3 && quiet >= BOOT_QUIET_S - 2 + u64::from(done)
+}
+
+/// The start of the title as its watchdog sees it.
+struct Boot {
+    beat: u64,
+    since: std::time::Instant,
+    /// Steps done of this standstill ([`boot_due`]); 3 ends it for the run.
+    done: u32,
+    look: Option<crate::queuestand::Look>,
+}
+
+impl Boot {
+    fn new() -> Self {
+        Self { beat: 0, since: std::time::Instant::now(), done: 0, look: None }
+    }
+
+    /// The heartbeat reads `beat` at `now`: how many seconds it has stood
+    /// still. 0 (the title has not begun) and any change start anew.
+    fn quiet(&mut self, beat: u64, now: std::time::Instant) -> u64 {
+        if beat == 0 || beat != self.beat {
+            (self.beat, self.since) = (beat, now);
+            if self.done < 3 {
+                (self.done, self.look) = (0, None);
+            }
+        }
+        now.saturating_duration_since(self.since).as_secs()
+    }
+
+    /// One look, ten a second, while the title is in its first frames.
+    fn step(&mut self, frame: u64) {
+        let at = HEARTBEAT.load(Relaxed);
+        if at == 0 || frame > BOOT_FRAMES || self.done >= 3 {
+            return;
+        }
+        // SAFETY: the aligned 8-byte heartbeat in the mapped image of this
+        // build ([`watch_boot`]), which the run never unmaps.
+        let beat = unsafe { (*(at as *const AtomicU64)).load(Relaxed) };
+        let quiet = self.quiet(beat, std::time::Instant::now());
+        if !boot_due(quiet, self.done) {
+            return;
+        }
+        self.done += 1;
+        let why = format!("the title stands still for {quiet} s while it starts (frame {frame})");
+        if self.done < 3 {
+            self.look = stand(&why, self.look);
+            return;
+        }
+        say(&format!("{why}; its own watchdog ends it after 30 s"));
+        if let Some(dump) = STACKS.get() {
+            // Apart from the dump of a stall in play ([`stacks`]), which a
+            // start that goes on after all may still need.
+            tracing::warn!("stall: every thread's stack follows (said once while the title starts)");
+            dump();
+        }
+    }
+}
+
+/// Watches the title from before its first frame: `heartbeat` is where it
+/// keeps its watchdog's (`xiaohu_loader::watchdog_heartbeat`), in an image
+/// that stays mapped. Off with `XIAOHU_STALL_S=0`.
+pub fn watch_boot(heartbeat: usize) {
+    HEARTBEAT.store(heartbeat, Relaxed);
+    start();
+}
+
+/// Says where the queues stand, and `why` that is looked at; with `before`,
+/// the look a second earlier, whether they moved since, and if not, the
+/// oldest submission in the air.
+fn stand(why: &str, before: Option<crate::queuestand::Look>) -> Option<crate::queuestand::Look> {
     let look = crate::host::stand_look()?;
     match before {
         None => {
-            tracing::warn!("stand: no frame begun for {s} s (frame {frame}); {}", look.numbers());
+            tracing::warn!("stand: {why}; {}", look.numbers());
             tracing::warn!("stand: {}; {}", look.verdict(), crate::host::submitting_now());
         }
         Some(before) if before.finished != look.finished => {
@@ -353,7 +437,35 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOOT_FRAMES, STAND_S, STANDS, parse_stall_s, stack_reason, stand_due};
+    use super::{BOOT_FRAMES, Boot, STAND_S, STANDS, boot_due, parse_stall_s, stack_reason, stand_due};
+
+    /// The start's standstill is said in three steps, all of them before the
+    /// watchdog's 30 s.
+    #[test]
+    fn a_standstill_of_the_start_is_said_before_the_watchdog_ends_it() {
+        let due: Vec<u64> = (0..4).map(|done| (0..60).find(|&s| boot_due(s, done)).unwrap_or(0)).collect();
+        assert_eq!(due, [18, 19, 20, 0]);
+    }
+
+    /// A heartbeat that moves (the title's own, or fed while pipelines are
+    /// made) or has not begun is no standstill.
+    #[test]
+    fn only_a_heartbeat_that_stands_still_counts() {
+        let mut boot = Boot::new();
+        let start = boot.since;
+        let at = |boot: &mut Boot, beat, s| boot.quiet(beat, start + std::time::Duration::from_secs(s));
+        assert_eq!(at(&mut boot, 0, 100), 0, "not begun");
+        assert_eq!(at(&mut boot, 0, 200), 0);
+        assert_eq!(at(&mut boot, 7, 201), 0, "begun");
+        assert_eq!(at(&mut boot, 7, 219), 18);
+        boot.done = 2;
+        assert_eq!(at(&mut boot, 8, 220), 0, "moved");
+        assert_eq!(boot.done, 0, "the next standstill is said from its first step");
+        assert_eq!(at(&mut boot, 8, 240), 20);
+        boot.done = 3;
+        assert_eq!(at(&mut boot, 9, 241), 0);
+        assert_eq!(boot.done, 3, "the report comes once a run");
+    }
 
     /// Two looks a stand, a second apart, none at boot; a run's last stand
     /// still gets its second look.
@@ -414,6 +526,7 @@ pub(crate) fn start() {
             let mut said = 0u32;
             // This stand's looks at the queues, the last one, and the run's stands.
             let (mut looks, mut look, mut stands) = (0u32, None, 0u32);
+            let mut boot = Boot::new();
             loop {
                 let slept = std::time::Instant::now();
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -423,9 +536,20 @@ pub(crate) fn start() {
                     // stood still, the clock starts anew.
                     since = std::time::Instant::now();
                     (looks, look) = (0, None);
+                    boot.since = since;
+                    if boot.done < 3 {
+                        // The look taken before is no longer "a second ago".
+                        (boot.done, boot.look) = (0, None);
+                    }
                 }
                 crate::host::tick();
                 let now = crate::frame::current();
+                boot.step(now);
+                if now == 0 {
+                    // Nothing is late before the title's first frame.
+                    since = std::time::Instant::now();
+                    continue;
+                }
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
                     (looks, look) = (0, None);
@@ -435,7 +559,7 @@ pub(crate) fn start() {
                 if stand_due(s, frame, looks, stands) {
                     stands += u32::from(looks == 0);
                     looks += 1;
-                    look = stand(s, frame, look);
+                    look = stand(&format!("no frame begun for {s} s (frame {frame})"), look);
                 }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;

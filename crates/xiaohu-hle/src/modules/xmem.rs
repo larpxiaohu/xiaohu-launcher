@@ -7,6 +7,7 @@
 // API would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod ceiling;
 mod large_pages;
 
 use std::alloc::{Layout, alloc, dealloc};
@@ -15,6 +16,7 @@ use std::ffi::c_void;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_COMMITMENT_LIMIT;
@@ -465,6 +467,41 @@ const MEM_WRITE_WATCH: u32 = 0x20_0000;
 /// windows-sys' memory module).
 const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 
+/// XMem flag bit of memory the GPU reaches ([`GRAPHICS`] has it).
+const GPU_REACHES: u64 = 2;
+
+/// `XIAOHU_CPU_MEMORY_UNWATCHED=1` (alias `VICTORY_CPU_MEMORY_UNWATCHED`), off
+/// by default: reservations labelled for the CPU alone are made without write
+/// watching. Of the title's that is a 20 MiB heap; of ours the streamed memory's
+/// arena, whose pages fault twice as dear with it (1.2 to 1.4 us instead of 0.5
+/// to 0.6) each time they are committed again.
+///
+/// Off, because our GPU side does read the arena, whatever its label: where a
+/// buffer of it is mirrored and the watch asked (no card memory reachable by
+/// the CPU, `BAR1=off`), the answer is then "not watched", and the buffer is
+/// copied whole, once a frame.
+fn cpu_unwatched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = xiaohu_core::switch::on_either("XIAOHU_CPU_MEMORY_UNWATCHED", "VICTORY_CPU_MEMORY_UNWATCHED");
+        if on {
+            tracing::info!("xmem: memory labelled for the CPU alone is not write-watched (XIAOHU_CPU_MEMORY_UNWATCHED=1)");
+        }
+        on
+    })
+}
+
+/// The write watch's bit for a new reservation of host kind `kind` and XMem
+/// `flags`: all but placeholders, which cannot have it, and, if `unwatched`
+/// ([`cpu_unwatched`]), what the GPU does not reach.
+const fn watch_bit(kind: u32, flags: u64, unwatched: bool) -> u32 {
+    if kind & MEM_RESERVE_PLACEHOLDER != 0 || (unwatched && flags & GPU_REACHES == 0) {
+        0
+    } else {
+        MEM_WRITE_WATCH
+    }
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
@@ -551,11 +588,93 @@ fn regions(from: usize, highest: usize) -> impl Iterator<Item = (usize, usize, b
     })
 }
 
+/// Where the title's reservations with a 64-bit address start
+/// ([`address_range`]): the window [`Passed`] is kept for.
+const WINDOW_START: usize = 1 << 32;
+
+/// How long what a walk found full is passed over by the next ones.
+const PASSED_FOR: Duration = Duration::from_secs(5);
+
+/// What the walks of the last seconds passed over, from [`WINDOW_START`] on:
+/// `(size, step, past)` says that no gap for `size` bytes at a multiple of
+/// `step` was left below `past`. A larger or more strictly aligned request
+/// finds none there either and starts at `past`.
+///
+/// The title reserves hundreds of ranges in a row while it loads, and every
+/// walk from the window's start asked Windows again about each part of the
+/// heaps in front, thousands of them: 2 ms a reservation at the start of a
+/// game, 4 to 6 later, against microseconds for the reservation. With this
+/// the ranges lie where the first fit puts them, but for memory given back in
+/// front within these seconds: after them a walk starts at the window's start
+/// again and finds it.
+struct Passed {
+    /// When the first of `known` was found.
+    since: Option<Instant>,
+    known: Vec<(usize, usize, usize)>,
+}
+
+static PASSED: Mutex<Passed> = Mutex::new(Passed::new());
+
+impl Passed {
+    /// More sizes than this are not kept; the title's are few multiples of
+    /// 64 KiB, and one entry serves every larger size.
+    const MOST: usize = 16;
+
+    const fn new() -> Self {
+        Self { since: None, known: Vec::new() }
+    }
+
+    /// Where a walk for `size` bytes at a multiple of `step` may start.
+    fn start(&mut self, size: usize, step: usize, now: Instant) -> usize {
+        if self.since.is_some_and(|t| now.saturating_duration_since(t) >= PASSED_FOR) {
+            self.forget();
+        }
+        self.known
+            .iter()
+            .filter(|&&(s, a, _)| s <= size && a <= step)
+            .map(|&(_, _, past)| past)
+            .max()
+            .unwrap_or(WINDOW_START)
+    }
+
+    /// A walk for `size` bytes at a multiple of `step`, begun where
+    /// [`Passed::start`] said, had its gap taken up to `past`.
+    fn placed(&mut self, size: usize, step: usize, past: usize, now: Instant) {
+        if self.known.iter().any(|&(s, a, p)| s <= size && a <= step && p >= past) {
+            return;
+        }
+        self.known.retain(|&(s, a, p)| s < size || a < step || p > past);
+        if self.known.len() < Self::MOST {
+            self.known.push((size, step, past));
+            self.since.get_or_insert(now);
+        }
+    }
+
+    fn forget(&mut self) {
+        self.since = None;
+        self.known.clear();
+    }
+}
+
+fn passed() -> MutexGuard<'static, Passed> {
+    PASSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `XIAOHU_XMEM_SEARCH_RESUME` (alias `VICTORY_XMEM_SEARCH_RESUME`), on by
+/// default: [`Passed`]. `0`: every walk starts at the window's start.
+fn search_resume() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_XMEM_SEARCH_RESUME", "VICTORY_XMEM_SEARCH_RESUME").unwrap_or(true)
+    })
+}
+
 /// Reserves (or reserves and commits, per `kind`) `size` bytes in
 /// `[lowest, highest]` at the first aligned free gap found by [`first_fit`],
 /// passing the explicit base address to `VirtualAlloc2` so the kernel never
-/// runs `MiFindEmptyAddressRange`. Retries up to 4 times past any address
-/// raced by another thread; returns `None` to fall back to the kernel search.
+/// runs `MiFindEmptyAddressRange`. The walk passes over what the ones just
+/// before found full ([`Passed`]). Returns `None` to fall back to the kernel
+/// search.
 fn reserve_first_fit(
     lowest: usize,
     highest: usize,
@@ -566,9 +685,45 @@ fn reserve_first_fit(
 ) -> Option<*mut c_void> {
     let step = align.max(64 << 10).next_power_of_two();
     // Never pass a null address (0): null means "kernel chooses anywhere".
-    let mut from = lowest.max(step);
+    let first = lowest.max(step);
+    if lowest != WINDOW_START || !search_resume() {
+        return reserve_from(first, highest, size, align, kind, protect).ok();
+    }
+    let from = passed().start(size, step, Instant::now());
+    let mut got = reserve_from(from, highest, size, align, kind, protect);
+    if matches!(got, Err(NotReserved::NoGap)) && from != first {
+        // Memory given back in front since is all there is.
+        passed().forget();
+        got = reserve_from(first, highest, size, align, kind, protect);
+    }
+    let at = got.ok()?;
+    passed().placed(size, step, at as usize + size, Instant::now());
+    Some(at)
+}
+
+/// Why [`reserve_from`] reserved nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotReserved {
+    /// No gap from its start on is large enough.
+    NoGap,
+    /// Windows refused every gap tried: taken by another thread meanwhile, or
+    /// no commit to be had.
+    Refused,
+}
+
+/// [`reserve_first_fit`]'s walk from `from` on. Retries up to 4 times past any
+/// address raced by another thread.
+fn reserve_from(
+    mut from: usize,
+    highest: usize,
+    size: usize,
+    align: usize,
+    kind: u32,
+    protect: u32,
+) -> Result<*mut c_void, NotReserved> {
+    let step = align.max(64 << 10).next_power_of_two();
     for _ in 0..4 {
-        let at = first_fit(regions(from, highest), from, highest, size, align)?;
+        let at = first_fit(regions(from, highest), from, highest, size, align).ok_or(NotReserved::NoGap)?;
         // SAFETY: free range just observed in our process; the kernel refuses
         // it cleanly if another thread claimed it in the interim.
         let got = unsafe {
@@ -583,11 +738,11 @@ fn reserve_first_fit(
             )
         };
         if !got.is_null() {
-            return Some(got);
+            return Ok(got);
         }
         from = at.saturating_add(step);
     }
-    None
+    Err(NotReserved::Refused)
 }
 
 /// Address space below 4 GiB held back for the title's 32-bit reservations
@@ -739,9 +894,7 @@ fn virtual_alloc_with(
         // The GPU side copies only the pages the title wrote since its last
         // copy (`xiaohu_gpu`, decision 0007); placeholders cannot be
         // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
-        }
+        kind |= watch_bit(kind, flags, cpu_unwatched());
     }
     const MEM_TOP_DOWN: u32 = 0x10_0000;
     let align = requirements.Alignment;
@@ -1494,8 +1647,30 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+/// The table, locked. (Dropped in this order: the lock is let go before the
+/// thread goes back to its own priority.)
+struct PhysicalGuard {
+    table: MutexGuard<'static, Physical>,
+    _raised: ceiling::Raised,
+}
+
+impl std::ops::Deref for PhysicalGuard {
+    type Target = Physical;
+
+    fn deref(&self) -> &Physical {
+        &self.table
+    }
+}
+
+impl std::ops::DerefMut for PhysicalGuard {
+    fn deref_mut(&mut self) -> &mut Physical {
+        &mut self.table
+    }
+}
+
+fn physical() -> PhysicalGuard {
+    let raised = ceiling::raise();
+    PhysicalGuard { table: PHYSICAL.lock().unwrap_or_else(|e| e.into_inner()), _raised: raised }
 }
 
 /// Physical RAM threshold below which `XMemAllocatePhysicalPages` defaults to
@@ -2120,6 +2295,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // Once for all runs, not up and down for each.
+    let _raised = ceiling::raise();
     // Addresses that follow one another and are all mapped or all cleared
     // go to `XMemMapPhysicalPages` as one run: one view for the pages that
     // also follow one another in their section, one call to take a run
@@ -3201,15 +3378,62 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         if size != len && test_faults::should_fail_commit(at, size) {
             return Err(ERROR_INVALID_ADDRESS);
         }
-        // SAFETY: `[at, at + size)` lies inside a mapped view of a reserved section.
-        unsafe {
-            if VirtualAlloc(at as *const c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null() {
-                Err(GetLastError())
-            } else {
-                Ok(())
+        let ask = || {
+            // SAFETY: `[at, at + size)` lies inside a mapped view of a reserved section.
+            unsafe {
+                if VirtualAlloc(at as *const c_void, size, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                    Err(GetLastError())
+                } else {
+                    Ok(())
+                }
             }
+        };
+        let naps = ask_for_pages(page_commit_wait(), ask, xiaohu_gpu::wcdemand::touch_nap)?;
+        if naps != 0 {
+            tracing::warn!(
+                base = format_args!("{at:#x}"),
+                len = size,
+                waited_ms = naps * 10,
+                "physical pages: Windows refused them at its commit limit and gave them after a wait (XIAOHU_PAGE_COMMIT_WAIT)"
+            );
         }
+        Ok(())
     })
+}
+
+/// `XIAOHU_PAGE_COMMIT_WAIT` (alias `VICTORY_PAGE_COMMIT_WAIT`), on by
+/// default: pages of the title's pool that Windows refuses at its commit limit
+/// are asked for again for up to two seconds, in which it makes the page file
+/// larger or something gives memory back. The title has no way on without
+/// them: it takes a page from the pool it got at the start (`+0x2216940`) and
+/// stops at an `int3` when the mapping comes back null (`+0x2216a27`).
+///
+/// The wait holds the table of physical pages and the change under way. Who
+/// touches the changing range waits for its end (`xiaohu_gpu::watch`), and no
+/// handler of a touched page takes the table, so it is a long frame, not a
+/// deadlock. `0`: one try.
+fn page_commit_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PAGE_COMMIT_WAIT", "VICTORY_PAGE_COMMIT_WAIT").unwrap_or(true)
+    })
+}
+
+/// `ask`s once, and only if the refusal is the commit limit's and `wait` is on
+/// as the handlers of a touched page do ([`xiaohu_gpu::wcdemand::commit_touched`]).
+/// The naps it took, or the last error.
+fn ask_for_pages(
+    wait: bool,
+    mut ask: impl FnMut() -> Result<(), u32>,
+    nap: impl FnMut(),
+) -> Result<u32, u32> {
+    match ask() {
+        Ok(()) => Ok(0),
+        Err(code) if wait && xiaohu_core::commit::is_commitment_limit_code(Some(code as i32)) => {
+            xiaohu_gpu::wcdemand::commit_touched(|| ask().map_err(|code| code as i32), nap).map_err(|code| code as u32)
+        }
+        Err(code) => Err(code),
+    }
 }
 
 enum CommitRangeError {
@@ -3868,6 +4092,90 @@ mod tests {
         assert!(b as usize >= at + 8 * M2 || (b as usize) + 8 * M2 <= at, "{b:p} overlaps {a:p}");
         release(b);
         release(a);
+    }
+
+    /// The title's loading: a cut-up heap in front, then one reservation after
+    /// another. Each lies where the first fit from the window's start puts it,
+    /// and Windows is asked about the heap once, not once a reservation.
+    #[test]
+    fn a_walk_passes_over_what_the_last_ones_found_full() {
+        let now = Instant::now();
+        const PIECES: usize = 5000;
+        const HEAP: usize = PIECES * PAGE;
+        // Regions of a window whose heap is followed by `taken` bytes.
+        let window = |from: usize, taken: usize| {
+            let heap = (0..PIECES).map(|i| (WINDOW_START + i * PAGE, PAGE, false));
+            let behind = [(WINDOW_START + HEAP, taken, false), (WINDOW_START + HEAP + taken, 1 << 36, true)];
+            heap.chain(behind).filter(move |&(at, len, _)| len != 0 && at + len > from)
+        };
+        let run = |resume: bool| {
+            let mut passed = Passed::new();
+            let (mut taken, mut asked) = (0, 0);
+            let mut places = Vec::new();
+            for i in 0..200 {
+                let size = PAGE * (2 + i * 7 % 23);
+                let from = if resume { passed.start(size, PAGE, now) } else { WINDOW_START };
+                let walk = window(from, taken).inspect(|_| asked += 1);
+                let at = first_fit(walk, from, usize::MAX, size, PAGE).expect("room behind the heap");
+                passed.placed(size, PAGE, at + size, now);
+                assert_eq!(at, WINDOW_START + HEAP + taken);
+                taken += size;
+                places.push(at);
+            }
+            (places, asked)
+        };
+        let (places, asked) = run(true);
+        let (first_fit_places, asked_before) = run(false);
+        assert_eq!(places, first_fit_places);
+        assert!(asked_before > 200 * PIECES, "{asked_before}");
+        assert!(asked < 2 * PIECES + 1000, "{asked}");
+    }
+
+    #[test]
+    fn only_memory_of_the_cpu_alone_goes_unwatched_and_only_if_asked() {
+        // As the title and the arena ask: arena, CPU heap, coherent heap,
+        // write-combined heap.
+        for (flags, cpu_alone) in [(0x21, true), (0x181, true), (0x183, false), (0x283, false)] {
+            assert_eq!(watch_bit(MEM_RESERVE, flags, false), MEM_WRITE_WATCH, "{flags:#x}");
+            let bit = watch_bit(MEM_RESERVE, flags, true);
+            assert_eq!(bit == 0, cpu_alone, "{flags:#x}");
+            assert_eq!(watch_bit(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, flags, false), 0);
+            // Windows takes the bit, and leaves the watch out without it.
+            // SAFETY: a reservation of this test's, released below.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT | bit, PAGE_READWRITE) };
+            assert!(!at.is_null());
+            assert_eq!(write_watched(at as usize), !cpu_alone, "{flags:#x}");
+            // SAFETY: as above.
+            assert!(unsafe { VirtualFree(at, 0, MEM_RELEASE) } != 0);
+        }
+    }
+
+    #[test]
+    fn what_a_walk_passed_holds_for_larger_requests_and_for_seconds() {
+        const M: usize = 1 << 20;
+        let now = Instant::now();
+        let mut passed = Passed::new();
+        assert_eq!(passed.start(M, PAGE, now), WINDOW_START);
+        passed.placed(M, PAGE, WINDOW_START + 8 * M, now);
+        assert_eq!(passed.start(M, PAGE, now), WINDOW_START + 8 * M);
+        assert_eq!(passed.start(4 * M, 2 * M, now), WINDOW_START + 8 * M, "none for more either");
+        assert_eq!(passed.start(M / 2, PAGE, now), WINDOW_START, "a smaller one can fit in front");
+        // Found for 2 MiB alignment: a gap at 64 KiB can lie in front.
+        passed.placed(M, 2 * M, WINDOW_START + 16 * M, now);
+        assert_eq!(passed.start(M, PAGE, now), WINDOW_START + 8 * M);
+        assert_eq!(passed.start(M, 2 * M, now), WINDOW_START + 16 * M);
+        // A smaller size further on says all the others did.
+        passed.placed(PAGE, PAGE, WINDOW_START + 32 * M, now);
+        assert_eq!(passed.known, [(PAGE, PAGE, WINDOW_START + 32 * M)]);
+        // What was given back meanwhile is found after a while.
+        assert_eq!(passed.start(M, PAGE, now + PASSED_FOR / 2), WINDOW_START + 32 * M);
+        assert_eq!(passed.start(M, PAGE, now + PASSED_FOR), WINDOW_START);
+        assert!(passed.known.is_empty() && passed.since.is_none());
+        // Never more than a handful.
+        for i in 0..100 {
+            passed.placed(PAGE * (i + 1), PAGE, WINDOW_START + M * (i + 1), now);
+        }
+        assert_eq!(passed.known.len(), Passed::MOST);
     }
 
     #[test]
@@ -6409,6 +6717,34 @@ mod tests {
         }));
         assert!(calls.is_empty());
         assert_eq!(pool_section.1[0].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn pages_refused_at_the_commit_limit_are_asked_for_again() {
+        // Refused `times` with `code`: the answer, the asks and the naps.
+        let run = |wait: bool, times: u32, code: u32| {
+            let (mut asks, mut naps) = (0u32, 0u32);
+            let got = ask_for_pages(
+                wait,
+                || {
+                    asks += 1;
+                    if asks <= times { Err(code) } else { Ok(()) }
+                },
+                || naps += 1,
+            );
+            (got, asks, naps)
+        };
+        assert_eq!(run(true, 0, ERROR_COMMITMENT_LIMIT), (Ok(0), 1, 0));
+        let (got, asks, naps) = run(true, 20, ERROR_COMMITMENT_LIMIT);
+        assert_eq!((got, asks), (Ok(naps), 21));
+        assert!(naps > 0);
+        // Not for ever, and then with Windows' own error.
+        let (got, asks, naps) = run(true, u32::MAX, ERROR_COMMITMENT_LIMIT);
+        assert_eq!(got, Err(ERROR_COMMITMENT_LIMIT));
+        assert!(naps <= 200 && asks < 210, "{naps} {asks}");
+        // Another error, or the switch off: one try.
+        assert_eq!(run(true, 5, ERROR_INVALID_ADDRESS), (Err(ERROR_INVALID_ADDRESS), 1, 0));
+        assert_eq!(run(false, 5, ERROR_COMMITMENT_LIMIT), (Err(ERROR_COMMITMENT_LIMIT), 1, 0));
     }
 
     #[test]

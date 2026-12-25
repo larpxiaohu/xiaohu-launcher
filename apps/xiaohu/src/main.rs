@@ -27,6 +27,7 @@ mod advisor;
 mod agility;
 mod amd_try;
 mod census;
+mod console_mode;
 mod copyback;
 mod face_net;
 mod fgtools;
@@ -60,6 +61,7 @@ mod preload;
 mod process_priority;
 mod puddle_map;
 mod record_room;
+mod ring_wait;
 mod road_ahead;
 mod run;
 mod save_import;
@@ -705,6 +707,22 @@ const STREAM_BUDGET_8GB_MB: &str = "2500";
 /// Upper VRAM bound (inclusive, in MiB) for classifying a 6 GB GPU.
 const VRAM_6GB_MAX_MB: u64 = 6_500;
 
+/// The storage readers' staging size for small PCs, where nobody chose one. A
+/// size set in the environment counts as a person's and is kept whatever the
+/// memory; this one is ours, so it may shrink while memory is short.
+fn staging_default(current_env: &BTreeMap<String, String>, out: &mut Vec<(String, String)>) {
+    const SIZE: &str = "XIAOHU_DSTORAGE_STAGING_MB";
+    const YIELDS: &str = "XIAOHU_DSTORAGE_STAGING_YIELDS";
+    let set = |k: &str| current_env.get(k).is_some_and(|v| !v.is_empty());
+    if set(SIZE) || out.iter().any(|(k, _)| k == SIZE) {
+        return;
+    }
+    out.push((SIZE.to_owned(), "64".to_owned()));
+    if !set(YIELDS) && !set("VICTORY_DSTORAGE_STAGING_YIELDS") {
+        out.push((YIELDS.to_owned(), "1".to_owned()));
+    }
+}
+
 /// Computes safe low-RAM / low-VRAM env defaults without ever overriding
 /// user-set env vars or disturbing 32 GB / 10+ GB / 12+ GB PCs.
 fn compute_hardware_safe_env(
@@ -767,19 +785,24 @@ fn compute_hardware_safe_env(
         if is_unset("XIAOHU_KEPT_TRIM_BOUND", &out) {
             out.push(("XIAOHU_KEPT_TRIM_BOUND".to_owned(), "1".to_owned()));
         }
-        if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
-            out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
-        }
+        staging_default(current_env, &mut out);
     }
 
     if ram_16gb {
-        if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
-            out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
-        }
+        staging_default(current_env, &mut out);
         if is_unset("XIAOHU_PRELOAD_THREADS", &out) && is_unset("XIAOHU_PRELOAD_CPU", &out) {
             out.push(("XIAOHU_PRELOAD_THREADS".to_owned(), "6".to_owned()));
         }
-        if logical_cores > 6 && is_unset("XIAOHU_DSTORAGE_WORKERS", &out) {
+        // Six storage readers, not the four `dstorage.rs` would take by itself at 16 GB: a reader
+        // waits for the drive nearly nine tenths of a request, so four read a third less at a time
+        // (22 Dec 2026: 185 against 269 MB/s of 32 KiB reads from an NVMe drive), and these PCs load
+        // slowest as it is. What two more hold is 16 MB of buffers at most. A count the player named
+        // under any of the names `dstorage.rs` reads stays: ours would win over the older two.
+        if logical_cores > 6
+            && ["XIAOHU_DSTORAGE_WORKERS", "VICTORY_DSTORAGE_WORKERS", "DARNER_DSTORAGE_WORKERS"]
+                .iter()
+                .all(|&k| is_unset(k, &out))
+        {
             out.push(("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned()));
         }
         // Pipeline RAM hybrid (owner, 9 Dec 2026: lazy compute off after the 16 GB tester): never evicts a
@@ -797,9 +820,7 @@ fn compute_hardware_safe_env(
 
     match vram_tier {
         VramTier::Card8Gb => {
-            if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
-                out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
-            }
+            staging_default(current_env, &mut out);
             // Safe default `--stream-budget` for 6-8 GB cards unless explicitly set via
             // process env, `victory-settings.txt`, or CLI `--stream-budget`.
             // 10 GB and 12+ GB cards stay completely untouched.
@@ -835,9 +856,7 @@ fn compute_hardware_safe_env(
             }
         }
         VramTier::Card10Gb => {
-            if is_unset("XIAOHU_DSTORAGE_STAGING_MB", &out) {
-                out.push(("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned()));
-            }
+            staging_default(current_env, &mut out);
         }
         VramTier::Standard => {}
     }
@@ -999,6 +1018,7 @@ unsafe fn apply_play_cli_overrides(
         }
     }
 
+    let mut set_now = Vec::new();
     for entry in sets {
         let (k, v) = entry
             .split_once('=')
@@ -1012,11 +1032,12 @@ unsafe fn apply_play_cli_overrides(
         } else {
             set_var(key, val);
         }
+        set_now.push(key.to_owned());
     }
 
     // Re-run VICTORY_* -> XIAOHU_* aliasing for any `--set VICTORY_...=...` flags.
     // SAFETY: single-threaded startup before worker threads exist.
-    unsafe { xiaohu_core::config::apply_victory_env_aliases() };
+    unsafe { xiaohu_core::config::apply_victory_env_aliases(&set_now) };
     Ok(())
 }
 
@@ -1156,8 +1177,14 @@ unsafe fn prepare_run_log_env() -> Option<PathBuf> {
     }
     let cfg = xiaohu_core::Config::load().ok()?;
     let log_path = xiaohu_core::logging::prepare_run_log(&cfg.logs_dir).ok()?;
+    // Ours, not the player's: a restart from the menu must not write into this run's file.
+    let mark = std::env::var(xiaohu_hle::settings::START_FILLED).ok();
+    let mark = xiaohu_hle::settings::start_filled_with(mark.as_deref(), "XIAOHU_LOG_FILE");
     // SAFETY: single-threaded startup before logging or worker threads start.
-    unsafe { std::env::set_var("XIAOHU_LOG_FILE", &log_path) };
+    unsafe {
+        std::env::set_var("XIAOHU_LOG_FILE", &log_path);
+        std::env::set_var(xiaohu_hle::settings::START_FILLED, mark);
+    }
     Some(log_path)
 }
 
@@ -1466,6 +1493,9 @@ fn run_cli() -> Result<()> {
         process_priority::apply_once();
         xiaohu_core::threads::init_critical_threads();
     }
+    // (After the gate: it ends the process without dropping anything.)
+    let _console = matches!(cli.command, Command::Run { .. } | Command::Play { .. } | Command::Preload { .. })
+        .then(console_mode::without_quick_edit);
     xiaohu_tracy::thread_name("xiaohu-main");
     xiaohu_tracy::wait_for_profiler();
     xiaohu_core::i18n::initialize(cli.lang.as_deref());
@@ -1524,6 +1554,7 @@ fn run_cli() -> Result<()> {
         } => {
             if preload::run(game_dir, jobs, again, used, all, cancel_file)? == preload::PreloadOutcome::Cancelled {
                 xiaohu_core::logging::flush_on_termination();
+                console_mode::put_back();
                 std::process::exit(130);
             }
             Ok(())
@@ -2242,6 +2273,24 @@ mod tests {
     }
 
     #[test]
+    fn only_our_own_staging_size_yields_to_short_memory() {
+        let given = |env: &[(&str, &str)]| {
+            let env: BTreeMap<String, String> = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let mut out = Vec::new();
+            staging_default(&env, &mut out);
+            // The next profile finds it set.
+            staging_default(&env, &mut out);
+            out.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>()
+        };
+        let ours = ["XIAOHU_DSTORAGE_STAGING_MB=64", "XIAOHU_DSTORAGE_STAGING_YIELDS=1"];
+        assert_eq!(given(&[]), ours);
+        assert_eq!(given(&[("XIAOHU_DSTORAGE_STAGING_MB", "")]), ours);
+        assert!(given(&[("XIAOHU_DSTORAGE_STAGING_MB", "128")]).is_empty(), "a person's size is kept");
+        assert_eq!(given(&[("XIAOHU_DSTORAGE_STAGING_YIELDS", "0")]), ours[..1]);
+        assert_eq!(given(&[("VICTORY_DSTORAGE_STAGING_YIELDS", "0")]), ours[..1]);
+    }
+
+    #[test]
     fn hardware_safe_env_leaves_32gb_12gb_untouched_and_protects_16gb_8gb() {
         let empty_env = BTreeMap::new();
         let empty_explicit = BTreeSet::new();
@@ -2284,8 +2333,15 @@ mod tests {
             &empty_explicit,
         );
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_STAGING_MB".to_owned(), "64".to_owned())));
+        assert!(ram16.contains(&("XIAOHU_DSTORAGE_STAGING_YIELDS".to_owned(), "1".to_owned())));
         assert!(ram16.contains(&("XIAOHU_PRELOAD_THREADS".to_owned(), "6".to_owned())));
         assert!(ram16.contains(&("XIAOHU_DSTORAGE_WORKERS".to_owned(), "6".to_owned())));
+        for name in ["XIAOHU_DSTORAGE_WORKERS", "VICTORY_DSTORAGE_WORKERS", "DARNER_DSTORAGE_WORKERS"] {
+            let named = BTreeMap::from([(name.to_owned(), "4".to_owned())]);
+            let env =
+                compute_hardware_safe_env(true, VramTier::Standard, Some(16_384), 16, &named, &empty_explicit);
+            assert!(!env.iter().any(|(k, _)| k == "XIAOHU_DSTORAGE_WORKERS"), "the player's {name} stays");
+        }
         assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_PIPELINE_LRU_CAP"));
         assert!(ram16.contains(&("XIAOHU_PIPELINE_DEDUP".to_owned(), "1".to_owned())));
         assert!(!ram16.iter().any(|(k, _)| k == "XIAOHU_LAZY_COMPUTE_PIPELINES"));

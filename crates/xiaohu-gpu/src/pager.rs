@@ -122,7 +122,7 @@
 //! stays fixed and no per-frame work runs.
 //!
 //! **The rescue (`XIAOHU_STREAM_RESCUE`; by itself only on cards of less than
-//! 7000 MB).** A loan is bounded by the card's room under its target. A 6 GB
+//! 8704 MB, those whose budget the start lowers).** A loan is bounded by the card's room under its target. A 6 GB
 //! card has none in the world: what the title needs there is more than the
 //! card's budget with every setting at its lowest. So the loan gives nothing
 //! on the very cards the title's break was reported from. The rescue asks for
@@ -131,7 +131,10 @@
 //! ([`rescue_at_stop`], from the breakpoint itself,
 //! `xiaohu_loader::stream_stop`), and where the title has held the game for
 //! its streaming for [`RESCUE_WAIT_US`] with hand-outs refused all along
-//! ([`rescue_tick`]), which shows as a black picture that does not end. What
+//! ([`rescue_tick`]), which shows as a black picture that does not end. The
+//! second case by itself only under 7000 MB: a wait may also end without it,
+//! and the memory it takes was never measured on a card of 8 GB. At the break
+//! there is nothing to lose. What
 //! the card cannot hold Windows puts in the PC's memory: slower, where the
 //! game had ended or stood still. Once the title has let the game go for
 //! [`RESCUE_WAIT_US`] the budget comes back with the pool's use ([`repaid`]).
@@ -527,6 +530,30 @@ fn warm_pool_default_for_ram(total_bytes: Option<u64>) -> bool {
     total_bytes.is_some_and(|t| t >= WARM_POOL_AUTO_MIN_RAM)
 }
 
+/// Whether the pool runs small ([`small_warm_cap`]): a PC with less RAM than
+/// [`WARM_POOL_AUTO_MIN_RAM`] and `XIAOHU_PAGER_WARM_SMALL` on, the pool itself
+/// not set.
+static WARM_SMALL: AtomicBool = AtomicBool::new(false);
+
+/// Whether an unset pool is on, and whether it is the small one.
+fn warm_pool_unset(total_bytes: Option<u64>, small_asked: bool) -> (bool, bool) {
+    if warm_pool_default_for_ram(total_bytes) {
+        return (true, false);
+    }
+    let small = small_asked && total_bytes.is_some();
+    (small, small)
+}
+
+/// The most the small pool keeps, by the physical memory that is free: what it
+/// keeps is memory other programs of a small PC could have.
+fn small_warm_cap(free_bytes: Option<u64>) -> u64 {
+    match free_bytes {
+        Some(free) if free >= 2 << 30 => WARM_CAP_LOW,
+        Some(free) if free >= 1 << 30 => WARM_CAP_TIGHT,
+        _ => 0,
+    }
+}
+
 /// Whether the bounded warm LIFO committed block pool is enabled
 /// (`XIAOHU_PAGER_WARM_POOL` / `VICTORY_PAGER_WARM_POOL`, read once at startup;
 /// unset: on with 24 GB of RAM or more since 3.3.4).
@@ -546,9 +573,15 @@ fn init_pager_warm_pool() -> bool {
         let parsed = parse_pager_warm_pool(raw.as_deref()).map(|asked| {
             asked.unwrap_or_else(|| {
                 let total = crate::host::physical_memory().map(|m| m.total_bytes);
-                let on = warm_pool_default_for_ram(total);
+                let asked = xiaohu_core::switch::on_either("XIAOHU_PAGER_WARM_SMALL", "VICTORY_PAGER_WARM_SMALL");
+                let (on, small) = warm_pool_unset(total, asked);
+                if small {
+                    WARM_SMALL.store(true, Relaxed);
+                    LAST_WARM_CAP.store(WARM_CAP_TIGHT, Relaxed);
+                }
                 tracing::info!(
                     on,
+                    small,
                     total_ram_mb = total.map(|t| t >> 20),
                     min_ram_mb = WARM_POOL_AUTO_MIN_RAM >> 20,
                     "streamed memory: warm block pool not set; on by default with 24 GB of RAM or more (XIAOHU_PAGER_WARM_POOL=0 turns it off)"
@@ -558,8 +591,10 @@ fn init_pager_warm_pool() -> bool {
         });
         match parsed {
             Ok(true) => {
+                let most = if WARM_SMALL.load(Relaxed) { WARM_CAP_LOW } else { WARM_CAP_NORMAL };
                 tracing::info!(
-                    "streamed memory: bounded warm LIFO block pool on (up to 512 MiB; XIAOHU_PAGER_WARM_POOL / VICTORY_PAGER_WARM_POOL)"
+                    most_mb = most >> 20,
+                    "streamed memory: bounded warm LIFO block pool on (XIAOHU_PAGER_WARM_POOL / VICTORY_PAGER_WARM_POOL)"
                 );
                 true
             }
@@ -765,6 +800,79 @@ fn retry_at_commit_limit<T, E>(
     result
 }
 
+/// Naps of 10 ms ([`crate::wcdemand::touch_nap`]) before a write of the
+/// kernel's or of ours into decommitted pages, while Windows refuses their
+/// commit at its limit. Few: such a write can fail, and is not a fault yet.
+const PLACED_NAPS_AHEAD: u32 = 10;
+
+/// Read when the fault handler is installed ([`placed_fault_wait`]); the
+/// handler itself only looks.
+static PLACED_FAULT_WAIT: OnceLock<bool> = OnceLock::new();
+/// Placed pages the handler got only after naps, and their most naps.
+static PLACED_WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// How many of them the log was told of.
+static PLACED_WAITED_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// `XIAOHU_PLACED_FAULT_WAIT` (alias `VICTORY_PLACED_FAULT_WAIT`), on by
+/// default: a placed page touched at the commit limit is asked for again for
+/// up to two seconds, in which Windows grows the page file or something gives
+/// memory back, as in the other handlers of a touched page
+/// ([`crate::wcdemand::commit_touched`]). `0`: a few yields only, and then the
+/// crash.
+fn placed_fault_wait() -> bool {
+    *PLACED_FAULT_WAIT.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PLACED_FAULT_WAIT", "VICTORY_PLACED_FAULT_WAIT").unwrap_or(true)
+    })
+}
+
+/// One touched placed page: `ask`s for it until it is there or the refusal
+/// stands, with naps (`nap`) in between if `wait`. The naps it took, or the
+/// last error. `ask` claims the page and lets go of it again at a refusal, so
+/// a free on another thread, which can be what gives the memory back, never
+/// waits for a nap.
+fn ask_for_placed(
+    wait: bool,
+    mut ask: impl FnMut() -> Result<(), i32>,
+    nap: impl FnMut(),
+) -> Result<u32, i32> {
+    if wait {
+        crate::wcdemand::commit_touched(ask, nap)
+    } else {
+        retry_at_commit_limit(&mut ask, |&code| Some(code), std::thread::yield_now).map(|()| 0)
+    }
+}
+
+/// Counts in `waited` ([`PLACED_WAITED`]) a page that was there after `naps`.
+/// One that another thread freed meanwhile was not given ([`FaultAction::NotOurs`]):
+/// the fault goes on to the crash report, and the log must not say otherwise.
+/// Safe in the vectored handler.
+fn note_placed_wait(waited: &[AtomicU64; 2], naps: u32, action: FaultAction) {
+    if naps != 0 && action == FaultAction::Handled {
+        waited[0].fetch_add(1, Relaxed);
+        waited[1].fetch_max(u64::from(naps), Relaxed);
+    }
+}
+
+/// `first`, or `attempt` after a `nap` each, `naps` at most, while the last
+/// result is the commit limit's refusal; the last result.
+fn nap_at_commit_limit<T>(
+    first: std::io::Result<T>,
+    naps: u32,
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+    mut nap: impl FnMut(),
+) -> std::io::Result<T> {
+    let mut result = first;
+    for _ in 0..naps {
+        match &result {
+            Err(error) if xiaohu_core::commit::is_commitment_limit(error) => {}
+            _ => break,
+        }
+        nap();
+        result = attempt();
+    }
+    result
+}
+
 struct FreeClaim {
     first_page: usize,
     last_page: usize,
@@ -838,11 +946,12 @@ impl<W: PageStateWord> PlacedDecommitMap<W> {
             decommitted_now.fetch_add(run_u64, Ordering::Release);
             let ok = free_fn(run_addr, run_len);
             if ok {
+                // Release: pairs with Acquire load in placed_page_fault fast-path. Before the page counts as given
+                // back: a peer may commit it again at once, and `now` is 0 then.
+                decommitted_ever.fetch_add(run_u64, Ordering::Release);
                 self.finish_decommit_run(rs, re, false);
                 // Release: pairs with Acquire loads in decommit_range_with before VirtualFree.
                 committed_counter.fetch_sub(run_u64, Relaxed);
-                // Release: pairs with Acquire load in placed_page_fault fast-path.
-                decommitted_ever.fetch_add(run_u64, Ordering::Release);
                 decommitted += run_u64;
             } else {
                 // Release: pair with Acquire loads before rolling back page ownership.
@@ -1239,8 +1348,8 @@ fn begin_free_placed_range(start: usize, end: usize) -> Option<(Arc<PlacedDecomm
 
 /// Ensures any placed-decommitted pages overlapping `[at, at + len)` are
 /// recommitted before a kernel-mode or runtime write bypasses the VEH.
-/// Refused at the commit limit it tries again ([`retry_at_commit_limit`]);
-/// still refused, it is counted, recorded for the crash report and said once,
+/// Refused at the commit limit it tries again ([`retry_at_commit_limit`], then
+/// [`PLACED_NAPS_AHEAD`]); still refused, it is counted, recorded for the crash report and said once,
 /// and the write meets the uncommitted page (a kernel write fails, a write
 /// of ours faults into the handler, which tries again).
 pub(crate) fn recommit_placed_range_for_write(at: usize, len: usize) {
@@ -1252,6 +1361,8 @@ pub(crate) fn recommit_placed_range_for_write(at: usize, len: usize) {
     // Each try resumes where the last stopped: runs it committed stay so.
     let result =
         retry_at_commit_limit(|| recommit_placed_range(at, end), std::io::Error::raw_os_error, std::thread::yield_now);
+    let naps = if placed_fault_wait() { PLACED_NAPS_AHEAD } else { 0 };
+    let result = nap_at_commit_limit(result, naps, || recommit_placed_range(at, end), crate::wcdemand::touch_nap);
     if let Err(error) = result {
         placed_commit_refused(CommitRefused { at, os_error: error.raw_os_error().unwrap_or(0) }, len);
         say_placed_refusal();
@@ -1343,33 +1454,43 @@ fn install_placed_fault_handler() -> bool {
                         || prot == PAGE_EXECUTE_READ
                 }
             };
-            // Refused at the commit limit: again after a yield, a few times,
-            // with no lock held and nothing allocated; still refused, counted
-            // and recorded for the crash report this fault, passed on, ends in.
             let commit = |page_addr: usize| {
-                retry_at_commit_limit(
-                    || {
-                        if VirtualAlloc(page_addr as *const _, SMALL_PAGE, MEM_COMMIT, PAGE_READWRITE).is_null() {
-                            // A Win32 error code; `as` keeps its bits for the commit record.
-                            Err(GetLastError() as i32)
-                        } else {
-                            Ok(())
-                        }
-                    },
-                    |&code| Some(code),
-                    std::thread::yield_now,
-                )
+                if VirtualAlloc(page_addr as *const _, SMALL_PAGE, MEM_COMMIT, PAGE_READWRITE).is_null() {
+                    // A Win32 error code; `as` keeps its bits for the commit record.
+                    Err(GetLastError() as i32)
+                } else {
+                    Ok(())
+                }
             };
-            match map.fault_recommit_page_with(page_idx, commit, is_resident, os_pause, || {
-                // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
-                PLACED_DECOMMITTED_NOW.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
-                PLACED_DECOMMIT_FAULTS.fetch_add(1, Relaxed);
-                COMMITTED.fetch_add(SMALL_PAGE as u64, Relaxed);
-            }) {
-                Ok(FaultAction::Handled) => EXCEPTION_CONTINUE_EXECUTION,
-                Ok(FaultAction::NotOurs) => EXCEPTION_CONTINUE_SEARCH,
-                Err(refused) => {
-                    placed_commit_refused(refused, SMALL_PAGE);
+            // Refused at the commit limit: again, for a while
+            // ([`ask_for_placed`]), with no lock and no page held and nothing
+            // allocated; still refused, counted and recorded for the crash
+            // report this fault, passed on, ends in. Each try looks at the
+            // page anew: another thread can have had it committed, or freed.
+            let mut action = FaultAction::NotOurs;
+            let ask = || -> Result<(), i32> {
+                action = map
+                    .fault_recommit_page_with(page_idx, &commit, &is_resident, os_pause, || {
+                        // Release: pairs with Acquire loads of PLACED_DECOMMITTED_NOW.
+                        PLACED_DECOMMITTED_NOW.fetch_sub(SMALL_PAGE as u64, Ordering::Release);
+                        PLACED_DECOMMIT_FAULTS.fetch_add(1, Relaxed);
+                        COMMITTED.fetch_add(SMALL_PAGE as u64, Relaxed);
+                    })
+                    .map_err(|refused| refused.os_error)?;
+                Ok(())
+            };
+            let wait = PLACED_FAULT_WAIT.get().copied().unwrap_or(true);
+            match ask_for_placed(wait, ask, crate::wcdemand::touch_nap) {
+                Ok(naps) => {
+                    note_placed_wait(&PLACED_WAITED, naps, action);
+                    match action {
+                        FaultAction::Handled => EXCEPTION_CONTINUE_EXECUTION,
+                        FaultAction::NotOurs => EXCEPTION_CONTINUE_SEARCH,
+                    }
+                }
+                Err(os_error) => {
+                    let page = map.base + page_idx * SMALL_PAGE;
+                    placed_commit_refused(CommitRefused { at: page, os_error }, SMALL_PAGE);
                     EXCEPTION_CONTINUE_SEARCH
                 }
             }
@@ -1377,6 +1498,8 @@ fn install_placed_fault_handler() -> bool {
     }
 
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Read here: the handler must not ask the environment.
+    placed_fault_wait();
     // SAFETY: The callback has process lifetime and the Windows VEH ABI.
     *INSTALLED.get_or_init(|| unsafe {
         !AddVectoredExceptionHandler(1, Some(placed_page_fault)).is_null()
@@ -1532,7 +1655,10 @@ fn cached_warm_cap() -> u64 {
             return c.cap;
         }
         drop(guard);
-        let cap = warm_cap_for_headroom(read_commit_headroom());
+        let mut cap = warm_cap_for_headroom(read_commit_headroom());
+        if WARM_SMALL.load(Relaxed) {
+            cap = cap.min(small_warm_cap(crate::host::available_physical_ram()));
+        }
         LAST_WARM_CAP.store(cap, Relaxed);
         if let Ok(mut guard) = WARM_CAP_CACHE.try_lock() {
             *guard = Some(WarmCapCache { checked: now, cap });
@@ -2715,14 +2841,22 @@ fn lower_budget() {
                 == xiaohu_core::config::EnvSource::Profile);
     let elastic = auto_budget && elastic_asked();
     set_elastic(if elastic { elastic_most(asked, own, ARENA[1].load(Relaxed) as u64) } else { 0 });
-    let host = crate::host::host_if_initialized();
-    let dedicated_mb = host.and_then(|h| h.dedicated_vram_mb());
-    let rescue = rescue_for(
-        xiaohu_core::switch::asked_either(RESCUE_SWITCH, RESCUE_SWITCH_ALIAS),
-        dedicated_mb,
-        host.and_then(|h| h.uma_classification()),
+    let (dedicated_mb, uma) = rescue_card(
+        crate::host::host_if_initialized().map(|h| (h.dedicated_vram_mb(), h.uma_classification())),
+        || {
+            crate::dxgi::selected_adapter()
+                .map(|card| (card.dedicated_vram_mb, crate::dxgi::is_integrated_gpu(&card.name)))
+        },
     );
+    let rescue =
+        rescue_for(xiaohu_core::switch::asked_either(RESCUE_SWITCH, RESCUE_SWITCH_ALIAS), dedicated_mb, uma);
     RESCUE.store(rescue, Relaxed);
+    let rescue_waits = rescue
+        && rescue_waits_for(
+            xiaohu_core::switch::asked_either(RESCUE_SWITCH, RESCUE_SWITCH_ALIAS),
+            dedicated_mb,
+        );
+    RESCUE_WAITS.store(rescue_waits, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
@@ -2735,8 +2869,9 @@ fn lower_budget() {
     if rescue {
         tracing::info!(
             card_mb = dedicated_mb.unwrap_or(0),
-            "streamed memory: where the title would stop or stand still over its full pool, the budget is raised by {} MB \
+            "streamed memory: where the title would {} over its full pool, the budget is raised by {} MB \
              at a time, to at most {} MB ({RESCUE_SWITCH}=0 turns this off)",
+            if rescue_waits { "stop or stand still" } else { "stop" },
             RESCUE_STEP >> 20,
             own >> 20
         );
@@ -3318,14 +3453,18 @@ fn elastic_step(total: u64, room: u64, over: bool) {
 /// comment) on or off; unset, on for a card of [`RESCUE_CARDS_MB`] only.
 const RESCUE_SWITCH: &str = "XIAOHU_STREAM_RESCUE";
 const RESCUE_SWITCH_ALIAS: &str = "VICTORY_STREAM_RESCUE";
-/// The cards the rescue is on for by itself, by their own memory in MiB: the
-/// launcher's 6 GB class (`$card6BelowMB`) and the 4 GB cards under it. A
-/// processor's graphics are left out whatever part of the PC's memory is set
-/// aside for them ([`rescue_for`]): that part is not their budget.
-const RESCUE_CARDS_MB: std::ops::Range<u64> = 1024..7000;
+/// The cards the rescue is on for by itself, by their own memory in MiB: those
+/// the start lowers the streaming budget for (`VRAM_8GB_BELOW_MB` of the
+/// program's advisor), the 8 GB ones among them. A processor's graphics are left
+/// out whatever part of the PC's memory is set aside for them ([`rescue_for`]):
+/// that part is not their budget.
+const RESCUE_CARDS_MB: std::ops::Range<u64> = 1024..8704;
+/// Below this (the launcher's 6 GB class, `$card6BelowMB`, and the 4 GB cards
+/// under it) the rescue by itself also ends a wait that does not end.
+const RESCUE_WAITS_BELOW_MB: u64 = 7000;
 /// What a rescue raises the budget by. The title's own budget on Series S is
 /// 1477 MB past the small cards' 2500 MB: twelve rescues, then there is nothing
-/// left to give and its break is its own.
+/// left to give and its break is its own. On Series X it is 3736 MB: thirty.
 const RESCUE_STEP: u64 = 128 << 20;
 /// How long the title must have held the game with hand-outs refused before
 /// the budget rises without its break, and how long it must have let the game
@@ -3337,6 +3476,8 @@ const RESCUE_GAP_US: u64 = 250_000;
 
 /// Whether the rescue is on in this run ([`lower_budget`]).
 static RESCUE: AtomicBool = AtomicBool::new(false);
+/// Whether it also ends waits ([`rescue_waits_for`]), not only the title's break.
+static RESCUE_WAITS: AtomicBool = AtomicBool::new(false);
 /// The budget the last rescue raised the pool's to, less what came back since
 /// ([`rescue_repay`]); 0 once it is back at the one it rests at. Written under
 /// the title's lock.
@@ -3347,10 +3488,30 @@ const AT_STOP: usize = 0;
 const IN_WAIT: usize = 1;
 static RESCUE_WATCH: Mutex<RescueWatch> = Mutex::new(RescueWatch::NEW);
 
+/// The card's own memory in MiB and whether it is a processor's graphics, for
+/// [`rescue_for`]: the `host` device's, or while there is none yet (the
+/// upscaler off and no pipelines prepared ahead: the title sets its pool up
+/// before anything made the device) those of the adapter it will be made on,
+/// told apart by its name, `None` where that says nothing.
+fn rescue_card(
+    host: Option<(Option<u64>, Option<bool>)>,
+    adapter: impl FnOnce() -> Option<(u64, bool)>,
+) -> (Option<u64>, Option<bool>) {
+    host.unwrap_or_else(|| {
+        adapter().map_or((None, None), |(mb, integrated)| (Some(mb).filter(|&mb| mb > 0), integrated.then_some(true)))
+    })
+}
+
 /// Whether the rescue is on: as `asked`, or by the card's own memory. Never by
 /// itself for a processor's graphics (`uma`).
 fn rescue_for(asked: Option<bool>, dedicated_mb: Option<u64>, uma: Option<bool>) -> bool {
     asked.unwrap_or_else(|| uma != Some(true) && dedicated_mb.is_some_and(|mb| RESCUE_CARDS_MB.contains(&mb)))
+}
+
+/// Whether a rescue that is on also raises the budget in a wait that does not
+/// end: as `asked`, or by the card's own memory.
+fn rescue_waits_for(asked: Option<bool>, dedicated_mb: Option<u64>) -> bool {
+    asked.unwrap_or_else(|| dedicated_mb.is_some_and(|mb| mb < RESCUE_WAITS_BELOW_MB))
 }
 
 /// The budget a rescue raises the pool's to: a step past the budget, or past
@@ -3464,9 +3625,11 @@ fn rescue_step(now: u64, total: u64) {
     let stopped = stops != watch.said[AT_STOP];
     match watch.step(now, total, held_for_streaming(), stopped) {
         RescueStep::Raise => {
-            rescue(IN_WAIT);
+            if RESCUE_WAITS.load(Relaxed) {
+                rescue(IN_WAIT);
+            }
         }
-        RescueStep::Repay if RESCUED_TO.load(Relaxed) != 0 => rescue_repay(),
+        RescueStep::Repay if RESCUED_TO.load(Relaxed) != 0 => rescue_repay(stops),
         _ => {}
     }
     let made = [stops, RESCUES[IN_WAIT].load(Relaxed)];
@@ -3484,17 +3647,27 @@ fn rescue_step(now: u64, total: u64) {
     }
 }
 
-/// The budget comes back from a rescue with the pool's use ([`repaid`]).
-/// Takes the title's lock only where the budget moves.
-fn rescue_repay() {
+/// The budget comes back from a rescue with the pool's use ([`repaid`]), as
+/// decided when the title had stopped `stops` times. Takes the title's lock
+/// only where the budget moves.
+fn rescue_repay(stops: u64) {
     let rest = rest_budget();
     let (used, budget) = title_use();
     if budget > rest && repaid(budget, rest, used) == budget {
         return;
     }
+    #[cfg(test)]
+    tests::at_repay();
     let t = Locked::take();
-    // The use may have moved before the lock was had, and the title may have
-    // stopped again: the mark goes with the budget, under the same lock.
+    // The title stopped again on its own thread since the frame looked: what
+    // that rescue gave is not taken back before the title had its use of it.
+    // Counted under this lock ([`rescue`]); the next frame sees the stop and
+    // begins the two seconds anew.
+    if RESCUES[AT_STOP].load(Relaxed) != stops {
+        return;
+    }
+    // The use may have moved before the lock was had: the mark goes with the
+    // budget, under the same lock.
     let now = t.budget();
     let to = repaid(now, rest, t.used());
     if to < now {
@@ -6318,6 +6491,15 @@ pub(crate) fn line(frames: f64) {
         } else {
             tracing::debug!("{msg}");
         }
+        let waited = PLACED_WAITED[0].load(Relaxed);
+        if waited > PLACED_WAITED_SAID.fetch_max(waited, Relaxed) {
+            tracing::warn!(
+                pages = waited,
+                longest_ms = PLACED_WAITED[1].load(Relaxed) * 10,
+                "streamed memory: Windows refused pages of loaded textures at its commit limit and gave them after a \
+                 wait (XIAOHU_PLACED_FAULT_WAIT)"
+            );
+        }
         // A refusal in the fault handler, which cannot log, that the
         // process outlived (the access was caught by the title).
         say_placed_refusal();
@@ -6496,6 +6678,9 @@ mod tests {
         let now = TEST_CATEGORIES.each_ref().map(|c| c.swap(0, Relaxed));
         ASKED.store(0, Relaxed);
         BUDGET_FROM.store(BUDGET_TITLES, Relaxed);
+        // On by this PC's own card, or not: not for the tests after.
+        RESCUE.store(false, Relaxed);
+        RESCUE_WAITS.store(false, Relaxed);
         assert_eq!(TEST_BUDGET.load(Relaxed), 2000 * MB);
         assert_eq!((OWN.load(Relaxed), LOWERED.load(Relaxed)), (3977 * MB, 2000 * MB));
         assert_eq!(ELASTIC_MOST.load(Relaxed), 0, "a budget asked for is a cap");
@@ -8030,6 +8215,20 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// What a test does between a frame's decision to take a rescue back
+        /// and the title's lock ([`rescue_repay`]), once.
+        static AT_REPAY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Before a repay takes the title's lock: what a test set for it
+    /// ([`AT_REPAY`]).
+    pub(super) fn at_repay() {
+        if let Some(f) = AT_REPAY.with(|a| a.borrow_mut().take()) {
+            f();
+        }
+    }
+
     /// `f` runs as the next loan starts, and only then.
     fn at_next_lend(f: impl FnOnce() + 'static) {
         AT_LEND.with(|a| *a.borrow_mut() = Some(Box::new(f)));
@@ -8289,6 +8488,7 @@ mod tests {
             LOWERED.store(2500 * MIB, Relaxed);
             RESCUED_TO.store(0, Relaxed);
             RESCUE.store(true, Relaxed);
+            RESCUE_WAITS.store(true, Relaxed);
             // The rescues of the tests before are said already.
             let said = [AT_STOP, IN_WAIT].map(|i| RESCUES[i].load(Relaxed));
             *RESCUE_WATCH.lock().unwrap_or_else(|e| e.into_inner()) = RescueWatch { said, ..RescueWatch::NEW };
@@ -8303,6 +8503,7 @@ mod tests {
     impl Drop for Rescuing {
         fn drop(&mut self) {
             RESCUE.store(false, Relaxed);
+            RESCUE_WAITS.store(false, Relaxed);
             RESCUED_TO.store(0, Relaxed);
             LOWERED.store(0, Relaxed);
             OWN.store(0, Relaxed);
@@ -8312,22 +8513,72 @@ mod tests {
     }
 
     #[test]
-    fn the_rescue_is_on_by_itself_for_cards_under_7000_mb_only() {
-        for mb in [3_072, 4_096, 6_144, 6_999] {
+    fn the_rescue_is_on_by_itself_for_the_cards_with_a_lowered_budget_only() {
+        for mb in [3_072, 4_096, 6_144, 6_999, 7_000, 7_899, 8_151, 8_192, 8_703] {
             assert!(rescue_for(None, Some(mb), Some(false)), "{mb}");
         }
-        for mb in [128, 1_023, 7_000, 7_899, 8_151, 8_192, 10_240, 12_010, 24_576] {
+        for mb in [128, 1_023, 8_704, 10_240, 12_010, 24_576] {
             assert!(!rescue_for(None, Some(mb), Some(false)), "{mb}");
         }
         assert!(!rescue_for(None, None, Some(false)), "an unknown card stays as it was");
-        // A processor's graphics with 2 to 6 GB set aside for them; not known: by the memory.
-        for mb in [2_048, 4_096, 6_144] {
+        // A processor's graphics with 2 to 8 GB set aside for them; not known: by the memory.
+        for mb in [2_048, 4_096, 6_144, 8_192] {
             assert!(!rescue_for(None, Some(mb), Some(true)), "{mb}");
             assert!(rescue_for(None, Some(mb), None), "{mb}");
         }
         assert!(rescue_for(Some(true), Some(2_048), Some(true)));
-        assert!(rescue_for(Some(true), Some(8_192), Some(false)));
+        assert!(rescue_for(Some(true), Some(12_010), Some(false)));
         assert!(!rescue_for(Some(false), Some(6_144), Some(false)));
+        assert!(!rescue_for(Some(false), Some(8_192), Some(false)));
+        // Waits: by itself under 7000 MB only, by the switch on any card.
+        assert!(rescue_waits_for(None, Some(6_999)));
+        for mb in [7_000, 7_899, 8_192] {
+            assert!(!rescue_waits_for(None, Some(mb)), "{mb}");
+        }
+        assert!(!rescue_waits_for(None, None));
+        assert!(rescue_waits_for(Some(true), Some(8_192)));
+    }
+
+    #[test]
+    fn the_rescue_knows_the_card_before_there_is_a_device() {
+        let by_itself = |(mb, uma)| rescue_for(None, mb, uma);
+        let known = |mb, uma| Some((Some(mb), Some(uma)));
+        // The device's own figures where there is one.
+        let card = rescue_card(known(8_192, false), || panic!("the device is asked"));
+        assert_eq!(card, (Some(8_192), Some(false)));
+        // None yet: the adapter it will be made on.
+        assert_eq!(rescue_card(None, || Some((8_151, false))), (Some(8_151), None));
+        assert!(by_itself(rescue_card(None, || Some((6_144, false)))));
+        assert!(by_itself(rescue_card(None, || Some((8_151, false)))));
+        assert!(!by_itself(rescue_card(None, || Some((12_010, false)))));
+        assert!(!by_itself(rescue_card(None, || Some((4_096, true)))), "a processor's graphics");
+        assert!(!by_itself(rescue_card(None, || Some((0, false)))));
+        assert!(!by_itself(rescue_card(None, || None)), "an unknown card stays as it was");
+    }
+
+    #[test]
+    fn an_8_gb_card_is_rescued_at_the_stop_but_not_in_a_wait() {
+        let r = Rescuing::with(2500);
+        RESCUE_WAITS.store(false, Relaxed);
+        T_PAUSE.store(STREAMING_PAUSE, Relaxed);
+        let (mut now, mut total) = (10_000_000, 0);
+        for _ in 0..300 {
+            now += 33_000;
+            total += 5;
+            rescue_step(now, total);
+        }
+        assert_eq!(r.budget(), 2500, "ten seconds of waiting: as without the rescue");
+        assert!(rescue_at_stop());
+        assert_eq!(r.budget(), 2628);
+        // It comes back as after any rescue: after two seconds of play.
+        T_PAUSE.store(0, Relaxed);
+        TEST_USED.store(2300 * MIB, Relaxed);
+        rescue_step(now + 33_000, total);
+        assert_eq!(r.budget(), 2628);
+        rescue_step(now + 66_000, total);
+        rescue_step(now + 66_000 + RESCUE_WAIT_US, total);
+        assert_eq!(r.budget(), 2500);
+        assert_eq!(RESCUED_TO.load(Relaxed), 0);
     }
 
     #[test]
@@ -8427,6 +8678,36 @@ mod tests {
         assert_eq!(RESCUED_TO.load(Relaxed), 0);
     }
 
+    /// The title stops again on its own thread just as the frame's thread has
+    /// decided to take the rescue before back.
+    #[test]
+    fn a_stop_while_the_budget_is_about_to_come_back_keeps_its_room() {
+        let r = Rescuing::with(2500);
+        RESCUE_WAITS.store(false, Relaxed);
+        assert!(rescue_at_stop());
+        assert_eq!(r.budget(), 2628);
+        let now = 10_000_000;
+        rescue_step(now, 0);
+        TEST_USED.store(2300 * MIB, Relaxed);
+        AT_REPAY.with(|a| {
+            *a.borrow_mut() = Some(Box::new(|| {
+                assert!(std::thread::spawn(rescue_at_stop).join().unwrap(), "the title is given room");
+            }));
+        });
+        rescue_step(now + RESCUE_WAIT_US, 0);
+        assert!(AT_REPAY.with(|a| a.borrow().is_none()), "the stop came in between");
+        assert_eq!(r.budget(), 2756, "neither rescue is taken back");
+        assert_eq!(RESCUED_TO.load(Relaxed), 2756 * MIB);
+        // Two seconds from the frame that sees the stop, not from the stop before.
+        let seen = now + RESCUE_WAIT_US + 33_000;
+        rescue_step(seen, 0);
+        rescue_step(seen + RESCUE_WAIT_US - 1, 0);
+        assert_eq!(r.budget(), 2756);
+        rescue_step(seen + RESCUE_WAIT_US, 0);
+        assert_eq!(r.budget(), 2500);
+        assert_eq!(RESCUED_TO.load(Relaxed), 0);
+    }
+
     #[test]
     fn the_loans_settle_leaves_a_rescue_alone_outside_the_pause_too() {
         let r = Rescuing::with(2500);
@@ -8437,7 +8718,7 @@ mod tests {
         drop(t);
         assert_eq!(r.budget(), 2628);
         // It comes back by the rescue's own step.
-        rescue_repay();
+        rescue_repay(RESCUES[AT_STOP].load(Relaxed));
         assert_eq!(r.budget(), 2500);
         FORCE_STREAM_BUDGET_LOAN.set(Some(false));
     }
@@ -9802,6 +10083,23 @@ mod tests {
     }
 
     #[test]
+    fn the_small_warm_pool_is_for_small_pcs_that_ask_for_it() {
+        let gib = |n: u64| Some(n << 30);
+        assert_eq!(warm_pool_unset(gib(16), false), (false, false), "as before");
+        assert_eq!(warm_pool_unset(gib(16), true), (true, true));
+        assert_eq!(warm_pool_unset(gib(32), true), (true, false), "the pool of its own there");
+        assert_eq!(warm_pool_unset(gib(32), false), (true, false));
+        assert_eq!(warm_pool_unset(None, true), (false, false), "size not known");
+
+        assert_eq!(small_warm_cap(gib(8)), 128 << 20);
+        assert_eq!(small_warm_cap(gib(2)), 128 << 20);
+        assert_eq!(small_warm_cap(Some((2 << 30) - 1)), 64 << 20);
+        assert_eq!(small_warm_cap(gib(1)), 64 << 20);
+        assert_eq!(small_warm_cap(Some((1 << 30) - 1)), 0);
+        assert_eq!(small_warm_cap(None), 0);
+    }
+
+    #[test]
     fn parse_pager_warm_pool_unset_is_none_and_accepts_bool_words() {
         assert_eq!(parse_pager_warm_pool(None), Ok(None));
         assert_eq!(parse_pager_warm_pool(Some("")), Ok(None));
@@ -11114,6 +11412,100 @@ mod tests {
         );
         assert!(res.is_err());
         assert_eq!((tries, waits), (1, 0), "an error with no Win32 code is not tried again");
+    }
+
+    /// A page touched at the commit limit for longer than a few yields: the
+    /// handler's asking naps until Windows gives it, and holds the page in none
+    /// of the naps. Without the wait the same refusal stands, as before.
+    #[test]
+    fn placed_fault_waits_out_the_commit_limit_and_holds_no_page_meanwhile() {
+        let run = |wait: bool, until: u32, code: i32| {
+            let map = PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE);
+            let (now, ever) = (AtomicU64::new(0), AtomicU64::new(0));
+            let committed = AtomicU64::new(SMALL_PAGE as u64);
+            map.decommit_range_with(0x10000, 0x11000, &now, &ever, &committed, |_, _| true);
+            let naps = Cell::new(0u32);
+            let mut action = FaultAction::NotOurs;
+            let ask = || -> Result<(), i32> {
+                action = map
+                    .fault_recommit_page_with(
+                        0,
+                        |_| if naps.get() < until { Err(code) } else { Ok(()) },
+                        |_| false,
+                        |_| panic!("no other thread holds the page"),
+                        || {},
+                    )
+                    .map_err(|refused| refused.os_error)?;
+                Ok(())
+            };
+            let got = ask_for_placed(wait, ask, || {
+                assert_eq!(map.states[0].load_acquire(), PAGE_DECOMMITTED, "a free need not wait for the nap");
+                naps.set(naps.get() + 1);
+            });
+            (got, action, map.states[0].load_acquire())
+        };
+        // 50 ms at the limit.
+        assert_eq!(run(true, 5, TEST_COMMIT_LIMIT), (Ok(5), FaultAction::Handled, PAGE_COMMITTED));
+        assert_eq!(run(true, 0, TEST_COMMIT_LIMIT), (Ok(0), FaultAction::Handled, PAGE_COMMITTED));
+        // The way before, and a refusal that does not pass with time.
+        let refused = |code: i32| (Err(code), FaultAction::NotOurs, PAGE_DECOMMITTED);
+        assert_eq!(run(false, 5, TEST_COMMIT_LIMIT), refused(TEST_COMMIT_LIMIT));
+        assert_eq!(run(true, 5, TEST_INVALID_ADDRESS), refused(TEST_INVALID_ADDRESS));
+    }
+
+    /// A page freed by another thread during a nap: the fault is not ours any
+    /// more, and is not counted as a page Windows gave after a wait.
+    #[test]
+    fn placed_fault_on_a_page_freed_during_a_nap_is_not_counted_as_given() {
+        let map = PlacedDecommitMap::<AtomicU8>::new(0x10000, SMALL_PAGE);
+        let (now, ever) = (AtomicU64::new(0), AtomicU64::new(0));
+        let committed = AtomicU64::new(SMALL_PAGE as u64);
+        map.decommit_range_with(0x10000, 0x11000, &now, &ever, &committed, |_, _| true);
+        let mut action = FaultAction::NotOurs;
+        let ask = || -> Result<(), i32> {
+            action = map
+                .fault_recommit_page_with(0, |_| Err(TEST_COMMIT_LIMIT), |_| false, |_| panic!("no wait"), || {})
+                .map_err(|refused| refused.os_error)?;
+            Ok(())
+        };
+        let mut claim = None;
+        let got = ask_for_placed(true, ask, || {
+            claim = map.begin_free_range_with(0x10000, 0x11000, |_| panic!("the free need not wait"));
+        });
+        assert!(claim.is_some());
+        assert_eq!((got, action), (Ok(1), FaultAction::NotOurs));
+        let waited = [const { AtomicU64::new(0) }; 2];
+        let counts = || [waited[0].load(Relaxed), waited[1].load(Relaxed)];
+        note_placed_wait(&waited, 1, action);
+        assert_eq!(counts(), [0, 0], "the fault was passed on");
+        // Given at once is no wait; given after naps is one.
+        note_placed_wait(&waited, 0, FaultAction::Handled);
+        assert_eq!(counts(), [0, 0]);
+        note_placed_wait(&waited, 5, FaultAction::Handled);
+        note_placed_wait(&waited, 3, FaultAction::Handled);
+        assert_eq!(counts(), [2, 5]);
+    }
+
+    #[test]
+    fn placed_write_naps_only_at_the_commit_limit_and_not_for_ever() {
+        let error = |code: i32| Err::<u32, std::io::Error>(std::io::Error::from_raw_os_error(code));
+        let run = |first: std::io::Result<u32>, until: u32| {
+            let naps = Cell::new(0u32);
+            let got = nap_at_commit_limit(
+                first,
+                PLACED_NAPS_AHEAD,
+                || if naps.get() < until { error(TEST_COMMIT_LIMIT) } else { Ok(naps.get()) },
+                || naps.set(naps.get() + 1),
+            );
+            (got.map_err(|e| e.raw_os_error()), naps.get())
+        };
+        assert_eq!(run(Ok(0), 0), (Ok(0), 0));
+        assert_eq!(run(error(TEST_COMMIT_LIMIT), 3), (Ok(3), 3));
+        assert_eq!(
+            run(error(TEST_COMMIT_LIMIT), u32::MAX),
+            (Err(Some(TEST_COMMIT_LIMIT)), PLACED_NAPS_AHEAD)
+        );
+        assert_eq!(run(error(TEST_INVALID_ADDRESS), 3), (Err(Some(TEST_INVALID_ADDRESS)), 0));
     }
 
     #[test]

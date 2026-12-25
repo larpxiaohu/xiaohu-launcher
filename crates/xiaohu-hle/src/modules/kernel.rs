@@ -126,6 +126,50 @@ fn title_path(module: *mut c_void) -> Option<String> {
     Some(runtime::image_path(base)?.to_string_lossy().into_owned())
 }
 
+/// The languages the title's package names for its texts (`Resource
+/// Language` in its manifest), by their first part.
+const TITLE_LANGUAGES: [&str; 10] = ["de", "en", "es", "fr", "it", "ko", "pl", "pt", "ru", "zh"];
+
+/// The language of `shown` (those Windows is shown in, the preferred one
+/// first) the title is told instead of `format`, the locale of the user's
+/// dates and numbers. On the console the two are one setting; on a PC the
+/// texts of an English Windows with German dates should be English. `None`:
+/// `format` stands, which names the same language, maybe a variant the user
+/// chose (`es-MX`), or Windows is shown in one the title does not have.
+fn shown_instead<'a>(format: &str, shown: &'a [String]) -> Option<&'a str> {
+    let language = |name: &str| name.split('-').next().unwrap_or_default().to_ascii_lowercase();
+    let shown = shown.first()?.as_str();
+    let wanted = language(shown);
+    // Chinese in the other script is another language to a reader.
+    let same = wanted == language(format) && (wanted != "zh" || traditional_chinese(shown) == traditional_chinese(format));
+    (!same && TITLE_LANGUAGES.contains(&wanted.as_str())).then_some(shown)
+}
+
+/// Whether the locale `name` of a Chinese language is written in the
+/// traditional script: by the script it names, else by its region.
+fn traditional_chinese(name: &str) -> bool {
+    let has = |part: &str| name.split('-').skip(1).any(|p| p.eq_ignore_ascii_case(part));
+    has("Hant") || (!has("Hans") && ["TW", "HK", "MO", "CHT"].into_iter().any(has))
+}
+
+/// The locale the title is told where none is asked for; `None`: Windows' own
+/// answer, the regional format.
+fn shown_locale() -> Option<Vec<u16>> {
+    let mut name = [0u16; 85];
+    let written = host::user_locale(name.as_mut_ptr(), name.len() as i32);
+    let format = String::from_utf16_lossy(&name[..usize::try_from(written - 1).unwrap_or(0)]);
+    let shown = xiaohu_core::i18n::system_languages();
+    let told = shown_instead(&format, &shown);
+    tracing::info!(
+        shown = shown.first().map_or("", String::as_str),
+        %format,
+        told = told.unwrap_or(&format),
+        "the title's language: that of Windows (XIAOHU_GAME_LANGUAGE names another; `format`: the regional format's); one chosen in the game's own settings wins over it"
+    );
+    let wide: Vec<u16> = told?.encode_utf16().chain(Some(0)).collect();
+    host::is_locale(&wide).then_some(wide)
+}
+
 /// The locale `XIAOHU_GAME_LANGUAGE` (alias `VICTORY_GAME_LANGUAGE`) names
 /// (`es-MX`; `es_MX` is taken too): `None` when it is unset or `auto`, or,
 /// with a warning, no locale's name.
@@ -171,7 +215,10 @@ pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, units: i32) -> i3
             .ok()
             .filter(|v| !v.trim().is_empty())
             .or_else(|| std::env::var("VICTORY_GAME_LANGUAGE").ok());
-        asked_locale(raw.as_deref())
+        if raw.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("format")) {
+            return None;
+        }
+        asked_locale(raw.as_deref()).or_else(shown_locale)
     });
     match configured {
         Some(name) => give_locale(name, out, units),
@@ -360,6 +407,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     crate::modules::gameinput::stop_rumble();
     tracing::info!(code, from = %host::callers(), "title: exits");
+    super::lifecycle::finish_saves_before_exit();
     // Caught: a panic must not unwind out of this `extern "C"` function,
     // and the title still exits with its own code.
     if !host::unhandled_reported()
@@ -470,6 +518,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn ExitProcess(code: u32) -> ! {
     crate::modules::gameinput::stop_rumble();
     tracing::info!(code, from = %host::callers(), "title: calls ExitProcess");
+    super::lifecycle::finish_saves_before_exit();
     xiaohu_core::logging::flush_on_termination();
     crate::achievements::finish();
     host::exit_process(code)
@@ -480,6 +529,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         crate::modules::gameinput::stop_rumble();
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
+        super::lifecycle::finish_saves_before_exit();
         crate::playtime::checkpoint();
         xiaohu_core::logging::flush_on_termination();
         crate::achievements::finish();
@@ -576,6 +626,16 @@ fn held_at(given: i32, max: Option<i32>) -> i32 {
         Some(max) => given.min(max),
         None => given,
     }
+}
+
+/// What a thread that asked for `asked` gets under the cap `max`, `given` being
+/// what the cap and the floor leave: with `light`
+/// ([`xiaohu_core::threads::keep_light_priority`]) the one step above normal
+/// it asked for, where the cap is at normal. A thread that asked for two steps
+/// (a job thread) stays under the cap, and any other cap is the player's own.
+fn light_step(asked: i32, given: i32, max: Option<i32>, light: bool) -> i32 {
+    const ABOVE_NORMAL: i32 = 1;
+    if light && asked == ABOVE_NORMAL && max == Some(0) { ABOVE_NORMAL } else { given }
 }
 
 /// `XIAOHU_TITLE_PRIORITY_MIN` (off): no thread of the title below this. The
@@ -676,7 +736,20 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     if background_mode_unheard(priority, min) {
         return 1;
     }
-    let given = lifted_to(held_at(base, max), min, max);
+    let light = xiaohu_core::threads::keep_light_priority();
+    let given = light_step(priority, lifted_to(held_at(base, max), min, max), max, light);
+    if light && given == 1 {
+        // A handful is expected; more, or a busy one among them, speaks
+        // against the switch. The places tell which they are.
+        static KEPT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            tracing::info!(
+                thread = host::thread_id_of(thread),
+                made_by = %host::callers(),
+                "title thread keeps one step above normal (XIAOHU_KEEP_LIGHT_PRIORITY)"
+            );
+        }
+    }
     if max.is_some() && (-16..=47).contains(&priority) {
         static ASKED_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let bit = 1u64 << (priority + 16) as u32;
@@ -1268,6 +1341,48 @@ mod tests {
     }
 
     #[test]
+    fn the_title_speaks_the_language_windows_is_shown_in() {
+        for (format, shown, told) in [
+            ("de-DE", "en-US", Some("en-US")),
+            ("nl-NL", "en-GB", Some("en-GB")),
+            ("en-US", "zh-CN", Some("zh-CN")),
+            // One language: the variant of the format, as before.
+            ("es-MX", "es-ES", None),
+            ("de-DE", "de-DE", None),
+            // Chinese: the script counts, not the region alone.
+            ("zh-CN", "zh-TW", Some("zh-TW")),
+            ("zh-HK", "zh-Hans-CN", Some("zh-Hans-CN")),
+            ("zh-HK", "zh-TW", None),
+            ("zh-SG", "zh-Hans-CN", None),
+            ("zh-Hans-HK", "zh-CN", None),
+            // Not the title's: the format, as before.
+            ("ru-RU", "uk-UA", None),
+        ] {
+            assert_eq!(shown_instead(format, &[shown.to_owned(), "fr-FR".to_owned()]), told, "{format}, {shown}");
+        }
+        assert_eq!(shown_instead("de-DE", &[]), None);
+    }
+
+    #[test]
+    fn only_the_light_threads_keep_their_step() {
+        let given = |asked, max, light| {
+            light_step(asked, lifted_to(held_at(title_priority(asked), max), None, max), max, light)
+        };
+        let all = [-15, -2, -1, 0, 1, 2, 15];
+        assert_eq!(all.map(|asked| given(asked, Some(0), false)), [-1, -1, -1, 0, 0, 0, 15]);
+        assert_eq!(all.map(|asked| given(asked, Some(0), true)), [-1, -1, -1, 0, 1, 0, 15]);
+        // Any other cap, or none, means what it says.
+        for max in [Some(-1), Some(1), Some(2), None] {
+            for asked in all {
+                assert_eq!(given(asked, max, true), given(asked, max, false), "{asked} {max:?}");
+            }
+        }
+        for mode in [THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END] {
+            assert_eq!(given(mode, Some(0), true), mode);
+        }
+    }
+
+    #[test]
     fn a_floor_lifts_background_threads_and_nothing_else() {
         assert_eq!([None, Some(""), Some("off"), Some("x")].map(parse_priority_min), [None; 4]);
         assert_eq!(parse_priority_min(Some(" 0 ")), Some(0));
@@ -1433,6 +1548,19 @@ mod tests {
                  reports the fault) on thread {id:?} (victim): xiaohu.exe+0x10 < ucrtbase.dll+0x20"
             )
         );
+    }
+
+    /// The report finds an abort by how its line begins (`$hostAbort` in `scripts/report.ps1`).
+    /// Its words were changed here once and not there: no report named an abort for two weeks.
+    #[test]
+    fn the_report_script_knows_the_host_abort_line() {
+        let line = host_abort_line(&std::thread::current(), &["demo.dll+0x30".to_owned()]);
+        assert!(line.starts_with("host abort (the process ends with exit code 3"), "{line}");
+        assert!(line.ends_with("): demo.dll+0x30"), "{line}");
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/report.ps1");
+        let script = std::fs::read_to_string(script).unwrap();
+        let pattern = r"$hostAbort = 'host abort \(the process (?:exits with|ends with exit) code 3'";
+        assert!(script.contains(pattern), "scripts/report.ps1 looks for other words");
     }
 
     #[test]

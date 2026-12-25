@@ -29,6 +29,7 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::stop_rumble();
     xiaohu_loader::log_crash(&format!("xiaohu: host GPU failure: {what}"));
+    super::lifecycle::finish_saves_before_exit();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
@@ -61,9 +62,11 @@ pub fn set_default_present_cap(width: u32, height: u32) {
 }
 
 /// The title's watchdog heartbeat is at `at`: it is fed while the title's
-/// threads wait for pipelines.
+/// threads wait for pipelines, and a start in which it stands still is said
+/// before the watchdog ends the title.
 pub fn feed_watchdog_at(at: usize) {
     xiaohu_gpu::pipeline::feed_watchdog_at(at);
+    xiaohu_gpu::watch_boot(at);
 }
 
 pub(crate) fn module() -> HleModule {

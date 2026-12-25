@@ -112,18 +112,19 @@ pub fn refuse_and_exit() -> ! {
     xiaohu_core::logging::flush();
     crate::outln!("{REFUSAL_MESSAGE}");
     let _ = std::io::stdout().flush();
-    show_refusal_message_box();
+    show_message_box(REFUSAL_MESSAGE);
     std::process::exit(EXIT_CODE);
 }
 
+/// Says to the player why the game does not start, and waits for the answer.
 #[cfg(windows)]
-fn show_refusal_message_box() {
+pub(crate) fn show_message_box(message: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW,
     };
 
     let title: Vec<u16> = REFUSAL_TITLE.encode_utf16().chain(Some(0)).collect();
-    let body: Vec<u16> = REFUSAL_MESSAGE.encode_utf16().chain(Some(0)).collect();
+    let body: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     // SAFETY: `body` and `title` are NUL-terminated UTF-16 slices live across the call.
     unsafe {
         MessageBoxW(
@@ -136,7 +137,7 @@ fn show_refusal_message_box() {
 }
 
 #[cfg(not(windows))]
-fn show_refusal_message_box() {}
+pub(crate) fn show_message_box(_message: &str) {}
 
 #[cfg(test)]
 mod tests {

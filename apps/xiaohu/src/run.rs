@@ -31,6 +31,10 @@ pub fn run(
     // `main()` already waited for any relaunched predecessor before opening
     // logs or zone traces (except `Command::Play`, which may still call this).
     crate::outln!("{}", start_banner());
+    // Before the title is read, which takes seconds: the player may go elsewhere meanwhile.
+    if execute {
+        xiaohu_hle::modules::lifecycle::remember_front();
+    }
     if let Some(log) = log_path {
         crate::outln!("log            {}", log.display());
     }
@@ -55,8 +59,11 @@ pub fn run(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| exe.display().to_string());
-    let reuse_image = std::env::var("XIAOHU_REUSE_TITLE_IMAGE")
-        .is_ok_and(|value| crate::launch_gate::is_truthy(&value));
+    // The file's buffer is patched itself, not a copy of it: the same bytes for the loader, without
+    // a second block of the program's size (114.7 MB) that is read and written once and dropped.
+    let reuse_image =
+        xiaohu_core::switch::asked_either("XIAOHU_REUSE_TITLE_IMAGE", "VICTORY_REUSE_TITLE_IMAGE")
+            .unwrap_or(true);
     let prepared = if reuse_image {
         xiaohu_loader::prepare::prepare_owned(std::mem::take(&mut original))
     } else {
@@ -74,6 +81,19 @@ pub fn run(
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     xiaohu_gpu::pipeline::set_game_dir(title_dir.to_path_buf());
     let (mut title, id_from_config) = load_title(title_dir, build);
+    // Held until the title ends: an import made by hand meanwhile is refused.
+    let _saves_in_use = if execute {
+        let held = xiaohu_hle::settings::save_share::play_with_saves(
+            &cfg.data_dir,
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(|why| stop_for_the_saves(&why))?;
+        put_saves_back_first(&cfg.data_dir, title.id, id_from_config)
+            .map_err(|why| stop_for_the_saves(&why))?;
+        held
+    } else {
+        None
+    };
     let mut recovered_now = false;
     if execute && title.id != 0 && zero_id_save_recovery_enabled() {
         let stamp = local_backup_stamp();
@@ -160,7 +180,6 @@ pub fn run(
     // Our replacement shaders, before warmup key stamping or the title starts.
     xiaohu_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     if execute {
-        crate::in_effect::count_blobs_ahead(&pipelines_for_report);
         if xiaohu_gpu::init_dred_after_hang(&cfg.data_dir)
             == xiaohu_gpu::DredAfterHangOutcome::ArmedOnce
         {
@@ -177,7 +196,7 @@ pub fn run(
         if xiaohu_gpu::prewarm_xma_codebooks() {
             xiaohu_hle::modules::audio::prewarm_codebooks();
         }
-        crate::preload::spawn_auto_stamp_after_warmup(cfg.effective_cache_dir().to_path_buf());
+        crate::preload::spawn_auto_stamp_after_warmup(pipelines_for_report.clone());
     }
     // DirectStorage's decoded results, beside the translations.
     xiaohu_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
@@ -223,16 +242,18 @@ pub fn run(
     xiaohu_hle::modules::files::mount_at('T', &temp);
     xiaohu_hle::runtime::set_title(xiaohu_hle::runtime::Title { storage, ..title });
     if execute {
-        match xiaohu_hle::settings::save_share::apply_pending_import(&cfg.data_dir, &title_id) {
-            Ok(Some(msg)) => {
-                tracing::info!(title_id = %title_id, "{msg}");
-                crate::outln!("save_share     {msg}");
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!(title_id = %title_id, error = %err, "pending save import failed");
-                crate::outln!("save_share     WARNING: pending save import failed: {err}");
-            }
+        let import = xiaohu_hle::settings::save_share::import_at_start(&cfg.data_dir, &title_id)
+            .map_err(|why| stop_for_the_saves(&why))?;
+        if let Some(msg) = import.applied {
+            tracing::info!(title_id = %title_id, "{msg}");
+            crate::outln!("save_share     {msg}");
+        }
+        if !import.put_aside.is_empty() {
+            let told = import.put_aside.join("\n\n");
+            tracing::warn!(title_id = %title_id, "saves: {told}");
+            crate::outln!("save_share     WARNING: {told}");
+            // The player waits for that import, and would look for it in the game.
+            crate::launch_gate::show_message_box(&told);
         }
         if save_backup_enabled() {
             let title_data = cfg.data_dir.join(&title_id);
@@ -304,6 +325,8 @@ pub fn run(
         crate::outln!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // The title's files are read and mapped: from here to the title the start mostly waits (NGX).
+    crate::in_effect::count_blobs_ahead(&pipelines_for_report);
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   XIAOHU_PROMPTS=auto (default), chosen once at start:
@@ -498,9 +521,6 @@ pub fn run(
         xiaohu_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
         crate::outln!("resolution     small-console display capped at 1920x1080 (XIAOHU_SERIES_S_OUTPUT_CAP=1)");
     }
-    if upscaler_hooks_fit(&hash, &image) {
-        xiaohu_hle::dlss::prepare_ahead();
-    }
     xiaohu_loader::report_crashes();
     xiaohu_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     {
@@ -523,8 +543,15 @@ pub fn run(
     // XIAOHU_STACKS / VICTORY_STACKS lists times.
     #[cfg(not(feature = "diagnostics"))]
     xiaohu_loader::dump_stacks_on_schedule();
+    // After the settings, which decide what the device it needs is made with (and
+    // `init_dred_after_hang`), and after the crash reports: a fault in NVIDIA's core on the thread
+    // of its own is written down like one on this thread.
+    if upscaler_hooks_fit(&hash, &image) {
+        xiaohu_hle::dlss::prepare_ahead();
+    }
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::subrender::keep_one_shot_yields(&hash, image.base());
     bvh_builder(&image, &hash)?;
     let _mainwake = crate::hooks::mainwake(&hash, image.base());
     crate::hooks::constant_uploads(&hash, image.base());
@@ -549,6 +576,7 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::lighting_after_prepass::install(&hash, image.base());
     crate::load_polls::install(&hash, image.base());
+    crate::ring_wait::install(&hash, image.base());
     let ini_load_tip = if xiaohu_core::config::settings_file_cleared_any(&["XIAOHU_LOAD_TIP", "VICTORY_LOAD_TIP"]) {
         None
     } else {
@@ -610,6 +638,9 @@ pub fn run(
     // Game time against wall time (`XIAOHU_GAME_CLOCK_LOG` opt-in, `XIAOHU_REAL_GAME_TIME` default on).
     // SAFETY: the mapped title image.
     unsafe { xiaohu_hle::gameclock::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The title's own limits on a frame's work (`XIAOHU_TIMED_CALLS_SHARE`, `XIAOHU_TITLE_LIMIT_COUNTS`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::title_limits::install(&hash, image.base()) };
     crate::hooks::audio_lock_fix(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -1780,6 +1811,15 @@ mod prompt_style_tests {
     }
 }
 
+/// Tells the player why the title does not start for the sake of the saves; the error to end with.
+fn stop_for_the_saves(why: &str) -> anyhow::Error {
+    let why = format!("Xiaohu did not start the game, to keep your saves safe. {why}.");
+    tracing::error!("saves: {why}");
+    xiaohu_core::logging::flush();
+    crate::launch_gate::show_message_box(&why);
+    anyhow::anyhow!(why)
+}
+
 /// Maximum automatic pre-start save backups retained in `save-backups/`.
 const MAX_PRE_START_SAVE_BACKUPS: usize = 5;
 /// Maximum total size of `saves` + `storage` copied by automatic pre-start backups (2 GiB).
@@ -2252,6 +2292,29 @@ fn load_title(
     (title, from_config)
 }
 
+/// The title's `settings.ini` under `data_dir`, as [`run`] picks it, without saying or moving
+/// anything: `preload` and `shader-key` must decide on ray tracing as the game will. The launcher asks
+/// before it knows the game's folder: then it is the known title's.
+pub(crate) fn settings_ini_in(data_dir: &Path, title_dir: Option<&Path>) -> std::path::PathBuf {
+    let known = xiaohu_game::KNOWN_BUILDS.first().map_or(0, |build| build.title_id);
+    let id = match title_dir {
+        None => known,
+        Some(dir) => {
+            let manifest = xiaohu_game::manifest::find_title_manifest(dir);
+            let named = manifest
+                .as_deref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .map_or(0, |text| xiaohu_hle::runtime::Title::from_manifest(&text).id);
+            let from_txt = manifest
+                .and_then(|path| path.extension().map(|ext| ext.eq_ignore_ascii_case("txt")))
+                .unwrap_or(false);
+            let id = if named != 0 { named } else { known };
+            if (named == 0 || from_txt) && plays_on_zero_id(data_dir, id) { 0 } else { id }
+        }
+    };
+    data_dir.join(format!("{id:08X}")).join("settings.ini")
+}
+
 /// Whether a player whose `MicrosoftGame.config` names no title ID still has
 /// the current saves in `00000000`, where earlier versions put them. Moving
 /// that player to `title_id` without the saves would look like lost progress.
@@ -2263,12 +2326,78 @@ fn plays_on_zero_id(data_dir: &Path, title_id: u32) -> bool {
     if title_id == 0 || !dir_has_any_file(&data_dir.join(ZERO_TITLE_DIR).join("saves")) {
         return false;
     }
+    !recovered_from_zero_id(data_dir, title_id)
+}
+
+/// Whether the player would not find saves an import beside the game put under
+/// `title_id`: the next start plays on in `00000000`, or would have brought the
+/// saves from there and does not with others in place. Without the game's folder
+/// (`title_dir`) nobody knows whether its manifest names the ID; then it counts as
+/// not named.
+pub(crate) fn import_would_go_unseen(data_dir: &Path, title_dir: Option<&Path>, title_id: u32) -> bool {
+    if !plays_on_zero_id(data_dir, title_id) {
+        return false;
+    }
+    let named = title_dir
+        .and_then(xiaohu_game::manifest::find_title_manifest)
+        .filter(|path| !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("txt")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|text| xiaohu_hle::runtime::Title::from_manifest(&text).id == title_id);
+    !named || !dest_dir_is_occupied(&data_dir.join(format!("{title_id:08X}")).join("saves"))
+}
+
+/// Whether a recovery has brought the saves of `00000000` to `title_id` before.
+fn recovered_from_zero_id(data_dir: &Path, title_id: u32) -> bool {
     let real_dir = data_dir.join(format!("{title_id:08X}"));
-    let recovered_before = dest_dir_is_occupied(&real_dir.join("saves"))
+    dest_dir_is_occupied(&real_dir.join("saves"))
         && std::fs::read_dir(real_dir.join("save-backups")).is_ok_and(|entries| {
             entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with(ZERO_ID_BACKUP))
-        });
-    !recovered_before
+        })
+}
+
+/// Puts the saves an import was cut off with back in their place, before the
+/// recovery and [`plays_on_zero_id`] look which folder has the player's saves:
+/// the emptied one would be filled from `00000000`, or left for the other.
+/// Fails with a text for the player when they cannot be put back.
+///
+/// `00000000` counts too where the title would run on it or take its saves
+/// over: nothing is saved under `title_id`, or the manifest names no ID and the
+/// player has not saved under `title_id` since that import was cut off.
+fn put_saves_back_first(data_dir: &Path, title_id: u32, id_from_config: bool) -> Result<(), String> {
+    use xiaohu_hle::settings::save_share::{saves_aside_since, saves_in_place};
+    let zero_dir = data_dir.join(ZERO_TITLE_DIR);
+    if title_id != 0 {
+        let real_dir = data_dir.join(format!("{title_id:08X}"));
+        saves_in_place(&real_dir)?;
+        let Some(aside_since) = saves_aside_since(&zero_dir) else { return Ok(()) };
+        let real_saves = real_dir.join("saves");
+        if dest_dir_is_occupied(&real_saves)
+            && (id_from_config
+                || recovered_from_zero_id(data_dir, title_id)
+                || newest_file_time(&real_saves).is_some_and(|saved| saved > aside_since))
+        {
+            tracing::warn!(
+                "saves: an import into 00000000 was cut off once; its saves stay in .import-apply-*, those of {title_id:08X} are played"
+            );
+            return Ok(());
+        }
+    }
+    saves_in_place(&zero_dir).map(drop)
+}
+
+/// When the newest file below `dir` was written.
+fn newest_file_time(dir: &Path) -> Option<std::time::SystemTime> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            if entry.file_type().ok()?.is_dir() {
+                newest_file_time(&entry.path())
+            } else {
+                entry.metadata().ok()?.modified().ok()
+            }
+        })
+        .max()
 }
 
 fn parse_zero_id_recovery_switch(primary: Option<&str>, alias: Option<&str>) -> bool {
@@ -3138,6 +3267,134 @@ mod save_backup_tests {
 
         // Every later start: 00000000 is still full, yet the player has moved.
         assert!(!plays_on_zero_id(&root, ID));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An import cut off between its renames, for a player with saves in
+    /// `00000000` as well: the start finds the saves of before it, not older ones
+    /// and not none, and the import can then be made again.
+    #[test]
+    fn a_cut_import_is_put_back_before_the_zero_id_recovery_looks() {
+        use super::{ZeroIdRecoveryOutcome, plays_on_zero_id, put_saves_back_first, recover_zero_id_data};
+        use xiaohu_hle::settings::save_share::{default_user, import_at_start, scid_for_title};
+        const ID: u32 = 0x7952_987A;
+        const SLOT_0: &str = "SARC0000~f3a9b4e1a0576c96";
+        const SLOT_15: &str = "SARC0015~f3ad35e1a05a7da0";
+        let root = std::env::temp_dir().join(format!("xiaohu-zero-cut-{}", std::process::id()));
+        let blob = |title: &str, slot: &str| {
+            std::path::Path::new(&default_user()).join(scid_for_title(title)).join(slot).join("v1/0")
+        };
+        let write = |saves: &std::path::Path, title: &str, slot: &str, text: &str| {
+            let file = saves.join(blob(title, slot));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            let mut manifest = Vec::new();
+            for part in [&slot[..8], "", "data"] {
+                manifest.extend_from_slice(&(part.len() as u32).to_le_bytes());
+                manifest.extend_from_slice(part.as_bytes());
+            }
+            std::fs::write(file.with_file_name("manifest"), manifest).unwrap();
+        };
+        let read = |title: &str, slot: &str| {
+            std::fs::read_to_string(root.join(title).join("saves").join(blob(title, slot))).unwrap_or_default()
+        };
+        // The saves in `previous`, the import in `prepared`; what F1 staged still waits.
+        let cut = |title: &str, staged: bool| {
+            let dir = root.join(title);
+            let work = dir.join(".import-apply-77-0");
+            write(&work.join("prepared/saves"), title, SLOT_15, "theirs");
+            std::fs::create_dir_all(work.join("previous")).unwrap();
+            std::fs::rename(dir.join("saves"), work.join("previous/saves")).unwrap();
+            if staged {
+                write(&dir.join("import-pending/saves"), title, SLOT_15, "theirs");
+            }
+        };
+        let fresh = |folders: &[(&str, &str)]| {
+            let _ = std::fs::remove_dir_all(&root);
+            for (title, text) in folders {
+                write(&root.join(title).join("saves"), title, SLOT_0, text);
+            }
+        };
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(40));
+
+        // The ID is known, 00000000 still holds what was played before that.
+        fresh(&[("00000000", "old"), ("7952987A", "mine")]);
+        cut("7952987A", false);
+        put_saves_back_first(&root, ID, true).unwrap();
+        assert_eq!(read("7952987A", SLOT_0), "mine");
+        let out = recover_zero_id_data(&root, ID, "20261225-010000").unwrap();
+        assert_eq!(out, ZeroIdRecoveryOutcome::RealSavesPresent);
+        // The launcher's importer, once more: staged and applied.
+        let theirs = root.join("theirs");
+        write(&theirs, "7952987A", SLOT_15, "theirs");
+        let from = theirs.join(default_user()).join(scid_for_title("7952987A"));
+        crate::save_import::import_save(&root, "7952987A", &from).unwrap();
+        assert_eq!([read("7952987A", SLOT_0), read("7952987A", SLOT_15)], ["mine", "theirs"]);
+
+        // A player on ID 0, with older saves under the ID and without: stays on 0, with the saves.
+        for (folders, id_from_config) in [
+            (&[("7952987A", "old"), ("00000000", "mine")][..], false),
+            (&[("00000000", "mine")][..], false),
+            (&[("00000000", "mine")][..], true),
+        ] {
+            fresh(folders);
+            pause();
+            cut("00000000", true);
+            put_saves_back_first(&root, ID, id_from_config).unwrap();
+            assert_eq!(read("00000000", SLOT_0), "mine");
+            assert!(plays_on_zero_id(&root, ID));
+            if folders.len() == 1 {
+                let out = recover_zero_id_data(&root, ID, "20261225-010001").unwrap();
+                assert!(matches!(out, ZeroIdRecoveryOutcome::Recovered(_)), "{out:?}");
+                assert_eq!(read("7952987A", SLOT_0), "mine");
+                // The game runs under the ID now. What was staged on ID 0 is not for it, and is said once.
+                let done = import_at_start(&root, "7952987A").unwrap();
+                assert!(done.applied.is_none() && done.put_aside.len() == 1, "{done:?}");
+                assert!(!root.join("00000000/import-pending").exists());
+                assert_eq!([read("7952987A", SLOT_0), read("7952987A", SLOT_15)], ["mine", ""]);
+                assert_eq!(import_at_start(&root, "7952987A").unwrap(), Default::default());
+            } else {
+                assert!(import_at_start(&root, "00000000").unwrap().applied.is_some());
+                assert_eq!([read("00000000", SLOT_0), read("00000000", SLOT_15)], ["mine", "theirs"]);
+            }
+        }
+
+        // An older version put nothing back, and the player began anew under the ID: that stays the game.
+        fresh(&[("00000000", "long ago")]);
+        cut("00000000", false);
+        pause();
+        write(&root.join("7952987A/saves"), "7952987A", SLOT_0, "played since");
+        put_saves_back_first(&root, ID, false).unwrap();
+        assert!(!plays_on_zero_id(&root, ID));
+        assert_eq!([read("7952987A", SLOT_0), read("00000000", SLOT_0)], ["played since", ""]);
+        assert!(root.join("00000000/.import-apply-77-0/previous/saves").is_dir());
+
+        // The title without an ID runs on 0.
+        fresh(&[("00000000", "mine")]);
+        cut("00000000", false);
+        put_saves_back_first(&root, 0, false).unwrap();
+        assert_eq!(read("00000000", SLOT_0), "mine");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_ini_is_found_where_the_game_reads_it() {
+        use super::settings_ini_in;
+        let root = std::env::temp_dir().join(format!("xiaohu-ini-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (data, game) = (root.join("data"), root.join("game"));
+        std::fs::create_dir_all(&game).unwrap();
+        let of = |id: &str| data.join(id).join("settings.ini");
+        // No game folder known, or one without a manifest: the known title.
+        assert_eq!(settings_ini_in(&data, None), of("7952987A"));
+        assert_eq!(settings_ini_in(&data, Some(&game)), of("7952987A"));
+        // Saves of an early version under 00000000, and no ID named: the game stays there.
+        std::fs::create_dir_all(data.join("00000000/saves")).unwrap();
+        std::fs::write(data.join("00000000/saves/slot0"), b"x").unwrap();
+        assert_eq!(settings_ini_in(&data, Some(&game)), of("00000000"));
+        // An ID named in MicrosoftGame.config is always the game's.
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>0x01234567</TitleId></Game>").unwrap();
+        assert_eq!(settings_ini_in(&data, Some(&game)), of("01234567"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

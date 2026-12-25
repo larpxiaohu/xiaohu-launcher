@@ -14,7 +14,8 @@ use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -140,6 +141,8 @@ fn pack_counts(dequeued: u32, pending: usize) -> u64 {
 pub struct Connection {
     memory: *mut u8,
     layout: Layout,
+    /// Held in the process's working set (`XIAOHU_AUDIO_LOCK`).
+    locked: bool,
     event: HANDLE,
     options: u32,
     per_stream: u32,
@@ -177,6 +180,18 @@ fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The block for a connection's packets and output. One to be held in RAM
+/// fills whole pages, so that letting go of it later touches no other block.
+fn packet_layout(memory: u32, held: bool) -> Option<Layout> {
+    const PAGE: usize = 4096;
+    let size = memory as usize;
+    if held {
+        Layout::from_size_align(size.checked_next_multiple_of(PAGE)?, PAGE).ok()
+    } else {
+        Layout::from_size_align(size, 16).ok()
+    }
+}
+
 pub extern "system" fn XApuConnect(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
@@ -203,7 +218,7 @@ pub extern "system" fn XApuConnect(
             return E_NOTIMPL;
         }
     }
-    let Ok(layout) = Layout::from_size_align(input.memory as usize, 16) else {
+    let Some(layout) = packet_layout(input.memory, super::audio::audio_lock()) else {
         return E_INVALIDARG;
     };
     // SAFETY: non-zero size.
@@ -223,16 +238,19 @@ pub extern "system" fn XApuConnect(
     } else {
         std::ptr::null_mut()
     };
+    let locked = super::audio::lock_audio_pages(memory, layout.size());
     let streams = input.streams as usize;
     tracing::info!(
         streams,
         memory = input.memory,
         options = input.options,
+        locked,
         "audio decoder connected"
     );
     let connection = Box::new(Connection {
         memory,
         layout,
+        locked,
         event,
         options: input.options,
         per_stream: input.commands_per_stream,
@@ -282,6 +300,9 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     if !connection.event.is_null() {
         // SAFETY: our event.
         unsafe { CloseHandle(connection.event) };
+    }
+    if connection.locked {
+        super::audio::unlock_audio_pages(connection.memory, connection.layout.size());
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
@@ -445,6 +466,125 @@ impl Ahead {
     }
 }
 
+/// A round of the title's mixer that begins this long after the one before is
+/// late: a round makes 5.3 ms of sound, and the device holds 16 to 21 ms.
+const LATE_ROUND: Duration = Duration::from_millis(16);
+/// Longer than any wait: the PC slept, or the title's sound stood.
+const ROUND_STAND: Duration = Duration::from_secs(10);
+
+/// The rounds of the title's mixer. On the console a chip decodes the Opus
+/// packets; here the title's time critical mix thread does it inside
+/// `XApuEnqueueCommand`. It asks for the count of results once a round
+/// (title+0x4EAA86B, its only place). It only counts here; a thread of ours
+/// says it.
+struct Rounds {
+    /// When the last round began, ns on [`round_clock`]; 0: none yet.
+    began: AtomicU64,
+    /// What we have decoded since then, ns.
+    decoding: AtomicU64,
+    rounds: AtomicU32,
+    late: AtomicU32,
+    /// The longest round and our decoding in it, us: `(round << 32) | ours`.
+    longest: AtomicU64,
+    /// All rounds together and our decoding in them, ns.
+    whole: AtomicU64,
+    decoded: AtomicU64,
+}
+
+/// What [`Rounds`] counted since it was last taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RoundsSeen {
+    rounds: u32,
+    late: u32,
+    longest_us: u32,
+    ours_us: u32,
+    ours_percent: u32,
+}
+
+static ROUNDS: Rounds = Rounds::new();
+
+impl Rounds {
+    const fn new() -> Self {
+        Self {
+            began: AtomicU64::new(0),
+            decoding: AtomicU64::new(0),
+            rounds: AtomicU32::new(0),
+            late: AtomicU32::new(0),
+            longest: AtomicU64::new(0),
+            whole: AtomicU64::new(0),
+            decoded: AtomicU64::new(0),
+        }
+    }
+
+    fn decoded(&self, ns: u64) {
+        self.decoding.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    /// A round begins at `now_ns` (never 0).
+    fn begins(&self, now_ns: u64) {
+        let before = self.began.swap(now_ns, Ordering::Relaxed);
+        let ours = self.decoding.swap(0, Ordering::Relaxed);
+        let took = now_ns.saturating_sub(before);
+        if before == 0 || took >= ROUND_STAND.as_nanos() as u64 {
+            return;
+        }
+        self.rounds.fetch_add(1, Ordering::Relaxed);
+        self.whole.fetch_add(took, Ordering::Relaxed);
+        self.decoded.fetch_add(ours, Ordering::Relaxed);
+        if took >= LATE_ROUND.as_nanos() as u64 {
+            // Under 10 s, so both fit.
+            let us = |ns: u64| (ns / 1000).min(u64::from(u32::MAX));
+            self.longest.fetch_max((us(took) << 32) | us(ours), Ordering::Relaxed);
+            self.late.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> RoundsSeen {
+        let longest = self.longest.swap(0, Ordering::Relaxed);
+        let whole = self.whole.swap(0, Ordering::Relaxed);
+        let decoded = self.decoded.swap(0, Ordering::Relaxed);
+        RoundsSeen {
+            rounds: self.rounds.swap(0, Ordering::Relaxed),
+            late: self.late.swap(0, Ordering::Relaxed),
+            longest_us: (longest >> 32) as u32,
+            ours_us: longest as u32,
+            ours_percent: (decoded / (whole / 100).max(1)) as u32,
+        }
+    }
+}
+
+/// Nanoseconds on a clock of our own, from 1 on.
+fn round_clock() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+/// Says that the title's mixer came round late, for the last 30 s, and only if
+/// it did. For a thread that is not the title's.
+pub(crate) fn say_late_rounds(now: Instant) {
+    const EVERY: Duration = Duration::from_secs(30);
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        if next.is_some_and(|next| now < next) {
+            return;
+        }
+        *next = Some(now + EVERY);
+    }
+    let seen = ROUNDS.take();
+    if seen.late == 0 {
+        return;
+    }
+    tracing::info!(
+        late = seen.late,
+        rounds = seen.rounds,
+        longest_ms = seen.longest_us / 1000,
+        our_decoding_ms = seen.ours_us / 1000,
+        our_decoding_percent = seen.ours_percent,
+        "audio: the title's mixer came round late, over 16 ms after the round before (the longest round with our Opus decoding in it, and our share of all rounds)"
+    );
+}
+
 pub extern "system" fn XApuEnqueueCommand(
     handle: *mut Connection,
     command: *const CommandId,
@@ -491,7 +631,10 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         return S_OK;
     }
-    run_command(handle, command, total, true)
+    let began = Instant::now();
+    let hr = run_command(handle, command, total, true);
+    ROUNDS.decoded(began.elapsed().as_nanos() as u64);
+    hr
 }
 
 /// Executes one pre-validated command for the `xiaohu-apu` worker directly
@@ -1342,6 +1485,7 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
     if handle.is_null() {
         return 0;
     }
+    ROUNDS.begins(round_clock());
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
     let packed = match &connection.ahead {
@@ -1373,6 +1517,34 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
     use opus_pure::{Application, OpusEncoder};
+
+    #[test]
+    fn a_late_round_of_the_mixer_is_counted_with_our_part_in_it() {
+        const MS: u64 = 1_000_000;
+        let rounds = Rounds::new();
+        // Before the first round there is nothing to measure from.
+        rounds.decoded(3 * MS);
+        rounds.begins(5 * MS);
+        assert_eq!(rounds.take(), RoundsSeen::default());
+        // Ten rounds of 5 ms with 1 ms of ours in each, then one of 20 with 12
+        // and one of 30 with 1.
+        let mut now = 5 * MS;
+        for (took, ours) in std::iter::repeat_n((5, 1), 10).chain([(20, 12), (30, 1)]) {
+            rounds.decoded(ours * MS);
+            now += took * MS;
+            rounds.begins(now);
+        }
+        let seen = rounds.take();
+        assert_eq!((seen.rounds, seen.late), (12, 2));
+        assert_eq!((seen.longest_us, seen.ours_us), (30_000, 1_000));
+        assert_eq!(seen.ours_percent, 23);
+        // A night's sleep is no round; the next one counts again.
+        now += 8 * 3_600_000 * MS;
+        rounds.begins(now);
+        assert_eq!(rounds.take(), RoundsSeen::default());
+        rounds.begins(now + 16 * MS);
+        assert_eq!(rounds.take().late, 1);
+    }
 
     fn id(kind: u32, stream: u32) -> CommandId {
         CommandId {
@@ -1492,6 +1664,17 @@ mod tests {
         assert_eq!(c.pitch, 1.5);
         // Pitches outside 1/8 to 8 are taken to the nearest.
         assert_eq!(Converter::new(1, 20.0).pitch, 8.0);
+    }
+
+    #[test]
+    fn held_packet_memory_fills_its_pages() {
+        for memory in [1, 0x1000, 0x1001, 0x10_4000, u32::MAX] {
+            let held = packet_layout(memory, true).unwrap();
+            assert!(held.size() >= memory as usize);
+            assert_eq!((held.size() % 4096, held.align()), (0, 4096));
+            let plain = packet_layout(memory, false).unwrap();
+            assert_eq!((plain.size(), plain.align()), (memory as usize, 16));
+        }
     }
 
     fn connect(process: u32, chunk: u32, options: u32) -> (*mut Connection, *mut u8) {

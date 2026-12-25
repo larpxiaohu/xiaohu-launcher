@@ -737,6 +737,16 @@ fn build_button_spec(def: &'static bindings::ButtonDef, page: &'static str, sect
             }
         })
         .collect();
+    // XInput has no such buttons: an Xbox controller's never reach a game.
+    let (about_key, about_fallback) = if def.bit & bindings::EXTRA_BITS != 0 {
+        (
+            "pad_bind.row.about_not_xbox",
+            "What this button does in the game. Default is its own action. Not on Xbox controllers: Windows does \
+             not pass this button on to games. The paddles and the Share button are set in the Xbox Accessories app.",
+        )
+    } else {
+        ("pad_bind.row.about", "What this button does in the game. Default is its own action.")
+    };
     SettingSpec {
         id: def.row,
         page,
@@ -745,8 +755,8 @@ fn build_button_spec(def: &'static bindings::ButtonDef, page: &'static str, sect
         section_label_fallback: Some(section_fallback(section).to_owned()),
         label_key: def.label_key.to_owned(),
         label_fallback: def.fallback_label.to_owned(),
-        about_key: "pad_bind.row.about".to_owned(),
-        about_fallback: "What this button does in the game. Default is its own action.".to_owned(),
+        about_key: about_key.to_owned(),
+        about_fallback: about_fallback.to_owned(),
         key: def.var.to_owned(),
         read_keys: vec![def.var.to_owned(), bindings::alias_var(def.var)],
         kind: "choice",
@@ -946,10 +956,12 @@ pub(super) fn row_keys() -> Vec<Vec<String>> {
 
 /// The `victory-settings.txt` keys "Reset to Defaults" removes: the menu's own
 /// and the aliases read for its rows, which would bring the old value back.
-/// Lines that belong to no row (paths, diagnostics) stay.
+/// Lines that belong to no row (paths, diagnostics) stay, and so do the
+/// controller's ([`victory_txt::is_controller_line`]).
 pub(super) fn all_reset_keys() -> Vec<String> {
     let mut keys: BTreeSet<String> = managed_keys().into_iter().collect();
     keys.extend(row_keys().into_iter().flatten());
+    keys.retain(|key| !victory_txt::is_controller_line(key));
     keys.into_iter().collect()
 }
 
@@ -1597,6 +1609,21 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_buttons_xbox_controllers_keep_to_themselves_say_so() {
+        let schema = build_schema();
+        let about = |id: &str| {
+            let row = schema.settings.iter().find(|s| s.id == id).expect("the button's row");
+            (row.about_key.as_str(), row.about_fallback.contains("Xbox Accessories app"))
+        };
+        for id in ["bind_guide", "bind_misc", "bind_paddle_r1", "bind_paddle_l1", "bind_paddle_r2", "bind_paddle_l2"] {
+            assert_eq!(about(id), ("pad_bind.row.about_not_xbox", true), "{id}");
+        }
+        for id in ["bind_a", "bind_lt", "bind_view", "bind_create", "bind_touchpad"] {
+            assert_eq!(about(id), ("pad_bind.row.about", false), "{id}");
+        }
+    }
+
+    #[test]
     fn graphics_preset_exports_before_the_performance_preset_restart_only() {
         let schema = build_schema();
         let at = schema.settings.iter().position(|s| s.id == "graphics_preset").expect("graphics_preset in the schema");
@@ -1747,8 +1774,10 @@ mod tests {
             }
         }
         let reset = all_reset_keys();
-        for key in ["XIAOHU_PAD_BIND_A", "VICTORY_PAD_BIND_A", "XIAOHU_PAD_VIBRATION", "VICTORY_DS5_LIGHTBAR"] {
-            assert!(reset.iter().any(|k| k == key), "{key}");
+        assert!(reset.iter().any(|k| k == "VICTORY_DS5_LIGHTBAR"));
+        // The buttons, sticks, dead zones and vibration are the player's own work: a reset leaves them.
+        for key in ["XIAOHU_PAD_BIND_A", "VICTORY_PAD_BIND_A", "XIAOHU_PAD_LEFT_DEADZONE", "XIAOHU_PAD_VIBRATION"] {
+            assert!(!reset.iter().any(|k| k == key), "{key}");
         }
     }
 

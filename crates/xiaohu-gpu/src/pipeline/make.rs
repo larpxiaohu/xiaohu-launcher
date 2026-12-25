@@ -2443,6 +2443,15 @@ pub(super) fn compile_begins() {
 /// with zero pop-in while cold misses wake immediately via [`compile_begins`].
 const COMPILE_DROP_PROBE: Duration = Duration::from_millis(16);
 
+/// [`COMPILE_DROP_PROBE`], or the shorter budget an Intel card has for all such waits of a
+/// frame ([`WaitBudget::ByCard`]).
+fn compile_drop_probe(budget: WaitBudget) -> Duration {
+    match budget {
+        WaitBudget::ByCard(most) => COMPILE_DROP_PROBE.min(most),
+        WaitBudget::None | WaitBudget::Asked(_) => COMPILE_DROP_PROBE,
+    }
+}
+
 /// Bounded per-frame grace wait for unknown/Tier-2 graphics PSOs under
 /// `XIAOHU_COMPILE_DROP_SAFE=1`: lets cached Tier-2 disk blobs and fast
 /// compiles (<50 ms) complete with zero dropped draws while capping slow cold
@@ -2700,6 +2709,28 @@ pub(crate) fn cold_smooth_summary_line(when: &str) {
     );
 }
 
+/// Whether nobody is free to make a pipeline a draw asks for now; both are
+/// (busy, there are). Without urgent workers (Intel cards make one pipeline at a
+/// time) that is so while all the others work: until then a draw waited its
+/// whole budget in every frame for a pipeline nobody could begin.
+fn all_who_could_are_busy(urgent: (u64, u64), all: (u64, u64)) -> bool {
+    let (busy, there) = if urgent.1 > 0 { urgent } else { all };
+    there > 0 && busy >= there
+}
+
+#[cfg(test)]
+#[test]
+fn a_draw_waits_for_a_pipeline_only_while_somebody_could_make_it() {
+    // One worker for all, as on Intel cards.
+    assert!(all_who_could_are_busy((0, 0), (1, 1)));
+    assert!(!all_who_could_are_busy((0, 0), (0, 1)));
+    // None yet: the draw itself starts them.
+    assert!(!all_who_could_are_busy((0, 0), (0, 0)));
+    // With urgent workers they alone count.
+    assert!(!all_who_could_are_busy((1, 2), (12, 12)));
+    assert!(all_who_could_are_busy((2, 2), (3, 12)));
+}
+
 fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
     WAIT_COMPILE_DROP_CALLS.fetch_add(1, Ordering::Relaxed);
     if p.dropped_while_compiled() {
@@ -2714,20 +2745,21 @@ fn wait_compile_drop(p: &Arc<Pending>, frame: u64) {
         COLD_PROBES_SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    // If all urgent workers are already busy compiling other cold PSOs and none
-    // has picked up `p` yet, drop immediately rather than stalling behind them.
-    let urgent_total = URGENT_WORKERS.load(Ordering::Relaxed);
-    if urgent_total > 0
-        && (URGENT_BUSY.load(Ordering::Relaxed) >= urgent_total
-            || (cold_smooth
-                && urgent_total >= 2
-                && URGENT_DROPPABLE_BUSY.load(Ordering::Relaxed).saturating_add(1) >= urgent_total))
+    // If all workers that could take `p` are already busy compiling other cold
+    // PSOs and none has picked it up yet, drop immediately rather than stalling
+    // behind them.
+    let urgent = (URGENT_BUSY.load(Ordering::Relaxed), URGENT_WORKERS.load(Ordering::Relaxed));
+    let all = (BUSY.load(Ordering::Relaxed), WORKERS.load(Ordering::Relaxed));
+    if (all_who_could_are_busy(urgent, all)
+        || (cold_smooth
+            && urgent.1 >= 2
+            && URGENT_DROPPABLE_BUSY.load(Ordering::Relaxed).saturating_add(1) >= urgent.1))
         && p.queue_state.load(Ordering::Acquire) != MAKING
     {
         return;
     }
     static PROBE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    run_with_frame_budget(&PROBE_SPENT, COMPILE_DROP_PROBE, frame, |left| {
+    run_with_frame_budget(&PROBE_SPENT, compile_drop_probe(pipeline_wait_budget()), frame, |left| {
         until_made(p, left);
     });
 }
@@ -3420,7 +3452,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
                         p.base.is_some(),
                         dropped_frame,
                         frame,
-                        pipeline_wait_budget(),
+                        pipeline_wait_budget().for_draw(p.screen),
                         quad_variant_waits(),
                     );
                     if matches!(bw, BudgetedWait::SkipQuadVariant) {
@@ -3437,7 +3469,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
                         p.dropped_while_compiled()
                     };
                     if !skip_now {
-                        if p.can_compile_drop() && !super::blobs::warm_map_hit(&p.key) {
+                        if p.can_compile_drop() && !known_on_disk(p) {
                             if safe {
                                 wait_compile_drop_safe(p, frame);
                             } else {
@@ -3651,27 +3683,53 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// `VICTORY_PIPELINE_WAIT_MS` / `XIAOHU_PIPELINE_WAIT_MS` with the default for a
-/// Battlemage card: unset, 8 ms there and none elsewhere; a value set wins, `0`
-/// keeps the unbounded wait.
-fn parse_wait_budget_for(raw: Option<&str>, battlemage: bool) -> Option<Duration> {
+/// How long a frame waits for pipelines whose draw may be left out once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitBudget {
+    /// No budget: the default wait path.
+    None,
+    /// Set by hand.
+    Asked(Duration),
+    /// Nothing was set, and the card is Intel's.
+    ByCard(Duration),
+}
+
+impl WaitBudget {
+    /// The budget for one draw. A pass over the whole picture (`screen`) is left out of the
+    /// card's own budget and waited for in full, as on other cards: one that runs once, a
+    /// colour table, would be lost for good with the first frame. A budget set by hand holds
+    /// for all.
+    fn for_draw(self, screen: bool) -> Option<Duration> {
+        match self {
+            WaitBudget::None => None,
+            WaitBudget::Asked(budget) => Some(budget),
+            WaitBudget::ByCard(budget) => (!screen).then_some(budget),
+        }
+    }
+}
+
+/// `VICTORY_PIPELINE_WAIT_MS` / `XIAOHU_PIPELINE_WAIT_MS` with the default for an
+/// Intel card under Windows: unset, 8 ms there and none elsewhere; a value set wins,
+/// `0` keeps the unbounded wait.
+fn parse_wait_budget_for(raw: Option<&str>, intel: bool) -> WaitBudget {
     match raw.map(str::trim) {
-        Some(v) if !v.is_empty() => parse_wait_budget(Some(v)),
-        _ => battlemage.then_some(Duration::from_millis(8)),
+        Some(v) if !v.is_empty() => parse_wait_budget(Some(v)).map_or(WaitBudget::None, WaitBudget::Asked),
+        _ if intel => WaitBudget::ByCard(Duration::from_millis(8)),
+        _ => WaitBudget::None,
     }
 }
 
 /// Per-frame wait budget (`VICTORY_PIPELINE_WAIT_MS` / `XIAOHU_PIPELINE_WAIT_MS=<ms>`)
-/// for non-lasting graphics pipelines: 8 ms by default on Intel Battlemage under
+/// for non-lasting graphics pipelines: 8 ms by default on Intel cards under
 /// Windows, opt-in elsewhere. Unset or 0 elsewhere keeps the default wait path.
-fn pipeline_wait_budget() -> Option<Duration> {
-    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+fn pipeline_wait_budget() -> WaitBudget {
+    static BUDGET: OnceLock<WaitBudget> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let raw = std::env::var("XIAOHU_PIPELINE_WAIT_MS")
             .or_else(|_| std::env::var("VICTORY_PIPELINE_WAIT_MS"))
             .ok();
-        let budget = parse_wait_budget_for(raw.as_deref(), crate::host::is_intel_battlemage());
-        if let Some(d) = budget {
+        let budget = parse_wait_budget_for(raw.as_deref(), crate::intelgen::is_intel_host());
+        if let Some(d) = budget.for_draw(false) {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
                 "pipelines: graphics pipelines use per-frame wait budget (VICTORY_PIPELINE_WAIT_MS/XIAOHU_PIPELINE_WAIT_MS)"
@@ -3683,12 +3741,30 @@ fn pipeline_wait_budget() -> Option<Duration> {
 
 #[cfg(test)]
 #[test]
-fn battlemage_wait_budget_default_applies_only_when_unset() {
-    assert_eq!(parse_wait_budget_for(None, false), None);
-    assert_eq!(parse_wait_budget_for(None, true), Some(Duration::from_millis(8)));
-    assert_eq!(parse_wait_budget_for(Some(" "), true), Some(Duration::from_millis(8)));
-    assert_eq!(parse_wait_budget_for(Some("0"), true), None);
-    assert_eq!(parse_wait_budget_for(Some("12"), true), Some(Duration::from_millis(12)));
+fn an_intel_cards_wait_budget_applies_only_when_unset() {
+    let ms = Duration::from_millis;
+    assert_eq!(parse_wait_budget_for(None, false), WaitBudget::None);
+    assert_eq!(parse_wait_budget_for(None, true), WaitBudget::ByCard(ms(8)));
+    assert_eq!(parse_wait_budget_for(Some(" "), true), WaitBudget::ByCard(ms(8)));
+    assert_eq!(parse_wait_budget_for(Some("0"), true), WaitBudget::None);
+    assert_eq!(parse_wait_budget_for(Some("12"), true), WaitBudget::Asked(ms(12)));
+    assert_eq!(parse_wait_budget_for(Some("12"), false), WaitBudget::Asked(ms(12)));
+}
+
+#[cfg(test)]
+#[test]
+fn a_whole_picture_pass_is_not_left_out_by_the_cards_own_budget() {
+    let ms = Duration::from_millis;
+    assert_eq!(WaitBudget::ByCard(ms(8)).for_draw(false), Some(ms(8)));
+    assert_eq!(WaitBudget::ByCard(ms(8)).for_draw(true), None);
+    for screen in [false, true] {
+        assert_eq!(WaitBudget::Asked(ms(12)).for_draw(screen), Some(ms(12)));
+        assert_eq!(WaitBudget::None.for_draw(screen), None, "other makers' cards");
+    }
+    // The probe for a pipeline nothing is known of: within the same 8 ms there, 16 elsewhere.
+    assert_eq!(compile_drop_probe(WaitBudget::ByCard(ms(8))), ms(8));
+    assert_eq!(compile_drop_probe(WaitBudget::None), COMPILE_DROP_PROBE);
+    assert_eq!(compile_drop_probe(WaitBudget::Asked(ms(4))), COMPILE_DROP_PROBE);
 }
 
 /// Two-tier startup pipeline compilation (`VICTORY_TWO_TIER` / `XIAOHU_TWO_TIER`,
@@ -3919,6 +3995,18 @@ pub(crate) fn feed_watchdog_at(at: usize) {
     feeder();
 }
 
+/// Answers to window messages under way that last as long as the player holds
+/// the window or its menu ([`window_holds_title`]).
+static IN_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn window_holds_title(holds: bool) {
+    if holds {
+        IN_WINDOW.fetch_add(1, Ordering::Relaxed);
+    } else {
+        IN_WINDOW.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
 /// (`XIAOHU_D3D12_GBV` with the debug layer; [`crate::host::d3d12_gbv_on`]). Validation
@@ -4093,6 +4181,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else {
+        let _handed = IntelWaited::hand_over(p);
         if crate::perf_flags::cold_smooth() {
             bump_blocking(p);
         } else if INTEL_SERIALIZED.load(Ordering::Acquire) {
@@ -4336,7 +4425,8 @@ fn tell_episode() {
 
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, or the player holds the window ([`IN_WINDOW`]), or all the
+/// time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -4352,24 +4442,30 @@ fn feeder() {
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("xiaohu-watchdog-feed".into()).spawn(|| {
             xiaohu_core::threads::hint_background();
-            let mut fed = false;
+            let (mut fed, mut fed_for_window) = (false, false);
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || HOLD.load(Ordering::Relaxed)
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || feeds_always())
-                {
+                let made = WAITING.load(Ordering::Relaxed) != 0
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || HOLD.load(Ordering::Relaxed)
+                    || AT_PHASES.load(Ordering::Relaxed)
+                    || feeds_always();
+                let window = IN_WINDOW.load(Ordering::Relaxed) != 0;
+                if at != 0 && (made || window) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`xiaohu_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    if window && !fed_for_window {
+                        fed_for_window = true;
+                        tracing::info!(
+                            "title's watchdog: fed while the window is held or its menu is open (said once)"
+                        );
+                    }
+                    if made && !fed {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
@@ -4461,13 +4557,147 @@ fn claim(p: &Pending) -> bool {
     if INTEL_SERIALIZED.load(Ordering::Acquire) && WORKERS.load(Ordering::Relaxed) > 0 {
         return false;
     }
+    // Asked before the queue is locked: the disk's index, and the PC's memory.
+    let held_to = (intel_compiles() > 0 && !known_on_disk(p))
+        .then(|| (intel_compiles(), room_for_a_compile(host_memory_status())));
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != SIBLING_QUEUED && state != QUEUED && state != REQUESTED {
         return false;
     }
+    if let Some((most, room)) = held_to {
+        let compiles = Compiles {
+            by_workers: BUSY.load(Ordering::Relaxed),
+            by_frames: INTEL_FRAME_COMPILES.load(Ordering::Relaxed),
+            most,
+        };
+        if !frame_thread_compiles(p.can_compile_drop(), compiles, room) {
+            return false;
+        }
+        INTEL_FRAME_COMPILES.fetch_add(1, Ordering::Relaxed);
+        COUNTED_AS_FRAME_COMPILE.set(true);
+    }
     p.queue_state.store(MAKING, Ordering::Relaxed);
     true
+}
+
+/// How many pipelines Intel's compiler may be at together on this PC
+/// ([`intel_ram_worker_cap`]): the workers keep to it by their number, the title's threads by
+/// [`claim`]. 0 on every other maker's card, and where the count was set by hand.
+static INTEL_COMPILES: AtomicU64 = AtomicU64::new(0);
+/// Title threads that compile now under that rule. Changed under the queue's lock when one
+/// begins.
+static INTEL_FRAME_COMPILES: AtomicU64 = AtomicU64::new(0);
+/// Title threads that wait for a worker under it ([`IntelWaited`]).
+static INTEL_WAITED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread is one of [`INTEL_FRAME_COMPILES`], until [`make_here`] is done.
+    static COUNTED_AS_FRAME_COMPILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn intel_compiles() -> u64 {
+    INTEL_COMPILES.load(Ordering::Acquire)
+}
+
+/// Whether making `p` is a load from the disk, milliseconds without the compiler. On an Intel
+/// card not once the driver refused a blob in this run: then any may end in a compile.
+fn known_on_disk(p: &Pending) -> bool {
+    super::blobs::warm_map_hit(&p.key) && !(intel_compiles() > 0 && super::blobs::any_refused())
+}
+
+/// Whether the PC can take one compile more than its workers were counted for: 3 GiB free,
+/// where one takes up to 2 (`(total, free, free with the page file)`).
+fn room_for_a_compile(memory: Option<(u64, u64, u64)>) -> bool {
+    memory.is_some_and(|(_, free, commit)| free.min(commit) >= 3 << 30)
+}
+
+/// Pipelines in Intel's compiler now, and how many may be.
+#[derive(Clone, Copy, Debug)]
+struct Compiles {
+    by_workers: u64,
+    by_frames: u64,
+    most: u64,
+}
+
+/// Whether a title thread that needs a pipeline compiles it itself on an Intel card.
+///
+/// - Never one whose draw may be left out (`droppable`): a worker makes it, and the frame goes
+///   on without it.
+/// - One that has to be waited for (compute, a pass over the whole picture) while there is a
+///   place among the compiles, and one such beside them where the PC has `room`: the frame
+///   stands either way, and behind the workers' own compiles it would stand longer.
+/// - Else a worker makes it next. Each compile can take 2 GiB, and with every waiting thread at
+///   one of its own a PC with 16 GB runs out of memory.
+fn frame_thread_compiles(droppable: bool, now: Compiles, room: bool) -> bool {
+    if droppable {
+        return false;
+    }
+    now.by_workers + now.by_frames < now.most || (now.by_frames == 0 && room)
+}
+
+/// A title thread waits for `p`, which a worker makes next: as long as this lives the
+/// background workers take what is asked for too, not the urgent ones alone.
+struct IntelWaited;
+
+impl IntelWaited {
+    /// `None` where the rule is not on.
+    fn hand_over(p: &Arc<Pending>) -> Option<Self> {
+        if intel_compiles() == 0 {
+            return None;
+        }
+        INTEL_WAITED.fetch_add(1, Ordering::Relaxed);
+        let waited = IntelWaited;
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.promote(p);
+        URGENT_AVAILABLE.notify_one();
+        AVAILABLE.notify_one();
+        Some(waited)
+    }
+}
+
+impl Drop for IntelWaited {
+    fn drop(&mut self) {
+        INTEL_WAITED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether a background worker leaves what a draw asks for to the urgent workers.
+fn left_to_urgent_workers(urgent_workers: u64, hold_or_phases: bool, intel_waited: u64) -> bool {
+    urgent_workers > 0 && !hold_or_phases && intel_waited == 0
+}
+
+#[cfg(test)]
+#[test]
+fn an_intel_pcs_frame_threads_keep_to_the_number_of_compiles() {
+    let now = |by_workers, by_frames| Compiles { by_workers, by_frames, most: 3 };
+    for room in [false, true] {
+        for by_workers in 0..=3 {
+            assert!(!frame_thread_compiles(true, now(by_workers, 0), room), "its draw is left out instead");
+        }
+        // One that must be waited for: a free place.
+        assert!(frame_thread_compiles(false, now(2, 0), room));
+        assert!(frame_thread_compiles(false, now(1, 1), room));
+        assert!(!frame_thread_compiles(false, now(2, 1), room));
+    }
+    // All at work: one thread beside them, where there is memory for it.
+    assert!(frame_thread_compiles(false, now(3, 0), true));
+    assert!(!frame_thread_compiles(false, now(3, 0), false));
+    assert!(!frame_thread_compiles(false, now(3, 1), true));
+    const GIB: u64 = 1 << 30;
+    assert!(room_for_a_compile(Some((16 * GIB, 3 * GIB, 8 * GIB))));
+    assert!(!room_for_a_compile(Some((16 * GIB, 3 * GIB, 2 * GIB))));
+    assert!(!room_for_a_compile(None));
+}
+
+#[cfg(test)]
+#[test]
+fn background_workers_help_only_while_an_intel_frame_waits() {
+    // As it was on every other card: nothing ever counts there.
+    assert!(left_to_urgent_workers(2, false, 0));
+    assert!(!left_to_urgent_workers(0, false, 0));
+    assert!(!left_to_urgent_workers(2, true, 0));
+    assert!(!left_to_urgent_workers(1, false, 1));
 }
 
 /// Read at worker startup so an inline compile never parses the environment.
@@ -4520,6 +4750,9 @@ fn make_here(p: &Arc<Pending>) {
     let began = Instant::now();
     with_frame_pso_priority(boost, || p.make(None));
     let elapsed = began.elapsed();
+    if COUNTED_AS_FRAME_COMPILE.replace(false) {
+        INTEL_FRAME_COMPILES.fetch_sub(1, Ordering::Relaxed);
+    }
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     first_start::note_time(p, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
@@ -4613,6 +4846,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     if here {
         make_here(p);
     } else {
+        let _handed = IntelWaited::hand_over(p);
         bump(p);
         until_made(p, left);
     }
@@ -8552,6 +8786,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
         if here {
             make_here(p);
         } else {
+            let _handed = IntelWaited::hand_over(p);
             until_made(p, left);
         }
         look.say(p, frame, started.elapsed(), here, "in the frame's budget");
@@ -9356,7 +9591,11 @@ fn next_for_worker(index: usize, steady: usize, warm_extra: bool) -> Option<(Arc
         // During active gameplay, leave `REQUESTED` PSOs to the dedicated
         // NORMAL-priority urgent workers (2-4 threads) so 12-24 background
         // workers do not convoy on D3D12/driver PSO creation locks.
-        let use_urgent_only = URGENT_WORKERS.load(Ordering::Relaxed) > 0 && !hold_or_phases;
+        let use_urgent_only = left_to_urgent_workers(
+            URGENT_WORKERS.load(Ordering::Relaxed),
+            hold_or_phases,
+            INTEL_WAITED.load(Ordering::Relaxed),
+        );
         let popped = if use_urgent_only {
             queue.pop_queued_capped(index, bg_cap).map(|p| (p, false))
         } else {
@@ -9807,6 +10046,20 @@ fn preload_worker_counts(archive_on: bool) -> (usize, usize) {
         let ram_gib = total_phys.map(|b| b >> 30);
         let uma = crate::host::host_is_uma();
         let cap = intel_ram_worker_cap(ram_gib, uma);
+        if prepare_watch::quick_first() {
+            // The memory of the cap is what the largest programs take: only they are held to it
+            // (`prepare_watch::Watch`). Translating is no work of the driver's at all.
+            let native = prepare_watch::threads_for(cap, workers);
+            tracing::info!(
+                translate = workers,
+                workers = native,
+                giants_at_a_time = cap,
+                ram_gib = ?ram_gib,
+                uma,
+                "offline preload workers: quick programs first (XIAOHU_PREPARE_QUICK_FIRST)"
+            );
+            return (workers.clamp(1, 32), native);
+        }
         if workers > cap {
             tracing::info!(
                 requested_workers = workers,
@@ -9869,12 +10122,19 @@ enum HoldPriority {
     /// below normal, not one: the storage readers the title waits for run one
     /// below, and would have to share with the workers.
     Menu,
+    /// As `Menu`, but only while the title stands in a blocking load and asks
+    /// for its files over and over (`crate::loadwatch::title_stands_for_files`),
+    /// else as `Normal`. A worker takes its new priority with its next
+    /// pipeline: one put aside in the middle of a pipeline goes on when the
+    /// readers sleep, and the title does not run before that either.
+    Files,
 }
 
 fn parse_hold_priority(value: Option<&str>) -> HoldPriority {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("below" | "below_normal" | "0") => HoldPriority::Below,
         Some("menu") => HoldPriority::Menu,
+        Some("files") => HoldPriority::Files,
         _ => HoldPriority::Normal,
     }
 }
@@ -9892,9 +10152,17 @@ fn hold_priority() -> HoldPriority {
 /// Priority of background work nobody waits for. `held`: the start's pipelines
 /// are being made; `at_phases`: the title stands until they are; `first_start`:
 /// `XIAOHU_FIRST_START` on a cold start, minutes of compiling beside the
-/// title's own start, which then goes first (the urgent workers stay).
-fn idle_item_priority(hold: HoldPriority, held: bool, at_phases: bool, first_start: bool) -> i32 {
-    if hold == HoldPriority::Menu && held && !at_phases {
+/// title's own start, which then goes first (the urgent workers stay);
+/// `for_files`: the title stands in a blocking load.
+fn idle_item_priority(
+    hold: HoldPriority,
+    held: bool,
+    at_phases: bool,
+    first_start: bool,
+    for_files: bool,
+) -> i32 {
+    let aside = hold == HoldPriority::Menu || (hold == HoldPriority::Files && for_files);
+    if aside && held && !at_phases {
         return -2;
     }
     if hold != HoldPriority::Below && (held || at_phases) && !first_start { 0 } else { -1 }
@@ -9921,7 +10189,10 @@ fn desired_bg_priority(explicit: Option<i32>, urgent_item: bool) -> i32 {
     }
     let (held, at_phases) = (HOLD.load(Ordering::Relaxed), AT_PHASES.load(Ordering::Relaxed));
     let first_start = (held || at_phases) && first_start::on() && is_cold_session();
-    idle_item_priority(hold_priority(), held, at_phases, first_start)
+    let hold = hold_priority();
+    let for_files =
+        hold == HoldPriority::Files && held && crate::loadwatch::title_stands_for_files();
+    idle_item_priority(hold, held, at_phases, first_start, for_files)
 }
 
 fn set_current_thread_priority(priority: i32) {
@@ -10226,6 +10497,11 @@ fn workers() -> bool {
             && crate::intelgen::intel_worker_cap()
             && !worker_count_forced())
         .then(|| intel_ram_worker_cap(total_phys.map(|b| b >> 30), crate::host::host_is_uma()));
+        if let Some(cap) = intel_cap
+            && !crate::intelgen::intel_frame_compiles()
+        {
+            INTEL_COMPILES.store(cap as u64, Ordering::Release);
+        }
         let (workers, urgent_count) = if let Some(pool) = first_pool {
             (pool.bg, pool.urgent)
         } else if let Some(cap) = intel_cap {
@@ -11831,6 +12107,50 @@ mod amd_guard {
     pub(super) const SLOTS: usize = 64;
     const MAX_CRASHED_WORKERS: usize = 4;
     const STUCK_WATCHDOG_SECS: u64 = 120;
+    /// How often the guard looks once a worker was lost.
+    const STUCK_LOOK_MS: u32 = 5_000;
+    /// A look that took this long was no wait of [`STUCK_LOOK_MS`]: the PC slept,
+    /// or the whole process stood.
+    const STOOD_AFTER: Duration = Duration::from_secs(10);
+
+    /// `XIAOHU_SLEEP_GUARD` (alias `VICTORY_SLEEP_GUARD`), on by default: time
+    /// the PC slept is not the driver's.
+    fn sleep_guard() -> bool {
+        xiaohu_core::switch::asked_either("XIAOHU_SLEEP_GUARD", "VICTORY_SLEEP_GUARD").unwrap_or(true)
+    }
+
+    /// Whether the driver's compiler stands still after it lost a worker: work
+    /// under way and nothing made or loaded for [`STUCK_WATCHDOG_SECS`].
+    pub(super) struct StuckWatch {
+        made: u64,
+        since: Instant,
+        sleep_guard: bool,
+    }
+
+    impl StuckWatch {
+        pub(super) fn new(now: Instant, made: u64, sleep_guard: bool) -> Self {
+            Self { made, since: now, sleep_guard }
+        }
+
+        /// The time starts anew at `now`.
+        fn restart(&mut self, now: Instant) {
+            self.since = now;
+        }
+
+        /// The look at `now`, after a wait that took `waited`. A compiler that was
+        /// at work when the PC went to sleep had no time to go on either: the
+        /// first look after it must not take the night for a driver that hangs.
+        pub(super) fn look(&mut self, now: Instant, waited: Duration, made: u64, busy: bool) -> bool {
+            let slept = self.sleep_guard && waited >= STOOD_AFTER;
+            if made != self.made || !busy || slept {
+                self.made = made;
+                self.restart(now);
+                return false;
+            }
+            now.saturating_duration_since(self.since).as_secs() >= STUCK_WATCHDOG_SECS
+        }
+    }
+
     const EXCEPTION_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
     const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
     const ACCESS_VIOLATION_READ: usize = 0;
@@ -12316,11 +12636,14 @@ mod amd_guard {
                 .name("xiaohu-amd-guard".into())
                 .spawn(move || {
                     let mut saw_crash = false;
-                    let mut last_progress_count = super::super::blobs::MADE.load(Ordering::Relaxed)
-                        + super::super::blobs::LOADED.load(Ordering::Relaxed);
-                    let mut last_progress_at = Instant::now();
+                    let made = || {
+                        super::super::blobs::MADE.load(Ordering::Relaxed)
+                            + super::super::blobs::LOADED.load(Ordering::Relaxed)
+                    };
+                    let mut stuck = StuckWatch::new(Instant::now(), made(), sleep_guard());
                     loop {
-                        let wait_ms = if saw_crash { 5_000 } else { u32::MAX };
+                        let wait_ms = if saw_crash { STUCK_LOOK_MS } else { u32::MAX };
+                        let before = Instant::now();
                         // SAFETY: live Win32 event.
                         unsafe {
                             windows_sys::Win32::System::Threading::WaitForSingleObject(
@@ -12328,12 +12651,13 @@ mod amd_guard {
                                 wait_ms,
                             );
                         }
+                        let waited = before.elapsed();
                         for entry in &REGISTRY {
                             if !entry.crashed.swap(false, Ordering::AcqRel) {
                                 continue;
                             }
                             saw_crash = true;
-                            last_progress_at = Instant::now();
+                            stuck.restart(Instant::now());
                             let urgent = entry.urgent.load(Ordering::Relaxed);
                             let fault_access = entry.fault_access.load(Ordering::Relaxed);
                             let fault_addr = entry.fault_addr.load(Ordering::Relaxed);
@@ -12387,19 +12711,10 @@ mod amd_guard {
                             }
                             spawn_replacement(explicit, urgent, n);
                         }
-                        if saw_crash {
-                            let now_count = super::super::blobs::MADE.load(Ordering::Relaxed)
-                                + super::super::blobs::LOADED.load(Ordering::Relaxed);
-                            if now_count != last_progress_count {
-                                last_progress_count = now_count;
-                                last_progress_at = Instant::now();
-                            } else if BUSY.load(Ordering::Relaxed) == 0 {
-                                last_progress_at = Instant::now();
-                            } else if last_progress_at.elapsed().as_secs() >= STUCK_WATCHDOG_SECS {
-                                crate::host::fail(format_args!(
-                                    "AMD compiler guard: no pipeline created or loaded for {STUCK_WATCHDOG_SECS} s after an amdxc64.dll worker crash; driver compiler appears deadlocked"
-                                ));
-                            }
+                        if saw_crash && stuck.look(Instant::now(), waited, made(), BUSY.load(Ordering::Relaxed) != 0) {
+                            crate::host::fail(format_args!(
+                                "AMD compiler guard: no pipeline created or loaded for {STUCK_WATCHDOG_SECS} s after an amdxc64.dll worker crash; driver compiler appears deadlocked"
+                            ));
                         }
                     }
                 });
@@ -12458,12 +12773,17 @@ fn preload_early_start() -> bool {
 /// flushed to disk during `preload --all`, before Stage 2 begins.
 pub type Tier1ReadyCallback = Arc<dyn Fn(usize, usize) + Send + Sync>;
 
+/// See [`PreloadOptions::on_leave`].
+pub type PreloadLeaveCallback = Arc<dyn Fn(&PreloadReport) -> i32 + Send + Sync>;
+
 #[path = "crash_journal.rs"]
 pub(super) mod crash_journal;
 #[path = "first_start.rs"]
 pub(super) mod first_start;
 #[path = "preload_process.rs"]
 pub(super) mod preload_process;
+#[path = "prepare_watch.rs"]
+mod prepare_watch;
 #[path = "refused.rs"]
 pub(super) mod refused;
 pub use preload_process::run_child as run_preload_child;
@@ -12483,7 +12803,9 @@ pub(super) fn intel_preload_processes() -> Option<usize> {
     let forced = std::env::var("XIAOHU_INTEL_PRELOAD_PROCS_FORCE")
         .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"));
     let total = host_memory_status().map(|(total, _, _)| total);
-    let n = if forced { asked } else { intel_preload_processes_for_ram(asked, total) };
+    // Built-in graphics share the PC's memory: two, as for compiles ([`intel_ram_worker_cap`]).
+    let most = if crate::host::host_is_uma() { 2 } else { usize::MAX };
+    let n = if forced { asked } else { intel_preload_processes_for_ram(asked, total).min(most) };
     if n < asked {
         tracing::info!(
             asked,
@@ -12539,6 +12861,10 @@ pub struct PreloadOptions {
     pub cancel_flag: Option<Arc<AtomicBool>>,
     /// Optional checkpoint hook called once Tier-1 is flushed during `--all`.
     pub on_tier1_ready: Option<Tier1ReadyCallback>,
+    /// Called instead of returning when a thread will not come back from the
+    /// driver's compiler ([`prepare_watch`]): says and stamps what was made and
+    /// answers the exit code. The program ends right after.
+    pub on_leave: Option<PreloadLeaveCallback>,
 }
 
 impl std::fmt::Debug for PreloadOptions {
@@ -12550,6 +12876,7 @@ impl std::fmt::Debug for PreloadOptions {
             .field("cancel_file", &self.cancel_file)
             .field("has_cancel_flag", &self.cancel_flag.is_some())
             .field("has_on_tier1_ready", &self.on_tier1_ready.is_some())
+            .field("has_on_leave", &self.on_leave.is_some())
             .finish()
     }
 }
@@ -12745,14 +13072,19 @@ struct PreloadSchedState<T, P> {
     pin_lru: VecDeque<usize>,
     max_pins: usize,
     active_workers: usize,
+    /// With [`prepare_watch::Order::QuickFirst`] each group's rank, else 0, and
+    /// the rank the scan has come to: a consumer of a pinned stage goes before
+    /// its turn only within it.
+    ranks: Vec<u8>,
+    rank_now: u8,
 }
 
 /// Conflict-free shared-stage work scheduler with a bounded reference-counted
 /// live-PSO pin cache for offline `preload`.
 ///
-/// By default (`tiered == false`), orders groups compute-first then LPT
+/// By default ([`prepare_watch::Order::Weight`]), orders groups compute-first then LPT
 /// descending so heavy compute shaders start immediately and shared-stage
-/// live-PSO pins stay intact across the full catalog. When `tiered == true`
+/// live-PSO pins stay intact across the full catalog. With `Order::Tiered`
 /// (opt-in `XIAOHU_LAUNCHER_EARLY_START=1`), orders groups by priority
 /// `tier ASC` (opening -> common -> world) before LPT. Prevents multiple
 /// workers from compiling the same uncompiled shared shader stage
@@ -12765,8 +13097,31 @@ struct PreloadScheduler<T, P> {
 }
 
 impl<T, P> PreloadScheduler<T, P> {
-    fn new(mut groups: Vec<PreloadTupleGroup<T>>, max_pins: usize, tiered: bool) -> Self {
+    #[cfg(test)]
+    fn new(groups: Vec<PreloadTupleGroup<T>>, max_pins: usize, tiered: bool) -> Self {
+        use prepare_watch::Order;
+        Self::ordered(groups, max_pins, if tiered { Order::Tiered } else { Order::Weight })
+    }
+
+    fn ordered(
+        mut groups: Vec<PreloadTupleGroup<T>>,
+        max_pins: usize,
+        order: prepare_watch::Order,
+    ) -> Self {
+        let quick_first = order == prepare_watch::Order::QuickFirst;
+        let tiered = order == prepare_watch::Order::Tiered;
+        let rank = |g: &PreloadTupleGroup<T>| {
+            if quick_first { prepare_watch::rank(g.tier, g.weight) } else { 0 }
+        };
         groups.sort_unstable_by(|a, b| {
+            if quick_first {
+                return rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| a.weight.cmp(&b.weight))
+                    .then_with(|| b.is_compute.cmp(&a.is_compute))
+                    .then_with(|| b.items.len().cmp(&a.items.len()))
+                    .then_with(|| a.tie_key.cmp(&b.tie_key));
+            }
             let tier_ord = if tiered {
                 a.tier.cmp(&b.tier)
             } else {
@@ -12817,8 +13172,11 @@ impl<T, P> PreloadScheduler<T, P> {
         }
 
         let len = groups.len();
+        let ranks = groups.iter().map(rank).collect();
         Self {
             state: Mutex::new(PreloadSchedState {
+                ranks,
+                rank_now: 0,
                 groups: groups.into_iter().map(Some).collect(),
                 group_shared,
                 taken: vec![false; len],
@@ -12896,6 +13254,7 @@ impl<T, P> PreloadScheduler<T, P> {
                 if state.taken[idx] {
                     continue;
                 }
+                state.rank_now = state.ranks[idx];
                 if Self::conflicts(&state, idx) {
                     state.deferred.push_back(idx);
                     continue;
@@ -12953,7 +13312,8 @@ impl<T, P> PreloadScheduler<T, P> {
                 }
                 if let Some(consumers) = state.stage_consumers.remove(&sid) {
                     for cidx in consumers {
-                        if !state.taken[cidx] {
+                        // (One of a later rank is not lost: the scan comes to it.)
+                        if !state.taken[cidx] && state.ranks[cidx] <= state.rank_now {
                             state.priority_ready.push_back(cidx);
                         }
                     }
@@ -13018,7 +13378,7 @@ fn prepare_preload_stage(
     translate_workers: usize,
     prep_workers: usize,
     force: bool,
-    tiered: bool,
+    order: prepare_watch::Order,
     built_blob_keys: &HashSet<[u8; 16]>,
     done_count: &AtomicUsize,
     failed_count: &AtomicUsize,
@@ -13099,12 +13459,19 @@ fn prepare_preload_stage(
         .map(|((p, tier), meta)| (p, tier, meta))
         .collect();
     let can_preskip = !force && !super::blobs::driver_changed();
-    let dedup = dedup_preload_items(
+    let mut dedup = dedup_preload_items(
         planned,
         built_blob_keys,
         can_preskip,
         super::blobs::on_disk_key_now,
     );
+    if order == prepare_watch::Order::QuickFirst {
+        // Thousands of small ones come first: by their code alone the time left would be told
+        // many times too long.
+        for (item, _, _) in &mut dedup.items {
+            item.weight = item.weight.saturating_add(prepare_watch::ANY);
+        }
+    }
 
     if dedup.skipped_unusable > 0 {
         failed_count.fetch_add(dedup.skipped_unusable, Ordering::Relaxed);
@@ -13159,7 +13526,7 @@ fn prepare_preload_stage(
     let tuple_groups: Vec<PreloadTupleGroup<PreloadItem>> = grouped
         .into_values()
         .map(|(mut items, stage_ids, stage_count)| {
-            if tiered {
+            if order != prepare_watch::Order::Weight {
                 items.sort_by_key(|it| it.tier);
             }
             let tier = items[0].tier;
@@ -13177,7 +13544,7 @@ fn prepare_preload_stage(
         .collect();
     let group_count = tuple_groups.len();
     let max_pins = if is_low_ram_host() { 64 } else { 256 };
-    let scheduler = Arc::new(PreloadScheduler::new(tuple_groups, max_pins, tiered));
+    let scheduler = Arc::new(PreloadScheduler::ordered(tuple_groups, max_pins, order));
     (
         Some(PreparedPreloadStage { scheduler, group_count, total_weight }),
         dedup_skipped,
@@ -13195,6 +13562,7 @@ fn execute_preload_group(
     shared: SharedStages,
     force: bool,
     record_built: bool,
+    watch: Option<&prepare_watch::Watch>,
     done_weight: &AtomicU64,
     done_count: &AtomicUsize,
     failed_count: &AtomicUsize,
@@ -13205,12 +13573,35 @@ fn execute_preload_group(
     let mut tuple_pin: Option<Arc<PinnedPso>> = None;
     let mut group_failed = 0usize;
     let mut local_built = Vec::new();
+    let watched = watch.map(|w| {
+        let keys: Vec<String> = group
+            .items
+            .iter()
+            .flat_map(|it| std::iter::once(&it.pending.key).chain(it.aliases.iter().map(|(k, _)| k)))
+            .cloned()
+            .collect();
+        (w, Arc::new(keys))
+    });
+    let mut begun = 0usize;
     for item in group.items {
         if is_cancelled() {
             break;
         }
         let p = &item.pending;
-        pace_worker_compile();
+        let turn = match &watched {
+            Some((w, keys)) => {
+                let giant = pipeline_weight(p) >= prepare_watch::GIANT;
+                let Some(turn) = w.enter(keys, begun, p.named(), giant, is_cancelled) else {
+                    break;
+                };
+                Some(turn)
+            }
+            None => {
+                pace_worker_compile();
+                None
+            }
+        };
+        begun += 1 + item.aliases.len();
         BUSY.fetch_add(1, Ordering::Relaxed);
         let keep_this = want_group_pin && tuple_pin.is_none();
         let ((ok, pso_opt), passed) =
@@ -13231,6 +13622,7 @@ fn execute_preload_group(
                 ),
             });
         BUSY.fetch_sub(1, Ordering::Relaxed);
+        drop(turn);
         if let Some(pso) = pso_opt {
             let pinned = Arc::new(PinnedPso(Some(pso)));
             if !shared.is_empty() {
@@ -13331,9 +13723,18 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     };
 
     let use_tiered = !opts.used_only && preload_early_start();
-    let only_seen_compute = if opts.used_only || use_tiered {
+    let watch = prepare_watch::Watch::open(opts.force);
+    let order = if watch.is_some() {
+        prepare_watch::Order::QuickFirst
+    } else if use_tiered {
+        prepare_watch::Order::Tiered
+    } else {
+        prepare_watch::Order::Weight
+    };
+    let want_tiers = order != prepare_watch::Order::Weight;
+    let only_seen_compute = if opts.used_only || want_tiers {
         warm_early_keys();
-        if use_tiered {
+        if want_tiers {
             let _ = builtin_early_keys();
         }
         seen_compute_only()
@@ -13367,7 +13768,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         let has_quad = has_graphics
             && (with_variant.contains(&key)
                 || (quad_prewarm() && graphics.as_deref().is_some_and(|g| g.takes_quad_mask())));
-        let (base_wanted, base_tier) = if opts.used_only || use_tiered {
+        let (base_wanted, base_tier) = if opts.used_only || want_tiers {
             let is_tier1 = listed_is_tier1_with(&item, has_graphics, &key, only_seen_compute)
                 || (has_graphics && drawn_before(&key));
             let wanted = !opts.used_only || is_tier1;
@@ -13378,7 +13779,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                 all_total += 1;
                 return;
             }
-            let tier = if use_tiered {
+            let tier = if want_tiers {
                 let is_compute = matches!(item.shaders(), [(stage, _)] if *stage == "compute");
                 let is_bake = item.shaders().iter().any(|&(_, hash)| {
                     let hex = super::created::hex_u64(hash);
@@ -13428,7 +13829,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             let quad = Arc::new(Pending::quad_of(&p));
             if seen.insert(quad.key.clone()) {
                 all_total += 1;
-                let quad_tier = if use_tiered {
+                let quad_tier = if want_tiers {
                     if base_tier == PRELOAD_TIER_OPENING {
                         PRELOAD_TIER_OPENING
                     } else {
@@ -13492,7 +13893,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                     || (quad_prewarm()
                         && graphics.as_deref().is_some_and(|g| g.takes_quad_mask())));
             drop(graphics);
-            let (base_wanted, base_tier) = if opts.used_only || use_tiered {
+            let (base_wanted, base_tier) = if opts.used_only || want_tiers {
                 let is_tier1 = listed_is_tier1_with(&item, has_graphics, &key, only_seen_compute)
                     || (has_graphics && drawn_before(&key));
                 let wanted = !opts.used_only || is_tier1;
@@ -13500,7 +13901,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                     all_total += 1;
                     continue;
                 }
-                let tier = if use_tiered {
+                let tier = if want_tiers {
                     let is_compute =
                         matches!(item.shaders(), [(stage, _)] if *stage == "compute");
                     let is_bake = item.shaders().iter().any(|&(_, hash)| {
@@ -13587,7 +13988,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                         let quad = Arc::new(Pending::quad_of(&p));
                         if seen.insert(quad.key.clone()) {
                             all_total += 1;
-                            let quad_tier = if use_tiered {
+                            let quad_tier = if want_tiers {
                                 if c.base_tier == PRELOAD_TIER_OPENING {
                                     PRELOAD_TIER_OPENING
                                 } else {
@@ -13663,6 +14064,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     // asked for do we split into Stage 1 (Tier 0/1) -> `tier1_ready` -> Stage 2.
     let mut warm_hits = 0usize;
     let mut skipped_left_out = 0usize;
+    let mut too_long_before = 0usize;
     let mut stage1_total = 0usize;
     let mut stage1_work: Vec<(Arc<Pending>, u8)> = Vec::new();
     let mut stage2_work: Vec<(Arc<Pending>, u8)> = Vec::new();
@@ -13675,6 +14077,9 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             || p.shaders.is_empty()
         {
             skipped_left_out += 1;
+        } else if watch.as_ref().is_some_and(|w| w.left_out(p.key())) {
+            skipped_left_out += 1;
+            too_long_before += 1;
         } else if !opts.force && super::blobs::warm_map_hit(p.key()) {
             warm_hits += 1;
         } else if !use_tiered || tier <= PRELOAD_TIER_COMMON {
@@ -13682,6 +14087,11 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         } else {
             stage2_work.push((p, tier));
         }
+    }
+    if too_long_before > 0 {
+        println!(
+            "[preload] left out: {too_long_before} pipelines the driver did not finish in an earlier preparation (tried again after a driver update)"
+        );
     }
     if warm_hits > 0 {
         super::blobs::PASSED_OVER.fetch_add(warm_hits as u64, Ordering::Relaxed);
@@ -13704,7 +14114,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         translate_workers,
         prep_workers,
         opts.force,
-        use_tiered,
+        order,
         &HashSet::new(),
         &done_count,
         &failed_count,
@@ -13781,6 +14191,31 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         })
     };
 
+    // Ends the program from the progress thread, with threads still in the driver.
+    let leave = |w: &prepare_watch::Watch| -> ! {
+        let stuck = w.stuck();
+        let done = done_count.load(Ordering::Relaxed);
+        let cancelled = is_cancelled() || done + stuck < total;
+        if cancelled {
+            super::blobs::flush_writers_barrier();
+        } else {
+            super::blobs::wait_for_writer_idle();
+        }
+        let since = |now: &AtomicU64, base: usize| (now.load(Ordering::Relaxed) as usize).saturating_sub(base);
+        let report = PreloadReport {
+            total,
+            cached: since(&super::blobs::LOADED, base_loaded) + since(&super::blobs::PASSED_OVER, base_passed),
+            compiled: since(&super::blobs::MADE, base_made),
+            failed: failed_count.load(Ordering::Relaxed) + stuck,
+            dedup_skipped: dedup_skipped.load(Ordering::Relaxed),
+            tier1_ready: tier1_ready_flag.load(Ordering::Acquire) || !cancelled,
+            elapsed_s: began.elapsed().as_secs_f64(),
+            cancelled,
+        };
+        let code = opts.on_leave.as_ref().map_or(if cancelled { 130 } else { 0 }, |f| f(&report));
+        prepare_watch::end_program(code)
+    };
+
     if let Some(count) = processes.filter(|&n| n > 1) {
         let mut pool = preload_process::Pool::new(count, &recipes, &recipe_bytes);
         let mut built = HashSet::new();
@@ -13795,7 +14230,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             emit_tier1_ready();
         }
         let (stage, skipped, _) = prepare_preload_stage(
-            stage2_work, translate_workers, prep_workers, opts.force, use_tiered, &built,
+            stage2_work, translate_workers, prep_workers, opts.force, order, &built,
             &done_count, &failed_count, &is_cancelled,
         );
         dedup_skipped.fetch_add(skipped, Ordering::Relaxed);
@@ -13826,7 +14261,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                 translate_workers,
                 prep_workers,
                 opts.force,
-                use_tiered,
+                order,
                 &built_snap,
                 &done_count,
                 &failed_count,
@@ -13874,6 +14309,15 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             let progress_handle = s.spawn(|| {
                 let mut last_done = stage_initial_done;
                 let mut ticks = 0u32;
+                let mut cancelled_at = None;
+                // The launcher was closed: nobody reads any more, and nobody waits for the end.
+                let say = |line: String| {
+                    if watch.is_none() {
+                        println!("{line}");
+                    } else if std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{line}\n")).is_err() {
+                        cancel_flag.store(true, Ordering::Release);
+                    }
+                };
                 let mut done_guard = progress_done.0.lock().unwrap_or_else(|e| e.into_inner());
                 while !*done_guard {
                     let (guard, _) = progress_done
@@ -13884,7 +14328,27 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                     if *done_guard {
                         break;
                     }
-                    let _ = is_cancelled();
+                    let cancelled = is_cancelled();
+                    if let Some(w) = &watch {
+                        let now = Instant::now();
+                        let seen = w.look(now);
+                        for (name, secs) in seen.given_up {
+                            say(format!(
+                                "[preload] given up after {secs} s in the graphics driver, the others go on: {name}"
+                            ));
+                        }
+                        let preparing = || {
+                            matches!(
+                                *stage2_slot.0.lock().unwrap_or_else(|e| e.into_inner()),
+                                Stage2Slot::Preparing
+                            )
+                        };
+                        if prepare_watch::waited_enough(&mut cancelled_at, cancelled, now)
+                            || (seen.stands && !preparing())
+                        {
+                            leave(w);
+                        }
+                    }
                     ticks = ticks.wrapping_add(1);
                     if ticks.is_multiple_of(5) {
                         super::blobs::save_warm_map();
@@ -13917,13 +14381,13 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                     };
                     last_done = done;
                     if let Some(eta) = eta_s {
-                        println!(
+                        say(format!(
                             "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {avg_rate:.1}/s | {elapsed:.0}s | eta: {eta}s"
-                        );
+                        ));
                     } else {
-                        println!(
+                        say(format!(
                             "[preload] {done} / {total} ({pct:.1}%) | cached: {cached} | compiled: {compiled} | failed: {failed} | {inst_rate:.1}/s | {elapsed:.0}s"
-                        );
+                        ));
                     }
                 }
             });
@@ -13932,6 +14396,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
             for _ in 0..workers {
                 let first_sched = &first_stage.scheduler;
                 let stage1_groups_left = &stage1_groups_left;
+                let watch = watch.as_ref();
                 let stage1_failed = &stage1_failed;
                 let stage1_built_keys = &stage1_built_keys;
                 let stage2_slot = &stage2_slot;
@@ -13954,6 +14419,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                             shared,
                             opts.force,
                             first_is_stage1 && has_stage2,
+                            watch,
                             done_weight,
                             done_count,
                             failed_count,
@@ -14006,7 +14472,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                                     translate_workers,
                                     prep_workers,
                                     opts.force,
-                                    use_tiered,
+                                    order,
                                     &built_snap,
                                     done_count,
                                     failed_count,
@@ -14041,6 +14507,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
                                 shared,
                                 opts.force,
                                 false,
+                                watch,
                                 done_weight,
                                 done_count,
                                 failed_count,
@@ -15679,19 +16146,25 @@ mod tests {
             assert_eq!(parse_hold_priority(Some(below)), HoldPriority::Below);
         }
         assert_eq!(parse_hold_priority(Some(" Menu ")), HoldPriority::Menu);
-        use HoldPriority::{Below, Menu, Normal};
+        assert_eq!(parse_hold_priority(Some("Files")), HoldPriority::Files);
+        use HoldPriority::{Below, Files, Menu, Normal};
         // (while the pipelines are made, once the title waits for them, in play)
-        for (hold, first, want) in [
-            (Normal, false, [0, 0, -1]),
-            (Normal, true, [-1, -1, -1]),
-            (Below, false, [-1, -1, -1]),
-            (Menu, false, [-2, 0, -1]),
-            (Menu, true, [-2, -1, -1]),
+        for (hold, first, for_files, want) in [
+            (Normal, false, false, [0, 0, -1]),
+            (Normal, false, true, [0, 0, -1]),
+            (Normal, true, false, [-1, -1, -1]),
+            (Below, false, true, [-1, -1, -1]),
+            (Menu, false, false, [-2, 0, -1]),
+            (Menu, true, false, [-2, -1, -1]),
+            (Files, false, false, [0, 0, -1]),
+            (Files, false, true, [-2, 0, -1]),
+            (Files, true, true, [-2, -1, -1]),
         ] {
-            let got = [(true, false), (true, true), (false, false)].map(|(h, p)| idle_item_priority(hold, h, p, first));
-            assert_eq!(got, want, "{hold:?} first={first}");
+            let got = [(true, false), (true, true), (false, false)]
+                .map(|(h, p)| idle_item_priority(hold, h, p, first, for_files));
+            assert_eq!(got, want, "{hold:?} first={first} for_files={for_files}");
         }
-        assert_eq!(idle_item_priority(Normal, false, true, false), 0, "the title's second batch");
+        assert_eq!(idle_item_priority(Normal, false, true, false, false), 0, "the title's second batch");
 
         let s = Duration::from_secs;
         assert_eq!(preload_exit_code(5, s(0), s(120)), None);
@@ -16445,6 +16918,38 @@ mod leave_out_tests {
         let old = strike_line("pipe-d", "otherfp", "compute 02");
         let struck = super::amd_guard::parse_struck(&format!("{text}{once}\n{old}\n# strike pipe-e"), fp);
         assert_eq!(struck, std::collections::HashSet::from(["pipe-a".to_owned(), "pipe-c".to_owned()]));
+    }
+
+    #[test]
+    fn a_night_asleep_is_no_compiler_that_hangs() {
+        use super::amd_guard::StuckWatch;
+        use std::time::{Duration, Instant};
+        let look = Duration::from_secs(5);
+        let night = Duration::from_secs(8 * 3600);
+        let t = Instant::now();
+        // The looks of 5 s until the guard gives the driver up.
+        let gives_up = |watch: &mut StuckWatch, from: Instant| {
+            (1..=100u32).find(|&n| watch.look(from + look * n, look, 7, true))
+        };
+        let mut watch = StuckWatch::new(t, 7, true);
+        assert_eq!(gives_up(&mut watch, t), Some(24), "120 s of standing still");
+
+        // Asleep with a pipeline under way: not given up on waking, and the
+        // compiler has its whole time again.
+        let mut watch = StuckWatch::new(t, 7, true);
+        assert!(!watch.look(t + night, night, 7, true));
+        assert_eq!(gives_up(&mut watch, t + night), Some(24));
+        // Switched off: as it was.
+        let mut watch = StuckWatch::new(t, 7, false);
+        assert!(watch.look(t + night, night, 7, true));
+
+        // One made, or none under way, begins the time anew.
+        let late = t + Duration::from_secs(119);
+        let mut watch = StuckWatch::new(t, 7, true);
+        assert!(!watch.look(late, look, 8, true));
+        assert!(!watch.look(late + look, look, 8, true));
+        let mut watch = StuckWatch::new(t, 7, true);
+        assert!(!watch.look(t + Duration::from_secs(500), look, 7, false));
     }
 
     #[test]
@@ -17277,6 +17782,46 @@ quad short
         for on in [Some("1"), Some(" 1 "), Some("on"), Some("TRUE"), Some("yes")] {
             assert!(parse_preload_early_start(on), "{on:?}");
         }
+    }
+
+    #[test]
+    fn quick_first_takes_small_ones_first_and_no_pin_pulls_a_giant_forward() {
+        use super::prepare_watch::{GIANT, Order};
+        use super::{
+            ActivePreloadGroup, PRELOAD_TIER_COMMON, PRELOAD_TIER_OPENING, PreloadScheduler,
+            PreloadTupleGroup,
+        };
+
+        let mk = |id: usize, tier: u8, weight: usize, s1: usize| PreloadTupleGroup {
+            tie_key: format!("{id:04}"),
+            items: vec![id],
+            tier,
+            is_compute: s1 == 0,
+            weight,
+            stage_ids: [id, s1],
+            stage_count: if s1 == 0 { 0 } else { 2 },
+        };
+        let sched: PreloadScheduler<usize, usize> = PreloadScheduler::ordered(
+            vec![
+                mk(1, PRELOAD_TIER_COMMON, GIANT * 4, 0),
+                mk(2, PRELOAD_TIER_OPENING, GIANT, 100),
+                mk(3, PRELOAD_TIER_COMMON, 10, 0),
+                mk(4, PRELOAD_TIER_OPENING, 5_000, 200),
+                mk(5, PRELOAD_TIER_OPENING, 20, 100),
+                mk(6, PRELOAD_TIER_OPENING, 9_000, 100),
+            ],
+            4,
+            Order::QuickFirst,
+        );
+        let mut order = Vec::new();
+        while let Some((g, sh)) = sched.pop(&|| false) {
+            order.push(g.items[0]);
+            let mut active = ActivePreloadGroup::new(&sched, sh);
+            active.set_pin(std::sync::Arc::new(0));
+            active.finish();
+        }
+        // 5 pins what 6 and 2 share: 6 goes right after it, the giant 2 waits for its turn.
+        assert_eq!(order, [5, 6, 4, 3, 2, 1]);
     }
 
     #[test]

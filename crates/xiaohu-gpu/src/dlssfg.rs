@@ -9791,6 +9791,7 @@ fn pacer<const MODS: bool>() {
     }
 
     crate::host::frame_thread();
+    xiaohu_core::threads::stand_with_light_threads();
     xiaohu_core::threads::promote_critical_thread(xiaohu_core::threads::CriticalTier::FrameCore);
     let Some(host) = crate::host::host() else { return };
     let timer = HighResTimer::new();

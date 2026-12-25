@@ -380,7 +380,106 @@ fn install_ctrl_c_handler(flag: Arc<AtomicBool>) {
 /// sources, version, active replacement shaders (`shader-replace/`), and
 /// normalized shader switches.
 pub fn compute_shader_key(settings_file: Option<&Path>) -> String {
-    fingerprint(KeyInputs::Requested(settings_file.map(|p| read_settings_kv(p, std::env::vars().collect()))))
+    let settings = settings_file.map(|p| read_settings_kv(p, std::env::vars().collect()));
+    // Without a file it is this start that is asked about, and ray tracing chosen in `settings.ini`
+    // alone is in no variable: `run` has already taken it into its decision.
+    let ini = settings.is_none().then(xiaohu_hle::hwrt_policy::decision).and_then(|d| {
+        (d.source == xiaohu_hle::hwrt_policy::HwRtSource::ExplicitIni).then_some(if d.enabled { "on" } else { "off" })
+    });
+    fingerprint_with_ini(KeyInputs::Requested(settings), ini, env!("CARGO_PKG_VERSION"))
+}
+
+/// `ray_tracing` in the title's `settings.ini` as `run` takes it: nothing where `victory-settings.txt`
+/// puts the row back to its default with an empty line (`cleared`).
+fn ini_ray_tracing(game_dir: Option<&Path>, cleared: bool) -> Option<String> {
+    if cleared {
+        return None;
+    }
+    let ini = settings_ini(game_dir)?;
+    let value = xiaohu_hle::settings::layer_reader(&ini);
+    value("ray_tracing")
+}
+
+/// The title's `settings.ini` that `run` reads.
+fn settings_ini(game_dir: Option<&Path>) -> Option<PathBuf> {
+    match std::env::var_os("XIAOHU_SETTINGS_INI").filter(|v| !v.is_empty()) {
+        Some(named) => Some(PathBuf::from(named)),
+        None => title_settings_ini(game_dir),
+    }
+}
+
+/// The folder compiled pipelines are kept in, as `run` takes it: `XIAOHU_PIPELINE_CACHE_DIR`, else
+/// `pipeline_cache_dir` of `settings.ini`, else the cache's `pipelines`.
+fn pipelines_dir_in(cache_dir: &Path, game_dir: Option<&Path>) -> PathBuf {
+    let env = env_os_non_blank("XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR");
+    let setting = settings_ini(game_dir)
+        .and_then(|ini| xiaohu_hle::settings::layer_value(&ini, "pipeline_cache_dir"));
+    pipelines_dir_from(cache_dir, env.as_deref(), setting.as_deref())
+}
+
+fn pipelines_dir_from(cache_dir: &Path, env: Option<&std::ffi::OsStr>, setting: Option<&str>) -> PathBuf {
+    let own = cache_dir.join("pipelines");
+    let Some((dir, _)) = xiaohu_core::config::pipelines_override(env, setting) else {
+        return own;
+    };
+    xiaohu_core::config::cache_dir_at(&dir).unwrap_or_else(|e| {
+        tracing::warn!(
+            "pipeline cache: {} cannot be used ({e:#}); the cache's pipelines folder is used",
+            dir.display()
+        );
+        own
+    })
+}
+
+/// Hardware ray tracing as a start with these settings decides it. `get`: a variable of the settings asked about.
+fn requested_hw_rt(get: impl Fn(&str) -> Option<String>, ini_ray_tracing: Option<&str>) -> bool {
+    xiaohu_hle::hwrt_policy::resolve_with_overrides(
+        get("XIAOHU_HW_RT").as_deref(),
+        get("VICTORY_HW_RT").as_deref(),
+        ini_ray_tracing,
+    )
+    .enabled
+}
+
+/// The variable `key` of the settings asked about: of `settings`, else of this process.
+fn requested_value(settings: Option<&BTreeMap<String, String>>, key: &str) -> Option<String> {
+    match settings {
+        Some(kv) => kv.get(key).map(|v| v.trim().to_owned()),
+        None => std::env::var(key).ok().map(|v| v.trim().to_owned()),
+    }
+}
+
+#[cfg(not(test))]
+fn title_settings_ini(game_dir: Option<&Path>) -> Option<PathBuf> {
+    let cfg = xiaohu_core::Config::load().ok()?;
+    Some(crate::run::settings_ini_in(&cfg.data_dir, game_dir.or(cfg.game_dir.as_deref())))
+}
+
+/// A test names its file in `XIAOHU_SETTINGS_INI`; the player's own is never looked for.
+#[cfg(test)]
+fn title_settings_ini(_game_dir: Option<&Path>) -> Option<PathBuf> {
+    None
+}
+
+const HW_RT_KEYS: [&str; 2] = ["VICTORY_HW_RT", "XIAOHU_HW_RT"];
+
+/// Whether `settings_file` puts ray tracing back to its default with an empty line.
+fn hw_rt_cleared_in(settings_file: &Path) -> bool {
+    let entries = xiaohu_core::config::read_settings_text(settings_file)
+        .map(|text| xiaohu_core::config::parse_settings_file(&text))
+        .unwrap_or_default();
+    let cleared = xiaohu_core::config::cleared_settings_keys(&entries);
+    HW_RT_KEYS.iter().any(|key| cleared.contains(*key))
+}
+
+/// The settings file a start really reads: the one named, else the one found at this program's start
+/// (a new folder has none, and an older one under `%LOCALAPPDATA%` then counts).
+fn settings_file_in_use(named: Option<&Path>) -> Option<PathBuf> {
+    named
+        .filter(|path| path.is_file())
+        .map(Path::to_path_buf)
+        .or_else(xiaohu_core::config::loaded_settings_file)
+        .or_else(|| named.map(Path::to_path_buf))
 }
 
 // Startup applied the saved settings to the environment, preserving process overrides.
@@ -409,17 +508,16 @@ fn fingerprint(inputs: KeyInputs) -> String {
 }
 
 fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
+    fingerprint_with_ini(inputs, None, pkg_version)
+}
+
+/// `ini_ray_tracing`: the row in `settings.ini`, for the inputs that are not this process's own.
+fn fingerprint_with_ini(inputs: KeyInputs, ini_ray_tracing: Option<&str>, pkg_version: &str) -> String {
     let file_kv = match &inputs {
         KeyInputs::Requested(settings) => settings.as_ref(),
         KeyInputs::Runtime => None,
     };
-    let get = |key: &str| -> Option<String> {
-        if let Some(kv) = file_kv {
-            kv.get(key).map(|v| v.trim().to_owned())
-        } else {
-            std::env::var(key).ok().map(|v| v.trim().to_owned())
-        }
-    };
+    let get = |key: &str| requested_value(file_kv, key);
     let digest_keep_on = parse_warm_map_carry(
         get("XIAOHU_SHADER_DIGEST_KEEP").as_deref(),
         get("VICTORY_SHADER_DIGEST_KEEP").as_deref(),
@@ -503,9 +601,7 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
     // resolver so `shader-key`, `preload`, and `run` always agree.
     let hw_rt = match inputs {
         KeyInputs::Runtime => xiaohu_shader::emit::hw_rt(),
-        KeyInputs::Requested(_) => xiaohu_hle::hwrt_policy::resolve_with_overrides(
-            get("XIAOHU_HW_RT").as_deref(), get("VICTORY_HW_RT").as_deref(), None,
-        ).enabled,
+        KeyInputs::Requested(_) => requested_hw_rt(&get, ini_ray_tracing),
     };
     let hw_rt_val = if hw_rt { "1" } else { "0" };
     let user_zero_on = match inputs {
@@ -818,6 +914,14 @@ fn fingerprint_with_version(inputs: KeyInputs, pkg_version: &str) -> String {
     ) {
         hasher.update(part.as_bytes());
     }
+    // Mesh pipelines that only write depth, prepared with an empty pixel program: again nothing
+    // where that is off.
+    if let Some(part) = xiaohu_gpu::depth_pixel::key_part(
+        get("XIAOHU_DEPTH_ONLY_PIXELS").as_deref(),
+        get("VICTORY_DEPTH_ONLY_PIXELS").as_deref(),
+    ) {
+        hasher.update(part.as_bytes());
+    }
 
     // Mix active `shader-replace/` contents (`.dxil`, `.views`, `.interface`)
     // so any replacement shader update invalidates `shader-key` and
@@ -874,11 +978,13 @@ fn record_runtime_key(pipelines_dir: &Path) -> (String, Result<()>) {
 /// (`warming_up()` transitions `true -> false`), so the launcher shows
 /// `UP TO DATE` even if the user closes the window with X or crashes later.
 /// When two-tier mode is off (`VICTORY_TWO_TIER=0`), also stamps `prebuild-state.txt`
-/// as `scope=all` once startup warmup finishes.
-pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
-    let settings_file = std::env::var_os("VICTORY_MENU_FILE")
+/// as `scope=all` once startup warmup finishes. `pipelines_dir`: the folder this run keeps its pipelines in.
+pub fn spawn_auto_stamp_after_warmup(pipelines_dir: PathBuf) {
+    let menu_file = std::env::var_os("VICTORY_MENU_FILE")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let settings_file = menu_file.as_deref().and_then(|named| settings_file_in_use(Some(named)));
+    let ini = ini_ray_tracing(None, settings_file.as_deref().is_some_and(hw_rt_cleared_in));
     // Guard against stamping an RT-ON key during an RT-OFF run (e.g. PLAY_16GB
     // overriding a saved VICTORY_HW_RT=1 in victory-settings.txt).
     let file_rt_on = settings_file
@@ -890,7 +996,7 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
                 xiaohu_hle::hwrt_policy::resolve_with_overrides(
                     kv.get("XIAOHU_HW_RT").map(String::as_str),
                     kv.get("VICTORY_HW_RT").map(String::as_str),
-                    None,
+                    ini.as_deref(),
                 )
                 .enabled
             },
@@ -899,8 +1005,6 @@ pub fn spawn_auto_stamp_after_warmup(cache_dir: PathBuf) {
     if file_rt_on != runtime_rt_on {
         return;
     }
-
-    let pipelines_dir = cache_dir.join("pipelines");
 
     let _ = std::thread::Builder::new()
         .name("xiaohu-shader-stamp".into())
@@ -993,23 +1097,16 @@ pub fn run(
     );
     // Until this function returns, on every path.
     let _keep_awake = crate::keepawake::while_preparing();
-    let _ = xiaohu_hle::hwrt_policy::init(None);
+    // As `run` decides it: ray tracing chosen in the F1 menu may stand in `settings.ini` alone (a new
+    // folder), and every shader is another one with it.
+    let ini = ini_ray_tracing(
+        game_dir.as_deref(),
+        xiaohu_core::config::settings_file_cleared_any(&HW_RT_KEYS),
+    );
+    let _ = xiaohu_hle::hwrt_policy::init(ini.as_deref());
     let cache_dir = resolve_cache_dir()?;
     let shaders_dir = cache_dir.join("shaders");
-    let env_pipes = env_os_non_blank("XIAOHU_PIPELINE_CACHE_DIR", "VICTORY_PIPELINE_CACHE_DIR");
-    let pipelines_dir = if let Some((dir, _)) =
-        xiaohu_core::config::pipelines_override(env_pipes.as_deref(), None)
-    {
-        xiaohu_core::config::cache_dir_at(&dir).unwrap_or_else(|e| {
-            tracing::warn!(
-                "pipeline cache: {} cannot be used ({e:#}); the cache's pipelines folder is used",
-                dir.display()
-            );
-            cache_dir.join("pipelines")
-        })
-    } else {
-        cache_dir.join("pipelines")
-    };
+    let pipelines_dir = pipelines_dir_in(&cache_dir, game_dir.as_deref());
     let listed_file = pipelines_dir.join("created-pipelines.bin");
     let archive_on = xiaohu_gpu::pipeline::archive_precompile();
 
@@ -1083,7 +1180,8 @@ pub fn run(
         if let Some(read) = crate::nvprofile::startup_heap(own)
             && read.mb.is_none_or(|mb| mb <= 512)
         {
-            let fix = crate::advisor::heap_fix_for(own_exe.as_deref(), &read.target);
+            let card_mb = xiaohu_gpu::dxgi::selected_adapter().map(|card| card.dedicated_vram_mb);
+            let fix = crate::advisor::heap_fix_for_vram(own_exe.as_deref(), &read.target, card_mb);
             if !fix.is_empty() {
                 let mb = read.mb.unwrap_or(512);
                 tracing::info!(
@@ -1159,6 +1257,18 @@ pub fn run(
         None
     };
 
+    let end = End { pipelines_dir: pipelines_dir.clone(), listed_file, used_only, again };
+    let on_leave: Arc<dyn Fn(&xiaohu_hle::modules::d3d12x::PreloadReport) -> i32 + Send + Sync> = {
+        let end = end.clone();
+        Arc::new(move |report: &xiaohu_hle::modules::d3d12x::PreloadReport| match end.conclude(report) {
+            Ok(PreloadOutcome::Completed) => 0,
+            Ok(PreloadOutcome::Cancelled) => 130,
+            Err(e) => {
+                tracing::error!("preload: {e:#}");
+                1
+            }
+        })
+    };
     let report = xiaohu_hle::modules::d3d12x::preload_pipelines(
         xiaohu_hle::modules::d3d12x::PreloadOptions {
             jobs,
@@ -1167,59 +1277,82 @@ pub fn run(
             cancel_file,
             cancel_flag: Some(cancel_flag),
             on_tier1_ready,
+            on_leave: Some(on_leave),
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    end.conclude(&report)
+}
 
-    if report.total == 0 {
-        println!(
-            "Pipeline list {} had 0 entries to preload. Launch the game once to populate it.",
-            listed_file.display()
-        );
-        return Ok(PreloadOutcome::Completed);
-    }
+/// What the end of a preparation is told and stamped with.
+#[derive(Clone)]
+struct End {
+    pipelines_dir: PathBuf,
+    listed_file: PathBuf,
+    used_only: bool,
+    again: bool,
+}
 
-    if report.cancelled {
-        println!(
-            "[preload] cancelled after {:.1}s: kept {} cached + {} newly compiled pipelines on disk (of {} total; next start will resume).",
-            report.elapsed_s, report.cached, report.compiled, report.total
-        );
-        return Ok(PreloadOutcome::Cancelled);
-    }
+/// `println!` ends the program where nobody reads any more (the launcher was closed).
+fn say(line: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
 
-    println!(
-        "Preload complete in {:.1}s: {} total ({} cached, {} compiled, {} failed).",
-        report.elapsed_s, report.total, report.cached, report.compiled, report.failed
-    );
-    if report.dedup_skipped > 0 {
-        println!(
-            "[preload] skipped {} duplicate pipelines sharing an identical driver blob.",
-            report.dedup_skipped
-        );
-    }
-    if report.compiled == 0 && report.cached > 0 && !again {
-        println!(
-            "All listed pipelines are already cached on disk (pass --again after a GPU driver update to re-verify blobs)."
-        );
-    }
+impl End {
+    fn conclude(&self, report: &xiaohu_hle::modules::d3d12x::PreloadReport) -> Result<PreloadOutcome> {
+        let End { pipelines_dir, listed_file, used_only, again } = self;
+        let (used_only, again) = (*used_only, *again);
+        if report.total == 0 {
+            say(format_args!(
+                "Pipeline list {} had 0 entries to preload. Launch the game once to populate it.",
+                listed_file.display()
+            ));
+            return Ok(PreloadOutcome::Completed);
+        }
 
-    if report.failed > 0 && xiaohu_hle::modules::d3d12x::intel_preload_enabled() {
-        anyhow::bail!("{} pipelines failed; partial cache retained for resume", report.failed);
+        if report.cancelled {
+            say(format_args!(
+                "[preload] cancelled after {:.1}s: kept {} cached + {} newly compiled pipelines on disk (of {} total; next start will resume).",
+                report.elapsed_s, report.cached, report.compiled, report.total
+            ));
+            return Ok(PreloadOutcome::Cancelled);
+        }
+
+        say(format_args!(
+            "Preload complete in {:.1}s: {} total ({} cached, {} compiled, {} failed).",
+            report.elapsed_s, report.total, report.cached, report.compiled, report.failed
+        ));
+        if report.dedup_skipped > 0 {
+            say(format_args!(
+                "[preload] skipped {} duplicate pipelines sharing an identical driver blob.",
+                report.dedup_skipped
+            ));
+        }
+        if report.compiled == 0 && report.cached > 0 && !again {
+            say(format_args!(
+                "All listed pipelines are already cached on disk (pass --again after a GPU driver update to re-verify blobs)."
+            ));
+        }
+
+        if report.failed > 0 && xiaohu_hle::modules::d3d12x::intel_preload_enabled() {
+            anyhow::bail!("{} pipelines failed; partial cache retained for resume", report.failed);
+        }
+        let (key, _) = record_runtime_key(pipelines_dir);
+        let probe = xiaohu_hle::modules::d3d12x::probe_cache(pipelines_dir);
+        let _ = write_prebuild_state(
+            pipelines_dir,
+            &PrebuildState {
+                shader_key: key,
+                driver_stamp: probe.driver_stamp_hex,
+                scope: if used_only { "used" } else { "all" }.to_owned(),
+                total: report.total,
+                built: report.cached + report.compiled,
+                exe_version: env!("CARGO_PKG_VERSION").to_owned(),
+            },
+        );
+        Ok(PreloadOutcome::Completed)
     }
-    let (key, _) = record_runtime_key(&pipelines_dir);
-    let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
-    let _ = write_prebuild_state(
-        &pipelines_dir,
-        &PrebuildState {
-            shader_key: key,
-            driver_stamp: probe.driver_stamp_hex,
-            scope: if used_only { "used" } else { "all" }.to_owned(),
-            total: report.total,
-            built: report.cached + report.compiled,
-            exe_version: env!("CARGO_PKG_VERSION").to_owned(),
-        },
-    );
-    Ok(PreloadOutcome::Completed)
 }
 
 /// Runs `xiaohu export-common`: regenerates a clean, sorted, deduplicated
@@ -1297,19 +1430,27 @@ pub fn shader_key(
     explicit_keys: &std::collections::BTreeSet<String>,
 ) -> Result<()> {
     // Startup may already have loaded a different file from the one requested.
-    let settings = settings_file.map(|path| {
+    let settings_file = settings_file_in_use(settings_file);
+    let ini = ini_ray_tracing(None, settings_file.as_deref().is_some_and(hw_rt_cleared_in));
+    let settings = settings_file.as_deref().map(|path| {
         let inherited = explicit_keys.iter()
             .filter_map(|k| std::env::var(k).ok().map(|v| (k.clone(), v)))
             .collect();
         read_settings_kv(path, inherited)
     });
-    let hash = fingerprint(KeyInputs::Requested(settings));
+    // As `run` does, before anything is keyed: what is counted in the cache below is named by whether rays are on. On
+    // cards where they are on by themselves (RTX 50) no variable says so, and every shader built counted as none.
+    xiaohu_shader::emit::configure_hw_rt(requested_hw_rt(
+        |key| requested_value(settings.as_ref(), key),
+        ini.as_deref(),
+    ));
+    let hash = fingerprint_with_ini(KeyInputs::Requested(settings), ini.as_deref(), env!("CARGO_PKG_VERSION"));
     println!("{hash}");
 
     if probe_cache
         && let Ok(cache_dir) = resolve_cache_dir()
     {
-        let pipelines_dir = cache_dir.join("pipelines");
+        let pipelines_dir = pipelines_dir_in(&cache_dir, None);
         let v3_listed = usize::from(pipelines_dir.join("created-pipelines.bin").is_file());
         let probe = xiaohu_hle::modules::d3d12x::probe_cache(&pipelines_dir);
         let state = read_prebuild_state(&pipelines_dir);
@@ -1331,6 +1472,7 @@ pub fn shader_key(
             .and_then(|p| free_disk_mb(&p))
             .unwrap_or(0);
 
+        println!("pipelines_dir={}", pipelines_dir.display());
         println!("v3_listed={v3_listed}");
         println!("v3_blobs={}", probe.blob_count);
         println!("legacy_hits={}", probe.blob_count);
@@ -1483,6 +1625,74 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Ray tracing chosen in `settings.ini` alone makes the key of ray tracing on, as the game's
+    /// shaders are; a line in victory-settings.txt still wins, and an empty one puts the row back.
+    #[test]
+    fn readiness_key_takes_ray_tracing_from_settings_ini() {
+        let dir = test_dir("ini-rt");
+        let file = dir.join("settings.env");
+        let key = |settings: &str, ini: Option<&str>| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint_with_ini(
+                KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))),
+                ini,
+                "1.0.0",
+            )
+        };
+        let on = key("XIAOHU_HW_RT=1", None);
+        let off = key("XIAOHU_HW_RT=0", None);
+        assert_ne!(on, off);
+        assert_eq!(key("XIAOHU_HW_RT=0", Some("on")), off);
+        assert_eq!(key("", Some("on")), on);
+        assert_eq!(key("", Some("off")), off);
+
+        std::fs::write(&file, "XIAOHU_HW_RT=1\nVICTORY_HW_RT=\n").unwrap();
+        assert!(hw_rt_cleared_in(&file));
+        std::fs::write(&file, "VICTORY_HW_RT=\nVICTORY_HW_RT=1\n").unwrap();
+        assert!(!hw_rt_cleared_in(&file));
+        assert!(!hw_rt_cleared_in(&dir.join("none.txt")));
+        assert_eq!(ini_ray_tracing(None, true), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_status_check_decides_ray_tracing_as_a_start_does() {
+        let kv = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+        };
+        let on = |settings: &BTreeMap<String, String>, ini: Option<&str>| {
+            requested_hw_rt(|key| requested_value(Some(settings), key), ini)
+        };
+        assert!(on(&kv(&[("XIAOHU_HW_RT", " 1 ")]), None));
+        assert!(!on(&kv(&[("VICTORY_HW_RT", "0")]), Some("on")));
+        assert!(on(&kv(&[]), Some("on")));
+        assert!(!on(&kv(&[]), Some("off")));
+        // Nothing chosen: the card's own default, whichever this PC has.
+        assert_eq!(
+            on(&kv(&[]), None),
+            xiaohu_hle::hwrt_policy::resolve_with_overrides(None, None, None).enabled
+        );
+    }
+
+    #[test]
+    fn pipelines_are_looked_for_where_the_game_keeps_them() {
+        let dir = test_dir("pipelines-dir");
+        let cache = dir.join("cache");
+        let (by_env, by_setting) = (dir.join("env"), dir.join("setting"));
+        let setting = by_setting.to_str().unwrap();
+        assert_eq!(pipelines_dir_from(&cache, None, None), cache.join("pipelines"));
+        assert_eq!(pipelines_dir_from(&cache, None, Some("default")), cache.join("pipelines"));
+        assert_eq!(pipelines_dir_from(&cache, None, Some(setting)), by_setting);
+        assert_eq!(pipelines_dir_from(&cache, Some(by_env.as_os_str()), Some(setting)), by_env);
+        // A folder that cannot be made (a file has its name): the cache's own, as in the game.
+        std::fs::write(dir.join("file"), "").unwrap();
+        assert_eq!(
+            pipelines_dir_from(&cache, Some(dir.join("file").as_os_str()), None),
+            cache.join("pipelines")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn readiness_key_tracks_effective_hoist_mask() {
         let dir = test_dir("hoist");
@@ -1511,10 +1721,31 @@ mod tests {
             std::fs::write(&file, settings).unwrap();
             fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
         };
-        let off = key("XIAOHU_HW_RT=0");
-        assert_eq!(off, key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=0"));
-        assert_ne!(off, key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=1"));
-        assert_eq!(key("XIAOHU_HW_RT=1"), key("XIAOHU_HW_RT=1\nXIAOHU_RAYLESS_HITS_SKIP=1"));
+        let kept = key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=0");
+        let left_out = key("XIAOHU_HW_RT=0\nXIAOHU_RAYLESS_HITS_SKIP=1");
+        assert_ne!(kept, left_out);
+        // Unset is one of the two, by the card.
+        assert!([&kept, &left_out].contains(&&key("XIAOHU_HW_RT=0")));
+        for skip in ["0", "1"] {
+            assert_eq!(key("XIAOHU_HW_RT=1"), key(&format!("XIAOHU_HW_RT=1\nXIAOHU_RAYLESS_HITS_SKIP={skip}")));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn readiness_key_says_which_pipelines_have_the_empty_pixel_program() {
+        let dir = test_dir("depth-only-pixels");
+        let file = dir.join("settings.env");
+        let key = |settings: &str| {
+            std::fs::write(&file, settings).unwrap();
+            fingerprint(KeyInputs::Requested(Some(read_settings_kv(&file, BTreeMap::new()))))
+        };
+        let off = key("XIAOHU_DEPTH_ONLY_PIXELS=0");
+        let on = key("XIAOHU_DEPTH_ONLY_PIXELS=1");
+        assert_ne!(off, on);
+        assert_eq!(on, key("VICTORY_DEPTH_ONLY_PIXELS=1"));
+        // Unset is one of the two, by the card.
+        assert!([&off, &on].contains(&&key("")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

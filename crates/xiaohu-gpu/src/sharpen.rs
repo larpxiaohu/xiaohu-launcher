@@ -307,11 +307,12 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 fn should_reclaim_idle(strength: f32, upscaler: u32) -> bool {
-    strength <= 0.0 || upscaler != crate::dlss::DLSS
+    strength <= 0.0 || !matches!(upscaler, crate::dlss::DLSS | crate::dlss::XESS)
 }
 
 /// Releases the full-resolution NIS copy texture (`Pool::Sharpen`) once
-/// sharpening is turned off or DLSS is no longer active. `record` attaches
+/// sharpening is turned off or neither DLSS nor XeSS, whose pictures it
+/// sharpens, is active any more. `record` attaches
 /// the texture to its recording command list via `list.keep(&copy)`, and
 /// `host::retire_references` defers COM release past in-flight submissions.
 pub(crate) fn reclaim_idle() {
@@ -1477,6 +1478,8 @@ mod tests {
     #[test]
     fn reclaim_idle_triggers_when_sharpening_off_or_dlss_inactive() {
         assert!(!should_reclaim_idle(0.2, crate::dlss::DLSS));
+        assert!(!should_reclaim_idle(0.2, crate::dlss::XESS), "made again every second otherwise");
+        assert!(should_reclaim_idle(0.0, crate::dlss::XESS));
         assert!(should_reclaim_idle(0.0, crate::dlss::DLSS));
         assert!(should_reclaim_idle(-0.1, crate::dlss::DLSS));
         assert!(should_reclaim_idle(0.2, crate::dlss::FSR));

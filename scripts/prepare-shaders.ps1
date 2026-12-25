@@ -6,7 +6,9 @@
 param(
     [string]$GameDir = '',
     [string]$CacheDir = '',
+    # For the 16 GB RAM profile / for a start without it. Neither: as the launcher starts the game (Resolve-PrepareProfile).
     [switch]$Ram16,
+    [switch]$NoRam16,
     [switch]$Check,
     [switch]$Yes
 )
@@ -89,7 +91,7 @@ if ($checks -and (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyConti
     if ($rawMap) { foreach ($k in $rawMap.Keys) { $settingsMap[[string]$k] = [string]$rawMap[$k] } }
 }
 
-$effectiveCacheNamed = if ($CacheDir) { $CacheDir } elseif ($env:XIAOHU_CACHE_DIR) { $env:XIAOHU_CACHE_DIR } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { '' }
+$effectiveCacheNamed = if ($CacheDir) { $CacheDir } elseif ($checks -and (Get-Command Get-NamedLine -ErrorAction SilentlyContinue)) { Get-NamedLine 'CACHE_DIR' $settingsMap } else { '' }
 $resolvedCacheDir = if ($checks -and (Get-Command Get-CacheDir -ErrorAction SilentlyContinue)) {
     Get-CacheDir $effectiveCacheNamed $repo
 } elseif ($effectiveCacheNamed) {
@@ -103,11 +105,16 @@ $ramMB = [int64]0
 try { $ramMB = [int64]((Get-CimInstance Win32_ComputerSystem -OperationTimeoutSec 3 -ErrorAction Stop).TotalPhysicalMemory / 1MB) } catch { }
 $ramGB = if ($ramMB -gt 0) { [Math]::Round($ramMB / 1024.0, 0) } else { 0 }
 
+$prepareFor = if ($checks -and (Get-Command Resolve-PrepareProfile -ErrorAction SilentlyContinue)) {
+    Resolve-PrepareProfile $repo $ramMB ([bool]$Ram16) ([bool]$NoRam16)
+} else { @{ Ram16 = [bool]$Ram16; Why = '' } }
+$Ram16 = [bool]$prepareFor.Ram16
+
 $alreadyCached = 0
 $driverChanged = $false
 if ($checks -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
     try {
-        $st = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -CacheNamed $effectiveCacheNamed
+        $st = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -CacheNamed $effectiveCacheNamed -Ram16:$Ram16
         if ($st) {
             $driverChanged = [bool]$st.DriverChanged
             if (-not $driverChanged -and $null -ne $st.WarmCount) { $alreadyCached = [int]$st.WarmCount }
@@ -145,6 +152,7 @@ Write-Host '  built are saved on disk so the next run or game launch reuses'
 Write-Host '  them.'
 Write-Host ''
 Write-Host "  Game folder:        $GameDir"
+if ($prepareFor.Why) { Write-Host "  Prepared for:       $($prepareFor.Why)" }
 Write-Host "  Target shaders:     ~$($est.Target.ToString('N0')) common + first-use pipelines ($cachedNote)"
 Write-Host "  Workers (RAM cap):  $($est.Workers) workers ($ramLabel, below-normal priority)"
 Write-Host "  Estimated time:     $($est.Text) (live progress and ETA shown while running)"

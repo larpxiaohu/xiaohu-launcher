@@ -218,11 +218,13 @@ pub fn commit_headroom_warning(avail_commit_bytes: Option<u64>) -> Option<String
     ))
 }
 
-/// Detects physical RAM and primary hardware GPU VRAM (read-only, sub-millisecond).
+/// Detects physical RAM, and the name and memory of the card the game takes (read-only).
 #[cfg(windows)]
 pub fn detect_hardware() -> HardwareInfo {
     let ram_mb = query_total_ram_mb();
-    let (gpu_name, vram_mb) = query_primary_gpu()
+    // The card the game itself takes: a named one, else a card of its own before the processor's graphics,
+    // the one with the monitor before a larger one without.
+    let (gpu_name, vram_mb) = xiaohu_gpu::dxgi::selected_card()
         .map(|(n, mb)| (Some(n), Some(xiaohu_gpu::dxgi::cap_dedicated_mb(mb))))
         .unwrap_or((None, None));
     HardwareInfo {
@@ -261,123 +263,6 @@ fn query_avail_commit_bytes() -> Option<u64> {
         return None;
     }
     Some(status.ullAvailPageFile)
-}
-
-#[cfg(windows)]
-fn query_primary_gpu() -> Option<(String, u64)> {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-
-    #[repr(C)]
-    struct DxgiAdapterDesc1 {
-        description: [u16; 128],
-        vendor_id: u32,
-        device_id: u32,
-        sub_sys_id: u32,
-        revision: u32,
-        dedicated_video_memory: usize,
-        dedicated_system_memory: usize,
-        shared_system_memory: usize,
-        adapter_luid: [u32; 2],
-        flags: u32,
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    const _: () = assert!(std::mem::size_of::<DxgiAdapterDesc1>() == 312);
-
-    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
-    // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
-    const IID_IDXGIFACTORY1: [u8; 16] = [
-        0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3,
-        0x87,
-    ];
-
-    type CreateDxgiFactory1Fn =
-        unsafe extern "system" fn(*const [u8; 16], *mut *mut c_void) -> i32;
-    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
-    type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
-    type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32;
-
-    let dll_name: Vec<u16> = "dxgi.dll".encode_utf16().chain(Some(0)).collect();
-    // SAFETY: NUL-terminated system DLL name.
-    let module = unsafe { LoadLibraryW(dll_name.as_ptr()) };
-    if module.is_null() {
-        return None;
-    }
-
-    let preferred = std::env::var("XIAOHU_ADAPTER")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var("VICTORY_ADAPTER")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
-        .map(|s| s.trim().to_ascii_lowercase());
-
-    let result = (|| -> Option<(String, u64)> {
-        // SAFETY: standard dxgi.dll export.
-        let proc = unsafe { GetProcAddress(module, c"CreateDXGIFactory1".as_ptr().cast()) }?;
-        let create_factory: CreateDxgiFactory1Fn = unsafe { std::mem::transmute(proc) };
-
-        let mut factory: *mut c_void = std::ptr::null_mut();
-        if unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory) } < 0 || factory.is_null() {
-            return None;
-        }
-
-        let factory_vtbl = unsafe { *(factory as *const *const *const c_void) };
-        let factory_release: ReleaseFn = unsafe { std::mem::transmute(*factory_vtbl.add(2)) };
-        let enum_adapters1: EnumAdapters1Fn =
-            unsafe { std::mem::transmute(*factory_vtbl.add(12)) };
-
-        let mut best: Option<(String, u64)> = None;
-        let mut matched: Option<(String, u64)> = None;
-
-        for idx in 0..32u32 {
-            let mut adapter: *mut c_void = std::ptr::null_mut();
-            let hr = unsafe { enum_adapters1(factory, idx, &mut adapter) };
-            if hr < 0 || adapter.is_null() {
-                break;
-            }
-            let adapter_vtbl = unsafe { *(adapter as *const *const *const c_void) };
-            let adapter_release: ReleaseFn = unsafe { std::mem::transmute(*adapter_vtbl.add(2)) };
-            let get_desc1: GetDesc1Fn = unsafe { std::mem::transmute(*adapter_vtbl.add(10)) };
-
-            let mut desc: DxgiAdapterDesc1 = unsafe { std::mem::zeroed() };
-            let ok = unsafe { get_desc1(adapter, &mut desc) } >= 0;
-            unsafe { adapter_release(adapter) };
-
-            if !ok || (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 {
-                continue;
-            }
-            let end = desc
-                .description
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(desc.description.len());
-            let name = String::from_utf16_lossy(&desc.description[..end])
-                .trim()
-                .to_owned();
-            let vram_mb = (desc.dedicated_video_memory as u64) >> 20;
-            if let Some(ref want) = preferred
-                && matched.is_none()
-                && name.to_ascii_lowercase().contains(want)
-            {
-                matched = Some((name.clone(), vram_mb));
-            }
-            if best.as_ref().is_none_or(|(_, mb)| vram_mb > *mb) {
-                best = Some((name, vram_mb));
-            }
-        }
-
-        unsafe { factory_release(factory) };
-        matched.or(best)
-    })();
-
-    // SAFETY: balanced FreeLibrary for our LoadLibraryW handle after all COM objects were released.
-    unsafe { FreeLibrary(module) };
-    result
 }
 
 /// The exit code of `victory nv-profile` when it refused to modify an NVIDIA
@@ -537,10 +422,8 @@ pub fn check(
     }
 }
 
-/// The advisor's lines that raise the heap for `target`, with the executable
-/// resolved for [`nv_heap_fix_for_mb`], preferring `own_exe` captured before
-/// `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` masks `std::env::current_exe()`.
-#[cfg(any(windows, test))]
+/// [`heap_fix_for_vram`] for a card of unknown size (tests).
+#[cfg(test)]
 pub(crate) fn heap_fix_for(
     own_exe: Option<&std::path::Path>,
     target: &HeapTarget,
@@ -548,6 +431,9 @@ pub(crate) fn heap_fix_for(
     heap_fix_for_vram(own_exe, target, None)
 }
 
+/// The advisor's lines that raise the heap for `target`, with the executable
+/// resolved for [`nv_heap_fix_for_mb`], preferring `own_exe` captured before
+/// `XIAOHU_HOST_NAME` / `VICTORY_HOST_NAME` masks `std::env::current_exe()`.
 #[cfg(any(windows, test))]
 pub(crate) fn heap_fix_for_vram(
     own_exe: Option<&std::path::Path>,
