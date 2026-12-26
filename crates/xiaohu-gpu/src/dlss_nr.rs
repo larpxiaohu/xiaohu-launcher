@@ -510,6 +510,7 @@ impl Passes {
                         CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                         ..Default::default()
                     })?;
+                crate::host::name(&pipeline, || "layer: DLSS-NR conversion".to_owned());
                 let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
                     NumDescriptors: VIEWS * 2 * LISTS_MOST as u32,

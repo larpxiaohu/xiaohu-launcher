@@ -1647,6 +1647,8 @@ extern "system" fn present<const MODS: bool>(
         }
     }
     crate::capture::frame_drew(frame, crate::draw::drawn());
+    #[cfg(feature = "diagnostics")]
+    crate::framerec::presented(frame);
     if crate::replay::is_enabled() {
         crate::replay::on_present(frame, crate::draw::drawn());
     }
@@ -1702,6 +1704,8 @@ extern "system" fn present<const MODS: bool>(
     }
     // The switches to change at this frame (`XIAOHU_AT`).
     crate::frameplan::presented(frame);
+    // And those tried on this PC (`XIAOHU_TUNE`).
+    crate::tuner::presented();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

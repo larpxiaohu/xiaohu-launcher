@@ -413,7 +413,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
         };
         let _igc = crate::intelgen::igc_lock();
         // SAFETY: `root` and `code` live through the call.
-        unsafe { device.CreateComputePipelineState(&desc) }
+        crate::host::own_pipeline(unsafe { device.CreateComputePipelineState(&desc) }, "recording the reflections")
     };
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: plain creation of a heap, and queries of it.

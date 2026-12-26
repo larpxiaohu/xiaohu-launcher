@@ -296,12 +296,15 @@ pub(crate) fn install_console_ctrl_handler() {
         ) -> i32;
     }
     unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
-        super::lifecycle::finish_saves_within(super::lifecycle::SAVES_DEADLINE_CONSOLE);
-        on_console_ctrl(
-            ctrl_type,
-            super::lifecycle::run_orderly_shutdown_hooks,
-            stop_rumble,
-        );
+        let started = std::time::Instant::now();
+        let budget = super::lifecycle::SAVES_DEADLINE_CONSOLE;
+        // Windows may still pass the event to another handler. Keep the
+        // door open for saves and share one deadline across both waits.
+        let _ = std::panic::catch_unwind(|| super::lifecycle::finish_saves_within(budget));
+        on_console_ctrl(ctrl_type, super::lifecycle::run_orderly_shutdown_hooks, stop_rumble);
+        if ctrl_type <= 2 && let Some(left) = budget.checked_sub(started.elapsed()) {
+            let _ = std::panic::catch_unwind(|| super::lifecycle::finish_saves_within(left));
+        }
         0 // FALSE: Windows' default handler then ends the process.
     }
     INSTALLED.call_once(|| {
@@ -1574,6 +1577,8 @@ struct State {
     taps: [taps::Taps; FALLBACK + 1],
     /// Per host slot, its pad's short presses the title has not read yet.
     pad_taps: [taps::PadTaps; PADS],
+    /// The last poll gated the pads, also for an on-demand refresh.
+    pads_away: bool,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -1740,6 +1745,7 @@ impl Hub {
                 slots: Default::default(),
                 taps: Default::default(),
                 pad_taps: Default::default(),
+                pads_away: false,
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -1899,16 +1905,19 @@ impl Hub {
             (pads, source.owners(), keys)
         };
         let (mut pads, mut keys) = (pads, keys);
-        let held = pads.iter().enumerate().filter(|(_, p)| p.is_some_and(|p| p.pressed())).fold(0u8, |all, (i, _)| all | 1 << i);
-        self.held_pads.store(held, Ordering::Relaxed);
         let mask = pads
             .iter()
             .enumerate()
             .filter_map(|(i, p)| p.is_some().then_some(1u8 << i))
             .fold(0u8, |a, b| a | b);
         let came = mask & !self.connected_pads.swap(mask, Ordering::Relaxed);
+        let mut used = lock(&self.used_pads);
+        // A pad hidden by the focus filter has no real rest sample yet.
+        let held = if self.away.load(Ordering::Relaxed) { 0 } else { used.held(&pads, owners) };
+        self.held_pads.store(held, Ordering::Relaxed);
         // Without `one_pad` the title sets each pad's motors for itself.
-        let lying = if self.one_pad { lock(&self.used_pads).poll(&pads, owners, now()) } else { 0 };
+        let lying = if self.one_pad { used.poll(&pads, owners, now()) } else { 0 };
+        drop(used);
         self.lying_pads.store(lying, Ordering::Relaxed);
         self.start_still(came);
         let from_host = keys.len();
@@ -1957,6 +1966,7 @@ impl Hub {
         let events = {
             let mut state = self.state();
             state.bound_keys = bound_keys;
+            state.pads_away = self.away.load(Ordering::Relaxed);
             state.poll(&self.devices, self.one_pad, pads, keys)
         };
         stats::polled();
@@ -2098,7 +2108,7 @@ impl State {
     ) -> [Option<PadState>; PADS] {
         if taps::pads() {
             for (taps, pad) in self.pad_taps.iter_mut().zip(&mut pads) {
-                let kept = taps.poll(pad.unwrap_or_default(), titles && pad.is_some(), now);
+                let kept = taps.poll(pad.unwrap_or_default(), titles && !self.pads_away && pad.is_some(), now);
                 if let Some(pad) = pad {
                     *pad = kept;
                 }
@@ -3534,12 +3544,24 @@ mod host {
         if !focused() {
             return f(&[]);
         }
+        let physical = physical_keys();
+        with_held_keys(&SHARED_KEYS, held_virtual_keys(|vk| down_in(physical.as_ref(), vk)), f)
+    }
+
+    fn with_held_keys<R>(keyboard: &SharedKeys, held: impl Iterator<Item = u8>, f: impl FnOnce(&[KeyState]) -> R) -> R {
         const INLINE: usize = 32;
         let mut stack = [KeyState::default(); INLINE];
         let mut n = 0usize;
         let mut spill: Vec<KeyState> = Vec::new();
-        let physical = physical_keys();
-        for vk in held_virtual_keys(|vk| down_in(physical.as_ref(), vk)) {
+        for vk in held {
+            // The window may have taken the press (Alt+Enter). Like the full
+            // scan, wait for a side even when we need only the virtual key.
+            if shared_key(u16::from(vk)) {
+                let sides = keyboard.sides(vk);
+                if !sides.plain && !sides.extended {
+                    continue;
+                }
+            }
             let ks = KeyState {
                 virtual_key: vk,
                 ..Default::default()
@@ -3953,11 +3975,17 @@ mod host {
                 let keyboard = SharedKeys::new();
                 let message = |msg, flags| keyboard.message(msg, usize::from(VK_RETURN), side | flags);
                 let held = || {
-                    let keys = keyboard.key_states(std::iter::once(VK_RETURN as u8));
+                    let physical = std::iter::once(VK_RETURN as u8);
+                    let keys = keyboard.key_states(physical.clone());
+                    with_held_keys(&keyboard, physical, |fast| {
+                        assert_eq!(fast.is_empty(), keys.is_empty(), "fast refresh, {scan:#x}");
+                    });
                     keys.iter().map(|key| key.scan_code).collect::<Vec<_>>()
                 };
+                assert_eq!(held(), [0x1C], "no window messages");
                 message(wm::WM_SETFOCUS, 0);
                 // The window took Alt+Enter; then Alt goes up and Enter stays down.
+                assert!(held().is_empty());
                 for _ in 0..3 {
                     message(wm::WM_KEYDOWN, REPEAT);
                     assert!(held().is_empty(), "{scan:#x}");
@@ -4122,6 +4150,7 @@ mod cpug_tests {
             slots: Default::default(),
             taps: Default::default(),
             pad_taps: Default::default(),
+            pads_away: false,
             callbacks: Vec::new(),
             pending: Vec::new(),
             running: Vec::new(),
@@ -4328,6 +4357,7 @@ mod connection_tests {
             slots: Default::default(),
             taps: Default::default(),
             pad_taps: Default::default(),
+            pads_away: false,
             callbacks: vec![Registration {
                 token: 1,
                 device: 0,
@@ -4534,6 +4564,32 @@ mod connection_tests {
         crate::settings::set_menu_open_for_test(false);
         s.poll(&devices, true, [pad(0), None, None, None], Vec::new());
         assert_eq!(newest(&s, FALLBACK), 0);
+    }
+
+    #[test]
+    fn focus_loss_discards_unread_pad_taps_even_on_refresh() {
+        let _guard = mouse::test_lock();
+        crate::settings::set_menu_open_for_test(false);
+        let devices: [Device; DEVICES] = std::array::from_fn(Device::new);
+        let mut s = state();
+        let mut filter = front_only::FrontOnly::default();
+        let down = PadState { buttons: A, left_trigger: 0.8, ..Default::default() };
+        let rest = PadState::default();
+        for (front, input, expected) in [
+            (true, down, down), (false, down, rest), (true, down, rest),
+            (true, rest, rest), (true, down, down),
+        ] {
+            let mut pads = [Some(input), None, None, None];
+            filter.poll(&mut pads, front);
+            s.pads_away = !front;
+            s.poll(&devices, true, pads, Vec::new());
+            let ts = s.last_fallback_us + FRESH_FALLBACK_MIN_US;
+            assert!(s.refresh_fallback_at(&devices, true, ts, |_| rest));
+            let Value::Pad(pad) = &s.slots[FALLBACK].history.back().unwrap().value else {
+                panic!("a pad's reading");
+            };
+            assert_eq!((pad.buttons, pad.left_trigger), (expected.buttons, expected.left_trigger));
+        }
     }
 
     /// The slots' HID owners are the process's: one test at a time.

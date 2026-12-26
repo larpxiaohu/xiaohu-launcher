@@ -1919,8 +1919,15 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut table = REGIONS.write().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    if !title_placed {
+        changed = forget_freed(&mut table.regions, base, len);
+    }
     if let Some(r) = table.regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
+        if changed {
+            table.rebuild_spans();
+        }
     } else {
         table.regions.push(Region {
             base,
@@ -1937,6 +1944,19 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     // Last: a thread that keeps what it read of these with the count, and asks
     // again only when the count moves, must not keep the ones before.
     RESERVED.fetch_add(1, Release);
+}
+
+/// The host chose `[base, base + len)` for a new reservation, which it does
+/// among free addresses alone: whatever `regions` has there was freed since,
+/// and goes. Nothing is told here when the title frees memory. Kept, such an
+/// entry smaller than the new reservation would answer for its addresses
+/// ([`smallest`]), one with the graphics heap's flags would keep them in that
+/// heap, and every look-up would walk all of them.
+fn forget_freed(regions: &mut Vec<Region>, base: usize, len: usize) -> bool {
+    let before = regions.len();
+    let end = base.saturating_add(len);
+    regions.retain(|r| (r.base, r.len) == (base, len) || r.base >= end || r.base.saturating_add(r.len) <= base);
+    regions.len() != before
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -3131,6 +3151,38 @@ mod tests {
                 done_ref.store(true, Release);
             });
         });
+    }
+
+    #[test]
+    fn a_freed_reservation_does_not_answer_for_the_one_made_over_it() {
+        // Addresses no other test reserves.
+        const BASE: usize = 0x5_4a00_0000;
+        const MIB: usize = 1 << 20;
+        const POOL: u32 = GPU_EXECUTE_READ | 0x404;
+        let listed = || -> Vec<(usize, usize)> {
+            let table = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            let mut all: Vec<_> =
+                table.regions.iter().map(|r| (r.base, r.len)).filter(|r| (BASE..BASE + 16 * MIB).contains(&r.0)).collect();
+            all.sort_unstable();
+            all
+        };
+        let heap = |at: usize| in_graphics_heap(at, at + 64);
+        // Three neighbours, the middle ones in the graphics heap.
+        reserved(BASE, MIB, 0x2000, 0x283, 0x2404, false);
+        reserved(BASE + MIB, MIB, 0x2000, GRAPHICS_HEAP, 0x404, false);
+        reserved(BASE + 4 * MIB, MIB, 0x2000, GRAPHICS_HEAP, 0x404, false);
+        assert!(heap(BASE + MIB) && heap(BASE + 4 * MIB));
+        // The title frees the second: the host gives its addresses to a larger one, no part of that heap.
+        reserved(BASE + MIB, 2 * MIB, 0x2000, 0x283, POOL, false);
+        assert_eq!(listed(), [(BASE, MIB), (BASE + MIB, 2 * MIB), (BASE + 4 * MIB, MIB)]);
+        assert!(in_execute_read(BASE + MIB, MIB), "answered by the freed one");
+        assert!(!heap(BASE + MIB), "the freed one keeps its addresses in the graphics heap");
+        assert!(heap(BASE + 4 * MIB));
+        // A part the title gives its own protection stands beside the whole; the same call again adds nothing.
+        reserved(BASE + 2 * MIB, 4096, 0x2000, 0x283, 0x404, true);
+        reserved(BASE + 4 * MIB, MIB, 0x2000, GRAPHICS_HEAP, 0x404, false);
+        assert_eq!(listed(), [(BASE, MIB), (BASE + MIB, 2 * MIB), (BASE + 2 * MIB, 4096), (BASE + 4 * MIB, MIB)]);
+        assert!(!in_execute_read(BASE + MIB, 2 * MIB));
     }
 
     #[test]

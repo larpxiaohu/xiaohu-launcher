@@ -694,7 +694,11 @@ fn save_to(
     }
 
     if need_pipelines {
-        let raw = std::fs::read(dir.join(FILE)).unwrap_or_default();
+        let raw = match std::fs::read(dir.join(FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Some(Err(e)),
+        };
         let fp = FileFingerprint::from_bytes(&raw);
         let mut disk_keys = HashSet::new();
         let mut states = GraphicsStates::default();
@@ -708,7 +712,11 @@ fn save_to(
         seed_pipelines_in(noted_lock, disk_keys, whole, fp, force_pipelines);
     }
     if need_shaders {
-        let raw = std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default();
+        let raw = match std::fs::read(dir.join(SHADERS_FILE)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Some(Err(e)),
+        };
         let fp = FileFingerprint::from_bytes(&raw);
         let mut disk_shaders = HashSet::new();
         let shaders_whole = visit_shaders(&raw, |hash, _| {
@@ -2343,6 +2351,42 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         append_quads(&path, &keys).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+    }
+
+    #[test]
+    fn a_failed_catalog_read_does_not_seed_a_truncation() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for denied in [FILE, SHADERS_FILE] {
+            let scratch = DrawnTestDir::new();
+            let dir = &scratch.0;
+            let mut disk = None;
+            let noted = Mutex::new(Some(Noted::default()));
+            for (i, body) in [b"first", b"later"].into_iter().enumerate() {
+                let shader = super::super::shader("compute", body);
+                let mut r = Record::new(false);
+                r.shader(&shader);
+                let key = super::super::make::key_of(std::iter::once((shader.stage, shader.hash.as_str())), None);
+                let mut fresh = Noted::default();
+                fresh.fresh.push((parse_hex16(&key).unwrap(), r.body()));
+                fresh.fresh_shaders.push((parse_shader_hash(&shader.hash).unwrap(), body.to_vec()));
+                *noted.lock().unwrap() = Some(fresh);
+                if i == 0 {
+                    save_to(dir, &mut disk, &noted).unwrap().unwrap();
+                    disk = None;
+                    continue;
+                }
+                let path = dir.join(denied);
+                let old = std::fs::read(&path).unwrap();
+                let busy = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+                assert!(matches!(save_to(dir, &mut disk, &noted), Some(Err(_))));
+                assert!(disk.is_none());
+                drop(busy);
+                save_to(dir, &mut disk, &noted).unwrap().unwrap();
+                assert!(std::fs::read(&path).unwrap().starts_with(&old));
+                assert_eq!(parse(&std::fs::read(dir.join(FILE)).unwrap()).0.len(), 2);
+                assert_eq!(scan_shader_entries(&std::fs::read(dir.join(SHADERS_FILE)).unwrap()).0.len(), 2);
+            }
+        }
     }
 
     #[test]

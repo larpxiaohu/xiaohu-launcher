@@ -93,7 +93,10 @@ static SAVES: Mutex<()> = Mutex::new(());
 /// flight. Checked by `lifecycle::end()` and the exit watchdog so the process is
 /// never terminated mid-save.
 static SAVES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
-static SAVE_DONE_LOCK: Mutex<()> = Mutex::new(());
+/// Entering a commit and deciding that the last one has finished take this
+/// same lock. Only final process teardown sets the flag. No lock is held
+/// across a save, its place in the queue, or a title callback here.
+static SAVE_DONE_LOCK: Mutex<bool> = Mutex::new(false);
 static SAVE_DONE_CV: Condvar = Condvar::new();
 
 /// Set for good by [`write_no_more`].
@@ -113,10 +116,18 @@ fn writes() -> bool {
 struct SaveCommitGuard;
 
 impl SaveCommitGuard {
-    fn enter() -> Self {
-        SAVES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-        Self
+    fn enter() -> Option<Self> {
+        begin_commit(&SAVES_IN_FLIGHT, &SAVE_DONE_LOCK).then(|| Self)
     }
+}
+
+fn begin_commit(in_flight: &AtomicUsize, closed: &Mutex<bool>) -> bool {
+    let closed = closed.lock().unwrap_or_else(|e| e.into_inner());
+    if *closed {
+        return false;
+    }
+    in_flight.fetch_add(1, Ordering::SeqCst);
+    true
 }
 
 impl Drop for SaveCommitGuard {
@@ -136,7 +147,7 @@ pub(crate) fn in_flight_saves() -> usize {
 
 fn wait_for_in_flight_saves_in(
     in_flight: &AtomicUsize,
-    done_lock: &Mutex<()>,
+    done_lock: &Mutex<bool>,
     done_cv: &Condvar,
     saves: &Mutex<()>,
 ) {
@@ -191,7 +202,7 @@ pub(crate) fn try_lock_saves_for_exit() -> Result<std::sync::MutexGuard<'static,
 #[cfg(test)]
 fn lock_saves_for_exit_in<'a>(
     in_flight: &AtomicUsize,
-    done_lock: &Mutex<()>,
+    done_lock: &Mutex<bool>,
     done_cv: &Condvar,
     saves: &'a Mutex<()>,
 ) -> std::sync::MutexGuard<'a, ()> {
@@ -207,19 +218,37 @@ fn lock_saves_for_exit_in<'a>(
 /// one still is. For the ways the process ends that do not go through
 /// [`super::lifecycle`]'s, which waits without a limit.
 pub(crate) fn finish_in_flight_saves(limit: Duration) -> bool {
+    hold_idle_saves(limit).is_ok()
+}
+
+/// Keep new commits out through termination. If TerminateProcess fails,
+/// dropping the guard allows the title to keep saving.
+pub(crate) fn hold_idle_saves(limit: Duration) -> Result<std::sync::MutexGuard<'static, bool>, usize> {
+    hold_idle_in(&SAVES_IN_FLIGHT, &SAVE_DONE_LOCK, &SAVE_DONE_CV, limit)
+}
+
+fn hold_idle_in<'a>(
+    in_flight: &AtomicUsize,
+    closed: &'a Mutex<bool>,
+    done: &Condvar,
+    limit: Duration,
+) -> Result<std::sync::MutexGuard<'a, bool>, usize> {
     let until = Instant::now() + limit;
-    let mut guard = SAVE_DONE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    while in_flight_saves() > 0 {
+    let mut guard = closed.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let active = in_flight.load(Ordering::SeqCst);
+        if active == 0 {
+            return Ok(guard);
+        }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return false;
+            return Err(active);
         }
-        guard = SAVE_DONE_CV
+        guard = done
             .wait_timeout(guard, left)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    true
 }
 
 /// The turns of the save operations: first asked for, first done, whichever
@@ -328,14 +357,14 @@ struct Commit {
 }
 
 impl Commit {
-    fn asked() -> Self {
+    fn asked() -> Option<Self> {
         // Counted first: an exit that sees no commit must find none waiting.
-        let in_flight = SaveCommitGuard::enter();
-        Self {
+        let in_flight = SaveCommitGuard::enter()?;
+        Some(Self {
             place: ORDER.place(),
             in_flight,
             asked: Instant::now(),
-        }
+        })
     }
 
     /// Does `work` in its turn and says what it wrote and how long it took.
@@ -512,6 +541,9 @@ impl SaveIo {
     /// Removes a folder nothing needs any more. What stays is removed at a
     /// later scan, so this waits [`LOCKED_WAIT`] in all, also for an update.
     fn tidy(&self, dir: &Path) -> std::io::Result<()> {
+        if !writes() {
+            return Ok(());
+        }
         Self::retry_until(
             &self.tidied,
             LOCKED_WAIT,
@@ -1275,6 +1307,10 @@ fn old_layout(io: &SaveIo, old: &Path) -> std::io::Result<bool> {
 /// a `.display` file) into a committed version, then removes it. A folder
 /// that is something else ([`old_layout`]) is not touched.
 fn migrate(io: &SaveIo, dir: &Path, name: &str, old: &Path) -> std::io::Result<Option<Version>> {
+    // A test drive can read committed versions but must not create one.
+    if !writes() {
+        return Ok(None);
+    }
     match old_layout(io, old) {
         Ok(true) => {}
         Ok(false) => return Ok(None),
@@ -1408,7 +1444,9 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         let io = SaveIo::default();
-        io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
+        if writes() {
+            io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
+        }
         let _saves = saves_lock();
         if let Err(e) = containers(&io, &root, None) {
             tracing::warn!(root = %root.display(), %e, "game save: some containers could not be scanned during provider open");
@@ -1469,8 +1507,9 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 impl Update {
     /// Applies the update as one new version of the container.
+    #[cfg(test)]
     fn submit(&self) -> HRESULT {
-        self.submit_as(Commit::asked())
+        Commit::asked().map_or(NO_ACCESS, |commit| self.submit_as(commit))
     }
 
     fn submit_as(&self, commit: Commit) -> HRESULT {
@@ -1769,6 +1808,44 @@ fn submit_refuses_when_an_existing_container_cannot_be_scanned_for_quota() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The test drive flag lasts until process exit. Exercise it in a child.
+#[cfg(test)]
+#[test]
+fn a_test_drive_leaves_save_maintenance_to_normal_play() {
+    const CHILD: &str = "XGAMESAVE_TEST_READ_ONLY";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "modules::xgamesave::a_test_drive_leaves_save_maintenance_to_normal_play"])
+            .env(CHILD, "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let saves = crash_tests::scratch("drive-maintenance");
+    let root = Provider::open(&saves, None).unwrap().root;
+    let dir = container_dir(&root, "Slot");
+    for n in [1, 2] {
+        commit(&SaveIo::default(), &dir, n, "Slot", "", &[("a", Source::Data(b"played"))]).unwrap();
+    }
+    let old = root.join("Old");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("a"), b"legacy").unwrap();
+    let gone = gone_path(&container_dir(&root, "Gone"));
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::create_dir(dir.join("v3.new")).unwrap();
+
+    write_no_more();
+    assert!(!Provider::open(&saves, Some("unused")).unwrap().root.exists());
+    let provider = Provider::open(&saves, None).unwrap();
+    let _ = provider.remaining();
+    assert_eq!(read(&provider.container("Slot"), None).unwrap()[0].1, b"played");
+    assert_eq!(delete(&root, "Slot"), S_OK);
+    assert!(dir.join("v1/0").exists() && dir.join("v2/0").exists() && dir.join("v3.new").exists());
+    assert!(gone.exists() && !container_dir(&root, "Old").exists());
+    assert_eq!(std::fs::read(old.join("a")).unwrap(), b"legacy");
+    std::fs::remove_dir_all(saves).unwrap();
+}
+
 /// While a test drive is on, the title is told that its saves went well and none is touched.
 #[cfg(test)]
 #[test]
@@ -1782,7 +1859,9 @@ fn a_test_drive_writes_and_deletes_no_save() {
         display: None,
         changes: vec![("a".into(), Some(b"driven".to_vec()))],
     };
-    let refused = |what: &str, work: &dyn Fn() -> HRESULT| Commit::asked().carry_out_if(false, what, "Slot", 0, work);
+    let refused = |what: &str, work: &dyn Fn() -> HRESULT| {
+        Commit::asked().unwrap().carry_out_if(false, what, "Slot", 0, work)
+    };
     assert_eq!(refused("written", &|| update.write()), S_OK);
     assert_eq!(refused("deleted", &|| remove(&root, "Slot")), S_OK);
     assert_eq!(std::fs::read(dir.join("v1/0")).unwrap(), b"played");
@@ -2400,8 +2479,9 @@ fn autosave_at_quota_credits_replaced_bytes_only_once() {
 }
 
 /// Deletes a container: renamed away (one step), then removed.
+#[cfg(test)]
 fn delete(root: &Path, name: &str) -> HRESULT {
-    delete_as(root, name, Commit::asked())
+    Commit::asked().map_or(NO_ACCESS, |commit| delete_as(root, name, commit))
 }
 
 fn delete_as(root: &Path, name: &str, commit: Commit) -> HRESULT {
@@ -2685,13 +2765,14 @@ extern "system" fn delete_async(
     let identity = (&raw const DELETE).cast();
     let hr = match (get(provider), text(name)) {
         (Some(p), Some(name)) if valid_container(&name) => {
+            let Some(commit) = Commit::asked() else { return NO_ACCESS };
             if on_a_thread_of_its_own() {
-                let (commit, root) = (Commit::asked(), p.root.clone());
+                let root = p.root.clone();
                 return xasync::pending_surely(block, identity, move || {
                     no_bytes(delete_as(&root, &name, commit))
                 });
             }
-            delete(&p.root, &name)
+            delete_as(&p.root, &name, commit)
         }
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
@@ -2971,10 +3052,11 @@ extern "system" fn submit_async(_: This, update: *const Update, block: *mut Asyn
     let Some(update) = get(update) else {
         return xasync::finished(block, identity, E_INVALIDARG);
     };
+    let Some(commit) = Commit::asked() else { return NO_ACCESS };
     if !on_a_thread_of_its_own() {
-        return xasync::finished(block, identity, update.submit());
+        return xasync::finished(block, identity, update.submit_as(commit));
     }
-    let (commit, update) = (Commit::asked(), update.clone());
+    let update = update.clone();
     xasync::pending_surely(block, identity, move || no_bytes(update.submit_as(commit)))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
@@ -3528,6 +3610,7 @@ mod async_tests {
     #[derive(Clone, Copy, PartialEq)]
     enum Drive {
         Stands,
+        Blocked,
         Full,
     }
 
@@ -3538,10 +3621,14 @@ mod async_tests {
     pub(super) fn drive(file: &Path) -> std::io::Result<()> {
         let mut drives = DRIVES.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            match drives.iter().find(|(root, _)| file.starts_with(root)) {
+            match drives.iter_mut().find(|(root, _)| file.starts_with(root)) {
                 None => return Ok(()),
                 Some((_, Drive::Full)) => return Err(std::io::ErrorKind::StorageFull.into()),
-                Some((_, Drive::Stands)) => {}
+                Some((_, Drive::Blocked)) => {}
+                Some((_, state)) => {
+                    *state = Drive::Blocked;
+                    CHANGED.notify_all();
+                }
             }
             let (guard, late) = CHANGED
                 .wait_timeout(drives, Duration::from_secs(60))
@@ -3560,6 +3647,16 @@ mod async_tests {
         fn new(root: &Path, how: Drive) -> Self {
             DRIVES.lock().unwrap_or_else(|e| e.into_inner()).push((root.into(), how));
             Self(root.into())
+        }
+
+        fn wait_for_writer(&self) {
+            let drives = DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+            let (_drives, timeout) = CHANGED
+                .wait_timeout_while(drives, LONG, |drives| {
+                    !drives.iter().any(|(dir, state)| dir == &self.0 && *state == Drive::Blocked)
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(!timeout.timed_out(), "the inline writer did not reach this drive");
         }
     }
 
@@ -3792,6 +3889,84 @@ mod async_tests {
     }
 
     #[test]
+    fn teardown_drains_the_last_save_then_accepts_no_more_updates_or_deletes() {
+        // Sealing is permanent. Exercise both calling modes in isolated processes.
+        const CHILD: &str = "XIAOHU_TEST_SAVE_TEARDOWN_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for mode in ["1", "0"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "modules::xgamesave::async_tests::teardown_drains_the_last_save_then_accepts_no_more_updates_or_deletes",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env("XIAOHU_SAVE_ASYNC", mode)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).contains("saved before teardown"),
+                    "mode {mode}: {out:?}"
+                );
+            }
+            return;
+        }
+        let root = crash_tests::scratch("save-teardown");
+        let held = Holds::new(&root, Drive::Stands);
+        let dir = root.clone();
+        let writer = std::thread::spawn(move || {
+            let mut b = block();
+            assert_eq!(submit(&dir, "a", b"last", &mut *b), S_OK);
+            assert_eq!(end(&mut b), S_OK);
+        });
+        held.wait_for_writer();
+        let dir = root.clone();
+        let exit = asked(move || {
+            crate::modules::lifecycle::seal_saves_before_exit();
+            container_dir(&dir, "Slot").join("v1").join(MANIFEST).is_file()
+        });
+        drop(held);
+        assert!(exit.recv_timeout(LONG).unwrap());
+        writer.join().unwrap();
+        let provider = Provider { root: root.clone() };
+        assert_eq!(submit(&root, "a", b"late", &mut *block()), NO_ACCESS);
+        assert_eq!(delete_async(null(), &provider, c"Slot".as_ptr(), &mut *block()), NO_ACCESS);
+        assert_eq!(slot(&root), one("a", b"last"));
+        std::fs::remove_dir_all(root).unwrap();
+        println!("saved before teardown");
+    }
+
+    #[test]
+    fn the_exit_waits_for_an_inline_fallback_save_in_flight() {
+        let root = crash_tests::scratch("inline-exit");
+        let held = Holds::new(&root, Drive::Stands);
+        let dir = root.clone();
+        let inline = std::thread::spawn(move || {
+            let mut b = block();
+            xasync::NO_THREAD.set(true);
+            let hr = submit(&dir, "a", b"inline", &mut *b);
+            xasync::NO_THREAD.set(false);
+            (hr, status(&mut b))
+        });
+        // An unrelated test can have a commit in flight before this thread starts.
+        held.wait_for_writer();
+        assert!(in_flight_saves() > 0);
+        assert!(try_lock_saves_for_exit().is_err());
+        assert!(!finish_in_flight_saves(Duration::from_millis(20)));
+        let manifest = container_dir(&root, "Slot").join("v1").join(MANIFEST);
+        let at = manifest.clone();
+        let exit = asked(move || {
+            wait_for_in_flight_saves();
+            at.is_file()
+        });
+        drop(held);
+        assert!(exit.recv_timeout(LONG).unwrap(), "the exit went on before the inline save finished");
+        assert_eq!(inline.join().unwrap(), (S_OK, S_OK));
+        assert_eq!(slot(&root), one("a", b"inline"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_place_given_up_does_not_stop_the_ones_after_it() {
         let order: &'static Order = Box::leak(Box::new(Order::new()));
         let (first, second, third) = (order.place(), order.place(), order.place());
@@ -3976,9 +4151,30 @@ static IN_FLIGHT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 #[test]
+fn a_final_wait_excludes_new_commits_and_a_failed_termination_reopens_admission() {
+    let active = AtomicUsize::new(0);
+    let closed = Mutex::new(false);
+    let done = Condvar::new();
+    let idle = || hold_idle_in(&active, &closed, &done, Duration::ZERO);
+    assert!(begin_commit(&active, &closed));
+    assert_eq!(idle().unwrap_err(), 1);
+    active.store(0, Ordering::SeqCst);
+    let held = idle().unwrap();
+    assert!(closed.try_lock().is_err());
+    drop(held);
+    assert!(begin_commit(&active, &closed));
+    active.store(0, Ordering::SeqCst);
+    *idle().unwrap() = true;
+    assert!(!begin_commit(&active, &closed));
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    assert!(*idle().unwrap());
+}
+
+#[cfg(test)]
+#[test]
 fn wait_for_in_flight_saves_blocks_until_commit_guard_drops() {
     let _serial = IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let guard = SaveCommitGuard::enter();
+    let guard = SaveCommitGuard::enter().unwrap();
     assert!(in_flight_saves() >= 1);
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let waiter = std::thread::spawn(move || {
@@ -4002,7 +4198,7 @@ fn wait_for_in_flight_saves_blocks_until_commit_guard_drops() {
 fn exit_save_lock_rejects_in_flight_commits_and_holds_saves_mutex_when_idle() {
     let _serial = IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Global wiring: active SaveCommitGuard always prevents exit lock acquisition.
-    let commit = SaveCommitGuard::enter();
+    let commit = SaveCommitGuard::enter().unwrap();
     assert!(try_lock_saves_for_exit().is_err());
     drop(commit);
 
@@ -4010,7 +4206,7 @@ fn exit_save_lock_rejects_in_flight_commits_and_holds_saves_mutex_when_idle() {
     // racing concurrent xgamesave tests that use the global SAVES mutex.
     let state = std::sync::Arc::new((
         AtomicUsize::new(1),
-        Mutex::new(()),
+        Mutex::new(false),
         Condvar::new(),
         Mutex::new(()),
     ));

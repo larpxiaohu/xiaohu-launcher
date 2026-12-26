@@ -8,11 +8,15 @@
 //   No root CBVs/UAVs, no immediate samplers (samplers via SamplerDescriptorHeap).
 //   Outputs: SV_Target0..3 (float4), SV_Target4 (float2), SV_Target5 (float4).
 
+// Built once more with XIAOHU_PAIR_HALVES into pair-halves/, for a pipeline whose mesh program is that build of
+// fd08d25a8c755b78 or 18bbb989c875c8fb (README, "Pairs that send halves").
+
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_USER_DATA(ud, 5)
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 static const uint MAX_BYTE = 2147483584u;
@@ -54,7 +58,11 @@ float sanitize_f16_out(float x)
 struct PsInput
 {
     float4 pos   : SV_Position;
+#ifdef XIAOHU_PAIR_HALVES
+    nointerpolation uint2 col0 : COLOR0;
+#else
     float4 col0  : COLOR0;
+#endif
     float4 col1  : COLOR1;
     nointerpolation uint col3  : COLOR3;
     nointerpolation uint tc20  : TEXCOORD20;
@@ -71,6 +79,9 @@ struct PsInput
     float3 tc8   : TEXCOORD8;
     float3 tc10  : TEXCOORD10;
     float4 tc19  : TEXCOORD19;
+#ifdef XIAOHU_PAIR_HALVES
+    float3 bary  : SV_Barycentrics;
+#endif
 };
 
 struct PsOutput
@@ -131,6 +142,19 @@ static uint4 _wrap_load4(ByteAddressBuffer buf, uint x0, uint sh) {
 
 PsOutput main(PsInput inp)
 {
+#ifdef XIAOHU_PAIR_HALVES
+    // The mix the rasterizer made of the four numbers; equal corners give their own value to the bit.
+    uint2 qa = GetAttributeAtVertex(inp.col0, 0);
+    uint2 qb = GetAttributeAtVertex(inp.col0, 1);
+    uint2 qc = GetAttributeAtVertex(inp.col0, 2);
+    float4 ca = f16tof32(uint4(qa & 0xffffu, qa >> 16u));
+    float4 cb = f16tof32(uint4(qb & 0xffffu, qb >> 16u));
+    float4 cc = f16tof32(uint4(qc & 0xffffu, qc >> 16u));
+    float4 colourMixed = ca + (cb - ca) * inp.bary.y + (cc - ca) * inp.bary.z;
+#define COLOUR_IN colourMixed
+#else
+#define COLOUR_IN inp.col0
+#endif
     uint v1170 = 0u;
     uint v1171 = 0u;
     uint v1172 = 0u;
@@ -917,11 +941,11 @@ PsOutput main(PsInput inp)
     uint v830 = asuint(v829);
     float v831 = inp.col1.z;
     uint v832 = asuint(v831);
-    float v833 = inp.col0.x;
+    float v833 = COLOUR_IN.x;
     uint v834 = asuint(v833);
-    float v835 = inp.col0.y;
+    float v835 = COLOUR_IN.y;
     uint v836 = asuint(v835);
-    float v837 = inp.col0.z;
+    float v837 = COLOUR_IN.z;
     uint v838 = asuint(v837);
     float v839 = inp.tc3.y;
     uint v840 = asuint(v839);
@@ -939,7 +963,7 @@ PsOutput main(PsInput inp)
     uint v852 = asuint(v851);
     float v853 = inp.tc4.x;
     uint v854 = asuint(v853);
-    float v855 = inp.col0.w;
+    float v855 = COLOUR_IN.w;
     uint v856 = asuint(v855);
     float v857 = inp.tc13.y;
     uint v858 = asuint(v857);

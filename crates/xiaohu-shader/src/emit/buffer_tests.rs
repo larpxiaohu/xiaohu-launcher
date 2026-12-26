@@ -767,6 +767,8 @@ pub(super) mod gpu {
         /// A shader resource view of 4 elements of other memory whose first
         /// two dwords are these.
         Read([u32; 2]),
+        /// A raw shader resource view of other memory that begins with these dwords.
+        Raw([u32; 6]),
         /// A shader resource view of a one-row texture `width` wide at level
         /// 0, with `levels` levels, whose texel x holds x at every level (so a
         /// sample tells which texel it read).
@@ -982,6 +984,29 @@ pub(super) mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
+                    TestView::Raw(words) => {
+                        let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                        let mut q = std::ptr::null_mut();
+                        b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                        std::ptr::write_bytes(q.cast::<u8>(), 0, 256);
+                        std::ptr::copy_nonoverlapping(words.as_ptr(), q.cast::<u32>(), words.len());
+                        b.Unmap(0, None);
+                        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: t.format,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV {
+                                    FirstElement: 0,
+                                    NumElements: 64,
+                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        device.CreateShaderResourceView(&b, Some(&view), at);
+                        _source.push(b);
+                    }
                     TestView::Read(words) => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
@@ -1023,7 +1048,10 @@ pub(super) mod gpu {
                 let param = 1 + k as u32;
                 match kind {
                     0 => list.SetComputeRootConstantBufferView(param, zero_va),
-                    1 if slot == super::super::SLOT_STRIDES => {
+                    // (With shift words the joined table is bound for the shifts.)
+                    1 if slot == super::super::SLOT_STRIDES
+                        || (slot == super::super::SLOT_SHIFTS && shader.packed_shifts) =>
+                    {
                         list.SetComputeRootShaderResourceView(param, strides.GetGPUVirtualAddress())
                     }
                     1 if slot == super::super::SLOT_MEMORY => {
@@ -1349,6 +1377,41 @@ pub(super) mod gpu {
     #[test]
     fn d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits_in_the_dense_layout() {
         lower::with_user_data_layout(true, true, d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits);
+    }
+
+    /// The same with shift words: the format's marks come from the joined table, bound
+    /// where the table of shifts was.
+    #[test]
+    fn d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits_with_shift_words() {
+        lower::with_shift_words(true, d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits);
+    }
+
+    /// With shift words a raw read through a buffer picked from the heap takes its stride and
+    /// its shift from one dword of the joined table: `buffer_load_dword` at element 1 of a view
+    /// of 4-byte elements that begins 0, 4, 8 or 12 bytes into the host's raw view.
+    #[test]
+    fn shift_words_read_a_picked_buffer_through_one_dword_of_the_joined_table() {
+        use super::super::joined_shift;
+        let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 129)];
+        body.extend(s_load_dwordx4_at(12, 6, 3));
+        body.extend(mubuf(0x0C, 0, 5, 12, true, 0));
+        let shader = lower::with_shift_words(true, || build_cs(&body, true));
+        assert!(shader.packed_shifts);
+        for slot in [super::super::SLOT_SHIFTS, super::super::SLOT_STRIDES] {
+            assert!(shader.root_srvs.contains(&slot), "t{slot}: {:?}", shader.root_srvs);
+        }
+        let words = [10u32, 11, 12, 13, 14, 15];
+        for shift in [0u32, 4, 8, 12] {
+            let typed = Typed {
+                slot: 2,
+                format: DXGI_FORMAT_R32_TYPELESS,
+                stride: 4 | joined_shift(shift),
+                view: TestView::Raw(words),
+            };
+            run_cases_with(&shader, &[[0, 0, 0, 64]], Some(typed), |backend, _, got| {
+                assert_eq!(got, words[shift as usize / 4 + 1], "{backend}: shift {shift}");
+            });
+        }
     }
 
     #[test]
@@ -5668,6 +5731,18 @@ pub(super) mod gpu {
 
     #[test]
     fn table_raw_views_take_the_t253_shift_not_the_packed_bits() {
+        table_raw_views_shift_from(false);
+    }
+
+    /// With shift words (`XIAOHU_SHIFT_WORDS`) the same program takes the shifts of a raw
+    /// shader view and of a raw unordered one from bits 28..29 of their list words, and
+    /// names no table of shifts.
+    #[test]
+    fn shift_words_give_table_raw_views_their_shift_without_t253() {
+        table_raw_views_shift_from(true);
+    }
+
+    fn table_raw_views_shift_from(words_hold_it: bool) {
         use super::super::direct::{DirectBindings, with_direct_bindings};
         // Table at s4 (slot 1): entry 0 = raw SRV, entry 1 = raw UAV.
         // Thread 0 loads dword 0 from the raw SRV and stores it to dword 0 of the raw UAV.
@@ -5729,12 +5804,16 @@ pub(super) mod gpu {
         let io = io::raise(&p, &native).expect("io::raise");
         let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
 
-        let shader = with_direct_bindings(DirectBindings::PhaseA, || {
-            super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit PhaseA")
-        });
+        let emit = || super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        let shader = if words_hold_it {
+            with_direct_bindings(DirectBindings::Off, || lower::with_shift_words(true, emit))
+        } else {
+            with_direct_bindings(DirectBindings::PhaseA, emit)
+        };
         assert!(shader.packed_shifts);
-        assert!(
+        assert_eq!(
             shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            !words_hold_it,
             "Phase A tabled raw views must still bind SLOT_SHIFTS (t253): {:?}",
             shader.root_srvs
         );
@@ -5897,6 +5976,22 @@ pub(super) mod gpu {
         };
 
         let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if words_hold_it {
+            run_on_capable_backends(device, |label, host| {
+                for (k, want) in [0x1111_0000u32, 0x2222_0004, 0x3333_0008, 0x4444_000C].into_iter().enumerate() {
+                    // (dword 0 of the view goes to the dword of the target its shift names)
+                    for to in 0..4u32 {
+                        let out = run_case(host, &[(k as u32) << 28, to << 28 | 1], &[])?;
+                        let mut wants = [0u32; 4];
+                        wants[to as usize] = want;
+                        assert_eq!(out, wants, "{label}: raw SRV shift {}, raw UAV shift {}", 4 * k, 4 * to);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            return;
+        }
         run_on_capable_backends(device, |label, host| {
             // Raw SRV shifts 0, 4, 8, 12 from t253 under a stale packed shift in t252 bits 28..29.
             for (shift, want) in [
@@ -5952,7 +6047,7 @@ pub(super) mod gpu {
         let heap_slot = super::super::heap_view_slot();
         assert!(heap_slot >= 1, "heap_view_slot must leave slot 0 free for the UAV");
 
-        let emit_reading = |mode: DirectBindings, load: &[u32], dwords: u8| -> HostShader {
+        let emit_reading = |mode: DirectBindings, shift_words: bool, load: &[u32], dwords: u8| -> HostShader {
             let mut words = vec![s_mov_b32(5, 0x80)];
             words.extend_from_slice(&s_load_dwordx4_off(8, 4, 0)); // SRV in s[8:11]
             words.extend_from_slice(&s_load_dwordx4_off(12, 4, 32)); // UAV in s[12:15]
@@ -5980,7 +6075,9 @@ pub(super) mod gpu {
             let io = io::raise(&p, &native).expect("io::raise");
             let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
             let shader = with_direct_bindings(mode, || {
-                super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit")
+                lower::with_shift_words(shift_words, || {
+                    super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit")
+                })
             });
             if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = shader.dxil.clone();
@@ -6149,11 +6246,15 @@ pub(super) mod gpu {
             }
         };
 
-        for (mode_name, mode) in [("off", DirectBindings::Off), ("phase_a", DirectBindings::PhaseA)] {
-            let scalar_x1 = emit_reading(mode, &scalar_x1_load, 1);
-            let scalar_x4 = emit_reading(mode, &scalar_x4_load, 4);
-            let vector_x4 = emit_reading(mode, &vector_x4_load, 4);
-            let narrow = emit_reading(mode, &narrow_load, 2);
+        for (mode_name, mode, shift_words) in [
+            ("off", DirectBindings::Off, false),
+            ("phase_a", DirectBindings::PhaseA, false),
+            ("shift_words", DirectBindings::Off, true),
+        ] {
+            let scalar_x1 = emit_reading(mode, shift_words, &scalar_x1_load, 1);
+            let scalar_x4 = emit_reading(mode, shift_words, &scalar_x4_load, 4);
+            let vector_x4 = emit_reading(mode, shift_words, &vector_x4_load, 4);
+            let narrow = emit_reading(mode, shift_words, &narrow_load, 2);
 
             run_on_capable_backends(device, |label, host| {
                 for (units, place) in [(0u32, 0u32), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 3)] {

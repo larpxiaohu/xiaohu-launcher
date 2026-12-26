@@ -3,6 +3,7 @@
 // Verified bit-exact under -O3 -Gis across 1M and 2M view heaps
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
 static float lmul(float a, float b) {
     return select(min(abs(a), abs(b)) < asfloat(0x00800000u), 0.0f, a * b);
@@ -24,8 +25,8 @@ static uint2 _wrap_load2(ByteAddressBuffer buf, uint x0, uint sh) {
     return r;
 }
 
-cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
-ByteAddressBuffer t252 : register(t252, space1);
+XIAOHU_USER_DATA(ud, 5)
+XIAOHU_TABLE_LISTS(t252)
 ByteAddressBuffer t253 : register(t253, space1);
 SamplerComparisonState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);

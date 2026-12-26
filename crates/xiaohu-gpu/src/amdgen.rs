@@ -30,14 +30,19 @@ impl AmdGen {
 }
 
 /// The generation of the graphics built into a processor or a handheld's chip, by PCI `DeviceId`.
+///
+/// The names are those of the public list of PCI ids, the generations (GC 10.3 for RDNA 2, GC 11.0
+/// and 11.5 for RDNA 3 / 3.5) those of the Linux kernel's table of AMD processors.
 fn integrated_generation(device_id: u32) -> Option<AmdGen> {
     match device_id {
-        // Ryzen 7000 and 9000 desktop (0x164e, 0x13c0), 680M and 660M (0x1681), the two Steam Decks
-        // (0x163f, 0x1435), Ryzen 7020 (0x1506)
-        0x13c0 | 0x1435 | 0x1506 | 0x163f | 0x164e | 0x1681 => Some(AmdGen::Rdna2),
-        // 780M, 760M and 740M (0x15bf, 0x15c8, 0x1900, 0x1901), 890M and 880M (0x150e), 860M and
-        // 840M (0x1114), 8060S and 8050S (0x1586)
-        0x1114 | 0x150e | 0x1586 | 0x15bf | 0x15c8 | 0x1900 | 0x1901 => Some(AmdGen::Rdna3),
+        // Van Gogh and Sephiroth (0x163f, 0x1435), Rembrandt (0x164d, 0x1681: Radeon 660M/680M),
+        // Raphael (0x164e), Granite Ridge (0x13c0), Mendocino (0x1506: Radeon 610M)
+        0x13c0 | 0x1435 | 0x1506 | 0x163f | 0x164d | 0x164e | 0x1681 => Some(AmdGen::Rdna2),
+        // Phoenix and Hawk Point (0x15bf, 0x15c8, 0x164f, 0x1900, 0x1901: Radeon 740M to 780M),
+        // Strix (0x150e: 880M, 890M), Strix Halo (0x1586: 8050S, 8060S), Krackan (0x1114, 0x1902: 820M to 860M)
+        0x1114 | 0x150e | 0x1586 | 0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901 | 0x1902 => {
+            Some(AmdGen::Rdna3)
+        }
         _ => None,
     }
 }
@@ -318,29 +323,31 @@ mod tests {
         assert_eq!(generation(0x73df), Some(AmdGen::Rdna2)); // RX 6700 XT / 6750 XT
         assert_eq!(generation(0x731f), Some(AmdGen::Rdna1)); // RX 5700 XT
         assert_eq!(generation(0x73f0), Some(AmdGen::Rdna3)); // RX 7600M XT, among the RX 6000's numbers
-        for id in [0x13c0, 0x1435, 0x1506, 0x163f, 0x164e, 0x1681] {
+        for id in [0x13c0, 0x1435, 0x1506, 0x163f, 0x164d, 0x164e, 0x1681] {
             assert_eq!(generation(id), Some(AmdGen::Rdna2), "{id:#x}");
             assert!(is_integrated(id), "{id:#x}");
         }
-        for id in [0x1114, 0x150e, 0x1586, 0x15bf, 0x15c8, 0x1900, 0x1901] {
+        for id in [0x1114, 0x150e, 0x1586, 0x15bf, 0x15c8, 0x164f, 0x1900, 0x1901, 0x1902] {
             assert_eq!(generation(id), Some(AmdGen::Rdna3), "{id:#x}");
             assert!(is_integrated(id), "{id:#x}");
         }
         assert!(!is_integrated(0x73f0) && !is_integrated(0x744c));
+        assert_eq!(generation(0x73ef), Some(AmdGen::Rdna2));
+        assert_eq!(generation(0x73f1), Some(AmdGen::Rdna2));
         assert_eq!(generation(0x1638), None); // integrated, before RDNA
         assert_eq!(generation(0x2786), None); // NVIDIA
     }
 
     #[test]
     fn the_rdna2_rule_holds_for_that_generation_alone() {
-        // RX 6600, 6700 XT, 6900 XT, 6500 XT, Radeon 680M
-        for id in [0x73ff, 0x73df, 0x73bf, 0x743f, 0x1681] {
+        // RX 6600, 6650 XT, 6700 XT, 6900 XT, 6500 XT, and all integrated RDNA 2 chips
+        for id in [0x73ff, 0x73ef, 0x73df, 0x73bf, 0x743f, 0x13c0, 0x1435, 0x1506, 0x163f, 0x164d, 0x164e, 0x1681] {
             assert!(windows_rdna2_for(true, id, false), "{id:#x}");
             assert!(!windows_rdna2_for(true, id, true), "{id:#x} under Wine");
             assert!(!windows_rdna2_for(false, id, false), "{id:#x} of another maker");
         }
-        // RX 5700 XT, 7600, 7600M XT, 7800 XT, 780M, 9060 XT, unknown
-        for id in [0x731f, 0x7480, 0x73f0, 0x747e, 0x15bf, 0x7590, 0] {
+        // RX 5700 XT, 7600, 7600M XT, 7800 XT, 780M, Phoenix, Krackan 2, 9060 XT, unknown
+        for id in [0x731f, 0x7480, 0x73f0, 0x747e, 0x15bf, 0x164f, 0x1902, 0x7590, 0] {
             assert!(!windows_rdna2_for(true, id, false), "{id:#x}");
         }
     }

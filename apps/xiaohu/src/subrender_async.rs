@@ -45,9 +45,12 @@ mod log {
 /// Written after each moved array's last element and checked by the watch.
 const CANARY: u64 = 0xDA27_A5C0_C0DE_A5C0;
 
-/// `XIAOHU_TITLE_ASYNC_COMPUTE=1`.
+/// `XIAOHU_TITLE_ASYNC_COMPUTE=1`; where that says nothing, `XIAOHU_QUEUE_BESIDE`.
 pub fn asked() -> bool {
-    std::env::var("XIAOHU_TITLE_ASYNC_COMPUTE").is_ok_and(|v| v.trim() == "1")
+    match std::env::var("XIAOHU_TITLE_ASYNC_COMPUTE") {
+        Ok(v) if !v.trim().is_empty() => v.trim() == "1",
+        _ => xiaohu_core::queue_beside::asked().is_some(),
+    }
 }
 
 /// The build's places, if every byte of them is as the table has it in the

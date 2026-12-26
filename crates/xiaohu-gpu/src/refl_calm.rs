@@ -563,7 +563,7 @@ fn make(device: &ID3D12Device, source: &str, set: Set) -> windows::core::Result<
     let compile = |entry| crate::host::compile(&source, entry, s!("cs_5_1"));
     let calm = compile(s!("calm"))?;
     let root = crate::root_sig_fallback::create_root_signature_or_text(device, &calm, set.root_text(&source))?;
-    let pipeline = |code: &[u8]| {
+    let pipeline = |code: &[u8], what: &str| {
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -572,20 +572,26 @@ fn make(device: &ID3D12Device, source: &str, set: Set) -> windows::core::Result<
         };
         let _igc = crate::intelgen::igc_lock();
         // SAFETY: `root` and `code` live through the call.
-        unsafe { device.CreateComputePipelineState(&desc) }
+        crate::host::own_pipeline(unsafe { device.CreateComputePipelineState(&desc) }, what)
     };
     let copy = match set {
-        Set::Plain => [pipeline(&compile(s!("put"))?)?, pipeline(&compile(s!("put_strong"))?)?],
+        Set::Plain => [
+            pipeline(&compile(s!("put"))?, "calmer reflections, put")?,
+            pipeline(&compile(s!("put_strong"))?, "calmer reflections, put (strong)")?,
+        ],
         Set::Quick => {
-            let keep: ID3D12PipelineState = pipeline(&compile(s!("keep"))?)?;
+            let keep = pipeline(&compile(s!("keep"))?, "calmer reflections, the title's image kept")?;
             [keep.clone(), keep]
         }
     };
     Ok(Pass {
         set,
-        calm: [pipeline(&calm)?, pipeline(&compile(s!("strong"))?)?],
+        calm: [
+            pipeline(&calm, "calmer reflections (glass, or on)")?,
+            pipeline(&compile(s!("strong"))?, "calmer reflections (strong)")?,
+        ],
         copy,
-        back: pipeline(&compile(s!("back"))?)?,
+        back: pipeline(&compile(s!("back"))?, "calmer reflections, the title's image put back")?,
         root,
     })
 }

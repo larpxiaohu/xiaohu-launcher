@@ -8,6 +8,14 @@
 //
 // Set ahead of this text by gi_fill.rs: RS, REACH (how many pixels the sums go out), and DESPECKLE for that pass. The
 // check beside it sets APART, which reads from images of their own, so that no order is left open.
+//
+// SKIP (XIAOHU_GI_FILL_SKIP): the same bits again for less.
+// - The fill leaves a pixel out ahead of its sums where they cannot change it: the least and the most light on any
+//   surface are kept for each 4 x 4 pixels of the surround, and the pixel's mean lies between those of the blocks its
+//   sums reach. The bounds are held a little closer than the rule's own, by far more than the sums can round. The card
+//   saves something only where all 32 threads of a wave leave, so a wave is 8 x 4 pixels then, not two rows.
+// - The speck removal asks once a neighbour whether it counts, not three times. (The bounds would let only a ninth of
+//   its waves go: on recorded frames nearly every surface has a pixel a tenth darker than its brightest neighbour.)
 
 #define SIDE (16 + 2 * REACH)
 #define CELLS (SIDE * SIDE)
@@ -72,9 +80,63 @@ bool settle(float3 c, float3 sum, float w_all, float w_lit, uint lit, uint empty
     return lit >= 3 && (level == 0 || empty >= level || speck);
 }
 
+#ifdef SKIP
+// Blocks of 4 x 4 a side of the surround, and how many of them, from a pixel's own on, its sums reach into.
+#define BLOCKS ((SIDE + 3) / 4)
+#define SPAN ((2 * REACH + 3) / 4 + 1)
+// The least and the most light, then of the specular. Of a block with nothing on a surface: NOTHING and 0.
+#define NOTHING 1e30
+groupshared float4 bounds[BLOCKS * BLOCKS];
+
+// A wave's 32 threads on 8 x 4 pixels.
+uint2 in_group(uint index) { return uint2((index & 7) | ((index >> 2) & 8), ((index >> 3) & 3) | ((index >> 4) & 12)); }
+
+// The bounds round the pixel at `lt`: what its sums can meet, and up to three pixels more.
+float4 bounds_at(uint2 lt) {
+    uint first = (lt.y / 4) * BLOCKS + lt.x / 4;
+    float4 found = float4(NOTHING, 0.0, NOTHING, 0.0);
+    [unroll] for (uint y = 0; y < SPAN; y++) {
+        [unroll] for (uint x = 0; x < SPAN; x++) {
+            float4 b = bounds[first + y * BLOCKS + x];
+            found.xz = min(found.xz, b.xz);
+            found.yw = max(found.yw, b.yw);
+        }
+    }
+    return found;
+}
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+// The bounds of block `index`. An empty pixel on a surface makes the least 0.
+void bound(uint index) {
+    uint corner = (index / BLOCKS) * 4 * SIDE + (index % BLOCKS) * 4;
+    float4 found = float4(NOTHING, 0.0, NOTHING, 0.0);
+    [unroll] for (uint y = 0; y < 4; y++) {
+        [unroll] for (uint x = 0; x < 4; x++) {
+            float4 cell = cells[corner + y * SIDE + x];
+            float2 lum = float2(dot(cell.rgb, LUMA), dot(shine[corner + y * SIDE + x], LUMA));
+            bool surface = cell.w != 0.0 && cell.w != -1.0;
+            found.xz = min(found.xz, surface ? lum : NOTHING);
+            found.yw = max(found.yw, surface ? lum : 0.0);
+        }
+    }
+    bounds[index] = found;
+}
+
+// Whether light `lum` stays as it is among `least` to `most`: nothing is lit there (`settle`'s `lit`), or nothing is
+// empty and no mean of it is four times away.
+bool settled(float lum, float least, float most) {
+    return most == 0.0 || (lum * 3.9 >= most && lum <= 3.9 * least);
+}
+#endif
+
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void fill_both(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint index : SV_GroupIndex, uint3 at : SV_DispatchThreadID) {
+#ifdef SKIP
+    lt.xy = in_group(index);
+    at.xy = group.xy * 16 + lt.xy;
+#endif
     int2 base = int2(group.xy) * 16 - REACH;
     for (uint i = index; i < CELLS; i += 256) {
         int2 q = base + int2(i % SIDE, i / SIDE);
@@ -92,11 +154,21 @@ void fill_both(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint index
         shine[i] = s;
     }
     GroupMemoryBarrierWithGroupSync();
+#ifdef SKIP
+    if (index < BLOCKS * BLOCKS) bound(index);
+    GroupMemoryBarrierWithGroupSync();
+#endif
     if (at.x >= width || at.y >= height) return;
     int centre = (int(lt.y) + REACH) * SIDE + int(lt.x) + REACH;
     float4 own = cells[centre];
     float dc = own.w;
     if (dc == 0.0) return;
+#ifdef SKIP
+    // (With `level` 0 every pixel is smoothed.)
+    float4 round_it = bounds_at(lt.xy);
+    if (level != 0 && settled(dot(own.rgb, LUMA), round_it.x, round_it.y)
+        && settled(dot(shine[centre], LUMA), round_it.z, round_it.w)) return;
+#endif
     float4 near_by = 1.0 / (1.0 + float4(steps_a));
     float weights[5] = { 1.0, near_by.x, near_by.y, near_by.z, near_by.w };
     float3 sum = 0.0;
@@ -143,8 +215,12 @@ void despeckle(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint index
             if (!all(v == v) || any(v >= 65000.0) || any(v < 0.0)) v = 0.0;
             cell = float4(v, depth.Load(int3(q, 0)));
         }
-        cells[i] = cell;
         lums[i] = dot(cell.rgb, float3(0.2126, 0.7152, 0.0722));
+#ifdef SKIP
+        // What never counts is given a depth no surface is near, so that the sums have one thing to ask, not three.
+        if (cell.w == 0.0 || lums[i] <= 0.0) cell.w = -1.0;
+#endif
+        cells[i] = cell;
     }
     GroupMemoryBarrierWithGroupSync();
     if (at.x >= width || at.y >= height) return;
@@ -152,7 +228,11 @@ void despeckle(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint index
     float4 own = cells[centre];
     float dc = own.w;
     float lc = lums[centre];
+#ifdef SKIP
+    if (dc == -1.0) return;
+#else
     if (dc == 0.0 || lc <= 0.0) return;
+#endif
     float4 near_by = 1.0 / (1.0 + float4(steps_a));
     float4 far_off = 1.0 / (1.0 + float4(steps_b));
     float weights[7] = { 1.0, near_by.x, near_by.y, near_by.z, near_by.w, far_off.x, far_off.y };
@@ -166,7 +246,11 @@ void despeckle(uint3 group : SV_GroupID, uint3 lt : SV_GroupThreadID, uint index
                 int there = centre + dy * SIDE + dx;
                 float4 cell = cells[there];
                 float lq = lums[there];
+#ifdef SKIP
+                bool other = abs(cell.w - dc) > 0.05 * dc;
+#else
                 bool other = cell.w == 0.0 || lq <= 0.0 || abs(cell.w - dc) > 0.05 * dc;
+#endif
                 float w = other ? 0.0 : weights[abs(dx) + abs(dy)];
                 sum += cell.rgb * w;
                 lsum += lq * w;

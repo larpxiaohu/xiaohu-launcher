@@ -20,6 +20,8 @@ macro_rules! eprintln {
     }};
 }
 
+#[cfg(test)]
+mod accesses;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -30,6 +32,7 @@ pub mod gfx10;
 pub mod io;
 pub mod ir;
 pub mod native;
+pub mod places;
 pub mod resource;
 pub(crate) mod scope;
 pub mod spill;
@@ -147,9 +150,11 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
 /// DXIL validator wrapper, the synthetic geometry shaders `rect_list_gs` and
-/// `barycentric_gs`, and the tests in `emit/lower_tests.rs`.
+/// `barycentric_gs`, the tests in `emit/lower_tests.rs`, and what only looks at a
+/// program's code without translating it (`places.rs`, `accesses.rs`).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("accesses.rs"),
         BARY_GS_SOURCE,
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
@@ -161,6 +166,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/structural_tests.rs"),
         include_str!("emit/tail_tests.rs"),
         include_str!("emit/validator.rs"),
+        include_str!("places.rs"),
     ]
 }
 
@@ -254,6 +260,7 @@ pub const SWITCHES: &[&str] = &[
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_MESH_FOLD",
     "VICTORY_MESH_FOLD",
+    "XIAOHU_MESH_FLAT",
     "XIAOHU_NAN_SCRUB",
     "VICTORY_NAN_SCRUB",
     "XIAOHU_NVIDIA_USER_ZERO",
@@ -302,6 +309,8 @@ pub const SWITCHES: &[&str] = &[
     "VICTORY_NATIVE_BFE",
     "XIAOHU_USER_DATA_DENSE",
     "XIAOHU_USER_TABLE_WORDS",
+    "XIAOHU_SHIFT_WORDS",
+    "XIAOHU_USER_TABLE_HOT",
     "XIAOHU_WIDE_JOINS_ANY_GROUP",
     // Loop-invariant constant-buffer hoisting (`emit::bitcode::opt`) and the
     // M0 waterfall collapse (`resource`): both change the emitted DXIL.

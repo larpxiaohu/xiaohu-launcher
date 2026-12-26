@@ -57,7 +57,7 @@ try {
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'report.ps1'), [ref]$tokens, [ref]$errors)
     $wanted = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'New-PrivacyContext', 'Protect-Text' }, $true))
     foreach ($fn in $wanted) { . ([scriptblock]::Create($fn.Extent.Text)) }
-    $script:privacyOk = $wanted.Count -eq 2
+    $script:privacyOk = -not $errors -and $wanted.Count -eq 2 -and $wanted.Name -contains 'New-PrivacyContext' -and $wanted.Name -contains 'Protect-Text'
 } catch { }
 
 # ---- Talking to the player --------------------------------------------------------------------------------------
@@ -529,14 +529,16 @@ function Get-LogDirs {
     if ($env:TEMP) { $d += (Join-Path $env:TEMP 'victory-logs') }
     return @($d | Where-Object { $_ -and [IO.Directory]::Exists($_) } | Select-Object -Unique)
 }
-# The run logs made between two times that belong to no earlier start of the session. launcher-*.log is what the
-# launcher did about a game still open, no log of a run.
+# Check again on resume because older sessions may include unrelated paths.
+function Test-RunLogName([string]$Path) {
+    return [IO.Path]::GetFileName($Path) -match '^(?:xiaohu-v3|victory-nvidia)-[0-9]{8}-[0-9]{6}-[0-9]+\.log$'
+}
 function Get-NewLogs($s, [datetime]$From, [datetime]$To) {
     $found = @()
     $old = @($s.tests | ForEach-Object { $_.starts } | ForEach-Object { $_.runs } | ForEach-Object { $_.logs })
     foreach ($d in Get-LogDirs) {
         foreach ($f in (New-Object IO.DirectoryInfo($d)).GetFiles('*.log')) {
-            if ($f.Name -notlike 'shader-build-*' -and $f.Name -notlike 'launcher-*' -and $f.CreationTime -ge $From.AddSeconds(-2) -and $f.CreationTime -le $To -and $old -notcontains $f.FullName) { $found += $f }
+            if ((Test-RunLogName $f.Name) -and $f.CreationTime -ge $From.AddSeconds(-2) -and $f.CreationTime -le $To -and $old -notcontains $f.FullName) { $found += $f }
         }
     }
     return @($found | Sort-Object CreationTime | ForEach-Object { $_.FullName })
@@ -748,9 +750,10 @@ function Copy-CleanLog([string]$From, [string]$To, $Cleaner, [switch]$OnlyHead) 
 function Save-Logs($s, $t, [int]$Number, $start, $run, [int]$Try, $Cleaner) {
     if ($run.collected) { return }
     $name = "$($t.id)-start$Number$(if ($Try -gt 1) { "-try$Try" })"
-    $own = @($run.logs | Where-Object { [IO.Path]::GetFileName($_) -like 'xiaohu-v3-*' })
+    $logs = @($run.logs | Where-Object { Test-RunLogName $_ })
+    $own = @($logs | Where-Object { [IO.Path]::GetFileName($_) -like 'xiaohu-v3-*' })
     $seen = @{}
-    foreach ($l in @($run.logs)) {
+    foreach ($l in $logs) {
         if (-not [IO.File]::Exists($l)) { continue }
         $window = $own.Count -and $own -notcontains $l
         $to = "$name$(if ($window) { '-window' })"
@@ -763,7 +766,7 @@ function Save-Logs($s, $t, [int]$Number, $start, $run, [int]$Try, $Cleaner) {
             if ([IO.File]::Exists($at)) { Copy-CleanLog $at (Join-Path $s.folder "zip\logs\$name-$f") $Cleaner }
         }
     }
-    $log = @($run.logs | Where-Object { [IO.File]::Exists($_) }) | Sort-Object { [IO.File]::GetLastWriteTime($_) } | Select-Object -Last 1
+    $log = @($logs | Where-Object { [IO.File]::Exists($_) }) | Sort-Object { [IO.File]::GetLastWriteTime($_) } | Select-Object -Last 1
     if ($log -and -not ($Hook -and [IO.File]::Exists((Join-Path $Hook 'noreport.txt')))) {
         $env:VICTORY_REPORT_DETAILS = '1'
         $said = @(); $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
@@ -821,8 +824,11 @@ function Format-Pc($s) {
 
 # The zip's path, '' when it could not be made.
 function New-ResultZip($s) {
-    if (-not $script:privacyOk) { Say 'A part of REPORT is missing, so I cannot take private things out of the logs. I leave the logs out.' 'Yellow' }
-    $cleaner = if ($script:privacyOk) { New-Cleaner "$($s.pc.GameDir)" } else { $null }
+    if (-not $script:privacyOk) {
+        Say 'The privacy filter is missing or damaged. No zip was made. Restore scripts\report.ps1 from the release, then run TEST-FOR-US.cmd again and type Z. Your answers and logs are kept.' 'Yellow'
+        return ''
+    }
+    $cleaner = New-Cleaner "$($s.pc.GameDir)"
     $script:packed = ''
     Say 'Collecting the logs. This takes a minute or two ...'
     $kept = Invoke-WithRoom {
@@ -835,7 +841,7 @@ function New-ResultZip($s) {
     } 'the logs'
     if ($kept) { Remove-SessionFresh $s; Save-State $s }
     $made = Invoke-WithRoom {
-        $clean = { param($lines) (@($lines | ForEach-Object { if ($cleaner) { Protect-Text "$_" $cleaner.Ctx } else { "$_" -replace '[\\/]\S*', '' } }) -join "`r`n") + "`r`n" }
+        $clean = { param($lines) (@($lines | ForEach-Object { Protect-Text "$_" $cleaner.Ctx }) -join "`r`n") + "`r`n" }
         $zipDir = Join-Path $s.folder 'zip'
         Write-Text (Join-Path $zipDir 'answers.txt') (& $clean (Format-Answers $s))
         Write-Text (Join-Path $zipDir 'pc.txt') (& $clean (Format-Pc $s))
@@ -936,8 +942,8 @@ function Invoke-Test($s, $t, $row, [string[]]$Names) {
         $run = Invoke-Start $s $row $start $Names
         if (-not $run) { $t.skipped = 'the settings could not be copied'; Save-State $s; return $true }
         try { [Console]::Beep(660, 200) } catch { }
-        if (Complete-Run $s $t $row $number $start $run) { continue }
-        return $false
+        if (-not (Complete-Run $s $t $row $number $start $run)) { return $false }
+        if ($t.skipped) { return $true }
     }
 }
 
@@ -1193,6 +1199,7 @@ function Invoke-Main {
     Say-Title 'The zip'
     $zip = New-ResultZip $s
     if (-not $zip) {
+        if (-not $script:privacyOk) { return 1 }
         Say 'The zip could not be made. Your answers and the logs are kept. Start TEST-FOR-US.cmd again when there is room, and type Z.' 'Yellow'
         return 1
     }

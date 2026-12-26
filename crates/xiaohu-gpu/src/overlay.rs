@@ -1447,7 +1447,7 @@ fn picture(
     place: Place,
     drawn: u64,
     draw: impl FnOnce(&Content) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+) -> Option<(u64, Option<(Picture, u32)>)> {
     let (number, content) = {
         let slot = SLOTS[place as usize].content.lock().unwrap_or_else(|e| e.into_inner());
         let (number, content) = slot.as_ref()?;
@@ -1456,8 +1456,8 @@ fn picture(
         }
         (*number, content.clone())
     };
-    let (picture, inset) = draw(&content)?;
-    Some((number, picture, inset))
+    // A new panel that could not be drawn supersedes the last one too.
+    Some((number, draw(&content)))
 }
 
 fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
@@ -1695,6 +1695,7 @@ float4 ps(V v) : SV_Target {
                 rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
                 let _igc = crate::intelgen::igc_lock();
                 let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+                crate::host::name(&pso, || "layer: the menu's picture".to_owned());
                 Ok(Self { pipeline: Arc::new(GlassPipeline { root, pso, format }), texture: None })
             }
         }
@@ -2030,6 +2031,19 @@ float4 ps(V v) : SV_Target {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
+    /// Keep the usual eighth steps and minimum scale. Check the panel and
+    /// insets as they will be rounded separately when the picture is placed.
+    fn fit_corner(mut look: Look, (w, h): (u32, u32), inset: u32, (bw, bh): (u32, u32)) -> Option<(Look, u32)> {
+        while look.scale >= 0.5 {
+            let pad = look.px(inset);
+            if look.px(w) + 2 * pad <= bw && look.px(h) + 2 * pad <= bh {
+                return Some((look, pad));
+            }
+            look.scale -= 0.125;
+        }
+        None
+    }
+
     static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     pub(super) fn texel(format: DXGI_FORMAT, hdr10: bool) -> Option<Texel> {
@@ -2125,9 +2139,8 @@ float4 ps(V v) : SV_Target {
                     let look = Look::corner(corner_scale(height), is_pill);
                     let (w, h) = size(panel, &look);
                     let inset_logical = if is_pill { 12 } else { CORNER_INSET };
-                    (look.px(w + 2 * inset_logical) <= bw && look.px(h + 2 * inset_logical) <= bh)
-                        .then_some(())?;
-                    (raster(panel, look), look.px(inset_logical))
+                    let (look, inset) = fit_corner(look, (w, h), inset_logical, (bw, bh))?;
+                    (raster(panel, look), inset)
                 }
                 (Place::Notice, Content::Notice(text)) => {
                     let pic = menu_ui::raster_notice(text, bw, bh);
@@ -2140,7 +2153,12 @@ float4 ps(V v) : SV_Target {
             Some((squeeze(picture, fx, fy), inset))
         };
 
-        if let Some((number, picture, inset)) = picture(place, d.number, draw) {
+        if let Some((number, result)) = picture(place, d.number, draw) {
+            let Some((picture, inset)) = result else {
+                d.draw_again();
+                d.number = number;
+                return None;
+            };
             // Lazily initialize alpha-blitter ONLY for Place::Middle (settings menu).
             let use_blitter = picture.alpha_blend && d.blitter_ready(&host.device, format);
             let (texel, format) = if use_blitter {
@@ -2235,6 +2253,18 @@ float4 ps(V v) : SV_Target {
 
         use super::super::Picture;
         use super::*;
+
+        #[test]
+        fn a_low_memory_warning_fits_the_same_output_as_the_last_readings() {
+            let look = Look::corner(1.125, false);
+            let fit = |w, h| fit_corner(look, (w, h), CORNER_INSET, (1280, 720));
+            assert_eq!(fit(500, 583), Some((look, 18)));
+            let (smaller, inset) = fit(500, 583 + 68).unwrap();
+            assert_eq!((smaller.scale, inset), (1.0, 16));
+            assert!(smaller.px(651) + 2 * inset <= 720);
+            assert_eq!(fit(1200, 583).unwrap().0.scale, 1.0);
+            assert!(fit(500, 1500).is_none());
+        }
 
         fn warp_device() -> Option<ID3D12Device> {
             use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;

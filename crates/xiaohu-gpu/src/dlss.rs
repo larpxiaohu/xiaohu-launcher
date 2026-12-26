@@ -750,6 +750,7 @@ pub fn resetting() {
 /// mid-run (live quality or resolution change), settles in-flight host work,
 /// resets frame generation, and arms a one-shot upscaler history reset.
 pub fn note_fsr_render_size(width: i32, height: i32) {
+    crate::tick_trace::note_size(width, height);
     let changed = RESET_SCOPE.with(|s| {
         LIVE_RESET.on_render_size(
             &LIVE_RESET.last_fsr_size,
@@ -773,6 +774,7 @@ pub fn note_fsr_render_size(width: i32, height: i32) {
 /// mid-run (live render-scale or resolution change), settles in-flight host
 /// work and resets frame generation.
 pub fn note_own_render_size(width: i32, height: i32) {
+    crate::tick_trace::note_size(width, height);
     crate::indirect::note_scene((width, height), (width, height));
     if width > 0 && height > 0 {
         crate::discard_zero::note_render_size(width as u32, height as u32);
@@ -3323,6 +3325,25 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// Some libraries refuse Ultra Quality. Keep the last result with its handle:
+/// it decides whether a different request could work in this run.
+fn create_sr(
+    quality: i32,
+    mut create: impl FnMut(i32) -> (u32, *mut c_void),
+) -> (i32, u32, *mut c_void) {
+    let (first, handle) = create(quality);
+    if quality != 4 || (succeeded(first) && !handle.is_null()) {
+        return (quality, first, handle);
+    }
+    let (retry, handle) = create(2);
+    if succeeded(retry) && !handle.is_null() {
+        tracing::info!("DLSS: PerfQualityValue=4 (UltraQuality) refused by DLL; fell back to MaxQuality (2) at Ultra Quality render size");
+    } else {
+        tracing::warn!(first = %result_text(first), retry = %result_text(retry), "DLSS: both quality requests failed");
+    }
+    (2, retry, handle)
+}
+
 /// Makes a feature on `list` for a render size up to `render` and an output
 /// of `output`.
 fn make_feature(
@@ -3357,7 +3378,7 @@ fn make_feature_with_flags(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let mut quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
     if ctx_flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -3380,7 +3401,6 @@ fn make_feature_with_flags(
     map.set_u32(c"Height", render[1]);
     map.set_u32(c"OutWidth", output[0]);
     map.set_u32(c"OutHeight", output[1]);
-    map.set_i32(c"PerfQualityValue", quality);
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
@@ -3395,7 +3415,6 @@ fn make_feature_with_flags(
     ] {
         map.set_u32(hint, preset);
     }
-    let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -3404,23 +3423,13 @@ fn make_feature_with_flags(
         }
     };
     memory("right before the DLSS feature is made");
-    // SAFETY: an open host list, a map of the core's and its out pointer.
-    let mut result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
-    if quality == 4 && (!succeeded(result) || handle.is_null()) {
-        // Older or stricter nvngx_dlss.dll builds can reject PerfQualityValue=4 (UltraQuality);
-        // retry with MaxQuality (2) while keeping the 0.77 Ultra Quality render size.
-        map.set_i32(c"PerfQualityValue", 2);
-        handle = std::ptr::null_mut();
-        // SAFETY: same open host list and allocated parameter map.
-        let retry = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
-        if succeeded(retry) && !handle.is_null() {
-            quality = 2;
-            result = retry;
-            tracing::info!(
-                "DLSS: PerfQualityValue=4 (UltraQuality) refused by DLL; fell back to MaxQuality (2) at Ultra Quality render size"
-            );
-        }
-    }
+    let (quality, result, handle) = create_sr(quality, |value| {
+        map.set_i32(c"PerfQualityValue", value);
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: an open host list, a map of the core's and its out pointer.
+        let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
+        (result, handle)
+    });
     memory("right after the DLSS feature is made");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
@@ -5285,6 +5294,19 @@ mod tests {
     }
 
     #[test]
+    fn the_max_quality_retry_decides_whether_to_give_up() {
+        for (first, retry, lasting) in [(0xBAD0_0005, 0xBAD0_000C, true), (0xBAD0_0001, 0xBAD0_000D, false)] {
+            let (quality, result, handle) = create_sr(4, |q| (if q == 4 { first } else { retry }, std::ptr::null_mut()));
+            assert_eq!((quality, result), (2, retry));
+            assert!(handle.is_null());
+            assert_eq!(refused_for_run(result, false), lasting);
+        }
+        let mut byte = 0u8;
+        let handle = std::ptr::addr_of_mut!(byte).cast();
+        assert_eq!(create_sr(4, |q| if q == 4 { (0xBAD0_0001, std::ptr::null_mut()) } else { (1, handle) }), (2, 1, handle));
+    }
+
+    #[test]
     fn only_a_refusal_no_other_request_changes_ends_dlss_for_the_run() {
         let lasting = ["FeatureNotSupported", "OutOfDate", "Denied", "NotImplemented"];
         for code in 0xBAD0_0000..=0xBAD0_0012 {
@@ -5859,6 +5881,54 @@ mod reactive_and_lock_tests {
         // Supersampling / zero guards clamp to >= 1.
         assert_eq!(super::jitter_phase_count(8192, 1080), 1);
         assert_eq!(super::jitter_phase_count(0, 2560), 1);
+    }
+
+    /// The names and values are those of NVIDIA's public headers.
+    #[test]
+    fn frame_generation_is_told_all_that_nvidias_own_call_tells() {
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::ffi::CStr;
+
+        thread_local! {
+            static RECORDED: RefCell<HashMap<String, u32>> = RefCell::new(HashMap::new());
+        }
+        unsafe extern "C" fn set_u32(_this: *mut super::Params, name: *const u8, value: u32) {
+            // SAFETY: null-terminated ASCII parameter name from `Map::set_u32`.
+            let key = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
+            RECORDED.with_borrow_mut(|m| {
+                m.insert(key, value);
+            });
+        }
+        unsafe extern "C" fn set_f32(_this: *mut super::Params, name: *const u8, value: f32) {
+            // SAFETY: null-terminated ASCII parameter name from `Map::set_f32`.
+            let key = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
+            RECORDED.with_borrow_mut(|m| {
+                m.insert(key, value.to_bits());
+            });
+        }
+        RECORDED.with_borrow_mut(HashMap::clear);
+        let mut vtable = [0usize; 17];
+        vtable[super::LAYOUTS[0].set_u32] = set_u32 as *const () as usize;
+        vtable[super::LAYOUTS[0].set_f32] = set_f32 as *const () as usize;
+        let mut params = super::Params { vtable: vtable.as_ptr() };
+        let map = super::Map { params: &mut params, layout: super::LAYOUTS[0] };
+        crate::dlssfg::same_for_all_frames(&map);
+        let given = |name: &str| RECORDED.with_borrow(|m| m.get(name).copied());
+        let number = |name: &str| given(name).map(f32::from_bits);
+        assert_eq!(number("DLSSG.MinRelativeLinearDepthObjectSeparation"), Some(40.0));
+        // No vector counts as missing, a pixel that stands still least of all.
+        assert_eq!(number("DLSSG.MvecInvalidValue"), Some(f32::MAX));
+        for (name, value) in [
+            ("DLSSG.AutomodeOverrideReset", 0),
+            ("DLSSG.CameraMotionIncluded", 1),
+            ("DLSSG.NotRenderingGameFrames", 0),
+            ("DLSSG.OrthoProjection", 0),
+            ("DLSSG.MvecDilated", 0),
+            ("DLSSG.MenuDetectionEnabled", 0),
+        ] {
+            assert_eq!(given(name), Some(value), "{name}");
+        }
     }
 
     /// A title resource numbered `n`, never read.

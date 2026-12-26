@@ -313,6 +313,10 @@ fn thin_list() -> Box<List> {
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         cut_units: 0,
+        row: Default::default(),
+        lane: Default::default(),
+        lane_back: None,
+        beside_last: false,
         thin: AtomicPtr::new(std::ptr::null_mut()),
     });
     let this: This = std::ptr::from_ref::<List>(&list).cast();
@@ -940,6 +944,18 @@ fn held_by_a_translator(rec: &Arc<Rec>, ms: u64) -> Arc<AtomicBool> {
     over
 }
 
+#[test]
+fn ended_recordings_do_not_stay_in_the_ready_queue() {
+    for _ in 0..1024 {
+        let list = thin_list();
+        let rec = front(&list).rec().clone();
+        // A submitter already translated it, leaving its queue entry behind.
+        held(&READY).lists.push_back(rec.clone());
+        drop(list);
+        assert!(!held(&READY).lists.iter().any(|r| Arc::ptr_eq(r, &rec)));
+    }
+}
+
 /// Two threads release the last two references of a list at once, a
 /// translator at it: whichever frees it waits for the translator.
 #[test]
@@ -971,6 +987,7 @@ fn a_list_is_not_freed_under_its_translator() {
         let mut left: Vec<_> = releases.into_iter().map(|r| r.join().unwrap()).collect();
         left.sort_unstable();
         assert_eq!(left[0], (0, true), "the last one waited");
+        assert_eq!(rec.published.load(Ordering::Acquire), written, "settled before Drop");
         assert_eq!(left[1].0, 1);
         // No thread of ours begins with it any more, and nobody waits for it.
         assert_eq!(rec.state.load(Ordering::SeqCst), RUNNING);

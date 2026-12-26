@@ -41,7 +41,11 @@ if (Test-Path -LiteralPath $launchChecks -PathType Leaf) {
     try { . $launchChecks } catch { }
 }
 if (-not $PSBoundParameters.ContainsKey('MB') -and (Get-Command Resolve-NvidiaShaderHeapMB -ErrorAction SilentlyContinue)) {
-    try { $MB = Resolve-NvidiaShaderHeapMB $false $MB (Get-SelectedCard) ((Get-SimulatedVramMB) -gt 0) } catch { }
+    try {
+        $menu = Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt')
+        $card = Get-SelectedCard (Get-NamedLine 'ADAPTER' $menu)
+        $MB = Resolve-NvidiaShaderHeapMB $false $MB $card ((Get-SimulatedVramMB) -gt 0)
+    } catch { }
 }
 
 $victory = ''

@@ -131,8 +131,8 @@ fn limit(typed: &str, max: u32) -> String {
 }
 
 mod dialog {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicIsize, Ordering};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -159,30 +159,46 @@ mod dialog {
 
     /// Coordinates async cancellation with the dialog's owning thread.
     #[derive(Default)]
-    pub(super) struct CancelState {
-        cancelled: AtomicBool,
-        hwnd: AtomicIsize,
+    pub(super) struct CancelState(Mutex<DialogState>);
+
+    #[derive(Default)]
+    struct DialogState {
+        cancelled: bool,
+        hwnd: isize,
     }
 
     impl CancelState {
         /// Requests cancellation, closing an open dialog or preventing it from appearing.
         pub(super) fn cancel(&self) {
-            // This side stores `cancelled` and then loads `hwnd`; WM_INITDIALOG stores `hwnd` and
-            // then loads `cancelled`. Only SeqCst on all four keeps both from missing the other:
-            // Release and Acquire let a later load go before the store.
-            self.cancelled.store(true, Ordering::SeqCst);
-            let hwnd = self.hwnd.load(Ordering::SeqCst);
-            if hwnd != 0 {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancelled = true;
+            if state.hwnd != 0 {
                 // SAFETY: HWND is published by this dialog's WM_INITDIALOG;
                 // PostMessageW only queues WM_CLOSE and the OS validates it.
-                unsafe { wm::PostMessageW(hwnd as HWND, wm::WM_CLOSE, 0, 0) };
+                unsafe { wm::PostMessageW(state.hwnd as HWND, wm::WM_CLOSE, 0, 0) };
             }
         }
 
-        /// Returns whether cancellation was requested before dialog initialization.
-        pub(super) fn is_cancelled(&self) -> bool {
-            self.cancelled.load(Ordering::SeqCst)
+        /// Publish before cancel can return and the title can open a replacement.
+        fn publish(&self, hwnd: isize, open: &AtomicIsize) -> bool {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cancelled {
+                return false;
+            }
+            state.hwnd = hwnd;
+            open.store(hwnd, Ordering::Release);
+            true
         }
+    }
+
+    #[test]
+    fn a_cancelled_dialog_cannot_take_the_pad_from_its_replacement() {
+        let open = AtomicIsize::new(0);
+        let first = CancelState::default();
+        first.cancel();
+        assert!(CancelState::default().publish(2, &open));
+        assert!(!first.publish(1, &open));
+        assert_eq!(open.load(Ordering::Acquire), 2);
     }
 
     /// The dialog's state, behind its user data while it runs.
@@ -287,12 +303,9 @@ mod dialog {
             match message {
                 wm::WM_INITDIALOG => {
                     wm::SetWindowLongPtrW(dialog, wm::GWLP_USERDATA, lparam);
-                    OPEN.store(dialog as isize, Ordering::Release);
                     if let Some(ptr) = entry_ptr(lparam) {
                         let entry = &*ptr;
-                        // Stored before `cancelled` is read, both SeqCst: see `CancelState::cancel`.
-                        entry.cancel.hwnd.store(dialog as isize, Ordering::SeqCst);
-                        if entry.cancel.is_cancelled() {
+                        if !entry.cancel.publish(dialog as isize, &OPEN) {
                             wm::EndDialog(dialog, 0);
                             return 0;
                         }
@@ -310,9 +323,8 @@ mod dialog {
                 }
                 wm::WM_NCDESTROY => {
                     if let Some(ptr) = entry_ptr(wm::GetWindowLongPtrW(dialog, wm::GWLP_USERDATA)) {
-                        // Release clears the HWND before destruction completes; cancel() reads it with SeqCst.
                         let entry = &*ptr;
-                        entry.cancel.hwnd.store(0, Ordering::Release);
+                        entry.cancel.0.lock().unwrap_or_else(|e| e.into_inner()).hwnd = 0;
                     }
                     0
                 }
@@ -372,16 +384,8 @@ static VTABLE: Methods<20> = Methods([
 
 #[cfg(test)]
 mod tests {
-    use super::dialog::{CancelState, decode_dialog_text, entry_ptr, text_buffer_len};
+    use super::dialog::{decode_dialog_text, entry_ptr, text_buffer_len};
     use super::limit;
-
-    #[test]
-    fn cancel_state_records_cancellation_before_dialog_init() {
-        let state = CancelState::default();
-        assert!(!state.is_cancelled());
-        state.cancel();
-        assert!(state.is_cancelled());
-    }
 
     #[test]
     fn a_press_without_a_window_goes_nowhere() {

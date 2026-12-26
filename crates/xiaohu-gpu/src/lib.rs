@@ -54,7 +54,10 @@ mod ambient;
 mod gi_fill;
 mod light_check;
 pub mod gi_fresh;
+mod lane_guard;
+mod lanes;
 pub mod lite_cache;
+mod long_first;
 pub mod refl_calm;
 pub mod refl_record;
 pub mod brain_marks;
@@ -91,6 +94,9 @@ pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
+/// Whole frames in the order recorded and submitted, as text.
+#[cfg(feature = "diagnostics")]
+mod framerec;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -127,9 +133,12 @@ mod cache_space;
 pub mod cache_turns;
 pub mod rests;
 pub mod turns;
+mod fuse_groups;
+mod group_vote;
 pub mod guard;
 pub mod brain;
 pub mod load_governor;
+pub mod tuner;
 pub use cache_space::init_cache_disk_reserve;
 pub mod capture;
 pub mod console;
@@ -172,6 +181,7 @@ mod hitch_waits;
 mod frame_links;
 mod long_frames;
 mod threads_look;
+pub mod tick_trace;
 mod picturewatch;
 
 /// Said by a storage reader at its start (`crate::ceiling`,
@@ -243,6 +253,8 @@ pub mod pipeline;
 mod primitive;
 pub mod query;
 pub mod queue;
+mod queue_beside;
+mod fill_waits;
 mod queues;
 mod queuestand;
 mod ram_back;
@@ -293,6 +305,7 @@ mod texlevels;
 pub mod nvheap;
 pub mod tdr;
 mod texture;
+mod live_words;
 mod twin_late;
 mod titleviews;
 pub mod planes;

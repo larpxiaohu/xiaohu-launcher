@@ -103,10 +103,11 @@
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+XIAOHU_USER_DATA(ud, 2)
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 SamplerState samp0 : register(s0, space0);   // table 0 +0x340's (0x69c: 0x180, 0xc00000, 0x14500000, 0)

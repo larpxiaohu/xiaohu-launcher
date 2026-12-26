@@ -1459,14 +1459,14 @@ function Get-RtSmallCardHint([string]$RtId, [int64]$CardMB, [int64]$BelowMB = 10
 
 # A hint only (no setting changes): on 6 GB cards, frame generation overhead (300-512 MB) risks VRAM overflow;
 # on 8 GB cards, 3x+ caps to 2x and 2x fits best with ray tracing off and Series S 1080p. $CardMB 0 = no hint.
-function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6BelowMB = 7000, [int64]$Card8BelowMB = 10000) {
+function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6BelowMB = 7000, [int64]$Card8BelowMB = 10000, [bool]$Keep = $false) {
     if (-not $FrameGenId -or $FrameGenId -imatch '^(off|default|0)$' -or $CardMB -le 0 -or $CardMB -ge $Card8BelowMB) {
         return ''
     }
     if ($CardMB -lt $Card6BelowMB) {
         return '6 GB card: turn ray tracing off first and turn frame generation off to avoid VRAM overflow stutter or crashes (or use the opt-in 6 GB VRAM profile).'
     }
-    if ($FrameGenId -imatch '^[3-6]x?$') {
+    if (-not $Keep -and $FrameGenId -imatch '^[3-6]x?$') {
         return '8 GB card: frame generation is capped at 2x to stay inside VRAM budget (turn frame generation off if VRAM stays tight).'
     }
     return '8 GB card: 2x frame generation fits best on Series S 1080p with ray tracing off; if VRAM fills, turn frame generation off or step Texture Detail down 1 level.'
@@ -1485,7 +1485,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $isAmdGpu = [bool]($GpuName -and (Get-Command Test-AmdCard -ErrorAction SilentlyContinue) -and (Test-AmdCard $GpuName))
     $notNvidia = $isIntelGpu -or $isAmdGpu
     # On Intel's cards FSR makes 2x at most; a saved 3x or more starts as that only with this switch (MVFG makes it).
-    $intelKeepsMore = $isIntelGpu -and (Get-Command Test-FgSavedX -ErrorAction SilentlyContinue) -and (Test-FgSavedX $keyMap $null)
+    $keepSavedX = (Get-Command Test-FgSavedX -ErrorAction SilentlyContinue) -and (Test-FgSavedX $keyMap $null)
+    $intelKeepsMore = $isIntelGpu -and $keepSavedX
     # NVIDIA too, but with neither DLSS nor ray tracing.
     $isGtx16 = [bool]($GpuName -and (Get-Command Test-Gtx16Card -ErrorAction SilentlyContinue) -and (Test-Gtx16Card $GpuName))
 
@@ -1589,7 +1590,16 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $fgCurId = if ($itemsById.ContainsKey('frame_generation')) { [string]$itemsById['frame_generation'].CurrentId } else { '' }
     $fgNeedsUpscalerHint = Get-FgNeedsUpscalerHint $upCurId $fgCurId
     if ($itemsById.ContainsKey('frame_generation')) {
-        $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB }
+        # Whether 3x and more stay so at a start, by the rule of the start itself: with XIAOHU_FG_SAVED_X DLSS is still held to
+        # 2x on these cards. (The screen's rate, which can hold it too, says nothing of the card's memory: a fast one.)
+        $fgKept = $keepSavedX
+        if ($fgCurId -match '^([3-6])x?$' -and (Get-Command Resolve-FrameGenTimes -ErrorAction SilentlyContinue)) {
+            $fgX = [int]$Matches[1]
+            $fgBy = if ($itemsById.ContainsKey('frame_generator')) { [string]$itemsById['frame_generator'].CurrentId } else { '' }
+            if (-not $fgBy -or $fgBy -eq 'default') { $fgBy = 'auto' }
+            $fgKept = (Resolve-FrameGenTimes $fgX $fgBy (Test-CardWithoutDlss $GpuName) $CardMB ((Get-NamedLine 'FG_NO_8GB_CAP' $keyMap $null) -eq '1') { 240 } $keepSavedX).Why -notin 'memory', 'fsr'
+        }
+        $itemsById['frame_generation'].Hint = if ($fgNeedsUpscalerHint) { $fgNeedsUpscalerHint } else { Get-FgSmallCardHint $fgCurId $CardMB 7000 $Card8BelowMB $fgKept }
     }
     if ($itemsById.ContainsKey('upscaler')) {
         $itemsById['upscaler'].Hint = Get-XessFileHint $upCurId $XessRoot
@@ -1697,7 +1707,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_BRAIN", "XIAOHU_SKIP_HIDDEN", "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
+    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_TUNE", "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
@@ -1930,6 +1940,18 @@ function Get-SelfTestSchemaFixture {
       ]
     },
     {
+      "id": "neural_forecast", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.neural_forecast.label", "label_fallback": "Neural forecast (experimental)",
+      "about_key": "setting.neural_forecast.about", "about_fallback": "With Quicker controls, a small neural network forecasts how long the graphics card needs for the next frames, and is used only while its forecasts are the better ones. Changes at once.",
+      "key": "XIAOHU_BRAIN_NEURAL", "read_keys": ["XIAOHU_BRAIN_NEURAL", "VICTORY_BRAIN_NEURAL"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_BRAIN_NEURAL", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_BRAIN_NEURAL", "value": "1"}]}
+      ]
+    },
+    {
       "id": "skip_hidden", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.skip_hidden.label", "label_fallback": "Skip what you can't see (experimental)",
@@ -1939,6 +1961,18 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_SKIP_HIDDEN", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_SKIP_HIDDEN", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "tune_pc", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.tune_pc.label", "label_fallback": "Tune for this PC (experimental)",
+      "about_key": "setting.tune_pc.about", "about_fallback": "While you play, tries speed switches one by one and keeps only what is clearly faster on this PC. Only switches that leave the picture unchanged. Pauses in menus, cutscenes and loading; remembers by card, driver and version, and avoids any switch active during a crash. Changes at once.",
+      "key": "XIAOHU_TUNE", "read_keys": ["XIAOHU_TUNE", "VICTORY_TUNE"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_TUNE", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_TUNE", "value": "1"}]}
       ]
     },
     {
@@ -3809,7 +3843,8 @@ function Resolve-XiaohuExe { Join-Path $global:XiaohuNames.Box 'victory.ps1' }
 function Get-SelectedCard([string]$Named) { [pscustomobject]@{ Name = $(if ($Named) { $Named } else { $global:XiaohuNames.Card }); DedicatedMB = [int64]12282; DriverVersion = ''; IsIntegrated = $false } }
 function Get-CardOwnMB([string]$Named, [switch]$NameOnly) { if ($NameOnly) { (Get-SelectedCard $Named).Name } else { [int64]12282 } }
 function Get-LaunchReadings { @{ RamMB = [int64]$global:XiaohuNames.Ram; CommitMB = [int64]90000; PageDrives = @(); DataDrive = ''; GameDrive = ''; FreeMB = @{}; Hags = 'on' } }
-function Get-CimInstance { [pscustomobject]@{ TotalPhysicalMemory = [int64]$global:XiaohuNames.Ram * 1MB; NumberOfCores = 8; CurrentRefreshRate = $global:XiaohuNames.Hz } }
+function Get-CimInstance { [pscustomobject]@{ TotalPhysicalMemory = [int64]$global:XiaohuNames.Ram * 1MB; NumberOfCores = 8 } }
+function Get-ScreenHz { $global:XiaohuNames.Hz }
 function Get-Process { }
 function Read-Host { '' }
 function Get-NvidiaDriverAdvice { }
@@ -4585,7 +4620,9 @@ function Invoke-SelfTestHeadless {
                 @('even_frames', 'XIAOHU_FG_EVEN_SHOW', 'VICTORY_FG_EVEN_SHOW', 'off', 'on', $false, 'Even frames', 'on'),
                 @('fg_by_load', 'XIAOHU_FG_AUTO', 'VICTORY_FG_AUTO', 'off', 'on', $false, '2x or 3x by load'),
                 @('adaptive_frame', 'XIAOHU_BRAIN', 'VICTORY_BRAIN', 'off', 'on', $false, 'Quicker controls (experimental)'),
+                @('neural_forecast', 'XIAOHU_BRAIN_NEURAL', 'VICTORY_BRAIN_NEURAL', 'off', 'on', $false, 'Neural forecast (experimental)'),
                 @('skip_hidden', 'XIAOHU_SKIP_HIDDEN', 'VICTORY_SKIP_HIDDEN', 'off', 'on', $false, 'Skip what you can''t see (experimental)'),
+                @('tune_pc', 'XIAOHU_TUNE', 'VICTORY_TUNE', 'off', 'on', $false, 'Tune for this PC (experimental)'),
                 @('steady_fps', 'XIAOHU_LOAD_GOVERNOR', 'VICTORY_LOAD_GOVERNOR', 'off', 'on', $true, 'Steady frame rate'),
                 @('fast_detail', 'XIAOHU_FAST_DETAIL', 'VICTORY_FAST_DETAIL', 'off', 'on', $false, 'Less detail while driving fast'),
                 @('road_ahead', 'XIAOHU_ROAD_AHEAD', 'VICTORY_ROAD_AHEAD', 'off', 'on', $true, 'Load ahead while driving'),
@@ -4776,6 +4813,20 @@ function Invoke-SelfTestHeadless {
         $mFg6 = New-F1SettingsModel $schema $fgHintEntries $locEn @{} 'NVIDIA GeForce RTX 4050 Laptop GPU' -CardMB 6144
         $mFg12 = New-F1SettingsModel $schema $fgHintEntries $locEn @{} 'NVIDIA GeForce RTX 4070' -CardMB 12282
         & $check (($mFg6.ItemsById['frame_generation'].Hint -match '6 GB card') -and (-not $mFg12.ItemsById['frame_generation'].Hint)) 'F1 model surfaces 6 GB frame-generation hint on 6 GB card only'
+        $capHint = {
+            param([string]$Card, [int64]$MB, [string]$By, [string]$Keep, [string]$NoCap)
+            $e = Read-SettingsFile (Join-Path $tmp 'fg-hint-cap.txt')
+            Apply-F1SettingToEntries $model0.ItemsById['frame_generation'].Spec '4x' $e $model0.Header
+            Apply-F1SettingToEntries $model0.ItemsById['frame_generator'].Spec $By $e $model0.Header
+            $names = @{ XIAOHU_FG_SAVED_X = $Keep; XIAOHU_FG_NO_8GB_CAP = $NoCap }
+            $before = @{}
+            foreach ($n in $names.Keys) { $before[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $names[$n]) }
+            try { [bool]((New-F1SettingsModel $schema $e $locEn @{} $Card -CardMB $MB).ItemsById['frame_generation'].Hint -match 'capped at 2x') }
+            finally { foreach ($n in $before.Keys) { [Environment]::SetEnvironmentVariable($n, $before[$n]) } }
+        }
+        $rtx = 'NVIDIA GeForce RTX 4060'; $rx = 'AMD Radeon RX 7600'
+        & $check ((& $capHint $rtx 8188 'default' '1' '') -and (& $capHint $rtx 8188 'default' '' '') -and -not (& $capHint $rtx 8188 'default' '1' '1') -and
+            -not (& $capHint $rtx 8188 'mvfg' '1' '') -and -not (& $capHint $rx 8176 'default' '1' '') -and -not (& $capHint $rtx 9216 'default' '' '')) 'The 8 GB hint says capped at 2x where the start caps it, and only there'
         & $check ((-not (Test-Card6ProfileSwitch '0')) -and (-not (Test-Card6ProfileSwitch 'off')) -and (Test-Card6ProfileSwitch '1') -and (Test-Card6ProfileSwitch 'on')) 'Test-Card6ProfileSwitch parses opt-in values and defaults off'
         & $check ((Get-RecommendedNvidiaShaderHeapMB 6144) -eq 1024 -and (Get-RecommendedNvidiaShaderHeapMB 8192) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 12288) -eq 2048 -and (Get-RecommendedNvidiaShaderHeapMB 0) -eq 2048) 'Get-RecommendedNvidiaShaderHeapMB selects 1024 MiB for 6 GB cards and 2048 MiB for 8 GB+ / unknown'
         $shCard = { param($n, $mb) [pscustomobject]@{ Name = $n; DedicatedMB = [int64]$mb } }
@@ -8133,7 +8184,7 @@ $Xaml = @'
            <Border Grid.Row="4" Margin="28,4,28,18" CornerRadius="16" Background="#121722" BorderBrush="#4A3716" BorderThickness="1" Padding="22,15">
              <Border.Effect><DropShadowEffect Color="#000000" BlurRadius="24" ShadowDepth="0" Opacity="0.45"/></Border.Effect>
              <Grid>
-               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+               <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                  <TextBlock x:Name="PlaySummary" Text="Mode 3" FontSize="16.5" FontWeight="SemiBold" Foreground="#F8FAFC" TextWrapping="Wrap"/>
                  <TextBlock x:Name="PlayNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="0,3,0,0" Text="Opens a console window with the game's messages: keep it open while playing. In the game: F1 settings menu, F9 stats panel."/>
@@ -8144,7 +8195,15 @@ $Xaml = @'
                <Button x:Name="PlayReportQuickBtn" Grid.Column="2" Content="Report" Padding="14,9" Margin="0,0,12,0" VerticalAlignment="Center"
                        AutomationProperties.Name="Report"
                        ToolTip="Open the Report page to generate a diagnostic report"/>
-               <Button x:Name="PlayBtn" Grid.Column="3" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
+               <Button x:Name="NeuralBtn" Grid.Column="3" Style="{StaticResource AccentBtn}" Padding="16,8" Margin="0,0,12,0" VerticalAlignment="Center"
+                       AutomationProperties.Name="Play with the neural network (experimental)"
+                       ToolTip="Experimental, NVIDIA cards: starts the game with the switches of PLAY-FASTER.cmd, frame generation 2x and the small neural network that forecasts when your graphics card will be done with a frame. For this start only; what you have set yourself stays.">
+                 <StackPanel>
+                   <TextBlock Text="Play with neural network" FontSize="14.5" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                   <TextBlock Text="experimental" FontSize="11.5" Opacity="0.75" HorizontalAlignment="Center"/>
+                 </StackPanel>
+               </Button>
+               <Button x:Name="PlayBtn" Grid.Column="4" Style="{StaticResource PlayBtn}" VerticalAlignment="Center" ToolTip="Ctrl+Enter" AutomationProperties.Name="Play">
                  <StackPanel Orientation="Horizontal">
                    <Path Data="M0,0 L15,9 L0,18 Z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" VerticalAlignment="Center" Margin="0,0,13,0"/>
                    <TextBlock Text="PLAY" FontSize="23" FontWeight="Bold" VerticalAlignment="Center"/>
@@ -10641,6 +10700,9 @@ function Show-PasteResult($p, [switch]$Added) {
 # ---- Report page ------------------------------------------------------------------------------------------------
 
 function Start-Report([switch]$NoSave) {
+    $ui.RepCopy.IsEnabled = $false
+    $ui.RepText.Text = ''
+    $script:ReportDone = $false
     $ps1 = Join-Path $scripts 'report.ps1'
     if (-not (Test-Path -LiteralPath $ps1)) { $ui.RepStatus.Text = 'scripts\report.ps1 is missing: extract the whole zip again.'; return }
     $ui.RepMake.IsEnabled = $false
@@ -10649,13 +10711,12 @@ function Start-Report([switch]$NoSave) {
     Start-Background $RunReport @((Get-ReportShell), $ps1, $extra) {
         param($r, $err)
         $ui.RepMake.IsEnabled = $true
-        if (-not $r) { $ui.RepStatus.Text = "The report could not be made: $err"; return }
+        if (-not $r -or $r.Code -ne 0) { $ui.RepStatus.Text = 'The report could not be made.'; return }
         $text = (("$($r.Out)" -split "`r?`n") | Where-Object { $_ -notmatch '^#< CLIXML' }) -join "`r`n"
-        if (-not $text.Trim()) { $text = "$($r.Err)".Trim() }
         $ui.RepText.Text = $text.TrimEnd()
         $ui.RepCopy.IsEnabled = [bool]$text.Trim()
         $ui.RepStatus.Text = if ($text -match 'Also on the clipboard') { 'Done: saved as victory-report.txt and on the clipboard.' } elseif ($text.Trim()) { 'Done.' } else { 'The report came back empty.' }
-        $script:ReportDone = $true
+        $script:ReportDone = $ui.RepCopy.IsEnabled
     }
 }
 
@@ -10737,6 +10798,7 @@ $PreloadTimer.Interval = [TimeSpan]::FromSeconds(2)
 
 function Set-LaunchButtonsEnabled([bool]$Enabled) {
     $ui.PlayBtn.IsEnabled = $Enabled
+    $ui.NeuralBtn.IsEnabled = $Enabled
     $ui.DriverPlayAnywayBtn.IsEnabled = $Enabled
     if ($ui.PlayPrepareBtn) { $ui.PlayPrepareBtn.IsEnabled = $Enabled }
     $ui.PreloadBtn.IsEnabled = $Enabled
@@ -11260,7 +11322,31 @@ function Confirm-ClearLeftoverGameProcesses {
     return $true
 }
 
+# "Play with neural network": the switches of scripts\play-faster.ps1 for this PC, as NAME -> value. What the player set stays.
+# Said: what keeps the network from working, in words for the status line; '' where nothing does.
+function Get-NeuralSwitches {
+    $got = @{ Env = [ordered]@{}; Said = '' }
+    $out = Join-Path ([IO.Path]::GetTempPath()) "xiaohu-neural-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8)).txt"
+    try {
+        $a = @{ Out = $out; Neural = $true }
+        $sp = Get-SettingsPath
+        if ($sp -and (Test-Path -LiteralPath $sp)) { $a.Settings = $sp }
+        $gpu = "$(Get-ReadGpuName)"
+        if ($gpu) { $a.Card = $gpu }
+        & (Join-Path $PSScriptRoot 'play-faster.ps1') @a 6>$null
+        foreach ($line in [IO.File]::ReadAllLines($out)) {
+            $n, $v = $line -split '=', 2
+            if ($n -eq '#SAID') { $got.Said = $v } elseif ($n -match '^XIAOHU_[A-Z0-9_]+$') { $got.Env[$n] = $v }
+        }
+    } finally { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
+    return $got
+}
+
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
+    $neural = $null
+    if ($script:WithNeural) {
+        try { $neural = Get-NeuralSwitches } catch { Set-Status "The neural network's switches could not be read ($($_.Exception.Message)). Click PLAY for the usual start."; return }
+    }
     $pipeElig = [bool]($script:PipelineLruCapEligibility -and $script:PipelineLruCapEligibility.Eligible)
     $launch = Resolve-LauncherPlayLaunch -SettingsPath (Get-SettingsPath) -Mode $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover `
         -PipelineLruCap 'off' -PipelineLruCapEligible $pipeElig `
@@ -11288,7 +11374,9 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $prevFlipCover = $env:XIAOHU_FLIP_COVER
     $prevPipeLruCap = $env:XIAOHU_PIPELINE_LRU_CAP
     $prevLaunchedBy = $env:XIAOHU_LAUNCHED_BY
+    $prevNeural = @{}
     try {
+        if ($neural) { foreach ($n in $neural.Env.Keys) { $prevNeural[$n] = [Environment]::GetEnvironmentVariable($n); [Environment]::SetEnvironmentVariable($n, $neural.Env[$n]) } }
         if ($PrebuildHandled) { $env:VICTORY_PREBUILD_HANDLED = '1' } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($PrebuildMode) { $env:VICTORY_PREBUILD_MODE = $PrebuildMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         if ($pipes) { $env:VICTORY_PREBUILD_PIPELINES = $pipes } else { Remove-Item Env:VICTORY_PREBUILD_PIPELINES -ErrorAction SilentlyContinue }
@@ -11302,6 +11390,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
         Set-Status "Could not start $($c.File): $($_.Exception.Message)"
         return
     } finally {
+        foreach ($n in $prevNeural.Keys) { [Environment]::SetEnvironmentVariable($n, $prevNeural[$n]) }
         if ($null -ne $prevHandled) { $env:VICTORY_PREBUILD_HANDLED = $prevHandled } else { Remove-Item Env:VICTORY_PREBUILD_HANDLED -ErrorAction SilentlyContinue }
         if ($null -ne $prevMode) { $env:VICTORY_PREBUILD_MODE = $prevMode } else { Remove-Item Env:VICTORY_PREBUILD_MODE -ErrorAction SilentlyContinue }
         if ($null -ne $prevPipes) { $env:VICTORY_PREBUILD_PIPELINES = $prevPipes } else { Remove-Item Env:VICTORY_PREBUILD_PIPELINES -ErrorAction SilentlyContinue }
@@ -11316,7 +11405,7 @@ function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
     $script:CloseOnLaunch = [bool]$script:CloseWhilePlaying
     Set-LaunchButtonsEnabled $false
     Set-GameState 'warn' 'Starting (see the console window)'
-    Set-Status "Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })"
+    Set-Status "$(if ($neural) { if ($neural.Said) { "$($neural.Said) " } else { 'With the neural network. ' } })Started $($c.File)$(if ($script:Mode -ne '16') { " $($script:Mode)" }). $(if ($script:CloseOnLaunch) { 'The launcher will close once the game window opens.' } else { 'The launcher comes back when the game has ended.' })"
     $script:Minimized = $true
     $window.WindowState = 'Minimized'
     $GameTimer.Start()
@@ -11790,8 +11879,18 @@ $ui.PipeLruCapChk.Add_Click({
         Save-PipelineLruCap
     })
 $ui.RecUse.Add_Click({ if ($script:Recommended) { $script:ModeChangedInSession = $true; Select-Mode $script:Recommended -FromUser; Save-Mode; $ui.RecUse.IsEnabled = $false; Start-ShaderStatusRefresh } })
-$ui.PlayBtn.Add_Click({ Start-Game })
-$ui.DriverPlayAnywayBtn.Add_Click({ Start-Game })
+$script:WithNeural = $false
+$ui.PlayBtn.Add_Click({ $script:WithNeural = $false; Start-Game })
+$ui.NeuralBtn.Add_Click({
+        $gpu = "$(Get-ReadGpuName)"
+        if ($gpu -and (Get-Command Test-NvidiaCard -ErrorAction SilentlyContinue) -and -not (Test-NvidiaCard $gpu)) {
+            Set-Status 'The neural network is for NVIDIA cards for now: we have not tried it on others. Click PLAY for the usual start.'
+            return
+        }
+        $script:WithNeural = $true
+        Start-Game
+    })
+$ui.DriverPlayAnywayBtn.Add_Click({ $script:WithNeural = $false; Start-Game })
 $ui.DriverDownloadBtn.Add_Click({
         if ($script:ReadOnlyMode) { return }
         $url = if ($script:DriverAdvice -and $script:DriverAdvice.DownloadUrl) { [string]$script:DriverAdvice.DownloadUrl } else { 'https://www.nvidia.com/Download/index.aspx' }
@@ -12305,7 +12404,7 @@ $window.Add_PreviewKeyDown({
         elseif ($e.Key -eq $K::D6 -or $e.Key -eq $K::NumPad6) { $ui.NavReport.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D7 -or $e.Key -eq $K::NumPad7) { $ui.NavHelp.IsChecked = $true; $e.Handled = $true }
         elseif ($e.Key -eq $K::D8 -or $e.Key -eq $K::NumPad8) { $ui.NavController.IsChecked = $true; $e.Handled = $true }
-        elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { Start-Game; $e.Handled = $true } }
+        elseif ($e.Key -eq $K::Enter) { if ($ui.PagePlay.Visibility -eq 'Visible' -and $ui.PlayBtn.IsEnabled) { $script:WithNeural = $false; Start-Game; $e.Handled = $true } }
     })
 
 # ---- Start ------------------------------------------------------------------------------------------------------
@@ -12352,7 +12451,7 @@ function Invoke-SelfTest {
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
-    $need = @('RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
+    $need = @('NeuralBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',

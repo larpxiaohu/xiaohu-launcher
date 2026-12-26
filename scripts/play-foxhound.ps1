@@ -1029,8 +1029,8 @@ if ($fgTimes.Why -eq 'screen') {
     if ($reportDetails) { $launchReasons += "Frame generation ${fgSaved}x held to ${timesWanted}x by the screen's rate." }
 }
 if ($fgTimes.Why -eq 'memory') {
-    Write-Host "8 GB VRAM ($cardMB MB): frame generation capped at 2X max (prevents VRAM exhaustion and GPU reset; set VICTORY_FG_NO_8GB_CAP=1 to override)."
-    if ($reportDetails) { $launchReasons += "8 GB VRAM ($cardMB MB): capped frame generation to 2X max." }
+    Write-Host "The card has $cardMB MB of its own memory: frame generation capped at 2X max (prevents VRAM exhaustion and GPU reset; set VICTORY_FG_NO_8GB_CAP=1 to override)."
+    if ($reportDetails) { $launchReasons += "Card with $cardMB MB of its own memory: capped frame generation to 2X max." }
 }
 if ($gtx16Fsr -and $pcFsr -and $reportDetails) {
     $launchReasons += "Card without DLSS: Series S with AMD FSR 3.1 upscaling, frame generation $(if (-not $FrameGen) { 'off' } elseif ($fgTimes.ByMvfg) { "${timesWanted}x by MVFG" } else { 'by AMD FSR 3' })."

@@ -83,9 +83,14 @@ pub(crate) fn world_loads(laid_out: bool) {
     crate::alloc_bg::enqueue_cmd_prewarm_once();
     crate::alloc_bg::enqueue_helper_prewarm_once();
     crate::upscaler_prewarm::behind_loading();
-    if crate::perf_flags::upload_stock_early() {
+    if early_stock(crate::perf_flags::upload_stock_early(), crate::perf_flags::upload_heap_stock()) {
         crate::alloc_bg::enqueue_entry_ahead();
     }
+}
+
+// The entry job is also used later without upload stock.
+fn early_stock(early: bool, stock: bool) -> bool {
+    early && stock
 }
 
 fn begins(begun: &AtomicBool, laid_out: bool, on_every_card: impl FnOnce() -> bool) -> bool {
@@ -95,6 +100,13 @@ fn begins(begun: &AtomicBool, laid_out: bool, on_every_card: impl FnOnce() -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_enabled_upload_stock_can_move_the_entry_job_earlier() {
+        assert!(!early_stock(true, false));
+        assert!(!early_stock(false, true));
+        assert!(early_stock(true, true));
+    }
 
     #[test]
     fn the_first_world_is_told_once_and_on_large_cards_too() {

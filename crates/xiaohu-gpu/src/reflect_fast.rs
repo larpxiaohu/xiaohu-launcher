@@ -331,7 +331,7 @@ fn make_compute(device: &ID3D12Device) -> windows::core::Result<ComputePass> {
                 ..Default::default()
             };
             let _igc = crate::intelgen::igc_lock();
-            device.CreateComputePipelineState(&desc)
+            crate::host::own_pipeline(device.CreateComputePipelineState(&desc), "ambient, quick clears and clamp")
         };
         Ok(ComputePass {
             room_clear: make_pso(&clear_bc)?,

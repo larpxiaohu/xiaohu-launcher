@@ -27,6 +27,27 @@ Press **F9** (or run **`REPORT.cmd`**). If your graphics card is near 100%, turn
 6. **Use Frame Generation (2x) if you have memory headroom.** Mode 3 turns on 2x frame generation (DLSS on RTX 40/50, FSR on AMD/Intel/RTX 20-30; up to 4x on 12 GB+ RTX 50; 8 GB cards cap at 2x). It takes a few hundred MB of card memory (350 to 700 MB in our 1080p tests) and needs Windows **Hardware-Accelerated GPU Scheduling (HAGS)** on for DLSS frame generation. Turn it off if card memory is full or you have 16 GB RAM (`PLAY_16GB.cmd`).
 7. **Intel Arc cards:** Use Series S 1080p with **XeSS** (`Get-Intel-XeSS.cmd`) or **FSR**, keep ray tracing off, set Windows power plan to **High performance**, and leave raw draw/texture distance sliders at defaults (setting them very low such as `0.25` was reported to hurt pacing on Arc B580).
 
+### `PLAY-FASTER.cmd` (experimental)
+
+Opens the launcher with switches for faster and more even frames with frame generation 2x. Click **PLAY** as always.
+
+- **Measured on one RTX 4070 only.** On another NVIDIA card please try it, and tell us how it went.
+- **The controls answer about 3 ms later** than with our earlier set of fast switches.
+- **In the launcher:** "Play with neural network", beside PLAY, starts the game with these switches and frame generation 2x.
+- **The neural forecast is on in it** (NVIDIA cards): a small neural network forecasts when the graphics card will be done with a frame. It hands back to our older rule by itself where that is nearer.
+- **It saves nothing.** What you have set yourself stays, also a frame generator you chose by name: the gain was measured with **MVFG**. To go back, start `Xiaohu-Launcher.cmd`.
+- **AMD and Intel cards:** it sets only four small switches there, which keep the picture and the order of the card's work. We have not measured them on such cards.
+
+### Tune for this PC (experimental)
+
+In **F1** (under **FRAME GEN / PERFORMANCE**) or `Xiaohu-Launcher.cmd` -> **Settings**, **Tune for this PC (experimental)** (`XIAOHU_TUNE=1`, off by default) tests Xiaohu's exact speed switches on your own hardware while you play:
+
+- **Same picture:** It only tries internal switches that leave the picture identical and can turn on and off live.
+- **Keeps only clear gains:** Each switch is tested on and off in short bursts during normal play and kept only when it is clearly faster on your PC.
+- **Pauses automatically:** Trials pause in menus, cutscenes, loading screens, and while a frame-rate cap or V-Sync holds frame times flat.
+- **Remembers and stays safe:** Results are saved per graphics card, driver, Xiaohu version and the settings you play with (ray tracing, upscaler, frame generation, output size). If the game crashes while a switch is on trial, that switch is blamed and never tried again. Turning the row off stops trials and switches back at once.
+- **Takes its time:** it needs some hours of play, over several sessions if need be, and finds no gain under about 1 %. The results are in `tuned-for-this-pc.txt` in the data folder; delete it to begin again.
+
 What to expect: 40 to 60 rendered frames a second is what our test PC makes (RTX 4070, Ryzen 7 9800X3D). In logs players sent us, an RTX 3070, RTX 3090 or RTX 5060 made about 22 to 33 in the city, without any fault. If yours is far below that, look here:
 
 - **The card's memory is over its budget.** In three logs a frame then took 7 to 22% longer. On an 8 GB card use Series S at 1080p, and take `XIAOHU_STREAM_BUDGET` out of `victory-settings.txt` if you raised it above 2500.

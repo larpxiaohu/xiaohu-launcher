@@ -392,6 +392,20 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
     }
 }
 
+/// Allow saves right through cleanup. The last check depends on whether
+/// the host still has CRT exit callbacks to run.
+fn finish_exit_with<R>(
+    wait_saves: impl FnOnce(),
+    run_hooks: impl FnOnce(),
+    finish_metadata: impl FnOnce(),
+    final_wait: impl FnOnce() -> R,
+) -> R {
+    wait_saves();
+    run_hooks();
+    finish_metadata();
+    final_wait()
+}
+
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, runs the orderly-shutdown hooks, then exits on
 /// the host.
@@ -407,17 +421,25 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     crate::modules::gameinput::stop_rumble();
     tracing::info!(code, from = %host::callers(), "title: exits");
-    super::lifecycle::finish_saves_before_exit();
-    // Caught: a panic must not unwind out of this `extern "C"` function,
-    // and the title still exits with its own code.
-    if !host::unhandled_reported()
-        && std::panic::catch_unwind(super::lifecycle::run_orderly_shutdown_hooks).is_err()
-    {
-        tracing::warn!("title exit: an orderly-shutdown step panicked; the title still exits");
-    }
-    crate::playtime::checkpoint();
-    xiaohu_core::logging::flush_on_termination();
-    crate::achievements::finish();
+    finish_exit_with(
+        super::lifecycle::finish_saves_before_exit,
+        || {
+            // Caught: a panic must not unwind out of this `extern "C"` function,
+            // and the title still exits with its own code.
+            if !host::unhandled_reported()
+                && std::panic::catch_unwind(super::lifecycle::run_orderly_shutdown_hooks).is_err()
+            {
+                tracing::warn!("title exit: an orderly-shutdown step panicked; the title still exits");
+            }
+        },
+        || {
+            crate::playtime::checkpoint();
+            xiaohu_core::logging::flush_on_termination();
+            crate::achievements::finish();
+        },
+        // The loader checks again after the title's CRT exit functions.
+        super::lifecycle::finish_saves_before_exit,
+    );
     host::exit(code)
 }
 
@@ -522,21 +544,34 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn ExitProcess(code: u32) -> ! {
     crate::modules::gameinput::stop_rumble();
     tracing::info!(code, from = %host::callers(), "title: calls ExitProcess");
-    super::lifecycle::finish_saves_before_exit();
-    xiaohu_core::logging::flush_on_termination();
-    crate::achievements::finish();
+    finish_exit_with(
+        super::lifecycle::finish_saves_before_exit,
+        || {},
+        || {
+            xiaohu_core::logging::flush_on_termination();
+            crate::achievements::finish();
+        },
+        super::lifecycle::seal_saves_before_exit,
+    );
     host::exit_process(code)
 }
 
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
-    if process as isize == -1 {
+    if host::is_current_process(process) {
         crate::modules::gameinput::stop_rumble();
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
-        super::lifecycle::finish_saves_before_exit();
-        crate::playtime::checkpoint();
-        xiaohu_core::logging::flush_on_termination();
-        crate::achievements::finish();
+        let _idle = finish_exit_with(
+            super::lifecycle::finish_saves_before_exit,
+            || {},
+            || {
+                crate::playtime::checkpoint();
+                xiaohu_core::logging::flush_on_termination();
+                crate::achievements::finish();
+            },
+            super::lifecycle::hold_saves_before_exit,
+        );
+        return host::terminate_process(process, code);
     }
     host::terminate_process(process, code)
 }
@@ -1231,6 +1266,12 @@ mod host {
         unsafe { ExitProcess(code) }
     }
 
+    pub(super) fn is_current_process(process: *mut c_void) -> bool {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetProcessId};
+        // SAFETY: a handle supplied by the title. A failed query returns zero.
+        process as isize == -1 || unsafe { GetProcessId(process) == GetCurrentProcessId() }
+    }
+
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
         // SAFETY: see above.
         unsafe { TerminateProcess(process, code) }
@@ -1601,5 +1642,30 @@ mod tests {
         assert_eq!(*first, 2);
         assert!(std::ptr::eq(first, second));
         assert_eq!(builds.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn finish_exit_waits_for_a_save_started_during_shutdown_hooks() {
+        use std::cell::{Cell, RefCell};
+        let events = RefCell::new(Vec::new());
+        let save_pending = Cell::new(false);
+        let drained_late_save = Cell::new(false);
+        super::finish_exit_with(
+            || events.borrow_mut().push("wait"),
+            || {
+                events.borrow_mut().push("hooks");
+                save_pending.set(true);
+            },
+            || {
+                events.borrow_mut().push("meta");
+            },
+            || {
+                events.borrow_mut().push("wait");
+                drained_late_save.set(save_pending.replace(false));
+            },
+        );
+        assert_eq!(*events.borrow(), ["wait", "hooks", "meta", "wait"]);
+        assert!(drained_late_save.get());
+        assert!(!save_pending.get());
     }
 }

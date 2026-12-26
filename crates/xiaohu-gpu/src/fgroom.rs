@@ -238,8 +238,14 @@ impl Room {
         say
     }
 
+    /// The original guard uses the same panel and menu word, without the rest policy.
+    pub(crate) fn wait_for_headroom(&mut self, free: u64, need: u64) {
+        self.waiting_since.get_or_insert_with(|| crate::host::now_us() / 1000);
+        publish_wait(free / MIB, need / MIB);
+    }
+
     /// Since when it waited, if it did; from now on it does not.
-    fn stop_waiting(&mut self) -> Option<u64> {
+    pub(crate) fn stop_waiting(&mut self) -> Option<u64> {
         let since = self.waiting_since.take()?;
         WAITING.store(0, Relaxed);
         Some(since)
@@ -261,7 +267,7 @@ impl Room {
             return;
         }
         let since = *self.waiting_since.get_or_insert(now);
-        WAITING.store(THERE | (free.min(FIELD) << 31) | need.min(FIELD), Relaxed);
+        publish_wait(free, need);
         let due = match self.said_at {
             Some(at) => now.saturating_sub(at) >= SAY_EVERY_MS,
             None => now.saturating_sub(since) >= SAY_AFTER_MS,
@@ -298,6 +304,10 @@ impl Drop for Room {
 static WAITING: AtomicU64 = AtomicU64::new(0);
 const THERE: u64 = 1 << 63;
 const FIELD: u64 = (1 << 31) - 1;
+
+fn publish_wait(free: u64, need: u64) {
+    WAITING.store(THERE | (free.min(FIELD) << 31) | need.min(FIELD), Relaxed);
+}
 
 /// The free MB and the MB frame generation waits for, while it is off for want
 /// of card memory. Counts only while a generator is on
@@ -548,6 +558,23 @@ mod tests {
     }
 
     #[test]
+    fn a_context_that_serves_a_smaller_grid_needs_no_starting_room() {
+        let _tells = tells();
+        for generator in [Generator::Fsr, Generator::Mvfg] {
+            let mut room = Room::default();
+            let mut samples = 0;
+            for _ in 0..LOOK_EVERY {
+                let say = room.look((generator, HD), (1, 4), 384 * MIB, (true, true), || {
+                    samples += 1;
+                    Some([7_083 * MIB, 6_983 * MIB])
+                });
+                assert_eq!(say, Say::Go);
+            }
+            assert_eq!(samples, 1);
+        }
+    }
+
+    #[test]
     fn another_generators_memory_goes_first() {
         // DLSS held, MVFG chosen with 100 MB free: DLSS goes, then there is room.
         let (budget, need) = (7_083 * MIB, need_bytes(Generator::Mvfg, HD));
@@ -556,6 +583,22 @@ mod tests {
         assert_eq!(room.step(10, budget, budget - 100 * MIB, Some(need), false), Say::Wait);
         assert_eq!(room.step(20, budget, budget - 400 * MIB, Some(need), false), Say::Go);
         assert_eq!(Room::default().step(5, 0, 9_000 * MIB, Some(need), false), Say::Go, "no figures");
+    }
+
+    #[test]
+    fn the_original_guard_reports_denial_and_clears_on_recovery_or_off() {
+        let _tells = tells();
+        let mut room = Room::default();
+        for _ in 0..100 {
+            room.wait_for_headroom(300 * MIB, 384 * MIB);
+            assert_eq!(waiting(), Some([300, 384]));
+        }
+        room.stop_waiting();
+        assert_eq!(waiting(), None);
+        room.wait_for_headroom(32 * MIB, 384 * MIB);
+        assert_eq!(waiting(), Some([32, 384]));
+        drop(room);
+        assert_eq!(waiting(), None);
     }
 
     #[test]

@@ -685,14 +685,15 @@ fn make_pass(device: &ID3D12Device, root: &ID3D12RootSignature, source: &str, pa
         .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
     let _igc = crate::intelgen::igc_lock();
     // SAFETY: the description points at the live code and root signature through the call.
-    unsafe {
+    let made = unsafe {
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
             ..Default::default()
         })
-    }
-    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+    };
+    crate::host::own_pipeline(made, &format!("MVFG frame generation, pass {pass}"))
+        .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
 }
 
 impl Fine {
@@ -1055,6 +1056,28 @@ mod history_tests {
         }
     }
 
+    #[test]
+    fn context_counts_all_levels_and_current_history_inputs() {
+        let mut history = previous(1);
+        let pixels = 1920u64 * 1080;
+        let motion = |size| Arc::new(texture_desc(size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE));
+        let levels: Vec<_> = (0..=LEVELS).map(|l| motion(level_size(GRID, l))).collect();
+        let dilated = motion(GRID);
+        let keys = Arc::new(D3D12_RESOURCE_DESC { Width: (pixels + u64::from(COUNTERS)) * 4, ..Default::default() });
+        let bytes = |d: &Arc<D3D12_RESOURCE_DESC>| {
+            if d.Format == DXGI_FORMAT_UNKNOWN { return d.Width; }
+            let stride = if d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+            let base = stride * d.Width * u64::from(d.Height);
+            base + if d.MipLevels == 2 { base / 4 } else { 0 }
+        };
+        let expected = bytes(&dilated) + bytes(&keys) + levels.iter().map(bytes).sum::<u64>() + 12 * pixels;
+        assert_eq!(context_memory([&dilated, &keys], &levels, None, &history, bytes), expected);
+        history.picture = motion(GRID);
+        history.inputs = Some(inputs(2).map(Arc::new));
+        let scaled = Arc::new(inputs(1)[0]);
+        assert_eq!(context_memory([&dilated, &keys], &levels, Some(&scaled), &history, bytes), expected + 9 * pixels);
+    }
+
     #[derive(Clone, Copy)]
     struct Step {
         offer_bare: bool,
@@ -1256,7 +1279,6 @@ pub(crate) struct Context {
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     history: Mutex<History>,
-    base_memory: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
@@ -1345,6 +1367,16 @@ fn vector_history_box(desc: &D3D12_RESOURCE_DESC, render: [u32; 2]) -> Option<D3
         .then_some(D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 })
 }
 
+fn context_memory<T>(fixed: [&T; 2], levels: &[T], depth: Option<&T>, history: &History<T>, bytes: impl Fn(&T) -> u64) -> u64 {
+    fixed.into_iter()
+        .chain(levels)
+        .chain(depth)
+        .chain([&history.picture])
+        .chain(history.inputs.iter().flatten())
+        .map(bytes)
+        .sum()
+}
+
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
@@ -1373,7 +1405,6 @@ impl Context {
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
         }
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
             view_owner: view_owner(),
             size,
@@ -1392,14 +1423,16 @@ impl Context {
                 jitter: [0.0; 2],
                 bare: false,
             }),
-            base_memory: memory,
         })
     }
 
-    /// Estimated card memory in bytes, including the optional R32_FLOAT texture once allocated.
+    /// Queried for the creation log after generation, when the history copies exist.
     pub(crate) fn memory(&self) -> u64 {
-        let [w, h] = self.render;
-        self.base_memory + if self.scaled_depth.get().is_some() { 4 * u64::from(w) * u64::from(h) } else { 0 }
+        let history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        context_memory([&self.dilated, &self.keys], &self.levels, self.scaled_depth.get(), &history, |resource| {
+            // SAFETY: the context and history lock keep each committed resource alive.
+            crate::dlssfg::texture_alloc_bytes(&unsafe { resource.GetDesc() })
+        })
     }
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,

@@ -13,6 +13,11 @@ impl Scopes {
         self.pool_spans.clear();
     }
 
+    /// The calls begun anew so far.
+    pub(super) fn cuts(&self) -> usize {
+        self.cuts.len()
+    }
+
     /// Forces a new `ExecuteCommandLists` call at `at` and clears tracked
     /// per-scope uses so a mid-submission alias-pool discard-init list never
     /// shares an execution scope with earlier lists in the submission.

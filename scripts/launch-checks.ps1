@@ -1124,11 +1124,23 @@ function Test-FgSavedX($Menu, $More) {
     return (Get-NamedLine 'FG_SAVED_X' $Menu $More).Trim('"').Trim() -in '1', 'on', 'true', 'yes'
 }
 
-# The rate of the fastest screen in use, in whole Hz; 0 where Windows does not say.
+# Primary display, like the tester and a direct start. Only read for a saved
+# multiplier on automatic with FG_SAVED_X enabled.
 function Get-ScreenHz {
     try {
-        $rates = @(Get-CimInstance Win32_VideoController -OperationTimeoutSec 5 -ErrorAction Stop | ForEach-Object { [int]$_.CurrentRefreshRate } | Where-Object { $_ -gt 1 })
-        if ($rates.Count) { return [int]($rates | Measure-Object -Maximum).Maximum }
+        if (-not ('XiaohuDisplay.Native' -as [type])) {
+            Add-Type -Namespace XiaohuDisplay -Name Native -MemberDefinition '
+                [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr window);
+                [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr window, IntPtr dc);
+                [DllImport("gdi32.dll")] public static extern int GetDeviceCaps(IntPtr dc, int index);
+            ' -ErrorAction Stop
+        }
+        $dc = [XiaohuDisplay.Native]::GetDC([IntPtr]::Zero)
+        if ($dc -ne [IntPtr]::Zero) {
+            # VREFRESH. (0 and 1 are "the screen's own": not known, as victory.exe reads it.)
+            try { $hz = [XiaohuDisplay.Native]::GetDeviceCaps($dc, 116); return $(if ($hz -gt 1) { $hz } else { 0 }) }
+            finally { [void][XiaohuDisplay.Native]::ReleaseDC([IntPtr]::Zero, $dc) }
+        }
     } catch { }
     return 0
 }
@@ -2885,7 +2897,7 @@ function Resolve-RunningGameProcesses {
         if ($gp.PSObject.Properties['ExecutablePath'] -and $gp.ExecutablePath) {
             $exePath = [string]$gp.ExecutablePath
         }
-        $cmdUnknown = $false
+        $cmdUnknown = -not $gp.PSObject.Properties['CommandLine'] -or [string]::IsNullOrWhiteSpace([string]$gp.CommandLine)
         if ($gp.PSObject.Properties['CommandLineUnknown'] -and $gp.CommandLineUnknown) {
             $cmdUnknown = $true
         }

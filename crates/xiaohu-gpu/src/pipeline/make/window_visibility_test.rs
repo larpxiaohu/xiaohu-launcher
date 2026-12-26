@@ -110,7 +110,7 @@ fn window_visibility_dispatch_records_its_wait() {
     let translated = super::super::Translated {
         host: xiaohu_shader::emit::HostShader {
             stage: xiaohu_shader::HwStage::Cs,
-            dxil: dxbc.clone(),
+            dxil: Vec::new(),
             user_data: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
@@ -127,6 +127,7 @@ fn window_visibility_dispatch_records_its_wait() {
             promoted_cbvs: Vec::new(),
             promoted_srvs: Vec::new(),
         },
+        code: super::super::Code::from_bytes(dxbc),
         replaced: false,
         plan: OnceLock::new(),
     };
@@ -137,14 +138,20 @@ fn window_visibility_dispatch_records_its_wait() {
         shader.clone(),
         "stand-in CS_DistanceWindowEmissivesCulling",
     );
-    let pending = Pending::new(vec![shader.clone()], None);
-    assert!(pending.made.set(Some(made)).is_ok());
+    let pending = Arc::new(Pending::new(vec![shader.clone()], None));
+    assert!(pending.get_live().is_none());
+    if lru_enabled() {
+        *pending.evictable.write().unwrap() = EvictSlot::Live(Arc::new(made));
+    } else {
+        assert!(pending.made.set(Some(Box::new(made))).is_ok());
+    }
+    assert!(ready_after_miss(&pending).is_some(), "published after the first empty lookup");
     let mut title = Box::new(super::super::Pipeline {
         object: crate::object::Object::new(&super::super::FUNCTIONS),
         packet: [0; 8],
         shaders: vec![shader],
         bound: AtomicBool::new(false),
-        host: Arc::new(pending),
+        host: pending,
         quad: OnceLock::new(),
         builder: false,
         skipped: false,

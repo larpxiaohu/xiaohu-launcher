@@ -1350,8 +1350,8 @@ struct PadTriggerDriver {
     enabled: bool,
     bluetooth: bool,
     sent: Triggers,
-    /// A timed-out or failed engage report may have reached the pad anyway, so
-    /// a subsequent release must still emit `effect_off()` (`0x05`) for that side.
+    /// A failed change may have reached the pad. The previous effect is no
+    /// longer certain, even if the failed change was a release.
     maybe_active_left: bool,
     maybe_active_right: bool,
     needs_initial_release: bool,
@@ -1400,7 +1400,7 @@ impl PadTriggerDriver {
             }
             return [0u8; 11];
         }
-        if wanted == sent {
+        if wanted == sent && !maybe_active {
             // Steady active effect: omit trigger valid flags so ordinary rumble
             // updates never re-engage or click the trigger motor.
             return [0u8; 11];
@@ -1447,17 +1447,16 @@ impl PadTriggerDriver {
     }
 
     /// Records the result of writing `outgoing`. Failed writes leave `sent`
-    /// unchanged so the next cycle retries, while marking any attempted engage
-    /// as potentially active on the pad so a later release still sends `effect_off()`.
+    /// unchanged but mark the affected side uncertain until a successful write.
     fn commit(&mut self, now_ms: u64, outgoing: Triggers, write_ok: bool) {
         if !self.enabled {
             return;
         }
         if !write_ok {
-            if outgoing.left[0] != 0 && outgoing.left != effect_off() {
+            if outgoing.left[0] != 0 && (outgoing.left != effect_off() || self.sent.left[0] != 0) {
                 self.maybe_active_left = true;
             }
-            if outgoing.right[0] != 0 && outgoing.right != effect_off() {
+            if outgoing.right[0] != 0 && (outgoing.right != effect_off() || self.sent.right[0] != 0) {
                 self.maybe_active_right = true;
             }
             return;
@@ -4409,6 +4408,24 @@ mod tests {
         assert_eq!(usb.plan(1_110, Triggers::default(), false, false), Some(off_both));
         usb.commit(1_110, off_both, true);
         assert_eq!(usb.plan(1_200, Triggers::default(), false, false), None);
+    }
+
+    #[test]
+    fn a_failed_change_or_release_makes_the_previous_effect_uncertain() {
+        let a = title_presets::resistance(title_presets::DRIVING_ACCEL_TWO_STAGE);
+        let b = title_presets::resistance([0, 0, 0, 0, 0, 0, 0, 2, 1, 1]);
+        let both = Triggers { left: a, right: a };
+        for bluetooth in [false, true] {
+            for change in [b, effect_off()] {
+                let mut driver = PadTriggerDriver::new(true, bluetooth);
+                driver.commit(0, both, true);
+                driver.commit(300, Triggers { left: change, right: [0; 11] }, false);
+                let retry = Triggers { left: a, right: [0; 11] };
+                assert_eq!(driver.plan(600, both, false, false), Some(retry));
+                driver.commit(600, retry, true);
+                assert_eq!(driver.plan(900, both, false, false), None);
+            }
+        }
     }
 
     #[test]

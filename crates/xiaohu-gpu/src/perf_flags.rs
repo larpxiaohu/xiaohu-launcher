@@ -1716,10 +1716,10 @@ static COMPUTE_SPEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::
 /// `1`/`on`/`true`/`yes` -> `On`, `report` -> `Report`, anything else or unset -> `Off`.
 /// Primary takes precedence whenever set, even if malformed.
 pub(crate) fn parse_compute_spec(primary: Option<&str>, alias: Option<&str>) -> ComputeSpecMode {
-    let raw = primary.or(alias).unwrap_or("");
-    if raw.trim().eq_ignore_ascii_case("report") {
+    let word = xiaohu_core::switch::unquoted(primary.or(alias).unwrap_or(""));
+    if word.eq_ignore_ascii_case("report") {
         ComputeSpecMode::Report
-    } else if word_of(raw) == Some(true) {
+    } else if xiaohu_core::switch::on_off(word) == Some(true) {
         ComputeSpecMode::On
     } else {
         ComputeSpecMode::Off
@@ -3581,11 +3581,13 @@ fn compute_spec_victory_alias() {
     const EXPECT: &str = "XIAOHU_TEST_COMPUTE_SPEC_EXPECT";
     if std::env::var(CHILD).as_deref() != Ok("1") {
         let test = std::thread::current().name().unwrap().to_owned();
-        let cases: [(Option<&str>, Option<&str>, &str); 4] = [
+        let cases: [(Option<&str>, Option<&str>, &str); 6] = [
             (None, Some("1"), "on"),
             (None, Some("0"), "off"),
             (Some("0"), Some("1"), "off"),
             (None, Some("report"), "report"),
+            (Some(" \" RePoRt \" "), Some("1"), "report"),
+            (None, Some("\"REPORT\""), "report"),
         ];
         for (primary, alias, expect) in cases {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -3900,10 +3902,11 @@ fn parse_opt_mode_with_master<'a>(
     let Some(v) = raw else {
         return (default.0, default.1, None);
     };
-    match word_of(v) {
+    let word = xiaohu_core::switch::unquoted(v);
+    match xiaohu_core::switch::on_off(word) {
         Some(false) => (OptMode::Off, CpuSwitchSource::Switch, None),
         Some(true) => (OptMode::On, CpuSwitchSource::Switch, None),
-        None if v.eq_ignore_ascii_case("verify") => (OptMode::Verify, CpuSwitchSource::Switch, None),
+        None if word.eq_ignore_ascii_case("verify") => (OptMode::Verify, CpuSwitchSource::Switch, None),
         None => (default.0, default.1, Some(v)),
     }
 }
@@ -5980,22 +5983,6 @@ pub(crate) fn stage_reap_weighted() -> bool {
     )
 }
 
-/// Partition `RETIRED` and `RETIRED_RELEASE` in place inside `host::bury`
-/// instead of `std::mem::take().into_iter().partition(...)` (avoids freeing
-/// and allocating two `Vec`s per submission landing).
-/// Pure waste removal with identical GPU output; default ON.
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn bury_inplace() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_alias(
-        &ON,
-        "XIAOHU_BURY_INPLACE",
-        "VICTORY_BURY_INPLACE",
-        "in-place ready partition in host::bury",
-    )
-}
-
 /// Pack `heapfeed` config flags into one `OnceLock`, bypass `OutsidePieces` when
 /// `cards_own` does not intersect `[from, to)`, avoid zero-initializing 1.28 KiB
 /// `unlocked_jobs` in `written_batch`, and use single-lookup `Staging::cut_raw`.
@@ -6195,10 +6182,11 @@ pub(crate) fn parse_switch_mode_with_master<'a>(
     let Some(v) = raw else {
         return (default.0, default.1, None);
     };
-    match word_of(v) {
+    let word = xiaohu_core::switch::unquoted(v);
+    match xiaohu_core::switch::on_off(word) {
         Some(false) => (SwitchMode::Off, CpuSwitchSource::Switch, None),
         Some(true) => (SwitchMode::On, CpuSwitchSource::Switch, None),
-        None if v.eq_ignore_ascii_case("verify") => (SwitchMode::Verify, CpuSwitchSource::Switch, None),
+        None if word.eq_ignore_ascii_case("verify") => (SwitchMode::Verify, CpuSwitchSource::Switch, None),
         None => (default.0, default.1, Some(v)),
     }
 }
@@ -6244,8 +6232,9 @@ fn fast_indirect_entry() -> (SwitchMode, CpuSwitchSource) {
     env_switch_mode_entry(&MODE, "XIAOHU_FAST_INDIRECT", "VICTORY_FAST_INDIRECT")
 }
 
-/// Fast ExecuteIndirect and compute dispatch path (default ON; `=verify` compares
-/// signature, argument buffer/offset, count buffer, and pipeline metadata).
+/// Fast ExecuteIndirect and compute dispatch path (default ON). For indirect
+/// calls `=verify` compares the signature, buffer lookups and pipeline metadata.
+/// It checks the TLS lookup path and skips the per-state cache.
 #[inline]
 pub(crate) fn fast_indirect() -> SwitchMode {
     fast_indirect_entry().0
@@ -6711,6 +6700,9 @@ pub(crate) fn copy_pre_send() -> bool {
     #[cfg(test)]
     if let Some(v) = COPY_PRE_SEND_TEST_OVERRIDE.with(|c| c.get()) {
         return v;
+    }
+    if let Some(asked) = crate::live_words::COPY_EARLY.asked() {
+        return asked;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -8196,6 +8188,23 @@ mod tests {
         assert_eq!(parse_cpu_fast_master(Some(""), Some("0")), (false, None));
         // Unrecognized falls back to default ON and reports the raw token.
         assert_eq!(parse_cpu_fast_master(Some("bogus"), None), (true, Some("bogus")));
+    }
+
+    #[test]
+    fn quoted_verify_overrides_either_master_setting() {
+        let word = " \" VeRiFy \" ";
+        for master in [false, true] {
+            for (primary, alias) in [(Some(word), Some("0")), (None, Some(word))] {
+                assert_eq!(
+                    parse_opt_mode_with_master(primary.map(OsStr::new), alias.map(OsStr::new), master),
+                    (OptMode::Verify, CpuSwitchSource::Switch, None)
+                );
+                assert_eq!(
+                    parse_switch_mode_with_master(primary, alias, master),
+                    (SwitchMode::Verify, CpuSwitchSource::Switch, None)
+                );
+            }
+        }
     }
 
     #[test]

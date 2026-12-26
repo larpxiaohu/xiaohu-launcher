@@ -221,7 +221,7 @@ pub(super) fn chosen_here() -> bool {
     if FORCE_BY_PHASE.get() {
         return IN_CHOSEN.get();
     }
-    !BY_PHASE.load(Ordering::Relaxed) || IN_CHOSEN.get()
+    (!BY_PHASE.load(Ordering::Relaxed) || IN_CHOSEN.get()) && crate::live_words::THIN_LIGHT.asked() != Some(false)
 }
 
 /// Whether threads of ours translate lists, later than the title records
@@ -846,6 +846,7 @@ impl Front {
 
     /// Starts a recording (the list was reset at once).
     pub(super) fn begin(&mut self, list: This) {
+        crate::live_words::THIN_LIGHT.did();
         self.begin_inner(list, false);
     }
 
@@ -907,13 +908,18 @@ impl Front {
 
     /// Lets go of the recording there is (translated to its end first:
     /// [`settle_list`]). Behind this no thread touches the list for it: a
-    /// translator still at it is waited for, whichever way the list came here
-    /// (two threads that release its last two references at once each find
-    /// one left and settle nothing).
+    /// translator still at it is waited for, whichever way the list came here.
     fn end(&mut self) {
         if let Some(rec) = self.rec.take() {
             rec.halt();
             unregister(&rec);
+            // A submitter can take a queued recording without popping it.
+            // No new kick can follow halt, so discard every stale queue entry.
+            if Arc::strong_count(&rec) > 1 {
+                let mut ready = held(&READY);
+                ready.lists.retain(|r| !Arc::ptr_eq(r, &rec));
+                QUEUED_LEN.store(ready.lists.len(), Ordering::Relaxed);
+            }
             if self.written > rec.translated.load(Ordering::Acquire) {
                 // SAFETY: `halt` took the reader; nobody else reads `rec`.
                 let reader = unsafe { &*rec.reader.get() };
@@ -2086,8 +2092,17 @@ fn compute_transition(states: [u32; 2], buffer: bool) -> bool {
         && (buffer || crate::barriers::compute_layouts(states.map(crate::barriers::state_layout)))
 }
 
+/// Whether a list of the compute type takes the title's barriers as they are.
+pub(super) fn compute_barriers(barriers: &[Barrier]) -> bool {
+    compute_legacy_of(barriers).is_ok()
+}
+
 fn compute_legacy(words: &[u64]) -> Result<(), Detail> {
-    for b in Barrier::decode(words).ok_or(Detail::Payload)? {
+    compute_legacy_of(Barrier::decode(words).ok_or(Detail::Payload)?)
+}
+
+fn compute_legacy_of(barriers: &[Barrier]) -> Result<(), Detail> {
+    for b in barriers {
         if b.flags != 0 {
             return Err(Detail::Split);
         }
@@ -2463,7 +2478,7 @@ fn translate(rec: &Rec, r: &mut Reader, target: u64) {
         {
             *held(&rec.route) = Some(route);
         }
-        let compute = route.native();
+        let compute = route.native() && !crate::queue_beside::one();
         super::ensure_host_kind(this, compute);
         (compute, route == Route::Idle)
     } else {
@@ -2969,14 +2984,9 @@ extern "system" fn t_reset_x(this: This, allocator: This, pipeline: This, _flags
 }
 
 extern "system" fn t_release(this: This) -> u32 {
-    // The last reference frees the list: what was recorded is translated
-    // first. (Other releases wait for nothing. Two that take the last two
-    // references at once both get past this: the list's end waits for the
-    // translator then, [`Front::end`].)
-    if !this.is_null() && object::references(this) <= 1 {
-        settle_list(this);
-    }
-    super::list_release(this)
+    // Only the decrement knows which release is last. Settle before Drop
+    // takes the front pointer that a translating close can still read.
+    object::release_boxed_held::<List, _>(this, || settle_list(this))
 }
 
 extern "system" fn t_set_pipeline(this: This, pipeline: This) {

@@ -2501,7 +2501,7 @@ impl Module {
 
     // ---- Pass 5 (`regs`): generic register-pressure sinking & rematerialization ----
 
-    fn compute_loop_depths(&self, tree: &super::Tree) -> Vec<u32> {
+    pub(super) fn compute_loop_depths(&self, tree: &super::Tree) -> Vec<u32> {
         let n = self.blocks.len();
         let mut depths = vec![0u32; n];
         // Group back-edge latches by loop header.

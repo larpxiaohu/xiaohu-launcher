@@ -384,6 +384,33 @@ pub(crate) struct Frame<'a> {
     pub hudless: Option<&'a ID3D12Resource>,
 }
 
+/// The FidelityFX runtime, unless the host device was removed. AMD's frame
+/// generation goes on on a removed device: it makes objects there, gets none
+/// and calls them, an access violation in
+/// `amd_fidelityfx_framegeneration_dx12.dll` that ends the run before the
+/// removal is reported.
+fn runtime() -> Result<&'static ffx::Api, String> {
+    if device_removed() {
+        return Err(REMOVED.to_owned());
+    }
+    ffx::api().ok_or_else(|| "no FidelityFX runtime".to_owned())
+}
+
+const REMOVED: &str = "the host device was removed";
+
+fn device_removed() -> bool {
+    #[cfg(test)]
+    if REMOVED_FOR_TEST.get() {
+        return true;
+    }
+    crate::host::device_removed()
+}
+
+#[cfg(test)]
+thread_local! {
+    static REMOVED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of
     /// `render` at most, with creation `flags` ([`flags`]).
@@ -393,7 +420,7 @@ impl Context {
     /// FSR 3 (`"1"`); otherwise selects the newest analytical FSR 3 (`3.1.x`)
     /// provider (RDNA 2/3/3.5, NVIDIA RTX 20/30, or scRGB float back buffers).
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
-        let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        let api = runtime()?;
         let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
         let mode = env_mode();
         let max_major = match mode {
@@ -514,7 +541,8 @@ impl Context {
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        // (Before the frame's number is taken.)
+        let api = runtime()?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let dispatch_flags = NO_SWAP_CHAIN | debug_flags();
@@ -969,5 +997,111 @@ mod tests {
             luminance_for(TRANSFER_SRGB, Some([0.05, 600.0, 450.0])),
             [0.0, 0.0]
         );
+    }
+
+    /// A 64x64 texture of `format` on the machine's device, else on the
+    /// software one; none where there is neither.
+    fn texture(
+        format: DXGI_FORMAT,
+        flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    ) -> Option<ID3D12Resource> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creation, into an out pointer of ours.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            // SAFETY: plain queries and creation, as above.
+            unsafe {
+                let warp: IDXGIAdapter =
+                    CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter().ok()?;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            }
+        }
+        let device = device?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: plain texture creation on a live local device.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut out,
+                )
+                .ok()?;
+        }
+        out
+    }
+
+    /// Every way into the runtime's frame generation stops at the removal,
+    /// before the runtime is even looked for (tests have none).
+    #[test]
+    fn a_removed_device_is_not_given_to_the_runtime() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_NONE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
+        // (Until the textures are gone: they can be the software device's.)
+        let _software = crate::warp_test_lock();
+        let depth = texture(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let colour = texture(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        let make = || Context::make([64; 2], DXGI_FORMAT_R8G8B8A8_UNORM, [64; 2], 0).err();
+
+        // The control: with the device there, the answer is another one.
+        assert!(runtime().err().is_none_or(|why| why != REMOVED));
+        REMOVED_FOR_TEST.set(true);
+        assert_eq!(make().as_deref(), Some(REMOVED));
+        if let (Some(depth), Some(colour)) = (depth, colour) {
+            let context = std::mem::ManuallyDrop::new(Context {
+                handle: std::ptr::null_mut(),
+                next: AtomicU64::new(5),
+                provider: String::new(),
+                memory: 0,
+            });
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            let frame = Frame {
+                swap_chain: std::ptr::null_mut(),
+                depth: &depth,
+                vectors: &colour,
+                picture: &colour,
+                output: &colour,
+                size: [64; 2],
+                format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                render: [64; 2],
+                jitter: [0.0; 2],
+                vectors_scale: [1.0; 2],
+                planes: [0.1, 1000.0],
+                fov: 1.0,
+                frame_ms: 16.0,
+                reset: false,
+                position: [0.0; 3],
+                up: [0.0, 0.0, 1.0],
+                right: [1.0, 0.0, 0.0],
+                forward: [0.0, 1.0, 0.0],
+                hudless: None,
+            };
+            assert_eq!(context.generate(&list.list, &frame).err().as_deref(), Some(REMOVED));
+            assert_eq!(context.next.load(Relaxed), 5, "no frame number is taken");
+        } else {
+            eprintln!("skipped the generation: no D3D12 device, not even the software one");
+        }
+        REMOVED_FOR_TEST.set(false);
     }
 }

@@ -22,7 +22,6 @@ pub const DEFAULT_TITLE_ID: &str = save_share::DEFAULT_TITLE_ID;
 
 const SAVES: &str = "saves";
 const BACKUPS: &str = "save-backups";
-const SETTINGS_PREFIX: &str = "SettingsProfileSettings";
 /// The folder in which an early version kept the saves of players whose manifest names no title ID.
 const ZERO_TITLE_ID: &str = "00000000";
 
@@ -230,7 +229,7 @@ fn containers_to_import(dir: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else { continue };
-        if !is_container_name(&name) || name.starts_with(SETTINGS_PREFIX) {
+        if !is_container_name(&name) || save_share::is_settings(&name) {
             continue;
         }
         let kind = entry.file_type()?;
@@ -1029,6 +1028,23 @@ mod tests {
         let zip = home.path().join("import.zip");
         save_share::write_zip_file(&zip, entries).unwrap();
         import_save(data_dir, DEFAULT_TITLE_ID, &zip)
+    }
+
+    #[test]
+    fn a_folder_with_player_and_lowercase_settings_keeps_local_slots_and_settings() {
+        let home = TempDir::new("settings-case");
+        let (data, ours) = home_with_saves(&home);
+        let settings = "SettingsProfileSettings~0b4e25fca06268d0";
+        make_container(&ours, settings, 2, "my settings");
+        let shared = home.path().join("shared");
+        make_container(&shared, PLAYER, 1, "their player");
+        let version = shared.join(settings.to_ascii_lowercase()).join("v1");
+        write_file(&version.join("0"), "their settings");
+        std::fs::write(version.join("manifest"), manifest_of(settings)).unwrap();
+        let report = import_save(&data, DEFAULT_TITLE_ID, &shared).unwrap();
+        assert_eq!(report.containers, Some(1));
+        assert_eq!(read_file(&ours.join(SLOT_0).join("v3/0")), "my slot 0");
+        assert_eq!(read_file(&ours.join(settings).join("v2/0")), "my settings");
     }
 
     #[test]

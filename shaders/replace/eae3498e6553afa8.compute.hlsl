@@ -17,10 +17,11 @@
 // and writes them. As on the console, a group whose thread 0 is not live writes nothing.
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .z Other(260)
+XIAOHU_USER_DATA(ud, 2)   // ud[1].x table 0, .y table 1, .z Other(260)
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 static const uint MAX_BYTE = 2147483584u;

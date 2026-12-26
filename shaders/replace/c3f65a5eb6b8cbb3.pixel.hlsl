@@ -89,10 +89,11 @@
 // - What the items are (lights, volumes, decals) and what the two tests stand for is not read here.
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
+XIAOHU_USER_DATA(ud, 3)   // ud[2].x table A (dword 8), .y table B (dword 9)
 
-ByteAddressBuffer _27 : register(t252, space1);   // the tables' lists of view slots
+XIAOHU_TABLE_LISTS(_27)   // the tables' lists of view slots
 ByteAddressBuffer _31 : register(t253, space1);   // per slot, the raw view's shift
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }

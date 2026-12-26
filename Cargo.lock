@@ -556,6 +556,7 @@ dependencies = [
  "blake3",
  "cc",
  "clap",
+ "iced-x86",
  "memchr",
  "mimalloc",
  "tracing",

@@ -113,11 +113,12 @@
 // Names are from what the console code does with each value; what the title calls them is not known.
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+XIAOHU_USER_DATA(ud, 2)
 
 // The lists of host view slots view tables are read through (README "Descriptors").
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 // The bytes (0, 4, 8 or 12) by which the raw view at each host view heap slot begins before the
 // console's view (xiaohu_shader::emit::SLOT_SHIFTS): added to every byte offset through a view from
 // the heap, except where the sum passes 2^32, as the translation does.

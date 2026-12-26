@@ -124,14 +124,16 @@ pub(super) struct ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 11] = [
+pub(super) const SWITCH_ROWS: [&str; 13] = [
     "steady_shadows",
     "reflection_rays",
     "room_light",
     "even_frames",
     "fg_by_load",
     "adaptive_frame",
+    "neural_forecast",
     "skip_hidden",
+    "tune_pc",
     "steady_fps",
     "fast_detail",
     "road_ahead",
@@ -295,6 +297,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         is_toggle: true,
     },
     ExtraDef {
+        key: "neural_forecast",
+        victory_var: "XIAOHU_BRAIN_NEURAL",
+        xiaohu_var: Some("VICTORY_BRAIN_NEURAL"),
+        label_key: "setting.neural_forecast.label",
+        label_fallback: "Neural forecast (experimental)",
+        about_key: "setting.neural_forecast.about",
+        about_fallback: "With Quicker controls, a small neural network forecasts how long the graphics card needs for the next frames, and is used only while its forecasts are the better ones. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::NEURAL_FORECAST as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
         key: "skip_hidden",
         victory_var: "XIAOHU_SKIP_HIDDEN",
         xiaohu_var: Some("VICTORY_SKIP_HIDDEN"),
@@ -304,6 +319,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "Leaves out pieces of the scene that are hidden behind others, before the graphics card draws them. Cutscenes, menus and photo mode run as always. Changes at once.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::SKIP_HIDDEN as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "tune_pc",
+        victory_var: "XIAOHU_TUNE",
+        xiaohu_var: Some("VICTORY_TUNE"),
+        label_key: "setting.tune_pc.label",
+        label_fallback: "Tune for this PC (experimental)",
+        about_key: "setting.tune_pc.about",
+        about_fallback: "While you play, tries speed switches one by one and keeps only what is clearly faster on this PC. Only switches that leave the picture unchanged. Pauses in menus, cutscenes and loading; remembers by card, driver and version, and avoids any switch active during a crash. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::TUNE_PC as usize,
         live: true,
         is_toggle: true,
     },
@@ -1255,10 +1283,10 @@ pub(super) fn hdr_display(choice: &str, windows_hdr_on: Option<bool>) -> String 
 
 /// Whether the row's value is handed on at the start. "Even frames" that nobody has chosen is not: its default is
 /// for DLSS alone (`xiaohu_gpu::dlssfg`), and handed on it would count as chosen, for every generator. Nor are the
-/// four whose switches know their default themselves: a value the row does not understand is left to them. The light
+/// five whose switches know their default themselves: a value the row does not understand is left to them. The light
 /// bar's is one as well: a colour typed as `RRGGBB` is none of the row's.
 fn applied_at_start(def: &ExtraDef, source: Source) -> bool {
-    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "adaptive_frame" | "skip_hidden" | "fast_detail" | "ds_light") && source == Source::Default)
+    (def.live || def.key == "dlss_preset") && !(matches!(def.key, "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" | "skip_hidden" | "tune_pc" | "fast_detail" | "ds_light") && source == Source::Default)
 }
 
 fn apply_extra(def: &ExtraDef, idx: usize) {
@@ -1284,7 +1312,9 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "steady_shadows" => xiaohu_gpu::gi_fresh::ask_on(idx != 0),
         "fg_by_load" => xiaohu_gpu::dlssfg::ask_auto(idx != 0),
         "adaptive_frame" => xiaohu_gpu::brain::ask(idx != 0),
+        "neural_forecast" => xiaohu_gpu::brain::ask_neural(idx != 0),
         "skip_hidden" => xiaohu_gpu::brain::ask_skip_hidden(idx != 0),
+        "tune_pc" => xiaohu_gpu::tuner::ask(idx != 0),
         "fast_detail" => crate::fast_detail::ask(idx != 0),
         "ds_light" => crate::modules::gameinput::ask_light(def.choices[idx].0),
         row => {
@@ -3509,6 +3539,7 @@ fn alt_enter_switched_state(s: &mut State, to: usize, sync_victory: bool) {
     println!(
         "settings       Alt+Enter: display_mode -> {label} (kept for the next start)"
     );
+    menu::refresh(s);
 }
 
 /// The rows whose choice in `settings.ini` is in effect without a line of their own: `xiaohu run` reads them there
@@ -4633,8 +4664,10 @@ pub mod save_share {
         }
     }
 
-    fn is_settings(name: &str) -> bool {
-        name.starts_with(SETTINGS_PREFIX)
+    /// Folder names are matched without regard to case by the save reader.
+    pub fn is_settings(name: &str) -> bool {
+        name.get(..SETTINGS_PREFIX.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SETTINGS_PREFIX))
     }
 
     fn is_hex(text: &str, len: usize) -> bool {
@@ -5595,7 +5628,14 @@ pub mod save_share {
             n.split_once('~')
                 .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("Player"))
         };
-        containers.iter().any(player) && !containers.iter().all(player)
+        let slot = |n: &String| {
+            n.split_once('~').is_some_and(|(kind, _)| {
+                kind.len() == 8
+                    && kind.as_bytes()[..4].eq_ignore_ascii_case(b"SARC")
+                    && kind.as_bytes()[4..].iter().all(u8::is_ascii_digit)
+            })
+        };
+        containers.iter().any(player) && containers.iter().any(slot)
     }
 
     /// Of the player's `own` containers, first those an import takes the place of
@@ -6419,6 +6459,23 @@ pub mod save_share {
             let applied = apply_staged_dir(&title_dir, &staged, None, true).unwrap().unwrap();
             assert_eq!(text_of(&zero), "my slot 0");
             assert_eq!(applied.kept, [SLOT_0]);
+        }
+
+        #[test]
+        fn a_player_with_lowercase_settings_is_not_a_whole_set() {
+            assert!(!is_whole_set(&[PLAYER.into(), "Other~0123456789abcdef".into()]));
+            let menu = Menu::new("menu-settings-case");
+            menu.own(SLOT_0, 3, "my slot");
+            menu.own(SETTINGS, 2, "my settings");
+            let mut entries = entries_of("", PLAYER, "their player");
+            for (path, data) in entries_of("", SETTINGS, "their settings") {
+                entries.push((path.to_ascii_lowercase(), data));
+            }
+            menu.stage(&entries).unwrap();
+            menu.end();
+            assert!(menu.start().unwrap().is_some());
+            assert_eq!(menu.text(SLOT_0, 3), "my slot");
+            assert_eq!(menu.text(SETTINGS, 2), "my settings");
         }
 
         #[test]
@@ -9224,7 +9281,7 @@ mod hdr_settings_tests {
         for source in [super::Source::SettingsIni, super::Source::VictorySettings, super::Source::EnvOrLauncher] {
             assert!(super::applied_at_start(even, source), "{source:?}");
         }
-        for key in ["fg_by_load", "adaptive_frame", "skip_hidden", "fast_detail"] {
+        for key in ["fg_by_load", "adaptive_frame", "neural_forecast", "skip_hidden", "tune_pc", "fast_detail"] {
             assert!(!super::applied_at_start(row(key), super::Source::Default), "{key}");
             assert!(super::applied_at_start(row(key), super::Source::VictorySettings), "{key}");
         }
@@ -9783,5 +9840,46 @@ mod menu_audit_tests {
         assert!(vic.contains("XIAOHU_DISPLAY_MODE=windowed\r\n"), "{vic:?}");
         assert!(vic.contains("VICTORY_DISPLAY_MODE=\r\n"), "{vic:?}");
         assert_eq!(s.file.get("display_mode"), Some("windowed"));
+    }
+
+    /// An open menu shows the mode Alt+Enter switched to at once; a closed one stays closed.
+    #[test]
+    fn alt_enter_shows_an_open_menu_again() {
+        let _guard = test_globals();
+        let home = xiaohu_core::test_home::TestHome::new("menu-alt-enter-open");
+        let ini_path = home.path().join("settings.ini");
+        let mut extras: Vec<ExtraOpt> = EXTRAS
+            .iter()
+            .map(|def| ExtraOpt {
+                def,
+                wanted: def.default_idx,
+                running: def.default_idx,
+                env_fixed: None,
+                source: Source::Default,
+            })
+            .collect();
+        let dm = extras.iter_mut().find(|e| e.def.key == "display_mode").unwrap();
+        dm.wanted = 0;
+        dm.running = 0;
+        dm.source = Source::VictorySettings;
+        let mut s = State {
+            path: ini_path,
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            extras,
+            unknown_keys: Vec::new(),
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut shown = |open: bool, to: usize| {
+            s.menu.open = open;
+            let before = menu::SHOW_COUNT.get();
+            alt_enter_switched_state(&mut s, to, false);
+            menu::SHOW_COUNT.get() - before
+        };
+        let counts = [shown(false, 2), shown(true, 1), shown(true, 2)];
+        assert_eq!(counts, [0, 1, 1]);
     }
 }

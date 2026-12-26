@@ -22,13 +22,11 @@
 
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[5];
-};
+XIAOHU_USER_DATA(ud, 5)
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 ByteAddressBuffer geom_vb     : register(t3, space1);
 SamplerState      s0          : register(s0, space0);
@@ -1186,6 +1184,11 @@ void eval_skin_matrix(
 }
 #endif
 
+#ifdef XIAOHU_GROUP_VOTE
+#define FOLIAGE_VOTE
+#include "foliage_group_vote.hlsli"
+#endif
+
 // ---- Output Vertex Signature (10 elements / 9 registers, exact match to b0e293b1 & 47ec4323) ----
 
 struct VertexOut
@@ -1203,6 +1206,9 @@ struct VertexOut
 };
 
 groupshared uint2 gs_waveCounts[4];
+#ifdef FOLIAGE_VOTE
+groupshared uint gs_past[4];
+#endif
 
 [outputtopology("triangle")]
 [numthreads(128, 1, 1)]
@@ -1213,7 +1219,11 @@ void main(
     out indices uint3 tris[128])
 {
     uint gid = gid3.x;
+#ifndef FOLIAGE_VOTE
     uint udShift = XIAOHU_HOST_ZERO(ud[4].y);
+#else
+    uint udShift = XIAOHU_VOTE_ZERO(ud[4].y);
+#endif
     uint4 ud2 = ud[2u + udShift];
     uint4 ud3 = ud[3u + udShift];
     uint t0Base = ud2.x;
@@ -1353,6 +1363,160 @@ void main(
     {
         gs_waveCounts[gtid >> 5u] = uint2(wEmitV, wEmitP);
     }
+#ifdef FOLIAGE_VOTE
+    // The group's vote (`group_vote.hlsli`): what the place of a vertex takes is read here, ahead of
+    // the one barrier, and used again below.
+    const bool voteOn = XIAOHU_VOTE_ON(ud[4].y);
+    const bool works = waveValid && (gtid < totalVerts) && ((gtid < waveVerts) || ((gtid < wavePrims) && (gtid >= totalPrims)));
+    uint vIdx = 0u;
+    uint4 vbDesc = uint4(0u, 0u, 0u, 0u), boneIndices = uint4(0u, 0u, 0u, 0u);
+    float4 q1 = float4(0.0f, 0.0f, 0.0f, 0.0f), boneWeights = q1;
+    float3 localPos = float3(0.0f, 0.0f, 0.0f), folAttr = localPos;
+    uint instPack = 0u, instIdx = 0u, visBit = 0u, visMask = 0u, instColorPacked = 0u, instExtraPacked = 0u;
+    uint2 defBones = uint2(0u, 0u);
+    RawView passCb = (RawView)0, bonePalette = (RawView)0, folMatBuf = (RawView)0, rigView = (RawView)0;
+    CbvView viewCb = (CbvView)0;
+    float3 camOff = localPos, currRelTrans = localPos, currSkinPos = localPos, restPos = localPos;
+    float2 cellXY = float2(0.0f, 0.0f);
+    float4 cM0 = q1, cM1 = q1, cM2 = q1, sR0 = q1, sR1 = q1, sR2 = q1;
+    float4 vp0 = q1, vp1 = q1, vp2 = q1, vp3 = q1;
+    uint seedMode = 0u, folMatOff = 0u;
+    bool skipWind = true;
+    // Bits 0 to 3: this vertex is certain to end up past the left, right, lower, upper side of the
+    // picture. A lane without a vertex, or with one the title hides, says yes to all.
+    uint past = (waveValid && (waveVerts == totalVerts) && (wavePrims == totalPrims)) ? 15u : 0u;
+    if (works)
+    {
+        uint viByte = vIdxByteOff + (localVIdx << 1u);
+        uint viWord = raw_u1(meshletBuf, viByte & 0x7ffffffcu);
+        vIdx = (((viByte >> 1u) & 1u) != 0u) ? (viWord >> 16u) : (viWord & 0xffffu);
+
+        vbDesc = geom_vb.Load4(0u);
+        float4 q0 = asfloat(geom_vb.Load4(0x60u));
+        q1 = asfloat(geom_vb.Load4(0x70u));
+        uint2 posRaw = geom_vb.Load2(((vbDesc.x >> 3u) & 60u) * vIdx + ((vbDesc.x >> 7u) & 0x01fffffcu));
+        float qxVal = mad(float(posRaw.x >> 8u), q1.x, q0.x);
+        float qyVal = mad(float((posRaw.x & 0xffu) | ((posRaw.y & 0xffffu) << 8u)), q1.y, q0.y);
+        float qzVal = mad(float(posRaw.y >> 16u), q1.z, q0.z);
+        uint swiz = asuint(q0.w);
+        if (swiz == 0u)
+        {
+            localPos = float3(qzVal, qyVal, qxVal);
+        }
+        else if (swiz == 1u)
+        {
+            localPos = float3(qyVal, qzVal, qxVal);
+        }
+        else
+        {
+            localPos = float3(qxVal, qyVal, qzVal);
+        }
+
+        uint bwDesc = geom_vb.Load(0x18u);
+        uint biDesc = geom_vb.Load(0x20u);
+        uint bwOff  = ((bwDesc >> 3u) & 60u) * vIdx + ((bwDesc >> 7u) & 0x01fffffcu);
+        uint biOff  = ((biDesc >> 3u) & 60u) * vIdx + ((biDesc >> 7u) & 0x01fffffcu);
+        boneWeights = unpack_unorm8x4(geom_vb.Load(bwOff));
+        if ((biDesc & 15u) == 5u)
+        {
+            uint biRaw = geom_vb.Load(biOff);
+            boneIndices = uint4(biRaw & 0xffu, (biRaw >> 8u) & 0xffu, (biRaw >> 16u) & 0xffu, biRaw >> 24u);
+        }
+        else
+        {
+            boneIndices = geom_vb.Load4(biOff);
+        }
+
+        uint folOff = ((vbDesc.y >> 3u) & 60u) * vIdx + ((vbDesc.y >> 7u) & 0x01fffffcu);
+        if ((vbDesc.y & 15u) == 6u)
+        {
+            folAttr = unpack_unorm8x3(geom_vb.Load(folOff));
+        }
+        else
+        {
+            folAttr = asfloat(geom_vb.Load3(folOff));
+        }
+
+        RawView instPackBuf = make_raw(table_entry(t1Base, T1_INST_PACK));
+        viewCb              = make_cbv(table_entry(t1Base, T1_VIEW_CB));
+        RawView currMatBuf  = make_raw(table_entry(t1Base, T1_CURR_MATS));
+        passCb              = make_raw(table_entry(t1Base, T1_PASS_CB));
+        RawView visMaskBuf  = make_raw(table_entry(t1Base, T1_VIS_MASK));
+
+        instPack = raw_u1(instPackBuf, instEntryIdx * 4u);
+        instIdx  = instPack & 0xffffu;
+        visMask  = 1u << (instIdx & 31u);
+        visBit   = raw_u1(visMaskBuf, (instIdx >> 5u) << 2u) & visMask;
+
+        uint4 camCellRaw = cbv_u4(viewCb, 0xd0u);
+        camOff = asfloat(camCellRaw.xyz);
+        cellXY = float2(float(int(camCellRaw.w << 16u) >> 16), float(int(camCellRaw.w) >> 16));
+
+        uint mOff = instIdx * 64u;
+        cM0 = raw_f4(currMatBuf, mOff + 0u);
+        cM1 = raw_f4(currMatBuf, mOff + 16u);
+        cM2 = raw_f4(currMatBuf, mOff + 32u);
+        instColorPacked = raw_u1(currMatBuf, mOff + 52u);
+        instExtraPacked = raw_u1(currMatBuf, mOff + 60u);
+        currRelTrans = adjust_world_origin(float3(cM0.w, cM1.w, cM2.w), camOff, cellXY);
+
+        RawView skinInfoB = make_raw(table_entry(t1Base, T1_SKIN_INFO));
+        RawView currBoneB = make_raw(table_entry(t1Base, T1_CURR_BONES));
+        bonePalette       = make_raw(table_entry(t0Base, 0x00a0u));
+        defBones = raw_u2(skinInfoB, 0x30u);
+        uint cBoneBase = raw_u1(currBoneB, instIdx * 4u);
+        if (cBoneBase == 0xffffffffu) cBoneBase = defBones.x;
+        eval_skin_matrix(bonePalette, cBoneBase, boneIndices, boneWeights, sR0, sR1, sR2);
+        currSkinPos = float3(
+            dot3_xyz(sR0.xyz, localPos) + sR0.w,
+            dot3_xyz(sR1.xyz, localPos) + sR1.w,
+            dot3_xyz(sR2.xyz, localPos) + sR2.w
+        );
+
+        seedMode  = raw_u1(drawParams, 0x24u);
+        folMatBuf = make_raw(table_entry(t0Base, 0x0320u));
+        folMatOff = matId * 76u;
+        float windFlag = float((instExtraPacked >> 16u) & 0xffu) * INV_255;
+        skipWind = ord_ne_zero(raw_f1(drawParams, 0u)) || (ord_ne_zero(windFlag) && (seedMode != 0u))
+                || ((raw_u1(folMatBuf, folMatOff + 0x48u) & 1u) != 0u);
+        rigView = make_raw(table_entry(t1Base, T1_RIGS));
+
+        vp0 = cbv_f4(viewCb, 0x160u);
+        vp1 = cbv_f4(viewCb, 0x170u);
+        vp2 = cbv_f4(viewCb, 0x180u);
+        vp3 = cbv_f4(viewCb, 0x190u);
+
+        if (!voteOn)
+        {
+            past = 0u;
+        }
+        else if (visBit == 0u)
+        {
+            restPos = mad(currSkinPos.z, cM2.xyz, mad(currSkinPos.y, cM1.xyz, currSkinPos.x * cM0.xyz)) + currRelTrans;
+            past &= vote_past(restPos, 0.0f, cM0.xyz, cM1.xyz, cM2.xyz, vp0, vp1, vp2, vp3);
+        }
+    }
+    uint wavePast = WaveActiveBitAnd(past);
+    [branch]
+    if (wavePast != 0u)
+    {
+        // All past one side in a calm: only now is it worth asking how far the wind reaches.
+        if (works && visBit == 0u && !skipWind)
+        {
+            float sway = vote_sway(rigView, uint(mad(255.0f, folAttr.x, 0.5f)), localPos);
+            past &= vote_past(restPos, sway, cM0.xyz, cM1.xyz, cM2.xyz, vp0, vp1, vp2, vp3);
+        }
+        wavePast = WaveActiveBitAnd(past);
+    }
+    if (WaveGetLaneCount() != 32u || !WaveActiveAllEqual(gtid >> 5u))
+    {
+        wavePast = 0u;
+    }
+    if ((gtid & 31u) == 0u)
+    {
+        gs_past[gtid >> 5u] = wavePast;
+    }
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     uint2 wc0 = gs_waveCounts[0];
@@ -1361,6 +1525,16 @@ void main(
     uint2 wc3 = gs_waveCounts[3];
     uint emitVerts = max(max(wc0.x, wc1.x), max(wc2.x, wc3.x));
     uint emitPrims = max(max(wc0.y, wc1.y), max(wc2.y, wc3.y));
+#ifdef FOLIAGE_VOTE
+    // All of the group past one side, in waves that hold the same meshlets' counts: nothing is sent.
+    // (No branch and no `&&`: the compiler would copy SetMeshOutputCounts into both ways.)
+    uint4 waveDiffers = uint4((wc0 ^ wc1) | (wc0 ^ wc2), wc0 ^ wc3);
+    uint groupPast = gs_past[0] & gs_past[1] & gs_past[2] & gs_past[3];
+    uint sameCounts = select((waveDiffers.x | waveDiffers.y | waveDiffers.z | waveDiffers.w) == 0u, 15u, 0u);
+    uint sent = select((groupPast & sameCounts) == 0u, 0xffffffffu, 0u);
+    emitVerts &= sent;
+    emitPrims &= sent;
+#endif
     SetMeshOutputCounts(emitVerts, emitPrims);
     if (emitVerts == 0u || emitPrims == 0u)
     {
@@ -1380,6 +1554,7 @@ void main(
     // batch has waveVerts <= gtid < totalVerts && totalPrims <= gtid < wavePrims).
     if (waveValid && (gtid < totalVerts) && ((gtid < waveVerts) || ((gtid < wavePrims) && (gtid >= totalPrims))))
     {
+#ifndef FOLIAGE_VOTE
         // Fetch 16-bit vertex index from meshlet vertex index stream
         uint viByte = vIdxByteOff + (localVIdx << 1u);
         uint viWord = raw_u1(meshletBuf, viByte & 0x7ffffffcu);
@@ -1435,7 +1610,9 @@ void main(
         }
 #endif
 
+#endif
         // Foliage rig index + 1D palette LUT coordinate (vbDesc.y)
+#ifndef FOLIAGE_VOTE
         uint folOff = ((vbDesc.y >> 3u) & 60u) * vIdx + ((vbDesc.y >> 7u) & 0x01fffffcu);
         float folAttrX;
         float folAttrZ;
@@ -1450,6 +1627,10 @@ void main(
             folAttrX = asfloat(geom_vb.Load(folOff));
             folAttrZ = asfloat(geom_vb.Load(folOff + 8u));
         }
+#else
+        float folAttrX = folAttr.x;
+        float folAttrZ = folAttr.z;
+#endif
         uint rigIdx    = uint(mad(255.0f, folAttrX, 0.5f));
         uint lutSubIdx = uint(mad(255.0f, folAttrZ, 0.5f));
 
@@ -1473,16 +1654,21 @@ void main(
         decode_tbn(packedNT, localN, localT, bitanSign);
 
         // Batch instance/view descriptor opens
+#ifndef FOLIAGE_VOTE
         RawView instPackBuf = make_raw(table_entry(t1Base, T1_INST_PACK));
         CbvView viewCb      = make_cbv(table_entry(t1Base, T1_VIEW_CB));
         RawView currMatBuf  = make_raw(table_entry(t1Base, T1_CURR_MATS));
+#endif
         RawView prevMatBuf  = make_raw(table_entry(t1Base, T1_PREV_MATS));
+#ifndef FOLIAGE_VOTE
         RawView passCb      = make_raw(table_entry(t1Base, T1_PASS_CB));
 
         uint instPack = raw_u1(instPackBuf, instEntryIdx * 4u);
         uint instIdx  = instPack & 0xffffu;
+#endif
         float instFade = float((instPack >> 16u) & 0xffu) * INV_255;
 
+#ifndef FOLIAGE_VOTE
         uint4 camCellRaw = cbv_u4(viewCb, 0xd0u);
         float3 camOff    = asfloat(camCellRaw.xyz);
         float2 cellXY    = float2(float(int(camCellRaw.w << 16u) >> 16), float(int(camCellRaw.w) >> 16));
@@ -1494,11 +1680,16 @@ void main(
         uint instColorPacked = raw_u1(currMatBuf, mOff + 52u);
         uint instExtraPacked = raw_u1(currMatBuf, mOff + 60u);
 
+#else
+        uint mOff = instIdx * 64u;
+#endif
         float4 pM0 = raw_f4(prevMatBuf, mOff + 0u);
         float4 pM1 = raw_f4(prevMatBuf, mOff + 16u);
         float4 pM2 = raw_f4(prevMatBuf, mOff + 32u);
 
+#ifndef FOLIAGE_VOTE
         float3 currRelTrans = adjust_world_origin(float3(cM0.w, cM1.w, cM2.w), camOff, cellXY);
+#endif
         float3 prevRelTrans = adjust_world_origin(float3(pM0.w, pM1.w, pM2.w), camOff, cellXY);
 
         float instScale = sqrt(mad(cM0.z, cM0.z, mad(cM0.x, cM0.x, cM0.y * cM0.y)));
@@ -1535,6 +1726,7 @@ void main(
 
 #if GBUF_FOLIAGE_SKINNED
         RawView skinInfoBuf  = make_raw(table_entry(t1Base, T1_SKIN_INFO));
+#ifndef FOLIAGE_VOTE
         RawView currBoneIdxB = make_raw(table_entry(t1Base, T1_CURR_BONES));
         RawView bonePalette  = make_raw(table_entry(t0Base, 0x00a0u));
 
@@ -1549,6 +1741,9 @@ void main(
             dot3_xyz(sR1.xyz, localPos) + sR1.w,
             dot3_xyz(sR2.xyz, localPos) + sR2.w
         );
+#else
+        currBasePos = currSkinPos;
+#endif
         // Skinned variant transforms unnormalized skinN/skinT directly by currMat3x3 and
         // packs through exact console f16 RNE (v_cvt_f16_f32 / v_fma_mixlo_f16).
         float3 skinN = float3(dot3_xyz(sR0.xyz, localN), dot3_xyz(sR1.xyz, localN), dot3_xyz(sR2.xyz, localN));
@@ -1587,7 +1782,9 @@ void main(
 #endif
 
         // Instance seed and wind enable gate
+#ifndef FOLIAGE_VOTE
         uint seedMode = raw_u1(drawParams, 0x24u);
+#endif
         uint instSeed;
         if (seedMode != 0u)
         {
@@ -1606,6 +1803,7 @@ void main(
             }
         }
 
+#ifndef FOLIAGE_VOTE
         RawView folMatBuf = make_raw(table_entry(t0Base, 0x0320u));
         uint folMatOff = matId * 76u;
         float windDisableF = raw_f1(drawParams, 0u);
@@ -1615,6 +1813,7 @@ void main(
             skipWind = (raw_u1(folMatBuf, folMatOff + 0x48u) & 1u) != 0u;
         }
 
+#endif
         float3 currDisp = float3(0.0f, 0.0f, 0.0f);
         float3 prevDisp = float3(0.0f, 0.0f, 0.0f);
 
@@ -1630,7 +1829,11 @@ void main(
             wctx.zoneBuf        = make_raw(table_entry(t0Base, 0x0a60u));
             wctx.maskTileBuf    = make_raw(table_entry(t0Base, 0x0940u));
             wctx.timeBuf        = make_raw(table_entry(t0Base, 0x06e0u));
+#ifndef FOLIAGE_VOTE
             wctx.rigBuf         = make_raw(table_entry(t1Base, T1_RIGS));
+#else
+            wctx.rigBuf         = rigView;
+#endif
             wctx.passCbBuf      = passCb;
             wctx.materialCb     = make_cbv(table_entry(t2Base, 0u));
 
@@ -1739,10 +1942,12 @@ void main(
         precise float3 currWorld = mad(defCurrLocal.z, cM2.xyz, mad(defCurrLocal.y, cM1.xyz, lmul3(float3(defCurrLocal.x, defCurrLocal.x, defCurrLocal.x), cM0.xyz))) + currRelTrans;
 
         // Current clip projection (exact lmul -> FMad -> FMad -> fadd matching translated baseline)
+#ifndef FOLIAGE_VOTE
         float4 vp0 = cbv_f4(viewCb, 0x160u);
         float4 vp1 = cbv_f4(viewCb, 0x170u);
         float4 vp2 = cbv_f4(viewCb, 0x180u);
         float4 vp3 = cbv_f4(viewCb, 0x190u);
+#endif
         precise float4 currClip = mad(vp2, currWorld.z, mad(vp1, currWorld.y, lmul4(vp0, float4(currWorld.x, currWorld.x, currWorld.x, currWorld.x)))) + vp3;
 
         // Previous clip projection (skipped in skinned variant when (skinInfo[0x58] & 1) == 0)
@@ -1773,9 +1978,11 @@ void main(
         );
 
         // Per-instance visibility bitmask cull
+#ifndef FOLIAGE_VOTE
         RawView visMaskBuf = make_raw(table_entry(t1Base, T1_VIS_MASK));
         uint visWord = raw_u1(visMaskBuf, (instIdx >> 5u) << 2u);
         uint visBit  = visWord & (1u << (instIdx & 31u));
+#endif
         precise float4 clipPos = currClip;
         if (visBit != 0u)
         {

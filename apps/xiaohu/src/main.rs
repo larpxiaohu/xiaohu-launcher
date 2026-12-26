@@ -26,6 +26,7 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod amd_try;
+mod bare_vehicle;
 mod bvh_batch;
 mod census;
 mod console_mode;
@@ -70,6 +71,7 @@ mod run;
 mod save_import;
 mod saved_framegen;
 mod shader;
+mod stale_job;
 mod structure_room;
 mod subrender;
 mod subrender_async;
@@ -107,6 +109,8 @@ static HEAP: HeapBackend = HeapBackend;
 
 /// Default Xbox Series title executable name searched by `xiaohu play`.
 const DEFAULT_GAME_EXE: &str = "game_scarlett_master.exe";
+
+include!(concat!(env!("OUT_DIR"), "/shader_replace_manifest.rs"));
 
 fn cli_about() -> String {
     format!(
@@ -1008,10 +1012,16 @@ unsafe fn apply_play_cli_overrides(
         }
         if (10..1000).contains(&cap) {
             set_var("XIAOHU_FRAME_RATE", &cap.to_string());
+        } else if cap == 1000 {
+            set_var("XIAOHU_FRAME_RATE", "uncapped");
         }
     }
 
     let mut set_now = Vec::new();
+    if framegen.is_some() {
+        // Like --set, --framegen supersedes even a file setting of the same value.
+        set_now.push("XIAOHU_FRAME_GENERATION".to_owned());
+    }
     for entry in sets {
         let (k, v) = entry
             .split_once('=')
@@ -1098,6 +1108,20 @@ fn resolve_play_exe(explicit: Option<PathBuf>) -> Result<PathBuf> {
     )
 }
 
+fn explicit_profile_keys(process: &BTreeSet<String>, stream_budget: Option<u64>) -> BTreeSet<String> {
+    let mut keys = process.clone();
+    if stream_budget.is_some() {
+        keys.insert("XIAOHU_STREAM_BUDGET".to_owned());
+    }
+    // The process snapshot predates both alias mapping and command-line overrides.
+    if xiaohu_core::config::env_source("XIAOHU_FRAME_GENERATION")
+        == xiaohu_core::config::EnvSource::EnvOrLauncher
+    {
+        keys.insert("XIAOHU_FRAME_GENERATION".to_owned());
+    }
+    keys
+}
+
 /// Detects hardware and applies `<20 GB` RAM / `<8.5 GB` & `10 GB` VRAM safe
 /// defaults at single-threaded startup before logging or worker threads start.
 ///
@@ -1117,10 +1141,7 @@ unsafe fn prepare_hardware_profile(
     let logical_cores = xiaohu_core::sim_pc::logical_processors(4);
     let current_env: BTreeMap<String, String> = std::env::vars().collect();
 
-    let mut explicit_keys = explicit_process_env.clone();
-    if cli_stream_budget.is_some() {
-        explicit_keys.insert("XIAOHU_STREAM_BUDGET".to_owned());
-    }
+    let explicit_keys = explicit_profile_keys(explicit_process_env, cli_stream_budget);
 
     let mut applied_env = compute_hardware_safe_env(
         ram_16gb_on,
@@ -1269,6 +1290,7 @@ fn run_cli() -> Result<()> {
     //    strictly while single-threaded, never overriding explicit process env.
     // SAFETY: first operation in `main()` before any threads exist.
     let settings_report = unsafe { xiaohu_core::config::load_victory_settings_at_startup() };
+    xiaohu_gpu::shader_replace::set_build_manifest(SHADER_REPLACE_MANIFEST);
 
     let cli = Cli::parse();
     let is_run = matches!(cli.command, Command::Run { .. });
@@ -1721,6 +1743,7 @@ fn run_cli() -> Result<()> {
             xiaohu_gpu::present_trace::init();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::pipeline::note_orderly_end));
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::tuner::ends));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -1784,6 +1807,7 @@ fn run_cli() -> Result<()> {
             xiaohu_gpu::present_trace::init();
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::present_trace::flush));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::pipeline::note_orderly_end));
+            xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(xiaohu_gpu::tuner::ends));
             xiaohu_hle::modules::lifecycle::on_orderly_shutdown(Box::new(|| {
                 let _ = xiaohu_gpu::capture::flush_async(std::time::Duration::from_secs(5));
             }));
@@ -1838,6 +1862,7 @@ fn run_cli() -> Result<()> {
             warp,
             filter,
             no_replace,
+            ..Default::default()
         }),
         #[cfg(windows)]
         Command::NvProfile {
@@ -2165,6 +2190,88 @@ fn scans_report_a_missing_root_even_when_another_exists() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Startup changes the environment. Run it in a child with a scratch settings file.
+    fn startup_case(test: &str, file: &str, vars: &[(&str, &str)]) {
+        let path = std::env::temp_dir().join(format!("xiaohu-{test}-{}.txt", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if name.starts_with("XIAOHU_") || name.starts_with("VICTORY_") {
+                child.env_remove(key);
+            }
+        }
+        let out = child
+            .args(["--exact", &format!("tests::{test}"), "--test-threads=1", "--nocapture"])
+            .env("XIAOHU_SETTINGS_FILE", &path)
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn only_saved_framegen_is_held_on_8gb() {
+        const CASE: &str = "TEST_ONLY_SAVED_FRAMEGEN_CASE";
+        let Ok(case) = std::env::var(CASE) else {
+            for case in ["saved", "alias", "framegen", "set"] {
+                let mut vars = vec![(CASE, case)];
+                let file = if case == "alias" {
+                    vars.push(("VICTORY_MVFG", "4x"));
+                    ""
+                } else {
+                    "XIAOHU_FRAME_GENERATION=4x\nXIAOHU_FRAME_GENERATOR=mvfg\n"
+                };
+                startup_case("only_saved_framegen_is_held_on_8gb", file, &vars);
+            }
+            return;
+        };
+        let _home = xiaohu_core::test_home::TestHome::new("only-saved-framegen");
+        let mut sets = Vec::new();
+        if case == "set" {
+            sets.push("XIAOHU_FRAME_GENERATION=4x".to_owned());
+        }
+        // SAFETY: this child runs only the startup test, on one thread.
+        let report = unsafe {
+            let report = xiaohu_core::config::load_victory_settings_at_startup();
+            apply_play_cli_overrides(None, (case == "framegen").then_some(4), None, None, &sets).unwrap();
+            report
+        };
+        let env: BTreeMap<_, _> = std::env::vars().collect();
+        assert_eq!(env["XIAOHU_FRAME_GENERATION"], "4x");
+        assert_eq!(env["XIAOHU_FRAME_GENERATOR"], "mvfg");
+        let keys = explicit_profile_keys(&report.explicit_env_keys, None);
+        let held = saved_framegen::hold_here(&env, &keys, None, 8192).map(|(count, _)| count);
+        assert_eq!(held.as_deref(), (case == "saved").then_some("2x"), "{case}");
+    }
+
+    #[test]
+    fn fps_1000_overrides_a_saved_cap_before_set() {
+        const CHILD: &str = "TEST_FPS_1000_OVERRIDE";
+        if std::env::var_os(CHILD).is_none() {
+            startup_case("fps_1000_overrides_a_saved_cap_before_set", "VICTORY_FPS_CAP=30\n", &[(CHILD, "1")]);
+            return;
+        }
+        let _home = xiaohu_core::test_home::TestHome::new("fps-1000");
+        let rate = || std::env::var("XIAOHU_FRAME_RATE").unwrap();
+        // SAFETY: this child runs only the startup test, on one thread.
+        unsafe {
+            let _ = xiaohu_core::config::load_victory_settings_at_startup();
+            assert_eq!(rate(), "30");
+            apply_play_cli_overrides(None, None, None, Some(1000), &[]).unwrap();
+            assert_eq!(rate(), "uncapped");
+            let sets = ["XIAOHU_FRAME_RATE=60".to_owned()];
+            apply_play_cli_overrides(None, None, None, Some(1000), &sets).unwrap();
+            assert_eq!(rate(), "60");
+        }
+    }
 
     #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {

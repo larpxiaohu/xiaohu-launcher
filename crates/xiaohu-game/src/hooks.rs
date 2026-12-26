@@ -1449,6 +1449,12 @@ pub struct Hooks {
     /// Verified same-length directional RT sun-shadow rate rewrites
     /// (`crate::sun_shadow`, `XIAOHU_SUN_SHADOW_RATE=2|1`).
     pub sun_shadow: Option<crate::sun_shadow::BuildSites>,
+    /// Where its job worker takes the lock of a job's object (`apps/xiaohu`
+    /// `stale_job`).
+    pub job_lock: Option<JobLock>,
+    /// Where the test of a vehicle for a script takes the vehicle's seats
+    /// (`apps/xiaohu` `bare_vehicle`).
+    pub vehicle_seats: Option<VehicleSeats>,
     /// Where the take of a frame batch context breaks on an empty pool
     /// (`apps/xiaohu` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
@@ -2340,6 +2346,35 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     weather: Some(&crate::weather::SITES),
     sun_shadow: Some(crate::sun_shadow::BUILD_1021),
+    // mov rcx, r13 (the lock, +10h of the object in r15); call the lock;
+    // cmp dword [r15+0Ch], 3; je the unlock; mov rax, [r15]; mov rcx, r15;
+    // call [rax+8]; mov rcx, r13; call the unlock.
+    job_lock: Some(JobLock {
+        rva: 0x27_EFA9,
+        code: [
+            0x4C, 0x89, 0xE9, 0xE8, 0x8F, 0x5B, 0xD8, 0xFF, 0x41, 0x83, 0x7F, 0x0C, 0x03, 0x74, 0x09, 0x49, 0x8B, 0x07, 0x4C,
+            0x89, 0xF9, 0xFF, 0x50, 0x08, 0x4C, 0x89, 0xE9, 0xE8, 0xE7, 0xEA, 0xB1, 0x04,
+        ],
+        call_at: 3,
+        lock: 0x4B40,
+        lock_entry: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+    }),
+    // test al, al; je the way out; mov rax, [rsp+60h] (the vehicle); mov ecx,
+    // [rax+9Ch] (its number); call the seats; mov r15, rax; mov r14, rax.
+    vehicle_seats: Some(VehicleSeats {
+        rva: 0x4AA_D506,
+        code: [
+            0x84, 0xC0, 0x0F, 0x84, 0xDD, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x44, 0x24, 0x60, 0x8B, 0x88, 0x9C, 0x00, 0x00, 0x00,
+            0xE8, 0x62, 0x62, 0x40, 0x00, 0x49, 0x89, 0xC7, 0x49, 0x89, 0xC6,
+        ],
+        call_at: 19,
+        seats: 0x4EB_3780,
+        // mov eax, 511h; lea rdx, [the parts' tables].
+        seats_entry: [0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x24, 0xBC, 0xD0, 0x05],
+        way_out: 0x4AA_D5EB,
+        // mov eax, ebp; add rsp, 78h.
+        way_out_code: [0x89, 0xE8, 0x48, 0x83, 0xC4, 0x78],
+    }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
         free_head: 0x20,
@@ -2438,6 +2473,54 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// Where the title's job worker takes the lock of the object its job is about,
+/// calls the object's method and gives the lock back.
+#[derive(Debug, Clone, Copy)]
+pub struct JobLock {
+    /// The code from the lock's argument to behind the unlock, and the call of
+    /// the lock in it.
+    pub rva: usize,
+    pub code: [u8; 32],
+    pub call_at: usize,
+    /// `lock(object + 0x10)` and its first bytes.
+    pub lock: usize,
+    pub lock_entry: [u8; 8],
+}
+
+impl JobLock {
+    /// The bytes of the call of the lock.
+    pub fn call(&self) -> &[u8] {
+        &self.code[self.call_at..self.call_at + 5]
+    }
+}
+
+/// Where the title's test whether a vehicle will do for a script
+/// (`(vehicle, model, flags) -> bool`, +0x4AAD3A0) takes the vehicle's seats.
+/// They are a part of their own (null for a vehicle that has none at the
+/// time), and the title's code behind the call reads through them unlooked.
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleSeats {
+    /// The code from the test in front of the call, whose jump goes to
+    /// `way_out`, to behind the call, and the call in it.
+    pub rva: usize,
+    pub code: [u8; 30],
+    pub call_at: usize,
+    /// `seats(vehicle's number)` and its first bytes.
+    pub seats: usize,
+    pub seats_entry: [u8; 12],
+    /// The function's end, with the answer in EBP: 0 from in front of that
+    /// test on.
+    pub way_out: usize,
+    pub way_out_code: [u8; 6],
+}
+
+impl VehicleSeats {
+    /// The bytes of the call of `seats`.
+    pub fn call(&self) -> &[u8] {
+        &self.code[self.call_at..self.call_at + 5]
+    }
 }
 
 /// The title's take of a frame batch context (issue #2989). Each parallel

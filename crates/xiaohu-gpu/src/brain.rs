@@ -96,6 +96,9 @@ static NAMED: AtomicBool = AtomicBool::new(false);
 /// "Skip what you can't see" (`XIAOHU_SKIP_HIDDEN`): what [`TIGHT`] stands for, with
 /// the brain or without it.
 static SKIP_HIDDEN: AtomicU8 = AtomicU8::new(UNREAD);
+/// "Neural forecast" (`XIAOHU_BRAIN_NEURAL`): a small network says when the card will be
+/// done with a frame, for the hold alone (`crate::reflex::forecast`).
+static NEURAL: AtomicU8 = AtomicU8::new(UNREAD);
 
 /// What the first of `names` that says anything says.
 fn said(names: [&str; 2]) -> Option<String> {
@@ -169,6 +172,40 @@ fn read() -> bool {
 pub fn init() {
     on();
     skip_hidden();
+    neural();
+    // (Its file and its thread are made here, not on a thread that submits.)
+    crate::tick_trace::on();
+}
+
+/// Whether "Neural forecast" is on. It does nothing without a hold.
+#[inline]
+pub(crate) fn neural() -> bool {
+    match NEURAL.load(Relaxed) {
+        UNREAD => read_neural(),
+        now => now == ON,
+    }
+}
+
+#[cold]
+fn read_neural() -> bool {
+    let on = on_or_off(
+        ["XIAOHU_BRAIN_NEURAL", "VICTORY_BRAIN_NEURAL"],
+        xiaohu_core::menu_defaults::NEURAL_FORECAST,
+    );
+    let to = if on { ON } else { OFF };
+    if NEURAL.compare_exchange(UNREAD, to, Relaxed, Relaxed).is_ok() && on {
+        tracing::info!("neural forecast: asked for at the start (XIAOHU_BRAIN_NEURAL)");
+    }
+    NEURAL.load(Relaxed) == ON
+}
+
+/// Turns "Neural forecast" on or off, also while the title runs: from its next tick on.
+pub fn ask_neural(wanted: bool) {
+    if neural() == wanted {
+        return;
+    }
+    NEURAL.store(if wanted { ON } else { OFF }, Relaxed);
+    tracing::info!(on = wanted, "neural forecast: asked for while the game runs (XIAOHU_BRAIN_NEURAL)");
 }
 
 /// Whether "Skip what you can't see" is on.
@@ -363,6 +400,12 @@ pub(crate) fn ask_word(what: &str, value: &str) -> bool {
                 return false;
             };
             ask(wanted);
+        }
+        "neural" => {
+            let Some(wanted) = xiaohu_core::switch::on_off(value) else {
+                return false;
+            };
+            ask_neural(wanted);
         }
         "three" => {
             let Ok(count @ (0 | 2 | 3)) = value.parse::<u8>() else {
@@ -1823,10 +1866,16 @@ impl Brain {
             1
         };
         let [cut, scene, menu, load] = said.closed;
+        // (With the network on alone: the line is as ever without it.)
+        let forecast = if neural() {
+            format!(" forecast={}", crate::reflex::hold::forecast_says())
+        } else {
+            String::new()
+        };
         tracing::info!(
             "brain: 5 s active={:.0}% t={} depth={:.1} hold={:.1} gear={gear}x changes={} even_bad={:.0}% \
              rest=[{}] saved={saved:.2} detail={:.2} guard=[cut {cut} scene {scene} menu {menu} load {load}] \
-             table={} probe={probe}",
+             table={} probe={probe}{forecast}",
             100.0 * said.active as f32 / frames,
             if blind {
                 "none".to_owned()
@@ -2182,6 +2231,7 @@ pub(crate) fn gear(
 /// The card had one of the shown pictures done at `now`; `alone`: seen by
 /// itself, not together with others.
 pub(crate) fn note_picture(now: Instant, alone: bool) {
+    crate::tuner::note_picture(now, alone);
     if !gears() {
         return;
     }
@@ -2191,6 +2241,8 @@ pub(crate) fn note_picture(now: Instant, alone: bool) {
     gearbox.even.shown(crate::host::us_of(now), alone);
     EVEN_BAD.store(gearbox.even.part, Relaxed);
 }
+
+pub mod net;
 
 #[cfg(test)]
 mod tests;

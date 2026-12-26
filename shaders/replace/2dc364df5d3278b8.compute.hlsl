@@ -28,13 +28,14 @@
 // - Preserves bit-exact 24-bit PRNG (v_mad_u32_u24) and RGB9E5 packing.
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+XIAOHU_USER_DATA(ud, 2)
 
 SamplerState samp_linear : register(s0, space0);
 SamplerState samp_sky    : register(s1, space0);
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 static const uint MAX_BYTE    = 2147483584u;

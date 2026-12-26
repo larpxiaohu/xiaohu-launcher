@@ -104,6 +104,9 @@ use crate::object::This;
 use crate::reflex::Presentation;
 use crate::slfg::{Drained, fence_device_removed, fence_reached};
 
+mod beside;
+pub(crate) use beside::before as before_inputs_written;
+
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
@@ -311,7 +314,7 @@ fn parse_env_framegen_count(fg_on: Option<&str>, fg_x: Option<&str>) -> Option<u
         return None;
     }
     if let Some(x) = fg_x.and_then(|v| v.trim().parse::<u32>().ok()) {
-        return (2..=MOST_GENERATED + 1).contains(&x).then_some(x - 1);
+        return (2..=MOST_GENERATED + 1).contains(&x).then(|| x - 1);
     }
     if fg_on.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")) {
         return Some(1);
@@ -579,6 +582,15 @@ static EVEN_ALL: LiveSwitch = LiveSwitch::new(
     "even frames at 3x, with MVFG and with V-Sync too, every picture's place following each frame",
 );
 
+/// `XIAOHU_FG_EVEN_MVFG`: even frames for MVFG at 2x while nobody has chosen, as DLSS has them.
+/// (26 Dec, card at its limit, the tick held back: by its time the title's picture was sent
+/// before the next frame's first lists were, and stood right behind the generated one: 13.3
+/// and 7.8 ms from picture to picture, 18.7 and 1.5 with compute on a second queue.)
+static EVEN_MVFG: LiveSwitch = LiveSwitch::new(
+    "XIAOHU_FG_EVEN_MVFG", "VICTORY_FG_EVEN_MVFG",
+    "even frames with MVFG at 2x while nobody has chosen, as with DLSS",
+);
+
 /// `XIAOHU_FG_EVEN_KEEP`: a single long frame costs [`EvenShowPacer`] nothing of what it knows.
 static EVEN_KEEP: LiveSwitch = LiveSwitch::new(
     "XIAOHU_FG_EVEN_KEEP", "VICTORY_FG_EVEN_KEEP",
@@ -607,6 +619,9 @@ static EVEN_MISSED: LiveSwitch = LiveSwitch::new_on(
 
 /// The frame plan's (`XIAOHU_AT`) steps for frame generation; false: not one of them.
 pub(crate) fn ask_live(what: &str, value: &str) -> bool {
+    if what == "fg_beside" {
+        return beside::ask(value);
+    }
     let on = match value {
         "on" | "1" => true,
         "off" | "0" => false,
@@ -615,6 +630,7 @@ pub(crate) fn ask_live(what: &str, value: &str) -> bool {
     match what {
         "even_all" => EVEN_ALL.ask(on),
         "even_keep" => EVEN_KEEP.ask(on),
+        "even_mvfg" => EVEN_MVFG.ask(on),
         "even_follow" => EVEN_FOLLOW.ask(on),
         "even_missed" => EVEN_MISSED.ask(on),
         "fg_auto" => ask_auto(on),
@@ -637,8 +653,15 @@ fn even_show_runs(
         && even_show_times(each, multi || (both && each == AUTO_MOST))
 }
 
+/// Whether [`EVEN_MVFG`], being `on`, has a say: over MVFG at 2x and nothing else.
+fn even_mvfg_for(on: bool, generator: Generator, each: u32) -> bool {
+    on && generator == Generator::Mvfg && each == 1
+}
+
 /// [`even_show_runs`] as things stand.
 fn even_show_wanted(host: &Host, generator: Generator, each: u32, auto: bool) -> bool {
+    // (At 2x the pictures of MVFG are treated as those of `XIAOHU_FG_AUTO` are.)
+    let auto = auto || even_mvfg_for(EVEN_MVFG.on(), generator, each);
     even_show_runs(even_show_chosen(), generator, each, (auto, EVEN_ALL.on(), even_show_multi()))
         && !fence_spacing_enabled()
         && !midframe_on(host)
@@ -763,6 +786,7 @@ fn maybe_log_even_show_stats() {
     {
         return;
     }
+    beside::report();
     let frames = EVEN_SHOW_FRAMES.swap(0, Relaxed);
     let held = EVEN_SHOW_HELD.swap(0, Relaxed);
     let injected = EVEN_SHOW_INJECTED.swap(0, Relaxed);
@@ -2487,9 +2511,9 @@ static COPY_WAITS_ANY: AtomicBool = AtomicBool::new(false);
 const COPY_WAITS_MOST: usize = 64;
 
 /// `XIAOHU_FG_INPUT_RING` (alias `VICTORY_FG_INPUT_RING`), default off: the
-/// most input copy pairs kept in a ring, so that a frame's copies are never
-/// written while a list, a present of the pacer or Streamline's frame
-/// generation still reads the pair of an earlier frame. Off (unset, `0`,
+/// most input copy pairs kept in a ring. Prefer idle pairs, but reuse the
+/// oldest even if still held when the ring is full or cannot grow.
+/// Off (unset, `0`,
 /// `off`): the one pair of before, written every frame. `1` / `on`:
 /// [`INPUT_RING_ON`] pairs at most; a number from 2 to [`INPUT_RING_MOST`]:
 /// that many. Pairs are made only when every pair there is still read, so
@@ -2630,13 +2654,16 @@ fn select_ring_keep_mask(idle: &[bool], keep_idle_spares: usize) -> Vec<bool> {
         .collect()
 }
 
-/// GPU allocation size in bytes for a committed texture description.
+/// GPU allocation size in bytes for a committed texture description; 0 where the
+/// device does not say (it answers `u64::MAX` for one it refuses or once it is
+/// gone, which no sum of sizes may take in).
 pub(crate) fn texture_alloc_bytes(desc: &D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
     // SAFETY: plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes }
+    let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes };
+    if bytes == u64::MAX { 0 } else { bytes }
 }
 
 /// Trims idle (`Arc::strong_count == 1`) input-copy ring slots down to at most
@@ -3171,6 +3198,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if picked.wait != 0 && !wait_before(key, list, picked.wait) {
         return;
     }
+    // An evaluation on the compute queue may still read it as well.
+    beside::written_by(key, list);
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -3256,6 +3285,7 @@ pub(crate) fn discard_recording(list: This) {
         pool.let_go(key);
         COPY_OWNED.store(pool.owned(), Relaxed);
     }
+    beside::discarded(key);
     if COPY_WAITS_ANY.load(Relaxed) {
         let mut waits = held(&COPY_WAITS);
         waits.discard(key);
@@ -3292,6 +3322,7 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     // Their host lists' waits stay until those are sent, also where they
     // are held behind a wait and the title resets its list first.
+    beside::handed_over(lists);
     if COPY_WAITS_ANY.load(Relaxed) {
         let mut waits = held(&COPY_WAITS);
         for &list in lists {
@@ -3775,6 +3806,9 @@ struct Pictures {
     /// Pending asynchronous screenshot/frame capture recorded when `Shown::Kept`
     /// is shown, so frame generation does not step aside or reset history.
     capture: Mutex<Option<crate::capture::PendingFgCapture>>,
+    /// Left in the states an evaluation on the compute queue takes them in
+    /// ([`beside`]).
+    with_compute: AtomicBool,
 }
 
 /// What a generator's feature is made for: one is made again when it no
@@ -4027,6 +4061,9 @@ struct QueuedPicture {
     each: u32,
     /// True only when `XIAOHU_FSR_KEPT_TIMER=1` scheduled this FSR `Shown::Kept` picture.
     fsr_kept: bool,
+    /// The title's lists count from its present on for this frame ([`beside`]), and
+    /// not from when its first generated picture is shown.
+    counted: bool,
 }
 
 impl QueuedPicture {
@@ -4553,6 +4590,8 @@ struct Presenting {
     even_show: EvenShowPacer,
     /// Previous scheduled FSR kept-frame deadline for phase-locked pacing (`XIAOHU_FSR_KEPT_TIMER`).
     fsr_kept_due: Option<Instant>,
+    /// The compute queue DLSS or MVFG is evaluated on with `XIAOHU_FG_BESIDE`.
+    side: Option<beside::Side>,
 }
 
 /// Packed manual 2x midframe tracking state: `(gen: 32b, state: 16b, lists: 16b)`.
@@ -5360,6 +5399,28 @@ impl SlowPresents {
     }
 }
 
+/// What stands in front of the waiting pictures as an armed list comes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AtList {
+    /// The picture the list was armed for.
+    Take,
+    /// One of the frame before, which the pacer is about to show: the armed
+    /// frame's first generated picture ([`beside`]) goes behind it.
+    BehindOlder,
+    /// Neither: the list has nothing to show.
+    Gone,
+}
+
+/// The list of the first generated picture of `batch_id` has come while an older
+/// picture still waits: it is due `now`, right behind that one.
+fn due_behind_older<'a>(waiting: impl Iterator<Item = (u64, u32, &'a mut Instant)>, batch_id: u64, now: Instant) {
+    for (batch, place, at) in waiting {
+        if batch == batch_id && place == 0 {
+            *at = (*at).min(now);
+        }
+    }
+}
+
 /// Injects the waiting picture whose list is `claimed_target` onto `queues[GRAPHICS]`
 /// directly between the two halves of the split `ExecuteCommandLists` slice, and arms
 /// the list of the frame's next one (3x and above).
@@ -5375,11 +5436,21 @@ impl SlowPresents {
 ///   then shown at the title's next present or by `pacer`'s safety timer.
 pub(crate) fn even_show_inject(host: &Host, claimed_epoch: u32, claimed_target: u32) {
     let until = Instant::now() + EVEN_SHOW_LOCK_WAIT;
+    // (A first generated picture is then left to the pacer, which sees that its list went by:
+    // [`EvenShowPacer::first_list_came`].)
+    let left = || {
+        if beside::asked() != 0 {
+            notify_pacer();
+        }
+    };
     let Some(_swap) = held_by(&SWAP_PRESENT, until) else {
+        left();
         return;
     };
     let (to_present, frame) = {
         let Some(mut presenting) = held_by(&PRESENTING, until) else {
+            drop(_swap);
+            left();
             return;
         };
         let Some(p) = presenting.as_mut() else {
@@ -5390,17 +5461,29 @@ pub(crate) fn even_show_inject(host: &Host, claimed_epoch: u32, claimed_target: 
         }
         let armed_batch = p.even_show.armed_batch_id;
         let place = p.even_show.armed_place;
-        if (place as usize).checked_sub(1).and_then(|i| p.even_show.armed_targets.get(i)) != Some(&claimed_target) {
+        if p.even_show.armed_list(place) != Some(claimed_target) {
             // The pacer's timer has just shown it, and the next one waits for its own list.
             return;
         }
-        if !p
-            .waiting
-            .front()
-            .is_some_and(|w| w.place() == place && w.batch_id == armed_batch)
-        {
-            p.even_show.disarm();
-            return;
+        match p.even_show.at_list(p.waiting.front().map(|w| (w.batch_id, w.place()))) {
+            AtList::Take => {}
+            AtList::BehindOlder => {
+                // The pacer shows both, the older one first, and arms the next list.
+                p.even_show.first_came = true;
+                due_behind_older(
+                    p.waiting.iter_mut().map(|w| (w.batch_id, w.place(), &mut w.at)),
+                    armed_batch,
+                    Instant::now(),
+                );
+                drop(presenting);
+                drop(_swap);
+                notify_pacer();
+                return;
+            }
+            AtList::Gone => {
+                p.even_show.disarm();
+                return;
+            }
         }
         let item = p.waiting.pop_front().expect("checked front is the picture");
         if let Some(next) = p.even_show.place_sent(place, item.each) {
@@ -5432,17 +5515,22 @@ pub(crate) fn even_show_inject(host: &Host, claimed_epoch: u32, claimed_target: 
                     p.even_show.is_locked(),
                 );
             }
+            if place == 0 {
+                beside::shown(true);
+            }
             p.even_show.push_pending(EvenShowPending {
                 fence_value: p.sent,
-                sent_at: sent,
+                // (The first generated picture's depth is counted from the title's
+                // present wherever it goes: it says how much is queued.)
+                sent_at: if place == 0 { item.batch_base } else { sent },
                 batch_id: item.batch_id,
                 batch_base: item.batch_base,
                 interval: item.interval,
                 place,
                 each: item.each,
-                injected: true,
-                lists: claimed_target,
-                listed: true,
+                injected: place != 0,
+                lists: if place == 0 { 0 } else { claimed_target },
+                listed: place != 0,
             });
         }
         let meta = crate::present_trace::PresentMeta::ngx_fg_midframe(
@@ -5872,6 +5960,13 @@ struct EvenShowPacer {
     /// (by place, from 1).
     armed_place: u32,
     armed_targets: [u32; EVEN_SHOW_PLACES],
+    /// The list the armed frame's first generated picture goes behind ([`beside`]); 0:
+    /// it was shown at the title's present, as ever.
+    first_list: u32,
+    /// That list has come, and the picture is left to the pacer to show.
+    first_came: bool,
+    /// The last frame armed had one ([Self::arm_first]): its middle lies as much later as that list.
+    first_later: bool,
     last_gpu_gen: Option<Instant>,
     last_gpu_kept: Option<Instant>,
     pending_g2r: Option<(u64, bool)>,
@@ -5933,6 +6028,9 @@ impl EvenShowPacer {
             armed_batch_id: 0,
             armed_place: 0,
             armed_targets: [0; EVEN_SHOW_PLACES],
+            first_list: 0,
+            first_came: false,
+            first_later: false,
             last_gpu_gen: None,
             last_gpu_kept: None,
             pending_g2r: None,
@@ -6017,14 +6115,81 @@ impl EvenShowPacer {
         self.armed_epoch = 0;
         self.armed_batch_id = 0;
         self.armed_place = 0;
+        self.first_list = 0;
+        self.first_came = false;
     }
 
     /// The lists the frame's pictures go behind are set; the first is waited for.
     fn arm(&mut self, epoch: u32, batch_id: u64, targets: [u32; EVEN_SHOW_PLACES]) {
+        self.no_first_list();
+        self.arm_at(epoch, batch_id, targets, 0);
+    }
+
+    /// `first`: the first generated picture's list, 0 for none.
+    fn arm_at(&mut self, epoch: u32, batch_id: u64, targets: [u32; EVEN_SHOW_PLACES], first: u32) {
         self.armed_epoch = epoch;
         self.armed_batch_id = batch_id;
-        self.armed_place = 1;
+        self.armed_place = u32::from(first == 0);
         self.armed_targets = targets;
+        self.first_list = first;
+        self.first_came = false;
+    }
+
+    /// The title's own picture has its usual middle again, and not one behind the last lists
+    /// ([`Self::first_later`]).
+    fn no_first_list(&mut self) {
+        if std::mem::take(&mut self.first_later) {
+            let kept = &mut self.splits[0][0];
+            kept.bps = kept.bps.min(EVEN_SHOW_SPLIT_MAX_BPS);
+        }
+    }
+
+    /// [`Self::arm`] at the title's present, with the first generated picture behind list
+    /// `first` of the next frame ([`beside`]).
+    fn arm_first(&mut self, epoch: u32, batch_id: u64, targets: [u32; EVEN_SHOW_PLACES], first: u32) {
+        self.arm_at(epoch, batch_id, targets, first);
+        self.first_later = true;
+    }
+
+    /// Whether the list of the armed frame's first generated picture went by and the picture
+    /// was left where it was: the title's thread, which takes it out, gives up where the pacer
+    /// has the locks for half a millisecond ([`even_show_inject`]). `word`: the title's lists.
+    fn first_list_came(&self, word: MidframePacked) -> bool {
+        self.first_list != 0
+            && self.armed_place == 0
+            && self.armed_epoch != 0
+            && !self.first_came
+            && word.epoch == (self.armed_epoch & MIDFRAME_GEN_MASK)
+            && matches!(word.state, MidframeState::Counting)
+            && word.lists >= self.first_list
+    }
+
+    /// Whether this frame's first generated picture still waits for its list.
+    fn waits_for_first(&self, batch_id: u64) -> bool {
+        self.first_list != 0 && self.armed_place == 0 && self.waits_for_lists(batch_id)
+    }
+
+    /// Whether the lists of a newer frame than this one are waited for already: only
+    /// where they are from the title's present on ([`Self::arm_first`]).
+    fn armed_for_newer(&self, batch_id: u64) -> bool {
+        self.first_list != 0 && self.armed_epoch != 0 && self.armed_batch_id != batch_id
+    }
+
+    /// What the armed picture's list finds in `front` (its frame and its place).
+    fn at_list(&self, front: Option<(u64, u32)>) -> AtList {
+        match front {
+            Some(front) if front == (self.armed_batch_id, self.armed_place) => AtList::Take,
+            Some((batch, _)) if self.armed_for_newer(batch) && self.armed_place == 0 => AtList::BehindOlder,
+            _ => AtList::Gone,
+        }
+    }
+
+    /// The list the picture at `place` of the armed frame goes behind.
+    fn armed_list(&self, place: u32) -> Option<u32> {
+        match (place as usize).checked_sub(1) {
+            Some(i) => self.armed_targets.get(i).copied(),
+            None => (self.first_list != 0).then_some(self.first_list),
+        }
     }
 
     /// Whether pictures of this frame still wait for their lists.
@@ -6054,6 +6219,7 @@ impl EvenShowPacer {
     }
 
     fn reset_controllers(&mut self) {
+        self.no_first_list();
         QUEUE_AHEAD.store(0, Relaxed);
         self.real_len = 0;
         self.real_pos = 0;
@@ -6483,7 +6649,9 @@ impl EvenShowPacer {
             return;
         }
         let list = self.place_lists[place.clamp(1, EVEN_SHOW_PLACES) - 1];
+        let max_bps = if self.first_later { EVEN_SHOW_CAPPED_MAX_BPS } else { EVEN_SHOW_SPLIT_MAX_BPS };
         let Some(split) = self.splits[each - 1][..each].get_mut(place - 1) else { return };
+        split.max_bps = max_bps;
         let stuck = if quick {
             split.follow(ratio_bps, med_lists, list)
         } else {
@@ -6878,6 +7046,8 @@ impl Drop for Presenting {
 /// directly onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split
 /// the GPU frame evenly on a single graphics queue.
 pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    crate::tick_trace::add(crate::tick_trace::Sum::Lists, n_lists as u64);
+    crate::reflex::hold::lists_sent(n_lists);
     if !midframe_on(host) || n_lists == 0 {
         return;
     }
@@ -7327,6 +7497,7 @@ impl Presenting {
             mid: Midframe::new(),
             even_show: EvenShowPacer::new(),
             fsr_kept_due: None,
+            side: None,
         })
     }
 
@@ -7443,6 +7614,9 @@ impl Presenting {
         if !fence_device_removed(finished) {
             let_go_finished(&mut self.retiring, finished);
         }
+        if let Some(side) = self.side.as_mut() {
+            side.reap();
+        }
     }
 
     /// Records copying `shown` from `pictures` into the swap chain's current
@@ -7508,7 +7682,9 @@ impl Presenting {
         };
         let mut async_pre = None;
         let mut async_post = None;
+        beside::behind(host);
         let ran = self.run_on(host, CARD_SHOWN, shows_only, |list, _| {
+            pictures.settle(list);
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -7599,6 +7775,9 @@ impl Presenting {
             }
             display
         });
+        if ran {
+            pictures.with_compute.store(false, Relaxed);
+        }
         if MODS && let Some(ticket) = notification {
             host.mod_submitted(ticket, frame, &self.fence, self.sent, ran);
         }
@@ -7734,6 +7913,10 @@ impl Presenting {
 
     /// Only a completed fence permits releasing what our lists name.
     fn wait(&mut self) -> Drained {
+        let beside = self.side.as_mut().map_or(Drained::Reached, beside::Side::wait);
+        if beside != Drained::Reached {
+            return beside;
+        }
         let outcome = wait_for_lists(
             self.sent,
             &mut self.deferred,
@@ -7883,6 +8066,7 @@ impl Presenting {
             over_for,
             warp: Mutex::new(None),
             capture: Mutex::new(None),
+            with_compute: AtomicBool::new(false),
         });
         let max_slots = if even_pace { 2 } else { 1 };
         while self.pictures_pool.len() >= max_slots {
@@ -8166,13 +8350,9 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
         u32::from(color_buffers_hdr(DXGI_FORMAT(e.pictures.made_for.2), crate::hdr::hdr_active())),
     );
     map.set_u32(c"DLSSG.DepthInverted", u32::from(inputs.depth_inverted));
-    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
     map.set_u32(c"DLSSG.Reset", e.reset.ngx_value(index));
-    map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
-    map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
-    map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    same_for_all_frames(&map);
     // The title's textures may be larger than the part a frame uses.
     for (base, size, used) in [
         ([c"DLSSG.MVecsSubrectBaseX", c"DLSSG.MVecsSubrectBaseY"], [c"DLSSG.MVecsSubrectWidth", c"DLSSG.MVecsSubrectHeight"], inputs.vectors_size),
@@ -8186,6 +8366,30 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// The least depth, linear (`1 / depth` for inverted depth), between two
+/// objects that lie side by side in the picture: the value NVIDIA's headers
+/// give where a program names none.
+const OBJECT_SEPARATION: f32 = 40.0;
+/// The motion vector that means none: a number no vector of the title's has.
+/// With 0.0 each pixel that does not move, the sky or all of a still picture,
+/// would have no motion to follow.
+const NO_VECTOR: f32 = crate::slfg::abi::INVALID_FLOAT;
+
+/// What NGX's frame generation is told that is the same for all frames. The
+/// last three are always given by NVIDIA's own helper for this call and by
+/// Streamline, and by our route through it ([`streamline_constants`]).
+pub(crate) fn same_for_all_frames(map: &Map) {
+    map.set_u32(c"DLSSG.CameraMotionIncluded", 1);
+    map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
+    map.set_u32(c"DLSSG.OrthoProjection", 0);
+    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
+    // (Set by Streamline where its automatic mode asked for the reset; none here.)
+    map.set_u32(c"DLSSG.AutomodeOverrideReset", 0);
+    map.set_f32(c"DLSSG.MvecInvalidValue", NO_VECTOR);
+    map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", OBJECT_SEPARATION);
 }
 
 /// Whether NGX's `DLSSG.ColorBuffersHDR` flag should be set for color
@@ -8614,6 +8818,7 @@ fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
     // what the pacer knew of the queue would go on holding the title's ticks back
     // ([`queue_ahead`], `crate::reflex::hold`).
     p.even_show.reset();
+    p.room.stop_waiting();
     if p.wait() != Drained::Reached {
         *held(&PRESENTING) = Some(p);
         RETAINED_OFF.store(true, Release);
@@ -8633,6 +8838,44 @@ const REFUSED_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 fn refused_cooldown_active(refused: Option<(Made, Instant)>, wanted: Made, now: Instant) -> bool {
     refused.is_some_and(|(made, at)| made == wanted && now.saturating_duration_since(at) < REFUSED_RETRY_AFTER)
+}
+
+enum PacerStart {
+    New,
+    Failed(Instant),
+    Running,
+}
+
+impl PacerStart {
+    fn ready(&mut self, now: Instant, spawn: impl FnOnce() -> std::io::Result<()>) -> bool {
+        match self {
+            Self::Running => return true,
+            Self::Failed(at) if now.saturating_duration_since(*at) < REFUSED_RETRY_AFTER => return false,
+            _ => {}
+        }
+        if let Err(error) = spawn() {
+            if matches!(self, Self::New) {
+                tracing::warn!(%error, "frame generation: could not start the pacer, showing real frames until retry");
+            }
+            *self = Self::Failed(now);
+            return false;
+        }
+        *self = Self::Running;
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn no_pictures_queue_until_the_pacer_starts() {
+    let mut pacer = PacerStart::New;
+    let now = Instant::now();
+    assert!(!pacer.ready(now, || Err(std::io::Error::other("no thread"))));
+    for frame in 1..=4 {
+        assert!(!pacer.ready(now + Duration::from_millis(16 * frame), || panic!("early retry")));
+    }
+    assert!(pacer.ready(now + REFUSED_RETRY_AFTER, || Ok(())));
+    assert!(pacer.ready(now + REFUSED_RETRY_AFTER, || panic!("second thread")));
 }
 
 /// Takes up `wanted` (`wanted > 0`), the generator and count asked for, at this
@@ -8672,6 +8915,13 @@ fn switch_on<const MODS: bool>(
             p.even_show.reset();
         }
         None => {
+            // Do not install a presenter or accept batches without a consumer.
+            static PACER: Mutex<PacerStart> = Mutex::new(PacerStart::New);
+            if !held(&PACER).ready(Instant::now(), || {
+                std::thread::Builder::new().name("xiaohu-frame-pacer".into()).spawn(pacer::<MODS>).map(drop)
+            }) {
+                return 0;
+            }
             // Of frames before it was on, and maybe of one long before.
             forget_inputs();
             disable_midframe();
@@ -8683,10 +8933,6 @@ fn switch_on<const MODS: bool>(
                 }
             };
             *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("xiaohu-frame-pacer".into()).spawn(pacer::<MODS>);
-            });
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -8911,6 +9157,9 @@ pub(crate) fn present<const MODS: bool>(
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
+    if let Some(side) = p.side.as_mut() {
+        side.reap();
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -8997,10 +9246,11 @@ pub(crate) fn present<const MODS: bool>(
     // the wait for the card and the context's end are outside both locks, or the pacer would stand
     // still for them.
     let existing = p.feature.as_ref();
+    let fits = existing.is_some_and(|f| f.made_for.serves(wanted));
     if should_release_fsr_feature_before_make(
         crate::ffx::safe_switch(),
         existing.is_some_and(|f| matches!(f.of, Of::Fsr(_))),
-        existing.is_some_and(|f| f.made_for.serves(wanted)),
+        fits,
     ) {
         let shown = step_aside::<MODS>(presenting, host, swap_chain, &STEPPED_ASIDE);
         let _ = before_fsr_switch();
@@ -9021,7 +9271,6 @@ pub(crate) fn present<const MODS: bool>(
     // (`crate::fgroom`). The guard below is the one until 3.6.
     let by_room = fg_vram_headroom_bytes(generator) > 0 && crate::fgroom::on();
     if by_room {
-        let fits = p.feature.as_ref().is_some_and(|f| f.made_for == wanted);
         let say = p.room.look(
             (generator, size),
             (planned, crate::host::swap_format_bytes_per_pixel(format)),
@@ -9056,7 +9305,7 @@ pub(crate) fn present<const MODS: bool>(
     // debounces steady-state pressure (3 consecutive samples < 64 MiB free).
     let headroom_bytes = if by_room { 0 } else { fg_vram_headroom_bytes(generator) };
     if headroom_bytes > 0 {
-        let needs_feature = p.feature.as_ref().is_none_or(|f| !f.made_for.serves(wanted));
+        let needs_feature = !fits;
         let over_key: Vec<_> =
             over.iter().map(|plane| over_kept(describe(&plane.0.texture).1, once)).collect();
         let needs_pictures = !p.has_free_pictures(picture, planned as usize, &over_key);
@@ -9073,20 +9322,17 @@ pub(crate) fn present<const MODS: bool>(
                 if !needs_alloc {
                     p.vram_paused = true;
                 }
-                let msg = format!(
-                    "frame generation VRAM headroom guard: free {} MiB < {} MiB headroom (usage {} / budget {} MiB); \
-                     stepping aside to prevent OOM",
-                    budget.saturating_sub(usage) >> 20,
-                    headroom_bytes >> 20,
-                    usage >> 20,
-                    budget >> 20,
-                );
-                if let Some(times) = crate::dlss::log_repeat("dlssfg: vram headroom guard") {
-                    if times == 1 {
-                        tracing::warn!("{msg}");
-                    } else {
-                        tracing::warn!("{msg} (said {times} times so far)");
-                    }
+                let free = budget.saturating_sub(usage);
+                p.room.wait_for_headroom(free, headroom_bytes);
+                static DENIED: AtomicU64 = AtomicU64::new(0);
+                let times = DENIED.fetch_add(1, Relaxed) + 1;
+                if times == 1 || times.is_multiple_of(1000) {
+                    tracing::warn!(
+                        times,
+                        "frame generation VRAM headroom guard: free {} MiB < {} MiB headroom (usage {} / budget {} MiB); \
+                         stepping aside to prevent OOM",
+                        free >> 20, headroom_bytes >> 20, usage >> 20, budget >> 20,
+                    );
                 }
                 return step_aside::<MODS>(presenting, host, swap_chain, &VRAM_GUARDED);
             } else if p.vram_paused {
@@ -9099,6 +9345,7 @@ pub(crate) fn present<const MODS: bool>(
                 );
             }
         }
+        p.room.stop_waiting();
     }
     let Some(pictures) = p.pictures_for(size, format, planned as usize, over, even_pace, once) else {
         // No card memory for them now, as a new resolution or a save that
@@ -9202,12 +9449,32 @@ pub(crate) fn present<const MODS: bool>(
     // MVFG's descriptor tables free beside those lists of ours not yet run
     // still name (`crate::mvfg::Ledger`), and those this list takes.
     // SAFETY: our fence.
-    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() });
+    let tables_in_use = p.mvfg_tables.in_use(unsafe { p.fence.GetCompletedValue() })
+        + p.side.as_mut().map_or(0, beside::Side::tables_in_use);
     let mut tables_taken = 0u32;
     let mut tables_full = false;
     // Whether a generator got the picture without the interface; None if none was given a frame.
     let mut got_bare = None;
+    // `XIAOHU_FG_BESIDE`: the evaluation goes to the compute queue below, and the
+    // generated picture behind this list of the title's next frame.
+    let case = beside::Case {
+        generator,
+        each,
+        planned,
+        feature: feature.is_some(),
+        // (MVFG's plain form is given the picture with it.)
+        hudless: hudless.is_some() && (generator != Generator::Mvfg || finer),
+        lists: even_pace && use_even_show && p.even_show.deep_queue,
+    };
+    let first_list = beside::takes(host, case, || {
+        even_show_can_inject(host).then(|| p.even_show.plan_targets(each)).flatten().map(|targets| targets[0])
+    })
+    .filter(|_| p.has_side(host));
+    // The pictures below can be an earlier evaluation's, and one of this frame runs on
+    // this queue otherwise. (It is over long since.)
+    beside::behind(host);
     let ran = p.run(host, CARD_KEPT, |list, zones| {
+        pictures.settle(list);
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -9264,6 +9531,10 @@ pub(crate) fn present<const MODS: bool>(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
+            if first_list.is_some() {
+                pictures.leave_to_compute(list);
+                return Some(crate::reflex::FrameWork::Start(reflex));
+            }
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
@@ -9393,6 +9664,99 @@ pub(crate) fn present<const MODS: bool>(
         }
         Some(crate::reflex::FrameWork::Start(reflex))
     });
+    if ran {
+        pictures.with_compute.store(first_list.is_some(), Relaxed);
+    }
+    if ran
+        && first_list.is_some()
+        && let Some(made) = feature.clone()
+        && let Of::Ngx(ngx) = &made.of
+    {
+        let (clip_to_earlier, earlier_to_clip) = if reset || !camera_reprojection_enabled() {
+            (IDENTITY_F32, IDENTITY_F32)
+        } else {
+            (
+                finite_or_identity(single(&view.clip_to_clip_of(&earlier))),
+                finite_or_identity(single(&earlier.clip_to_clip_of(&view))),
+            )
+        };
+        let evaluation = Evaluation {
+            feature: ngx,
+            pictures: &pictures,
+            inputs: &inputs,
+            view: &view,
+            clip_to_earlier,
+            earlier_to_clip,
+            reset: decision,
+            count: each,
+            hudless: None,
+        };
+        got_bare = Some(false);
+        let keep = Box::new((pictures.clone(), inputs.copies.clone(), made.clone()));
+        let sent = p.run_beside(host, keep, |list| {
+            let result = evaluate(list, &evaluation, 1);
+            if !succeeded(result) {
+                eval_invalid_param = result == NGX_INVALID_PARAMETER;
+                failure = Some(evaluation_failure(result));
+            }
+            succeeded(result)
+        });
+        if let Err(why) = sent {
+            failure.get_or_insert(why);
+        }
+    }
+    if ran
+        && first_list.is_some()
+        && let Some(made) = feature.clone()
+        && let Of::Mvfg(context) = &made.of
+    {
+        // (Never with a picture without the interface: [`beside::Case::hudless`].)
+        let outputs = &pictures.generated[..pictures.generated.len().min(each as usize)];
+        let pick = crate::mvfg::pick(tables_in_use, outputs.len(), false);
+        if pick == crate::mvfg::Pick::Full {
+            tables_full = true;
+        } else {
+            let frame = crate::mvfg::Frame {
+                depth: &inputs.copies.depth,
+                vectors: &inputs.copies.vectors,
+                picture: &pictures.kept,
+                outputs,
+                size,
+                format,
+                render: wanted.render,
+                depth_size: inputs.render,
+                vectors_scale: inputs.vectors_scale,
+                planes: inputs.planes,
+                depth_inverted: inputs.depth_inverted,
+                reset,
+                jitter: inputs.jitter,
+                fine: finer,
+                with_interface: None,
+            };
+            got_bare = Some(false);
+            let keep = Box::new((pictures.clone(), inputs.copies.clone(), made.clone()));
+            let sent = p.run_beside(host, keep, |list| match context.generate(list, &frame) {
+                Ok(old) => {
+                    replaced_history = old;
+                    true
+                }
+                Err(why) => {
+                    failure = Some(why);
+                    false
+                }
+            });
+            match sent {
+                Ok(()) => {
+                    if let Some(side) = p.side.as_mut() {
+                        side.hold_tables(pick.tables());
+                    }
+                }
+                Err(why) => {
+                    failure.get_or_insert(why);
+                }
+            }
+        }
+    }
     if ran {
         let sent = p.sent;
         p.mvfg_tables.hold(sent, tables_taken);
@@ -9672,8 +10036,28 @@ pub(crate) fn present<const MODS: bool>(
             } else {
                 base + kept_delay
             };
+            // `XIAOHU_FG_BESIDE`: the first one goes behind a list too, and the title's
+            // lists count from here on.
+            let mut first_at = base;
+            let mut counted = false;
+            if let Some(first) = first_list
+                && let Some(targets) = p.even_show.plan_targets(each)
+            {
+                let (prev_lists, epoch) = even_show_harvest_and_count_word(&EVEN_SHOW_WORD);
+                counted = true;
+                p.even_show.push_list_count(prev_lists);
+                if crate::present_trace::enabled() {
+                    // (No row carries them: the next that does would have those of
+                    // every frame since the last.)
+                    let _ = EVEN_SHOW_CALLS.take();
+                }
+                p.even_show.arm_first(epoch, batch_id, targets, first);
+                if even_show_arm_for_epoch_word(&EVEN_SHOW_WORD, epoch, first as usize) == EvenShowArm::Armed {
+                    first_at = base + beside::longest(p.even_show.gen_depth_us, interval);
+                }
+            }
             p.waiting.push_back(QueuedPicture {
-                at: base,
+                at: first_at,
                 shown: Shown::Generated(0),
                 pictures: pictures.clone(),
                 batch_id,
@@ -9681,6 +10065,7 @@ pub(crate) fn present<const MODS: bool>(
                 interval,
                 each,
                 fsr_kept: false,
+                counted,
             });
             for k in 1..each {
                 p.waiting.push_back(QueuedPicture {
@@ -9692,6 +10077,7 @@ pub(crate) fn present<const MODS: bool>(
                     interval,
                     each,
                     fsr_kept: false,
+                    counted: false,
                 });
             }
             p.waiting.push_back(QueuedPicture {
@@ -9703,6 +10089,7 @@ pub(crate) fn present<const MODS: bool>(
                 interval,
                 each,
                 fsr_kept: use_fsr_kept_timer,
+                counted: false,
             });
         } else {
             p.waiting.push_back(QueuedPicture {
@@ -9714,6 +10101,7 @@ pub(crate) fn present<const MODS: bool>(
                 interval,
                 each,
                 fsr_kept: false,
+                counted: false,
             });
         }
         drop(presenting);
@@ -9822,6 +10210,7 @@ pub(crate) fn present<const MODS: bool>(
                         interval,
                         each,
                         fsr_kept: false,
+                        counted: false,
                     });
                 }
                 p.waiting.push_back(QueuedPicture {
@@ -9833,6 +10222,7 @@ pub(crate) fn present<const MODS: bool>(
                     interval,
                     each,
                     fsr_kept: use_fsr_kept_timer,
+                    counted: false,
                 });
                 // (FSR's timer keeps the title's picture to its own clock: moved along with
                 // the generated one it would lose the phase the next frame counts from.)
@@ -10481,6 +10871,14 @@ fn pacer<const MODS: bool>() {
                             pace_made_enabled(),
                             even_pace,
                         );
+                        if p.even_show.first_list_came(MidframePacked::decode(EVEN_SHOW_WORD.load(Acquire))) {
+                            p.even_show.first_came = true;
+                            due_behind_older(
+                                p.waiting.iter_mut().map(|w| (w.batch_id, w.place(), &mut w.at)),
+                                p.even_show.armed_batch_id,
+                                Instant::now(),
+                            );
+                        }
                     }
                 }
                 if let Some(p) = presenting.as_mut()
@@ -10933,9 +11331,13 @@ fn pacer<const MODS: bool>() {
                             lists_ahead = MidframePacked::decode(EVEN_SHOW_WORD.load(Relaxed)).lists;
                         }
                         let listed = p.even_show.waits_for_own_list(item.batch_id, place);
+                        // Behind its list, or that has not come by its time ([`beside`]).
+                        if place == 0 && p.even_show.waits_for_first(item.batch_id) {
+                            beside::shown(p.even_show.first_came);
+                        }
                         p.even_show.push_pending(EvenShowPending {
                             fence_value: p.sent,
-                            sent_at: sent,
+                            sent_at: if item.counted { item.batch_base } else { sent },
                             batch_id: item.batch_id,
                             batch_base: item.batch_base,
                             interval: item.interval,
@@ -10945,7 +11347,10 @@ fn pacer<const MODS: bool>() {
                             lists: lists_ahead,
                             listed,
                         });
-                        if place == 0 {
+                        if p.even_show.armed_for_newer(item.batch_id) {
+                            // An older frame's picture that is late: the next frame's lists
+                            // are counted and waited for already.
+                        } else if place == 0 && !item.counted {
                             let (prev_lists, new_epoch) =
                                 even_show_harvest_and_count_word(&EVEN_SHOW_WORD);
                             lists_before = prev_lists as u32;
@@ -11369,6 +11774,7 @@ mod tests {
     #[test]
     fn env_framegen_multiplier_supports_2x_through_6x() {
         assert_eq!(parse_env_framegen_count(None, None), None);
+        assert_eq!(parse_env_framegen_count(None, Some("0")), None);
         assert_eq!(parse_env_framegen_count(Some("0"), Some("4")), None);
         assert_eq!(parse_env_framegen_count(Some("1"), None), Some(1));
         assert_eq!(parse_env_framegen_count(Some("1"), Some("2")), Some(1));
@@ -12339,6 +12745,7 @@ fn streamline_constants(
         clip_to_prev_clip: camera.clip_to_prev_clip,
         prev_clip_to_clip: camera.prev_clip_to_clip,
         jitter_offset: jitter,
+        // DLSS supplies pixel-space MV scale; Streamline needs normalized screen coordinates.
         mvec_scale: [0, 1].map(|i| scale(vectors_scale[i]) / vectors_size[i] as f32),
         camera_pinhole_offset: [0.0, 0.0],
         camera_pos: at,
@@ -12349,9 +12756,7 @@ fn streamline_constants(
         camera_far: camera.far,
         camera_fov: camera.fov,
         camera_aspect_ratio: camera.aspect,
-        // Streamline treats pixels whose MV equals `motion_vectors_invalid_value`
-        // as invalid; 0.0 wrongly invalidates every static pixel (sky, still camera).
-        motion_vectors_invalid_value: abi::INVALID_FLOAT,
+        motion_vectors_invalid_value: NO_VECTOR,
         depth_inverted: abi::boolean(depth_inverted),
         camera_motion_included: abi::TRUE,
         motion_vectors_3d: abi::FALSE,
@@ -12359,7 +12764,45 @@ fn streamline_constants(
         orthographic_projection: abi::FALSE,
         motion_vectors_dilated: abi::FALSE,
         motion_vectors_jittered: abi::boolean(vectors_jittered),
-        min_relative_linear_depth_object_separation: 40.0,
+        min_relative_linear_depth_object_separation: OBJECT_SEPARATION,
+    }
+}
+
+#[cfg(test)]
+mod streamline_motion_scale_tests {
+    use super::{IDENTITY, StreamlineProjection, streamline_constants};
+
+    fn constants(vectors_scale: [f32; 2], vectors_size: [u32; 2]) -> crate::slfg::abi::Constants {
+        let projection = StreamlineProjection {
+            to_clip: IDENTITY,
+            from_clip: IDENTITY,
+            near: 0.1,
+            far: 1000.0,
+            fov: 1.0,
+            aspect: 16.0 / 9.0,
+        };
+        streamline_constants(
+            None,
+            &projection,
+            [0.0, 0.0],
+            vectors_scale,
+            vectors_size,
+            true,
+            false,
+            false,
+        )
+    }
+
+    #[test]
+    fn pixel_space_vectors_are_normalized_by_the_motion_texture_extent() {
+        let constants = constants([1.0, 1.0], [1712, 960]);
+        assert_eq!(constants.mvec_scale, [1.0 / 1712.0, 1.0 / 960.0]);
+    }
+
+    #[test]
+    fn motion_vectors_can_span_the_full_pixel_extent_in_both_directions() {
+        let constants = constants([-1712.0, 960.0], [1712, 960]);
+        assert_eq!(constants.mvec_scale, [-1.0, 1.0]);
     }
 }
 
@@ -13288,6 +13731,7 @@ mod input_ring_tests {
 
     #[test]
     fn a_full_ring_writes_over_the_oldest_pair() {
+        assert_eq!(ring_pick(&[false; 2], 2, 1), RingPick::Full(1));
         assert_eq!(ring_pick(&[false; 6], 6, 0), RingPick::Full(0));
         assert_eq!(ring_pick(&[false; 6], 6, 4), RingPick::Full(4));
         assert_eq!(ring_pick(&[false; 6], 6, 7), RingPick::Full(1));
@@ -14074,7 +14518,7 @@ const MIN_FPS_CLAMP_DT_SECS: f64 = 0.5;
 pub(crate) fn min_fps_threshold() -> Option<f32> {
     static THRESHOLD: OnceLock<Option<f32>> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
-        let raw = env_var("XIAOHU_FG_MIN_FPS", "VICTORY_FG_MIN_FPS");
+        let raw = env_var("VICTORY_FG_MIN_FPS", "XIAOHU_FG_MIN_FPS");
         let parsed = parse_min_fps(raw.as_deref());
         match parsed {
             Some(min_fps) => {
@@ -16292,6 +16736,30 @@ mod even_show_tests {
         assert_eq!(pacer.splits[0][0].bps, 5_000);
     }
 
+    /// With the generated picture behind a list too ([`beside`]) the middle can lie behind
+    /// nine tenths of the lists: that is no sign of a card that waits for the title.
+    #[test]
+    fn a_later_first_picture_may_push_the_kept_one_to_the_last_lists() {
+        let run = |first: u32| {
+            let mut pacer = deep_pacer(20_000);
+            pacer.quick = true;
+            for batch in 0..120 {
+                let Some(target) = pacer.plan_inject_target() else { break };
+                let targets = [target as u32; EVEN_SHOW_PLACES];
+                if first == 0 { pacer.arm(1, batch, targets) } else { pacer.arm_first(1, batch, targets, first) }
+                // Sent and disarmed long before the card is done with it.
+                pacer.disarm();
+                pacer.place_lists[0] = target as u32;
+                // Even behind 190 of the 200 lists.
+                pacer.update_split(1, (target as u64 * 100).saturating_sub(9_000), 20_000);
+            }
+            (pacer.deep_queue, pacer.splits[0][0].bps)
+        };
+        let (deep, bps) = run(56);
+        assert!(deep && (9_300..=9_600).contains(&bps), "{bps}");
+        assert_eq!(run(0), (false, 5_000));
+    }
+
     /// At few lists or after a jump in the count, `list / med_lists` can lie past the clamp
     /// while the picture is off the other way: that is not held back by the edge.
     #[test]
@@ -16521,6 +16989,32 @@ mod even_show_tests {
         assert_eq!(runs(None, Generator::Dlss, 1, false), default);
         assert!(!runs(None, Generator::Mvfg, 1, false) && !runs(None, Generator::Fsr, 1, true));
         assert!(even_show_runs(Some(true), Generator::Dlss, 3, (false, false, true)), "4x with ..._MULTI as before");
+    }
+
+    #[test]
+    fn even_frames_for_mvfg_touch_its_2x_and_nothing_else() {
+        let default = xiaohu_core::menu_defaults::FG_EVEN_SHOW;
+        // As [`even_show_wanted`] puts them together.
+        let runs = |chosen: Option<bool>, generator: Generator, each: u32, on: bool| {
+            even_show_runs(chosen, generator, each, (even_mvfg_for(on, generator, each), false, false))
+        };
+        assert!(!EVEN_MVFG.unsaid, "off by default");
+        assert_eq!(runs(None, Generator::Mvfg, 1, true), default);
+        assert!(!runs(Some(false), Generator::Mvfg, 1, true), "turned off in the menu");
+        assert!(!runs(None, Generator::Mvfg, 1, false));
+        for generator in Generator::ALL {
+            for each in 1..=MOST_GENERATED {
+                for chosen in [None, Some(false), Some(true)] {
+                    if (generator, each, chosen) != (Generator::Mvfg, 1, None) {
+                        assert_eq!(
+                            runs(chosen, generator, each, true),
+                            runs(chosen, generator, each, false),
+                            "{generator:?} {each} {chosen:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

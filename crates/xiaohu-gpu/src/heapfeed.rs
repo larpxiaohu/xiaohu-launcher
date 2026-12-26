@@ -333,7 +333,7 @@ pub fn transient_pool(range: (usize, usize)) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("XIAOHU_HEAP_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| xiaohu_core::switch::asked("XIAOHU_HEAP_CHECK").unwrap_or(false))
 }
 
 #[derive(Default)]
@@ -3492,6 +3492,16 @@ pub(crate) fn test_dropped_counts() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn quoted_heap_check_enables_the_model_and_disables_lanes() {
+        const NAME: &str = "quoted_heap_check_enables_the_model_and_disables_lanes";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[("XIAOHU_HEAP_CHECK", " \"1\" ")], || {
+            assert!(check_on());
+            assert!(!lanes::enabled());
+        });
+    }
 
     #[test]
     fn snapshot_completion_publishes_to_every_waiter() {

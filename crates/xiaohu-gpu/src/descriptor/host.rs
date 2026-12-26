@@ -908,6 +908,8 @@ pub(crate) struct HostHeap {
     /// `stage::REGION` never outlive its mapping). Every slot of the heap lies
     /// below that count.
     shifts: Option<(u64, std::sync::Arc<Shifts>)>,
+    /// View heaps, with shift words: the two tables above in one ([`Joined`]).
+    joined: Option<(u64, std::sync::Arc<Joined>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::full_buffer_candidates`] for shaders
@@ -1769,10 +1771,28 @@ impl HostHeap {
                 })
                 .flatten()
         };
-        let strides = table("element strides by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Strides::new(buffer, data as *mut u32, count))));
-        let shifts = table("raw view shifts by view heap slot")
-            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
+        let joined_asked = !sampler && xiaohu_shader::emit::shift_words_asked();
+        let joined = joined_asked
+            .then(|| table("element strides and raw view shifts by view heap slot"))
+            .flatten()
+            .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Joined::new(buffer, data as *mut u32))));
+        let strides = table("element strides by view heap slot").map(|(buffer, gpu, data)| {
+            let mut strides = Strides::new(buffer, data as *mut u32, count);
+            strides.joined = joined.as_ref().map(|j| j.1.clone());
+            (gpu, std::sync::Arc::new(strides))
+        });
+        let shifts = table("raw view shifts by view heap slot").map(|(buffer, gpu, data)| {
+            let mut shifts = Shifts::new(buffer, data as *mut u32);
+            shifts.joined = joined.as_ref().map(|j| j.1.clone());
+            (gpu, std::sync::Arc::new(shifts))
+        });
+        if joined_asked && !joined_whole([joined.is_some(), strides.is_some(), shifts.is_some()]) {
+            tracing::warn!(
+                count,
+                "host view heap: not made, no memory for its tables of strides and shifts (XIAOHU_SHIFT_WORDS)"
+            );
+            return None;
+        }
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
@@ -1834,6 +1854,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             shifts,
+            joined,
             buffers: Mutex::default(),
             full_reader: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
@@ -2594,6 +2615,12 @@ impl HostHeap {
     /// The table of raw view shifts by host slot (see the field).
     pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
         self.shifts.as_ref().map(|s| &s.1.buffer)
+    }
+
+    /// The GPU address of the table of strides and shifts in one ([`Joined`]) and its
+    /// buffer, for a list to hold.
+    pub(crate) fn joined_table(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.joined.as_ref().map(|j| (j.0, &j.1.buffer))
     }
 
     /// Host slot `index` now holds a view that begins `shift` bytes before
@@ -5890,6 +5917,8 @@ pub(crate) struct Strides<B = ID3D12Resource> {
     /// table was kept for other slots), of the whole table with [`table_atomics`], else
     /// empty (every store goes to the mapping).
     held: Box<[std::sync::atomic::AtomicU32]>,
+    /// The table of both ([`Joined`]), which takes every stride given here.
+    joined: Option<std::sync::Arc<Joined<B>>>,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Strides` lives; a slot's
 // dword is updated atomically in `held` and written volatile to the upload
@@ -5912,7 +5941,7 @@ impl<B> Strides<B> {
     }
 
     fn with_held(buffer: B, card: *mut u32, len: usize) -> Self {
-        Self { buffer, card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect() }
+        Self { buffer, card, held: (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(), joined: None }
     }
 
     /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
@@ -5928,6 +5957,69 @@ impl<B> Strides<B> {
         // SAFETY: inside the mapping; shaders read it while we write (a
         // dword, either value is one the slot had).
         unsafe { self.card.add(index as usize).write_volatile(val) };
+        if let Some(joined) = &self.joined {
+            joined.write(index, !xiaohu_shader::emit::JOINED_SHIFT, val);
+        }
+    }
+}
+
+/// With shift words, whether a view heap can be used with these of its tables made (the
+/// joined one, the strides, the shifts). The joined table is written through the two
+/// others: with any of the three missing it would say stride 0 or shift 0 of every view,
+/// and the programs that read it would read other bytes. The heap is not made then, and
+/// is asked for again.
+fn joined_whole(made: [bool; 3]) -> bool {
+    made == [true; 3]
+}
+
+/// With shift words (`xiaohu_shader::emit::shift_words_asked`): a view heap's table of
+/// strides and its table of shifts in one, for the stages whose programs take a list
+/// word's shift from the word (`xiaohu_shader::emit::JOINED_SHIFT`). It is bound in the
+/// place of the table of shifts, and is written wherever either table is, so it says of
+/// a slot what the two say, at the same time. The two stay as they are for the programs
+/// that read them (replacements, the visibility programs).
+pub(crate) struct Joined<B = ID3D12Resource> {
+    /// Owns the mapped memory at `card`.
+    buffer: B,
+    card: *mut u32,
+    /// What each dword holds; changed under its lock of `locks`.
+    held: Box<[std::sync::atomic::AtomicU32]>,
+    /// By slot: one store to a dword at a time, and gone out to the card before the
+    /// next one of it (the unlock is a locked instruction, which empties the
+    /// processor's write-combining buffer).
+    locks: [Mutex<()>; 64],
+}
+// SAFETY: `buffer` owns the mapping for as long as `Joined` lives; a dword of it is
+// written under its lock only ([`Joined::write`]).
+unsafe impl Send for Joined<ID3D12Resource> {}
+// SAFETY: as above.
+unsafe impl Sync for Joined<ID3D12Resource> {}
+
+impl<B> Joined<B> {
+    /// Over the table mapped at `card` in `buffer`: `SLOT_STRIDES_COUNT` dwords of zero.
+    fn new(buffer: B, card: *mut u32) -> Self {
+        let held = (0..xiaohu_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU32::new(0)).collect();
+        Self { buffer, card, held, locks: std::array::from_fn(|_| Mutex::new(())) }
+    }
+
+    /// The bits `bits` of slot `index`'s dword are those of `val`. The stride and the
+    /// shift of a slot may come from two threads; each kind has one writer of a slot at a
+    /// time (as in the two tables), so a dword that has the bits already was stored with
+    /// them by an earlier call of this writer.
+    fn write(&self, index: u32, bits: u32, val: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(held) = self.held.get(index as usize) else {
+            return;
+        };
+        if held.load(Relaxed) & bits == val & bits {
+            return;
+        }
+        let _one = self.locks[index as usize % self.locks.len()].lock().unwrap_or_else(|e| e.into_inner());
+        let now = held.load(Relaxed) & !bits | val & bits;
+        held.store(now, Relaxed);
+        // SAFETY: inside the mapping, under the dword's lock; shaders read it while we
+        // write, as the two tables' dwords.
+        unsafe { self.card.add(index as usize).write_volatile(now) };
     }
 }
 
@@ -5962,6 +6054,8 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     held: Box<[std::sync::atomic::AtomicU8]>,
     /// Bumped whenever any slot's shift value changes in place (`write_shift`).
     epoch: std::sync::atomic::AtomicU64,
+    /// The table of both ([`Joined`]), which takes every shift given here.
+    joined: Option<std::sync::Arc<Joined<B>>>,
 }
 // SAFETY: `buffer` owns the mapping for as long as `Shifts` lives; a slot's
 // dword has one writer at a time ([`write_shift`]).
@@ -5979,7 +6073,7 @@ impl<B> Shifts<B> {
     /// `SLOT_STRIDES_COUNT` dwords of zero.
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..xiaohu_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held, epoch: std::sync::atomic::AtomicU64::new(0) }
+        Self { buffer, card, held, epoch: std::sync::atomic::AtomicU64::new(0), joined: None }
     }
 }
 
@@ -6004,6 +6098,9 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    if let Some(joined) = &shifts.joined {
+        joined.write(index, xiaohu_shader::emit::JOINED_SHIFT, xiaohu_shader::emit::joined_shift(shift));
+    }
     shifts.epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
@@ -7638,6 +7735,21 @@ fn twin_uav(
         (other, _) => other,
     };
     Some(desc)
+}
+
+/// The planes of a depth texture (`crate::twin_late::STENCIL`, `DEPTH`) whose
+/// twin the title's unordered access view `desc` shows: by the rule its host
+/// view is made with.
+pub(crate) fn twin_planes(twin: &crate::resource::Twin, desc: Option<&[u32; 10]>) -> u8 {
+    if twin.plane.is_none() {
+        return crate::twin_late::BOTH;
+    }
+    let desc = desc.map(uav_desc);
+    if twin_uav(&twin.colour.texture, desc.as_ref()).is_some() {
+        crate::twin_late::STENCIL
+    } else {
+        crate::twin_late::DEPTH
+    }
 }
 
 /// The bytes of the host's constant buffer view for a title's of `size`:
@@ -13293,6 +13405,68 @@ mod free_run_tests {
         assert!(slots.contains(&20), "concurrently re-inserted slot must not be removed");
         assert!(slots.contains(&30));
         assert!(!slots.contains(&70));
+    }
+
+    /// The joined table says of a slot what the table of strides and the table of shifts
+    /// say, whichever is written, in any order, and the two hold what they held without it.
+    #[test]
+    fn the_joined_table_follows_both_tables() {
+        use std::sync::Arc;
+        use xiaohu_shader::emit::{JOINED_SHIFT, SHIFT_STRUCTURE, SLOT_STRIDES_COUNT, VIEW_INTEGER, VIEW_SIGNED};
+
+        let table = || vec![0u32; SLOT_STRIDES_COUNT as usize];
+        let (mut s, mut h, mut j) = (table(), table(), table());
+        let joined = Arc::new(super::Joined::new((), j.as_mut_ptr()));
+        let mut strides = super::Strides::with_held((), s.as_mut_ptr(), 16);
+        strides.joined = Some(joined.clone());
+        let mut shifts = super::Shifts::new((), h.as_mut_ptr());
+        shifts.joined = Some(joined.clone());
+        // SAFETY: the tables outlive the asks; one thread.
+        let at = |t: &Vec<u32>, i: usize| unsafe { t.as_ptr().add(i).read_volatile() };
+        let marks = VIEW_INTEGER | VIEW_SIGNED;
+        // (slot 20 lies past what `Strides` holds a copy of)
+        for slot in [5u32, 20, SLOT_STRIDES_COUNT - 1] {
+            let i = slot as usize;
+            strides.write(slot, marks | 8);
+            super::write_shift(Some(&shifts), slot, 12);
+            assert_eq!((at(&s, i), at(&h, i), at(&j, i)), (marks | 8, 12, marks | 8 | 12 << 24));
+            strides.write(slot, 16_383);
+            assert_eq!((at(&s, i), at(&h, i), at(&j, i)), (16_383, 12, 16_383 | 12 << 24));
+            super::write_shift(Some(&shifts), slot, 4);
+            assert_eq!((at(&s, i), at(&h, i), at(&j, i)), (16_383, 4, 16_383 | 4 << 24));
+            // A slot that shows a ray-tracing structure: no raw view, no shift.
+            super::write_shift(Some(&shifts), slot, SHIFT_STRUCTURE);
+            assert_eq!((at(&h, i), at(&j, i)), (SHIFT_STRUCTURE, 16_383));
+            // Its stride goes alone (a slot found stale), then its shift.
+            super::write_shift(Some(&shifts), slot, 8);
+            strides.write(slot, 0);
+            assert_eq!(at(&j, i), 8 << 24);
+            super::write_shift(Some(&shifts), slot, 0);
+            assert_eq!(at(&j, i), 0);
+        }
+        for made in 0..8u32 {
+            assert_eq!(super::joined_whole([0, 1, 2].map(|k| made >> k & 1 != 0)), made == 7);
+        }
+        // Past the table: nothing.
+        strides.write(SLOT_STRIDES_COUNT, 4);
+        super::write_shift(Some(&shifts), SLOT_STRIDES_COUNT, 4);
+        // Two writers of one slot, one of each kind: the mapping ends with both last words.
+        struct Both(Arc<super::Joined<()>>);
+        // SAFETY: as `Joined<ID3D12Resource>`: a dword is stored under its lock only, and
+        // `j` outlives the threads.
+        unsafe impl Sync for Both {}
+        impl Both {
+            fn write(&self, bits: u32, val: u32) {
+                self.0.write(7, bits, val);
+            }
+        }
+        let both = Both(joined.clone());
+        std::thread::scope(|scope| {
+            let both = &both;
+            scope.spawn(move || (0..20_000u32).for_each(|n| both.write(JOINED_SHIFT, (n & 3) << 26)));
+            scope.spawn(move || (0..20_000u32).for_each(|n| both.write(!JOINED_SHIFT, n & 0xFFF)));
+        });
+        assert_eq!(at(&j, 7), (19_999 & 0xFFF) | (19_999 & 3) << 26);
     }
 
     #[test]

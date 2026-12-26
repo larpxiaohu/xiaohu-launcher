@@ -109,7 +109,9 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition, uav_barrier_for};
 use crate::sparse::{Class, Span, Sparse};
 
+mod beside;
 mod kept_tops;
+pub(crate) use beside::line as beside_line;
 pub(crate) use kept_tops::status_line as kept_tops_line;
 
 /// The pool's size, `XIAOHU_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -171,6 +173,8 @@ struct SanitizeCounts {
 struct Ready {
     device: ID3D12Device5,
     decoded: Mutex<Vec<Arc<DecodePage<ID3D12Resource>>>>,
+    /// Scratch of the builds beside the title's draws ([`beside`]), as `decoded`.
+    beside_scratch: Mutex<Vec<Arc<DecodePage<ID3D12Resource>>>>,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it),
@@ -816,6 +820,7 @@ fn make_ready() -> Option<Ready> {
     Some(Ready {
         device,
         decoded: Mutex::new(Vec::new()),
+        beside_scratch: Mutex::new(Vec::new()),
         decode,
         positions,
         empty,
@@ -1931,7 +1936,7 @@ fn live() -> Arc<Live> {
         table,
         offsets,
         ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
+        holds: Arc::new(Holds { buffers, leases, spans, _bottoms: None }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
     let old = kept.replace((at, live.clone()));
@@ -2029,7 +2034,10 @@ pub(crate) fn stale_tick(frame: u64) {
 /// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
 /// or a list that built or used it is not reset (a top-level build may read its bottom levels).
 /// (A range of the arena is the title's to hand out again, by its own order.)
+#[derive(Default)]
 struct Holds {
+    // A rehydrated top level adds its own lease to the shared set.
+    _bottoms: Option<Arc<Holds>>,
     #[allow(dead_code)]
     buffers: Vec<ID3D12Resource>,
     #[allow(dead_code)]
@@ -2041,6 +2049,13 @@ struct Holds {
 unsafe impl Send for Holds {}
 // SAFETY: as above.
 unsafe impl Sync for Holds {}
+
+/// Slots and unsent readers keep this set even after the structure leaves MAP.
+/// A top level in a slab needs its own range as well as the bottom levels.
+fn top_holds(bottoms: Option<Arc<Holds>>, lease: Option<&Arc<Lease>>) -> Option<Arc<Holds>> {
+    let Some(lease) = lease else { return bottoms };
+    Some(Arc::new(Holds { _bottoms: bottoms, leases: vec![lease.clone()], ..Default::default() }))
+}
 
 /// What a top level holds, held by a list as one thing.
 struct Held(#[allow(dead_code)] Arc<Holds>);
@@ -2431,7 +2446,10 @@ fn take_slab_range<R: Clone>(
         }
         Some(one)
     };
-    let made = make(whole, ask.compacted)?;
+    let Some(made) = make(whole, ask.compacted) else {
+        // A shared slab may have gained room while the driver was trying.
+        return if own { None } else { room() };
+    };
     slabs.lock().unwrap_or_else(|e| e.into_inner()).add(ask, made)
 }
 
@@ -5727,6 +5745,8 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
     let mut rebuild_budget = 0u64;
     let mut batch_scratch = 0u64;
     let mut copies_from = 0;
+    // The builds beside the title's draws, behind the passes of their part.
+    let mut aside = beside::begin(ready, &jobs, rehydrate);
     let mut rest = jobs.as_mut_slice();
     while !rest.is_empty() {
         let (n, units) = build_part(rest, most);
@@ -5740,7 +5760,12 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
             let mut passes = false;
             let mut handoff = RunBarrierHandoff::default();
             let mut runs: Vec<&mut [Job]> = build_runs(part).collect();
+            let mut jobs_at = 0;
             for idx in 0..runs.len() {
+                if let Some(aside) = &mut aside {
+                    aside.jobs_at = jobs_at;
+                }
+                jobs_at += runs[idx].len();
                 let next_is_top = runs
                     .get(idx + 1)
                     .and_then(|next| next.first())
@@ -5758,6 +5783,7 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
                     &mut batch_scratch,
                     next_is_top,
                     &mut handoff,
+                    aside.as_mut(),
                 );
             }
             handoff.flush_if_pending(l);
@@ -5768,6 +5794,9 @@ fn record(list: usize, mut jobs: Vec<Job>, rehydrate: bool) {
             clear_refusals(part);
             clear_refusals(later);
             return;
+        }
+        if let Some(aside) = &mut aside {
+            beside::record(list, aside, part, &copies, copies_from);
         }
         copies_from = copies_to;
         rest = later;
@@ -6039,6 +6068,7 @@ fn record_jobs(
     batch_scratch: &mut u64,
     next_is_top: bool,
     handoff: &mut RunBarrierHandoff,
+    aside: Option<&mut beside::Beside>,
 ) -> bool {
     let _zone = xiaohu_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
@@ -6186,7 +6216,8 @@ fn record_jobs(
     if has_top {
         kept_tops::step(l, "layer: ray-tracing builds: instance lists");
     }
-    flush_before_tlas_instances(l, has_top);
+    let batch_limit = effective_rt_batch_limit(rt_serial_builds_enabled(), rt_max_batch());
+    flush_before_builds(l, has_top, batch_limit);
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -6248,7 +6279,10 @@ fn record_jobs(
             if let Some(san) = &ready.sanitize_counts {
                 l.list.SetComputeRootUnorderedAccessView(7, san.gpu);
             }
-            record_instance_pre_barrier(
+            record_instance_pre_barrier_with_mode(
+                // (With the builds elsewhere no wait of a build's is owed here: the passes wait
+                // for each other only where they write the same array.)
+                if aside.is_some() { RtBarrierMode::Fast } else { RtBarrierMode::for_list(l) },
                 l,
                 &mut pass_wait,
                 tables.iter().map(|(_, t)| t.array),
@@ -6546,7 +6580,11 @@ fn record_jobs(
             if let Some(lease) = &lease {
                 l.hold(Box::new(lease.clone()));
             }
-            let holds = instances.map(|t| t.holds.clone());
+            let holds = if job.top {
+                top_holds(instances.map(|t| t.holds.clone()), lease.as_ref())
+            } else {
+                None
+            };
             if let Some(h) = &holds {
                 keep_holds(l, h);
             }
@@ -6656,6 +6694,10 @@ fn record_jobs(
         let mut committed = false;
         let (scratch, failed) = pending.allocate(
             || {
+                // (Beside the draws every build has a place in the call's own buffer already.)
+                if let Some(aside) = &aside {
+                    return Some(aside.scratch().clone());
+                }
                 (scratch_len != 0)
                     .then(|| buffer_tagged(scratch_len, BufferUse::Scratch))
                     .flatten()
@@ -6702,7 +6744,10 @@ fn record_jobs(
             _ => C_BUILDS,
         };
         C[counter].fetch_add(1, Ordering::Relaxed);
-        if job.top {
+        if !job.top {
+            crate::tick_trace::add(crate::tick_trace::Sum::Builds, 1);
+        } else {
+            crate::tick_trace::add(crate::tick_trace::Sum::Structures, u64::from(job.count));
             crate::rt_flags::note_tlas_fast_build_recorded(job.count);
         }
         #[cfg(feature = "diagnostics")]
@@ -6761,6 +6806,25 @@ fn record_jobs(
             Ok(title) => title,
             Err(offset) => base + offset,
         };
+    }
+    if let Some(aside) = aside
+        && aside.takes(&mut descs, scratch_at.iter().map(|&(_, need, size)| (need, size)).collect(), &post)
+    {
+        // The copies of the positions stay here, with the waits the builds had round them.
+        if !writes.is_empty() {
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            write_copies(&ready.copies, l, jobs, &writes);
+            // SAFETY: as above.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            passes = true;
+        }
+        l.note_rt_inputs();
+        for (k, resource, gpu, span, holds) in &tops {
+            shown_built(l, jobs[*k].dest, resource, *gpu, span, holds);
+            kept_tops::recorded(l, &mut jobs[*k]);
+        }
+        return passes;
     }
     // build_runs splits at level changes. Updates read their destination
     // in place, and the positions dispatch writes a separate pool range.
@@ -6828,7 +6892,6 @@ fn record_jobs(
     );
     let defer_blas_post = rt_mode == RtBarrierMode::Fast && tops.is_empty() && next_is_top && post.is_none();
     let has_compute_writes = !writes.is_empty() || std::mem::take(&mut handoff.pending_compute_writes);
-    let batch_limit = effective_rt_batch_limit(rt_serial_builds_enabled(), rt_max_batch());
     let mut extra_barriers = 0u32;
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
@@ -7435,8 +7498,9 @@ fn arrays_end(at: u64, len: u64) {
 /// (counted): only an empty top level can still build.
 /// Flush any pending RT batch once before a TLAS pass (including an empty TLAS
 /// whose `instance_array` is prepared even when `job.instances` is `None`).
-fn flush_before_tlas_instances(l: &crate::host::HostList, has_top: bool) {
-    if has_top {
+/// A capped run starts its count at zero, so it cannot share an earlier run's barrier.
+fn flush_before_builds(l: &crate::host::HostList, has_top: bool, limit: Option<usize>) {
+    if has_top || (limit.is_some() && l.pending_barriers.is_enabled()) {
         crate::barriers::flush(l);
     }
 }
@@ -8015,6 +8079,7 @@ fn record_instance_pre_barrier_with_mode(
     }
 }
 
+#[cfg(test)]
 fn record_instance_pre_barrier(
     l: &HostList,
     pass_wait: &mut PassWait,
@@ -8289,7 +8354,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             ..Default::default()
         })
     };
-    match pso {
+    match crate::host::own_pipeline(pso, &format!("ray tracing, {what}")) {
         Ok(pso) => Some(Pass { root, pso }),
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
@@ -10746,6 +10811,26 @@ mod heap_slot_tests {
         }
     }
 
+    #[test]
+    fn a_slab_top_and_its_bottoms_outlive_the_slot_on_an_unsent_reader() {
+        let resource = crate::resource::copyback_tests::resource_interface();
+        let ask = SlabAsk { size: 256, regular: 512, compacted: false, segregate: false, title: false };
+        let (slab, at, len, own, buffer, gpu) = slabs().add(ask, (resource.clone(), 4096)).unwrap();
+        let lease = Arc::new(Lease {
+            slab, at, len, own, gpu, resource: Some(buffer), title: false, compacted: false,
+        });
+        let bottoms = Arc::new(Holds::default());
+        let (range, world) = (Arc::downgrade(&lease), Arc::downgrade(&bottoms));
+        let shown = Shown { resource, gpu, span: None, holds: top_holds(Some(bottoms), Some(&lease)) };
+        drop(lease);
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        keep_holds(&list, shown.holds.as_ref().unwrap());
+        drop(shown);
+        assert!(range.upgrade().is_some() && world.upgrade().is_some());
+        drop(list);
+        assert!(range.upgrade().is_none() && world.upgrade().is_none());
+    }
+
     /// The build of a top level has run: the slots may show it.
     fn build_ran(dest: u64, gpu: u64, holds: &Arc<Holds>) {
         let resource = crate::resource::copyback_tests::resource_interface();
@@ -10761,7 +10846,7 @@ mod heap_slot_tests {
     #[test]
     fn a_top_level_given_back_before_its_build_ran_is_not_kept() {
         const DEST: u64 = 0x0000_7E57_0000_1000;
-        let world = Arc::new(Holds { buffers: Vec::new(), leases: Vec::new(), spans: Vec::new() });
+        let world = Arc::new(Holds::default());
         for _ in 0..3 {
             // One that lives: noted, and let go of at its end.
             drop(put(map().get_or_insert_with(BTreeMap::new), DEST, top(DEST, &world)));
@@ -12228,16 +12313,31 @@ mod give_sizes_barrier_tests {
 
 #[cfg(test)]
 mod tlas_flush_tests {
-    use super::flush_before_tlas_instances;
+    use super::flush_before_builds;
     use crate::barriers::begin_rt;
     use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+
+    #[test]
+    fn capped_bottom_level_runs_do_not_share_a_deferred_barrier() {
+        for (limit, count) in [(Some(4), 3u64), (Some(1), 1), (None, 3)] {
+            let (mut list, log) = mock_host_list();
+            list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+            for start in [0, 10] {
+                flush_before_builds(&list, false, limit);
+                begin_rt(&list, false, (start..start + count).map(|i| (i, i + 1)));
+            }
+            assert_eq!(log.ops.lock().unwrap().len(), if limit.is_some() { 3 } else { 1 });
+            list.close();
+            log.assert_no_failures();
+        }
+    }
 
     #[test]
     fn tlas_pass_flushes_pending_rt_before_first_job_and_blas_defers_it() {
         let (off_list, off_log) = mock_host_list();
         assert!(!off_list.pending_barriers.is_enabled());
         begin_rt(&off_list, false, [(10, 20)].into_iter());
-        flush_before_tlas_instances(&off_list, true);
+        flush_before_builds(&off_list, true, None);
         assert!(off_log.ops.lock().unwrap().is_empty());
         off_list.close();
         off_log.assert_no_failures();
@@ -12247,7 +12347,7 @@ mod tlas_flush_tests {
         top_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
         begin_rt(&top_list, false, [(10, 20)].into_iter());
         assert_eq!(top_log.ops.lock().unwrap().len(), 1);
-        flush_before_tlas_instances(&top_list, true);
+        flush_before_builds(&top_list, true, None);
         assert_eq!(top_log.ops.lock().unwrap().len(), 2);
         top_list.close();
         top_log.assert_no_failures();
@@ -12258,7 +12358,7 @@ mod tlas_flush_tests {
         blas_list.pending_barriers = crate::barriers::Pending::with_deferred(true);
         begin_rt(&blas_list, false, [(10, 20)].into_iter());
         assert_eq!(blas_log.ops.lock().unwrap().len(), 1);
-        flush_before_tlas_instances(&blas_list, false);
+        flush_before_builds(&blas_list, false, None);
         assert_eq!(blas_log.ops.lock().unwrap().len(), 1);
         blas_list.close();
         blas_log.assert_no_failures();
@@ -13769,6 +13869,24 @@ mod prebuilt_compaction_tests {
         let none = ask(3 << 20, false, false, false, SLAB);
         assert!(take_slab_range(&pool, &making, none, |_, _| None).is_none());
         assert_eq!(pool.lock().unwrap().snapshot(), now);
+    }
+
+    #[test]
+    fn a_failed_shared_make_can_take_a_range_returned_during_the_call() {
+        let pool = Mutex::new(SlabPool::<u64>::new());
+        let making = Mutex::new(());
+        let part = ask(SLAB / 2, false, false, false, SLAB);
+        let first = take_slab_range(&pool, &making, part, |_, _| Some((1, 4096))).unwrap();
+        let sibling = take_slab_range(&pool, &making, part, |_, _| unreachable!()).unwrap();
+        let again = take_slab_range(&pool, &making, part, |_, _| {
+            assert!(pool.lock().unwrap().give(first.0, first.1, first.2, false).is_none());
+            None
+        });
+        assert_eq!(again, Some(first));
+        assert_ne!(sibling.1, first.1);
+        assert!(take_slab_range(&pool, &making, part, |_, _| None).is_none());
+        assert_eq!(pool.lock().unwrap().snapshot().leases, 2);
+        assert!(take_slab_range(&pool, &making, part, |_, _| Some((2, 1 << 32))).is_some());
     }
 
     #[test]

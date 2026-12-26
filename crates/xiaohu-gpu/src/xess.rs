@@ -556,6 +556,8 @@ pub(crate) fn tries_again() -> bool {
 /// place comes at once. The title is never made to reset its frame for it, as
 /// that takes most of a second.
 struct RunRefusal {
+    /// Keep checking and clearing an old refusal together with publishing a new one.
+    change: Mutex<()>,
     now: AtomicBool,
     lasting: AtomicBool,
     /// Failures since it last worked, and when the last one is old enough.
@@ -570,6 +572,7 @@ const REFUSED_MOST: u32 = 5;
 impl RunRefusal {
     const fn new() -> RunRefusal {
         RunRefusal {
+            change: Mutex::new(()),
             now: AtomicBool::new(false),
             lasting: AtomicBool::new(false),
             times: AtomicU32::new(0),
@@ -583,6 +586,7 @@ impl RunRefusal {
     }
 
     fn refuse(&self, lasting: bool, now_us: u64) {
+        let _change = self.change.lock().unwrap_or_else(|e| e.into_inner());
         let times = self.times.fetch_add(1, Relaxed).saturating_add(1);
         if lasting || times >= REFUSED_MOST {
             self.lasting.store(true, Relaxed);
@@ -592,6 +596,7 @@ impl RunRefusal {
     }
 
     fn try_again(&self, now_us: u64) {
+        let _change = self.change.lock().unwrap_or_else(|e| e.into_inner());
         if self.stands() && !self.lasting.load(Relaxed) && now_us >= self.over_us.load(Relaxed) {
             self.now.store(false, Relaxed);
         }
@@ -996,6 +1001,10 @@ pub(crate) struct Context {
 /// So many dispatches failed in a row, about a second of them, and another
 /// upscaler takes over: none of them wrote the picture, which stands still.
 const FAILED_MOST: u32 = 60;
+
+fn hand_over_after_failure(failed: &AtomicU32, again: impl FnOnce() -> bool) -> bool {
+    failed.fetch_add(1, Relaxed).saturating_add(1) == FAILED_MOST && again()
+}
 
 /// Why no context was made, and whether that is for good ([`for_good`]).
 #[derive(Debug)]
@@ -1551,7 +1560,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         } else {
             restore(true);
             once_failed(res);
-            if ctx.failed.fetch_add(1, Relaxed).saturating_add(1) == FAILED_MOST && tries_again() {
+            if hand_over_after_failure(&ctx.failed, tries_again) {
                 REFUSED_RUN.refuse(for_good(res), crate::host::now_us());
                 tracing::warn!(
                     result = %result_text(res),
@@ -1618,6 +1627,38 @@ mod tests {
         run.refuse(true, 0);
         run.works();
         run.try_again(u64::MAX);
+        assert!(run.stands());
+    }
+
+    #[test]
+    fn execute_handover_is_opt_out_and_counts_consecutive_failures() {
+        for again in [false, true] {
+            let failed = AtomicU32::new(0);
+            for _ in 1..FAILED_MOST {
+                assert!(!hand_over_after_failure(&failed, || again));
+            }
+            failed.store(0, Relaxed); // a successful dispatch
+            for n in 1..=FAILED_MOST + 1 {
+                assert_eq!(hand_over_after_failure(&failed, || again), again && n == FAILED_MOST);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_retries_cannot_clear_a_new_permanent_refusal() {
+        let run = RunRefusal::new();
+        run.refuse(false, 0);
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    run.try_again(REFUSED_AGAIN_US);
+                });
+            }
+            start.wait();
+            run.refuse(true, REFUSED_AGAIN_US);
+        });
         assert!(run.stands());
     }
 

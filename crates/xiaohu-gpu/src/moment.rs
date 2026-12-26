@@ -429,6 +429,12 @@ pub fn now() -> Option<Moment> {
     fresh(MADE.load(Relaxed)).then(|| Moment::unpack(SNAPSHOT.load(Relaxed)))
 }
 
+/// Where the title's camera looked when it was last given, and its field of view.
+pub(crate) fn view() -> Option<([f32; 3], f32)> {
+    let view = unpack_view(VIEW.load(Relaxed)).filter(|_| fresh(VIEW_MADE.load(Relaxed)))?;
+    Some((view.forward, view.fov))
+}
+
 /// Whether there has been a moment at all: then none [`now`] means that the title makes no
 /// frames in the world (a menu, a load), not that nobody can say.
 pub(crate) fn known() -> bool {

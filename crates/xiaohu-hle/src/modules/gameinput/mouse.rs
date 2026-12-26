@@ -682,7 +682,7 @@ static DRIVING_RMB_LB: AtomicBool = AtomicBool::new(false);
 /// `mouse_look_mode` / `XIAOHU_MOUSE_LOOK_MODE`: stick-look curve (`default` vs `ema`).
 static MOUSE_LOOK_MODE: AtomicU8 = AtomicU8::new(MouseLookMode::Default as u8);
 static MOUSE_STICK_SENS_BITS: AtomicU32 = AtomicU32::new(0);
-static MOUSE_STICK_FLOOR_BITS: AtomicU32 = AtomicU32::new(0);
+static MOUSE_STICK_FLOOR_BITS: AtomicU32 = AtomicU32::new(DEFAULT_EMA_STICK_FLOOR.to_bits());
 static MOUSE_STICK_EMA_BITS: AtomicU32 = AtomicU32::new(0);
 /// `radial_wheel_cursor` / `XIAOHU_RADIAL_WHEEL_CURSOR` (off by default, on in Suggested):
 /// persistent unit-circle virtual cursor while the weapon/radio wheel is open.
@@ -7146,10 +7146,7 @@ fn mouse_stick_for_mode(
                 0 => DEFAULT_EMA_STICK_SENS,
                 bits => f32::from_bits(bits).clamp(0.005, 1.0),
             };
-            let floor = match MOUSE_STICK_FLOOR_BITS.load(Ordering::Relaxed) {
-                0 => DEFAULT_EMA_STICK_FLOOR,
-                bits => f32::from_bits(bits).clamp(0.0, 0.95),
-            };
+            let floor = f32::from_bits(MOUSE_STICK_FLOOR_BITS.load(Ordering::Relaxed));
             let alpha = match MOUSE_STICK_EMA_BITS.load(Ordering::Relaxed) {
                 0 => DEFAULT_EMA_STICK_ALPHA,
                 bits => f32::from_bits(bits).clamp(0.05, 1.0),
@@ -13157,6 +13154,27 @@ mod tests {
         set_profile(Profile::Modern).unwrap();
         assert_eq!(format_binding("move_up"), name(b'Z'));
         assert_eq!(format_binding("aim_key"), name(b'W'));
+    }
+
+    #[test]
+    fn zero_mouse_stick_floor_disables_the_lift() {
+        use std::ffi::OsStr;
+        let envs = [
+            ("XIAOHU_MOUSE_LOOK_MODE", OsStr::new("ema")),
+            ("XIAOHU_MOUSE_STICK_SENS", OsStr::new("0.1")),
+            ("XIAOHU_MOUSE_STICK_EMA", OsStr::new("1")),
+            ("XIAOHU_MOUSE_STICK_FLOOR", OsStr::new("0")),
+        ];
+        if !alone("zero_mouse_stick_floor_disables_the_lift", &envs) {
+            return;
+        }
+        let _home = xiaohu_core::test_home::TestHome::new("stick-floor");
+        let default = MOUSE_STICK_FLOOR_BITS.load(Ordering::Relaxed);
+        ensure_store_init();
+        let step = || mouse_stick_for_mode(1.0, 0.0, 1.0, false, false).0;
+        assert!((step() - 0.1).abs() < 1e-6);
+        MOUSE_STICK_FLOOR_BITS.store(default, Ordering::Relaxed);
+        assert!((step() - 0.325).abs() < 1e-6);
     }
 
     #[test]

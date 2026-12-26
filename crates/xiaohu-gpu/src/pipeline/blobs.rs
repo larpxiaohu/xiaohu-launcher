@@ -1004,6 +1004,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("root.rs", include_str!("../root.rs")),
     ("rootsize.rs", include_str!("../rootsize.rs")),
     ("rt.rs", include_str!("../rt.rs")),
+    ("rt/beside.rs", include_str!("../rt/beside.rs")),
     ("rt/kept_tops.rs", include_str!("../rt/kept_tops.rs")),
     ("sampler.rs", include_str!("../sampler.rs")),
     ("shader_cache.rs", include_str!("../shader_cache.rs")),
@@ -1088,6 +1089,7 @@ const SCOPED_EXCLUDED: &[(&str, &str)] = &[
     ("root.rs", "the title's own root signatures, not host pipelines'"),
     ("rootsize.rs", "root view sizes at bind time"),
     ("rt.rs", "root-UAV slot tables are hashed by value (hash_evaluated_descriptor_tables)"),
+    ("rt/beside.rs", "on which queue structures are built (XIAOHU_LANES), no pipeline state"),
     ("rt/kept_tops.rs", "which top levels are built again at run time, no pipeline state"),
     ("shader_cache/digest_manifest.rs", "serves only translations whose output digest it verifies"),
     ("shader_cache/reuse.rs", "promotes translations into the shader cache; their bytes are what the translator makes"),
@@ -1208,6 +1210,8 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_BVH_MISS",
     "XIAOHU_SHADER_REPLACE",
     "VICTORY_SHADER_REPLACE",
+    "XIAOHU_SHADER_REPLACE_MATCH",
+    "VICTORY_SHADER_REPLACE_MATCH",
     "XIAOHU_REPLACE_CANDIDATES",
     "VICTORY_REPLACE_CANDIDATES",
     "XIAOHU_RT_COUNTERS",
@@ -1216,6 +1220,16 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_LOCAL_SHADOW_AVG",
     "XIAOHU_REPLACE_LOOP_BOUNDS",
     "VICTORY_REPLACE_LOOP_BOUNDS",
+    "XIAOHU_LIST_WORDS",
+    "VICTORY_LIST_WORDS",
+    "XIAOHU_FOLIAGE_SHORT_WIND",
+    "VICTORY_FOLIAGE_SHORT_WIND",
+    "XIAOHU_REPLACE_SHORT_CHAIN",
+    "VICTORY_REPLACE_SHORT_CHAIN",
+    "XIAOHU_GROUP_VOTE",
+    "VICTORY_GROUP_VOTE",
+    "XIAOHU_REPLACE_PAIR_HALVES",
+    "VICTORY_REPLACE_PAIR_HALVES",
     "XIAOHU_REPLACE_ROAD_GRAD",
     "VICTORY_REPLACE_ROAD_GRAD",
     "XIAOHU_NVIDIA_SHADOW_REPLACE",
@@ -1230,6 +1244,8 @@ const WARM_MANIFEST_ENV_VARS: &[&str] = &[
     "VICTORY_ANISO_16",
     "XIAOHU_D16_S8_DEPTH_BIAS",
     "VICTORY_D16_S8_DEPTH_BIAS",
+    "XIAOHU_INTEL_DEPTH16_AS_32",
+    "VICTORY_INTEL_DEPTH16_AS_32",
     "XIAOHU_REPLACE_NVIDIA_ONLY_ANY",
     "VICTORY_REPLACE_NVIDIA_ONLY_ANY",
     "XIAOHU_REPLACE_AMD_SET",
@@ -1284,6 +1300,13 @@ fn mix_static_scratch(h: &mut blake3::Hasher, on: bool) {
     }
 }
 
+// Title keys can remain D16 while the host blob changes to D32.
+fn mix_depth_promotion(h: &mut blake3::Hasher, promoted: bool) {
+    if promoted {
+        h.update(b"depth16_as_32=1");
+    }
+}
+
 pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     // Initialize the host device first so vendor/capability flags and
     // evaluated descriptor tables (`depth16_as_32`, `target_format`,
@@ -1294,6 +1317,18 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     h.update(warm_sources_digest());
     h.update(crate::shader_cache::build_digest());
     h.update(&crate::shader_cache::settings_digest());
+    if xiaohu_shader::emit::user_data_layout().0 || xiaohu_shader::emit::shift_words_asked() {
+        for hash in super::visibility_program_hashes() {
+            h.update(b"console-cull=");
+            h.update(&hash.to_le_bytes());
+        }
+    }
+    if super::heavy_list_words() {
+        h.update(&super::heavy_key());
+        if xiaohu_shader::emit::with_list_words(xiaohu_shader::emit::user_table_hot) {
+            h.update(b"heavy-user-table-hot=1");
+        }
+    }
     h.update(&crate::shader_replace::digest());
     h.update(&crate::shader_replace::identity());
     let stamp = host.map_or([0u8; 32], crate::host::Host::driver_stamp);
@@ -1308,6 +1343,7 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
     if crate::depth_pixel::on() {
         h.update(b"depth_only_pixels=1");
     }
+    mix_depth_promotion(&mut h, crate::resource::depth16_as_32());
     mix_static_scratch(&mut h, super::host::static_scratch_srv());
     h.update(&xiaohu_shader::emit::wave_lane_count_min().to_le_bytes());
     let pix = crate::pix::capturing()
@@ -2435,7 +2471,27 @@ impl PackShardWriter {
                     if tail != 0 {
                         idx.set_len(aligned)?;
                     }
-                    idx.seek(SeekFrom::Start(aligned))?;
+                    // With both writers held exclusively, invalidate complete
+                    // records past EOF before an append can give their offsets
+                    // new contents. Preserve valid records after a bad one.
+                    let mut pos = IDX_TAG.len() as u64;
+                    let mut block = [0u8; IDX_REC_SIZE * 256];
+                    while pos < aligned {
+                        let n = (aligned - pos).min(block.len() as u64) as usize;
+                        idx.read_exact(&mut block[..n])?;
+                        for (i, rec) in block[..n].chunks_exact(IDX_REC_SIZE).enumerate() {
+                            let offset = u64::from_le_bytes(rec[16..24].try_into().unwrap());
+                            let len = u32::from_le_bytes(rec[24..28].try_into().unwrap());
+                            if len != 0 && offset.checked_add(HEADER as u64 + u64::from(len))
+                                .is_none_or(|end| end > self.pak_end)
+                            {
+                                idx.seek(SeekFrom::Start(pos + (i * IDX_REC_SIZE + 24) as u64))?;
+                                idx.write_all(&0u32.to_le_bytes())?;
+                                idx.seek(SeekFrom::Start(pos + n as u64))?;
+                            }
+                        }
+                        pos += n as u64;
+                    }
                     aligned
                 }
             };
@@ -3083,7 +3139,7 @@ pub(crate) fn pipeline_key_with_ir(
 }
 
 fn persist_d3d12_blob(pso: &ID3D12PipelineState, key: [u8; 16], replace: bool) {
-    if !blobs_on() || DIR.get().is_none() {
+    if !preload_cache_available() {
         return;
     }
     let asked = Instant::now();
@@ -3488,13 +3544,20 @@ enum Job {
 
 static WRITERS: OnceLock<[Option<SyncSender<Job>>; WRITER_SHARDS]> = OnceLock::new();
 
-/// Inserts `record` into `queued_map` and hands it to its bounded writer shard
-/// when a scoped disk folder is active (otherwise retains it in-process only).
+/// Only a live writer can release a queued record.
 pub(super) fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
-    let disk_dir = entries();
-    if let Some(dir) = disk_dir.as_ref()
-        && !crate::cache_space::allow_enqueue(dir)
-    {
+    queue_in(entries().as_deref(), key, record, replace);
+}
+
+/// Keeps `record` as one queued and not yet written: a test has no folder to queue it for.
+#[cfg(test)]
+pub(super) fn put_there(key: [u8; 16], record: Arc<Vec<u8>>) {
+    queued_shard(&key).write().unwrap_or_else(|e| e.into_inner()).insert(key, (record, 1));
+}
+
+fn queue_in(dir: Option<&Path>, key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
+    let Some(dir) = dir else { return };
+    if !crate::cache_space::allow_enqueue(dir) {
         return;
     }
     {
@@ -3505,9 +3568,6 @@ pub(super) fn queue(key: [u8; 16], record: Arc<Vec<u8>>, replace: bool) {
                 *count += 1;
             })
             .or_insert_with(|| (Arc::clone(&record), 1));
-    }
-    if disk_dir.is_none() {
-        return;
     }
     COUNTS
         .queue_peak
@@ -3962,6 +4022,15 @@ pub(crate) fn wait_for_writer_idle() {
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn unidentified_devices_do_not_retain_records_without_a_writer() {
+        let record = Arc::new(vec![0; 4096]);
+        for i in 0..256 {
+            queue_in(None, key_for(i), record.clone(), false);
+        }
+        assert_eq!(Arc::strong_count(&record), 1);
+    }
+
     fn unique_temp_dir(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -4145,8 +4214,9 @@ pub(super) mod tests {
             let mut idx = std::fs::OpenOptions::new().append(true).open(&idx_path).unwrap();
             let fake_key = key_for(999_999);
             idx.write_all(&fake_key).unwrap();
-            idx.write_all(&(pak_len + 4096).to_le_bytes()).unwrap();
-            idx.write_all(&128u32.to_le_bytes()).unwrap();
+            // Exactly the offset and size the next valid append will use.
+            idx.write_all(&(pak_len + 19).to_le_bytes()).unwrap();
+            idx.write_all(&2048u32.to_le_bytes()).unwrap();
             idx.write_all(&0u32.to_le_bytes()).unwrap();
             // Partial torn 13-byte tail:
             idx.write_all(&[0xab; 13]).unwrap();
@@ -4191,6 +4261,7 @@ pub(super) mod tests {
         // Third open must see all 12 original entries + the newly appended entry.
         {
             let final_store = PackStore::open(dir.clone());
+            assert!(!final_store.contains(&key_for(999_999)));
             for (key, hex, blob) in &shard0_items {
                 assert_eq!(final_store.read_disk(key, hex).blob_slice(), Some(blob.as_slice()));
             }
@@ -4263,6 +4334,18 @@ pub(super) mod tests {
             assert_eq!(reloaded.read_disk(&pack_key, &pack_hex).blob_slice(), Some(pack_v2.as_slice()));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_map_separates_d16_from_promoted_depth() {
+        let fingerprint = |on| {
+            let mut h = blake3::Hasher::new();
+            mix_depth_promotion(&mut h, on);
+            h.finalize()
+        };
+        assert_ne!(fingerprint(true), fingerprint(false));
+        assert!(affects_warm_manifest("XIAOHU_INTEL_DEPTH16_AS_32"));
+        assert!(affects_warm_manifest("VICTORY_INTEL_DEPTH16_AS_32"));
     }
 
     #[test]
@@ -4626,6 +4709,10 @@ pub(super) mod tests {
             "XIAOHU_ONE_QUEUE",
             "XIAOHU_ASYNC_COMPUTE",
             "XIAOHU_TITLE_ASYNC_COMPUTE",
+            "XIAOHU_LANES",
+            "VICTORY_LANES",
+            "XIAOHU_QUEUE_BESIDE",
+            "VICTORY_QUEUE_BESIDE",
             "XIAOHU_NATIVE_COMPUTE_QUEUE",
             "VICTORY_NATIVE_COMPUTE_QUEUE",
         ] {

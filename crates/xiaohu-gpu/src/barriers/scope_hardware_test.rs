@@ -1331,3 +1331,105 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     assert!(next.1.pooled());
     assert_clean();
 }
+
+/// A pooled texture is written and let go in one list, and the next list of
+/// the submission takes its memory for another: with `XIAOHU_LET_GO_JOINED` both
+/// run in one `ExecuteCommandLists` call (`super::let_go`). The texture taken
+/// reads as zero either way, and the debug layer has nothing to say.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and the debug layer (Graphics Tools)"]
+fn a_pooled_texture_let_go_and_its_memory_taken_in_the_next_list_on_hardware() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "a_pooled_texture_let_go_and_its_memory_taken_in_the_next_list_on_hardware",
+        &[("XIAOHU_D3D12_DEBUG", "1"), ("XIAOHU_ALIAS_SHARE", "1")],
+        let_go_and_taken_in_the_next_list,
+    );
+}
+
+fn let_go_and_taken_in_the_next_list() {
+    let Some(host) = host() else {
+        eprintln!("skipped: no host GPU here");
+        return;
+    };
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let Some(callback) = Callback::listen(host, &ERROR) else {
+        eprintln!("skipped: no D3D12 debug layer here (Windows Graphics Tools)");
+        return;
+    };
+    const HALF: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources.
+    let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, LAYOUT_RENDER_TARGET);
+    const UNORDERED: (u32, u32, u32) = (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS);
+    const COPY_FROM: (u32, u32, u32) = (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE);
+    const DISCARD: u32 = 1;
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 2048,
+        Height: 1024,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    for joined in [false, true, false, true] {
+        assert!(super::let_go::ask(if joined { "1" } else { "0" }));
+        place_pool(base, 2);
+        let [first, second] = TitleTexture::in_pool([(base, &desc), (base + HALF, &desc)]);
+        for texture in [&first, &second] {
+            assert!(texture.1.pool_span().is_some_and(|s| s.has_overlap), "the two share the pool's memory");
+        }
+
+        // Both ways of reading the title's entry say the same of it.
+        let entry = first.entry(TARGET, NOTHING, 0);
+        let group = Group { kind: GROUP_TEXTURE, count: 1, records: from_ref(&entry).cast() };
+        let of = |fused: bool| {
+            let mut read = super::Read { direct: true, let_go_joined: joined, ..Default::default() };
+            if fused {
+                super::read_fused_with(1, from_ref(&group).cast(), &mut read, false, false, false);
+            } else {
+                super::read_with(1, from_ref(&group).cast(), &mut read, false, false);
+            }
+            (read.textures[0].sync, read.textures[0].access, read.textures[0].layout, read.says[0].2)
+        };
+        assert_eq!(of(true), of(false));
+        assert_eq!(of(true).0[1], if joined { super::SYNC_ALL } else { SYNC_NONE });
+        assert_eq!((of(true).1[1], of(true).2[1]), (ACCESS_NO_ACCESS, LAYOUT_UNDEFINED));
+
+        let mut writes = host.new_list().unwrap();
+        writes.mark_title();
+        title_barrier(&writes, first.entry(NOTHING, TARGET, DISCARD));
+        let rtv = host.rtv(0, Some(&first.1.texture), None);
+        unsafe { writes.list.ClearRenderTargetView(rtv, &[0.75; 4], None) };
+        title_barrier(&writes, entry);
+        // What cuts the call behind it, or no longer does.
+        assert_eq!(writes.test_named_state(&first.1).unwrap().3, [false, !joined]);
+        writes.close();
+
+        let mut takes = host.new_list().unwrap();
+        takes.mark_title();
+        title_barrier(&takes, second.entry(NOTHING, UNORDERED, DISCARD));
+        title_barrier(&takes, second.entry(UNORDERED, COPY_FROM, 0));
+        let (buffer, placed) = crate::capture::read_back(&host.device, &takes.list, &second.1.texture).unwrap();
+        let shape = placed.Footprint;
+        let (rows, row, pitch) = (shape.Height as usize, shape.Width as usize * 8, shape.RowPitch as usize);
+        let mut texels = vec![0xAAu8; row * rows];
+        takes.defer_read_back(buffer, texels.as_mut_ptr(), [row, rows, pitch]);
+        takes.close();
+        host.execute(&[&writes, &takes]);
+        callback.assert_clean();
+        let stale = texels.iter().filter(|&&b| b != 0).count();
+        assert_eq!(stale, 0, "joined {joined}: bytes that hold the texture let go");
+    }
+}

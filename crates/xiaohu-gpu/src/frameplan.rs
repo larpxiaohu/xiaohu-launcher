@@ -12,7 +12,7 @@
 //! `calm` (`crate::refl_calm`: 0 off, 1 on, 2 on but unseen, 3 strong, 4 to 9
 //! trials of it), `calm_fast` (0, 1: which set of its passes, the picture is
 //! the same), `light` (`crate::gi_fresh`: 0 off, 1 on, 2 for longer),
-//! `even_all`, `even_keep`, `even_follow`, `even_missed` and `fg_auto` (on,
+//! `even_all`, `even_keep`, `even_mvfg`, `even_follow`, `even_missed` and `fg_auto` (on,
 //! off: `XIAOHU_FG_EVEN_ALL` and so on, and `XIAOHU_FG_AUTO`,
 //! `crate::dlssfg::ask_live`),
 //! `mvfg` (0, 1: `crate::mvfg`'s finer form, `XIAOHU_MVFG_FINE`),
@@ -29,7 +29,17 @@
 //! Work left out of single frames (`crate::rests`): `rest_sky_cube`,
 //! `rest_sky_ambient`, `rest_local_contrast`, `rest_colour_table` (0, 1) and
 //! `surface_cells` (`crate::cache_turns`: 24 to 255, 0 off); `litecache`
-//! (on, off: `crate::lite_cache`).
+//! (on, off: `crate::lite_cache`); `let_go_joined` (0, 1: `XIAOHU_LET_GO_JOINED`,
+//! `crate::barriers::let_go`); `long_first` (0, 1: `XIAOHU_LONG_FIRST`,
+//! `crate::long_first`); `bar_clear` (0, 1: `XIAOHU_CLEAR_BARS_ONLY`,
+//! `crate::planes`); `fg_beside` (0, or a list from 2 to 200: `XIAOHU_FG_BESIDE`,
+//! `crate::dlssfg`); `small`, `record_first`, `thin_light`, `overlap` and `copy_early` (1,
+//! 0: `crate::live_words`); `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
+//! `XIAOHU_BUS_BESIDE`, `crate::host::bus_beside`); `tex_arena` (0, 1:
+//! `XIAOHU_TEX_ARENA_ON_CARD`, `crate::texevents`); `lanes` (0, 1, or lanes by name:
+//! `crate::lanes`), `lane_guard` (0, tell, 1: `crate::lane_guard`); `tune` (0, 1:
+//! `XIAOHU_TUNE`, `crate::tuner`). For measuring only: `zero_fill` (1, 0:
+//! `crate::discard_zero::ask_fill`, the picture may be wrong at 0).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -89,7 +99,7 @@ pub(crate) fn presented(frame: u64) {
     }
 }
 
-fn take(what: &str, value: &str) -> bool {
+pub(crate) fn take(what: &str, value: &str) -> bool {
     use crate::stabilise::Mode;
     match what {
         "picture" => {
@@ -153,8 +163,8 @@ fn take(what: &str, value: &str) -> bool {
             crate::passrec::ask(value == "on");
             true
         }
-        "even_all" | "even_keep" | "even_missed" | "even_follow" | "fg_auto" => crate::dlssfg::ask_live(what, value),
-        "brain" | "rest" | "hold" | "gear" | "detail" | "unseen" | "tight" | "three" | "block" => {
+        "even_all" | "even_keep" | "even_mvfg" | "even_missed" | "even_follow" | "fg_auto" => crate::dlssfg::ask_live(what, value),
+        "brain" | "rest" | "hold" | "gear" | "detail" | "unseen" | "tight" | "three" | "block" | "neural" => {
             crate::brain::ask_word(what, value)
         }
         "vis_audit" => crate::vis_audit::ask(value == "on"),
@@ -164,6 +174,33 @@ fn take(what: &str, value: &str) -> bool {
             let Ok(cells) = value.parse() else { return false };
             crate::cache_turns::ask_surface_cells(cells)
         }
+        "gi_fast" => value.parse().is_ok_and(crate::gi_fill::ask),
+        "let_go_joined" => crate::barriers::let_go::ask(value),
+        "long_first" => crate::long_first::ask(value),
+        "bar_clear" => {
+            let Ok(bars @ 0..=1) = value.parse::<u8>() else { return false };
+            crate::planes::ask_bars_only(bars != 0);
+            true
+        }
+        "empty_interface" => {
+            let Ok(left @ 0..=1) = value.parse::<u8>() else { return false };
+            crate::planes::ask_empty_left(left != 0);
+            true
+        }
+        "zero_fill" => crate::discard_zero::ask_fill(value),
+        "queue_beside" | "queue_sends" | "queue_title" | "queue_empty" | "queue_ranges" | "queue_one" => {
+            crate::queue_beside::ask(what, value)
+        }
+        "lanes" => crate::lanes::ask(value),
+        "lane_guard" => crate::lane_guard::ask(value),
+        "fg_beside" => crate::dlssfg::ask_live(what, value),
+        "bus_beside" | "bus_up" | "bus_down" => crate::host::bus_beside::ask(what, value),
+        "tex_arena" => crate::texevents::ask_arena(value),
+        "group_vote" => crate::group_vote::ask(value),
+        "tune" => crate::tuner::ask_word(value),
+        "small" | "record_first" | "thin_light" | "overlap" | "copy_early" => crate::live_words::ask(what, value),
+        "fuse_groups" => crate::fuse_groups::ask(value),
+        "fill_waits" => crate::fill_waits::ask(value),
         _ => crate::rests::ask_by_word(what, value) || crate::twin_late::ask_live(what, value),
     }
 }

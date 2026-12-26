@@ -200,6 +200,7 @@ pub(crate) fn meter(busy: Option<f64>, ms: f64, draws: f64, frames: f64) {
     let sleep_us = SLEPT.swap(0, Relaxed);
     let generates = crate::dlssfg::generated_each() != 0 && !crate::slfg::live();
     if !generates && !resting() {
+        WATCH.lock().unwrap_or_else(PoisonError::into_inner).clear();
         return;
     }
     let stamp = current_mode_stamp();
@@ -375,6 +376,17 @@ mod tests {
         assert_eq!(costs(&mut watch, STUCK, COSTS_FOR - 1), None);
         assert_eq!(watch.second(FULL, false), None);
         assert_eq!(costs(&mut watch, STUCK, 100), Some(COSTS_FOR));
+    }
+
+    #[test]
+    fn a_gap_without_generation_breaks_the_streak() {
+        let mut watch = Watch::new();
+        assert_eq!(costs(&mut watch, STUCK, COSTS_FOR - 1), None);
+        for _ in 0..2 {
+            watch.clear();
+        }
+        assert_eq!((watch.costs, watch.ms, watch.cost_ms), (0, 0.0, 0.0));
+        assert_eq!(costs(&mut watch, STUCK, COSTS_FOR), Some(COSTS_FOR));
     }
 
     #[test]

@@ -1507,6 +1507,10 @@ pub fn present_checked(swap_chain: &IDXGISwapChain3, frame: u64, allow_tearing: 
     let _hitch = crate::hitch::Kind::Present.enter();
     let _call = xiaohu_core::host_call::enter(xiaohu_core::host_call::HostCall::Present);
     let pre_qpc = crate::present_trace::now_qpc_if_enabled();
+    #[cfg(feature = "diagnostics")]
+    if crate::framerec::on() {
+        crate::framerec::queue(windows::core::Interface::as_raw(swap_chain), &format!("PRESENT frame {frame}"));
+    }
     // SAFETY: live swap chain with back buffer ready to present.
     let hr = unsafe { swap_chain.Present(0, flags) };
     let mut final_hr = hr;

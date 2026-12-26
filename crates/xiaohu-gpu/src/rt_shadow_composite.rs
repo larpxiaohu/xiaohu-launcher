@@ -347,6 +347,7 @@ fn build_pipe(device: &ID3D12Device, hlsl: &str, label: &str) -> Result<ComputeP
                 ..Default::default()
             })
             .map_err(|e| format!("{label}: CreateComputePipelineState failed: {e}"))?;
+        crate::host::name(&pso, || format!("layer: ray-traced shadows, {label}"));
         Ok(ComputePipe { root, pso })
     }
 }

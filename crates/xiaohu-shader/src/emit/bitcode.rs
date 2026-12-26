@@ -2066,7 +2066,7 @@ impl Module {
     ///   them, in the once-run form ([`Self::fold_mesh_region`]);
     /// - an early return beside `waveReadLaneFirst`, where no lane read takes a value that
     ///   depends on the thread (every pass reads the same value, so a lane of another pass
-    ///   reads it alike), or no branch on the thread lets the lanes of a pass return apart.
+    ///   reads it alike).
     ///
     /// What depends on the thread follows data and control ([`Self::mesh_thread_dependence`]).
     /// Counts that do, or that only the passes could set, are refused: `setMeshOutputCounts`
@@ -2222,33 +2222,9 @@ impl Module {
                     })
                 })
             };
-            // Under `dynamic_counts`, lanes of one pass also stay together where no branch on the
-            // thread's values lets some of them return while others go on: every pass then
-            // reaches the latch whole, and a lane read sees only lanes of its own pass.
-            let returns_apart = || {
-                let rets: Vec<usize> = (0..old_n)
-                    .filter(|&b| reached[b] && matches!(self.blocks[b].term, Some(Term::Ret)))
-                    .collect();
-                let reach = |s: usize| {
-                    let mut seen = vec![false; old_n];
-                    let mut st = vec![s];
-                    while let Some(x) = st.pop() {
-                        if std::mem::replace(&mut seen[x], true) {
-                            continue;
-                        }
-                        st.extend(successors(self.blocks[x].term).iter().copied());
-                    }
-                    seen
-                };
-                (0..old_n).filter(|&b| reached[b]).any(|b| match self.blocks[b].term {
-                    Some(Term::CondBr(V::Inst(cond), t, f)) if tid_dep.contains(&cond) => {
-                        let (rt, rf) = (reach(t), reach(f));
-                        rets.iter().any(|&r| rt[r] != rf[r])
-                    }
-                    _ => false,
-                })
-            };
-            if reads_first_lane && ret_count > 1 && first_lane_reads_thread() && returns_apart() {
+            // Equal sets of reachable returns do not prove reconvergence: each arm
+            // can take a different path to either return, even on the same group input.
+            if reads_first_lane && ret_count > 1 && first_lane_reads_thread() {
                 return false;
             }
             // Counts set after the entry block, or group-shared memory or barriers: the once-run

@@ -435,6 +435,12 @@ impl Ahead {
                     // SAFETY: `c` stays alive until this thread exits.
                     let event = unsafe { (*c).event };
                     if id.options & SIGNAL != 0 && !event.is_null() {
+                        // The sender publishes counts after sending the job,
+                        // under admission. Do not wake an empty-queue poll sooner.
+                        // SAFETY: the connection keeps Ahead until this worker exits.
+                        if let Some(ahead) = unsafe { &(*c).ahead } {
+                            drop(ahead.admission.lock().unwrap_or_else(|e| e.into_inner()));
+                        }
                         // SAFETY: our event handle.
                         unsafe { SetEvent(event) };
                     }
@@ -2522,6 +2528,40 @@ mod tests {
         assert_eq!(conv.input_head, 0);
         assert_eq!(conv.input_frames(), 0);
         assert!(conv.output.is_empty());
+    }
+
+    #[test]
+    fn ahead_result_event_waits_for_the_submitted_count() {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let (handle, _) = connect(DECODE_OPUS, 0, RESULT_EVENT);
+        // SAFETY: newly connected and idle, event owned until disconnect.
+        unsafe {
+            if (*handle).ahead.is_none() {
+                (*handle).ahead = Ahead::start(handle, 2);
+            }
+        }
+        // SAFETY: shared while the worker runs, until disconnect below.
+        let connection = unsafe { &*handle };
+        let ahead = connection.ahead.as_ref().unwrap();
+        let mut q = ahead.admission.lock().unwrap();
+        let mut notify = id(NOTIFY, 0);
+        notify.options = SIGNAL;
+        let job = (Job::Simple(notify), super::super::placement::audio_float_mode());
+        assert!(q.sender.as_ref().unwrap().send(job).is_ok());
+        // Hold the submitter just before it publishes the first command.
+        let event = connection.event;
+        // SAFETY: the connection remains open during both waits.
+        assert_eq!(unsafe { WaitForSingleObject(event, 50) }, WAIT_TIMEOUT);
+        q.streams[0] = 1;
+        q.submitted = 1;
+        ahead.counts.store(pack_counts(0, 1), Ordering::Release);
+        drop(q);
+        assert_eq!(unsafe { WaitForSingleObject(event, 5000) }, WAIT_OBJECT_0);
+        let mut result = std::mem::MaybeUninit::uninit();
+        assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     #[test]

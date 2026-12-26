@@ -188,7 +188,7 @@ fn make() -> windows::core::Result<Pass> {
                 ..Default::default()
             };
             let _igc = crate::intelgen::igc_lock();
-            device.CreateComputePipelineState(&desc)
+            crate::host::own_pipeline(device.CreateComputePipelineState(&desc), "light caches, halves")
         }
     };
     let (pick, put) = (pipeline(&pick)?, pipeline(&put)?);

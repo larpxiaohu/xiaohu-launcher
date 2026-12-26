@@ -244,26 +244,31 @@ pub(crate) fn signature(signature: &ID3D12CommandSignature, kind: u32) {
 }
 
 /// The host's method table as it was, and where it is.
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static TABLE: AtomicUsize = AtomicUsize::new(0);
+/// (one per table: the runtime may have one for each kind of list).
+static ORIGINAL: [AtomicUsize; TABLES] = [const { AtomicUsize::new(0) }; TABLES];
+static TABLE: [AtomicUsize; TABLES] = [const { AtomicUsize::new(0) }; TABLES];
+const TABLES: usize = 4;
 
 type Table = ID3D12GraphicsCommandList7_Vtbl;
 
-fn original() -> &'static Table {
+fn original(this: *mut c_void) -> &'static Table {
+    // SAFETY: a host list, whose first word is its method table's address.
+    let table = unsafe { *(this as *const usize) };
+    let at = TABLE.iter().position(|t| t.load(Relaxed) == table).unwrap_or(0);
     // SAFETY: set before the first entry is replaced, never freed.
-    unsafe { &*(ORIGINAL.load(Relaxed) as *const Table) }
+    unsafe { &*(ORIGINAL[at].load(Relaxed) as *const Table) }
 }
 
-fn l0() -> &'static ID3D12GraphicsCommandList_Vtbl {
-    &l2().base__.base__
+fn l0(this: *mut c_void) -> &'static ID3D12GraphicsCommandList_Vtbl {
+    &l2(this).base__.base__
 }
 
-fn l2() -> &'static ID3D12GraphicsCommandList2_Vtbl {
-    &l4().base__.base__
+fn l2(this: *mut c_void) -> &'static ID3D12GraphicsCommandList2_Vtbl {
+    &l4(this).base__.base__
 }
 
-fn l4() -> &'static ID3D12GraphicsCommandList4_Vtbl {
-    &original().base__.base__.base__
+fn l4(this: *mut c_void) -> &'static ID3D12GraphicsCommandList4_Vtbl {
+    &original(this).base__.base__.base__
 }
 
 /// One replaced method: what it counts, then the host's own.
@@ -277,28 +282,76 @@ macro_rules! counted {
     };
 }
 
-counted!(close(this) -> HRESULT, l0().Close, {
+counted!(close(this) -> HRESULT, l0(this).Close, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::host(this, &unsafe { "CLOSE".to_owned() });
+    }
+    
     end(this, CLOSE);
     // what was recorded stays until the reset: the submission reads it
     with(this, |pass| *pass = Pass { list: this as usize, said: pass.said, ..Default::default() });
 });
-counted!(reset(this, allocator: *mut c_void, pipeline: *mut c_void) -> HRESULT, l0().Reset, {
+counted!(reset(this, allocator: *mut c_void, pipeline: *mut c_void) -> HRESULT, l0(this).Reset, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::host(this, &unsafe { "RESET".to_owned() });
+    }
+    
     forget(this);
 });
-counted!(draw_instanced(this, a: u32, b: u32, c: u32, d: u32) -> (), l0().DrawInstanced, { draw(this) });
-counted!(draw_indexed(this, a: u32, b: u32, c: u32, d: i32, e: u32) -> (), l0().DrawIndexedInstanced, {
+counted!(draw_instanced(this, a: u32, b: u32, c: u32, d: u32) -> (), l0(this).DrawInstanced, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("DRAW {a}x{b} from {c} {d}") });
+    }
+     draw(this) });
+counted!(draw_indexed(this, a: u32, b: u32, c: u32, d: i32, e: u32) -> (), l0(this).DrawIndexedInstanced, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("DRAWINDEXED {a}x{b} from {c} {d} {e}") });
+    }
+    
     draw(this)
 });
-counted!(dispatch_mesh(this, a: u32, b: u32, c: u32) -> (), original().base__.DispatchMesh, { draw(this) });
-counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0().Dispatch, {
+counted!(dispatch_mesh(this, a: u32, b: u32, c: u32) -> (), original(this).base__.DispatchMesh, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("MESH {a}x{b}x{c}") });
+    }
+     draw(this) });
+counted!(dispatch(this, a: u32, b: u32, c: u32) -> (), l0(this).Dispatch, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("DISPATCH {a}x{b}x{c}") });
+    }
+    
     end(this, DISPATCH);
     *GROUPS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().entry((a, b, c)).or_default() += 1;
 });
-counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4().DispatchRays, { end(this, RAYS) });
+counted!(dispatch_rays(this, desc: *const D3D12_DISPATCH_RAYS_DESC) -> (), l4(this).DispatchRays, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { "RAYS".to_owned() });
+    }
+     end(this, RAYS) });
 counted!(
     execute_indirect(this, signature: *mut c_void, count: u32, arguments: *mut c_void, at: u64, counts: *mut c_void, counts_at: u64) -> (),
-    l0().ExecuteIndirect,
+    l0(this).ExecuteIndirect,
     {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("INDIRECT signature {signature:p} max {count} arguments {} +{at:#x} count {} +{counts_at:#x}", crate::framerec::resource(arguments), crate::framerec::resource(counts)) });
+    }
+    
         let kind = SIGNATURES
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -317,26 +370,56 @@ counted!(
 );
 counted!(
     copy_buffer(this, to: *mut c_void, to_at: u64, from: *mut c_void, from_at: u64, bytes: u64) -> (),
-    l0().CopyBufferRegion,
-    { suspend(this, COPY_BUFFER) }
+    l0(this).CopyBufferRegion,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("COPYBUFFER {} +{to_at:#x} from {} +{from_at:#x} bytes {bytes:#x}", crate::framerec::resource(to), crate::framerec::resource(from)) });
+    }
+     suspend(this, COPY_BUFFER) }
 );
 counted!(
     copy_texture(this, to: *const D3D12_TEXTURE_COPY_LOCATION, x: u32, y: u32, z: u32, from: *const D3D12_TEXTURE_COPY_LOCATION, part: *const D3D12_BOX) -> (),
-    l0().CopyTextureRegion,
-    { suspend(this, COPY_TEXTURE) }
+    l0(this).CopyTextureRegion,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("COPYTEXTURE {} at {x},{y},{z} from {} box {:?}", crate::framerec::location_text(to), crate::framerec::location_text(from), part.as_ref().map(|b| [b.left, b.top, b.front, b.right, b.bottom, b.back])) });
+    }
+     suspend(this, COPY_TEXTURE) }
 );
-counted!(copy_resource(this, to: *mut c_void, from: *mut c_void) -> (), l0().CopyResource, {
+counted!(copy_resource(this, to: *mut c_void, from: *mut c_void) -> (), l0(this).CopyResource, {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("COPYRESOURCE {} from {}", crate::framerec::resource(to), crate::framerec::resource(from)) });
+    }
+    
     end(this, COPY_RESOURCE)
 });
 counted!(
     resolve(this, to: *mut c_void, to_part: u32, from: *mut c_void, from_part: u32, format: DXGI_FORMAT) -> (),
-    l0().ResolveSubresource,
-    { end(this, RESOLVE) }
+    l0(this).ResolveSubresource,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("RESOLVE {} sub {to_part} from {} sub {from_part} f{}", crate::framerec::resource(to), crate::framerec::resource(from), format.0) });
+    }
+     end(this, RESOLVE) }
 );
 counted!(
     resource_barrier(this, count: u32, barriers: *const D3D12_RESOURCE_BARRIER) -> (),
-    l0().ResourceBarrier,
+    l0(this).ResourceBarrier,
     {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::host(this, &unsafe { crate::framerec::old_barrier_text(count, barriers) });
+    }
+    
         let cause = BY.replace(0).checked_sub(1).unwrap_or(RESOURCE_BARRIER);
         let ended = with(this, |pass| {
             let open = pass.open;
@@ -365,8 +448,12 @@ counted!(
         }
     }
 );
-counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), original().Barrier, {
+counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), original(this).Barrier, {
     let cause = BY.replace(0).checked_sub(1).unwrap_or(BARRIER_OTHER);
+    if crate::framerec::on() {
+        // SAFETY: the call's groups, as the host reads them.
+        crate::framerec::host(this, &unsafe { crate::framerec::barrier_text(CAUSE[cause], count, groups) });
+    }
     // SAFETY: the call's groups, as the host reads them.
     if unsafe { no_op(count, groups) } {
         NOOP_BARRIERS.fetch_add(1, Relaxed);
@@ -376,7 +463,7 @@ counted!(barrier(this, count: u32, groups: *const D3D12_BARRIER_GROUP) -> (), or
 });
 counted!(
     set_targets(this, count: u32, colour: *const D3D12_CPU_DESCRIPTOR_HANDLE, one_range: BOOL, depth: *const D3D12_CPU_DESCRIPTOR_HANDLE) -> (),
-    l0().OMSetRenderTargets,
+    l0(this).OMSetRenderTargets,
     {
         let mut targets = [0usize; 9];
         for (i, target) in targets.iter_mut().take(count.min(8) as usize).enumerate() {
@@ -404,45 +491,174 @@ counted!(
 );
 counted!(
     clear_depth(this, view: D3D12_CPU_DESCRIPTOR_HANDLE, flags: D3D12_CLEAR_FLAGS, depth: f32, stencil: u8, rects: u32, rect: *const RECT) -> (),
-    l0().ClearDepthStencilView,
-    { clear(this, view.ptr) }
+    l0(this).ClearDepthStencilView,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("CLEARDEPTH view {:#x} flags {:#x} rects {rects}", view.ptr, flags.0) });
+    }
+     clear(this, view.ptr) }
 );
 counted!(
     clear_colour(this, view: D3D12_CPU_DESCRIPTOR_HANDLE, colour: *const f32, rects: u32, rect: *const RECT) -> (),
-    l0().ClearRenderTargetView,
-    { clear(this, view.ptr) }
+    l0(this).ClearRenderTargetView,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("CLEARCOLOUR view {:#x} rects {rects}", view.ptr) });
+    }
+     clear(this, view.ptr) }
 );
 counted!(
     clear_uint(this, table: D3D12_GPU_DESCRIPTOR_HANDLE, view: D3D12_CPU_DESCRIPTOR_HANDLE, resource: *mut c_void, values: *const u32, rects: u32, rect: *const RECT) -> (),
-    l0().ClearUnorderedAccessViewUint,
-    { end(this, CLEAR_UAV) }
+    l0(this).ClearUnorderedAccessViewUint,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("CLEARUAV {} rects {rects}", crate::framerec::resource(resource)) });
+    }
+     end(this, CLEAR_UAV) }
 );
 counted!(
     clear_float(this, table: D3D12_GPU_DESCRIPTOR_HANDLE, view: D3D12_CPU_DESCRIPTOR_HANDLE, resource: *mut c_void, values: *const f32, rects: u32, rect: *const RECT) -> (),
-    l0().ClearUnorderedAccessViewFloat,
-    { end(this, CLEAR_UAV) }
+    l0(this).ClearUnorderedAccessViewFloat,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("CLEARUAV {} rects {rects}", crate::framerec::resource(resource)) });
+    }
+     end(this, CLEAR_UAV) }
 );
-counted!(begin_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, index: u32) -> (), l0().BeginQuery, {
+counted!(begin_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, index: u32) -> (), l0(this).BeginQuery, {
     suspend(this, QUERY)
 });
-counted!(end_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, index: u32) -> (), l0().EndQuery, {
+counted!(end_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, index: u32) -> (), l0(this).EndQuery, {
     suspend(this, QUERY)
 });
 counted!(
     resolve_query(this, heap: *mut c_void, kind: D3D12_QUERY_TYPE, first: u32, count: u32, to: *mut c_void, at: u64) -> (),
-    l0().ResolveQueryData,
-    { suspend(this, RESOLVE_QUERY) }
+    l0(this).ResolveQueryData,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("RESOLVEQUERY kind {} first {first} n {count} to {} +{at:#x}", kind.0, crate::framerec::resource(to)) });
+    }
+     suspend(this, RESOLVE_QUERY) }
 );
 counted!(
     write_immediate(this, count: u32, writes: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER, modes: *const D3D12_WRITEBUFFERIMMEDIATE_MODE) -> (),
-    l2().WriteBufferImmediate,
-    { suspend(this, WRITE_IMMEDIATE) }
+    l2(this).WriteBufferImmediate,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("WRITEIMMEDIATE {:x?}", std::slice::from_raw_parts(writes, count as usize).iter().map(|w| (w.Dest, w.Value)).collect::<Vec<_>>()) });
+    }
+     suspend(this, WRITE_IMMEDIATE) }
 );
 counted!(
     build(this, desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, infos: u32, info: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) -> (),
-    l4().BuildRaytracingAccelerationStructure,
-    { suspend(this, BUILD) }
+    l4(this).BuildRaytracingAccelerationStructure,
+    {
+    if crate::framerec::on() {
+        // SAFETY: the call's arguments, as the host reads them.
+        #[allow(unused_unsafe)]
+        crate::framerec::work(this, &unsafe { format!("{} infos {infos}", crate::framerec::build_text(desc)) });
+    }
+     suspend(this, BUILD) }
 );
+
+// Calls that end no pass: for the frame recorder alone.
+/// Records the call while the recorder runs.
+macro_rules! recorded {
+    ($name:ident($this:ident $(, $arg:ident: $ty:ty)*), $host:expr, $kind:ident, $text:expr) => {
+        counted!($name($this $(, $arg: $ty)*) -> (), $host, {
+            if crate::framerec::on() {
+                crate::framerec::$kind($this, &$text);
+            }
+        });
+    };
+}
+recorded!(set_pipeline(this, pipeline: *mut c_void), l0(this).SetPipelineState, host, format!("PIPELINE {pipeline:p}"));
+recorded!(compute_table(this, slot: u32, at: D3D12_GPU_DESCRIPTOR_HANDLE), l0(this).SetComputeRootDescriptorTable, host, format!("CTABLE {slot} {:#x}", at.ptr));
+recorded!(compute_cbv(this, slot: u32, at: u64), l0(this).SetComputeRootConstantBufferView, host, format!("CCBV {slot} {at:#x}"));
+recorded!(compute_srv(this, slot: u32, at: u64), l0(this).SetComputeRootShaderResourceView, host, format!("CSRV {slot} {at:#x}"));
+recorded!(compute_uav(this, slot: u32, at: u64), l0(this).SetComputeRootUnorderedAccessView, host, format!("CUAV {slot} {at:#x}"));
+recorded!(
+    copy_structure(this, to: u64, from: u64, mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE),
+    l4(this).CopyRaytracingAccelerationStructure, work, format!("COPYSTRUCTURE {to:#x} from {from:#x} mode {}", mode.0)
+);
+recorded!(
+    discard(this, resource: *mut c_void, region: *const D3D12_DISCARD_REGION), l0(this).DiscardResource, host,
+    // SAFETY: a live resource, as the host reads it.
+    format!("DISCARD {}", unsafe { crate::framerec::resource(resource) })
+);
+
+/// The host queues' method tables as they were, and where they are.
+static QUEUE_ORIGINAL: [AtomicUsize; TABLES] = [const { AtomicUsize::new(0) }; TABLES];
+static QUEUE_TABLE: [AtomicUsize; TABLES] = [const { AtomicUsize::new(0) }; TABLES];
+
+fn queue_original(this: *mut c_void) -> &'static ID3D12CommandQueue_Vtbl {
+    // SAFETY: a host queue, whose first word is its method table's address.
+    let table = unsafe { *(this as *const usize) };
+    let at = QUEUE_TABLE.iter().position(|t| t.load(Relaxed) == table).unwrap_or(0);
+    // SAFETY: set before the first entry is replaced, never freed.
+    unsafe { &*(QUEUE_ORIGINAL[at].load(Relaxed) as *const ID3D12CommandQueue_Vtbl) }
+}
+
+counted!(execute(this, count: u32, lists: *const *mut c_void) -> (), queue_original(this).ExecuteCommandLists, {
+    if crate::framerec::on() && !lists.is_null() {
+        // SAFETY: `count` lists, as the host reads them.
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        crate::framerec::queue(this, &format!("EXECUTE {lists:?}"));
+    }
+});
+counted!(signal(this, fence: *mut c_void, value: u64) -> HRESULT, queue_original(this).Signal, {
+    if crate::framerec::on() {
+        crate::framerec::queue(this, &format!("SIGNAL {fence:p} {value}"));
+    }
+});
+counted!(wait(this, fence: *mut c_void, value: u64) -> HRESULT, queue_original(this).Wait, {
+    if crate::framerec::on() {
+        crate::framerec::queue(this, &format!("WAIT {fence:p} {value}"));
+    }
+});
+
+/// Watches the submissions, signals and waits of `queue` and of every host queue sharing its
+/// method table, for the frame recorder.
+pub(crate) fn watch_queue(queue: &ID3D12CommandQueue) {
+    static INSTALL: Mutex<()> = Mutex::new(());
+    // SAFETY: an interface pointer points at its method table's address.
+    let table = unsafe { *(queue.as_raw() as *const usize) };
+    let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
+    if QUEUE_TABLE.iter().any(|t| t.load(Relaxed) == table) {
+        return;
+    }
+    let Some(at) = QUEUE_TABLE.iter().position(|t| t.load(Relaxed) == 0) else { return };
+    let size = size_of::<ID3D12CommandQueue_Vtbl>();
+    let copy: &'static mut [usize] = Box::leak(vec![0usize; size / size_of::<usize>()].into_boxed_slice());
+    // SAFETY: the table holds the interface's methods; it is read, made writable, and the
+    // entries replaced one pointer at a time, each by a function of the entry's own type.
+    unsafe {
+        std::ptr::copy_nonoverlapping(table as *const usize, copy.as_mut_ptr(), copy.len());
+        let mut old = 0;
+        if VirtualProtect(table as *const c_void, size, PAGE_READWRITE, &mut old) == 0 {
+            return;
+        }
+        QUEUE_ORIGINAL[at].store(copy.as_ptr() as usize, Relaxed);
+        QUEUE_TABLE[at].store(table, Relaxed);
+        let q = &mut *(table as *mut ID3D12CommandQueue_Vtbl);
+        q.ExecuteCommandLists = execute;
+        q.Signal = signal;
+        q.Wait = wait;
+        VirtualProtect(table as *const c_void, size, old, &mut old);
+    }
+}
 
 /// A clear through the descriptor at `view`: of a bound target, it ends the
 /// pass; of another, it is held until that target is drawn to.
@@ -539,22 +755,15 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
     // SAFETY: an interface pointer points at its method table's address.
     let table = unsafe { *(list.as_raw() as *const usize) };
     let _one = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-    let watched = TABLE.load(Relaxed);
-    if watched == table || watched == usize::MAX {
+    if TABLE.iter().any(|t| t.load(Relaxed) == table) {
         return;
     }
-    if watched != 0 {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::debug!(table, watched, "render passes: a host list with another method table, its calls are not counted");
-        });
-        return;
-    }
+    let Some(at) = TABLE.iter().position(|t| t.load(Relaxed) == 0) else { return };
     // The table must be the newest interface's too (it is one table in
     // vkd3d-proton), or the entries past the first interface are not there.
     if list.cast::<ID3D12GraphicsCommandList7>().map(|l| l.as_raw() != list.as_raw()).unwrap_or(true) {
         tracing::debug!("render passes: the host list's newest interface is another object, they are not counted");
-        TABLE.store(usize::MAX, Relaxed);
+        TABLE[at].store(table | 1, Relaxed);
         return;
     }
     let words = size_of::<Table>() / size_of::<usize>();
@@ -564,19 +773,21 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
     // pointer at a time, each a function of the entry's own type.
     unsafe {
         std::ptr::copy_nonoverlapping(table as *const usize, copy.as_mut_ptr(), words);
-        ORIGINAL.store(copy.as_ptr() as usize, Relaxed);
         let mut old = 0;
         if VirtualProtect(table as *const c_void, size_of::<Table>(), PAGE_READWRITE, &mut old) == 0 {
             tracing::debug!("render passes: the host list's method table cannot be written, they are not counted");
-            TABLE.store(usize::MAX, Relaxed);
+            TABLE[at].store(table | 1, Relaxed);
             return;
         }
+        ORIGINAL[at].store(copy.as_ptr() as usize, Relaxed);
+        TABLE[at].store(table, Relaxed);
         let l7 = &mut *(table as *mut Table);
         l7.Barrier = barrier;
         l7.base__.DispatchMesh = dispatch_mesh;
         let l4 = &mut l7.base__.base__.base__;
         l4.BuildRaytracingAccelerationStructure = build;
         l4.DispatchRays = dispatch_rays;
+        l4.CopyRaytracingAccelerationStructure = copy_structure;
         let l2 = &mut l4.base__.base__;
         l2.WriteBufferImmediate = write_immediate;
         let l0 = &mut l2.base__.base__;
@@ -599,9 +810,14 @@ pub(crate) fn watch(list: &ID3D12GraphicsCommandList) {
         l0.EndQuery = end_query;
         l0.ResolveQueryData = resolve_query;
         l0.ExecuteIndirect = execute_indirect;
+        l0.SetPipelineState = set_pipeline;
+        l0.SetComputeRootDescriptorTable = compute_table;
+        l0.SetComputeRootConstantBufferView = compute_cbv;
+        l0.SetComputeRootShaderResourceView = compute_srv;
+        l0.SetComputeRootUnorderedAccessView = compute_uav;
+        l0.DiscardResource = discard;
         VirtualProtect(table as *const c_void, size_of::<Table>(), old, &mut old);
     }
-    TABLE.store(table, Relaxed);
     tracing::debug!("render passes: the host lists' calls are counted for the passes they end (method table {table:#x})");
 }
 

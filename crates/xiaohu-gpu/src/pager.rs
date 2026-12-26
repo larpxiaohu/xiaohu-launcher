@@ -2726,6 +2726,14 @@ const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
 const BUDGET_AUTO: u8 = 2;
 
+fn launch_budget_source(source: xiaohu_core::config::EnvSource) -> (&'static str, u8) {
+    if source == xiaohu_core::config::EnvSource::Profile {
+        ("automatic profile", BUDGET_AUTO)
+    } else {
+        ("--stream-budget", BUDGET_ASKED)
+    }
+}
+
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
     match from {
@@ -2867,7 +2875,8 @@ fn lower_budget() {
     let (asked, source, from) = if let Some(bytes) = adaptive {
         (bytes, "8 GB card budget less 2.5 GiB", BUDGET_AUTO)
     } else if asked != 0 {
-        (asked, "--stream-budget", BUDGET_ASKED)
+        let (name, from) = launch_budget_source(xiaohu_core::config::env_source("XIAOHU_STREAM_BUDGET"));
+        (asked, name, from)
     } else if auto_stream_budget_enabled() {
         let Some(host) = crate::host::host() else { return };
         let uma = host.uma_classification();
@@ -2948,17 +2957,15 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
-    let auto_budget = from == BUDGET_AUTO
-        || (from == BUDGET_ASKED
-            && xiaohu_core::config::env_source("XIAOHU_STREAM_BUDGET")
-                == xiaohu_core::config::EnvSource::Profile);
-    let elastic = auto_budget && elastic_asked();
+    let elastic = from == BUDGET_AUTO && elastic_asked();
     set_elastic(if elastic { elastic_most(asked, own, ARENA[1].load(Relaxed) as u64) } else { 0 });
     let (dedicated_mb, uma) = rescue_card(
         crate::host::host_if_initialized().map(|h| (h.dedicated_vram_mb(), h.uma_classification())),
         || crate::dxgi::selected_adapter().map(|card| card.dedicated_vram_mb),
         crate::dxgi::selected_is_built_in,
-        std::env::var_os("XIAOHU_UMA").is_some() || std::env::var_os("VICTORY_UMA").is_some(),
+        ["XIAOHU_UMA", "VICTORY_UMA"].into_iter()
+            .find(|name| std::env::var_os(name).is_some())
+            .map(xiaohu_core::switch::on),
     );
     let rescue_asked = xiaohu_core::switch::asked_either(RESCUE_SWITCH, RESCUE_SWITCH_ALIAS);
     let rescue = rescue_for(rescue_asked, dedicated_mb, uma);
@@ -3607,11 +3614,10 @@ fn rescue_card(
     host: Option<(Option<u64>, Option<bool>)>,
     adapter: impl FnOnce() -> Option<u64>,
     built_in: impl FnOnce() -> bool,
-    asked: bool,
+    asked: Option<bool>,
 ) -> (Option<u64>, Option<bool>) {
-    let known = host.is_some();
     let (mb, uma) = host.unwrap_or_else(|| (adapter().filter(|&mb| mb > 0), None));
-    let uma = if uma != Some(true) && !(known && asked) && built_in() { Some(true) } else { uma };
+    let uma = asked.or_else(|| if uma != Some(true) && built_in() { Some(true) } else { uma });
     (mb, uma)
 }
 
@@ -7570,7 +7576,9 @@ mod tests {
         // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
         // asked for at launch.
         let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
-        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        use xiaohu_core::config::EnvSource;
+        assert!(starved_by_asked_budget(storm, launch_budget_source(EnvSource::EnvOrLauncher).1));
+        assert!(!starved_by_asked_budget(storm, launch_budget_source(EnvSource::Profile).1));
         // The user set nothing: the title's own budget, or the automatic one.
         assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
         assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
@@ -9270,10 +9278,10 @@ mod tests {
         let by_itself = |(mb, uma)| rescue_for(None, mb, uma);
         let known = |mb, uma| Some((Some(mb), Some(uma)));
         // The device's own figures where there is one.
-        let device = |known, built_in| rescue_card(known, || panic!("the device is asked"), || built_in, false);
+        let device = |known, built_in| rescue_card(known, || panic!("the device is asked"), || built_in, None);
         assert_eq!(device(known(8_192, false), false), (Some(8_192), Some(false)));
         // None yet: the adapter it will be made on.
-        let adapter = |mb, built_in| rescue_card(None, || mb, || built_in, false);
+        let adapter = |mb, built_in| rescue_card(None, || mb, || built_in, None);
         assert_eq!(adapter(Some(8_151), false), (Some(8_151), None));
         assert!(by_itself(adapter(Some(6_144), false)));
         assert!(by_itself(adapter(Some(8_151), false)));
@@ -9287,7 +9295,13 @@ mod tests {
             assert!(rescue_for(None, mb, uma) && rescue_waits_for(None, mb, uma), "{mb:?}");
         }
         // `XIAOHU_UMA=0`: the player's word.
-        assert_eq!(rescue_card(known(512, false), || None, || true, true), (Some(512), Some(false)));
+        for (mb, forced) in [(512, false), (8_192, true)] {
+            for host in [None, known(mb, forced)] {
+                let card = rescue_card(host, || Some(mb), || !forced, Some(forced));
+                assert_eq!(card, (Some(mb), Some(forced)));
+                assert_eq!(by_itself(card) && rescue_waits_for(None, card.0, card.1), forced);
+            }
+        }
     }
 
 

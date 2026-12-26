@@ -540,7 +540,41 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         KeyInputs::Requested(settings) => settings.as_ref(),
         KeyInputs::Runtime => None,
     };
-    let get = |key: &str| requested_value(file_kv, key);
+    let raw = |key: &str| requested_value(file_kv, key);
+    let (dense, words) = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::user_data_layout(),
+        KeyInputs::Requested(_) => xiaohu_shader::emit::user_data_layout_in(
+            raw("XIAOHU_USER_DATA_DENSE").as_deref().map(std::ffi::OsStr::new),
+            raw("XIAOHU_USER_TABLE_WORDS").as_deref().map(std::ffi::OsStr::new),
+        ),
+    };
+    let hot_asked = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::with_list_words(xiaohu_shader::emit::user_table_hot),
+        KeyInputs::Requested(_) => xiaohu_core::switch::value_on(
+            "XIAOHU_USER_TABLE_HOT",
+            raw("XIAOHU_USER_TABLE_HOT").as_deref().map(std::ffi::OsStr::new),
+        ),
+    };
+    let hot = dense && words && hot_asked;
+    // Keep the existing key bytes for unset and "1". Both the manifest
+    // decision and the key must ignore inert words and equivalent spellings.
+    let get = |key: &str| match key {
+        "XIAOHU_USER_DATA_DENSE" => dense.then(|| "1".to_owned()),
+        "XIAOHU_USER_TABLE_WORDS" => words.then(|| "1".to_owned()),
+        "XIAOHU_SHIFT_WORDS" => {
+            let asked = raw(key);
+            xiaohu_shader::emit::shift_words_in(
+                asked.as_deref().map(std::ffi::OsStr::new),
+                xiaohu_shader::emit::parse_direct_bindings(
+                    raw("XIAOHU_DIRECT_BINDINGS").as_deref(),
+                    raw("VICTORY_DIRECT_BINDINGS").as_deref(),
+                ),
+            )
+            .then(|| "1".to_owned())
+        }
+        "XIAOHU_USER_TABLE_HOT" => hot.then(|| "1".to_owned()),
+        _ => raw(key),
+    };
     let digest_keep_on = parse_warm_map_carry(
         get("XIAOHU_SHADER_DIGEST_KEEP").as_deref(),
         get("VICTORY_SHADER_DIGEST_KEEP").as_deref(),
@@ -630,13 +664,12 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
     let user_zero_on = match inputs {
         KeyInputs::Runtime => xiaohu_shader::emit::nvidia_user_zero(),
         KeyInputs::Requested(_) => {
-            let raw = get("XIAOHU_NVIDIA_USER_ZERO")
-                .filter(|s| !s.is_empty())
-                .or_else(|| get("VICTORY_NVIDIA_USER_ZERO"));
-            xiaohu_shader::emit::parse_nvidia_user_zero_override(raw.as_deref()).unwrap_or_else(|| {
-                xiaohu_gpu::dxgi::selected_adapter()
-                    .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID)
-            })
+            // As in emit::env_var_os, only an absent primary falls through.
+            let raw = get("XIAOHU_NVIDIA_USER_ZERO").or_else(|| get("VICTORY_NVIDIA_USER_ZERO"));
+            let requested = xiaohu_shader::emit::parse_nvidia_user_zero_override(raw.as_deref());
+            let nvidia = xiaohu_gpu::dxgi::selected_adapter()
+                .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID);
+            xiaohu_shader::emit::effective_nvidia_user_zero(nvidia, requested, words)
         }
     };
     let norm: &[(&str, &str)] = &[
@@ -802,6 +835,17 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         hasher.update(b"mesh_fold=1\n");
     }
 
+    let mesh_flat = match inputs {
+        KeyInputs::Runtime => xiaohu_shader::emit::mesh_flat_asked(),
+        KeyInputs::Requested(_) => xiaohu_core::switch::value_on(
+            "XIAOHU_MESH_FLAT",
+            get("XIAOHU_MESH_FLAT").as_deref().map(std::ffi::OsStr::new),
+        ),
+    };
+    if mesh_flat {
+        hasher.update(b"mesh_flat=1\n");
+    }
+
     let shader_wave_uniform = match inputs {
         KeyInputs::Runtime => xiaohu_shader::emit::shader_wave_uniform(),
         KeyInputs::Requested(_) => xiaohu_shader::emit::parse_opt_in_flag(
@@ -883,7 +927,10 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         // say "shaders changed" to everyone after an update. Which build of that replacement is used
         // already reaches the key through the replacement digest below.
     ];
+    // (A name that is neither here nor older than a release changes the key on every PC, set or
+    // not, as the note above says.)
     let normalized_skip: &[&str] = &[
+        "XIAOHU_SHIFT_WORDS",
         "XIAOHU_SHADER_OPT",
         "XIAOHU_HW_RT",
         "XIAOHU_HW_RT_LIFT",
@@ -909,6 +956,8 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         "VICTORY_SHADER_WAVE_UNIFORM",
         "XIAOHU_SHADER_PLAIN_BRANCH",
         "VICTORY_SHADER_PLAIN_BRANCH",
+        "XIAOHU_USER_TABLE_HOT",
+        "XIAOHU_MESH_FLAT",
     ];
 
     for &sw in xiaohu_shader::SWITCHES.iter().chain(extra_switches.iter()) {
@@ -921,6 +970,45 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
             hasher.update(v.as_bytes());
         }
         hasher.update(b"\n");
+    }
+
+    // Only where it is on: a name hashed when unset would change the key on every PC.
+    if hot {
+        hasher.update(b"user_table_hot=1\n");
+    }
+    let shift_words = get("XIAOHU_SHIFT_WORDS").is_some();
+    if shift_words {
+        hasher.update(b"shift_words=1\n");
+    }
+    if dense || shift_words {
+        for hash in xiaohu_gpu::pipeline::visibility_program_hashes() {
+            hasher.update(b"console-cull=");
+            hasher.update(&hash.to_le_bytes());
+        }
+    }
+
+    // Programs with list words of their own: nothing while they are off, or on another maker's card,
+    // which does not take them.
+    let list_words = xiaohu_gpu::shader_replace::list_words_of(
+        ["XIAOHU_LIST_WORDS", "VICTORY_LIST_WORDS"]
+            .into_iter()
+            .find_map(|name| get(name).filter(|v| !v.is_empty()))
+            .as_deref(),
+    );
+    let list_words_card = (list_words.replaced || list_words.translated)
+        && xiaohu_gpu::dxgi::selected_adapter()
+            .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID);
+    // (the replacements' digest below is that of the ordinary builds in every process: the launcher
+    // does not have the switch its settings file asks for)
+    if list_words_card && list_words.replaced {
+        hasher.update(b"replaced-list-words=");
+        hasher.update(&xiaohu_gpu::shader_replace::list_words_files_digest());
+    }
+    if list_words_card && list_words.translated && user_zero_on && !dense {
+        hasher.update(&xiaohu_gpu::pipeline::heavy_key());
+        if hot_asked {
+            hasher.update(b"heavy-user-table-hot=1\n");
+        }
     }
 
     // Programs left out of the preparation while no ray hits anything. Like the
@@ -1975,6 +2063,93 @@ mod tests {
     }
 
     #[test]
+    fn readiness_key_uses_the_effective_user_layout() {
+        let key = |dense: Option<&str>, words: Option<&str>| {
+            let settings = [("XIAOHU_USER_DATA_DENSE", dense), ("XIAOHU_USER_TABLE_WORDS", words)]
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
+                .collect();
+            fingerprint(KeyInputs::Requested(Some(settings)))
+        };
+        let off = key(None, None);
+        assert_eq!(off, key(Some("off"), Some("1")));
+        assert_eq!(off, key(None, Some("yes")));
+        let dense = key(Some("1"), None);
+        assert_ne!(off, dense);
+        assert_eq!(dense, key(Some("true"), Some("0")));
+        let words = key(Some("1"), Some("1"));
+        assert_ne!(dense, words);
+        assert_ne!(off, words);
+        assert_eq!(words, key(Some("on"), Some("YES")));
+    }
+
+    /// The launcher's key of a settings file (its own process without the switch) is the one the game's
+    /// process makes with the switch set.
+    #[test]
+    fn list_words_give_the_launcher_and_the_game_one_key() {
+        const OUTPUT: &str = "XIAOHU_TEST_LIST_WORDS_KEY";
+        if let Some(path) = std::env::var_os(OUTPUT) {
+            std::fs::write(path, fingerprint(KeyInputs::Runtime)).unwrap();
+            return;
+        }
+        let requested = |value: &str| {
+            let kv = [("XIAOHU_LIST_WORDS", value), ("XIAOHU_NVIDIA_USER_ZERO", "1"), ("XIAOHU_HW_RT", "0")]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            fingerprint(KeyInputs::Requested(Some(kv)))
+        };
+        let dir = test_dir("list-words-key");
+        let runtime = |value: &str| {
+            let output = dir.join(format!("key-{value}"));
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "preload::tests::list_words_give_the_launcher_and_the_game_one_key"])
+                .env(OUTPUT, &output)
+                .env("XIAOHU_LIST_WORDS", value)
+                .env("XIAOHU_NVIDIA_USER_ZERO", "1")
+                .env("XIAOHU_HW_RT", "0")
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+            std::fs::read_to_string(&output).unwrap()
+        };
+        assert_eq!(requested("1"), requested("on"));
+        assert_eq!(requested("0"), requested(""));
+        // What the switch adds is the same in both processes, whatever else their keys take in.
+        let (off, on) = (requested("0") == runtime("0"), requested("1") == runtime("1"));
+        assert_eq!(off, on, "the switch alone makes the two keys differ");
+        let nvidia = xiaohu_gpu::dxgi::selected_adapter()
+            .is_some_and(|a| a.vendor_id == xiaohu_gpu::hwrt_policy::NVIDIA_VENDOR_ID);
+        assert_eq!(requested("0") != requested("replaced"), nvidia);
+        assert_eq!(requested("0") != requested("translated"), nvidia);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Shift words change the key only where they do something: off however it is spelled, and
+    /// with the binding promotion on, the key is the one without the switch. The switch's name
+    /// is not hashed when it is off (that alone would tell every PC its shaders changed).
+    #[test]
+    fn readiness_key_names_shift_words_only_when_they_are_on() {
+        let key = |settings: &[(&str, &str)]| {
+            let settings = settings.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect();
+            fingerprint(KeyInputs::Requested(Some(settings)))
+        };
+        let off = key(&[]);
+        assert_eq!(off, key(&[("XIAOHU_SHIFT_WORDS", "0")]));
+        assert_eq!(off, key(&[("XIAOHU_SHIFT_WORDS", " OFF ")]));
+        let on = key(&[("XIAOHU_SHIFT_WORDS", "1")]);
+        assert_ne!(off, on);
+        assert_eq!(on, key(&[("XIAOHU_SHIFT_WORDS", "yes")]));
+        let promoted = key(&[("XIAOHU_DIRECT_BINDINGS", "a")]);
+        assert_eq!(promoted, key(&[("XIAOHU_DIRECT_BINDINGS", "a"), ("XIAOHU_SHIFT_WORDS", "1")]));
+        // Every name the loop over the translator's switches takes is hashed even when unset:
+        // this one has to be among those it leaves out.
+        let source = include_str!("preload.rs");
+        let left_out = source.split_once("let normalized_skip: &[&str] = &[").unwrap().1.split_once("];").unwrap().0;
+        assert!(left_out.contains("\"XIAOHU_SHIFT_WORDS\""));
+    }
+
+    #[test]
     fn runtime_stamp_uses_process_shader_overrides() {
         const OUTPUT: &str = "XIAOHU_TEST_RUNTIME_STAMP_OUTPUT";
         if let Some(output) = std::env::var_os(OUTPUT) {
@@ -1990,14 +2165,16 @@ mod tests {
         let dir = test_dir("runtime-stamp");
         let file = dir.join("settings.env");
         std::fs::write(&file, "XIAOHU_NVIDIA_USER_ZERO=0\nXIAOHU_SHADER_HOIST=0").unwrap();
-        let stamp = |user_zero: &str, hoist: &str| {
-            let output = dir.join(format!("stamp-{user_zero}-{hoist}"));
+        let stamp = |user_zero: &str, hoist: &str, layout: &str| {
+            let output = dir.join(format!("stamp-{user_zero}-{hoist}-{layout}"));
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "preload::tests::runtime_stamp_uses_process_shader_overrides", "--nocapture"])
                 .env(OUTPUT, &output)
                 .env("XIAOHU_HW_RT", "0")
                 .env("VICTORY_MENU_FILE", &file)
                 .env("XIAOHU_NVIDIA_USER_ZERO", user_zero)
+                .env("XIAOHU_USER_DATA_DENSE", layout)
+                .env("XIAOHU_USER_TABLE_WORDS", layout)
                 .env_remove("XIAOHU_SHADER_OPT")
                 .env("XIAOHU_SHADER_HOIST", hoist)
                 .output().unwrap();
@@ -2006,9 +2183,13 @@ mod tests {
             assert!(String::from_utf8_lossy(&child.stdout).split_whitespace().any(|word| word == stamp.trim()));
             stamp
         };
-        let baseline = stamp("0", "0");
-        assert_ne!(baseline, stamp("1", "0"));
-        assert_ne!(baseline, stamp("0", "1"));
+        let baseline = stamp("0", "0", "0");
+        let zero = stamp("1", "0", "0");
+        assert_ne!(baseline, zero);
+        assert_ne!(baseline, stamp("0", "1", "0"));
+        let words = stamp("1", "0", "1");
+        assert_ne!(zero, words);
+        assert_eq!(words, stamp("1", "0", "yes"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2245,6 +2426,15 @@ mod tests {
             "3.4.5",
         );
         assert_eq!(k_v1, k_v2);
+
+        // With dense off, asking for list words must not discard the verified manifest.
+        assert_eq!(k_v1, key_for(
+            &format!(
+                "XIAOHU_SHADER_DIGEST_KEEP=1\nXIAOHU_SHADER_DIGEST_MANIFEST={}\nXIAOHU_USER_DATA_DENSE=0\nXIAOHU_USER_TABLE_WORDS=1",
+                manifest_path.display()
+            ),
+            "3.4.3",
+        ));
 
         // Any output digest change in the manifest invalidates the key.
         let k_changed = key_for(

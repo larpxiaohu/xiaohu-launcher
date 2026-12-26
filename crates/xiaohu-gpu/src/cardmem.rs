@@ -1276,18 +1276,26 @@ fn budget_worker() -> Option<&'static BudgetWorker> {
     })
 }
 
-fn poke_budget_worker(frame: u64) {
-    if BUDGET_POKE_PENDING.swap(true, Ordering::AcqRel) {
-        return;
+/// Return a fresh look to the caller that had to do the worker's job.
+fn poke_budget_worker<T>(
+    frame: u64,
+    pending: &AtomicBool,
+    worker: impl FnOnce() -> Option<&'static BudgetWorker>,
+    sync: impl FnOnce() -> T,
+) -> Option<T> {
+    if pending.swap(true, Ordering::AcqRel) {
+        return None;
     }
-    let Some(worker) = budget_worker() else {
-        BUDGET_POKE_PENDING.store(false, Ordering::Release);
-        return;
+    let Some(worker) = worker() else {
+        let look = sync();
+        pending.store(false, Ordering::Release);
+        return Some(look);
     };
     let mut s = worker.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     s.frame = frame;
     s.dirty = true;
     worker.wake.notify_one();
+    None
 }
 
 fn budget_worker_loop(worker: &'static BudgetWorker) {
@@ -1439,8 +1447,12 @@ fn look_state() -> (Option<Snapshot>, u64, u64, u64, u64) {
             l.at.map(|at| (l.figures, l.heaps, l.placed_look, l.room_look, l.sample_gen, at.elapsed() >= HELD))
         };
         if let Some((figures, heaps, placed_look, room_look, sample_gen, stale)) = cached {
-            if stale {
-                poke_budget_worker(frame);
+            if stale
+                && let Some(fresh) = poke_budget_worker(frame, &BUDGET_POKE_PENDING, budget_worker, || {
+                    refresh_look_unlocked(host, frame, false)
+                })
+            {
+                return fresh;
             }
             return (figures, heaps, placed_look, room_look, sample_gen);
         }
@@ -3133,7 +3145,9 @@ fn advance_placed_word_carrying_delta(placed: &impl PlacedWord, before_word: u64
         let carry = if cur_look == before_look {
             cur_units.saturating_sub(before_units)
         } else {
-            0
+            // Another startup query published first. Its reservations
+            // can all have arrived after this query read usage.
+            cur_units
         };
         next_look = cur_look.wrapping_add(1) & PLACED_LOOK_MASK;
         Some((next_look << PLACED_UNITS_BITS) | carry)
@@ -3372,6 +3386,26 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
+
+    #[test]
+    fn an_unavailable_budget_worker_refreshes_each_stale_look_once() {
+        let pending = AtomicBool::new(false);
+        let room = AtomicU64::new(0);
+        let pause = AtomicU64::new(0);
+        for frame in 1..=2 {
+            let fresh = poke_budget_worker(frame, &pending, || None, || {
+                assert_eq!(poke_budget_worker(frame, &pending, || None, || 0), None);
+                let left = (300 - frame * 50) << 20;
+                publish_room(&room, Some(left));
+                publish_room(&pause, Some(left));
+                left
+            });
+            assert_eq!(fresh, Some((300 - frame * 50) << 20));
+            assert_eq!(read_room(&room), (frame, fresh));
+            assert_eq!(read_room(&pause), (frame, fresh));
+            assert!(!pending.load(Acquire));
+        }
+    }
 
     #[test]
     fn a_look_is_read_with_its_own_room() {
@@ -4522,6 +4556,18 @@ mod tests {
         // Stale release from look 0 must not corrupt look 1's carried units.
         release_place_word(&placed, r_inflight);
         assert_eq!(placed.load(Acquire) & PLACED_UNITS_MASK, (16 << 20) / PLACED_UNIT);
+    }
+
+    #[test]
+    fn a_second_startup_look_keeps_reservations_after_the_first() {
+        let placed = AtomicU64::new(0);
+        let before = placed.load(Acquire);
+        let first = advance_placed_word_carrying_delta(&placed, before);
+        let figures = Some(local_sample(12 << 30, 0));
+        let _reserved = reserve_place_with(&placed, || (figures, first), 256 << 10).unwrap();
+        let second = advance_placed_word_carrying_delta(&placed, before);
+        assert_eq!(second, 2);
+        assert_eq!(current_placed_bytes(&placed, second), Some(256 << 10));
     }
 
     #[test]

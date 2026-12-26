@@ -27,7 +27,9 @@
 //! the console counted the bucket blocks the range lay in: added to the
 //! residency update's counter when it is handed out, taken from it (or
 //! released) when it is given back. The size each small handle was counted
-//! at is kept until its release.
+//! at is kept until its release. A job sets pages aside by the console's
+//! blocks, so its small ranges can come to more than that: the count then
+//! has bytes to take, not to give, which the next releases pay ([`settle`]).
 //!
 //! A loaded texture (a resource's, placed by `tex_init_loaded_q`) is held
 //! under the third kind of handle (`xiaohu_gpu::mips::hand_out_loaded`),
@@ -69,6 +71,8 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 
 use xiaohu_game::hooks::Function;
 use xiaohu_hle::mips::{self as layer, Kind, Range};
+
+mod first_range;
 
 /// The table of the build and where the image is.
 struct At {
@@ -192,8 +196,26 @@ impl At {
     }
 
     fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        self.pool_gives(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+    /// `bytes` given back to the stream pool's count, or taken from it when
+    /// negative ([`settle`]).
+    fn pool_gives(&self, bytes: i64) {
+        if bytes < 0 {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    "mips: a streaming job's small textures came to {} bytes more than it had set aside; the next \
+                     textures given back pay for them (said once)",
+                    bytes.unsigned_abs()
+                );
+            });
+        }
+        let release = settle(&POOL_OWED, bytes);
+        if release != 0 {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, release) };
+        }
     }
     fn round_size(&self, bytes: u32) -> u32 {
         // SAFETY: `xmem_mip_round_alloc_size(bytes) -> bytes`.
@@ -463,6 +485,30 @@ fn memory(texture: u64) -> u64 {
 fn set_memory(texture: u64, value: u64) {
     // SAFETY: the title's texture.
     unsafe { put(texture as usize + 0x18, value) }
+}
+
+/// Bytes the stream pool's count is short of what is handed out.
+static POOL_OWED: AtomicU64 = AtomicU64::new(0);
+
+/// What of `gives` bytes is released to the title's count once `owed` is paid
+/// from it. The title's release takes an unsigned count and stops the title
+/// (0x80000003 at +0x221C150) at one larger than what the pool has in use, so
+/// bytes to take from the pool (`gives` below 0) are owed instead, and the
+/// next ones given pay for them.
+fn settle(owed: &AtomicU64, gives: i64) -> u64 {
+    let left = |owed: u64| i128::from(gives) - i128::from(owed);
+    // Relaxed: the number is all there is to it.
+    let before = owed
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |owed| Some(u64::try_from(-left(owed)).unwrap_or(0)))
+        .unwrap_or_else(|owed| owed);
+    u64::try_from(left(before)).unwrap_or(0)
+}
+
+/// What a job gives back to the stream pool's count as its reads are issued:
+/// the 64 KiB pages it had set aside for whole ranges, less the small ranges
+/// handed out for it. Below 0 where those came to more.
+fn job_gives(pages_in: i32, small: i32) -> i64 {
+    (i64::from(pages_in) << 16) - i64::from(small)
 }
 
 /// What a premise of these replacements that turns out wrong looks like;
@@ -790,7 +836,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(u64::from(out.unsigned_abs()) << 16);
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -862,7 +908,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // 0x14012308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_gives(job_gives(pages_in, counter));
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -2012,11 +2058,17 @@ struct Measures {
 
 /// Copies `image` into `len` bytes at `to` laid out by `m`; `what` names the
 /// reader. Measures that differ from the image's are said; what lies in
-/// both is copied.
+/// both is copied. A missing image leaves a zeroed output.
 ///
 /// # Safety
 /// `to` is writable for `len` bytes.
-unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize, what: &str) {
+unsafe fn lay_out(image: Option<&layer::CpuImage>, m: Measures, to: *mut u8, len: usize, what: &str) {
+    let Some(image) = image else {
+        warn(Warn::LoadedImage, || format!("{what}: no plain image, using zeros"));
+        // SAFETY: the caller supplied a writable output of this size.
+        unsafe { std::ptr::write_bytes(to, 0, len) };
+        return;
+    };
     let slice = image.row_bytes as usize * image.rows as usize;
     let slices = if slice != 0 { image.bytes.len() / slice } else { 0 };
     if image.row_bytes != m.row || image.rows != m.rows || slices < m.depth as usize {
@@ -2337,11 +2389,9 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
                 )
             });
         }
-        let Some(image) = layer::level_image(handle, level) else {
-            unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
-        };
+        let image = layer::level_image(handle, level);
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
-        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
+        lay_out(image.as_ref(), l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
         let texels = plain.as_ptr() as u64;
         VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
         (layout, texels)
@@ -2399,7 +2449,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
         let m = Measures { row, slice: row.checked_mul(image.rows)?, rows: image.rows, depth: 1 };
         let mut plain = vec![0u8; m.slice as usize];
         // SAFETY: `plain`'s bytes.
-        unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
+        unsafe { lay_out(Some(&image), m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
         Some(plain.into())
     }) else {
         warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
@@ -2659,16 +2709,14 @@ unsafe fn give_image(t: &At, item: usize, handle: u64, site: u64) {
         // 0x140979D80: in place of the layout's detile (vt+40), the layer's
         // image of the level.
         let level = get::<u32>(item + 0x40);
-        let Some(image) = layer::level_image(handle, level) else {
-            unreached(site, "a wind readback's texture has no plain image (the layer's premise line says why)");
-        };
+        let image = layer::level_image(handle, level);
         let measures = Measures {
             row: get::<u32>(layout + 32),
             slice: get::<u32>(layout + 36),
             rows: get::<u32>(layout + 40),
             depth: get::<u32>(layout + 44),
         };
-        lay_out(&image, measures, to as *mut u8, size as usize, "a wind readback item");
+        lay_out(image.as_ref(), measures, to as *mut u8, size as usize, "a wind readback item");
         // 0x140979DB7
         t.call1(c.item_free_source, item as u64);
         put::<u64>(item + 0x18, to as u64);
@@ -2863,12 +2911,72 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    // SAFETY: the same image, the function's code from its entry on; no title
+    // code runs yet.
+    unsafe { first_range::install(base, m.add_entry, &m.first_range) };
     Ok(())
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::{job_gives, settle};
+
+    #[test]
+    fn a_job_whose_small_ranges_pass_its_pages_has_bytes_to_take() {
+        assert_eq!(job_gives(3, 0x1_1000), 0x1_F000);
+        assert_eq!(job_gives(1, 0x1_1000), -0x1000);
+        assert_eq!(job_gives(0, -0x3000), 0x3000);
+        // Past 2 GB of pages, where 32 bits wrap.
+        assert_eq!(job_gives(0x8000, 0), 0x8000_0000);
+    }
+
+    /// The title's count as its release keeps it: a stop below zero.
+    fn title(used: &mut u64, bytes: u64) {
+        *used = used.checked_sub(bytes).expect("the title's stop at +0x221C150");
+    }
+
+    #[test]
+    fn bytes_to_take_are_paid_by_the_next_releases_and_the_count_ends_right() {
+        let owed = AtomicU64::new(0);
+        // In use by the title's count, and what is handed out: one page set
+        // aside, 0x11000 bytes of small ranges.
+        let (mut used, mut held) = (0x1_0000u64, 0x1_1000i64);
+        title(&mut used, settle(&owed, job_gives(1, 0x1_1000)));
+        assert_eq!((used, owed.load(Relaxed)), (0x1_0000, 0x1000));
+        // Less than what is owed, then more, then with nothing owed.
+        for (gives, releases, still) in [(0x800, 0, 0x800), (0x3000, 0x2800, 0), (0x5000, 0x5000, 0)] {
+            let release = settle(&owed, gives);
+            assert_eq!((release, owed.load(Relaxed)), (releases, still));
+            title(&mut used, release);
+            held -= gives;
+        }
+        assert_eq!(i64::try_from(used).unwrap(), held);
+    }
+
+    #[test]
+    fn debts_add_up() {
+        let owed = AtomicU64::new(0);
+        assert_eq!((settle(&owed, -5), settle(&owed, 0), settle(&owed, -7)), (0, 0, 0));
+        assert_eq!(owed.load(Relaxed), 12);
+        assert_eq!(settle(&owed, 12), 0);
+        assert_eq!(settle(&owed, 1), 1);
+    }
 }
 
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    #[test]
+    fn missing_loaded_images_zero_only_the_requested_output() {
+        let mut bytes = [7u8; 10];
+        let m = Measures { row: 4, slice: 8, rows: 2, depth: 1 };
+        // SAFETY: bytes 1 through 8 are writable.
+        unsafe { lay_out(None, m, bytes[1..].as_mut_ptr(), 8, "test") };
+        assert_eq!(bytes, [7, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
+    }
 
     #[test]
     fn promoted_ramp_survives_release_only_until_the_next_sample() {

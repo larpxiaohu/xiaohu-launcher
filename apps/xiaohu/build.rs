@@ -257,6 +257,7 @@ fn compile(
     heap_size: Option<u32>,
     rt_counters: bool,
     define: Option<&str>,
+    words: &[String],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -293,6 +294,7 @@ fn compile(
     if let Some(define) = define {
         command.arg(format!("-D{define}"));
     }
+    command.args(words);
     let run = command
         .arg(from)
         .arg("-Fo")
@@ -343,11 +345,64 @@ const ROAD_SAMPLE_GRAD_DEFINE: &str = "XIAOHU_ROAD_SAMPLE_GRAD";
 /// source that includes [`LOOP_BOUNDS_INCLUDE`]. Loaded only with `XIAOHU_REPLACE_LOOP_BOUNDS=1`.
 const LOOP_BOUNDS_DEFINE: &str = "XIAOHU_LOOP_BOUNDS";
 const LOOP_BOUNDS_INCLUDE: &str = "loop_bounds.hlsli";
+/// The define of a foliage replacement's build with less work one behind the other (`short-wind/`),
+/// made of every source that includes [`SHORT_WIND_INCLUDE`]. Loaded only with
+/// `XIAOHU_FOLIAGE_SHORT_WIND=1`.
+const SHORT_WIND_DEFINE: &str = "XIAOHU_SHORT_WIND";
+const SHORT_WIND_INCLUDE: &str = "short_wind.hlsli";
+/// The define of a mesh replacement's build with a shorter chain of reads (`short-chain/`), made of
+/// every source that names it. Loaded only with `XIAOHU_REPLACE_SHORT_CHAIN`.
+const SHORT_CHAIN_DEFINE: &str = "XIAOHU_SHORT_CHAIN";
+
+/// The define of a mesh replacement's build whose groups vote whether anything of them can be on the
+/// picture (`group-vote/`), made of every source that includes [`GROUP_VOTE_INCLUDE`]. Loaded only
+/// with `XIAOHU_GROUP_VOTE=1`.
+const GROUP_VOTE_DEFINE: &str = "XIAOHU_GROUP_VOTE";
+const GROUP_VOTE_INCLUDE: &str = "\"group_vote.hlsli\"";
+/// The defines of the builds of a mesh and pixel program that send a colour as halves between them
+/// (`pair-halves/`, and `short-pair/` for a mesh program with the shorter chain as well), made of
+/// every source that names them. Loaded only with `XIAOHU_REPLACE_PAIR_HALVES`, both or neither.
+const PAIR_HALVES_DEFINE: &str = "XIAOHU_PAIR_HALVES";
+const SHORT_PAIR_DEFINE: &str = "XIAOHU_SHORT_PAIR";
 /// The define of a replacement's build for a card of another maker (`portable/`), made of every
 /// source that includes [`PORTABLE_INCLUDE`]. Loaded only with `XIAOHU_REPLACE_AMD_SET` (or
 /// `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1`).
 const PORTABLE_DEFINE: &str = "XIAOHU_PORTABLE_FORMS";
 const PORTABLE_INCLUDE: &str = "host_forms.hlsli";
+
+/// The defines of a replacement's build with list words (`list-words/`), made of every source with a
+/// `<hash>.<stage>.words` file beside it from what that file declares (`shader_replace::Words`,
+/// `shaders/replace/list_words.hlsli`). Loaded only with `XIAOHU_LIST_WORDS`.
+fn word_defines(path: &Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (mut rows, mut zero) = (None, None);
+    let (mut tables, mut words) = (String::new(), String::new());
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = || format!("{}: line {} is no declaration of list words: {line}", path.display(), n + 1);
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let numbers: Vec<u32> =
+            parts[1..].iter().map(|p| p.parse()).collect::<Result<_, _>>().map_err(|_| bad())?;
+        match (parts[0], numbers.as_slice()) {
+            ("rows", &[n]) => rows = Some(n),
+            ("zero", &[index]) => zero = Some(index),
+            ("table", &[index, table]) => tables += &format!("T({index}u,{table}u)"),
+            ("word", &[index, table, entry]) => words += &format!("W({index}u,{table}u,{entry}u)"),
+            _ => return Err(bad()),
+        }
+    }
+    let rows = rows.ok_or_else(|| format!("{}: no `rows` line", path.display()))?;
+    let mut defines = vec![
+        format!("-DXIAOHU_LIST_WORDS={rows}u"),
+        format!("-DXIAOHU_WORD_TABLES={tables}"),
+        format!("-DXIAOHU_WORD_LIST={words}"),
+    ];
+    defines.extend(zero.map(|index: u32| format!("-DXIAOHU_WORD_ZERO={index}u")));
+    Ok(defines)
+}
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -366,7 +421,13 @@ fn replacements() {
     let local_shadow_avg_out = out.join("local-shadow-avg");
     let road_sample_grad_out = out.join("road-sample-grad");
     let loop_bounds_out = out.join("loop-bounds");
+    let short_wind_out = out.join("short-wind");
+    let short_chain_out = out.join("short-chain");
+    let group_vote_out = out.join("group-vote");
+    let pair_halves_out = out.join("pair-halves");
+    let short_pair_out = out.join("short-pair");
     let portable_out = out.join("portable");
+    let list_words_out = out.join("list-words");
     let intel_out = out.join("intel");
     let wide_intel_out = intel_out.join("heap-2097152");
     let wide_out = out.join("heap-2097152");
@@ -377,7 +438,13 @@ fn replacements() {
     let wide_local_shadow_avg_out = wide_out.join("local-shadow-avg");
     let wide_road_sample_grad_out = wide_out.join("road-sample-grad");
     let wide_loop_bounds_out = wide_out.join("loop-bounds");
+    let wide_short_wind_out = wide_out.join("short-wind");
+    let wide_short_chain_out = wide_out.join("short-chain");
+    let wide_group_vote_out = wide_out.join("group-vote");
+    let wide_pair_halves_out = wide_out.join("pair-halves");
+    let wide_short_pair_out = wide_out.join("short-pair");
     let wide_portable_out = wide_out.join("portable");
+    let wide_list_words_out = wide_out.join("list-words");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", candidate_sources.display());
     println!("cargo:rerun-if-changed={}", nvidia_small_sources.display());
@@ -393,8 +460,19 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", road_sample_grad_out.display());
     println!("cargo:rerun-if-changed={}", loop_bounds_out.display());
     println!("cargo:rerun-if-changed={}", wide_loop_bounds_out.display());
+    println!("cargo:rerun-if-changed={}", short_wind_out.display());
+    println!("cargo:rerun-if-changed={}", wide_short_wind_out.display());
+    println!("cargo:rerun-if-changed={}", short_chain_out.display());
+    println!("cargo:rerun-if-changed={}", wide_short_chain_out.display());
+    println!("cargo:rerun-if-changed={}", group_vote_out.display());
+    println!("cargo:rerun-if-changed={}", wide_group_vote_out.display());
+    for dir in [&pair_halves_out, &short_pair_out, &wide_pair_halves_out, &wide_short_pair_out] {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     println!("cargo:rerun-if-changed={}", portable_out.display());
     println!("cargo:rerun-if-changed={}", wide_portable_out.display());
+    println!("cargo:rerun-if-changed={}", list_words_out.display());
+    println!("cargo:rerun-if-changed={}", wide_list_words_out.display());
     println!("cargo:rerun-if-changed={}", intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_intel_out.display());
     println!("cargo:rerun-if-changed={}", wide_out.display());
@@ -460,6 +538,7 @@ fn replacements() {
         heap_size: Option<u32>,
         rt_counters: bool,
         define: Option<&'static str>,
+        words: Vec<String>,
     }
 
     let mut failed: Vec<String> = Vec::new();
@@ -473,7 +552,7 @@ fn replacements() {
         ) else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "words") {
             continue;
         }
         let Some(profile) = profile(name) else {
@@ -484,7 +563,7 @@ fn replacements() {
             continue;
         };
         if kind != "hlsl" {
-            // A `.views`/`.interface` is data for the `.hlsl` of the same
+            // A `.views`/`.interface`/`.words` is data for the `.hlsl` of the same
             // name (the stem): one without it would be copied for nothing.
             let source = sources.join(format!("{name}.hlsl"));
             if !source.is_file() {
@@ -515,9 +594,18 @@ fn replacements() {
         let needs_portable = source
             .lines()
             .any(|line| line.trim_start().starts_with("#include") && line.contains(PORTABLE_INCLUDE));
+        let needs_short_chain = source.contains(SHORT_CHAIN_DEFINE);
+        let needs_pair_halves = source.contains(PAIR_HALVES_DEFINE);
+        let needs_short_pair = source.contains(SHORT_PAIR_DEFINE);
         let needs_loop_bounds = source
             .lines()
             .any(|line| line.trim_start().starts_with("#include") && line.contains(LOOP_BOUNDS_INCLUDE));
+        let needs_short_wind = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(SHORT_WIND_INCLUDE));
+        let needs_group_vote = source
+            .lines()
+            .any(|line| line.trim_start().starts_with("#include") && line.contains(GROUP_VOTE_INCLUDE));
         let mut variants: Vec<(PathBuf, &'static str, Option<u32>, bool, Option<&'static str>)> =
             vec![(out.clone(), "-O3", uses_layout.then_some(1_000_000), false, None)];
         if name == "191ecaed66eea3b1.compute" {
@@ -555,6 +643,26 @@ fn replacements() {
             let heap_size = uses_layout.then_some(1_000_000);
             variants.push((loop_bounds_out.clone(), "-O3", heap_size, false, Some(LOOP_BOUNDS_DEFINE)));
         }
+        if needs_short_wind {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((short_wind_out.clone(), "-O3", heap_size, false, Some(SHORT_WIND_DEFINE)));
+        }
+        if needs_short_chain {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((short_chain_out.clone(), "-O3", heap_size, false, Some(SHORT_CHAIN_DEFINE)));
+        }
+        if needs_group_vote {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((group_vote_out.clone(), "-O3", heap_size, false, Some(GROUP_VOTE_DEFINE)));
+        }
+        if needs_pair_halves {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((pair_halves_out.clone(), "-O3", heap_size, false, Some(PAIR_HALVES_DEFINE)));
+        }
+        if needs_short_pair {
+            let heap_size = uses_layout.then_some(1_000_000);
+            variants.push((short_pair_out.clone(), "-O3", heap_size, false, Some(SHORT_PAIR_DEFINE)));
+        }
         if uses_layout {
             variants.push((wide_out.clone(), "-O3", Some(2_097_152), false, None));
             if name == "191ecaed66eea3b1.compute" {
@@ -590,6 +698,50 @@ fn replacements() {
             if needs_loop_bounds {
                 variants.push((wide_loop_bounds_out.clone(), "-O3", Some(2_097_152), false, Some(LOOP_BOUNDS_DEFINE)));
             }
+            if needs_short_wind {
+                variants.push((wide_short_wind_out.clone(), "-O3", Some(2_097_152), false, Some(SHORT_WIND_DEFINE)));
+            }
+            if needs_short_chain {
+                variants.push((wide_short_chain_out.clone(), "-O3", Some(2_097_152), false, Some(SHORT_CHAIN_DEFINE)));
+            }
+            if needs_group_vote {
+                variants.push((wide_group_vote_out.clone(), "-O3", Some(2_097_152), false, Some(GROUP_VOTE_DEFINE)));
+            }
+            if needs_pair_halves {
+                variants.push((wide_pair_halves_out.clone(), "-O3", Some(2_097_152), false, Some(PAIR_HALVES_DEFINE)));
+            }
+            if needs_short_pair {
+                variants.push((wide_short_pair_out.clone(), "-O3", Some(2_097_152), false, Some(SHORT_PAIR_DEFINE)));
+            }
+        }
+        let words_file = sources.join(format!("{name}.words"));
+        if words_file.is_file() {
+            match word_defines(&words_file) {
+                Err(e) => failed.push(e),
+                Ok(words) => {
+                    let heaps = if uses_layout {
+                        vec![(&list_words_out, Some(1_000_000)), (&wide_list_words_out, Some(2_097_152))]
+                    } else {
+                        vec![(&list_words_out, None)]
+                    };
+                    for (dir, heap_size) in heaps {
+                        let rel_dir = dir.strip_prefix(&out).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                        let dxil_name = format!("{name}.dxil");
+                        expected_rel.insert(rel_dir.join(&dxil_name));
+                        variant_specs.push(VariantSpec {
+                            path: path.clone(),
+                            from: from.max(modified(&words_file)),
+                            to: dir.join(dxil_name),
+                            profile,
+                            opt_flag: "-O3",
+                            heap_size,
+                            rt_counters: false,
+                            define: None,
+                            words: words.clone(),
+                        });
+                    }
+                }
+            }
         }
         for (dir, opt_flag, heap_size, rt_counters, define) in variants {
             let rel_dir = dir
@@ -606,6 +758,7 @@ fn replacements() {
                 heap_size,
                 rt_counters,
                 define,
+                words: Vec::new(),
             });
         }
     }
@@ -664,6 +817,7 @@ fn replacements() {
                     heap_size,
                     rt_counters,
                     define: None,
+                    words: Vec::new(),
                 });
             }
         }
@@ -738,6 +892,7 @@ fn replacements() {
                     heap_size,
                     rt_counters: false,
                     define: None,
+                    words: Vec::new(),
                 });
             }
         }
@@ -763,6 +918,7 @@ fn replacements() {
         Option<u32>,
         bool,
         Option<&'static str>,
+        Vec<String>,
     )> = Vec::new();
     for spec in variant_specs {
         if modified(&spec.to).is_some_and(|made| Some(made) >= spec.from && Some(made) >= include) {
@@ -776,6 +932,7 @@ fn replacements() {
             spec.heap_size,
             spec.rt_counters,
             spec.define,
+            spec.words,
         ));
     }
     if !jobs.is_empty() {
@@ -790,10 +947,13 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((from, to, profile, opt_flag, heap_size, rt_counters, define)) = jobs.get(index) else {
+                        let Some((from, to, profile, opt_flag, heap_size, rt_counters, define, words)) = jobs.get(index)
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, opt_flag, *heap_size, *rt_counters, *define) {
+                        if let Err(e) =
+                            compile(&compiler, from, to, profile, opt_flag, *heap_size, *rt_counters, *define, words)
+                        {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -819,4 +979,45 @@ fn replacements() {
             listed.join(", ")
         );
     }
+    let untracked = shader_sources::find_untracked_outputs(&out, &expected_rel)
+        .unwrap_or_else(|e| panic!("{e}"));
+    if !untracked.is_empty() {
+        let shown: Vec<String> = untracked
+            .iter()
+            .take(10)
+            .map(|p| p.display().to_string())
+            .collect();
+        let extra = untracked.len().saturating_sub(shown.len());
+        let tail = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        println!(
+            "cargo:warning=target/shader-replace holds {} untracked replacement file(s) not produced by this build: {}{}",
+            untracked.len(),
+            shown.join(", "),
+            tail
+        );
+    }
+    write_replace_manifest(&out, &expected_rel);
+}
+
+/// Emits `OUT_DIR/shader_replace_manifest.rs` with the sorted `(relative_path, blake3)` table of
+/// every file in `expected_rel`, so the executable can refuse stray or stale replacement files.
+fn write_replace_manifest(out: &Path, expected_rel: &std::collections::BTreeSet<PathBuf>) {
+    let mut entries: Vec<(String, [u8; 32])> = Vec::with_capacity(expected_rel.len());
+    for rel in expected_rel {
+        let path = out.join(rel);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("{}: cannot read compiled replacement output for manifest: {e}", path.display()));
+        let norm = rel.to_string_lossy().replace('\\', "/");
+        entries.push((norm, *blake3::hash(&bytes).as_bytes()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let body = shader_sources::format_manifest_rs(&entries);
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let dst = out_dir.join("shader_replace_manifest.rs");
+    shader_sources::write_if_changed(&dst, body.as_bytes())
+        .unwrap_or_else(|e| panic!("{}: {e}", dst.display()));
 }

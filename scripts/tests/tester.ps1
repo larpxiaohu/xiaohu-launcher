@@ -115,8 +115,8 @@ $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss-fff')
 $own = @("2026-12-24T01:02:03.000001Z  INFO xiaohu_gpu: started do=$do", '2026-12-24T01:02:03.000002Z  INFO xiaohu: opened C:\Users\Sam Sample\Documents\Secret Folder\a.sav',
     "2026-12-24T01:02:03.000004Z  INFO xiaohu_hle::modules::wasapi: audio: WASAPI endpoint opened name=Headphones (Kim's AirPods) flow=0 role=0",
     "2026-12-24T01:02:03.000003Z  INFO xiaohu: user $env:USERNAME says hello to sam@example.com", '2026-12-24T01:02:03.000004Z  INFO xiaohu_gpu: frame ms=16.6 no slash here')
-[IO.File]::WriteAllLines((Join-Path $logs "xiaohu-v3-$stamp-1.log"), [string[]]$own)
-[IO.File]::WriteAllLines((Join-Path $logs "victory-nvidia-$stamp-2.log"), [string[]](@("# xiaohu=v9 exe=victory.exe switches: X='D:\Private\x'") + @($own | ForEach-Object { "$([char]27)[2m$_$([char]27)[0m" })))
+[IO.File]::WriteAllLines((Join-Path $logs "xiaohu-v3-$($stamp)1.log"), [string[]]$own)
+[IO.File]::WriteAllLines((Join-Path $logs "victory-nvidia-$($stamp)2.log"), [string[]](@("# xiaohu=v9 exe=victory.exe switches: X='D:\Private\x'") + @($own | ForEach-Object { "$([char]27)[2m$_$([char]27)[0m" })))
 [IO.File]::AppendAllText((Join-Path $logs 'launcher-leftover.log'), "2026-12-24T01:02:03.000Z decision=none`n")
 [IO.File]::WriteAllText((Join-Path $repo 'xiaohu-v3-logs-1.zip'), 'the launcher''s own bundle')
 if ($do -eq 'save') {

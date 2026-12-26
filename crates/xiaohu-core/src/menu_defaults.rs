@@ -26,5 +26,9 @@ pub const ROAD_AHEAD: bool = false;
 pub const CONSOLE_PACE: bool = false;
 /// "Quicker controls (experimental)" (`XIAOHU_BRAIN`, `xiaohu_gpu::brain`).
 pub const ADAPTIVE_FRAME: bool = false;
+/// "Neural forecast (experimental)" (`XIAOHU_BRAIN_NEURAL`, `xiaohu_gpu::brain`).
+pub const NEURAL_FORECAST: bool = false;
 /// "Skip what you can't see (experimental)" (`XIAOHU_SKIP_HIDDEN`, `xiaohu_gpu::brain`).
 pub const SKIP_HIDDEN: bool = false;
+/// "Tune for this PC (experimental)" (`XIAOHU_TUNE`, `xiaohu_gpu::tuner`).
+pub const TUNE_PC: bool = false;

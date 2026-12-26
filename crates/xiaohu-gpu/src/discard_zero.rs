@@ -213,6 +213,57 @@ pub(crate) fn mode() -> DiscardZeroMode {
 }
 
 /// Normalized target layout category for discard classification.
+/// `XIAOHU_AT="7100 zero_fill=0"`: from here on no pooled texture is given
+/// zeros as it is taken into use. FOR MEASURING ONLY: the most that leaving
+/// out zero-fills can ever win, clears and the waits behind them together.
+/// The picture may be wrong meanwhile and for a while after (what is read
+/// before it is written holds another texture's bytes, and histories keep
+/// that), so no judgement of the picture in or behind such a stretch.
+static FILLS_LEFT_OUT: AtomicBool = AtomicBool::new(false);
+/// Fills left out since the word was last set to `0`.
+static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
+static LEFT_OUT_FROM: AtomicU64 = AtomicU64::new(0);
+
+/// The frame plan's word `zero_fill`: `1` as ever, `0` none.
+pub(crate) fn ask_fill(value: &str) -> bool {
+    let out = match value {
+        "0" | "off" => true,
+        "1" | "on" => false,
+        _ => return false,
+    };
+    let frame = crate::frame::current();
+    if FILLS_LEFT_OUT.swap(out, Relaxed) == out {
+        return true;
+    }
+    if out {
+        LEFT_OUT.store(0, Relaxed);
+        LEFT_OUT_FROM.store(frame, Relaxed);
+    } else {
+        let frames = frame.saturating_sub(LEFT_OUT_FROM.load(Relaxed)).max(1);
+        let fills = LEFT_OUT.load(Relaxed);
+        tracing::info!(
+            fills,
+            frames,
+            a_frame = fills / frames,
+            "alias pool: zero-fills left out for measuring (XIAOHU_AT zero_fill=0), given again from here"
+        );
+    }
+    true
+}
+
+/// Whether fills are left out ([`ask_fill`]): asked once for a `Barrier` call,
+/// so that all of it goes by one answer.
+#[inline]
+pub(crate) fn fills_left_out() -> bool {
+    FILLS_LEFT_OUT.load(Relaxed)
+}
+
+/// A fill the card would have run was left out (not a second look at the same
+/// entry).
+pub(crate) fn note_fill_left_out() {
+    LEFT_OUT.fetch_add(1, Relaxed);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum AfterLayout {
     /// `LAYOUT_UNORDERED_ACCESS` (`0x3`), `LAYOUT_DIRECT_UNORDERED_ACCESS`
@@ -1130,6 +1181,19 @@ mod tests {
 
     fn tex2d(format: u32, w: u32, h: u32, mips: u32, layout: AfterLayout) -> TexClass {
         TexClass { format, width: w, height: h, depth: 1, mips, layers: 1, layout }
+    }
+
+    // (The switch is one for the process and other tests read barriers beside
+    // this one: it is never turned to `0` here.)
+    #[test]
+    fn the_frame_plan_word_takes_only_its_values_and_starts_as_ever() {
+        assert!(!fills_left_out());
+        assert!(ask_fill("1") && ask_fill("on"));
+        for bad in ["", "2", "none", "yes "] {
+            assert!(!ask_fill(bad), "{bad}");
+        }
+        assert!(!fills_left_out());
+        assert_eq!(LEFT_OUT.load(Relaxed), 0);
     }
 
     #[test]

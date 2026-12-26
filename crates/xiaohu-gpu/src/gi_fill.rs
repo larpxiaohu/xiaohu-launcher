@@ -33,6 +33,7 @@
 //! sparse regions (default since 3.3.5); `1`: holes only; `0` / `off` / `false`: off.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -94,7 +95,7 @@ fn rough_source() -> String {
 }
 
 fn build_rough(device: &ID3D12Device) -> Option<Pass> {
-    make_from(device, &rough_source(), s!("smooth"))
+    make_named(device, &rough_source(), s!("smooth"), "layer: GI hole fill")
         .inspect_err(|error| tracing::warn!(%error, "GI fill: no pass for rough pixels alone; the plain one runs"))
         .ok()
 }
@@ -122,13 +123,13 @@ fn build_fill(device: &ID3D12Device) -> Option<Pass> {
 }
 
 fn build_packed(device: &ID3D12Device) -> Option<Pass> {
-    make_from(device, SMOOTH_PACKED_SOURCE, s!("smooth"))
+    make_named(device, SMOOTH_PACKED_SOURCE, s!("smooth"), "layer: GI specular fill")
         .inspect_err(|error| tracing::warn!(%error, "GI fill of the specular light unavailable"))
         .ok()
 }
 
 fn build_despeckle(device: &ID3D12Device) -> Option<Pass> {
-    make_from(device, DESPECKLE_SOURCE, s!("despeckle"))
+    make_named(device, DESPECKLE_SOURCE, s!("despeckle"), "layer: GI speck removal")
         .inspect_err(|error| tracing::warn!(%error, "GI speck removal unavailable"))
         .ok()
 }
@@ -152,14 +153,20 @@ pub(crate) fn prewarm(device: &ID3D12Device) {
     let spawned = std::thread::Builder::new().name("xiaohu-gi-prewarm".into()).spawn(move || {
         let device = device;
         let start = std::time::Instant::now();
-        if on() && quick_both() {
-            QUICK_BOTH_PASS.get_or_init(|| build_quick_both(&device.0));
+        // (All of them where the frame plan changes the set: none is made in a frame then.)
+        let sets = sets_ahead(&std::env::var("XIAOHU_AT").unwrap_or_default(), set());
+        if on() && both_fits() {
+            for &set in &sets {
+                both_pass(&device.0, set);
+            }
         }
         if despeckle_mode() == 3 {
             LONE_PASS.get_or_init(|| build_lone(&device.0));
         }
-        if despeckle_on() && quick() {
-            QUICK_DESPECKLE_PASS.get_or_init(|| build_quick_despeckle(&device.0));
+        if despeckle_on() {
+            for &set in &sets {
+                despeckle_pass(&device.0, set);
+            }
         }
         if on() {
             FILL_PASS.get_or_init(|| build_fill(&device.0));
@@ -484,7 +491,7 @@ fn lone_source() -> String {
 }
 
 fn build_lone(device: &ID3D12Device) -> Option<Pass> {
-    make_from(device, &lone_source(), s!("despeckle"))
+    make_named(device, &lone_source(), s!("despeckle"), "layer: GI speck removal")
         .inspect_err(|error| tracing::warn!(%error, "GI speck removal: no pass for mode 3; mode 2 runs"))
         .ok()
 }
@@ -587,46 +594,163 @@ const QUICK_GROUP: u32 = 16;
 /// How far mode 2's sums go out in the quick shader: [`radius`] unset.
 const QUICK_REACH: u32 = 2;
 
-static QUICK_BOTH_PASS: OnceLock<Option<Pass>> = OnceLock::new();
-static QUICK_DESPECKLE_PASS: OnceLock<Option<Pass>> = OnceLock::new();
+/// By [`Set`]: the quick set, and the one that skips.
+static QUICK_BOTH_PASS: [OnceLock<Option<Pass>>; 2] = [const { OnceLock::new() }; 2];
+static QUICK_DESPECKLE_PASS: [OnceLock<Option<Pass>>; 2] = [const { OnceLock::new() }; 2];
 
-/// `XIAOHU_GI_FILL_FAST=1` (or `VICTORY_GI_FILL_FAST=1`, default OFF): the fill of the diffuse and the specular light in
-/// one dispatch, and the speck removal, by shaders with the same sums and less work ([`QUICK`]). Where one cannot be
-/// made or does not fit (another `XIAOHU_GI_FILL_RADIUS`, no specular image), the plain passes run.
-pub(crate) fn quick() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST")
+/// Which shaders the fill and the speck removal run by: the same picture from each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Set {
+    Plain = 0,
+    Quick = 1,
+    /// The quick set with `SKIP` ([`QUICK`]).
+    Skip = 2,
+}
+
+impl Set {
+    fn of(number: u8) -> Option<Set> {
+        [Set::Plain, Set::Quick, Set::Skip].into_iter().find(|set| *set as u8 == number)
+    }
+
+    /// Its place among the quick passes.
+    fn place(self) -> Option<usize> {
+        (self as usize).checked_sub(1)
+    }
+}
+
+/// The [`Set`] of `XIAOHU_AT` (`gi_fast=`), or [`NOT_SAID`].
+static SAID: AtomicU8 = AtomicU8::new(NOT_SAID);
+const NOT_SAID: u8 = u8::MAX;
+
+/// The set that runs now.
+fn set() -> Set {
+    Set::of(SAID.load(Relaxed)).unwrap_or_else(asked_set)
+}
+
+/// The set the switches ask for.
+fn asked_set() -> Set {
+    static SET: OnceLock<Set> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let skip = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_SKIP", "VICTORY_GI_FILL_SKIP");
+        let quick = xiaohu_core::switch::on_either("XIAOHU_GI_FILL_FAST", "VICTORY_GI_FILL_FAST")
             || crate::roomy_card::on(crate::roomy_card::Item::GiFill);
-        tracing::info!(on, "GI fill and speck removal with less work, the same picture (XIAOHU_GI_FILL_FAST)");
-        on
+        let set = set_from(skip, quick);
+        tracing::info!(
+            ?set,
+            "GI fill and speck removal with less work, the same picture (XIAOHU_GI_FILL_FAST: Quick, XIAOHU_GI_FILL_SKIP: Skip)"
+        );
+        set
     })
+}
+
+fn set_from(skip: bool, quick: bool) -> Set {
+    match (skip, quick) {
+        (true, _) => Set::Skip,
+        (false, true) => Set::Quick,
+        (false, false) => Set::Plain,
+    }
+}
+
+/// `XIAOHU_AT="<frame> gi_fast=0|1|2"`: plain, quick, skip from the next pass on. All three are built ahead where
+/// `XIAOHU_AT` has the word ([`prewarm`]).
+pub(crate) fn ask(number: u8) -> bool {
+    let known = Set::of(number).is_some();
+    if known {
+        SAID.store(number, Relaxed);
+    }
+    known
+}
+
+/// The switches decide again (`crate::live_words`).
+pub(crate) fn as_set() {
+    SAID.store(NOT_SAID, Relaxed);
+}
+
+/// Whether the passes of [`Set::Skip`] are there, so that [`ask`] with 2 makes none in a frame. Asked for the first
+/// time, a thread of its own makes them. True as well where neither the fill nor the speck removal would take them.
+pub(crate) fn skip_ready() -> bool {
+    static BEGUN: std::sync::Once = std::sync::Once::new();
+    let fill = on() && both_fits();
+    let specks = despeckle_on() && despeckle_mode() != 3;
+    let place = Set::Skip as usize - 1;
+    if (!fill || QUICK_BOTH_PASS[place].get().is_some()) && (!specks || QUICK_DESPECKLE_PASS[place].get().is_some()) {
+        return true;
+    }
+    if host().is_none() {
+        return false;
+    }
+    BEGUN.call_once(|| {
+        let made = std::thread::Builder::new().name("xiaohu-gi-skip".into()).spawn(move || {
+            let Some(host) = host() else { return };
+            if fill {
+                both_pass(&host.device, Set::Skip);
+            }
+            if specks {
+                despeckle_pass(&host.device, Set::Skip);
+            }
+        });
+        if let Err(error) = made {
+            tracing::warn!(%error, "GI fill: no thread to make the passes with less work on");
+        }
+    });
+    false
+}
+
+/// The sets [`prewarm`] makes: `now`, the one that runs, and those the frame plan `plan` (`XIAOHU_AT`) changes to
+/// while the title runs: `gi_fast=` to any, `small=` (`crate::live_words`) to [`Set::Skip`] and back.
+fn sets_ahead(plan: &str, now: Set) -> Vec<Set> {
+    if plan.contains("gi_fast=") {
+        vec![Set::Quick, Set::Skip]
+    } else if plan.contains("small=") && now != Set::Skip {
+        vec![now, Set::Skip]
+    } else {
+        vec![now]
+    }
+}
+
+/// Whether a quick set runs (`XIAOHU_GI_FILL_FAST=1` or `XIAOHU_GI_FILL_SKIP=1`, both default OFF): the fill of the
+/// diffuse and the specular light in one dispatch, and the speck removal, by shaders with the same sums and less work
+/// ([`QUICK`]). Where one cannot be made or does not fit (another `XIAOHU_GI_FILL_RADIUS`, no specular image), the plain
+/// passes run.
+pub(crate) fn quick() -> bool {
+    set() != Set::Plain
 }
 
 /// Whether [`both`] can stand for [`after`] and [`after_packed`]: mode 2 at the reach it is written for, and without
 /// [`rough_only`], which it does not know.
 pub(crate) fn quick_both() -> bool {
-    quick() && mode() == 2 && radius() == QUICK_REACH && specular_on() && !rough_only()
+    quick() && both_fits()
+}
+
+fn both_fits() -> bool {
+    mode() == 2 && radius() == QUICK_REACH && specular_on() && !rough_only()
+}
+
+/// The lines ahead of [`QUICK`] for a set and for the check.
+fn quick_defines(set: Set, apart: bool) -> String {
+    let skip = if set == Set::Skip { "#define SKIP\n" } else { "" };
+    format!("{skip}{}", if apart { "#define APART\n" } else { "" })
 }
 
 /// The fill's quick text; `apart`: reading images of their own (the check).
-fn quick_both_source(apart: bool) -> String {
+fn quick_both_source(set: Set, apart: bool) -> String {
     let more = if apart { ", DescriptorTable(UAV(u2, numDescriptors = 2))" } else { "" };
-    let apart = if apart { "#define APART\n" } else { "" };
+    let defines = quick_defines(set, apart);
     format!(
         "#define RS \"RootConstants(num32BitConstants=12, b0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1)), \
-         DescriptorTable(SRV(t0)){more}\"\n#define REACH {QUICK_REACH}\n{apart}{QUICK}"
+         DescriptorTable(SRV(t0)){more}\"\n#define REACH {QUICK_REACH}\n{defines}{QUICK}"
     )
 }
 
 /// The speck removal's quick text, for a mode of [`despeckle_mode`].
-fn quick_despeckle_source(mode: u32, apart: bool) -> String {
+fn quick_despeckle_source(set: Set, mode: u32, apart: bool) -> String {
     let more = if apart { ", DescriptorTable(UAV(u2, numDescriptors = 2))" } else { "" };
-    let apart = if apart { "#define APART\n" } else { "" };
+    let defines = quick_defines(set, apart);
     let reach = if mode >= 2 { 3 } else { 2 };
     format!(
         "#define RS \"RootConstants(num32BitConstants=12, b0), DescriptorTable(UAV(u0)), DescriptorTable(SRV(t0)){more}\"\n\
-         #define DESPECKLE\n#define REACH {reach}\n{apart}{QUICK}"
+         #define DESPECKLE\n#define REACH {reach}\n{defines}{QUICK}"
     )
 }
 
@@ -634,16 +758,31 @@ fn quick_words([w, h]: [u32; 2], level: u32) -> [u32; QUICK_CONSTANTS as usize] 
     [w, h, level, 0, 1, 2, 3, 4, 5, 6, 7, 8]
 }
 
-fn build_quick_both(device: &ID3D12Device) -> Option<Pass> {
-    make_from(device, &quick_both_source(false), s!("fill_both"))
-        .inspect_err(|error| tracing::warn!(%error, "GI fill: no quick pass; the plain ones run"))
+fn build_quick_both(device: &ID3D12Device, set: Set) -> Option<Pass> {
+    make_named(device, &quick_both_source(set, false), s!("fill_both"), "layer: GI hole fill")
+        .inspect_err(|error| tracing::warn!(%error, ?set, "GI fill: no quick pass; the plain ones run"))
         .ok()
 }
 
-fn build_quick_despeckle(device: &ID3D12Device) -> Option<Pass> {
-    make_from(device, &quick_despeckle_source(despeckle_mode(), false), s!("despeckle"))
-        .inspect_err(|error| tracing::warn!(%error, "GI speck removal: no quick pass; the plain one runs"))
+fn build_quick_despeckle(device: &ID3D12Device, set: Set) -> Option<Pass> {
+    make_named(device, &quick_despeckle_source(set, despeckle_mode(), false), s!("despeckle"), "layer: GI speck removal")
+        .inspect_err(|error| tracing::warn!(%error, ?set, "GI speck removal: no quick pass; the plain one runs"))
         .ok()
+}
+
+/// The pass of `set` that stands for both fills, made if it is not yet; none for the plain set.
+fn both_pass(device: &ID3D12Device, set: Set) -> Option<&'static Pass> {
+    QUICK_BOTH_PASS[set.place()?].get_or_init(|| build_quick_both(device, set)).as_ref()
+}
+
+/// The speck removal of `set`, made if it is not yet; none for the plain set.
+fn despeckle_pass(device: &ID3D12Device, set: Set) -> Option<&'static Pass> {
+    QUICK_DESPECKLE_PASS[set.place()?].get_or_init(|| build_quick_despeckle(device, set)).as_ref()
+}
+
+/// Said at the first pass of each set: that it runs.
+fn say_first(said: &[std::sync::Once; 3], set: Set, say: impl FnOnce()) {
+    said[set as usize].call_once(say);
 }
 
 /// [`after`] and [`after_packed`] in one dispatch, over the diffuse light `image` and the specular light `specular`, both
@@ -656,7 +795,8 @@ pub(crate) fn both(
     depth: D3D12_GPU_DESCRIPTOR_HANDLE,
 ) -> bool {
     let Some(host) = host() else { return false };
-    let Some(pass) = QUICK_BOTH_PASS.get_or_init(|| build_quick_both(&host.device)) else {
+    let set = set();
+    let Some(pass) = both_pass(&host.device, set) else {
         return false;
     };
     let size = [desc.Width as u32, desc.Height];
@@ -677,9 +817,12 @@ pub(crate) fn both(
         l.Dispatch(size[0].div_ceil(QUICK_GROUP), size[1].div_ceil(QUICK_GROUP), 1);
     }
     crate::barriers::uav_wait(list);
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::info!(width = size[0], height = size[1], "GI hole and specular fill recorded in one quick pass (first time)");
+    if set == Set::Skip {
+        crate::live_words::small_did();
+    }
+    static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+    say_first(&FIRST, set, || {
+        tracing::info!(width = size[0], height = size[1], ?set, "GI hole and specular fill recorded in one quick pass (first time), 1 a frame");
     });
     true
 }
@@ -698,11 +841,8 @@ pub(crate) fn despeckle(
     } else {
         None
     };
-    let quick = if quick() && lone.is_none() {
-        QUICK_DESPECKLE_PASS.get_or_init(|| build_quick_despeckle(&host()?.device)).as_ref()
-    } else {
-        None
-    };
+    let set = set();
+    let quick = if lone.is_none() { host().and_then(|host| despeckle_pass(&host.device, set)) } else { None };
     let plain = || DESPECKLE_PASS.get_or_init(|| build_despeckle(&host()?.device)).as_ref();
     let Some(pass) = lone.or(quick).or_else(plain) else {
         return false;
@@ -730,9 +870,12 @@ pub(crate) fn despeckle(
         l.Dispatch(w.div_ceil(group), h.div_ceil(group), 1);
     }
     crate::barriers::uav_wait(list);
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::info!(width = w, height = h, quick = quick.is_some(), lone = lone.is_some(), "GI speck removal recorded (first time)");
+    if set == Set::Skip && quick.is_some() {
+        crate::live_words::small_did();
+    }
+    static FIRST: [std::sync::Once; 3] = [const { std::sync::Once::new() }; 3];
+    say_first(&FIRST, set, || {
+        tracing::info!(width = w, height = h, ?set, quick = quick.is_some(), lone = lone.is_some(), "GI speck removal recorded (first time), 1 a frame");
     });
     true
 }
@@ -749,7 +892,19 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
     // Each source has its own `#define RS`: the smooth one adds the depth table.
     let (source, entry) = if mode() == 2 { (SMOOTH_SOURCE, s!("smooth")) } else { (SOURCE, s!("fill")) };
-    make_from(device, source, entry)
+    make_named(device, source, entry, "layer: GI hole fill")
+}
+
+/// [`make_from`], with a name for a recording of the card's work ([`crate::host::name`]).
+pub(crate) fn make_named(
+    device: &ID3D12Device,
+    source: &str,
+    entry: windows::core::PCSTR,
+    name: &'static str,
+) -> windows::core::Result<Pass> {
+    let pass = make_from(device, source, entry)?;
+    crate::host::name(&pass.pipeline, || name.to_owned());
+    Ok(pass)
 }
 
 pub(crate) fn make_from(device: &ID3D12Device, source: &str, entry: windows::core::PCSTR) -> windows::core::Result<Pass> {
@@ -906,6 +1061,28 @@ mod tests {
         assert!(!on_from(Some("0")));
         assert!(!on_from(Some("off")));
         assert!(!on_from(Some("FALSE")));
+    }
+
+    #[test]
+    fn the_sets_by_switch_and_by_number() {
+        assert_eq!(set_from(false, false), Set::Plain);
+        assert_eq!(set_from(false, true), Set::Quick);
+        assert_eq!(set_from(true, false), Set::Skip);
+        assert_eq!(set_from(true, true), Set::Skip);
+        assert_eq!([0, 1, 2, 3, NOT_SAID].map(Set::of), [Some(Set::Plain), Some(Set::Quick), Some(Set::Skip), None, None]);
+        assert_eq!([Set::Plain, Set::Quick, Set::Skip].map(Set::place), [None, Some(0), Some(1)]);
+        assert!(!ask(3), "no such set");
+    }
+
+    #[test]
+    fn what_the_frame_plan_changes_to_is_made_ahead() {
+        assert_eq!(sets_ahead("", Set::Plain), [Set::Plain]);
+        assert_eq!(sets_ahead("3000 copies=1", Set::Quick), [Set::Quick]);
+        assert_eq!(sets_ahead("3000 gi_fast=1", Set::Plain), [Set::Quick, Set::Skip]);
+        assert_eq!(sets_ahead("3000-9000/600 small=1|0", Set::Plain), [Set::Plain, Set::Skip]);
+        assert_eq!(sets_ahead("3000 small=1", Set::Quick), [Set::Quick, Set::Skip]);
+        assert_eq!(sets_ahead("3000 small=1", Set::Skip), [Set::Skip]);
+        assert_eq!(sets_ahead("3000 small=1, 4000 gi_fast=0", Set::Plain), [Set::Quick, Set::Skip]);
     }
 
     #[test]

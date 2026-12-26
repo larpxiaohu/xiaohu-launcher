@@ -11,7 +11,9 @@ Xiaohu builds on other people's work. Thank you to:
 - **JustCity** (JustNowaa/JustCity): ideas from comparing builds.
 - **foxhound**: ideas from comparing builds.
 - **Coroq** (InternalEXE/coroq, GPL-3.0-or-later): ideas for timers, memory, controllers, start and window handling, and places
-  it found in the game. The code for them here is our own.
+  it found in the game. The code for them here is our own, but for the march through fog, air and clouds
+  (`shaders/replace-candidates/fog_march.hlsli`): taken over from it and changed, copyright (C) 2026 the Coroq
+  contributors.
 - **vi-ultrawide** (outcome/vi-ultrawide): the ultrawide HUD idea.
 - NVIDIA DLSS, frame generation, Reflex and Streamline; AMD FSR; Intel XeSS: upscaling and frame generation.
 - Tracy and PresentMon: measuring frame times.

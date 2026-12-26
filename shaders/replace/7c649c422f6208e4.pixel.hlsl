@@ -115,10 +115,11 @@
 // Names are the decompile's; what the title calls the values is not known.
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };   // ud[2].x table A (dword 8), .y table B (dword 9)
+XIAOHU_USER_DATA(ud, 3)   // ud[2].x table A (dword 8), .y table B (dword 9)
 
-ByteAddressBuffer _9 : register(t252, space1);    // the tables' lists of view slots
+XIAOHU_TABLE_LISTS(_9)    // the tables' lists of view slots
 ByteAddressBuffer _10 : register(t253, space1);   // per slot, the raw view's shift
 
 SamplerState _12 : register(s0, space0);

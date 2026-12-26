@@ -93,6 +93,76 @@ words), else 4,096. The macros are in `loop_bounds.hlsli`; a source that include
 compiled once more with `XIAOHU_LOOP_BOUNDS` into `loop-bounds/` and `heap-2097152/loop-bounds/`, which
 `XIAOHU_REPLACE_LOOP_BOUNDS=1` (the default on Intel cards) loads. Without the define each macro is its first argument.
 
+## Builds with list words
+
+The word of a view's slot in a table's list (`t252`, below) is the first of a chain of dependent reads: word, shift or
+constants, view. The console layout leaves most user-data dwords of these programs empty (15 of 20 in a draw stage), so
+the host can put the words there, and the program reads them from its root constants.
+
+A source declares its user data and its lists through `list_words.hlsli`:
+
+```hlsl
+#include "list_words.hlsli"
+XIAOHU_USER_DATA(ud, 5)          // cbuffer UserData : register(b0, space0) { uint4 ud[5]; };
+XIAOHU_TABLE_LISTS(table_lists)  // ByteAddressBuffer table_lists : register(t252, space1);
+```
+
+and reads both as it would read those. The ordinary build sees the two declarations in the comments, the same bytes as
+before. With `<hash>.<stage>.words` beside the source it is compiled once more into `list-words/` (and
+`heap-2097152/list-words/`), which `XIAOHU_LIST_WORDS` loads on an NVIDIA card: there every read at a fixed place whose
+word is in the file is a root constant, by itself, and all others stay reads of the lists.
+A read at a place the program works out itself goes through `XIAOHU_COMPUTED(table_lists)`, or the word is looked for
+among all of them. The file, one per line:
+
+```
+rows 5            # rows of root constants (a draw stage keeps the rows it has)
+zero 17           # the dword of the host's zero, in every graphics program: it is added to each row
+table 8 0         # dword 8 holds the offset of the view table at root parameter 0
+word 0 0 86       # dword 0, empty in the console layout, holds the word of entry 86 of that table
+```
+
+`scripts/list_words.py` makes these files: from a game log (the interfaces) and the compiler (the entries). Run it after
+a change of a source that reads another entry; an entry without a word is only slower. The loader compares the file with
+the interface of the translation and takes the ordinary build, with a warning, where they do not fit.
+
+`short_wind.hlsli` works the same way (`XIAOHU_SHORT_WIND`, `short-wind/`, `XIAOHU_FOLIAGE_SHORT_WIND=1`): the foliage
+of the sun's shadow maps without the wind work its result drops.
+
+## Mesh programs with a shorter chain of reads
+
+A mesh group holds the room for its vertices from its start to its end, and on an NVIDIA card (RTX 4070, measured)
+that room is what the surface draws run out of: two or three groups a core. So the time of a draw is the time ONE
+group takes, and that is the number of memory reads standing one behind the other, not the number of reads. A
+branch round a read costs most: the wave has to wait before it can go on.
+
+`world_mesh_short.hlsli` and `foliage_mesh_short.hlsli` are the four programs' other form: 32 threads with four
+vertices each, every read sent as soon as its address is known, branches only on what is known early or on whole
+pieces of work. The sums are those of the ordinary form. A source that names `XIAOHU_SHORT_CHAIN` is compiled once
+more with it into `short-chain/` and `heap-2097152/short-chain/`; `XIAOHU_REPLACE_SHORT_CHAIN=1` (or the first
+digits of hashes, commas between) loads those on an NVIDIA card. A mend in one form belongs in the other too.
+
+## Builds with a vote of the group
+
+A mesh source that includes `group_vote.hlsli` (in the `.hlsl` itself) is compiled once more with `XIAOHU_GROUP_VOTE`
+into `group-vote/` and `heap-2097152/group-vote/`, which `XIAOHU_GROUP_VOTE=1` loads. There the group reads what the
+places of its vertices take ahead of its one barrier, and sends nothing if all of them are certain to be past the same
+side of the picture, or are hidden by the title. `foliage_group_vote.hlsli` has the furthest the wind can move a
+vertex: when the wind of these programs changes, its bound has to be proven again. A lane that knows nothing certain
+(a number that is none, a batch of unequal meshlets, waves that are not 32 wide) keeps its group. The host's zero
+(`ud[4].y`) carries the live switch in bit 0 in these builds: read it `XIAOHU_VOTE_ZERO(ud[4].y)`. Without the define
+the source compiles to the bytes it had.
+
+## Pairs that send halves
+
+A mesh group's room is (numbers a vertex x 4 x declared vertices + 512 or 640) bytes, whole groups only, 48 KB a core
+on the RTX 4070 (measured). The world pair (`fd08d25a8c755b78` or `18bbb989c875c8fb` with pixel `2af15279e972b948`)
+stands at 49 numbers: one group a core; at 47 two fit. So the builds in `pair-halves/` (define `XIAOHU_PAIR_HALVES`)
+send COLOR0, which the mesh program rounds to halves anyway, as four halves in two numbers, and the pixel program mixes
+them itself. Not the same picture to the bit: the mix is ours, not the rasterizer's, and may differ in a value's last
+bits; equal corners stay exact. `short-pair/` holds the mesh programs with this and the shorter chain
+(`XIAOHU_SHORT_PAIR`). `XIAOHU_REPLACE_PAIR_HALVES=1` takes them on an NVIDIA card, both programs or neither
+(`pair_halves` in `shader_replace.rs`): the same mesh programs with another pixel program keep their other builds.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

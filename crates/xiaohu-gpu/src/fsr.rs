@@ -319,8 +319,12 @@ pub fn prepare() -> Result<String, String> {
             let _ = ffx::safe_switch();
             apply_victory_fg_env();
             let line = ffx::prepare()?;
-            if ffx::versions(ffx::CREATE_UPSCALE).is_empty() {
+            let offered = ffx::versions(ffx::CREATE_UPSCALE);
+            if offered.is_empty() {
                 return Err(format!("the FidelityFX runtime offers no upscaler on this device ({line})"));
+            }
+            if attempts(&offered, newest_major(), ffx::keep_to_version()).next().is_none() {
+                return Err(format!("no upscaler fits XIAOHU_FSR_VERSION on this device ({line})"));
             }
             let xiaohu_upscaler_set = std::env::var("XIAOHU_UPSCALER").ok().is_some_and(|v| !v.trim().is_empty());
             if !xiaohu_upscaler_set && env_is_truthy(std::env::var("VICTORY_PC_FSR").ok().as_deref()) {
@@ -362,6 +366,14 @@ fn to_try(offered: &[(u64, String)], newest: Option<u32>, keep: bool) -> Vec<(u6
     let first = ffx::pick_provider(offered, newest);
     let older = ffx::pick_provider(offered, Some(3));
     first.into_iter().chain(older.filter(|&(id, _)| first.is_some_and(|f| f.0 != id))).collect()
+}
+
+/// An unpinned create can select a version above the cap, even after a failed query.
+fn attempts(offered: &[(u64, String)], newest: Option<u32>, keep: bool) -> impl Iterator<Item = (Option<u64>, &str)> {
+    to_try(offered, newest, keep)
+        .into_iter()
+        .map(|(id, name)| (Some(id), name))
+        .chain((newest.is_none() || !keep).then_some((None, "default")))
 }
 
 /// The version the last context made runs, as the runtime names it.
@@ -729,10 +741,10 @@ fn make(title: &Asked) -> Result<Arc<Runtime>, u32> {
     };
     let version = title.version;
     let offered = ffx::versions(ffx::CREATE_UPSCALE);
-    let keep = ffx::keep_to_version();
-    let picked = to_try(&offered, newest_major(), keep);
-    // (A version was asked for, and there are some up to it: no other.)
-    let default_too = newest_major().is_none() || !keep || picked.is_empty();
+    let mut picked = attempts(&offered, newest_major(), ffx::keep_to_version()).peekable();
+    if picked.peek().is_none() {
+        return refused("no provider fits XIAOHU_FSR_VERSION", ffx::ERROR);
+    }
     let try_create = |override_id: Option<u64>| -> (ffx::Context, u32) {
         let Some(mut backend) = ffx::backend() else {
             return (std::ptr::null_mut(), ffx::ERROR);
@@ -777,8 +789,8 @@ fn make(title: &Asked) -> Result<Arc<Runtime>, u32> {
     memory("right before the FSR context is made");
     let (mut made, mut selected) = (None, "default");
     let mut last = ffx::ERROR;
-    for &(id, name) in &picked {
-        let (ctx, res) = try_create(Some(id));
+    for (id, name) in picked {
+        let (ctx, res) = try_create(id);
         if res == ffx::OK && !ctx.is_null() {
             made = Some((ctx, res));
             selected = name;
@@ -787,13 +799,11 @@ fn make(title: &Asked) -> Result<Arc<Runtime>, u32> {
         tracing::warn!(
             result = res,
             provider = name,
-            "Xiaohu FSR: this version was refused; trying the next one, the FidelityFX loader's default last"
+            "Xiaohu FSR: this version was refused"
         );
         last = res;
     }
-    let (mut context, result) = made.unwrap_or_else(|| {
-        if default_too { try_create(None) } else { (std::ptr::null_mut(), last) }
-    });
+    let (mut context, result) = made.unwrap_or((std::ptr::null_mut(), last));
     memory("right after the FSR context is made");
     if result != ffx::OK || context.is_null() {
         return refused("the runtime refused it", result);
@@ -1169,6 +1179,14 @@ mod tests {
         assert_eq!(to_try(&offered, Some(3), false), [(4, "3.1.6")]);
         // Asked for 3.1: the older ones behind it, and FSR 4 at no place.
         assert_eq!(to_try(&offered, Some(3), true), [(4, "3.1.6"), (2, "2.3.4")]);
+        let ids = |list: &[(u64, String)], cap, keep| attempts(list, cap, keep).map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(&offered, Some(3), true), [Some(4), Some(2)]);
+        let unknown = [(1, "?".to_owned()), (0, "3.1.6".to_owned())];
+        for list in [&offered[..1], &unknown[..], &[]] {
+            assert!(ids(list, Some(3), true).is_empty());
+            assert_eq!(ids(list, Some(3), false), [None]);
+            assert_eq!(ids(list, None, true).last(), Some(&None));
+        }
     }
 
     #[test]

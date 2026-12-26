@@ -897,7 +897,12 @@ mod buffer_pool {
         }
 
         fn trim(&mut self, budget: usize, max_single: usize) {
-            if budget == 0 {
+            if !self.needs_trim(budget, max_single) {
+                return;
+            }
+            // The pool may have grown while we reserved the discard list,
+            // or the reservation itself may have failed under pressure.
+            if budget == 0 || self.gone.capacity() - self.gone.len() < self.spares.len() {
                 self.let_all_go();
                 return;
             }
@@ -919,6 +924,11 @@ mod buffer_pool {
                 self.bytes = self.bytes.saturating_sub(v.buf.capacity());
                 self.gone.push(v);
             }
+        }
+
+        fn needs_trim(&self, budget: usize, max_single: usize) -> bool {
+            self.bytes > budget || (max_single < SPARE_MAX
+                && self.spares.iter().any(|s| s.buf.capacity() > max_single))
         }
 
         pub(super) fn release_for_pressure(&mut self, counters: &WarmCounters) -> usize {
@@ -949,10 +959,10 @@ mod buffer_pool {
             let quotas = warm_quotas_for_cap(warm_cap);
             let mut kept_per_class = [0usize; WARM_SIZES.len()];
             // Prefer keeping buffers that are already page-touched.
-            let old = std::mem::take(&mut self.spares);
+            let mut old = std::mem::take(&mut self.spares);
             let mut touched_first = Vec::with_capacity(old.len());
             let mut untouched = Vec::new();
-            for s in old {
+            for s in old.drain(..) {
                 if s.touched {
                     touched_first.push(s);
                 } else {
@@ -960,6 +970,10 @@ mod buffer_pool {
                 }
             }
             touched_first.extend(untouched);
+            // The old list can hold every discard without growing.
+            if self.gone.is_empty() {
+                self.gone = old;
+            }
             self.bytes = 0;
             for mut s in touched_first {
                 let cap = s.buf.capacity();
@@ -1035,27 +1049,26 @@ mod buffer_pool {
             cfg: WarmConfig,
             pressure: PressureSample,
             counters: &WarmCounters,
-        ) {
+        ) -> Option<Spare> {
             let cap = spare.buf.capacity();
             if cap == 0 {
-                return;
+                return None;
             }
             if cfg.enabled && cfg.warm_cap > 0 && is_memory_pressure(pressure) {
                 self.release_for_pressure(counters);
-                self.gone.push(spare);
-                return;
+                return Some(spare);
             }
             if cfg.active_budget == 0 || cap > cfg.max_single {
-                self.gone.push(spare);
-                return;
+                return Some(spare);
             }
             self.trim(cfg.active_budget, cfg.max_single);
             self.last_used = Some(now);
-            if self.bytes.saturating_add(cap) <= cfg.active_budget {
+            if self.bytes.saturating_add(cap) <= cfg.active_budget && self.spares.try_reserve(1).is_ok() {
                 self.bytes += cap;
                 self.spares.push(spare);
+                None
             } else {
-                self.gone.push(spare);
+                Some(spare)
             }
         }
 
@@ -1098,7 +1111,21 @@ mod buffer_pool {
     /// freed before this returns, but with the lock free: every storage worker
     /// that takes or gives back a buffer stood behind it.
     pub(super) fn with_pool<R>(f: impl FnOnce(&mut Pool) -> R) -> R {
+        with_limits(None, f)
+    }
+
+    fn with_limits<R>(limits: Option<WarmConfig>, f: impl FnOnce(&mut Pool) -> R) -> R {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cfg) = limits
+            && pool.needs_trim(cfg.active_budget, cfg.max_single)
+        {
+            let count = pool.spares.len();
+            drop(pool);
+            let mut gone = Vec::new();
+            let _ = gone.try_reserve_exact(count);
+            pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.gone = gone;
+        }
         let out = f(&mut pool);
         POOL_BYTES_APPROX.store(pool.bytes, Ordering::Relaxed);
         let gone = std::mem::take(&mut pool.gone);
@@ -1165,7 +1192,7 @@ mod buffer_pool {
             };
             let pressed = cfg.enabled && is_memory_pressure(pressure);
             if cfg.active_budget > 0 && needed > 0 && needed <= cfg.max_single {
-                let found = with_pool(|pool| pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS));
+                let found = with_limits(Some(cfg), |pool| pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS));
                 if let Some(mut spare) = found {
                     // Only zero-initialize any newly exposed tail beyond previous `len`.
                     if spare.buf.len() < needed {
@@ -1212,7 +1239,7 @@ mod buffer_pool {
             };
             let pressed = cfg.enabled && is_memory_pressure(pressure);
             if cfg.active_budget > 0 && needed > 0 && needed <= cfg.max_single {
-                let found = with_pool(|pool| pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS));
+                let found = with_limits(Some(cfg), |pool| pool.take_raw(needed, Instant::now(), cfg, pressure, &WARM_COUNTERS));
                 if let Some(mut spare) = found {
                     spare.buf.clear();
                     return Ok(Self {
@@ -1312,23 +1339,15 @@ mod buffer_pool {
                 let mut touched = self.touched;
                 prepare_warm_buf(&mut buf, &mut touched);
                 let spare = Spare { buf, touched };
-                with_pool(|pool| pool.return_raw(spare, Instant::now(), cfg, pressure, &WARM_COUNTERS));
+                drop(with_limits(Some(cfg), |pool| pool.return_raw(spare, Instant::now(), cfg, pressure, &WARM_COUNTERS)));
                 return;
             }
             if cfg.active_budget == 0 || cap > cfg.max_single {
                 return;
             }
             let spare = Spare { buf, touched: false };
-            with_pool(|pool| {
-                pool.trim(cfg.active_budget, cfg.max_single);
-                pool.last_used = Some(Instant::now());
-                if pool.bytes + cap <= cfg.active_budget {
-                    pool.bytes += cap;
-                    pool.spares.push(spare);
-                } else {
-                    pool.gone.push(spare);
-                }
-            });
+            let calm = PressureSample { avail_phys: u64::MAX, avail_commit: u64::MAX, pager_pressure_level: 0 };
+            drop(with_limits(Some(cfg), |pool| pool.return_raw(spare, Instant::now(), cfg, calm, &WARM_COUNTERS)));
         }
     }
 
@@ -1729,10 +1748,10 @@ impl CoalescedRead {
 }
 
 /// Maximum capacity retained per worker TLS scratch slot (4 MiB) when
-/// `XIAOHU_DSTORAGE_TLS_SCRATCH=1` is enabled. Two slots (`Read` and `Packed`)
-/// hold at most 8 MiB per worker thread during active streaming and are
-/// released on the 30-second worker idle timeout, under memory pressure, or at
-/// thread exit. Outliers above 4 MiB are dropped immediately after the request
+/// `XIAOHU_DSTORAGE_TLS_SCRATCH` is enabled (the default). Two slots (`Read` and
+/// `Packed`) hold at most 8 MiB per worker. After 5 idle seconds regular readers
+/// release slots over 256 KiB. Pressure on return clears the affected slot.
+/// Outliers above 4 MiB are dropped immediately after the request
 /// finishes so a single large read never pins memory on the worker thread.
 const SCRATCH_RETAIN_CAP: usize = 4 << 20;
 
@@ -2754,43 +2773,38 @@ fn measures_lateness() -> bool {
 }
 
 /// Of the reads done since the last line.
-struct Lateness {
-    reads: AtomicU64,
-    sum_us: AtomicU64,
-    over_100_ms: AtomicU64,
-    over_500_ms: AtomicU64,
-    longest_us: AtomicU64,
+struct Lateness(Mutex<LatenessTotals>);
+
+#[derive(Default)]
+struct LatenessTotals {
+    reads: u64,
+    sum_us: u64,
+    over_100: u64,
+    over_500: u64,
+    longest: u64,
 }
 
 impl Lateness {
     const fn new() -> Self {
-        Self {
-            reads: AtomicU64::new(0),
-            sum_us: AtomicU64::new(0),
-            over_100_ms: AtomicU64::new(0),
-            over_500_ms: AtomicU64::new(0),
-            longest_us: AtomicU64::new(0),
-        }
+        Self(Mutex::new(LatenessTotals { reads: 0, sum_us: 0, over_100: 0, over_500: 0, longest: 0 }))
     }
 
     fn add(&self, us: u64) {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.sum_us.fetch_add(us, Ordering::Relaxed);
-        self.over_100_ms.fetch_add(u64::from(us > 100_000), Ordering::Relaxed);
-        self.over_500_ms.fetch_add(u64::from(us > 500_000), Ordering::Relaxed);
-        self.longest_us.fetch_max(us, Ordering::Relaxed);
+        let mut totals = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        totals.reads += 1;
+        totals.sum_us += us;
+        totals.over_100 += u64::from(us > 100_000);
+        totals.over_500 += u64::from(us > 500_000);
+        totals.longest = totals.longest.max(us);
+    }
+
+    fn take_totals(&self) -> LatenessTotals {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The line's words, and a new beginning; `None` where nothing was read.
     fn take(&self) -> Option<String> {
-        let taken = |of: &AtomicU64| of.swap(0, Ordering::Relaxed);
-        let reads = taken(&self.reads);
-        let (sum, over_100, over_500, longest) = (
-            taken(&self.sum_us),
-            taken(&self.over_100_ms),
-            taken(&self.over_500_ms),
-            taken(&self.longest_us),
-        );
+        let LatenessTotals { reads, sum_us: sum, over_100, over_500, longest } = self.take_totals();
         (reads > 0).then(|| {
             format!(
                 "{reads} reads, {:.1} ms after their submission on average, {over_100} over 100 ms, {over_500} over 500 ms, the longest {:.0} ms",
@@ -3109,16 +3123,26 @@ fn scheduler() -> Option<&'static Scheduler> {
         let level_in_loads = explicit_priority.is_none()
             && xiaohu_core::switch::on_either("XIAOHU_DSTORAGE_LOAD_PRIORITY", "VICTORY_DSTORAGE_LOAD_PRIORITY");
         let priority_of_reader = ReaderPriority::new(priority, level_in_loads);
+        let mut first_failure = true;
         let started = (0..workers)
             .filter(|&i| {
                 let protect_primary = allow_land_protect && i == 0;
                 std::thread::Builder::new()
                     .name(format!("xiaohu-dstorage-{i}"))
                     .spawn(move || work(scheduler, priority_of_reader, protect_primary))
+                    .inspect_err(|err| {
+                        if first_failure {
+                            tracing::error!("dstorage: could not start reader {i}: {err}");
+                            first_failure = false;
+                        }
+                    })
                     .is_ok()
             })
             .count();
         scheduler.workers.store(started, Ordering::Release);
+        if started == 0 {
+            return;
+        }
         let own_handles = own_handles_enabled();
         let staging_warm = staging_warm_enabled();
         tracing::info!(
@@ -3164,10 +3188,15 @@ fn scheduler() -> Option<&'static Scheduler> {
         #[cfg(feature = "diagnostics")]
         xiaohu_gpu::on_report(stats::report);
     });
-    Some(scheduler)
+    // Prewarm can have run STARTED already. Spare readers may stop in play.
+    scheduler.with_readers()
 }
 
 impl Scheduler {
+    fn with_readers(&self) -> Option<&Self> {
+        (self.workers.load(Ordering::Acquire) != 0).then_some(self)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -4760,8 +4789,8 @@ fn execute(
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
-        if store::check() {
-            let mut decoded = vec![0; size];
+        let mut decoded = Vec::new();
+        if store::check() && store::grow_zeroed(&mut decoded, size).is_ok() {
             let n = unpacked_source(request, bc, None, file)
                 .and_then(|source| unpack(request, bc, tables, fast_tables, crate_tables, &source, &mut decoded, file))
                 .ok();
@@ -7112,6 +7141,22 @@ mod queue_tests {
     }
 
     #[test]
+    fn a_scheduler_without_regular_readers_cannot_accept_queues() {
+        let scheduler = Scheduler {
+            lanes: Mutex::new(test_lanes_with_staging(32 << 20)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(1),
+            workers: AtomicUsize::new(0),
+        };
+        assert!(scheduler.with_readers().is_none());
+        assert!(scheduler.with_readers().is_none(), "still unavailable after prewarm");
+        scheduler.workers.store(1, Ordering::Release);
+        assert!(scheduler.with_readers().is_some());
+    }
+
+    #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
@@ -7424,6 +7469,32 @@ mod queue_tests {
         assert_eq!(of(Some(12), 31, 12), (8, 4));
         assert_eq!(of(Some(6), 31, 6), (4, 2));
         assert_eq!(of(Some(6), 15, 6), (4, 0), "16 GB has four as it is");
+    }
+
+    #[test]
+    fn a_slow_read_cannot_be_split_between_reports() {
+        let late = Lateness::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                for _ in 0..10_000 {
+                    late.add(600_000);
+                }
+            });
+            let mut total = 0;
+            loop {
+                let done = worker.is_finished();
+                let t = late.take_totals();
+                assert_eq!((t.over_100, t.over_500), (t.reads, t.reads));
+                assert_eq!(t.sum_us, t.reads * 600_000);
+                assert_eq!(t.longest, if t.reads == 0 { 0 } else { 600_000 });
+                total += t.reads;
+                if done {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(total, 10_000);
+        });
     }
 
     #[test]
@@ -8724,6 +8795,14 @@ mod queue_tests {
         drop(scheduler.wait_for_work(scheduler.lock(), std::time::Duration::ZERO));
         assert_eq!(ScratchBuf::take(ScratchSlot::Read, 4096).unwrap().as_ptr(), ptr);
         assert!(!has_large_scratch());
+
+        assert_eq!(SCRATCH_IDLE, Duration::from_secs(5));
+        ScratchSlot::Read.with(|buf| *buf = vec![0; 256 << 10]);
+        ScratchSlot::Packed.with(|buf| *buf = vec![0; 257 << 10]);
+        drop(scheduler.wait_for_work(scheduler.lock(), Duration::ZERO));
+        ScratchSlot::Read.with(|buf| assert_eq!(buf.capacity(), 256 << 10));
+        ScratchSlot::Packed.with(|buf| assert_eq!(buf.capacity(), 0));
+        assert_eq!(idle_timer(has_large_scratch(), 0, true, SCRATCH_IDLE), None);
     }
 
     #[test]
@@ -8951,7 +9030,7 @@ mod queue_tests {
         };
         let off_counters = buffer_pool::WarmCounters::new();
         let mut off_pool = buffer_pool::Pool::new();
-        off_pool.return_raw(
+        let _ = off_pool.return_raw(
             buffer_pool::Spare {
                 buf: vec![0u8; MIB],
                 touched: false,
@@ -8988,7 +9067,7 @@ mod queue_tests {
             assert!(touched);
             assert_eq!(buf.len(), buf.capacity());
             ptrs.push(buf.as_ptr() as usize);
-            pool.return_raw(
+            let _ = pool.return_raw(
                 buffer_pool::Spare { buf, touched },
                 t0,
                 warm_cfg,
@@ -9036,7 +9115,7 @@ mod queue_tests {
             let mut buf = Vec::with_capacity(MIB);
             let mut touched = false;
             buffer_pool::prepare_warm_buf(&mut buf, &mut touched);
-            capped_pool.return_raw(
+            let _ = capped_pool.return_raw(
                 buffer_pool::Spare { buf, touched },
                 t0,
                 tight_cfg,
@@ -9074,11 +9153,21 @@ mod queue_tests {
             pager_pressure_level: 0,
         };
         // One fits, the second has no room, the third is larger than any kept.
+        let gone_capacity = pool.gone.capacity();
         for size in [1 << 20, 1 << 19, 1 << 21] {
             let spare = buffer_pool::Spare { buf: vec![1u8; size], touched: true };
-            pool.return_raw(spare, Instant::now(), cfg, calm, &counters);
+            let rejected = pool.return_raw(spare, Instant::now(), cfg, calm, &counters);
+            assert_eq!(rejected.is_some(), size != 1 << 20);
         }
-        assert_eq!((pool.spares.len(), pool.gone.len()), (1, 5));
+        assert_eq!((pool.spares.len(), pool.gone.len()), (1, 3));
+        assert_eq!(pool.gone.capacity(), gone_capacity);
+        // No discard storage after a budget cut: swap the list out whole.
+        pool.gone = Vec::new();
+        let old = pool.spares.as_ptr();
+        let cut = buffer_pool::WarmConfig { active_budget: 1 << 19, ..cfg };
+        assert!(pool.take_raw(1, Instant::now(), cut, calm, &counters).is_none());
+        assert_eq!(pool.gone.as_ptr(), old);
+        assert_eq!(pool.bytes, 0);
 
         // The shipped way in: the lock is to be had while they are freed.
         let seen = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -9149,7 +9238,7 @@ mod queue_tests {
                 let mut buf = Vec::with_capacity(MIB);
                 let mut touched = false;
                 buffer_pool::prepare_warm_buf(&mut buf, &mut touched);
-                pool.return_raw(
+                let _ = pool.return_raw(
                     buffer_pool::Spare { buf, touched },
                     t0,
                     warm_cfg,
@@ -9178,7 +9267,7 @@ mod queue_tests {
             let mut extra = Vec::with_capacity(MIB);
             let mut touched = false;
             buffer_pool::prepare_warm_buf(&mut extra, &mut touched);
-            pool.return_raw(
+            let _ = pool.return_raw(
                 buffer_pool::Spare { buf: extra, touched },
                 t0 + Duration::from_secs(3),
                 warm_cfg,
@@ -9192,7 +9281,7 @@ mod queue_tests {
             let mut recovered = Vec::with_capacity(MIB);
             let mut recovered_touched = false;
             buffer_pool::prepare_warm_buf(&mut recovered, &mut recovered_touched);
-            pool.return_raw(
+            let _ = pool.return_raw(
                 buffer_pool::Spare {
                     buf: recovered,
                     touched: recovered_touched,

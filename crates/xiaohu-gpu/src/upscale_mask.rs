@@ -406,6 +406,7 @@ impl Pass {
                     ..Default::default()
                 })?
             };
+            crate::host::name(&pipeline, || "layer: upscaler mask".to_owned());
             Ok(Pass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,

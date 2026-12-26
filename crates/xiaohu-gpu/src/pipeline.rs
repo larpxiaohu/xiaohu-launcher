@@ -65,6 +65,126 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Compute programs that keep the console layout even under dense packing.
+/// The launcher and the warm map key on the same set as the translator.
+pub fn visibility_program_hashes() -> impl Iterator<Item = u64> {
+    crate::tight_cull::PROGRAMS.iter().map(|p| p.hash)
+}
+
+/// The translated programs whose list words go in the root constants with `XIAOHU_LIST_WORDS`: the 64
+/// that take most of the card's time in a frame, sorted. Only they are translated and their pipelines
+/// compiled anew, not the thousands `XIAOHU_USER_DATA_DENSE` moves.
+const HEAVY: [(u64, &str); 64] = [
+    (0x0908_c3a8_5098_c08c, "compute"),
+    (0x090e_fc0c_ef5e_b988, "mesh"),
+    (0x0a2e_a81c_a59d_6510, "mesh"),
+    (0x25eb_c920_75b6_2822, "vertex"),
+    (0x271a_87c5_4ac6_48a5, "pixel"),
+    (0x2c21_eabe_9e9c_0bd4, "compute"),
+    (0x321d_411b_20a3_5ef9, "mesh"),
+    (0x38ad_582f_523f_d7cf, "mesh"),
+    (0x3b40_8d7e_675f_ddc5, "mesh"),
+    (0x41a3_abc0_10f0_e04d, "pixel"),
+    (0x4a39_9c41_7a23_9bc8, "pixel"),
+    (0x4adf_a13b_ea1c_556a, "mesh"),
+    (0x4b3d_2c8f_7a15_e7a1, "pixel"),
+    (0x4e1c_a500_1ecc_bd27, "pixel"),
+    (0x4e35_b816_f2f9_1d68, "vertex"),
+    (0x5515_7e53_6826_fe12, "mesh"),
+    (0x5772_4872_8544_d74b, "compute"),
+    (0x5b6e_ed17_c131_f881, "compute"),
+    (0x5bd9_5fde_c765_c0d6, "mesh"),
+    (0x5d62_7391_703f_cb4c, "vertex"),
+    (0x60aa_3af5_24b8_e3d4, "pixel"),
+    (0x659f_e9ca_e59d_bd88, "pixel"),
+    (0x6608_1415_3af4_3185, "compute"),
+    (0x674e_860f_9713_b8ce, "mesh"),
+    (0x6bb4_93a3_9685_ddcc, "compute"),
+    (0x7115_e46a_79c7_8f98, "pixel"),
+    (0x74d0_1663_4e50_b80e, "pixel"),
+    (0x7aff_bd5b_baa8_30f3, "vertex"),
+    (0x7e34_468f_0fdf_57bf, "pixel"),
+    (0x811d_22a5_c9d7_94db, "compute"),
+    (0x823f_ea58_47ec_6d4d, "pixel"),
+    (0x84ca_b312_955c_0693, "compute"),
+    (0x8cb2_7ccf_2d50_c606, "compute"),
+    (0x8f69_0b0f_5dbb_ce02, "mesh"),
+    (0x910b_4be0_59bf_b28f, "mesh"),
+    (0x9146_291b_38ea_9ce1, "compute"),
+    (0x93b7_1eca_ee34_1239, "mesh"),
+    (0x9938_c251_a313_fe28, "compute"),
+    (0xa25e_d0e3_d4d5_21ba, "compute"),
+    (0xa3d1_a26a_d0c8_c2cd, "compute"),
+    (0xa5dc_db5a_b74b_eaeb, "compute"),
+    (0xa64f_464c_720e_baed, "compute"),
+    (0xa825_f7c6_be0d_e95c, "pixel"),
+    (0xb3ba_0ef9_ee35_2720, "vertex"),
+    (0xb7a8_1f5b_96f4_ca93, "mesh"),
+    (0xb80c_d30e_37e3_fa05, "compute"),
+    (0xba8d_52f4_ea1a_1bac, "mesh"),
+    (0xba8d_7e91_86d1_3c60, "compute"),
+    (0xbff8_660b_f8e2_9c26, "pixel"),
+    (0xc9da_71da_40af_2e28, "compute"),
+    (0xcf43_bdbf_c75c_9296, "mesh"),
+    (0xcf7a_9d32_8289_d2a8, "compute"),
+    (0xd3bf_7d8d_c468_a3d7, "pixel"),
+    (0xd42a_2d8a_9d2c_954a, "pixel"),
+    (0xd6c4_91e1_d17d_60cb, "mesh"),
+    (0xd9fc_b8a4_425f_c59b, "pixel"),
+    (0xdb87_5f50_a166_bd91, "mesh"),
+    (0xdcae_ffba_207f_ac33, "mesh"),
+    (0xddff_4833_d895_caf0, "compute"),
+    (0xdf4b_2c77_98c1_4c90, "mesh"),
+    (0xe309_70f1_7270_63fd, "compute"),
+    (0xef54_0905_3e14_aa82, "mesh"),
+    (0xf8f5_0ab8_5e7b_10bb, "compute"),
+    (0xfd46_5200_3220_8bed, "compute"),
+];
+
+/// Whether the [`HEAVY`] programs take list words in this process: asked for
+/// (`XIAOHU_LIST_WORDS`), an NVIDIA card, and the host's zero on every row (`USER_ZERO`: without it
+/// the driver can give a word of an older draw, which names another view).
+pub(crate) fn heavy_list_words() -> bool {
+    // (asked each time: the card is known only once the device is made)
+    crate::shader_replace::list_words_asked().translated
+        && xiaohu_shader::emit::host_nvidia()
+        && xiaohu_shader::emit::nvidia_user_zero()
+        && !xiaohu_shader::emit::user_data_layout().0
+}
+
+/// What the [`HEAVY`] programs add to a key of prepared pipelines: nothing while they keep the
+/// console layout.
+pub fn heavy_key() -> Vec<u8> {
+    let mut part = b"list-words=".to_vec();
+    for (hash, stage) in HEAVY {
+        part.extend(hash.to_le_bytes());
+        part.extend(stage.as_bytes());
+    }
+    part
+}
+
+/// Where a translation puts its user data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UserLayout {
+    /// As the process's switches say.
+    Process,
+    /// At the console's places (`xiaohu_shader::emit::with_console_layout`).
+    Console,
+    /// Dense, with list words (`xiaohu_shader::emit::with_list_words`).
+    ListWords,
+}
+
+impl UserLayout {
+    /// Runs a translation with this layout.
+    fn with<R>(self, f: impl FnOnce() -> R) -> R {
+        match self {
+            Self::Process => f(),
+            Self::Console => xiaohu_shader::emit::with_console_layout(f),
+            Self::ListWords => xiaohu_shader::emit::with_list_words(f),
+        }
+    }
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
@@ -224,6 +344,9 @@ pub(crate) struct NativeMeta {
     pub(crate) stores_by_address: bool,
     /// Whether it can store to textures through unordered access; true when unknown.
     pub(crate) stores_images: bool,
+    /// Whether its code may take views from the heap itself, by an index it computes: it
+    /// has the heap's address (`RootType::ResourceHeap`). True when unknown.
+    pub(crate) picks_views: bool,
     /// A compute program's thread-group size on the console (`numthreads`).
     pub(crate) threads: Option<[u32; 3]>,
 }
@@ -513,6 +636,11 @@ impl Shader {
         })
     }
 
+    /// The title's container, as the title gave it.
+    pub(crate) fn container_bytes(&self) -> Vec<u8> {
+        self.container.to_vec()
+    }
+
     /// Lazily decodes the console container's native program metadata in a
     /// single `gfx10::decode` pass (instead of 3 separate passes on every
     /// shader cache hit).
@@ -520,8 +648,47 @@ impl Shader {
         self.native_meta.get_or_init(|| native_meta_of(&self.container))
     }
 
+    /// Replacements need the console layout for the main translation. Both
+    /// visibility programs need it even on fallback and reload. The row can
+    /// turn on after a pipeline was prepared, so never key this on its state.
+    fn console_layout(&self, quad: bool, own: bool) -> bool {
+        !quad
+            && xiaohu_shader::emit::moves_user_data()
+            && ((self.stage == "compute" && visibility_program_hashes().any(|hash| hash == self.hash_u64))
+                || (own && crate::shader_replace::has(&self.hash, self.stage)))
+    }
+
+    /// The layout of this shader's translation (`quad`: its quad mask variant, `own`: the one
+    /// [`Shader::translated`] makes). The same for each time it is made, or a pipeline is refused.
+    fn user_layout(&self, quad: bool, own: bool) -> UserLayout {
+        if self.console_layout(quad, own) {
+            UserLayout::Console
+        } else if !quad
+            && heavy_list_words()
+            && HEAVY.binary_search_by(|h| h.0.cmp(&self.hash_u64)).is_ok_and(|i| HEAVY[i].1 == self.stage)
+            && !crate::shader_replace::has(&self.hash, self.stage)
+        {
+            UserLayout::ListWords
+        } else {
+            UserLayout::Process
+        }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
+    /// The program with the root constants of each group in a row of a buffer
+    /// (`crate::fuse_groups`), translated under the process's own layout and kept by no cache.
+    pub(crate) fn fused_groups(&self) -> Result<xiaohu_shader::emit::HostShader, String> {
+        if self.user_layout(false, true) != UserLayout::Process {
+            return Err("its root constants have a layout of their own".to_owned());
+        }
+        crate::descriptor::host::probe_view_limit();
+        catch_translation(self.stage, &self.hash, false, || {
+            xiaohu_shader::emit::with_fused_groups(|| xiaohu_shader::emit::translate(&self.container))
+                .map_err(|e| e.to_string())
+        })
+    }
+
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,
@@ -532,16 +699,9 @@ impl Shader {
                 // console layout puts them: the replacement's code reads them there and keeps
                 // only the translation's interface (`shader_replace::apply`). Without a switch
                 // that moves them, that is the program's own translation (as before them).
-                let console = xiaohu_shader::emit::moves_user_data()
-                    && crate::shader_replace::has(&self.hash, self.stage);
+                let layout = self.user_layout(false, true);
                 let mut done = catch_translation(self.stage, &self.hash, false, || {
-                    let run = || {
-                        if console {
-                            translate_console_layout(&self.container)
-                        } else {
-                            translate(&self.container, false)
-                        }
-                    };
+                    let run = || translate(&self.container, false, layout);
                     if unlifted {
                         xiaohu_shader::emit::with_direct_bindings(
                             xiaohu_shader::emit::DirectBindings::Off,
@@ -584,7 +744,7 @@ impl Shader {
                 // output.
                 match &mut done {
                     Ok(t) => {
-                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host, console || without);
+                        let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host, layout == UserLayout::Console || without);
                         t.replaced = applied.is_some();
                         if t.replaced {
                             t.code = Code::take(&mut t.host);
@@ -694,7 +854,7 @@ impl Shader {
         timed(cell, || {
             let zone = xiaohu_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
             let done = catch_translation(self.stage, &self.hash, quad, || {
-                translate(&self.container, quad)
+                translate(&self.container, quad, self.user_layout(quad, false))
             });
             drop(zone);
             match done {
@@ -730,7 +890,7 @@ impl Shader {
             let done = catch_translation(self.stage, &self.hash, quad, || {
                 xiaohu_shader::emit::with_direct_bindings(
                     xiaohu_shader::emit::DirectBindings::Off,
-                    || translate(&self.container, quad),
+                    || translate(&self.container, quad, self.user_layout(quad, false)),
                 )
             });
             drop(zone);
@@ -762,14 +922,9 @@ impl Shader {
         let mut again = false;
         let done = t.code.get_or_reload(|| {
             again = true;
-            // The program's own translation of a program with a replacement file
-            // keeps the console layout's user data ([`Shader::translated`]), which
-            // only a switch that moves them makes another translation.
-            let console = !quad
-                && xiaohu_shader::emit::moves_user_data()
-                && self.translated.get().and_then(Option::as_ref).is_some_and(|own| std::ptr::eq(own, t))
-                && crate::shader_replace::has(&self.hash, self.stage);
-            self.translate_again(quad, lean, console)
+            let own = self.translated.get().and_then(Option::as_ref).is_some_and(|own| std::ptr::eq(own, t));
+            let layout = self.user_layout(quad, own);
+            self.translate_again(quad, lean, layout)
         });
         match &done {
             Ok(_) if again => {
@@ -794,19 +949,13 @@ impl Shader {
 
     /// The code of this shader's translation (`quad`: its quad mask variant)
     /// made again for [`Shader::dxil`]; the shader cache has it.
-    fn translate_again(&self, quad: bool, lean: bool, console: bool) -> Result<Code, String> {
+    fn translate_again(&self, quad: bool, lean: bool, layout: UserLayout) -> Result<Code, String> {
         if self.container.is_empty() {
             return Err("a made stage has no console program to translate again".to_owned());
         }
         let zone = xiaohu_tracy::zone!("shader translation (code let go)", "{} {}", self.stage, self.hash);
         let done = catch_translation(self.stage, &self.hash, quad, || {
-            let run = || {
-                if console {
-                    translate_console_layout(&self.container)
-                } else {
-                    translate(&self.container, quad)
-                }
-            };
+            let run = || translate(&self.container, quad, layout);
             if lean {
                 xiaohu_shader::emit::with_direct_bindings(
                     xiaohu_shader::emit::DirectBindings::Off,
@@ -849,6 +998,7 @@ impl Shader {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         });
         Arc::new(Shader {
@@ -891,6 +1041,7 @@ impl Shader {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         });
         Arc::new(Shader {
@@ -937,7 +1088,7 @@ impl Shader {
                 }
                 let zone = xiaohu_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
                 let done = catch_translation(self.stage, &self.hash, true, || {
-                    translate(&self.container, true)
+                    translate(&self.container, true, UserLayout::Process)
                 });
                 drop(zone);
                 match done {
@@ -1081,6 +1232,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         });
         Some(Arc::new(Shader {
@@ -1147,25 +1299,18 @@ fn catch_translation<T>(
 /// lazily by [`Shader::native_meta`] on first live pipeline construction, so
 /// warm shader cache hits, offline `preload`, and warm-skipped PSOs perform
 /// zero zlib decompressions and zero GFX10 disassemblies.
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool, layout: UserLayout) -> Result<Translated, String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let mut host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        match layout {
+            UserLayout::Console => crate::shader_cache::host_shader_console_layout(container)?,
+            UserLayout::ListWords => crate::shader_cache::host_shader_list_words(container)?,
+            UserLayout::Process => crate::shader_cache::host_shader(container)?,
+        }
     };
-    Ok(Translated {
-        code: Code::take(&mut host),
-        host,
-        replaced: false,
-        plan: OnceLock::new(),
-    })
-}
-
-fn translate_console_layout(container: &[u8]) -> Result<Translated, String> {
-    crate::descriptor::host::probe_view_limit();
-    let mut host = crate::shader_cache::host_shader_console_layout(container)?;
     Ok(Translated {
         code: Code::take(&mut host),
         host,
@@ -1193,6 +1338,7 @@ fn native_meta_of(container: &[u8]) -> NativeMeta {
             stores: true,
             stores_by_address: true,
             stores_images: true,
+            picks_views: true,
             threads: None,
         };
     }
@@ -1208,6 +1354,7 @@ fn native_meta_of(container: &[u8]) -> NativeMeta {
             break;
         }
     }
+    let picks_views = programs.iter().any(|p| p.layout.iter().any(|r| r.root == xiaohu_shader::RootType::ResourceHeap));
     let threads = programs.iter().find_map(|p| match p.io {
         xiaohu_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -1227,6 +1374,7 @@ fn native_meta_of(container: &[u8]) -> NativeMeta {
         stores,
         stores_by_address,
         stores_images,
+        picks_views,
         threads,
     }
 }
@@ -2325,6 +2473,7 @@ mod stream_tests {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         };
         let plan = host::Plan::of(&translated, &meta);
@@ -2425,6 +2574,89 @@ mod dxil_eviction_tests {
             replaced,
             plan: OnceLock::new(),
         }
+    }
+
+    #[test]
+    fn list_words_go_to_the_heavy_translated_programs_alone() {
+        assert!(super::HEAVY.windows(2).all(|h| h[0].0 < h[1].0), "sorted, for the search");
+        assert!(super::visibility_program_hashes().all(|hash| super::HEAVY.iter().all(|h| h.0 != hash)));
+        isolated_pipeline_test(&[("XIAOHU_LIST_WORDS", "translated")], || {
+            use xiaohu_shader::emit;
+            let shader = |stage, hash: u64| {
+                Shader::for_test(stage, &format!("{hash:016x}"), translated(vec![1], false), None)
+            };
+            let (hash, stage) = super::HEAVY[0];
+            let other = if stage == "pixel" { "mesh" } else { "pixel" };
+            emit::set_host_nvidia(false);
+            assert_eq!(shader(stage, hash).user_layout(false, true), super::UserLayout::Process);
+            emit::set_host_nvidia(true);
+            assert_eq!(shader(stage, hash).user_layout(false, true), super::UserLayout::ListWords);
+            assert_eq!(shader(stage, hash).user_layout(false, false), super::UserLayout::ListWords);
+            assert_eq!(shader(stage, hash).user_layout(true, false), super::UserLayout::Process);
+            assert_eq!(shader(other, hash).user_layout(false, true), super::UserLayout::Process);
+            assert_eq!(shader(stage, 1).user_layout(false, true), super::UserLayout::Process);
+            // The process keeps the console layout, so the replacements do too.
+            assert!(!emit::moves_user_data());
+            super::UserLayout::ListWords.with(|| {
+                assert!(emit::user_data_dense() && emit::user_table_words());
+                emit::with_console_layout(|| assert!(!emit::moves_user_data()));
+            });
+            assert!(!emit::moves_user_data());
+        });
+    }
+
+    #[test]
+    fn dense_keeps_both_visibility_programs_ready_even_before_the_row_is_on() {
+        isolated_pipeline_test(
+            &[
+                ("XIAOHU_USER_DATA_DENSE", "1"),
+                ("XIAOHU_USER_TABLE_WORDS", "1"),
+                ("XIAOHU_NVIDIA_USER_ZERO", "0"),
+                ("XIAOHU_SKIP_HIDDEN", "0"),
+            ],
+            || {
+                // Read the settings before a device exists, then select the card.
+                use xiaohu_shader::emit;
+                emit::set_host_nvidia(false);
+                assert!(!emit::nvidia_user_zero());
+                emit::set_host_nvidia(true);
+                assert!(emit::nvidia_user_zero());
+                emit::with_console_layout(|| {
+                    assert!(!emit::moves_user_data());
+                    assert!(emit::nvidia_user_zero());
+                });
+                let shader = |stage, hash| {
+                    Shader::for_test(stage, &format!("{hash:016x}"), translated(vec![1], false), None)
+                };
+                for program in &crate::tight_cull::PROGRAMS {
+                    let cull = shader("compute", program.hash);
+                    assert!(cull.console_layout(false, true));
+                    assert!(cull.console_layout(false, false));
+                    assert!(!shader("pixel", program.hash).console_layout(false, false));
+                }
+                assert!(!shader("compute", 1).console_layout(false, false));
+            },
+        );
+    }
+
+    /// With shift words alone (`XIAOHU_SHIFT_WORDS`) a program with a replacement and both
+    /// visibility programs are translated with plain list words, and no other program is.
+    #[test]
+    fn shift_words_leave_the_visibility_programs_plain_list_words() {
+        isolated_pipeline_test(&[("XIAOHU_SHIFT_WORDS", "1"), ("XIAOHU_USER_DATA_DENSE", "0")], || {
+            use xiaohu_shader::emit;
+            assert!(emit::shift_words() && emit::moves_user_data());
+            emit::with_console_layout(|| {
+                assert!(!emit::shift_words() && !emit::moves_user_data());
+                assert!(emit::shift_words_asked(), "the host's tables are the process's");
+            });
+            let shader =
+                |stage, hash| Shader::for_test(stage, &format!("{hash:016x}"), translated(vec![1], false), None);
+            for program in &crate::tight_cull::PROGRAMS {
+                assert!(shader("compute", program.hash).console_layout(false, false));
+            }
+            assert!(!shader("compute", 1).console_layout(false, false));
+        });
     }
 
     #[test]

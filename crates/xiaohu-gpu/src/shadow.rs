@@ -3175,7 +3175,8 @@ impl Shadow {
     fn owned_refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
         use crate::perf_flags::SwitchMode;
         let mode = crate::perf_flags::fast_refresh();
-        if mode == SwitchMode::Off || cfg!(feature = "diagnostics") {
+        // (The guard of the lanes wants every range, not the first use alone.)
+        if mode == SwitchMode::Off || cfg!(feature = "diagnostics") || crate::lane_guard::notes() {
             self.owned_use(list, address, len, ask);
             return;
         }
@@ -3269,6 +3270,7 @@ impl Shadow {
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
         let len = asked.min(self.start + self.len - address);
+        list.lane_seen.note(address, len, false);
         let first = list.hold_copy(self);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
@@ -3779,10 +3781,14 @@ impl Shadow {
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
         if self.fed {
+            list.lane_seen.note(address, len.min(self.left(address)), true);
             list.hold_copy(self);
             return;
         }
         let len = len.min(self.left(address));
+        if self.owned {
+            list.lane_seen.note(address, len, true);
+        }
         // UAV paths evict before resolving the copy. This fallback protects
         // later lookups if an uploaded copy still reaches a shader store.
         // It cannot redirect stores already targeting this copy.
@@ -5822,6 +5828,20 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     map
 }
 
+/// Diagnostics: every buffer of the title for the frame recorder (`crate::framerec`), a line
+/// each: its title memory, the resource, and its host copy (the host buffer, its address on
+/// the card at the copy's start).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn frame_record(mut say: impl FnMut(String)) {
+    for (&(start, resource), entry) in buffers().iter() {
+        let copy = entry.shadow.as_ref().map_or("none".to_owned(), |s| {
+            let (at, len) = s.span();
+            format!("{:?} va {:#x} of {at:#x}+{len:#x} {}", windows::core::Interface::as_raw(&s.buffer), s.gpu(at), s.placement())
+        });
+        say(format!("{resource:#x} at {start:#x}+{:#x} host {copy}", entry.end - start));
+    }
+}
+
 /// How often the table of title buffers was opened for a change
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
@@ -6154,8 +6174,9 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 /// Whether a registered title buffer shares a byte with `[start, start +
 /// len)`.
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
-    let (start, end) = (start as u64, (start + len.max(1)) as u64);
-    buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
+    let end = start.saturating_add(len.max(1));
+    // An entry starting at the exclusive end cannot be a hit.
+    buffers().has_other_overlap(start as u64, end as u64, (end as u64, 0))
 }
 
 /// Maximum unconsumed VRAM held by background-prepared `Shadow::uploaded_copy`
@@ -6958,13 +6979,20 @@ fn owned_upload_slots_threshold() -> Option<usize> {
     })
 }
 
-/// [`owned_upload_slots_threshold`]'s value: off where nothing or an off word is
-/// said, a number of bytes from 256 on as given, else [`UPLOAD_SLOT_LEAST`].
+/// An on word selects 64 KiB. An explicit byte count starts at 256.
 pub(crate) fn parse_upload_slots(raw: Option<&str>) -> Option<usize> {
-    let word = raw.unwrap_or_default().trim().trim_matches('"').to_ascii_lowercase();
-    match word.as_str() {
-        "" | "0" | "off" | "false" | "no" => None,
-        number => Some(number.parse::<usize>().ok().filter(|&n| n >= 256).unwrap_or(UPLOAD_SLOT_LEAST)),
+    let word = xiaohu_core::switch::unquoted(raw?);
+    match xiaohu_core::switch::on_off(word) {
+        Some(true) => Some(UPLOAD_SLOT_LEAST),
+        Some(false) => None,
+        None if word.is_empty() => None,
+        None => {
+            let least = word.parse::<usize>().ok().filter(|&n| n >= 256);
+            if least.is_none() {
+                tracing::warn!("XIAOHU_OWNED_UPLOAD_SLOTS: expected a switch or at least 256 bytes, staying off");
+            }
+            least
+        }
     }
 }
 
@@ -7099,8 +7127,8 @@ fn sends_for_first_use() -> std::sync::MutexGuard<'static, Sends> {
     sends
 }
 
-/// Acquires [`OWNED_SENDS`] under the table's write lock for a zero-only send
-/// when staging memory could not be allocated for a reused pooled copy.
+/// Acquires [`OWNED_SENDS`] under the table's write lock for a refused first
+/// upload, including a zero-only send for a reused pooled copy.
 fn first_zero_sends() -> std::sync::MutexGuard<'static, Sends> {
     let sends = sends_for_first_use();
     OWNED_WAITING.store(true, Ordering::Release);
@@ -7229,6 +7257,10 @@ fn no_upload(shadow: &Shadow) {
         // Release: pairs with the Acquire load in owned_upload() under OWNED_SENDS.
         shadow.upload_ready.store(false, Ordering::Release);
     }
+    note_no_upload(shadow);
+}
+
+fn note_no_upload(shadow: &Shadow) {
     if shadow.uploaded.is_some() {
         crate::bufobj::no_upload();
     } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
@@ -7546,9 +7578,10 @@ fn owned_upload_held(
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
-/// Queues a card-side full zero-fill when staging memory could not be
-/// allocated for a reused pooled copy's first upload.
-fn owned_zero_held(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Arc<Shadow>) {
+/// Before the table publishes the copy, queue any zero and record the
+/// refused first upload together. The next bind must see the debt too.
+fn first_refused(shadow: &Arc<Shadow>) {
+    let mut sends = first_zero_sends();
     let (zero_at, zero_len) = shadow.first_zero_range(false);
     if zero_len > 0 {
         sends.finish_ranges();
@@ -7568,8 +7601,10 @@ fn owned_zero_held(mut sends: std::sync::MutexGuard<'static, Sends>, shadow: &Ar
         });
         OWNED_WAITING.store(true, Ordering::Release);
     }
-    drop(sends);
-    owe_upload(shadow);
+    shadow.upload_ready.store(false, Ordering::Release);
+    if shadow.readback.is_none() {
+        OWED.add(shadow);
+    }
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -7751,8 +7786,8 @@ pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
 }
 
 /// The title buffer holding `address`, as (start, length), without making
-/// its copy (diagnostics: which buffer a dropped program's root view names).
-#[cfg(any(test, feature = "diagnostics"))]
+/// its copy (`crate::fill_waits`: how far a root view without a size may reach; and
+/// in diagnostics builds which buffer a dropped program's root view names).
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(1)?;
     let map = buffers();
@@ -8724,7 +8759,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
             // ([`first_sends`]).
             enum FirstSend {
                 Upload(std::sync::MutexGuard<'static, Sends>, crate::staging::RawPiece),
-                ZeroOnly(std::sync::MutexGuard<'static, Sends>),
+                Refused,
                 None,
             }
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
@@ -8742,8 +8777,9 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
                         continue;
                     }
                 }
-            } else if first && copy.needs_zero {
-                FirstSend::ZeroOnly(first_zero_sends())
+            } else if first {
+                first_refused(&copy);
+                FirstSend::Refused
             } else {
                 FirstSend::None
             };
@@ -8769,8 +8805,7 @@ fn lookup(address: u64, len: u64, end: u64, span: &mut Option<AnswerSpan>) -> Op
             }
             match sends {
                 FirstSend::Upload(sends, piece) => owned_upload_held(sends, piece, &copy, Upload::First, least),
-                FirstSend::ZeroOnly(sends) => owned_zero_held(sends, &copy),
-                FirstSend::None if first => owe_upload(&copy),
+                FirstSend::Refused => note_no_upload(&copy),
                 FirstSend::None => {}
             }
             if let Some(old) = old {
@@ -8960,9 +8995,9 @@ const WINDOW: u64 = 4 << 20;
 
 /// The window (start, bytes) of title memory for an ask of `[address,
 /// end)` on a grid of `grid` bytes.
-fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
+fn window_of(address: u64, end: u64, grid: u64) -> Option<(u64, u64)> {
     let start = address & !(grid - 1);
-    (start, end.next_multiple_of(grid) - start)
+    Some((start, end.checked_next_multiple_of(grid)? - start))
 }
 
 /// The unclamped window containing a view. Taking or releasing bytes anywhere
@@ -8971,10 +9006,9 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 pub(crate) fn window_watch((start, end): (u64, u64)) -> (u64, u64) {
     // A watch may include an invalid extent even when just the view
     // resolved. Its upper bound is for overlap tests, never allocation.
-    if end > u64::MAX - (WINDOW - 1) {
+    let Some((base, len)) = window_of(start, end, WINDOW) else {
         return (start & !(WINDOW - 1), u64::MAX);
-    }
-    let (base, len) = window_of(start, end, WINDOW);
+    };
     (base, base + len)
 }
 
@@ -9100,6 +9134,7 @@ struct WindowOf {
 
 /// Why an ask outside buffers gets no window.
 enum NoWindow {
+    Overflow,
     /// It would begin in the first 64 KiB ([`NULL_PAGE`]).
     Null,
     /// It reaches a taken buffer: the window's start and bytes.
@@ -9126,6 +9161,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     );
     match answer {
         Ok(window) => window,
+        Err(NoWindow::Overflow) => None,
         Err(NoWindow::Null) => {
             #[cfg(feature = "diagnostics")]
             say_null_ask(address, end - address, caller);
@@ -9165,7 +9201,9 @@ fn look_loose(
     unsized_ask: bool,
     caller: &'static std::panic::Location<'static>,
 ) -> Look<Shadow, WindowOf, NoWindow> {
-    let (mut start, mut len) = window_of(address, end, WINDOW);
+    let Some((mut start, mut len)) = window_of(address, end, WINDOW) else {
+        return Look::No(NoWindow::Overflow);
+    };
     let (clamped, over_taken) = crate::regions::clamp_outside_taken(
         address as usize,
         end as usize,
@@ -9409,6 +9447,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_first_upload_is_owed_with_or_without_a_zero() {
+        const NAME: &str = "a_refused_first_upload_is_owed_with_or_without_a_zero";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            use crate::host::pix_test_support::mock_resource;
+            for reused in [false, true] {
+                let mut copy = Shadow::new(mock_resource(), std::ptr::null_mut(), 0, 0x10000, 65536);
+                copy.needs_zero = reused;
+                let copy = Arc::new(copy);
+                first_refused(&copy);
+                assert!(owned_sends_waiting());
+                let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                let due = OWED.take_all();
+                assert!(due.len() == 1 && Arc::ptr_eq(&due[0], &copy));
+                assert_eq!(sends.sends.pop().map(|s| s.zero_len), reused.then_some(copy.len));
+            }
+        });
+    }
+
+    #[test]
     fn a_due_copy_goes_through_the_reserve_whole() {
         use crate::host::pix_test_support::mock_resource;
 
@@ -9624,9 +9681,13 @@ mod tests {
         for off in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("\"0\"")] {
             assert_eq!(parse_upload_slots(off), None, "{off:?}");
         }
-        for on in ["1", "on", "true", "255", "much"] {
+        for bad in ["255", "much"] {
+            assert_eq!(parse_upload_slots(Some(bad)), None, "{bad:?}");
+        }
+        for on in ["1", "on", "true", "yes"] {
             assert_eq!(parse_upload_slots(Some(on)), Some(UPLOAD_SLOT_LEAST), "{on:?}");
         }
+        assert_eq!(parse_upload_slots(Some("256")), Some(256));
         assert_eq!(parse_upload_slots(Some("4096")), Some(4096));
     }
 
@@ -10255,11 +10316,20 @@ mod tests {
     #[test]
     fn asks_in_one_window_share_its_key() {
         let first = window_of(0x4000_1000, 0x4000_1001, WINDOW);
-        assert_eq!(first, (0x4000_0000, WINDOW));
+        assert_eq!(first, Some((0x4000_0000, WINDOW)));
         assert_eq!(window_of(0x403f_ff00, 0x4040_0000, WINDOW), first);
         // An ask that crosses the window's end takes the next one too,
         // under a key of its own.
-        assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+        assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), Some((0x4000_0000, 2 * WINDOW)));
+    }
+
+    #[test]
+    fn a_loose_window_cannot_round_past_the_address_space() {
+        let last = u64::MAX & !(WINDOW - 1);
+        assert_eq!(window_of(last - 1, last, WINDOW), Some((last - WINDOW, WINDOW)));
+        assert_eq!(window_of(last, last + 1, WINDOW), None);
+        assert!(loose(u64::MAX - 255, u64::MAX - 254, true).is_none());
+        assert_eq!(window_watch((last, last + 1)), (last, u64::MAX));
     }
 
     #[test]
@@ -10865,6 +10935,21 @@ mod grid_start_tests {
         assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1100, 2)));
         map.remove(&(0x1100, 2));
         assert_eq!(map.index().find(0x1100, 0x1200), Some((0x1000, 1)));
+    }
+
+    #[test]
+    fn a_borrowed_view_sees_an_enclosing_registration_past_256_keys() {
+        use super::{Registered, insert, meets_registered};
+        const NAME: &str = "a_borrowed_view_sees_an_enclosing_registration_past_256_keys";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            let base = 0x7a03_0000_0000_u64;
+            insert(1, base, 0x10000, Registered::Mirrored);
+            for i in 1..=256 {
+                insert(i + 1, base + i as u64 * 16, 8, Registered::Mirrored);
+            }
+            assert!(meets_registered((base + 0x2000) as usize, 16));
+            assert!(!meets_registered((base + 0x10000) as usize, 16));
+        });
     }
 
     #[test]

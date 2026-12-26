@@ -175,6 +175,22 @@ fn the_hold_alone_is_nothing_but_the_hold() {
     assert_eq!(orders.flags & (flag::RESTS | flag::FACES | flag::DETAIL), 0);
 }
 
+/// "Neural forecast" (`XIAOHU_BRAIN_NEURAL`): off unless somebody asks, and the frame
+/// plan's word turns what the row turns.
+#[test]
+fn the_neural_forecast_is_asked_for() {
+    crate::host::alone_in_process::alone(module_path!(), "the_neural_forecast_is_asked_for", &[], || {
+        if std::env::var_os("XIAOHU_BRAIN_NEURAL").is_none() && std::env::var_os("VICTORY_BRAIN_NEURAL").is_none() {
+            assert!(!neural());
+        }
+        assert!(crate::frameplan::take("neural", "1") && neural());
+        assert!(!crate::frameplan::take("neural", "perhaps") && neural());
+        assert!(crate::frameplan::take("neural", "0") && !neural());
+        ask_neural(true);
+        assert!(neural());
+    });
+}
+
 /// "Quicker controls" (`XIAOHU_BRAIN`) and "Skip what you can't see" (`XIAOHU_SKIP_HIDDEN`):
 /// each alone, both and neither, as the start finds them and turned while the title runs;
 /// and `XIAOHU_BRAIN_PARTS` goes before both.

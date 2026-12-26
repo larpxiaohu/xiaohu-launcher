@@ -20,9 +20,18 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("cache_turns", "how many cells the light caches take by turns in a frame (XIAOHU_LIGHT_CACHE_HZ): constants at run time, no PSO, root signature or descriptor layout"),
     ("bind_scout", "a thread that binds finished pipelines on a list never sent (XIAOHU_BIND_SCOUT): it changes no PSO, root signature or descriptor layout"),
     ("ceiling", "the priority of our own background threads while frames wait for them (XIAOHU_LOCK_CEILING, XIAOHU_TEX_LEND): no PSO, root signature or descriptor layout"),
+    ("group_vote", "whether a replaced mesh program's groups vote (XIAOHU_GROUP_VOTE): the value of a dword the user data has already, given at bind time; the switch and the builds it takes are in the replacements' identity and the warm manifest: no PSO, root signature or descriptor layout"),
+    ("framerec", "diagnostics builds only: whole frames as text in the order recorded (XIAOHU_FRAME_RECORD), nothing the card is given changes: no PSO, root signature or descriptor layout"),
+    ("lane_guard", "which bytes of the card's memory a list reads and writes (XIAOHU_LANE_GUARD), for the order of lists only: no PSO, root signature or descriptor layout"),
+    ("lanes", "on which queue and in which order lists of the title's compute work run (XIAOHU_LANES): no PSO, root signature or descriptor layout"),
+    ("long_first", "the order of host lists around one long dispatch (XIAOHU_LONG_FIRST): no PSO, root signature or descriptor layout"),
+    ("fuse_groups", "runs of one-group dispatches sent as one (XIAOHU_FUSE_GROUPS): a compute pipeline of its own that no blob holds, under the title pipeline's own root signature"),
+    ("fill_waits", "the order in which the dispatches of a list are recorded (XIAOHU_FILL_WAITS): the same calls with the same arguments, no PSO, root signature or descriptor layout"),
     ("twin_late", "copies of depth twins left out by the order of the submissions (XIAOHU_DEPTH_COPY_LISTS, XIAOHU_DEPTH_UPSCALE_LAZY): no PSO, root signature or descriptor layout"),
+    ("tick_trace", "bench only: a line of numbers for each game tick (XIAOHU_TICK_TRACE): no PSO, root signature or descriptor layout"),
+    ("live_words", "words that turn finished speed switches on and off while the game runs (XIAOHU_AT) and count what they did: no PSO, root signature or descriptor layout"),
     ("unseen", "leaves out draws that left no sample when last looked at (XIAOHU_BRAIN_PARTS=unseen): queries of ours and a count at run time, no PSO, root signature or descriptor layout"),
-    ("tight_cull", "binds two programs of our own in the place of the title's culling of mesh groups (XIAOHU_SKIP_HIDDEN): their pipelines are its own and no blob holds them, no title PSO, root signature or blob name changes"),
+    ("tight_cull", "its own pipelines are never stored. Dense translations keep the console layout for its program hashes, keyed by value in warm_map_fingerprint"),
     ("tight_trial", "runs three small programs of `tight_cull` beside the title's culling until they have shown that they agree: a buffer and pipelines of its own, no title PSO, root signature or blob name changes"),
     ("vis_audit", "bench only: queries of ours round the title's draws (XIAOHU_VIS_AUDIT): no PSO, root signature or descriptor layout"),
     ("bind_watch", "diagnostics: times the calls that bind pipelines while the hitch explainer is on; it changes no PSO, root signature or descriptor layout"),
@@ -721,7 +730,11 @@ const TRANSLATOR_STATE: &[(&str, Option<&str>)] = &[
     ("AMD_SCALAR_CLAMP_BUF_SITES", None),
     ("AMD_SCALAR_CLAMP_MEM_SITES", None),
     ("DERIV_LANES_SITES", None),
+    ("FLAT_BRANCHES", None),
+    ("FLAT_READS", None),
+    ("FOLDED_TRANSLATIONS", None),
     ("FP_CLASS_REWRITTEN", None),
+    ("HOT_SWAPS", None),
     ("FP_CLASS_SHADERS", None),
     ("FP_CLEAN_SHADERS", None),
     ("FP_CLEAN_SIMPLIFIED", None),
@@ -736,7 +749,11 @@ const TRANSLATOR_STATE: &[(&str, Option<&str>)] = &[
 
 /// Overrides of one translation this crate may ask for: each has cache ids of
 /// its own (`host_shader*` in `shader_cache.rs`), which no list covers.
-const TRANSLATION_OVERRIDES: &[&str] = &["with_console_layout", "with_direct_bindings", "with_hw_rt_lift"];
+const TRANSLATION_OVERRIDES: &[&str] = &["with_console_layout", "with_direct_bindings", "with_hw_rt_lift", "with_list_words"];
+
+/// An override whose translation is kept nowhere, neither on disk nor in the shader
+/// cache's memory: made anew in each run, by these files alone.
+const KEPT_NOWHERE: &[(&str, &[&str])] = &[("with_fused_groups", &["pipeline.rs", "replay/runner.rs"])];
 
 /// The names of the statics at the top level of `text`.
 fn top_level_statics(text: &str) -> Vec<String> {
@@ -798,8 +815,18 @@ fn a_digest_lists_profile_knows_all_the_translator_remembers() {
     collect_rs_files(&gpu, &mut files);
     for path in &files {
         let code = strip_comments_and_strings(&std::fs::read_to_string(path).unwrap());
-        for call in code.split("xiaohu_shader::emit::").skip(1) {
+        let file = path.strip_prefix(&gpu).unwrap().to_string_lossy().replace('\\', "/");
+        for (at, _) in code.match_indices("xiaohu_shader::emit::") {
+            let call = &code[at + "xiaohu_shader::emit::".len()..];
             let name: String = call.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if KEPT_NOWHERE.iter().any(|(kept, files)| *kept == name && files.contains(&file.as_str())) {
+                // The translator itself, and no function of `shader_cache` between.
+                assert!(
+                    call[name.len()..].starts_with("(|| xiaohu_shader::emit::translate("),
+                    "{file}: `{name}` is translated by something that may keep it"
+                );
+                continue;
+            }
             assert!(
                 !name.starts_with("with_") || TRANSLATION_OVERRIDES.contains(&name.as_str()),
                 "{}: `{name}` changes a translation; give it cache ids of its own and name it here",

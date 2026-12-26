@@ -160,22 +160,26 @@ pub use lower::{
     parse_intel_group_forms, committed_guard_enabled, committed_guard_reason, parse_committed_guard_for,
     host_f32tof16, host_f32tof16_asked, host_float_bits, host_native16, host_nvidia,
     host_uses_wave32, intel_forms, lds_wave_fence_on, moves_user_data, nvidia_promoted_zero,
-    nvidia_promoted_zero_count, nvidia_user_zero,
+    nvidia_promoted_zero_count, nvidia_user_zero, effective_nvidia_user_zero, shift_words, shift_words_asked, shift_words_in,
     nvidia_user_zero_override, parse_nvidia_user_zero_override, parse_table_atomics_scope,
     ps_keep_waterfall_enabled, set_emulate_barycentrics, set_host_f32tof16, set_host_max_wave,
     set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default, set_wave_lane_count_min,
     table_atomics, table_atomics_scope, table_atomics_scope_key, take_list_reads, user_data_dense,
-    user_data_layout, user_data_layout_in, user_words_cap, wave_lane_count_min, with_console_layout,
+    user_data_layout, user_data_layout_in, user_table_hot, user_table_swaps, user_table_words, user_words_cap, wave_lane_count_min,
+    FUSED_ROW, with_console_layout, with_fused_groups, with_list_words,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, BYTES_PLACE, JOINED_SHIFT, JOINED_SHIFT_AT, joined_shift, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_TABLE_WORD, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ATOMIC_INT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     VIEW_STRIDE_BITS_ATOMIC, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit,
     view_title_limit,
 };
-pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot, mesh_fold_asked};
+pub use shader::{
+    LOOP_REPORT_ENTRIES, flat_mesh_branches, folded_mesh_translations, loop_report_read, loop_report_slot,
+    mesh_flat_asked, mesh_fold_asked,
+};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;

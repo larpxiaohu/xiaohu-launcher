@@ -2,3 +2,6 @@
 # Keep cache keys stable across Git checkout settings.
 crates/xiaohu-shader/src/**/*.rs text eol=lf
 crates/xiaohu-gpu/src/shader_cache.rs text eol=lf
+# Weights, and frames of the tests: plain numbers, never lines.
+crates/xiaohu-gpu/src/brain/**/*.bin binary
+crates/xiaohu-gpu/src/reflex/*.bin binary

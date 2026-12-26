@@ -3530,9 +3530,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
         }
         return Some(live);
     }
-    if p.is_resolved() {
-        return None;
-    }
+    ready_after_miss(p)
+}
+
+// The worker may have published success since the first lookup. Even if
+// resolved, read the result again before deciding to drop this dispatch.
+fn ready_after_miss(p: &Arc<Pending>) -> Option<HostPipelineRef<'_>> {
     let frame = crate::frame::current();
     let mut skipped_quad = false;
     if !p.is_resolved() {
@@ -7528,6 +7531,11 @@ fn collect_archive_listed(
 }
 
 fn listed() {
+    // Release builds also need the counter warning, after device and heap selection.
+    if xiaohu_shader::emit::hw_rt() && crate::shader_replace::rt_counters_enabled() {
+        crate::descriptor::host::probe_view_limit();
+        let _ = crate::shader_replace::rt_counters_active();
+    }
     HOLD.store(true, Ordering::Relaxed);
     super::blobs::set_preload_priority(true);
     let spawned = std::thread::Builder::new().name("xiaohu-pipelines-listed".into()).spawn(|| {
@@ -8868,6 +8876,21 @@ fn progress() {
                         "pipelines: every queued one is made, {}",
                         if released { "the title gets its input" } else { "startup warmup complete" }
                     );
+                    if xiaohu_shader::emit::mesh_fold_asked() {
+                        tracing::info!(
+                            wave32 = xiaohu_shader::emit::host_uses_wave32(),
+                            folded_translations = xiaohu_shader::emit::folded_mesh_translations(),
+                            "XIAOHU_MESH_FOLD: startup translations before replacement, excluding cache hits"
+                        );
+                    }
+                    if xiaohu_shader::emit::mesh_flat_asked() {
+                        let (branches, reads) = xiaohu_shader::emit::flat_mesh_branches();
+                        tracing::info!(
+                            branches,
+                            reads,
+                            "XIAOHU_MESH_FLAT: branches of mesh programs made selects by this run's translations, excluding cache hits"
+                        );
+                    }
                     let cold = if loaded_with_blob == 0 && skipped_with_blob == 0 && created_without_blob > 0 {
                         "yes"
                     } else if created_without_blob > (loaded_with_blob + skipped_with_blob) && created_without_blob >= 50 {
@@ -9302,6 +9325,7 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     let (started, look) = (Instant::now(), WaitLook::begin());
     until_made(p, left);
     let elapsed = started.elapsed();
+    BLOCKED_US.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
     look.say(p, frame, elapsed, false, "for a worker, in the frame's budget");
     let waited = elapsed.min(left);
     {
@@ -9542,7 +9566,7 @@ impl Queue {
         if prev >= priority {
             return None;
         }
-        if priority < REQUESTED && !p.computes() && left_cold(&p.key, test_cold_share()) {
+        if defer_cold(p, test_cold_share()) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Release);
@@ -9842,11 +9866,19 @@ fn left_cold(key: &str, share: Option<u8>) -> bool {
     })
 }
 
+// Prefetch can be urgent without a draw. A memory retry must always
+// be allowed back in, even if the original request was speculative.
+fn defer_cold(p: &Pending, share: Option<u8>) -> bool {
+    share.is_some() && !p.computes() && p.asked.load(Ordering::Acquire) == u64::MAX
+        && !p.try_again.load(Ordering::Acquire) && left_cold(&p.key, share)
+}
+
 // With no pool, a listed maker can still be releasing this pipeline.
 // Serialize with its unasked check, then make without holding QUEUE.
 fn claim_inline(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    p.queue_state.compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    !defer_cold(p, test_cold_share())
+        && p.queue_state.compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
@@ -10952,6 +10984,7 @@ fn bg_worker(
     if explicit.is_none() {
         if i < BOOSTABLE {
             // A replacement: the one before it may have been raised when it was lost.
+            HELPER_ACTIVE[i].0.store(false, Ordering::SeqCst);
             after_made(&PRIORITY_LOCKS[i].0, &BOOSTED[i].0, None);
         }
         register_worker(i);
@@ -10979,6 +11012,7 @@ fn bg_worker(
             ),
         );
         if explicit.is_none() && i < BOOSTABLE {
+            HELPER_ACTIVE[i].0.store(true, Ordering::SeqCst);
             current_prio = set_own_priority(
                 &PRIORITY_LOCKS[i].0,
                 &BOOSTED[i].0,
@@ -11005,6 +11039,7 @@ fn bg_worker(
         BUSY.fetch_sub(1, Ordering::SeqCst);
         drop(making);
         if explicit.is_none() && i < BOOSTABLE {
+            HELPER_ACTIVE[i].0.store(false, Ordering::SeqCst);
             current_prio = after_made(&PRIORITY_LOCKS[i].0, &BOOSTED[i].0, current_prio);
         }
         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
@@ -11358,6 +11393,7 @@ const BOOST_RAISED: u8 = 2;
 /// waiting for the pipeline they make ([`boost_maker`]), until they reset
 /// themselves ([`after_made`]).
 static BOOSTED: [Aligned<AtomicU8>; BOOSTABLE] = [const { Aligned(AtomicU8::new(BOOST_NONE)) }; BOOSTABLE];
+static HELPER_ACTIVE: [Aligned<AtomicBool>; BOOSTABLE] = [const { Aligned(AtomicBool::new(false)) }; BOOSTABLE];
 
 /// Per-worker lock serializing priority changes and [`BOOSTED`] updates between
 /// the worker and waiting threads.
@@ -11549,15 +11585,18 @@ fn boost_helpers(p: &Pending) {
     }
     let helpers = STAY.background.load(Ordering::Relaxed).min(BOOSTABLE);
     for i in 0..helpers {
-        if boost_helper_in(p, &PRIORITY_LOCKS[i].0, &BOOSTED[i].0, || raise_to_normal(i)) {
+        if boost_helper_in(p, &HELPER_ACTIVE[i].0, &PRIORITY_LOCKS[i].0, &BOOSTED[i].0, || raise_to_normal(i)) {
             BOOSTS.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
-fn boost_helper_in(p: &Pending, lock: &Mutex<()>, mark: &AtomicU8, raise: impl FnOnce() -> bool) -> bool {
+fn boost_helper_in(
+    p: &Pending, active: &AtomicBool, lock: &Mutex<()>, mark: &AtomicU8, raise: impl FnOnce() -> bool,
+) -> bool {
     let nobody_has_it = || {
-        p.maker.load(Ordering::SeqCst) == 0
+        active.load(Ordering::SeqCst)
+            && p.maker.load(Ordering::SeqCst) == 0
             && !p.is_resolved()
             && p.queue_state.load(Ordering::Acquire) != MAKING
     };
@@ -17049,6 +17088,14 @@ mod tests {
         let left = |share| (0..=255u8).filter(|byte| left_cold(&format!("{byte:02x}ab"), share)).count();
         assert_eq!([left(None), left(Some(2)), left(Some(4))], [0, 128, 64]);
         assert!(!left_cold("", Some(2)) && !left_cold("zz", Some(2)));
+        let mut p = budget_pending(23);
+        p.key = "00ab".to_owned();
+        assert!(defer_cold(&p, Some(4))); // Prefetch.
+        p.asked.store(1, Ordering::Release);
+        assert!(!defer_cold(&p, Some(4))); // First draw.
+        p.asked.store(u64::MAX, Ordering::Release);
+        p.try_again.store(true, Ordering::Release);
+        assert!(!defer_cold(&p, Some(4))); // Retry even without a draw.
     }
 
     #[test]
@@ -17120,19 +17167,23 @@ mod tests {
         let mark = AtomicU8::new(BOOST_NONE);
         let p = Pending::new(Vec::new(), None);
         p.queue_state.store(REQUESTED, Ordering::Relaxed);
-        assert!(boost_helper_in(&p, &lock, &mark, || true));
-        assert!(!boost_helper_in(&p, &lock, &mark, || panic!("raised already")));
+        let active = AtomicBool::new(false);
+        assert!(!boost_helper_in(&p, &active, &lock, &mark, || panic!("asleep")));
+        assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
+        active.store(true, Ordering::SeqCst);
+        assert!(boost_helper_in(&p, &active, &lock, &mark, || true));
+        assert!(!boost_helper_in(&p, &active, &lock, &mark, || panic!("raised already")));
         assert_eq!(after_made(&lock, &mark, Some(-1)), None);
         assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
         // Taken by a worker ([`boost_maker`]'s), by a thread of the title's, or made.
         p.maker.store(worker_id(1), Ordering::SeqCst);
-        assert!(!boost_helper_in(&p, &lock, &mark, || true));
+        assert!(!boost_helper_in(&p, &active, &lock, &mark, || true));
         p.maker.store(0, Ordering::SeqCst);
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        assert!(!boost_helper_in(&p, &lock, &mark, || true));
+        assert!(!boost_helper_in(&p, &active, &lock, &mark, || true));
         p.queue_state.store(REQUESTED, Ordering::Relaxed);
         let _ = p.made.set(None);
-        assert!(!boost_helper_in(&p, &lock, &mark, || true));
+        assert!(!boost_helper_in(&p, &active, &lock, &mark, || true));
         assert_eq!(mark.load(Ordering::SeqCst), BOOST_NONE);
     }
 
@@ -17401,8 +17452,10 @@ mod tests {
         // A newer frame begins a budget of its own, so a fresh pipeline waits
         // (here until the budget runs out, as nothing makes it): marked.
         let p2 = Pending::new(Vec::new(), None);
+        let before = BLOCKED_US.load(Ordering::Relaxed);
         wait_budgeted(&p2, frames.nth(1), Duration::from_millis(2));
         assert!(p2.waited.load(Ordering::Relaxed));
+        assert!(BLOCKED_US.load(Ordering::Relaxed) > before);
     }
 
     #[test]
@@ -17629,6 +17682,14 @@ mod tests {
         let vs = super::super::shader("vertex", &[seed; 64]);
         let ps = super::super::shader("pixel", &[seed.wrapping_add(1); 64]);
         Pending::new(vec![vs, ps], Some(Arc::new(GraphicsState::default())))
+    }
+
+    #[test]
+    fn a_failure_published_after_the_first_lookup_stays_missing() {
+        let p = Arc::new(budget_pending(42));
+        assert!(p.get_live().is_none());
+        p.set_failed();
+        assert!(ready_after_miss(&p).is_none());
     }
 
     #[test]

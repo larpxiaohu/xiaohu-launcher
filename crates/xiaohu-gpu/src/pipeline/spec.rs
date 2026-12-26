@@ -720,13 +720,10 @@ fn compile_job(job: SpecJob) {
     let state_label = spec_blob_state(&assumptions);
 
     let translated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if spec.lean {
-            with_direct_bindings(DirectBindings::Off, || {
-                xiaohu_shader::emit::translate_assuming(spec.shader.container(), &assumptions)
-            })
-        } else {
-            xiaohu_shader::emit::translate_assuming(spec.shader.container(), &assumptions)
-        }
+        let translate = || xiaohu_shader::emit::translate_assuming(spec.shader.container(), &assumptions);
+        let layout = spec.shader.user_layout(false, !spec.lean && !spec.fallback);
+        let run = || layout.with(translate);
+        if spec.lean { with_direct_bindings(DirectBindings::Off, run) } else { run() }
     }));
     let spec_host = match translated {
         Ok(Ok(s)) => s,

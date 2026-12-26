@@ -470,6 +470,8 @@ mod mock_host {
                 copy_fence: new_mock_fence(None),
                 copy_sent: AtomicU64::new(0),
                 copy_waited: Mutex::new([0; 2]),
+                covers: Mutex::default(),
+                open_lanes: Mutex::default(),
                 event,
                 rtv_size: 32,
                 messages: None,
@@ -1215,6 +1217,25 @@ fn fg_retire_order_switch_defaults_off_and_honors_alias() {
     assert!(fg_retire_order_from(Some(OsStr::new("yes")), None));
     assert!(fg_retire_order_from(None, Some(OsStr::new("1"))));
     assert!(!fg_retire_order_from(None, Some(OsStr::new("0"))));
+}
+
+#[test]
+fn run_own_retries_the_caller_signal_without_executing_twice() {
+    if fg_retire_order() {
+        return;
+    }
+    let _state = StateGuard::enter(90, 90);
+    let _line = LineGuard::enter();
+    let host = mock_host::MockHostGuard::new();
+    let list = mock_host::new_mock_graphics_list();
+    let caller = mock_host::new_mock_fence(Some(&host.graphics_state));
+    host.set_fail_signal_fence(Some(caller.as_raw() as usize));
+    host.run_own(&list, &caller, 1, None).unwrap();
+    let ops = host.take_ops();
+    assert_eq!(ops.len(), 3, "one execution and two attempts to signal");
+    // SAFETY: the mock fence is live and the second signal succeeded.
+    assert_eq!(unsafe { caller.GetCompletedValue() }, 1);
+    host.assert_no_unexpected_calls();
 }
 
 #[test]

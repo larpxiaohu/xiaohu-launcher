@@ -1860,6 +1860,181 @@ impl Module {
         }
     }
 
+    /// `XIAOHU_MESH_FLAT`: branches whose arms hold only arithmetic and buffer reads
+    /// become selects, so that the reads of both arms stand beside those around them
+    /// and nothing waits for the condition (a vertex attribute read in one of two
+    /// formats, one attribute after the other). Returns the branches and the reads moved.
+    ///
+    /// Exact: an arm's instructions neither write, trap nor look at other lanes, and a
+    /// read moves above its branch only where the same handle, made from the view heap,
+    /// has been read on every way to the branch: the view is a real one, and a place
+    /// outside it reads as 0 (a root view has no bounds: its reads stay). The value of
+    /// the arm not taken goes nowhere. Inner branches first: what is left of one is
+    /// part of the arm of the one around it.
+    pub(crate) fn fold_read_diamonds(&mut self) -> (usize, usize) {
+        let (mut folds, mut reads) = (0, 0);
+        while let Some(n) = self.fold_a_read_diamond() {
+            folds += 1;
+            reads += n;
+        }
+        (folds, reads)
+    }
+
+    /// The handle a `rawBufferLoad` reads through.
+    fn raw_read_handle(&self, i: u32) -> Option<u32> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad.") {
+            return None;
+        }
+        self.raw_load_mask(args)?;
+        match args[1] {
+            V::Inst(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    /// Whether `h` is an annotated handle of a view in the view heap.
+    fn heap_view_handle(&self, h: u32) -> bool {
+        let made_by = |i: u32, name: &str| match &self.insts[i as usize].op {
+            Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args.as_slice()),
+            _ => None,
+        };
+        made_by(h, "dx.op.annotateHandle").is_some_and(|args| {
+            matches!(args.get(1), Some(&V::Inst(raw))
+                if made_by(raw, "dx.op.createHandleFromHeap").is_some())
+        })
+    }
+
+    /// One branch for [`Self::fold_read_diamonds`], the innermost first: its reads.
+    fn fold_a_read_diamond(&mut self) -> Option<usize> {
+        // Both arms run now: no more than this many reads, and instructions beside
+        // reads and without any.
+        const MAX_READS: usize = 6;
+        const MAX_OPS: usize = 200;
+        const MAX_DRY_OPS: usize = 120;
+        if self.blocks.len() < 3 {
+            return None;
+        }
+        let tree = self.dominator_tree();
+        let mut read_in: FxMap<u32, Vec<usize>> = FxMap::default();
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                if let Some(h) = self.raw_read_handle(i)
+                    && self.heap_view_handle(h)
+                {
+                    read_in.entry(h).or_default().push(b);
+                }
+            }
+        }
+        for &entry in tree.order.iter().rev() {
+            let Some(Term::CondBr(cond, t, f)) = self.blocks[entry].term else {
+                continue;
+            };
+            if t == f {
+                continue;
+            }
+            // Where a block only `entry` leads to goes on to.
+            let goes_to = |a: usize| match self.blocks[a].term {
+                Some(Term::Br(to))
+                    if a != 0 && a != entry && tree.preds[a].len() == 1 && self.blocks[a].phis.is_empty() =>
+                {
+                    Some(to)
+                }
+                _ => None,
+            };
+            let (arms, join) = match (goes_to(t), goes_to(f)) {
+                (Some(a), Some(b)) if a == b => (vec![t, f], a),
+                (Some(a), _) if a == f => (vec![t], f),
+                (_, Some(b)) if b == t => (vec![f], t),
+                _ => continue,
+            };
+            if join == 0 || join == entry || arms.contains(&join) || tree.preds[join].len() != 2 {
+                continue;
+            }
+            let (mut ops, mut reads) = (0, 0);
+            let plain = arms.iter().flat_map(|&a| &self.blocks[a].body).all(|&i| {
+                ops += 1;
+                if let Some(h) = self.raw_read_handle(i) {
+                    reads += 1;
+                    return read_in
+                        .get(&h)
+                        .is_some_and(|at| at.iter().any(|&b| dominates(&tree.idom, b, entry)));
+                }
+                match &self.insts[i as usize].op {
+                    Op::Extract(..) => true,
+                    Op::Call(g, args) => {
+                        let name = self.funcs[*g as usize].name.as_str();
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        self.is_speculatable_pure_dx_call(name, args)
+                    }
+                    _ => self.movable_scalar(i),
+                }
+            });
+            let most = if reads > 0 { MAX_OPS } else { MAX_DRY_OPS };
+            if !plain || reads > MAX_READS || ops > most {
+                continue;
+            }
+            // The edges the join's values come over: from the arm, or from the branch
+            // itself on the side without one.
+            let from = |side: usize| if side == join { entry } else { side };
+            let (on_true, on_false) = (from(t), from(f));
+            let selects: Option<Vec<Op>> = self.blocks[join]
+                .phis
+                .iter()
+                .map(|&p| {
+                    let inst = &self.insts[p as usize];
+                    if !matches!(
+                        self.types[inst.ty.0 as usize],
+                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                    ) {
+                        return None;
+                    }
+                    let Op::Phi(edges) = &inst.op else {
+                        return None;
+                    };
+                    match *edges.as_slice() {
+                        [(a, x), (b, y)] if (x, y) == (on_true, on_false) => {
+                            Some(Op::Select(cond, a, b))
+                        }
+                        [(a, x), (b, y)] if (x, y) == (on_false, on_true) => {
+                            Some(Op::Select(cond, b, a))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            let Some(selects) = selects else { continue };
+            // `entry` takes the arms, the join's values as selects, and the join itself.
+            let mut body = std::mem::take(&mut self.blocks[entry].body);
+            for &a in &arms {
+                body.extend(std::mem::take(&mut self.blocks[a]).body);
+            }
+            let rest = std::mem::take(&mut self.blocks[join]);
+            for (p, select) in rest.phis.into_iter().zip(selects) {
+                self.insts[p as usize].op = select;
+                body.push(p);
+            }
+            body.extend(rest.body);
+            self.blocks[entry].body = body;
+            self.blocks[entry].term = rest.term;
+            for &to in successors(rest.term).iter() {
+                for &p in &self.blocks[to].phis {
+                    if let Op::Phi(edges) = &mut self.insts[p as usize].op {
+                        for (_, from) in edges {
+                            if *from == join {
+                                *from = entry;
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(reads);
+        }
+        None
+    }
+
     /// Reverse postorder puts definitions before uses, except for phi operands
     /// which are used on their incoming edges. Record those first, then walk
     /// backwards so each ordinary use is recorded at its final destination.
@@ -2181,6 +2356,20 @@ impl Module {
             }
         }
         seen
+    }
+
+    /// Cleanup unlinks dead and reused instructions from block bodies but
+    /// leaves them in the instruction arena. Only visit reachable bodies.
+    pub(crate) fn visit_live_calls(&self, mut visit: impl FnMut(V, bool)) {
+        let tree = self.dominator_tree();
+        let depths = self.compute_loop_depths(&tree);
+        for b in tree.order {
+            for &id in &self.blocks[b].body {
+                if matches!(self.insts[id as usize].op, Op::Call(..)) {
+                    visit(V::Inst(id), depths[b] != 0);
+                }
+            }
+        }
     }
 
     pub(super) fn dominator_tree(&self) -> Tree {
@@ -3141,9 +3330,15 @@ impl Module {
                 }
             }
         }
-        if handles.is_empty() {
+        if handles.is_empty() || (loops.is_empty() && groups.len() == handles.len()) {
             return false;
         }
+        // nonUniformIndex=false describes only the lanes active at the call.
+        // A branch can make an otherwise varying index uniform. Prove it again
+        // at the destination before moving the handle or any of its operands.
+        let Some(waves) = self.wave_uniform() else {
+            return false;
+        };
 
         let mut depth_memo: Vec<Option<Option<usize>>> = vec![None; self.insts.len()];
         let handle_min_depth = |h: u32, memo: &mut [Option<Option<usize>>]| -> Option<usize> {
@@ -3198,6 +3393,8 @@ impl Module {
                 }
             }
             if let Some(g) = goal
+                && let Op::Call(_, args) = &self.insts[h as usize].op
+                && waves.is_u(args[1], g)
                 && tighten(&mut goals, h, g)
             {
                 work.push(h);
@@ -9475,6 +9672,206 @@ mod tests {
         // The second copy of the row read, sum, clamp, handle, annotation.
         assert_eq!(written(&m), before - 5);
         m.write();
+    }
+
+    #[test]
+    fn hoist_checks_uniformity_above_sibling_branches_and_loop_guards() {
+        for in_loop in [false, true] {
+            let Kit { mut m, b: entry, writes, .. } = kit();
+            let h = heap_fns(&mut m);
+            let i32t = m.int(32);
+            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(tid_ty);
+            let tid = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+            let (zero, one, op) = (m.i32(0), m.i32(1), m.i32(95));
+            let lane = m.call(entry, tid, vec![op, zero]);
+            let index = m.bin(entry, Bin::And, lane, one);
+            let low = m.cmp(entry, pred::IULT, index, one);
+            let (left, right) = (m.new_block(), m.new_block());
+            if in_loop {
+                let head = m.new_block();
+                m.terminate(entry, Term::Br(head));
+                let i1 = m.int(1);
+                let take = m.phi(head, i1);
+                m.set_phi(take, vec![(low, entry), (h.no, left)]);
+                m.terminate(head, Term::CondBr(take, left, right));
+                m.terminate(left, Term::Br(head));
+            } else {
+                m.terminate(entry, Term::CondBr(low, left, right));
+                m.terminate(left, Term::Ret);
+            }
+            m.terminate(right, Term::Ret);
+
+            // Only index 0 enters the loop body. In the diamond each arm
+            // has its own uniform index. Both indices are possible in entry.
+            let mut kept = Vec::new();
+            for b in [left, right] {
+                if in_loop && b == right {
+                    continue;
+                }
+                let handle = m.call(b, h.heap, vec![h.op_heap, index, h.no, h.no]);
+                let ann = m.call(b, h.ann, vec![h.op_ann, handle, h.props]);
+                m.call(b, writes, vec![ann, zero]);
+                kept.push((b, handle, ann));
+            }
+            m.optimise(HOIST | REUSE | DEAD);
+            for (b, handle, ann) in kept {
+                assert_eq!(home(&m, handle), Some(b));
+                assert_eq!(home(&m, ann), Some(b));
+            }
+            m.write();
+        }
+    }
+
+    /// What [`read_diamond`] changes about the branch that folds.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Arm {
+        Plain,
+        /// The true side goes straight to the join.
+        OneSided,
+        /// A second such branch inside the true arm.
+        Nested,
+        /// The join goes back to the entry's successor, a loop header.
+        InLoop,
+        RootView,
+        NotReadBefore,
+        LaneRead,
+        Store,
+        TooManyReads,
+    }
+
+    /// An entry that reads a heap view at 0, a branch that reads it at 16 and 32 in its
+    /// arms, and a join that stores what the arm taken read: the module, the condition,
+    /// the join's value and what each side gives it.
+    fn read_diamond(form: Arm) -> (Module, usize, [V; 4]) {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        let h = heap_fns(&mut m);
+        let (i32t, i8t, f32t) = (m.int(32), m.int(8), m.float());
+        let lty = m.func_ty(f32t, vec![i32t, i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(lty);
+        let load = m.function("dx.op.rawBufferLoad.f32", lty, Some(Attr::ReadOnly), false);
+        let first_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(first_ty);
+        let first = m.function("dx.op.waveReadLaneFirst.i32", first_ty, Some(Attr::NoUnwind), false);
+        let (op, op_first, zero, one, mask, align) =
+            (m.i32(139), m.i32(118), m.i32(0), m.i32(1), m.i8(1), m.i32(4));
+        let no_offset = m.undef(i32t);
+        let index = m.i32(7);
+        let raw = if form == Arm::RootView {
+            let bind = m.function("dx.op.createHandleFromBinding", first_ty, Some(Attr::ReadNone), false);
+            let op_bind = m.i32(217);
+            m.call(entry, bind, vec![op_bind, zero])
+        } else {
+            m.call(entry, h.heap, vec![h.op_heap, index, h.no, h.no])
+        };
+        let view = m.call(entry, h.ann, vec![h.op_ann, raw, h.props]);
+        let read = |m: &mut Module, b: usize, at: u32| {
+            let at = m.i32(at);
+            m.call(b, load, vec![op, view, at, no_offset, mask, align])
+        };
+        let format = if form == Arm::NotReadBefore { index } else { read(&mut m, entry, 0) };
+        let head = if form == Arm::InLoop {
+            let head = m.new_block();
+            m.terminate(entry, Term::Br(head));
+            head
+        } else {
+            entry
+        };
+        let tag = if form == Arm::NotReadBefore { format } else { m.cast(head, Cast::Bitcast, format, i32t) };
+        let cond = m.cmp(head, pred::EQ, tag, one);
+        let (then, other, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(head, Term::CondBr(cond, if form == Arm::OneSided { join } else { then }, other));
+        let mut end = then;
+        let mut a = read(&mut m, then, 16);
+        if form == Arm::Nested {
+            let (x, y) = (m.new_block(), m.new_block());
+            end = m.new_block();
+            let tag = m.cast(then, Cast::Bitcast, a, i32t);
+            let c = m.cmp(then, pred::EQ, tag, one);
+            m.terminate(then, Term::CondBr(c, x, y));
+            let (p, q) = (read(&mut m, x, 48), read(&mut m, y, 64));
+            m.terminate(x, Term::Br(end));
+            m.terminate(y, Term::Br(end));
+            a = m.phi(end, f32t);
+            m.set_phi(a, vec![(p, x), (q, y)]);
+        }
+        m.terminate(end, Term::Br(join));
+        let b = read(&mut m, other, 32);
+        match form {
+            Arm::LaneRead => {
+                m.call(other, first, vec![op_first, index]);
+            }
+            Arm::Store => {
+                m.call(other, writes, vec![zero, zero]);
+            }
+            Arm::TooManyReads => {
+                for k in 0..6 {
+                    read(&mut m, other, 64 + 4 * k);
+                }
+            }
+            _ => {}
+        }
+        m.terminate(other, Term::Br(join));
+        let value = m.phi(join, f32t);
+        if form == Arm::OneSided {
+            a = format;
+            m.set_phi(value, vec![(b, other), (a, head)]);
+        } else {
+            m.set_phi(value, vec![(b, other), (a, end)]);
+        }
+        let bits = m.cast(join, Cast::Bitcast, value, i32t);
+        m.call(join, writes, vec![bits, zero]);
+        if form == Arm::InLoop {
+            let out = m.new_block();
+            let round = m.phi(head, i32t);
+            let next = m.bin(join, Bin::Add, round, one);
+            m.set_phi(round, vec![(zero, entry), (next, join)]);
+            let more = m.cmp(join, pred::IULT, next, index);
+            m.terminate(join, Term::CondBr(more, head, out));
+            m.terminate(out, Term::Ret);
+        } else {
+            m.terminate(join, Term::Ret);
+        }
+        (m, head, [cond, value, a, b])
+    }
+
+    #[test]
+    fn a_branch_round_reads_of_a_view_already_read_becomes_selects() {
+        for (form, folds, reads) in [
+            (Arm::Plain, 1, 2),
+            (Arm::OneSided, 1, 1),
+            (Arm::Nested, 2, 6),
+            (Arm::InLoop, 1, 2),
+        ] {
+            let (mut m, head, [cond, value, a, b]) = read_diamond(form);
+            // (the inner branch's two reads are the outer one's as well)
+            assert_eq!(m.fold_read_diamonds(), (folds, reads), "{form:?}");
+            assert_eq!(select_operands(&m, value), Some((cond, a, b)), "{form:?}");
+            assert_eq!(home(&m, value), Some(head), "{form:?}");
+            assert_eq!((home(&m, b), stores(&m, head).len()), (Some(head), 1), "{form:?}");
+            match (form, m.blocks[head].term) {
+                (Arm::InLoop, Some(Term::CondBr(_, back, _))) => {
+                    assert_eq!(back, head);
+                    let round = m.blocks[head].phis[0];
+                    let Op::Phi(edges) = &m.insts[round as usize].op else { unreachable!() };
+                    assert_eq!(edges.iter().map(|e| e.1).collect::<Vec<_>>(), [0, head]);
+                }
+                (Arm::InLoop, term) => panic!("{term:?}"),
+                (_, term) => assert!(matches!(term, Some(Term::Ret)), "{form:?}"),
+            }
+            assert_eq!(m.fold_read_diamonds(), (0, 0), "{form:?}: nothing left");
+            m.write();
+        }
+        for form in
+            [Arm::RootView, Arm::NotReadBefore, Arm::LaneRead, Arm::Store, Arm::TooManyReads]
+        {
+            let (mut m, head, [_, value, ..]) = read_diamond(form);
+            let before = m.write();
+            assert_eq!(m.fold_read_diamonds(), (0, 0), "{form:?}");
+            assert!(matches!(m.blocks[head].term, Some(Term::CondBr(..))), "{form:?}");
+            assert!(select_operands(&m, value).is_none(), "{form:?}");
+            assert_eq!(m.write(), before, "{form:?}: untouched");
+        }
     }
 
     #[test]

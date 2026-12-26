@@ -103,6 +103,22 @@ fn asked() -> Option<&'static str> {
 /// The mode of this run. Asked first at a dispatch, so after the host device is made.
 #[inline]
 fn mode() -> Mode {
+    match mode_at_start() {
+        Mode::Off => Mode::Off,
+        _ if crate::live_words::OVERLAP.asked() == Some(false) => Mode::Off,
+        mode => mode,
+    }
+}
+
+/// Whether the switch is on for this card, so that the word `overlap` can hold
+/// it off and let it go on (`crate::live_words`).
+pub(crate) fn there() -> bool {
+    mode_at_start() != Mode::Off
+}
+
+/// What the switch says.
+#[inline]
+fn mode_at_start() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = mode_for(asked(), crate::host::is_intel(), crate::host::is_intel_battlemage());
@@ -246,6 +262,7 @@ pub(crate) fn dispatch(list: &HostList, groups: [u32; 3]) {
         let done = indirect(list, crate::draw::split_signature().as_ref(), groups);
         count(if done { TITLE } else { PLAIN });
         if done {
+            crate::live_words::OVERLAP.did();
             return;
         }
     }

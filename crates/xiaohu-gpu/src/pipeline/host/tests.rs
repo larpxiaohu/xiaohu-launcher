@@ -597,6 +597,7 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         stores: false,
         stores_by_address: false,
         stores_images: false,
+        picks_views: false,
         threads: None,
     };
     let translated = |mut host: xiaohu_shader::emit::HostShader| super::super::Translated {
@@ -614,6 +615,29 @@ fn a_program_with_list_words_has_the_lists_built_that_they_come_from() {
         assert!(!listed.words && listed.lists, "{stage:?}");
         let neither = super::Plan::of(&translated(dense(stage, 2)), &meta);
         assert!(!neither.words && !neither.lists, "{stage:?}");
+        // The structure view a program traces is no list word: each has a code of its own.
+        let mut traces = dense(stage, 2);
+        traces.user_data.push(xiaohu_shader::emit::UserData {
+            index: 2,
+            slot: 1,
+            root: xiaohu_shader::RootType::Other(xiaohu_shader::emit::sites::USER_RTAS),
+            dword: 8,
+        });
+        let traces = super::Plan::of(&translated(traces), &meta);
+        assert!(!traces.words && !traces.lists, "{stage:?}");
+        assert_eq!(traces.structure_user[0], Some((1, 8)), "{stage:?}");
+
+        // A list word before the first structure must not hide it.
+        let mut mixed = dense(stage, 4);
+        mixed.user_data.push(xiaohu_shader::emit::UserData {
+            index: 4,
+            slot: 3,
+            root: xiaohu_shader::RootType::Other(xiaohu_shader::emit::sites::USER_RTAS),
+            dword: 24,
+        });
+        let mixed = super::Plan::of(&translated(mixed), &meta);
+        assert!(mixed.words && mixed.lists, "{stage:?}");
+        assert_eq!(mixed.structure_user[0], Some((3, 24)), "{stage:?}");
     }
 }
 
@@ -646,6 +670,7 @@ fn programs_that_look_up_ray_hits_get_an_end_on_their_64_byte_records() {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         };
         let plan = super::Plan::of(&translated, &meta);
@@ -1010,7 +1035,7 @@ mod names_of_the_preparation {
                 assert!(!found(), "{what}: ready before it was put there");
                 let meta = HostPipeline::preload_meta(&shaders, g, quad).expect(what);
                 let name = meta.blob_key.expect(what);
-                blobs::queue(name, blobs::build_record(b"ready"), false);
+                blobs::put_there(name, blobs::build_record(b"ready"));
                 if !found() {
                     differed.push(what);
                 }

@@ -41,13 +41,17 @@
 
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[5];
-};
+// Both of the other builds at once (`short-pair/`).
+#ifdef XIAOHU_SHORT_PAIR
+#define XIAOHU_SHORT_CHAIN
+#define XIAOHU_PAIR_HALVES
+#endif
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_USER_DATA(ud, 5)
+
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 ByteAddressBuffer geom_vb     : register(t3, space1);
 
@@ -366,13 +370,31 @@ float atan2_div_pi(float y, float x)
 // (TEXCOORD23..27) in the free .w lanes of regs 6, 7, 8, 11, 12 keeps TEXCOORD3/4/13/7/8
 // at exact xyz masks while preventing DXC from backfilling TEXCOORD22 out of reg 13.w.
 
+// COLOR0 leaves this program rounded to halves either way, so nothing is lost by sending it as halves.
+#ifdef XIAOHU_PAIR_HALVES
+uint2 colour_out(float4 rounded)
+{
+    uint4 h = f32tof16(rounded);
+    return h.xy | (h.zw << 16u);
+}
+#else
+#define colour_out(rounded) (rounded)
+#endif
+
 struct VertexOut
 {
     precise float4 pos        : SV_Position; // reg 0.xyzw
+#ifdef XIAOHU_PAIR_HALVES
+    nointerpolation uint2 col0 : COLOR0;     // four halves in two numbers, mixed by the pixel program
+#else
     float4 col0               : COLOR0;      // reg 1.xyzw
+#endif
     float4 col1               : COLOR1;      // reg 2.xyzw
     nointerpolation uint col3 : COLOR3;      // reg 3.x
     nointerpolation uint tc20 : TEXCOORD20;  // reg 3.y
+#ifdef XIAOHU_PAIR_HALVES
+    nointerpolation uint pad3 : TEXCOORD28;  // reg 3.x: the pixel program's SV_IsFrontFace has that row (COLOR3 and TEXCOORD20 are in row 1 here)
+#endif
     float4 tc0                : TEXCOORD0;   // reg 4.xyzw
     float2 tc1                : TEXCOORD1;   // reg 5.xy
     float2 tc2                : TEXCOORD2;   // reg 5.zw
@@ -393,6 +415,9 @@ struct VertexOut
     float4 tc19               : TEXCOORD19;  // reg 14.xyzw
 };
 
+#ifdef XIAOHU_SHORT_CHAIN
+#include "world_mesh_short.hlsli"
+#else
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(
@@ -878,10 +903,13 @@ void main(
     // 4. Store vertex outputs (with exact f16 RTE rounding on the 9 half-packed outputs).
     VertexOut o;
     o.pos  = clipPos;
-    o.col0 = round_f16_4(float4(outCol0Rgb, outCol0A));
+    o.col0 = colour_out(round_f16_4(float4(outCol0Rgb, outCol0A)));
     o.col1 = float4(round_f16_3(col1.xyz), 0.0f);
     o.col3 = col3Packed;
     o.tc20 = 0u;
+#ifdef XIAOHU_PAIR_HALVES
+    o.pad3 = 0u;
+#endif
     o.tc0  = float4(tUv0, tUv1);
     o.tc1  = tUv2;
     o.tc2  = uv3;
@@ -902,3 +930,4 @@ void main(
     o.tc19 = tc19;
     verts[tid] = o;
 }
+#endif

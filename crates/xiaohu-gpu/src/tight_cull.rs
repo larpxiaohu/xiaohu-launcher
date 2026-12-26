@@ -453,7 +453,7 @@ fn create(root: &ID3D12RootSignature, code: &[u8]) -> windows::core::Result<ID3D
     };
     // SAFETY: a live device, root signature and code.
     let pso: ID3D12PipelineState = unsafe { host.device.CreateComputePipelineState(&desc) }?;
-    crate::host::name(&pso, || "tight cull".to_owned());
+    crate::host::name(&pso, || "layer: tight cull".to_owned());
     Ok(pso)
 }
 

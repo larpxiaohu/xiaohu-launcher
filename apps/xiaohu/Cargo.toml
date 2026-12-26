@@ -16,6 +16,7 @@ xiaohu-shader = { workspace = true, features = ["host"] }
 xiaohu-game.workspace = true
 # For the diagnostics build's counting allocator (`main.rs` `HEAP`).
 xiaohu-gpu.workspace = true
+iced-x86.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -27,6 +28,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [build-dependencies]
+blake3.workspace = true
 cc = "1"
 
 [dev-dependencies]

@@ -1429,13 +1429,12 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
-        // On an Intel card under Windows the host descriptor heap is let go
-        // only once the submissions running now have finished
-        // (`crate::host::retire`). On every other host it goes with this heap's
-        // fields, as before.
-        if crate::host::is_intel()
-            && let Some(host) = self.host.take()
-        {
+        // The host heap is let go only once the submissions running now have
+        // finished (`crate::host::retire`). A list keeps the host's heap
+        // object, but its shaders index the slots directly, and nothing tells
+        // which: what only the slots hold (`host::HostHeap`'s `kept`) may be
+        // read until then.
+        if let Some(host) = self.host.take() {
             crate::host::retire(host);
         }
     }
@@ -1470,6 +1469,11 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// Diagnostics: the resource viewed and the description's words (none: the resource's own).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn words(&self) -> String {
+        if self.described == 0 { format!("{:?}", self.resource) } else { format!("{:?} {:?}", self.resource, self.desc) }
+    }
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
@@ -4633,5 +4637,41 @@ mod tests {
             None
         }).is_none());
         assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    }
+
+    /// Runs `body` in a process of its own, with what makes a view heap with
+    /// its host heap, drops it and tells whether the host heap is still there.
+    fn with_dropped_heaps(name: &str, body: impl FnOnce(fn() -> std::sync::Weak<super::host::HostHeap>)) {
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            if crate::host::host().is_none() {
+                eprintln!("skipped: no host GPU here");
+                return;
+            }
+            body(|| {
+                let heap = super::registered_test_view_heap();
+                assert!(heap.host().is_some(), "a host view heap");
+                let host = heap.host.get().map(std::sync::Arc::downgrade);
+                drop(heap);
+                host.expect("made above")
+            });
+        });
+    }
+
+    /// The card may read what a view heap's slots show while a submission
+    /// runs, whether the title dropped the heap or not.
+    #[test]
+    fn a_dropped_view_heap_stays_until_the_submissions_running_have_finished() {
+        use crate::host::{started, test_finish_submission, test_mark_submission_started};
+        let name = "a_dropped_view_heap_stays_until_the_submissions_running_have_finished";
+        with_dropped_heaps(name, |dropped_heap| {
+            let n = started() + 1;
+            test_mark_submission_started(n);
+            let host = dropped_heap();
+            assert!(host.upgrade().is_some(), "gone while a submission runs");
+            test_finish_submission(n);
+            assert!(host.upgrade().is_none(), "kept after the submission");
+            // With nothing running it goes with the title's heap.
+            assert!(dropped_heap().upgrade().is_none(), "kept with the card idle");
+        });
     }
 }

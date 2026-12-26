@@ -64,6 +64,7 @@ const SCOPED: &[&str] = &[
     "emit/rayquery.rs",
 ];
 const AUX: &[&str] = &[
+    "accesses.rs",
     "emit/bary_gs.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
@@ -75,6 +76,7 @@ const AUX: &[&str] = &[
     "emit/structural_tests.rs",
     "emit/tail_tests.rs",
     "emit/validator.rs",
+    "places.rs",
 ];
 
 #[test]

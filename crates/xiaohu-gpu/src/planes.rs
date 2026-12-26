@@ -133,7 +133,8 @@ float4 texel(Corner c) : SV_Target {
         col = float4(0.0, 0.0, 0.0, a);
     }
     // flags & 4: an empty texel of a blended plane leaves the target as it is
-    // (0 + 1 * target), so it is not blended (XIAOHU_FG_INTERFACE_ONCE).
+    // (0 + 1 * target), so it is not blended (XIAOHU_FG_INTERFACE_ONCE,
+    // XIAOHU_EMPTY_INTERFACE).
     if ((flags & 4u) != 0u && !any(col)) {
         discard;
     }
@@ -511,7 +512,8 @@ impl Pass {
                 ..Default::default()
             };
             let _igc = crate::intelgen::igc_lock();
-            device.CreateGraphicsPipelineState(&desc)
+            let what = if blend { "the present's picture, a plane over it" } else { "the present's picture into the window" };
+            crate::host::own_pipeline(device.CreateGraphicsPipelineState(&desc), what)
         }
     }
 }
@@ -638,6 +640,90 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     }
     let win = crate::host::shown_client_size()?;
     aspect_viewport_for(buf, win)
+}
+
+/// Not asked by the frame plan: what `XIAOHU_CLEAR_BARS_ONLY` says.
+const BARS_AUTO: u8 = 255;
+static ASKED_BARS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BARS_AUTO);
+
+/// The frame plan's word `bar_clear`: `1` the bars alone, `0` the whole buffer.
+pub(crate) fn ask_bars_only(on: bool) {
+    ASKED_BARS.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// `XIAOHU_CLEAR_BARS_ONLY` decides again (`crate::live_words`).
+pub(crate) fn bars_as_set() {
+    ASKED_BARS.store(BARS_AUTO, Ordering::Relaxed);
+}
+
+/// `XIAOHU_CLEAR_BARS_ONLY=1` (or `VICTORY_CLEAR_BARS_ONLY=1`; off by
+/// default), unless the frame plan asked otherwise since: a picture smaller
+/// than the back buffer has only the bars round it cleared to black, not the
+/// pixels it is drawn over right after.
+fn bars_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let by_switch = crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_CLEAR_BARS_ONLY",
+        "VICTORY_CLEAR_BARS_ONLY",
+        "present: only the black bars round the picture are cleared",
+    );
+    match ASKED_BARS.load(Ordering::Relaxed) {
+        BARS_AUTO => by_switch,
+        asked => asked != 0,
+    }
+}
+
+/// Not asked by the frame plan: what `XIAOHU_EMPTY_INTERFACE` says.
+static ASKED_EMPTY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(BARS_AUTO);
+
+/// The frame plan's word `empty_interface`: `1` left out, `0` blended.
+pub(crate) fn ask_empty_left(on: bool) {
+    ASKED_EMPTY.store(u8::from(on), Ordering::Relaxed);
+}
+
+/// `XIAOHU_EMPTY_INTERFACE=1` (or `VICTORY_EMPTY_INTERFACE=1`; off by default),
+/// unless the frame plan asked otherwise since: the texels of the interface
+/// that hold nothing (most of them) are left out of its blend over the picture.
+/// Blended they read and write the target to leave it as it is.
+fn empty_left() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let by_switch = crate::perf_flags::env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_EMPTY_INTERFACE",
+        "VICTORY_EMPTY_INTERFACE",
+        "present: empty texels of the interface are not blended over the picture",
+    );
+    match ASKED_EMPTY.load(Ordering::Relaxed) {
+        BARS_AUTO => by_switch,
+        asked => asked != 0,
+    }
+}
+
+/// The parts of a buffer of `size` that a draw over the whole of viewport `vp`
+/// may leave unwritten: above, below, left, right, the empty ones left out;
+/// and how many they are. Pixels a fractional edge of the viewport only
+/// touches count as unwritten.
+fn bar_rects(size: [u32; 2], vp: &D3D12_VIEWPORT) -> ([RECT; 4], usize) {
+    let (w, h) = (size[0] as i32, size[1] as i32);
+    let left = (vp.TopLeftX.ceil() as i32).clamp(0, w);
+    let top = (vp.TopLeftY.ceil() as i32).clamp(0, h);
+    let right = ((vp.TopLeftX + vp.Width).floor() as i32).clamp(left, w);
+    let bottom = ((vp.TopLeftY + vp.Height).floor() as i32).clamp(top, h);
+    let mut rects = [RECT::default(); 4];
+    let mut n = 0;
+    for rect in [
+        RECT { left: 0, top: 0, right: w, bottom: top },
+        RECT { left: 0, top: bottom, right: w, bottom: h },
+        RECT { left: 0, top, right: left, bottom },
+        RECT { left: right, top, right: w, bottom },
+    ] {
+        if rect.right > rect.left && rect.bottom > rect.top {
+            rects[n] = rect;
+            n += 1;
+        }
+    }
+    (rects, n)
 }
 
 /// Active sub-buffer viewport for presenting into `buf`: explicit centred
@@ -991,7 +1077,7 @@ fn record_plane(
         } else {
             0
         };
-        if blend && crate::dlssfg::interface_once() {
+        if blend && (crate::dlssfg::interface_once() || empty_left()) {
             flags |= 4;
         }
         let window_viewport = if area_of.is_some() { None } else { present_viewport(size) };
@@ -1025,7 +1111,16 @@ fn record_plane(
         ];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+            if bars_only() {
+                // (The opaque draw below writes every pixel left out here.)
+                crate::live_words::small_did();
+                let (rects, n) = bar_rects(size, &vp);
+                if n > 0 {
+                    list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], Some(&rects[..n]));
+                }
+            } else {
+                list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+            }
         }
         let scissor = if window_viewport.is_some() {
             RECT {
@@ -1073,6 +1168,45 @@ mod tests {
         });
         assert_eq!(third, Ok(&42));
         assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn the_bars_and_the_picture_cover_every_pixel() {
+        let vp = |x: f32, y: f32, w: f32, h: f32| D3D12_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: y,
+            Width: w,
+            Height: h,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        for (size, vp) in [
+            ([34, 14], vp(7.0, 1.0, 19.0, 11.0)),
+            ([34, 14], vp(4.0, 0.0, 25.0, 14.0)),
+            ([19, 12], vp(0.0, 0.5, 19.0, 10.75)),
+            ([19, 12], vp(3.25, 0.0, 12.5, 12.0)),
+            ([19, 12], vp(0.0, 0.0, 19.0, 12.0)),
+        ] {
+            let (rects, n) = bar_rects(size, &vp);
+            for y in 0..size[1] as i32 {
+                for x in 0..size[0] as i32 {
+                    let cleared = rects[..n]
+                        .iter()
+                        .filter(|r| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y))
+                        .count();
+                    // Whole pixels inside the viewport are what the draw is sure to write.
+                    let inside = x as f32 >= vp.TopLeftX
+                        && (x + 1) as f32 <= vp.TopLeftX + vp.Width
+                        && y as f32 >= vp.TopLeftY
+                        && (y + 1) as f32 <= vp.TopLeftY + vp.Height;
+                    assert_eq!(cleared, usize::from(!inside), "{x},{y} of {size:?} beside {vp:?}");
+                }
+            }
+        }
+        // The bench's own: 1920x1080 in the middle of 3440x1440, 58 % left to clear.
+        let (rects, n) = bar_rects([3440, 1440], &centred_viewport_for([3440, 1440], [1920, 1080]).unwrap());
+        let area: i32 = rects[..n].iter().map(|r| (r.right - r.left) * (r.bottom - r.top)).sum();
+        assert_eq!((n, area), (4, 3440 * 1440 - 1920 * 1080));
     }
 
     #[test]

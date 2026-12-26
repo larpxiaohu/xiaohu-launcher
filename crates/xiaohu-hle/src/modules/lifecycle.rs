@@ -648,11 +648,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
                     xiaohu_core::logging::flush_on_termination();
                 }
             },
-            |_elapsed, _exit_saves_guard| {
-                // SAFETY: ends this process while `_exit_saves_guard` holds `SAVES`
-                // with `in_flight_saves() == 0` verified after flushing logs above.
-                unsafe { TerminateProcess(GetCurrentProcess(), 0) };
-            },
+            |_elapsed, _exit_saves_guard| terminate_if_idle(),
         );
     });
 }
@@ -709,7 +705,7 @@ fn run_exit_watchdog_with<Now, Sleep, InFlight, WaitSaves, TryLockExit, OnDecisi
     WaitSaves: FnMut(),
     TryLockExit: FnMut() -> Result<ExitGuard, usize>,
     OnDecision: FnMut(WatchdogDecision, Duration),
-    OnTerminate: FnMut(Duration, ExitGuard),
+    OnTerminate: FnMut(Duration, ExitGuard) -> Result<(), usize>,
 {
     let mut deadline = initial_deadline;
     loop {
@@ -747,25 +743,19 @@ fn run_exit_watchdog_with<Now, Sleep, InFlight, WaitSaves, TryLockExit, OnDecisi
                     }
                 };
                 on_decision(WatchdogDecision::Terminate, elapsed);
-                // Re-check atomically right after log/flush while holding
-                // `exit_guard`: if a save thread entered `SaveCommitGuard` in
-                // between (blocked on `SAVES`), drop `exit_guard` so it can
-                // finish committing instead of being terminated.
-                let last_check = in_flight();
-                if last_check > 0 {
-                    drop(exit_guard);
-                    let deferred = WatchdogDecision::DeferSaveInFlight {
-                        in_flight: last_check,
-                    };
-                    on_decision(deferred, now());
-                    wait_saves();
-                    let after = now();
-                    on_decision(WatchdogDecision::SaveFinished, after);
-                    deadline = after.saturating_add(post_save_grace);
-                    continue;
+                // Registration stays open through the log flush. The final
+                // check holds admission through termination or releases both
+                // locks before waiting for the new writer.
+                match on_terminate(elapsed, exit_guard) {
+                    Ok(()) => return,
+                    Err(in_flight) => {
+                        on_decision(WatchdogDecision::DeferSaveInFlight { in_flight }, now());
+                        wait_saves();
+                        let after = now();
+                        on_decision(WatchdogDecision::SaveFinished, after);
+                        deadline = after.saturating_add(post_save_grace);
+                    }
                 }
-                on_terminate(elapsed, exit_guard);
-                return;
             }
             WatchdogDecision::SaveFinished => unreachable!("only emitted after wait_saves"),
         }
@@ -944,8 +934,30 @@ pub(crate) const SAVES_DEADLINE_CONSOLE: Duration = Duration::from_secs(3);
 /// For the ways the process ends that do not go through [`end`]: an update the
 /// title has submitted is written beside its threads, and must reach the drive
 /// before they are ended.
-pub(crate) fn finish_saves_before_exit() {
+pub fn finish_saves_before_exit() {
     finish_saves_within(SAVES_DEADLINE);
+}
+
+/// Final check for exits outside the window shutdown path. Keep the same
+/// deadline for a crash or a stuck worker. On success no new commit can
+/// slip in before the caller ends the process.
+pub(crate) fn hold_saves_before_exit() -> Option<std::sync::MutexGuard<'static, bool>> {
+    match super::xgamesave::hold_idle_saves(SAVES_DEADLINE) {
+        Ok(guard) => Some(guard),
+        Err(active) => {
+            tracing::warn!(active, "title: saves still outstanding at the exit deadline");
+            None
+        }
+    }
+}
+
+/// The CRT may call back into the title on this thread during detach.
+/// Refuse new writes after the last wait without holding a lock across
+/// those callbacks. Only for irrevocable process exit.
+pub fn seal_saves_before_exit() {
+    if let Some(mut closed) = hold_saves_before_exit() {
+        *closed = true;
+    }
 }
 
 pub(crate) fn finish_saves_within(limit: Duration) {
@@ -1073,6 +1085,15 @@ fn finish_session_with(ran: &AtomicBool, ending: bool, saves: impl Fn(Duration),
     }
 }
 
+/// Called with SAVES held. Never wait here for a writer that needs SAVES.
+/// Keep new commits from being registered between the check and termination.
+fn terminate_if_idle() -> Result<(), usize> {
+    let _idle = super::xgamesave::hold_idle_saves(Duration::ZERO)?;
+    // SAFETY: ends our own process.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    Ok(())
+}
+
 fn end() {
     // Always wait for any in-flight XGameSave commit before starting exit cleanup.
     wait_for_saves_before_exit("before cleanup");
@@ -1087,15 +1108,14 @@ fn end() {
     }
     // Re-check and hold the `XGameSave` lock across `TerminateProcess` so no
     // save commit can start between cleanup and process termination.
-    let _exit_saves_guard = loop {
+    loop {
         wait_for_saves_before_exit("before terminate");
-        if let Ok(guard) = super::xgamesave::try_lock_saves_for_exit() {
-            break guard;
+        if let Ok(_guard) = super::xgamesave::try_lock_saves_for_exit()
+            && terminate_if_idle().is_ok()
+        {
+            return;
         }
-    };
-    // SAFETY: ends this process while `_exit_saves_guard` holds `SAVES` with
-    // zero in-flight save commits, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1359,6 +1379,7 @@ mod tests {
                 assert!(lock_held.get(), "exit save lock must stay held during terminate");
                 assert_eq!(saves.get(), 0, "must never terminate while save in flight");
                 terminated_at.set(Some(elapsed));
+                Ok(())
             },
         );
 
@@ -1428,6 +1449,7 @@ mod tests {
                 assert_eq!(saves.get(), 0);
                 assert_eq!(elapsed, Duration::from_secs(22));
                 terminated.set(true);
+                Ok(())
             },
         );
 
@@ -1500,9 +1522,12 @@ mod tests {
             },
             |elapsed, _guard| {
                 assert!(lock_held.get(), "exit lock must be held at TerminateProcess");
-                assert_eq!(saves.get(), 0, "never terminate when a save started in between");
+                if saves.get() != 0 {
+                    return Err(saves.get());
+                }
                 assert_eq!(elapsed, Duration::from_secs(23));
                 terminated.set(true);
+                Ok(())
             },
         );
 

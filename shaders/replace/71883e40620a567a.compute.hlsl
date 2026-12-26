@@ -3,9 +3,10 @@
 // Specular/reflection temporal reprojection & 5x5 YCoCg variance denoiser ([WaveSize(32)], 64x1x1).
 // Exact ABI & bit-exact semantics (-O3 -Gis); compiled for 1M and 2M view heaps.
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_USER_DATA(ud, 3)
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 // Reduced LDS: 257 dwords (1028 B) vs 385 dwords (1540 B) in baseline (-33.2%).

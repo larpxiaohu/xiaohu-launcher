@@ -904,6 +904,8 @@ pub(crate) struct Plan {
     pub(crate) stores: bool,
     pub(crate) stores_by_address: bool,
     pub(crate) stores_images: bool,
+    /// `NativeMeta::picks_views`.
+    pub(crate) picks_views: bool,
     pub(crate) has_half_views: bool,
     /// True when this stage uses an audited replacement shader (`Translated::replaced`).
     pub(crate) replaced: bool,
@@ -1199,6 +1201,7 @@ impl Plan {
             stores: meta.stores,
             stores_by_address: meta.stores_by_address,
             stores_images: meta.stores_images || t.replaced,
+            picks_views: meta.picks_views,
             has_half_views: !host.half_views.is_empty(),
             replaced: t.replaced,
             biased,
@@ -1208,6 +1211,20 @@ impl Plan {
             user_data_ops,
             user_data_ops_runs,
         }
+    }
+
+    /// Whether a texture it stores into may be one its bind does not name: a
+    /// view picked by an index the code computes or by a root constant, or
+    /// taken from the title's memory.
+    pub(crate) fn stores_unseen(&self) -> bool {
+        self.has_strides || self.memory || !self.lists || self.tables.iter().any(|t| t.every_slot || !t.indexed.is_empty())
+    }
+
+    /// The same for the twins of depth textures, where also a texture taken from
+    /// the heap itself counts. What a program takes there it mostly reads, and
+    /// nothing here tells the two apart: it counts as written.
+    pub(crate) fn stores_images_unseen(&self) -> bool {
+        self.stores_images && (self.picks_views || self.stores_unseen())
     }
 
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
@@ -1821,6 +1838,7 @@ impl HostPipeline {
     ) -> Self {
         let plan = Arc::new(Plan {
             lists: false,
+            words: false,
             packed_shifts: false,
             memory: false,
             structures: false,
@@ -1828,6 +1846,7 @@ impl HostPipeline {
             stores: true,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             has_half_views: false,
             replaced: false,
             biased: [0; 4],
@@ -2346,6 +2365,17 @@ fn root_for_stages(
             }
         },
         None => None,
+    };
+    // (Named by the codes `HostPipeline::build_once` takes.)
+    let pair = match (stage_kind, stages, &code0, &code1) {
+        (STAGE_KIND_MESH, [ms, ps], Some(mc), Some(pc)) => {
+            crate::shader_replace::pair_halves((&*ms.0.hash, &mc[..]), (&*ps.0.hash, &pc[..]))
+        }
+        _ => None,
+    };
+    let (code0, code1) = match pair {
+        Some([mc, pc]) => (Some(mc), Some(pc)),
+        None => (code0, code1),
     };
     let c0: &[u8] = code0.as_deref().unwrap_or(&[]);
     let c1: &[u8] = code1.as_deref().unwrap_or(&[]);
@@ -3013,6 +3043,12 @@ impl HostPipeline {
                 }
             }
         }
+        // Two programs with builds that go together take both of them (as `root_for_stages` names them).
+        if let (STAGE_KIND_MESH, [ms, ps], [mc, pc]) = (stage_kind, &stages[..], &codes[..])
+            && let Some(pair) = crate::shader_replace::pair_halves((&*ms.0.hash, &mc[..]), (&*ps.0.hash, &pc[..]))
+        {
+            codes = pair.into();
+        }
         let code = |i: usize| {
             codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -3111,6 +3147,12 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let bound = build_stages(&stages, &bindings, &fallbacks, &leans);
+            if let [stage] = &bound[..]
+                && !stage.lean
+                && !stage.fallback
+            {
+                crate::fuse_groups::prepare(&host.device, &stage.shader, &root, &pso);
+            }
             let static_meta = StaticDispatchMeta::of(true, false, &bound);
             let bind_id = register_devloss_pipeline(&bound, true, false);
             let compute_spec = if crate::perf_flags::compute_spec_active() {
@@ -5196,6 +5238,7 @@ mod replacement_fallback_tests {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         };
         let t = translated(HwStage::Ps, vec![1], false);
@@ -5211,6 +5254,46 @@ mod replacement_fallback_tests {
         assert_eq!(ended_views(0xfd67_a8f1_ed9d_bd53), None);
     }
 
+    /// The twins of depth textures count as written by a program whose store may go to a
+    /// view its bind does not name; by one that names all of its views they do not.
+    #[test]
+    fn a_store_at_a_computed_place_is_one_the_bind_does_not_see() {
+        let mut meta = super::super::NativeMeta {
+            used: vec![xiaohu_shader::UsedResource {
+                kind: xiaohu_shader::ResourceType::Uav,
+                root: xiaohu_shader::RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 4,
+                slot: 1,
+            }],
+            stores: false,
+            stores_by_address: false,
+            stores_images: true,
+            picks_views: false,
+            threads: None,
+        };
+        let mut t = translated(HwStage::Cs, vec![1], false);
+        assert!(Plan::of(&t, &meta).stores_unseen(), "no lists: what the table names is not looked at");
+        t.host.root_srvs.push(xiaohu_shader::emit::SLOT_TABLES);
+        t.host.slot_views.push((1, 1));
+        assert!(!Plan::of(&t, &meta).stores_unseen());
+        assert!(!Plan::of(&t, &meta).stores_images_unseen());
+        // One that takes views from the heap itself, whatever its tables name.
+        meta.picks_views = true;
+        assert!(Plan::of(&t, &meta).stores_images_unseen());
+        meta.stores_images = false;
+        assert!(!Plan::of(&t, &meta).stores_images_unseen());
+        (meta.stores_images, meta.picks_views) = (true, false);
+        t.host.slot_views.push((1, xiaohu_shader::emit::EVERY_ENTRY));
+        assert!(Plan::of(&t, &meta).stores_unseen());
+        t.host.slot_views.pop();
+        t.host.root_srvs.push(xiaohu_shader::emit::SLOT_MEMORY);
+        assert!(Plan::of(&t, &meta).stores_unseen());
+    }
+
     #[test]
     fn plan_omits_promoted_cbvs_and_disables_packed_shifts_on_replaced() {
         let meta_with = |used| super::super::NativeMeta {
@@ -5218,6 +5301,7 @@ mod replacement_fallback_tests {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            picks_views: false,
             threads: None,
         };
         let mut t = translated(HwStage::Ps, vec![1], false);

@@ -363,7 +363,7 @@ pub fn picture_switches() -> Vec<PictureSwitch> {
         },
         PictureSwitch {
             name: "ambient_air_room",
-            value: on_off(air_room()),
+            value: on_off(air_room() && !room_fix()),
             env_keys: ("XIAOHU_AMBIENT_AIR_ROOM", "VICTORY_AMBIENT_AIR_ROOM"),
             forced_by_rt: hw_rt,
         },
@@ -809,7 +809,7 @@ fn air_room() -> bool {
             env_os("XIAOHU_AMBIENT_AIR_ROOM", "VICTORY_AMBIENT_AIR_ROOM").as_deref(),
             indoor_bloom_fix(),
         );
-        if on {
+        if on && !room_fix() {
             tracing::info!("indoor near-air room cap enabled (XIAOHU_AMBIENT_AIR_ROOM)");
         }
         on
@@ -2235,7 +2235,7 @@ fn make_with(
                 ..Default::default()
             };
             let _igc = crate::intelgen::igc_lock();
-            device.CreateComputePipelineState(&desc)
+            crate::host::own_pipeline(device.CreateComputePipelineState(&desc), &format!("ambient, {}", part.to_ascii_lowercase()))
         }
     };
     let keep = pipeline("KEEP", s!("keep"))?;
@@ -2459,7 +2459,8 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
             ..Default::default()
         };
         let _igc = crate::intelgen::igc_lock();
-        Ok(NeutralPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+        let made = device.CreateComputePipelineState(&desc);
+        Ok(NeutralPass { root, pipeline: crate::host::own_pipeline(made, "ambient neutral")? })
     }
 }
 

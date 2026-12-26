@@ -64,6 +64,8 @@ const GROUPS: u32 = RECORDS as u32 / 64;
 const TRIAL: u8 = 0;
 const PROVEN: u8 = 1;
 const REFUSED: u8 = 2;
+/// No new trials until the other set has been read, even if it lands late.
+const DRAIN: [u8; 2] = [3, 4];
 static STAGE: [AtomicU8; 2] = [const { AtomicU8::new(TRIAL) }; 2];
 
 /// Whether program `which` has shown that it reads what the title's reads.
@@ -348,6 +350,21 @@ impl Tried {
         }
     }
 
+    /// Called only after reading all landed places of `set`. The other set
+    /// may already contain a difference, or still be on its way to the card.
+    fn after_set(&mut self, stage: u8, set: usize, told: bool) -> u8 {
+        if stage != TRIAL && stage != DRAIN[set] {
+            return stage;
+        }
+        if told {
+            self.frames += 1;
+        }
+        match self.verdict() {
+            PROVEN if stage == TRIAL => DRAIN[1 - set],
+            verdict => verdict,
+        }
+    }
+
     /// What is known of lists that differ.
     fn lists(&self) -> String {
         let [one, more] = self.told;
@@ -462,18 +479,18 @@ pub(crate) fn frame_begins(begun: u64, wanted: bool) {
             told[which] = true;
         }
         for which in 0..2 {
-            if !told[which] || STAGE[which].load(Relaxed) != TRIAL {
+            let stage = STAGE[which].load(Relaxed);
+            let verdict = tried[which].after_set(stage, set, told[which]);
+            if stage == verdict {
                 continue;
             }
-            tried[which].frames += 1;
-            let verdict = tried[which].verdict();
+            STAGE[which].store(verdict, SeqCst);
             let line = tried[which].line(PROGRAMS[which].name);
             match verdict {
                 REFUSED => tracing::warn!("{line}"),
                 PROVEN => tracing::info!("{line}"),
                 _ => {}
             }
-            STAGE[which].store(verdict, Relaxed);
         }
     }
     LEDGER.begins(set);
@@ -517,6 +534,11 @@ pub(crate) fn asks(
         .map(|form| crate::tight_cull::made(which, form, p));
     let programs = [before?, ours?, behind?];
     let (set, place) = LEDGER.takes()?;
+    // The set may have reopened while the pipelines were being made.
+    if STAGE[which].load(SeqCst) != TRIAL {
+        LEDGER.settles((set, place), false);
+        return None;
+    }
     list.tight.note(false, (set, place));
     SETS[set].get()?.as_ref()?;
     // (Never 0, which an empty buffer holds.)
@@ -762,6 +784,38 @@ mod tests {
             said.contains("25.0 % of the groups and 300 draws"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn proof_waits_for_the_other_set_even_if_it_lands_late() {
+        for late in [false, true] {
+            let ledger = Ledger::<1>::new();
+            ledger.begins(1);
+            let bad = ledger.takes().unwrap();
+            ledger.recorded(bad, 1);
+            if !late {
+                ledger.settles(bad, true);
+            }
+            let mut tried = Tried {
+                frames: Tried::FRAMES - 1,
+                dispatches: Tried::DISPATCHES,
+                draws: Tried::DRAWS,
+                ..Tried::NONE
+            };
+            let stage = tried.after_set(TRIAL, 0, true);
+            assert_eq!(stage, DRAIN[1]);
+            let mut clean = tried;
+            assert_eq!(clean.after_set(stage, 1, false), PROVEN, "an empty set also drains");
+            if late {
+                assert!(ledger.settled(1).is_none());
+                assert_eq!(tried.after_set(stage, 0, false), stage);
+                ledger.settles(bad, true);
+            }
+            for _ in ledger.settled(1).unwrap() {
+                tried.add(&out([1, 9, 8, 0, 0, 1, 0, 0]), 42);
+            }
+            assert_eq!(tried.after_set(stage, 1, true), REFUSED);
+        }
     }
 
     #[test]

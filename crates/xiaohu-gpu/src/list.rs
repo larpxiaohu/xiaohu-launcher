@@ -143,6 +143,16 @@ struct List {
     /// Work units recorded into the current host list since its open or last
     /// length cut (`XIAOHU_LIST_CUT`).
     cut_units: u32,
+    /// Where the list stands in the row of `crate::long_first`.
+    row: crate::long_first::Row,
+    /// Where the recording stands in the plan of the lanes (`crate::lanes`), and
+    /// while a piece is recorded the closed list of the direct type that goes on
+    /// behind it.
+    lane: crate::lanes::Track,
+    lane_back: Option<Box<crate::host::HostList>>,
+    /// The last work recorded is the layer's beside the title's ([`beside`]): the
+    /// title recorded nothing but barriers since.
+    beside_last: bool,
     /// With `XIAOHU_THIN_LISTS=1`, the stream the title's calls are written
     /// into ([`thin`]); null otherwise.
     thin: std::sync::atomic::AtomicPtr<thin::Front>,
@@ -188,6 +198,7 @@ fn emptied(mut host: Box<crate::host::HostList>) -> Result<Box<crate::host::Host
         });
         return Err(host);
     }
+    host.draw_counts.flush();
     crate::cardzones::discard(&host);
     host.clear_compute_fallback();
     host.release();
@@ -236,7 +247,7 @@ impl Drop for List {
         }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
-            if let Some(host) = self.host.take() {
+            for host in self.host.take().into_iter().chain(self.lane_back.take()) {
                 give_up(host);
             }
             parts_given_up(&mut self.earlier);
@@ -264,6 +275,12 @@ static TRANSLATION_THREAD_START: std::sync::OnceLock<fn()> = std::sync::OnceLock
 /// Register the placement hook for dedicated deferred command-list workers.
 pub fn on_translation_thread(start: fn()) {
     let _ = TRANSLATION_THREAD_START.set(start);
+}
+
+/// Threads of ours translate the lists of chosen render phases, so that the
+/// word `thin_light` can hold them off and let them go on (`crate::live_words`).
+pub(crate) fn phases_deferred() -> bool {
+    thin::by_phase() && thin::translates_later()
 }
 
 /// Whether `XIAOHU_THIN_LISTS` names render phases, so that a hook around the
@@ -329,6 +346,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// upscaler's dispatch: [`list_cut`] counts it as [`UPSCALER_UNITS`].
 /// (Title state calls go through `set_state` / `with_state`, which count nothing.)
 pub(crate) fn with_state_for_upscaler(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    lane_leave(this, "an upscaler");
     if list_cut() > 0 {
         settle(this);
         maybe_cut(this, UPSCALER_UNITS);
@@ -376,6 +394,9 @@ fn with_state_call<const DRAW: bool, const FLUSH: bool, const FLUSH_INDIRECT: bo
         // `end_at_write_with`, `reset`, `detach`, and `detach_parts`). `host` and
         // `state` are disjoint fields of `List`.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if FLUSH {
+            list.row.end();
+        }
         let Some(host) = list.host.as_deref() else { return };
         // As `host_list_for` does on the locked path: a command recorded here
         // ends the adjacency to the last full barrier, so a later BarrierX must
@@ -500,7 +521,10 @@ fn host_for_barriers_inner<'a, const DRAW: bool>(this: This) -> Option<&'a crate
     }
     settle(this);
     // SAFETY: the title passes one of our lists.
-    let host = unsafe { (*this.cast::<List>()).host.as_deref()? };
+    let host = unsafe {
+        (*this.cast::<List>()).row.end();
+        (*this.cast::<List>()).host.as_deref()?
+    };
     if !DRAW {
         crate::drawpairs::interrupt(host);
     }
@@ -536,6 +560,28 @@ fn is_recording_table(table: *const ()) -> bool {
 /// `units`: what [`list_cut`] counts the work as ([`build_units`]). A large batch is recorded in
 /// several calls of this, each of which may go on on a fresh host list.
 pub(crate) fn with_recording(this: This, units: u32, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
+    record_work(this, units, false, f)
+}
+
+/// [`with_recording`] of compute work alone, on the compute queue beside what the
+/// title does next where lanes are taken (`crate::lanes`, [`crate::lanes::LAYER`]):
+/// `f` may be given a host list of the compute type
+/// ([`crate::host::HostList::is_compute`]). The graphics queue waits for it ahead of
+/// the first list that names a texture or a range of a host copy the work names in
+/// `f`, or reads a ray-tracing structure if it writes one, and at the submission's
+/// end. What else it shares with later lists of the submission (buffers in memory
+/// the card owns) nothing here sees: the caller must know there is nothing.
+#[allow(dead_code)] // (Its first caller, the structure builds, comes from another branch.)
+pub(crate) fn beside(this: This, units: u32, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
+    record_work(this, units, crate::lanes::layer(), f)
+}
+
+fn record_work(
+    this: This,
+    units: u32,
+    beside: bool,
+    f: impl FnOnce(&crate::host::HostList) -> bool,
+) -> Option<()> {
     if this.is_null() {
         return None;
     }
@@ -548,10 +594,76 @@ pub(crate) fn with_recording(this: This, units: u32, f: impl FnOnce(&crate::host
     if thin::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
         thin::settle_for_rt(this);
     }
-    maybe_cut(this, units);
+    if crate::lanes::on() {
+        lane_leave_now(this, Some("ray tracing work"));
+    }
+    let entered = beside && {
+        // SAFETY: one of our lists, by its table; recording is single-threaded per list.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.kind != 2 && lane_in(list, crate::lanes::LAYER)
+    };
+    // (A list just begun for this work alone needs no cut.)
+    if !entered {
+        maybe_cut(this, units);
+    }
+    let recorded = record_work_here(this, f);
+    if beside && !entered {
+        // It is on the title's list, behind whatever that holds: the parts so far end with
+        // work of an earlier call, which this one has nothing to do with.
+        titles_work(this);
+    }
+    if entered {
+        lane_leave_now(this, None);
+        // SAFETY: as above.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let layers = |p: &Part| p.host.lane.lane() == Some(crate::lanes::LAYER);
+        if std::mem::replace(&mut list.beside_last, list.earlier.last().is_some_and(layers)) {
+            gather(&mut list.earlier, layers, |passed, p| {
+                p.waits.is_empty() && p.host.may_pass_builds(passed.iter().map(|b| &*b.host))
+            });
+        }
+    }
+    recorded
+}
+
+/// The parts of a title list end with work of the layer's beside the title's, a
+/// part of the title's list, and more such work. The part between goes ahead of
+/// the first, so that both start behind one cut of the graphics queue's work and
+/// not two. `may`: it needs nothing of the parts it passes, nor they of it.
+fn gather<T>(parts: &mut [T], layers: impl Fn(&T) -> bool, may: impl Fn(&[T], &T) -> bool) {
+    let Some(between) = parts.len().checked_sub(2) else { return };
+    if !layers(&parts[between + 1]) || layers(&parts[between]) {
+        return;
+    }
+    let first = parts[..between].iter().rposition(|p| !layers(p)).map_or(0, |at| at + 1);
+    if may(&parts[first..between], &parts[between]) {
+        parts[first..=between].rotate_right(1);
+    }
+}
+
+#[test]
+fn the_layers_work_of_two_calls_starts_behind_one_cut() {
+    let gathered = |parts: &str| {
+        let mut parts: Vec<char> = parts.chars().collect();
+        // ('x' goes ahead of nothing, 'y' not of 'C'.)
+        gather(&mut parts, |p| p.is_ascii_uppercase(), |passed, p| *p != 'x' && !(*p == 'y' && passed.contains(&'C')));
+        parts.into_iter().collect::<String>()
+    };
+    assert_eq!(gathered("aBcD"), "acBD");
+    assert_eq!(gathered("acBDeF"), "aceBDF");
+    assert_eq!(gathered("BcD"), "cBD");
+    assert_eq!([gathered("aByD"), gathered("aBCyD")], ["ayBD", "aBCyD"]);
+    // Nothing before it, a part that needs the first, no part between, no work behind.
+    for same in ["", "B", "aB", "acD", "aBxD", "aBD", "aBc"] {
+        assert_eq!(gathered(same), same);
+    }
+}
+
+fn record_work_here(this: This, f: impl FnOnce(&crate::host::HostList) -> bool) -> Option<()> {
     if crate::perf_flags::list_state_unlocked() {
         // SAFETY: one of our lists, by its table; recording is single-threaded per list.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.row.end();
         let host = list.host.as_deref()?;
         host.after_full_barrier.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::drawpairs::interrupt(host);
@@ -627,9 +739,11 @@ pub(crate) fn with_foreign_recording(
         return None;
     }
     settle(this);
+    lane_leave(this, "a pass of the layer's");
     if crate::perf_flags::list_state_unlocked() {
         // SAFETY: one of our lists, by its table; recording is single-threaded per list.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.row.end();
         let host = list.host.as_deref()?;
         crate::indirect_coalesce::flush(host);
         crate::barriers::flush(host);
@@ -1214,6 +1328,8 @@ fn maybe_cut_with(
             "a long list is cut into host lists (XIAOHU_LIST_CUT), since the start: {total}"
         );
     }
+    fresh.lane.go_on(&current.lane);
+    lane_checked(current);
     if let Some(done) = list.host.replace(fresh) {
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
@@ -1227,6 +1343,239 @@ fn maybe_cut_with(
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
+}
+
+/// Goes on with the recording of `list` in the open host list `fresh`: the one so
+/// far is closed and kept as a part of its own ([`Part`]).
+fn go_on_in(list: &mut List, fresh: Box<crate::host::HostList>) {
+    if let Some(current) = list.host.as_ref() {
+        crate::indirect_coalesce::flush(current);
+        crate::drawpairs::interrupt(current);
+        crate::barriers::flush(current);
+        let open = crate::query::hand_over(current);
+        current.close();
+        if let Some(done) = list.host.replace(fresh) {
+            let waits = std::mem::take(&mut list.gate);
+            list.earlier.push(Part { waits, host: done });
+        }
+        list.cut_units = CUT_REPLAY;
+        if let Some(host) = list.host.as_ref() {
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+            crate::query::take_over(host, open);
+            replay_open_pix_if(list, host, crate::pix::forward_enabled());
+        }
+    }
+}
+
+/// A piece of `lane` begins (`crate::lanes`): whether the recording goes on in a
+/// list of the compute type.
+fn lane_in(list: &mut List, lane: u8) -> bool {
+    if list.lane_back.is_some() || list.host.as_ref().is_none_or(|h| h.is_compute() || h.queries().open()) {
+        return false;
+    }
+    let Some(back) = spare_list_of(false) else { return false };
+    let Some(fresh) = fresh_list_of(true) else {
+        return_idle_host(back);
+        return false;
+    };
+    fresh.lane.set_lane(Some(lane));
+    go_on_in(list, fresh);
+    list.lane_back = Some(back);
+    if let Some(host) = list.host.as_ref() {
+        crate::barriers::piece_begins(host);
+    }
+    true
+}
+
+/// `host`, the list of a piece or a part of one, is recorded.
+fn lane_checked(host: &crate::host::HostList) {
+    if let Some(lane) = host.lane.lane()
+        && host.compute_fallback()
+    {
+        crate::lanes::give_up(lane, "a program in a piece needs a texture of the layer's in a state of the graphics stages");
+    }
+}
+
+/// From one piece straight into the next one, of `lane`.
+fn lane_on(list: &mut List, lane: u8) -> bool {
+    if list.lane_back.is_none() {
+        return lane_in(list, lane);
+    }
+    let Some(fresh) = fresh_list_of(true) else { return false };
+    fresh.lane.set_lane(Some(lane));
+    lane_ends(list);
+    go_on_in(list, fresh);
+    if let Some(host) = list.host.as_ref() {
+        crate::barriers::piece_begins(host);
+    }
+    true
+}
+
+/// Behind the last work of a piece: its lane, if the list is a piece.
+fn lane_ends(list: &List) -> Option<u8> {
+    let host = list.host.as_ref()?;
+    lane_checked(host);
+    let lane = host.lane.lane()?;
+    if crate::lanes::planned_over(lane) {
+        crate::barriers::piece_ends(host);
+    }
+    Some(lane)
+}
+
+/// The piece ends, if one is being recorded. `short`: why, if ahead of its end:
+/// then the lane is joined here.
+fn lane_out(list: &mut List, short: Option<&'static str>) {
+    let Some(back) = list.lane_back.take() else { return };
+    let lane = lane_ends(list);
+    back.open();
+    go_on_in(list, back);
+    if let Some(why) = short {
+        crate::lanes::cut_short(why);
+        if let (Some(lane), Some(host)) = (lane, list.host.as_ref()) {
+            host.lane.join(1 << lane);
+        }
+    }
+}
+
+/// The call that comes needs a list of the direct type.
+#[inline(always)]
+fn lane_leave(this: This, why: &'static str) {
+    if crate::lanes::on() {
+        titles_work(this);
+        lane_leave_now(this, Some(why));
+    }
+}
+
+/// The title records work ([`List::beside_last`]).
+fn titles_work(this: This) {
+    if !this.is_null() {
+        // SAFETY: as in `lane_leave_now`.
+        unsafe { (*this.cast_mut().cast::<List>()).beside_last = false };
+    }
+}
+
+#[inline(never)]
+fn lane_leave_now(this: This, short: Option<&'static str>) {
+    if this.is_null() {
+        return;
+    }
+    settle(this);
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if list.lane_back.is_some() {
+        let short = short.filter(|why| *why != "a copy" || !list.lane.ends_with_copy());
+        list.lane.left();
+        lane_out(list, short);
+    }
+}
+
+fn beside_last(this: This) -> bool {
+    // SAFETY: as in `lane_leave_now`.
+    !this.is_null() && unsafe { (*this.cast::<List>()).beside_last }
+}
+
+/// What the title called turned out to be no work of its own.
+fn goes_on_beside(this: This) {
+    // SAFETY: as in `lane_leave_now`; not null, [`beside_last`] was given it.
+    unsafe { (*this.cast_mut().cast::<List>()).beside_last = true };
+}
+
+/// Ahead of a dispatch: what the plan of the lanes has there. What
+/// [`lane_after`] is to be given.
+#[inline(always)]
+fn lane_before(this: This) -> Option<crate::lanes::Nth> {
+    if crate::lanes::on() { lane_before_now(this) } else { None }
+}
+
+#[inline(never)]
+fn lane_before_now(this: This) -> Option<crate::lanes::Nth> {
+    if this.is_null() {
+        return None;
+    }
+    settle(this);
+    // SAFETY: as in `lane_leave_now`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.beside_last = false;
+    if list.kind == 2 || list.host.is_none() {
+        return None;
+    }
+    let program = list.state.get_mut().unwrap_or_else(|e| e.into_inner()).compute_program();
+    let (todo, here) = list.lane.before(program);
+    if (todo.list_forks | todo.list_joins) != 0
+        && let Some(first) = list.earlier.first().map(|part| &*part.host).or(list.host.as_deref())
+    {
+        first.lane.fork(todo.list_forks);
+        first.lane.join(todo.list_joins);
+    }
+    if todo.leave {
+        lane_out(list, Some("a program the plan does not name there"));
+    }
+    // The piece that ends here for the next one: the rest of the list may read what
+    // it wrote, should there be no list for that one.
+    let ended = list.host.as_ref().filter(|_| todo.ends).and_then(|h| h.lane.lane());
+    if todo.joins != 0 {
+        if list.lane_back.is_some() && todo.ends {
+            lane_out(list, None);
+        } else if todo.enter.is_none() && list.lane_back.is_some() {
+            list.lane.left();
+            lane_out(list, Some("a lane's join inside it"));
+        }
+        // (Without a new list the join stands ahead of all of this one.)
+        if let Some(fresh) = fresh_list_of(false) {
+            go_on_in(list, fresh);
+        }
+        if let Some(host) = &list.host {
+            host.lane.join(todo.joins);
+        }
+    }
+    if let Some(lane) = todo.enter
+        && !(if todo.ends { lane_on(list, lane) } else { lane_in(list, lane) })
+    {
+        list.lane.left();
+        lane_out(list, Some("no list for the piece behind it"));
+        if let (Some(ended), Some(host)) = (ended, &list.host) {
+            host.lane.join(1 << ended);
+        }
+    }
+    if let (Some(program), Some(host)) = (program, &list.host) {
+        host.lane.runs(program);
+    }
+    here
+}
+
+/// Behind the dispatch.
+#[inline(always)]
+fn lane_after(this: This, here: Option<crate::lanes::Nth>) {
+    if let Some(here) = here {
+        lane_after_now(this, here);
+    }
+}
+
+#[inline(never)]
+fn lane_after_now(this: This, here: crate::lanes::Nth) {
+    // SAFETY: as in `lane_leave_now`; not null, `lane_before` was given it.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let todo = list.lane.after(here);
+    if todo.leave {
+        lane_out(list, None);
+    }
+    // (Where none can be made the fork is left out: the lane starts at its piece.)
+    if todo.forks != 0 && list.lane_back.is_none() {
+        let fresh = if todo.leave { None } else { fresh_list_of(false) };
+        let cut = todo.leave || fresh.is_some();
+        if let Some(fresh) = fresh {
+            go_on_in(list, fresh);
+        }
+        if cut && let Some(host) = &list.host {
+            host.lane.fork(todo.forks);
+        }
+    }
+}
+
+/// Whether an execution by `signature` runs compute.
+fn dispatches(signature: This) -> bool {
+    crate::signature::layout(signature).is_some_and(|(_, args)| args.first().is_some_and(|a| host_argument(a[0]) == 2))
 }
 
 /// Maximum estimated payload retained by one recycled draw state when
@@ -2868,6 +3217,10 @@ fn new_list(
         turn: Turn::default(),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         cut_units: 0,
+        row: Default::default(),
+        lane: Default::default(),
+        lane_back: None,
+        beside_last: false,
         thin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
     });
     if thin::on() || native_compute {
@@ -2920,6 +3273,9 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = xiaohu_tracy::zone!("list: close");
     taken_back(&[this]);
+    if crate::lanes::on() {
+        lane_leave_now(this, None);
+    }
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -3175,6 +3531,19 @@ fn reset_inner(this: This, pipeline: This) -> HRESULT {
     // SAFETY: the title passes one of our lists, and neither records into it
     // nor submits it during its reset.
     recording_ends(unsafe { &*this.cast::<List>() });
+    // SAFETY: as above.
+    unsafe { (*this.cast_mut().cast::<List>()).row = Default::default() };
+    if crate::lanes::on() && !this.is_null() {
+        // SAFETY: as above.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // (Never closed, in the middle of a piece: the piece is given up, and the
+        // reset below opens the list that was to go on behind it.)
+        if let Some(piece) = list.lane_back.take().and_then(|back| list.host.replace(back)) {
+            give_up(piece);
+        }
+        list.lane.reset();
+        list.beside_last = false;
+    }
     if crate::perf_flags::list_hot_inline() && crate::perf_flags::list_state_unlocked() {
         crate::dlssfg::discard_recording(this);
         // SAFETY: the title passes one of our lists, and neither records into
@@ -3337,8 +3706,12 @@ fn reset_inner(this: This, pipeline: This) -> HRESULT {
 /// ([`crate::perf_flags::opt_record_priority`] reports 0), so no thread is
 /// raised, named or logged.
 fn recording_priority() {
-    let mode = crate::perf_flags::opt_record_priority();
-    if mode == 0 {
+    // (Asked while the game runs: a thread raised before is put back below.)
+    let mode = match crate::live_words::RECORD_FIRST.asked() {
+        Some(on) => u8::from(on),
+        None => crate::perf_flags::opt_record_priority(),
+    };
+    if mode == 0 && !crate::live_words::RECORD_FIRST.was_asked() {
         return;
     }
     let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
@@ -3377,6 +3750,9 @@ fn recording_priority() {
                     let raised = now < THREAD_PRIORITY_HIGHEST.0
                         && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
                     from.set(if raised { now } else { LEFT });
+                    if raised {
+                        crate::live_words::RECORD_FIRST.did();
+                    }
                     // Once a thread (eight at most): which threads these
                     // are, for a trace of the scheduler beside the log.
                     if !NAMED.with(|n| n.replace(true)) {
@@ -3739,6 +4115,13 @@ unsafe fn record_barrier_call(
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = xiaohu_tracy::zone_fine!("list: barrier");
+    // SAFETY: the title passes `count` barriers or null.
+    if crate::lanes::on()
+        && !barriers.is_null()
+        && !thin::compute_barriers(unsafe { std::slice::from_raw_parts(barriers, count as usize) })
+    {
+        lane_leave(this, "a barrier of the graphics stages");
+    }
     let most = part_most(list_cut(), CUT_CALL_MOST);
     if barriers.is_null() || count <= most {
         maybe_cut(this, if barriers.is_null() { 1 } else { count.max(1) });
@@ -3979,6 +4362,9 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    // (A compacted size is stored by the processor: no work of the title's.)
+    let beside_last = crate::lanes::on() && beside_last(this);
+    lane_leave(this, "a copy");
     let _zone = xiaohu_tracy::zone_fine!("list: copy buffer region");
     maybe_cut(this, 1);
     if let Some(list) = host_for_state(this)
@@ -3989,6 +4375,9 @@ extern "system" fn copy_buffer_region(
         crate::barriers::before_buffer_copy(list);
         if crate::rt::size_copied(list, to as usize, from as usize, len) {
             crate::barriers::flush_work(list);
+            if beside_last {
+                goes_on_beside(this);
+            }
         } else if !copy_owned(list, to as u64, from as u64, len) {
             crate::barriers::flush_work(list);
             list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
@@ -4285,6 +4674,7 @@ fn stage_same_subresource_copy(
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    lane_leave(this, "a copy");
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_TEXTURE_COPY_LOCATION,
         D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -5101,6 +5491,7 @@ pub(super) fn copy_texture_region_snapshot(
     source_box: *const [u32; 6],
     snapshot: Option<&[u8]>,
 ) {
+    lane_leave(this, "a copy");
     let _zone = xiaohu_tracy::zone_fine!("list: copy texture region");
     // With the barriers before and after it.
     maybe_cut(this, 3);
@@ -5938,6 +6329,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    lane_leave(this, "a resolve");
     let _zone = xiaohu_tracy::zone_fine!("list: resolve");
     // With the barriers before and after it.
     maybe_cut(this, 3);
@@ -6059,6 +6451,7 @@ fn clear_rtv_with(
     count: u32,
     rects: *const Rect,
 ) {
+    lane_leave(this, "a clear");
     let _zone = xiaohu_tracy::zone_fine!("list: clear");
     maybe_cut(this, 1);
     let (Some(list), Some(record)) = (host_list(this), record)
@@ -6141,6 +6534,7 @@ fn clear_dsv_with(
     count: u32,
     rects: *const Rect,
 ) {
+    lane_leave(this, "a clear");
     let _zone = xiaohu_tracy::zone_fine!("list: clear");
     let Some(clear_flags) = dsv_clear_flags(flags) else {
         return;
@@ -6202,6 +6596,7 @@ fn clear_dsv_with(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    lane_leave(this, "a copy");
     let _zone = xiaohu_tracy::zone_fine!("list: copy memory");
     maybe_cut(this, 2);
     if let Some(list) = host_for_state(this)
@@ -6289,6 +6684,7 @@ extern "system" fn dispatch_x_mode<const CAMERA: bool>(this: This, x: u32, y: u3
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    lane_leave(this, "a query");
     maybe_cut(this, 1);
     if let Some(host) = host_list(this) {
         host.leave_mesh();
@@ -6298,6 +6694,7 @@ extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    lane_leave(this, "a query");
     if let Some(host) = host_list(this) {
         host.leave_mesh();
         crate::query::end(host, heap, kind, index);
@@ -6338,6 +6735,7 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    lane_leave(this, "a query");
     let _zone = xiaohu_tracy::zone_fine!("list: resolve queries");
     use crate::query::{BINARY_OCCLUSION as BINARY, OCCLUSION, PIPELINE_STATISTICS, TIMESTAMP};
     let Some((data, size)) = crate::resource::buffer_bytes(buffer) else {
@@ -6417,6 +6815,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    lane_leave(this, "a pipeline sync");
     charge(this, 1);
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
@@ -6747,6 +7146,7 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
+        super::lane_leave(this, "a draw");
         let _zone = xiaohu_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::maybe_cut(this, 4);
@@ -6760,14 +7160,18 @@ mod state {
     pub(super) extern "system" fn dispatch_mode<const CAMERA: bool>(this: This, x: u32, y: u32, z: u32) {
         let _zone = xiaohu_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
+        let here = super::lane_before(this);
         super::maybe_cut(this, 4);
         with_work(this, |list, s| s.dispatch::<CAMERA>(list, x, y, z, false));
+        super::lane_after(this, here);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x_mode<const CAMERA: bool>(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
+        let here = super::lane_before(this);
         super::maybe_cut(this, 4);
         with_work(this, |list, s| s.dispatch::<CAMERA>(list, x, y, z, threads));
+        super::lane_after(this, here);
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -6775,6 +7179,7 @@ mod state {
         dispatch_mesh_mode::<false>(this, x, y, z);
     }
     pub(super) extern "system" fn dispatch_mesh_mode<const CAMERA: bool>(this: This, x: u32, y: u32, z: u32) {
+        super::lane_leave(this, "a draw");
         let _zone = xiaohu_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -6803,6 +7208,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        super::lane_leave(this, "a draw");
         let _zone = xiaohu_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if indirect != 0 {
@@ -6831,6 +7237,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        super::lane_leave(this, "a draw");
         let _zone = xiaohu_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::maybe_cut(this, 4);
@@ -6926,6 +7333,140 @@ fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Op
     Some(address)
 }
 
+/// What [`row_dispatched`] has to do behind an indirect dispatch.
+enum RowStep {
+    /// Nothing: not a dispatch of the row.
+    None,
+    /// The row is open and stays so.
+    Goes,
+    /// The dispatch was recorded into a host list of its own; this one, the
+    /// row's, goes on.
+    Front(Box<crate::host::HostList>),
+}
+
+/// Ahead of an indirect execution of list `this` (`crate::long_first`): at the
+/// row's first dispatch the list goes on in a new host list, and for the long
+/// one a host list stands ready that will run before the row's. Without the
+/// switch, or if anything speaks against it, the execution is recorded where
+/// it stands.
+fn row_dispatch(this: This, kind: u32, max: u32, counted: bool) -> RowStep {
+    if !crate::long_first::on() {
+        return RowStep::None;
+    }
+    row_dispatch_with(this, kind == 2 && max == 1 && !counted, crate::pix::forward_enabled(), None, || {
+        fresh_list_of(false)
+    })
+}
+
+/// [`row_dispatch`]; `plain`: one dispatch without a count, `role`: its
+/// program's, if known.
+fn row_dispatch_with(
+    this: This,
+    plain: bool,
+    forward_pix: bool,
+    role: Option<crate::long_first::Role>,
+    make_fresh: impl FnOnce() -> Option<Box<crate::host::HostList>>,
+) -> RowStep {
+    use crate::long_first::Role;
+    if this.is_null() || !crate::perf_flags::list_state_unlocked() || forward_pix {
+        return RowStep::None;
+    }
+    settle(this);
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !plain {
+        list.row.before = false;
+        return RowStep::None;
+    }
+    let role = role.unwrap_or_else(|| list.state.get_mut().unwrap_or_else(|e| e.into_inner()).long_first_role());
+    let before = std::mem::replace(&mut list.row.before, role == Role::Before);
+    let Some(current) = list.host.as_deref() else {
+        return RowStep::None;
+    };
+    if role == Role::Head && before && !current.is_compute() && !crate::query::is_open(current) {
+        // What is still to be ordered belongs ahead of the row.
+        crate::drawpairs::interrupt(current);
+        crate::indirect_coalesce::flush(current);
+        crate::barriers::flush(current);
+        if !current.untouched() || current.noted_a_barrier() {
+            let Some(fresh) = make_fresh() else {
+                return RowStep::None;
+            };
+            // No query is open: nothing to hand over.
+            crate::query::hand_over(current);
+            current.close();
+            if let Some(done) = list.host.replace(fresh) {
+                let waits = std::mem::take(&mut list.gate);
+                list.earlier.push(Part { waits, host: done });
+            }
+            list.cut_units = CUT_REPLAY;
+            if let Some(host) = list.host.as_deref() {
+                list.state.get_mut().unwrap_or_else(|e| e.into_inner()).replay(host);
+            }
+        }
+        if let Some(host) = list.host.as_deref() {
+            list.row.at = (list.earlier.len(), std::ptr::from_ref(host) as usize);
+        }
+        return RowStep::Goes;
+    }
+    if !list.row.holds(list.earlier.len(), std::ptr::from_ref(current) as usize) {
+        return RowStep::None;
+    }
+    if role != Role::Long {
+        return RowStep::Goes;
+    }
+    if current.noted_a_barrier() || crate::query::is_open(current) {
+        crate::long_first::count(false);
+        return RowStep::Goes;
+    }
+    let Some(fresh) = make_fresh() else {
+        crate::long_first::count(false);
+        return RowStep::Goes;
+    };
+    let Some(rest) = list.host.replace(fresh) else {
+        return RowStep::None;
+    };
+    if let Some(front) = list.host.as_deref() {
+        list.state.get_mut().unwrap_or_else(|e| e.into_inner()).replay(front);
+    }
+    RowStep::Front(rest)
+}
+
+/// Behind that execution: the row stays open, and a host list of the long
+/// dispatch's own is closed and put before the row's, with the waits the
+/// row's stood behind.
+fn row_dispatched(this: This, step: RowStep) {
+    if matches!(step, RowStep::None) {
+        return;
+    }
+    // SAFETY: as in `row_dispatch_with`.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if let RowStep::Front(rest) = step {
+        if let Some(front) = list.host.replace(rest) {
+            crate::indirect_coalesce::flush(&front);
+            crate::barriers::flush(&front);
+            front.close();
+            let waits = std::mem::take(&mut list.gate);
+            // What the lanes start or wait for ahead of the row now stands ahead of this list.
+            if let Some(row) = list.host.as_deref() {
+                let mut ahead = [0; 2];
+                row.lane.places(&mut ahead);
+                row.lane.clear();
+                front.lane.fork(ahead[0]);
+                front.lane.join(ahead[1]);
+            }
+            list.earlier.push(Part { waits, host: front });
+            list.row.at.0 = list.earlier.len();
+            crate::long_first::count(true);
+        }
+        if let Some(host) = list.host.as_deref() {
+            list.state.get_mut().unwrap_or_else(|e| e.into_inner()).replay(host);
+        }
+    }
+    list.row.open.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
 extern "system" fn execute_indirect(
@@ -6940,6 +7481,27 @@ extern "system" fn execute_indirect(
     execute_indirect_mode::<false>(this, signature, max, arguments, offset, count, count_offset);
 }
 extern "system" fn execute_indirect_mode<const CAMERA: bool>(
+    this: This,
+    signature: This,
+    max: u32,
+    arguments: This,
+    offset: u64,
+    count: This,
+    count_offset: u64,
+) {
+    let here = if !crate::lanes::on() || max == 0 {
+        None
+    } else if dispatches(signature) {
+        lane_before(this)
+    } else {
+        lane_leave(this, "a draw");
+        None
+    };
+    execute_indirect_here::<CAMERA>(this, signature, max, arguments, offset, count, count_offset);
+    lane_after(this, here);
+}
+
+fn execute_indirect_here<const CAMERA: bool>(
     this: This,
     signature: This,
     max: u32,
@@ -6983,9 +7545,11 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
             } else if crate::intelgen::intel_indirect_cut() {
                 maybe_cut(this, indirect_cut_units(kind, list_cut_mesh()));
             }
+            let row = row_dispatch(this, kind, max, counter.is_some());
             with_work_indirect(this, |list, s| {
                 outcome = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, Some(sig_cell));
             });
+            row_dispatched(this, row);
         }
         if !outcome.is_dropped() {
             return;
@@ -7014,9 +7578,11 @@ extern "system" fn execute_indirect_mode<const CAMERA: bool>(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         maybe_cut(this, indirect_cut_units(kind, list_cut_mesh()));
+        let row = row_dispatch(this, kind, max, counter.is_some());
         with_work_indirect(this, |list, s| {
             outcome = s.execute_indirect_with_sig::<CAMERA>(list, (kind, stride, max), address, counter, None);
         });
+        row_dispatched(this, row);
     } else {
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
@@ -7167,6 +7733,7 @@ impl ValueWait {
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: u64, wide: bool) {
     let _zone = xiaohu_tracy::zone_fine!("list: wait for a memory value");
+    lane_leave(this, "a wait");
     if let Some(list) = host_list(this) {
         crate::barriers::flush(list);
     }
@@ -7229,6 +7796,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0 {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
+    if count > 0 && crate::lanes::on() && !crate::barriers::compute_groups(count, groups) {
+        lane_leave(this, "a barrier of the graphics stages");
+    }
     if count > 0 && list_cut() > 0 {
         let records = crate::barriers::records_in(count, groups);
         let most = part_most(list_cut(), CUT_CALL_MOST);
@@ -7256,7 +7826,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = host_for_barriers(this)
     {
+        crate::fill_waits::title_barrier(list, count, groups);
         let order = crate::barriers::title_groups(list, count, groups);
+        crate::fill_waits::title_barrier_done(list);
         // The batch clamp's open stretch ends at a barrier that orders
         // execute-indirect (`crate::indirect_batch`).
         if crate::indirect_batch::light_on() {
@@ -7317,6 +7889,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
 /// runs at once has nothing in the air for a queue to wait behind.
 fn write_value(this: This, address: u64, what: Written, bytes: usize) {
     if address != 0 && crate::host::late() && host_list(this).is_some() && waited(address, bytes) {
+        lane_leave(this, "a value a queue waits for");
         crate::queues::write(crate::queues::WRITE_WAITED);
         end_at_write(this, address, what, bytes);
         return;
@@ -7875,7 +8448,7 @@ mod copy_bracket_tests {
 #[cfg(test)]
 mod pix_table_tests {
     use super::*;
-    use crate::host::pix_test_support::{MockListPixOp, mock_host_list};
+    use crate::host::pix_test_support::{MockListLog, MockListPixOp, mock_host_list};
     use crate::pix::{DecodedMarker, EventKind, MAX_LIST_EVENT_DEPTH, MarkerColor};
 
     fn test_list(host: crate::host::HostList) -> Box<List> {
@@ -7900,6 +8473,10 @@ mod pix_table_tests {
             turn: Turn::default(),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             cut_units: 0,
+            row: Default::default(),
+            lane: Default::default(),
+            lane_back: None,
+            beside_last: false,
             thin: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         })
     }
@@ -8276,12 +8853,15 @@ mod pix_table_tests {
         for closed in [false, true] {
             let list = host.new_list().expect("a list");
             crate::barriers::sync_wait(&list);
+            list.draw_counts.drew();
+            list.draw_counts.dispatched();
             if closed {
                 list.close();
             }
             assert!(!list.released());
             let list = emptied(Box::new(list)).unwrap_or_else(|_| panic!("closed={closed} must be emptied"));
             assert!(list.released(), "its allocator went back");
+            assert_eq!(list.draw_counts.snapshot(), (0, 0));
             list.open();
             list.close();
         }
@@ -8338,6 +8918,123 @@ mod pix_table_tests {
         assert!(parts_write_to(&list, 0x1020, 16));
         assert!(!parts_write_to(&list, 0x1040, 16), "beside the write");
         assert!(!list.host.as_ref().unwrap().has_deferred_write_to(0x1020, 16), "the last part alone has none");
+    }
+
+    /// The long dispatch of a row goes into a host list of its own ahead of the row's
+    /// (`crate::long_first`), and stays in its place if other work came between.
+    #[test]
+    fn the_long_dispatch_of_a_row_runs_before_the_row() {
+        use crate::long_first::Role;
+        if !crate::perf_flags::list_state_unlocked() {
+            return;
+        }
+        let mut word: u64 = 0;
+        let at = (&raw mut word) as u64;
+        let touch = |list: &List| list.host.as_ref().unwrap().defer_write(at as *mut u8, Written::Value(1), 4);
+        let (part0, log0) = mock_host_list();
+        let mut list = test_list(part0);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        let mut logs = vec![log0];
+        let mut go = |list: &mut List, role: Role| {
+            let step = row_dispatch_with(this, true, false, Some(role), || {
+                let (fresh, log) = mock_host_list();
+                logs.push(log);
+                Some(Box::new(fresh))
+            });
+            let ran_in = std::ptr::from_ref(list.host.as_deref().unwrap());
+            row_dispatched(this, step);
+            ran_in
+        };
+        touch(&list);
+        // Without the dispatch it stands behind, the first material opens nothing.
+        go(&mut list, Role::Head);
+        go(&mut list, Role::Long);
+        assert!(list.earlier.is_empty());
+        // The row: cut at its first dispatch, the long one ahead of it.
+        go(&mut list, Role::Before);
+        let row = go(&mut list, Role::Head);
+        assert_eq!(list.earlier.len(), 1);
+        assert_eq!(go(&mut list, Role::Other), row);
+        list.host.as_ref().unwrap().lane.fork(2);
+        list.host.as_ref().unwrap().lane.join(5);
+        let front = go(&mut list, Role::Long);
+        let places = |host: &crate::host::HostList| {
+            let mut ahead = [0; 2];
+            host.lane.places(&mut ahead);
+            ahead
+        };
+        assert_eq!(places(&list.earlier[1].host), [2, 5], "the lanes' places move ahead with it");
+        assert_eq!(places(list.host.as_deref().unwrap()), [0, 0]);
+        assert_ne!(front, row);
+        assert_eq!(list.earlier.len(), 2);
+        assert!(std::ptr::eq(&*list.earlier[1].host, front), "between what came before and the row");
+        assert_eq!(go(&mut list, Role::Other), row, "the row goes on where it was");
+        // Other work on the list ends the row.
+        let _ = host_list(this);
+        assert_eq!(go(&mut list, Role::Long), row);
+        // So does a barrier of the layer's own.
+        list.row.before = true;
+        touch(&list);
+        let row = go(&mut list, Role::Head);
+        list.host.as_ref().unwrap().noted_barrier();
+        let parts = list.earlier.len();
+        assert_eq!(go(&mut list, Role::Long), row);
+        assert_eq!(list.earlier.len(), parts);
+        assert_eq!(close(this), S_OK);
+        drop(go);
+        for log in &logs {
+            log.assert_no_failures();
+            assert_eq!(log.ops.lock().unwrap().last(), Some(&MockListPixOp::Close));
+        }
+    }
+
+    #[test]
+    fn a_piece_of_a_lane_stands_between_the_parts_around_it() {
+        let viewport = windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT { Width: 64.0, Height: 32.0, MaxDepth: 1.0, ..Default::default() };
+        let (before, log_before) = mock_host_list();
+        let (mut piece, log_piece) = mock_host_list();
+        let (behind, log_behind) = mock_host_list();
+        piece.compute_list = true;
+        piece.lane.set_lane(Some(2));
+        let mut list = test_list(before);
+        let this: This = std::ptr::from_mut::<List>(&mut *list).cast();
+        go_on_in(&mut list, Box::new(piece));
+        crate::barriers::piece_begins(list.host.as_deref().unwrap());
+        // State of the graphics stages is kept for the list behind the piece.
+        set_state(this, |host, s| s.set_viewports(host, &[viewport]));
+        // A cut for the list's length keeps the lane.
+        list.host.as_ref().unwrap().defer_write(8 as *mut u8, Written::Value(1), 4);
+        list.cut_units = 256;
+        // (Of the type of the one that is cut: `maybe_cut`.)
+        let (mut more, log_more) = mock_host_list();
+        more.compute_list = true;
+        maybe_cut_with(this, 4, 256, false, || Some(Box::new(more)));
+        assert_eq!(list.host.as_ref().unwrap().lane.lane(), Some(2));
+        go_on_in(&mut list, Box::new(behind));
+        assert_eq!(close(this), S_OK);
+
+        let lanes: Vec<Option<u8>> = host_lists_of(this).iter().map(|h| h.lane.lane()).collect();
+        assert_eq!(lanes, [None, Some(2), Some(2), None]);
+        assert!(!log_before.ops.lock().unwrap().iter().any(|op| matches!(op, MockListPixOp::Global(_))));
+        assert!(log_piece.ops.lock().unwrap().iter().any(|op| matches!(op, MockListPixOp::Global(_) | MockListPixOp::Barrier(_))));
+        for log in [&log_before, &log_piece, &log_more, &log_behind] {
+            log.assert_no_failures();
+            assert_eq!(log.ops.lock().unwrap().last(), Some(&MockListPixOp::Close));
+        }
+        // The lists of the piece take no state of the graphics stages, the one behind it does.
+        let viewports = |log: &MockListLog| log.ops.lock().unwrap().iter().filter(|op| matches!(op, MockListPixOp::Viewports(1))).count();
+        assert_eq!([&log_piece, &log_more, &log_behind].map(viewports), [0, 0, 1]);
+        // Nothing of it lives on in a list used again.
+        let host = list.host.as_ref().unwrap();
+        host.lane.set_lane(Some(1));
+        host.lane.join(3);
+        // (A list that was opened is emptied as it is given back. A stand-in never is
+        // opened; one that holds something counts as such.)
+        host.hold(Box::new(()));
+        host.release();
+        let mut places = [0; 2];
+        host.lane.places(&mut places);
+        assert_eq!((host.lane.lane(), places), (None, [0; 2]));
     }
 
     #[test]

@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 use xiaohu_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, USER_RTAS_HEAP, is_rtas_slot};
 use xiaohu_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_DATA_SPACE,
-    USER_GROUP_BASE, USER_ZERO, UserData,
+    USER_GROUP_BASE, USER_TABLE_WORD, USER_ZERO, UserData,
 };
 use xiaohu_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -169,6 +169,25 @@ struct File {
     /// (`XIAOHU_REPLACE_LOOP_BOUNDS=1`, default OFF): the same program with an end for every
     /// loop whose number of turns it reads from memory.
     loop_bounds: Option<Box<File>>,
+    /// Optional opt-in sidecar in `list-words/<file>` that reads the words of its `.words` file
+    /// from the root constants ([`list_words_enabled`]).
+    list_words: Option<Box<File>>,
+    /// What the `.words` file declares: set in a [`File::list_words`] build alone.
+    words: Option<Words>,
+    /// Optional opt-in sidecar compiled with `-DXIAOHU_SHORT_WIND=1` in `short-wind/<file>`
+    /// ([`short_wind_enabled`], default OFF): the foliage without the wind work its result drops.
+    short_wind: Option<Box<File>>,
+    /// Optional opt-in sidecar compiled with `-DXIAOHU_SHORT_CHAIN` in `short-chain/<file>`
+    /// ([`short_chain`], default OFF): a mesh program whose reads go out side by side.
+    short_chain: Option<Box<File>>,
+    /// Optional opt-in sidecar compiled with `-DXIAOHU_GROUP_VOTE` in `group-vote/<file>`
+    /// (`XIAOHU_GROUP_VOTE=1`, default OFF; `crate::group_vote`).
+    group_vote: Option<Box<File>>,
+    /// True only for a build explicitly loaded from `group-vote/` (`XIAOHU_GROUP_VOTE=1`).
+    vote: bool,
+    /// Optional opt-in sidecar that sends or takes a colour as halves, in `pair-halves/<file>`
+    /// (of a [`File::short_chain`] build: `short-pair/<file>`); used by [`pair_halves`] alone.
+    pair_halves: Option<Box<File>>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Same program and interface compiled with `XIAOHU_COMMITTED_GUARD` defined (`intel/`),
@@ -207,6 +226,121 @@ static HAS_HEAP: AtomicBool = AtomicBool::new(false);
 /// ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// Sorted `(relative_path, blake3)` table of every replacement file produced
+/// by this build (`apps/xiaohu/build.rs`), registered before [`open`].
+static BUILD_MANIFEST: OnceLock<&'static [(&'static str, [u8; 32])]> = OnceLock::new();
+
+/// Registers the sorted `(relative_path, blake3)` table produced by this build
+/// so [`open`] can refuse stray or stale replacement files when
+/// `XIAOHU_SHADER_REPLACE_MATCH` is enabled.
+pub fn set_build_manifest(manifest: &'static [(&'static str, [u8; 32])]) {
+    let _ = BUILD_MANIFEST.set(manifest);
+}
+
+/// Whether loaded replacement files must match the build-embedded manifest
+/// (`XIAOHU_SHADER_REPLACE_MATCH`, alias `VICTORY_SHADER_REPLACE_MATCH`).
+/// Default OFF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MatchMode {
+    /// Do not check files against the build manifest (default).
+    Off,
+    /// Enforce on bundled folders (`bundled == true`); log bypass on explicit custom folders.
+    Bundled,
+    /// Enforce on both bundled folders and explicit custom `XIAOHU_SHADER_REPLACE` folders.
+    Strict,
+}
+
+fn parse_match_mode(value: Option<&str>) -> MatchMode {
+    match value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("0" | "off" | "false" | "no") => MatchMode::Off,
+        Some("strict" | "all") => MatchMode::Strict,
+        Some("1" | "on" | "true" | "yes" | "bundled") => MatchMode::Bundled,
+        Some(other) => {
+            tracing::warn!(
+                value = other,
+                "XIAOHU_SHADER_REPLACE_MATCH: unknown value (expected 0|1|bundled|strict), keeping off"
+            );
+            MatchMode::Off
+        }
+    }
+}
+
+fn manifest_match_mode() -> MatchMode {
+    static MODE: OnceLock<MatchMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = ["XIAOHU_SHADER_REPLACE_MATCH", "VICTORY_SHADER_REPLACE_MATCH"]
+            .into_iter()
+            .find_map(|k| {
+                std::env::var(k)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty())
+            });
+        parse_match_mode(raw.as_deref())
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ExpectedManifest<'a> {
+    root: &'a Path,
+    entries: &'a [(&'a str, [u8; 32])],
+}
+
+impl<'a> ExpectedManifest<'a> {
+    fn rel_key(&self, path: &Path) -> Result<String, String> {
+        let rel = path.strip_prefix(self.root).map_err(|_| {
+            format!(
+                "{} lies outside replacement root {}",
+                path.display(),
+                self.root.display()
+            )
+        })?;
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(s) => {
+                    let s = s
+                        .to_str()
+                        .ok_or_else(|| format!("{}: non-UTF-8 path", path.display()))?;
+                    parts.push(s);
+                }
+                _ => return Err(format!("{}: invalid relative path", path.display())),
+            }
+        }
+        Ok(parts.join("/"))
+    }
+
+    fn verify(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let rel = self.rel_key(path)?;
+        verify_manifest_entry(&rel, bytes, self.entries)
+    }
+}
+
+fn verify_manifest_entry(
+    rel: &str,
+    bytes: &[u8],
+    entries: &[(&str, [u8; 32])],
+) -> Result<(), String> {
+    let idx = entries.binary_search_by(|(p, _)| p.cmp(&rel)).map_err(|_| {
+        format!("{rel} does not belong to this build's replacement manifest (stale or foreign file)")
+    })?;
+    let expected = &entries[idx].1;
+    let actual = blake3::hash(bytes);
+    if actual.as_bytes() != expected {
+        let exp_hex: String = expected[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let got_hex = &actual.to_hex()[..16];
+        return Err(format!(
+            "{rel} does not match this build's digest (expected {exp_hex}, got {got_hex}); stale file from another build"
+        ));
+    }
+    Ok(())
+}
+
 /// What identifies the replacements this run uses, for the pipelines' warm-skip
 /// manifest (`pipeline::blobs`): whether they are switched off, whether and why
 /// the folder was not read, and what it holds ([`READ_IDENTITY`]).
@@ -221,6 +355,31 @@ pub(crate) fn identity() -> [u8; 32] {
     }
     if loop_bounds_enabled() {
         hash.update(b"loop-bounds=1");
+    }
+    if list_words_enabled() {
+        hash.update(b"list-words=1");
+    }
+    if short_wind_enabled() {
+        hash.update(b"short-wind=1");
+    }
+    if short_chain().any() {
+        hash.update(b"short-chain=");
+        hash.update(short_chain().asked().as_bytes());
+    }
+    if crate::group_vote::enabled() {
+        hash.update(b"group-vote=1");
+    }
+    if pair_halves_enabled() {
+        hash.update(b"pair-halves=1");
+    }
+    match manifest_match_mode() {
+        MatchMode::Off => {}
+        MatchMode::Bundled => {
+            hash.update(b"manifest-match=bundled");
+        }
+        MatchMode::Strict => {
+            hash.update(b"manifest-match=strict");
+        }
     }
     match FOLDER.get() {
         None => {
@@ -313,6 +472,28 @@ fn folder_identity_with(dir: &Path, include_candidates: bool) -> [u8; 32] {
         subdirs.push(LOOP_BOUNDS_SUBDIR);
         subdirs.push("heap-2097152/loop-bounds");
     }
+    if list_words_enabled() {
+        subdirs.push(LIST_WORDS_SUBDIR);
+        subdirs.push("heap-2097152/list-words");
+    }
+    if short_wind_enabled() {
+        subdirs.push(SHORT_WIND_SUBDIR);
+        subdirs.push("heap-2097152/short-wind");
+    }
+    if short_chain().any() {
+        subdirs.push(SHORT_CHAIN_SUBDIR);
+        subdirs.push("heap-2097152/short-chain");
+    }
+    if crate::group_vote::enabled() {
+        subdirs.push(GROUP_VOTE_SUBDIR);
+        subdirs.push("heap-2097152/group-vote");
+    }
+    if pair_halves_asked() {
+        subdirs.push(PAIR_HALVES_SUBDIR);
+        subdirs.push("heap-2097152/pair-halves");
+        subdirs.push(SHORT_PAIR_SUBDIR);
+        subdirs.push("heap-2097152/short-pair");
+    }
     if portable_wanted() {
         subdirs.push(PORTABLE_SUBDIR);
         subdirs.push("heap-2097152/portable");
@@ -354,6 +535,105 @@ struct Interface {
     group_base: Option<u32>,
     strides: bool,
     samplers: Vec<([u32; 4], bool)>,
+}
+
+/// What `<hash>.<stage>.words` declares, one per line (`#` begins a comment), all numbers decimal:
+/// - `rows <n>`: the rows (four dwords) of root constants the build reads;
+/// - `zero <index>`: the user-data dword of the host's zero (`USER_ZERO`), in a graphics program;
+/// - `table <index> <root parameter>`: the user-data dword of a view table's offset;
+/// - `word <index> <root parameter> <entry>`: user-data dword `index`, one the console layout
+///   leaves empty or one after it, is the word of that entry of that view table's list
+///   (`USER_TABLE_WORD`).
+///
+/// The build makes the defines of the program's `list-words/` container from the same file
+/// (`apps/xiaohu/build.rs`), so the code and the interface cannot say different things.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Words {
+    rows: u32,
+    zero: Option<u32>,
+    tables: Vec<(u32, u8)>,
+    words: Vec<(u32, u8, u32)>,
+}
+
+/// The most root constants, in rows, a program with list words takes: what the translator's own
+/// cap allows a compute stage (`xiaohu_shader::emit::lower`, `user_words_cap`).
+const WORD_ROWS: u32 = 6;
+
+impl Words {
+    fn parse(text: &str) -> Result<Words, String> {
+        let mut f = Words::default();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            if line.is_empty() {
+                continue;
+            }
+            let bad = |what: &str| format!("line {}: {what}", n + 1);
+            let mut parts = line.split_whitespace();
+            let name = parts.next().unwrap_or_default();
+            let numbers: Vec<u32> =
+                parts.map(str::parse).collect::<Result<_, _>>().map_err(|_| bad("not a decimal number"))?;
+            let root = |slot: u32| u8::try_from(slot).map_err(|_| bad(&format!("root parameter {slot}")));
+            match (name, numbers.as_slice()) {
+                ("rows", &[rows]) if f.rows == 0 && (1..=WORD_ROWS).contains(&rows) => f.rows = rows,
+                ("zero", &[index]) if f.zero.is_none() => f.zero = Some(index),
+                ("table", &[index, slot]) => f.tables.push((index, root(slot)?)),
+                ("word", &[index, slot, entry]) => f.words.push((index, root(slot)?, entry)),
+                _ => {
+                    return Err(bad(
+                        "not `rows <n>`, `zero <index>`, `table <index> <root parameter>` or \
+                         `word <index> <root parameter> <entry>`, or one said twice",
+                    ));
+                }
+            }
+        }
+        let mut taken: Vec<u32> = f.zero.into_iter().chain(f.tables.iter().map(|t| t.0)).collect();
+        taken.extend(f.words.iter().map(|w| w.0));
+        if let Some(index) = taken.iter().find(|&&i| i >= f.rows * 4) {
+            return Err(format!("user-data dword {index} lies past its {} rows", f.rows));
+        }
+        taken.sort_unstable();
+        if taken.windows(2).any(|w| w[0] == w[1]) {
+            return Err("a user-data dword is named twice".to_owned());
+        }
+        if f.words.is_empty() {
+            return Err("it declares no word".to_owned());
+        }
+        if let Some(w) = f.words.iter().find(|w| !f.tables.iter().any(|t| t.1 == w.1)) {
+            return Err(format!("a word of root parameter {}, whose offset it does not name", w.1));
+        }
+        Ok(f)
+    }
+
+    /// Adds the words to `user_data`, the interface of the program's translation at the console
+    /// layout's places, or says why this build does not fit that translation: its tables and its
+    /// zero must stand where the build reads them, and its words where nothing else does.
+    /// A graphics program without the zero is refused: NVIDIA's driver can give the root
+    /// constants of an older draw for a row it knows, and here such a value names a view.
+    fn add_to(&self, stage: &str, user_data: &mut Vec<UserData>) -> Result<(), String> {
+        let at = |index: u32| user_data.iter().find(|u| u.index == index);
+        for &(index, slot) in &self.tables {
+            if !at(index).is_some_and(|u| u.root == RootType::Table && u.slot == slot) {
+                return Err(format!("the translation's user-data dword {index} is not table {slot}"));
+            }
+        }
+        match self.zero {
+            Some(index) if !at(index).is_some_and(|u| u.root == RootType::Other(USER_ZERO)) => {
+                return Err(format!("the translation's user-data dword {index} is not the host's zero"));
+            }
+            None if stage != "compute" => return Err("it names no host's zero".to_owned()),
+            _ => {}
+        }
+        if let Some(w) = self.words.iter().find(|w| at(w.0).is_some()) {
+            return Err(format!("the translation uses user-data dword {} itself", w.0));
+        }
+        if let Some(u) = user_data.iter().find(|u| u.index >= self.rows * 4) {
+            return Err(format!("the translation's user-data dword {} lies past its {} rows", u.index, self.rows));
+        }
+        let root = RootType::Other(USER_TABLE_WORD);
+        user_data.extend(self.words.iter().map(|&(index, slot, dword)| UserData { index, slot, root, dword }));
+        user_data.sort_by_key(|u| u.index);
+        Ok(())
+    }
 }
 
 /// Selects the descriptor-heap variant matching the active host view heap size.
@@ -528,9 +808,25 @@ const ROAD_SAMPLE_GRAD_SUBDIR: &str = "road-sample-grad";
 /// Subfolder under `shader-replace/` holding the opt-in builds whose loops all have an end.
 const LOOP_BOUNDS_SUBDIR: &str = "loop-bounds";
 
+/// Subfolder under `shader-replace/` holding the opt-in foliage builds with less work one behind
+/// the other.
+const SHORT_WIND_SUBDIR: &str = "short-wind";
+/// Subfolder under `shader-replace/` holding the opt-in mesh programs with a shorter chain of reads.
+const SHORT_CHAIN_SUBDIR: &str = "short-chain";
+/// Subfolder under `shader-replace/` holding the opt-in builds whose mesh groups vote.
+const GROUP_VOTE_SUBDIR: &str = "group-vote";
+
+/// Subfolders under `shader-replace/` holding the builds of a mesh and a pixel program that go
+/// together ([`pair_halves`]): of the ordinary mesh programs, and of those in `short-chain/`.
+const PAIR_HALVES_SUBDIR: &str = "pair-halves";
+const SHORT_PAIR_SUBDIR: &str = "short-pair";
+
 /// Subfolder under `shader-replace/` holding opt-in candidate replacements
 /// compiled from `shaders/replace-candidates/` (`XIAOHU_REPLACE_CANDIDATES=1`, default off).
 const CANDIDATES_SUBDIR: &str = "candidates";
+
+/// The subfolder of the builds that read list words from the root constants ([`Words`]).
+const LIST_WORDS_SUBDIR: &str = "list-words";
 
 /// Parses `XIAOHU_REPLACE_CANDIDATES` / `VICTORY_REPLACE_CANDIDATES`.
 /// Default OFF (`None`, empty, `0`, `off`, `false`, `no`); `1`/`on`/`true`/`yes` enables.
@@ -650,14 +946,175 @@ fn loop_bounds_for(asked: Option<bool>, vendor: impl FnOnce() -> Option<u32>, wi
     asked.unwrap_or_else(|| vendor() == Some(crate::intelgen::PCI_VENDOR_INTEL) && !wine())
 }
 
-/// The `loop-bounds/` build in folder `dir` of the replacement `base`, with `base`'s
-/// declarations; `None` where there is none, and with a warning where it does not load.
-fn loop_bounds_build(dir: &Path, base: &File, bundled: bool, refused: &mut u64) -> Option<Box<File>> {
-    let path = dir.join(LOOP_BOUNDS_SUBDIR).join(base.path.file_name()?);
+/// Whether the foliage of the sun's shadow maps is taken as its builds with less work one behind
+/// the other (`short-wind/`, `shaders/replace/short_wind.hlsli`): `XIAOHU_FOLIAGE_SHORT_WIND`
+/// (alias `VICTORY_FOLIAGE_SHORT_WIND`), read once. Default OFF.
+pub fn short_wind_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_FOLIAGE_SHORT_WIND", "VICTORY_FOLIAGE_SHORT_WIND").unwrap_or(false)
+    })
+}
+
+/// Which mesh replacements are taken as their builds with a shorter chain of reads
+/// (`XIAOHU_REPLACE_SHORT_CHAIN`, alias `VICTORY_REPLACE_SHORT_CHAIN`, default OFF).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShortChain {
+    Off,
+    All,
+    /// Those whose hash begins with one of these.
+    Some(Vec<String>),
+}
+
+impl ShortChain {
+    /// `0`, `1`, or the beginnings of hashes with commas between.
+    fn parse(value: Option<&str>) -> Self {
+        let value = value.map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
+        match value.as_str() {
+            "" | "0" | "off" | "false" | "no" => Self::Off,
+            "1" | "on" | "true" | "yes" => Self::All,
+            list => {
+                let parts: Vec<String> =
+                    list.split(',').map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()).collect();
+                if parts.is_empty() { Self::Off } else { Self::Some(parts) }
+            }
+        }
+    }
+
+    fn any(&self) -> bool {
+        *self != Self::Off
+    }
+
+    fn takes(&self, hash: &str) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Some(parts) => parts.iter().any(|p| hash.starts_with(p.as_str())),
+        }
+    }
+
+    /// As it goes into the folder's identity.
+    fn asked(&self) -> String {
+        match self {
+            Self::Off => "0".to_owned(),
+            Self::All => "1".to_owned(),
+            Self::Some(parts) => parts.join(","),
+        }
+    }
+}
+
+/// [`ShortChain`] as this run asks for it, on an NVIDIA card only: how a group's threads share a
+/// wave, and with it what the other order is worth, was measured on one alone.
+fn short_chain() -> &'static ShortChain {
+    static ASKED: OnceLock<ShortChain> = OnceLock::new();
+    ASKED.get_or_init(|| {
+        let asked = ["XIAOHU_REPLACE_SHORT_CHAIN", "VICTORY_REPLACE_SHORT_CHAIN"]
+            .into_iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+        let asked = ShortChain::parse(asked.as_deref());
+        if asked.any() && rules_vendor() != Some(NVIDIA_VENDOR_ID) {
+            return ShortChain::Off;
+        }
+        asked
+    })
+}
+
+/// Whether `XIAOHU_REPLACE_PAIR_HALVES` (alias `VICTORY_REPLACE_PAIR_HALVES`, default OFF) is
+/// asked on an NVIDIA card: safe to cache at startup before the host device probes barycentrics.
+fn pair_halves_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_REPLACE_PAIR_HALVES", "VICTORY_REPLACE_PAIR_HALVES") == Some(true)
+            && rules_vendor() == Some(NVIDIA_VENDOR_ID)
+    })
+}
+
+/// Whether a pipeline of two programs that have such builds takes them ([`pair_halves`];
+/// `XIAOHU_REPLACE_PAIR_HALVES`, alias `VICTORY_REPLACE_PAIR_HALVES`, default OFF): on an NVIDIA
+/// card alone, whose room for mesh outputs is what they save, and where a pixel program can ask for
+/// its barycentrics (`barycentrics_emulated` is checked live because `open` runs before `Host::create`).
+fn pair_halves_enabled() -> bool {
+    pair_halves_asked() && !xiaohu_shader::emit::barycentrics_emulated()
+}
+
+/// The code of the two stages of a mesh pipeline as their builds that go together, if both have one
+/// and the pipeline holds the replacements they belong to: `mesh` and `pixel` are each a program's
+/// hash and the code the pipeline would take. The mesh program then sends a colour as halves in two
+/// numbers and the pixel program mixes it, so one without the other is a wrong picture: a pipeline
+/// takes both or neither, and its cached name goes by the codes it takes.
+pub(crate) fn pair_halves(
+    mesh: (&str, &[u8]),
+    pixel: (&str, &[u8]),
+) -> Option<[std::sync::Arc<[u8]>; 2]> {
+    if !pair_halves_enabled() {
+        return None;
+    }
+    let [ms, ps] = pair_of(
+        (active_file(mesh.0, "mesh", false)?, mesh.1),
+        (active_file(pixel.0, "pixel", false)?, pixel.1),
+    )?;
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Relaxed) {
+        tracing::info!(
+            mesh = mesh.0,
+            pixel = pixel.0,
+            "a mesh and a pixel program send a colour as halves between them (XIAOHU_REPLACE_PAIR_HALVES)"
+        );
+    }
+    Some([std::sync::Arc::from(&ms.bytes[..]), std::sync::Arc::from(&ps.bytes[..])])
+}
+
+/// [`pair_halves`] of two files, each with the code the pipeline holds: none if that is not the
+/// file's (the translation after a refusal, for one), or a build binds what its file does not.
+fn pair_of<'a>(mesh: (&'a File, &[u8]), pixel: (&'a File, &[u8])) -> Option<[&'a File; 2]> {
+    let of = |(file, code): (&'a File, &[u8])| {
+        let pair = file.pair_halves.as_deref()?;
+        let known = |b: &Binding| {
+            file.bindings.iter().any(|f| {
+                (f.kind, f.space, f.lower, f.upper, f.structure)
+                    == (b.kind, b.space, b.lower, b.upper, b.structure)
+            })
+        };
+        (file.bytes == code && pair.bindings.iter().all(known)).then_some(pair)
+    };
+    Some([of(mesh)?, of(pixel)?])
+}
+
+/// The builds of `base` for [`pair_halves`], of its own form and of its [`File::short_chain`].
+fn attach_pairs(
+    dir: &Path,
+    base: &mut File,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
+    refused: &mut u64,
+) {
+    let pair = sidecar_build(PAIR_HALVES_SUBDIR, dir, base, bundled, manifest, refused);
+    base.pair_halves = pair;
+    let short = base
+        .short_chain
+        .is_some()
+        .then(|| sidecar_build(SHORT_PAIR_SUBDIR, dir, base, bundled, manifest, refused));
+    if let (Some(chain), Some(short)) = (base.short_chain.as_mut(), short) {
+        chain.pair_halves = short;
+    }
+}
+
+/// The build in subfolder `sub` (`loop-bounds/`, `short-wind/`, `short-chain/`) of folder `dir` of the replacement
+/// `base`, with `base`'s declarations; `None` where there is none, and with a warning where it
+/// does not load.
+fn sidecar_build(
+    sub: &str,
+    dir: &Path,
+    base: &File,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
+    refused: &mut u64,
+) -> Option<Box<File>> {
+    let path = dir.join(sub).join(base.path.file_name()?);
     if !path.is_file() {
         return None;
     }
-    match load(&path, bundled) {
+    match load_checked(&path, bundled, manifest) {
         Ok((_, mut file)) => {
             file.views.clone_from(&base.views);
             file.interface.clone_from(&base.interface);
@@ -666,7 +1123,98 @@ fn loop_bounds_build(dir: &Path, base: &File, bundled: bool, refused: &mut u64) 
         }
         Err(why) => {
             *refused += 1;
-            tracing::warn!(file = %path.display(), "loop-bounds shader replacement refused: {why}");
+            tracing::warn!(file = %path.display(), "{sub} shader replacement refused: {why}");
+            None
+        }
+    }
+}
+
+/// Which programs read the words of their view tables' lists from the root constants
+/// (`XIAOHU_LIST_WORDS`, alias `VICTORY_LIST_WORDS`): `1` both kinds, `replaced` or `translated` one of
+/// them, unset or `0` none (the default). The rest of the programs keep their translations, and
+/// neither `XIAOHU_USER_DATA_DENSE` nor `XIAOHU_USER_TABLE_WORDS` is needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListWords {
+    /// The replacements with a `.words` file ([`list_words_enabled`]).
+    pub replaced: bool,
+    /// The heavy translated programs (`crate::pipeline`, `HEAVY`).
+    pub translated: bool,
+}
+
+pub fn list_words_asked() -> ListWords {
+    static ASKED: OnceLock<ListWords> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let value = ["XIAOHU_LIST_WORDS", "VICTORY_LIST_WORDS"]
+            .into_iter()
+            .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()));
+        list_words_of(value.as_deref())
+    })
+}
+
+pub fn list_words_of(value: Option<&str>) -> ListWords {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("replaced") => ListWords { replaced: true, translated: false },
+        Some(v) if v.eq_ignore_ascii_case("translated") => ListWords { replaced: false, translated: true },
+        v => {
+            let on = xiaohu_core::switch::value_on("XIAOHU_LIST_WORDS", v.map(std::ffi::OsStr::new));
+            ListWords { replaced: on, translated: on }
+        }
+    }
+}
+
+/// Whether the replacements with a `.words` file are taken as their builds in `list-words/`: the
+/// words of the views they read at fixed places of their tables stand in the root constants, in
+/// dwords the console layout leaves empty. NVIDIA cards only (the ordinary builds are the ones made
+/// so). Default OFF ([`list_words_asked`]).
+pub fn list_words_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = list_words_asked().replaced && rules_vendor() == Some(crate::hwrt_policy::NVIDIA_VENDOR_ID);
+        if list_words_asked().replaced && !on {
+            tracing::warn!("XIAOHU_LIST_WORDS ignored: it is for NVIDIA cards");
+        }
+        on
+    })
+}
+
+/// The `list-words/` build in folder `dir` of the replacement `base`, with the words its `.words`
+/// file in folder `declared` names; `None` where one of the two is missing, and with a warning
+/// where one does not load.
+fn list_words_build(
+    dir: &Path,
+    declared: &Path,
+    base: &File,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
+    refused: &mut u64,
+) -> Option<Box<File>> {
+    let name = base.path.file_name()?;
+    let path = dir.join(LIST_WORDS_SUBDIR).join(name);
+    let declaration = declared.join(name).with_extension("words");
+    if !path.is_file() || !declaration.is_file() {
+        return None;
+    }
+    let made = std::fs::read(&declaration)
+        .map_err(|e| format!("its .words file is unreadable: {e}"))
+        .and_then(|bytes| {
+            if let Some(m) = manifest {
+                m.verify(&declaration, &bytes)?;
+            }
+            String::from_utf8(bytes).map_err(|e| format!("its .words file is not UTF-8: {e}"))
+        })
+        .and_then(|text| Words::parse(&text))
+        .and_then(|words| Ok((words, load_checked(&path, bundled, manifest)?.1)));
+    match made {
+        Ok((words, mut file)) => {
+            file.views.clone_from(&base.views);
+            file.interface.clone_from(&base.interface);
+            file.heap = base.heap;
+            file.words = Some(words);
+            Some(Box::new(file))
+        }
+        Err(why) => {
+            *refused += 1;
+            tracing::warn!(file = %path.display(), "list-words shader replacement refused: {why}");
             None
         }
     }
@@ -1050,7 +1598,11 @@ fn structured_sidecar_path(base_path: &Path) -> PathBuf {
 /// NVIDIA's translations declare. Off NVIDIA the translation is used instead,
 /// as before 3.3.6. For testing there: `XIAOHU_REPLACE_AMD_SET=safe`
 /// ([`AMD_SAFE`]), or `XIAOHU_REPLACE_NVIDIA_ONLY_ANY=1` for all of them.
-const NVIDIA_ONLY: [&str; 43] = [
+const NVIDIA_ONLY: [&str; 46] = [
+    // (in `shaders/replace-candidates/`)
+    "2809db6c31de483d",
+    "9d1d228b02e56a96",
+    "b1317a69b11072be",
     "915ed81ea580a276",
     "5a51983c7d66607b",
     "8bbcbda6008eaa37",
@@ -1394,12 +1946,16 @@ static PORTABLE: OnceLock<HashMap<(ReplacementHash, &'static str), File>> = Once
 
 /// Reads the `portable/` builds of the folder `dir`. One that does not load is refused with a
 /// warning, and its program's translation runs.
-fn read_portable(dir: &Path, bundled: bool) -> HashMap<(ReplacementHash, &'static str), File> {
+fn read_portable(
+    dir: &Path,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
+) -> HashMap<(ReplacementHash, &'static str), File> {
     let read = |path: PathBuf| -> Option<File> {
         if !path.is_file() {
             return None;
         }
-        match load(&path, bundled) {
+        match load_checked(&path, bundled, manifest) {
             Ok((_, file)) => Some(file),
             Err(why) => {
                 REFUSED.fetch_add(1, Relaxed);
@@ -1550,13 +2106,49 @@ fn whole_tiles_for(asked: Option<&str>, vendor: impl FnOnce() -> Option<u32>) ->
     xiaohu_core::switch::asked_in("XIAOHU_AMD_WHOLE_TILES", Some(asked.as_ref())).unwrap_or(false)
 }
 
+/// Mesh replacements for rigid plants that are left out on every card. For a draw without a
+/// list entry they work out the plant by a division inside a branch; an RTX 4070 gets that
+/// wrong for some waves, and pieces of plants come and go from picture to picture. Their
+/// translations draw every triangle.
+const LOSES_TRIANGLES: [&str; 2] = ["903776ba469c8bac", "adc5c689b0552cc2"];
+
 /// [`resolve_kept_file`], but none for a program whose translation gives the better picture on
-/// this card ([`HALF_TILES`]).
+/// this card ([`HALF_TILES`]) or on any ([`LOSES_TRIANGLES`]).
 fn resolve_file<'a>(hash: &str, stage: &str, base: &'a File, log_decision: bool) -> Option<&'a File> {
-    if left_out_for_half_tiles(hash, whole_tiles_translated()) {
+    if LOSES_TRIANGLES.contains(&hash) || left_out_for_half_tiles(hash, whole_tiles_translated()) {
         return None;
     }
-    resolve_kept_file(hash, stage, base, log_decision)
+    let kept = resolve_kept_file(hash, stage, base, log_decision)?;
+    // Here and not there: the key that says whether a player's shaders are prepared goes by the
+    // files there, and the launcher that asks it need not know this run's switches.
+    if let Some(short) = kept.short_chain.as_deref()
+        && short_chain().takes(hash)
+    {
+        if log_decision {
+            tracing::info!(hash, stage, "the build with a shorter chain of reads is used (XIAOHU_REPLACE_SHORT_CHAIN)");
+        }
+        return Some(short);
+    }
+    if crate::group_vote::enabled()
+        && let Some(votes) = kept.group_vote.as_deref()
+    {
+        return Some(votes);
+    }
+    if short_wind_enabled()
+        && let Some(short) = kept.short_wind.as_deref()
+    {
+        if log_decision {
+            tracing::info!(hash, stage, "XIAOHU_FOLIAGE_SHORT_WIND=1: this foliage program is its short-wind build");
+        }
+        return Some(short);
+    }
+    // A build for [`pair_halves`] is of the ordinary build: with list words the pair would never be
+    // whole. (Attached only with the switch.)
+    if pair_halves_enabled() && kept.pair_halves.is_some() {
+        return Some(kept);
+    }
+    // (attached only with [`list_words_enabled`], and to the ordinary builds)
+    Some(kept.list_words.as_deref().unwrap_or(kept))
 }
 
 /// Resolves the active `File` variant for `(hash, stage)`, applying the
@@ -1748,10 +2340,27 @@ pub fn open() -> Result<(), String> {
                 Some((dir, bundled)) => {
                     // Before the files load: an edit while reading changes this, so it fails closed.
                     let _ = READ_IDENTITY.set(folder_identity(&dir));
+                    let manifest = match (manifest_match_mode(), bundled, BUILD_MANIFEST.get().copied()) {
+                        (MatchMode::Off, _, _) => None,
+                        (MatchMode::Bundled, false, _) => {
+                            tracing::info!(
+                                folder = %dir.display(),
+                                "XIAOHU_SHADER_REPLACE_MATCH=1: custom XIAOHU_SHADER_REPLACE folder skips build-manifest check (set =strict to enforce)"
+                            );
+                            None
+                        }
+                        (_, _, None) => {
+                            tracing::warn!(
+                                "XIAOHU_SHADER_REPLACE_MATCH is on, but no build manifest was registered for this executable"
+                            );
+                            None
+                        }
+                        (_, _, Some(entries)) => Some(ExpectedManifest { root: &dir, entries }),
+                    };
                     if portable_wanted() {
-                        let _ = PORTABLE.set(read_portable(&dir, bundled));
+                        let _ = PORTABLE.set(read_portable(&dir, bundled, manifest));
                     }
-                    read_with_candidates(&dir, replace_candidates_enabled(), bundled).map(compact)
+                    read_with_candidates_checked(&dir, replace_candidates_enabled(), bundled, manifest).map(compact)
                 }
                 None => Ok(HashMap::new()),
             }
@@ -1963,10 +2572,20 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     read_with_candidates(dir, replace_candidates_enabled(), false)
 }
 
+#[cfg(test)]
 fn read_with_candidates(
     dir: &Path,
     include_candidates: bool,
     bundled: bool,
+) -> Result<HashMap<(String, &'static str), File>, String> {
+    read_with_candidates_checked(dir, include_candidates, bundled, None)
+}
+
+fn read_with_candidates_checked(
+    dir: &Path,
+    include_candidates: bool,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
 ) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
@@ -1980,11 +2599,14 @@ fn read_with_candidates(
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // (a `.words` file is read with the build it is for, `list_words_build`)
+    let paths: Vec<PathBuf> =
+        paths.into_iter().filter(|p| p.extension().is_none_or(|e| e != "words")).collect();
     for path in paths {
         if path.extension().is_some_and(|e| e == "part") {
             continue;
         }
-        match load(&path, bundled) {
+        match load_checked(&path, bundled, manifest) {
             Ok((key, file)) => {
                 files.insert(key, file);
             }
@@ -2007,7 +2629,7 @@ fn read_with_candidates(
                     key.0, key.1
                 ));
             }
-            let views = views(&path);
+            let views = views_checked(&path, manifest);
             match views {
                 Ok((views, heap)) => {
                     let file = files.get_mut(&key).expect("checked above");
@@ -2036,7 +2658,7 @@ fn read_with_candidates(
                 if !files.contains_key(&key) {
                     return Err(format!("an interface with no usable {}.{}.dxil beside it", key.0, key.1));
                 }
-                let interface = read_interface(&path)?;
+                let interface = read_interface_checked(&path, manifest)?;
                 files.get_mut(&key).expect("checked above").interface = Some(interface);
                 Ok(())
             });
@@ -2058,7 +2680,7 @@ fn read_with_candidates(
             if !od_path.is_file() {
                 continue;
             }
-            match load(&od_path, bundled) {
+            match load_checked(&od_path, bundled, manifest) {
                 Ok((_, mut od_file)) => {
                     od_file.views.clone_from(&base.views);
                     od_file.interface.clone_from(&base.interface);
@@ -2086,7 +2708,7 @@ fn read_with_candidates(
             if !small_path.is_file() {
                 continue;
             }
-            match load(&small_path, bundled) {
+            match load_checked(&small_path, bundled, manifest) {
                 Ok((_, mut small_file)) => {
                     small_file.views.clone_from(&base.views);
                     small_file.interface.clone_from(&base.interface);
@@ -2114,7 +2736,7 @@ fn read_with_candidates(
             if !structured_path.is_file() {
                 continue;
             }
-            match load(&structured_path, bundled) {
+            match load_checked(&structured_path, bundled, manifest) {
                 Ok((_, mut structured_file)) => {
                     structured_file.views.clone_from(&base.views);
                     structured_file.interface.clone_from(&base.interface);
@@ -2142,7 +2764,7 @@ fn read_with_candidates(
             if !counters_path.is_file() {
                 continue;
             }
-            match load(&counters_path, bundled) {
+            match load_checked(&counters_path, bundled, manifest) {
                 Ok((_, mut counters_file)) => {
                     counters_file.views.clone_from(&base.views);
                     counters_file.interface.clone_from(&base.interface);
@@ -2170,7 +2792,7 @@ fn read_with_candidates(
             if !avg_path.is_file() {
                 continue;
             }
-            match load(&avg_path, bundled) {
+            match load_checked(&avg_path, bundled, manifest) {
                 Ok((_, mut avg_file)) => {
                     avg_file.views.clone_from(&base.views);
                     avg_file.interface.clone_from(&base.interface);
@@ -2198,7 +2820,7 @@ fn read_with_candidates(
             if !road_path.is_file() {
                 continue;
             }
-            match load(&road_path, bundled) {
+            match load_checked(&road_path, bundled, manifest) {
                 Ok((_, mut road_file)) => {
                     road_file.views.clone_from(&base.views);
                     road_file.interface.clone_from(&base.interface);
@@ -2218,8 +2840,44 @@ fn read_with_candidates(
     // Attach the opt-in builds with an end for every loop from `loop-bounds/<file>`.
     if loop_bounds_enabled() {
         for base in files.values_mut() {
-            let bounded = loop_bounds_build(dir, base, bundled, &mut refused);
+            let bounded = sidecar_build(LOOP_BOUNDS_SUBDIR, dir, base, bundled, manifest, &mut refused);
             base.loop_bounds = bounded;
+        }
+    }
+    // Attach the opt-in builds with list words from `list-words/<file>`.
+    if list_words_enabled() {
+        for base in files.values_mut() {
+            let listed = list_words_build(dir, dir, base, bundled, manifest, &mut refused);
+            base.list_words = listed;
+        }
+    }
+    // Attach the opt-in foliage builds from `short-wind/<file>`.
+    if short_wind_enabled() {
+        for base in files.values_mut() {
+            let short = sidecar_build(SHORT_WIND_SUBDIR, dir, base, bundled, manifest, &mut refused);
+            base.short_wind = short;
+        }
+    }
+    // And the opt-in mesh programs with a shorter chain of reads from `short-chain/<file>`.
+    if short_chain().any() {
+        for base in files.values_mut() {
+            let short = sidecar_build(SHORT_CHAIN_SUBDIR, dir, base, bundled, manifest, &mut refused);
+            base.short_chain = short;
+        }
+    }
+    // And those whose mesh groups vote, from `group-vote/<file>`.
+    if crate::group_vote::enabled() {
+        for base in files.values_mut() {
+            let mut votes = sidecar_build(GROUP_VOTE_SUBDIR, dir, base, bundled, manifest, &mut refused);
+            if let Some(v) = votes.as_mut() {
+                v.vote = true;
+            }
+            base.group_vote = votes;
+        }
+    }
+    if pair_halves_asked() {
+        for base in files.values_mut() {
+            attach_pairs(dir, base, bundled, manifest, &mut refused);
         }
     }
     // A wide variant inherits the portable file's interface and structure views.
@@ -2238,7 +2896,7 @@ fn read_with_candidates(
         let fname = file.path.file_name().expect("loaded from the folder");
         let path = wide_dir.join(fname);
         if path.is_file() {
-            match load(&path, bundled) {
+            match load_checked(&path, bundled, manifest) {
                 Ok((_, mut wide)) => {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
@@ -2246,7 +2904,7 @@ fn read_with_candidates(
                     if wide_od_dir.is_dir() {
                         let wide_od_path = wide_od_dir.join(fname);
                         if wide_od_path.is_file() {
-                            match load(&wide_od_path, bundled) {
+                            match load_checked(&wide_od_path, bundled, manifest) {
                                 Ok((_, mut od_file)) => {
                                     od_file.views.clone_from(&file.views);
                                     od_file.interface.clone_from(&file.interface);
@@ -2266,7 +2924,7 @@ fn read_with_candidates(
                     if wide_small_dir.is_dir() {
                         let wide_small_path = wide_small_dir.join(fname);
                         if wide_small_path.is_file() {
-                            match load(&wide_small_path, bundled) {
+                            match load_checked(&wide_small_path, bundled, manifest) {
                                 Ok((_, mut small_file)) => {
                                     small_file.views.clone_from(&file.views);
                                     small_file.interface.clone_from(&file.interface);
@@ -2286,7 +2944,7 @@ fn read_with_candidates(
                     if wide_structured_dir.is_dir() {
                         let wide_structured_path = wide_structured_dir.join(fname);
                         if wide_structured_path.is_file() {
-                            match load(&wide_structured_path, bundled) {
+                            match load_checked(&wide_structured_path, bundled, manifest) {
                                 Ok((_, mut structured_file)) => {
                                     structured_file.views.clone_from(&file.views);
                                     structured_file.interface.clone_from(&file.interface);
@@ -2306,7 +2964,7 @@ fn read_with_candidates(
                     if wide_rt_counters_dir.is_dir() {
                         let wide_counters_path = wide_rt_counters_dir.join(fname);
                         if wide_counters_path.is_file() {
-                            match load(&wide_counters_path, bundled) {
+                            match load_checked(&wide_counters_path, bundled, manifest) {
                                 Ok((_, mut counters_file)) => {
                                     counters_file.views.clone_from(&file.views);
                                     counters_file.interface.clone_from(&file.interface);
@@ -2326,7 +2984,7 @@ fn read_with_candidates(
                     if wide_local_shadow_avg_dir.is_dir() {
                         let wide_avg_path = wide_local_shadow_avg_dir.join(fname);
                         if wide_avg_path.is_file() {
-                            match load(&wide_avg_path, bundled) {
+                            match load_checked(&wide_avg_path, bundled, manifest) {
                                 Ok((_, mut avg_file)) => {
                                     avg_file.views.clone_from(&file.views);
                                     avg_file.interface.clone_from(&file.interface);
@@ -2346,7 +3004,7 @@ fn read_with_candidates(
                     if wide_road_sample_grad_dir.is_dir() {
                         let wide_road_path = wide_road_sample_grad_dir.join(fname);
                         if wide_road_path.is_file() {
-                            match load(&wide_road_path, bundled) {
+                            match load_checked(&wide_road_path, bundled, manifest) {
                                 Ok((_, mut road_file)) => {
                                     road_file.views.clone_from(&file.views);
                                     road_file.interface.clone_from(&file.interface);
@@ -2364,8 +3022,30 @@ fn read_with_candidates(
                         }
                     }
                     if loop_bounds_enabled() {
-                        let bounded = loop_bounds_build(&wide_dir, &wide, bundled, &mut refused);
+                        let bounded = sidecar_build(LOOP_BOUNDS_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
                         wide.loop_bounds = bounded;
+                    }
+                    if list_words_enabled() {
+                        let listed = list_words_build(&wide_dir, dir, &wide, bundled, manifest, &mut refused);
+                        wide.list_words = listed;
+                    }
+                    if short_wind_enabled() {
+                        let short = sidecar_build(SHORT_WIND_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        wide.short_wind = short;
+                    }
+                    if short_chain().any() {
+                        let short = sidecar_build(SHORT_CHAIN_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        wide.short_chain = short;
+                    }
+                    if crate::group_vote::enabled() {
+                        let mut votes = sidecar_build(GROUP_VOTE_SUBDIR, &wide_dir, &wide, bundled, manifest, &mut refused);
+                        if let Some(v) = votes.as_mut() {
+                            v.vote = true;
+                        }
+                        wide.group_vote = votes;
+                    }
+                    if pair_halves_asked() {
+                        attach_pairs(&wide_dir, &mut wide, bundled, manifest, &mut refused);
                     }
                     file.wide = Some(Box::new(wide));
                 }
@@ -2389,7 +3069,7 @@ fn read_with_candidates(
             if !intel_path.is_file() {
                 continue;
             }
-            match load(&intel_path, bundled) {
+            match load_checked(&intel_path, bundled, manifest) {
                 Ok((_, mut intel_file)) => {
                     intel_file.views.clone_from(&base.views);
                     intel_file.interface.clone_from(&base.interface);
@@ -2397,7 +3077,7 @@ fn read_with_candidates(
                     if intel_wide_dir.is_dir() {
                         let intel_wide_path = intel_wide_dir.join(fname);
                         if intel_wide_path.is_file() {
-                            match load(&intel_wide_path, bundled) {
+                            match load_checked(&intel_wide_path, bundled, manifest) {
                                 Ok((_, mut wide_file)) => {
                                     wide_file.views.clone_from(&base.views);
                                     wide_file.interface.clone_from(&base.interface);
@@ -2432,7 +3112,7 @@ fn read_with_candidates(
     if include_candidates {
         let cand_dir = dir.join(CANDIDATES_SUBDIR);
         if cand_dir.is_dir() {
-            match read_with_candidates(&cand_dir, false, bundled) {
+            match read_with_candidates_checked(&cand_dir, false, bundled, manifest) {
                 Ok(cand_files) => {
                     candidates_loaded = cand_files.len();
                     for (k, v) in cand_files {
@@ -2450,6 +3130,31 @@ fn read_with_candidates(
             tracing::warn!(
                 folder = %cand_dir.display(),
                 "XIAOHU_REPLACE_CANDIDATES=1 requested, but no candidates subfolder exists"
+            );
+        }
+    }
+    if let Some(m) = manifest
+        && dir == m.root
+    {
+        let missing = m
+            .entries
+            .iter()
+            .filter(|(rel, _)| !m.root.join(rel).is_file())
+            .count();
+        if missing > 0 {
+            tracing::warn!(
+                folder = %dir.display(),
+                expected = m.entries.len(),
+                missing,
+                refused,
+                "shader replacements: folder is missing {missing} file(s) from this build's manifest (XIAOHU_SHADER_REPLACE_MATCH)"
+            );
+        } else {
+            tracing::info!(
+                folder = %dir.display(),
+                expected = m.entries.len(),
+                refused,
+                "shader replacements: verified against this build's manifest (XIAOHU_SHADER_REPLACE_MATCH)"
             );
         }
     }
@@ -2577,8 +3282,15 @@ fn key(name: &str, suffix: &str) -> Option<(String, &'static str, ShaderKind)> {
 /// descriptor is 32 bytes), optionally followed by the word `positions`
 /// ([`View`]); and a line `heap` for a replacement that also picks
 /// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn views_checked(
+    path: &Path,
+    manifest: Option<ExpectedManifest<'_>>,
+) -> Result<(Vec<View>, bool), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    if let Some(m) = manifest {
+        m.verify(path, &bytes)?;
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
     for (n, line) in text.lines().enumerate() {
@@ -2624,8 +3336,15 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
 }
 
 /// What an `.interface` file declares ([`Interface`]).
-fn read_interface(path: &Path) -> Result<Interface, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+fn read_interface_checked(
+    path: &Path,
+    manifest: Option<ExpectedManifest<'_>>,
+) -> Result<Interface, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    if let Some(m) = manifest {
+        m.verify(path, &bytes)?;
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("not UTF-8: {e}"))?;
     let mut f = Interface::default();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -2685,7 +3404,11 @@ fn check_digest(bytes: &mut [u8], bundled: bool) -> Result<bool, String> {
 
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
-fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), String> {
+fn load_checked(
+    path: &Path,
+    bundled: bool,
+    manifest: Option<ExpectedManifest<'_>>,
+) -> Result<((String, &'static str), File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
@@ -2693,6 +3416,9 @@ fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), St
         );
     };
     let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    if let Some(m) = manifest {
+        m.verify(path, &bytes)?;
+    }
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -2722,6 +3448,13 @@ fn load(path: &Path, bundled: bool) -> Result<((String, &'static str), File), St
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
         wide: None,
         intel: None,
     };
@@ -2918,6 +3651,11 @@ fn misses_host_zero(hash: &str, stage: &str, build: MakerBuild, user_data: &[Use
         && !user_data.iter().any(|u| u.root == RootType::Other(USER_ZERO))
 }
 
+/// Whether `file` is a build loaded from `group-vote/`.
+fn is_vote_build(file: &File) -> bool {
+    file.vote
+}
+
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
@@ -2932,7 +3670,7 @@ fn misses_host_zero(hash: &str, stage: &str, build: MakerBuild, user_data: &[Use
 /// RT replacements (`.views` / `heap` / `RaytracingAccelerationStructure`) are
 /// applied only when hardware ray tracing is enabled (`xiaohu_shader::emit::hw_rt()`).
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: bool) -> Option<&'static Path> {
-    let file = active_file(hash, stage, true)?;
+    let mut file = active_file(hash, stage, true)?;
     if file.is_rt() && !xiaohu_shader::emit::hw_rt() {
         return None;
     }
@@ -2946,7 +3684,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
         );
         return None;
     }
-    let with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -2959,6 +3697,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
             return None;
         }
     };
+    if let Some(words) = &file.words
+        && let Err(why) = words.add_to(stage, &mut with.user_data)
+    {
+        // The ordinary build beside it reads the lists itself.
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "list-words shader replacement not used: {why}; the ordinary replacement is used"
+        );
+        file = self::file(hash, stage)?;
+    }
     let undeclared = file.bindings.iter().find_map(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
@@ -2989,6 +3739,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader, console_layout: boo
     }
     *host = with;
     host.dxil = file.bytes.clone();
+    // A build whose groups vote takes the vote's switch in the dword of the host's zero.
+    if is_vote_build(file) {
+        crate::group_vote::carry(hash, &mut host.user_data);
+    }
     // The replacement's own code says how it reads its views: no place is
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
@@ -3208,6 +3962,9 @@ fn hash_files_with_resolver<'a>(
         h.update(&(file.bytes.len() as u64).to_le_bytes());
         h.update(&file.bytes);
         h.update(&[u8::from(file.heap), u8::from(file.interface.is_some())]);
+        if let Some(words) = &file.words {
+            h.update(format!("{words:?}").as_bytes());
+        }
         h.update(&(file.views.len() as u32).to_le_bytes());
         for v in &file.views {
             h.update(&[v.k, v.slot, u8::from(v.positions)]);
@@ -3262,6 +4019,32 @@ pub fn digest_for_hw_rt_with_guard(hw_rt: bool, guard: bool) -> [u8; 32] {
     let _ = open();
     crate::descriptor::host::probe_view_limit();
     hash_files_with_guard(files(), hw_rt, guard, resolve_kept_file)
+}
+
+/// What the `.words` files and the `list-words/` builds beside the loaded replacements hold, whether
+/// or not this process takes them ([`list_words_enabled`]): the launcher asks for the key of a
+/// settings file without having its switches itself, and [`digest_for_hw_rt_with_guard`] is that of
+/// the ordinary builds in both.
+pub fn list_words_files_digest() -> [u8; 32] {
+    let _ = open();
+    let mut h = blake3::Hasher::new();
+    let mut entries: Vec<_> = files().iter().collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for (_, file) in entries {
+        let (Some(dir), Some(name)) = (file.path.parent(), file.path.file_name()) else {
+            continue;
+        };
+        for at in [
+            dir.join(name).with_extension("words"),
+            dir.join(LIST_WORDS_SUBDIR).join(name),
+            dir.join("heap-2097152").join(LIST_WORDS_SUBDIR).join(name),
+        ] {
+            let bytes = std::fs::read(&at).unwrap_or_default();
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            h.update(&bytes);
+        }
+    }
+    *h.finalize().as_bytes()
 }
 
 /// Deterministic 32-byte digest of all active replacement shaders for a given
@@ -3353,6 +4136,109 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn list_words_are_read_and_stand_beside_the_translations_user_data() {
+        use super::{RootType, USER_TABLE_WORD, USER_ZERO, UserData, Words};
+        let text = "# made\nrows 5\nzero 17\ntable 8 0\ntable 9 1\nword 0 0 86 # first\nword 1 1 3\n";
+        let words = Words::parse(text).unwrap();
+        assert_eq!((words.rows, words.zero), (5, Some(17)));
+        assert_eq!(words.words, [(0, 0, 86), (1, 1, 3)]);
+        let user = |index, slot, root, dword| UserData { index, slot, root, dword };
+        let console = vec![
+            user(8, 0, RootType::Table, 0),
+            user(9, 1, RootType::Table, 0),
+            user(10, 2, RootType::Table, 0),
+            user(14, 4, RootType::Constants, 1),
+            user(17, 0, RootType::Other(USER_ZERO), 0),
+        ];
+        let mut with = console.clone();
+        words.add_to("pixel", &mut with).unwrap();
+        assert_eq!(with.len(), console.len() + 2);
+        assert!(with.windows(2).all(|u| u[0].index < u[1].index));
+        assert!(with.iter().any(|u| (u.index, u.slot, u.root, u.dword) == (0, 0, RootType::Other(USER_TABLE_WORD), 86)));
+        assert_eq!(with.iter().map(|u| u.index).max(), console.iter().map(|u| u.index).max(), "no more root constants");
+
+        // Not where the translation keeps something else, without its zero, or with a table elsewhere.
+        let refused = |change: &dyn Fn(&mut Vec<UserData>)| {
+            let mut other = console.clone();
+            change(&mut other);
+            let before = other.len();
+            assert!(words.add_to("pixel", &mut other).is_err());
+            assert_eq!(other.len(), before, "a refusal leaves the interface as it was");
+        };
+        refused(&|u| u.push(user(1, 4, RootType::Constants, 0)));
+        refused(&|u| u.retain(|u| u.root != RootType::Other(USER_ZERO)));
+        refused(&|u| u[0].slot = 3);
+        refused(&|u| u.push(user(20, 4, RootType::Constants, 0)));
+
+        for bad in [
+            "",
+            "rows 5",
+            "rows 5\ntable 8 0\nword 8 0 1",
+            "rows 2\ntable 8 0\nword 0 0 1",
+            "rows 5\ntable 8 0\nword 0 1 1",
+            "rows 9\ntable 8 0\nword 0 0 1",
+            "rows 5\ntable 8 0\nword 0 0",
+            "rows 5\ntable 8 0\nwords 0 0 1",
+        ] {
+            assert!(Words::parse(bad).is_err(), "{bad:?}");
+        }
+        // A graphics program must add the zero; a compute program has none.
+        let bare = Words::parse("rows 2\ntable 4 0\nword 0 0 1").unwrap();
+        let mut compute = vec![user(4, 0, RootType::Table, 0)];
+        assert!(bare.add_to("mesh", &mut compute).is_err());
+        bare.add_to("compute", &mut compute).unwrap();
+        assert_eq!(compute.len(), 2);
+    }
+
+    #[test]
+    fn list_words_switch() {
+        use super::{ListWords, list_words_of};
+        let of = |v| {
+            let ListWords { replaced, translated } = list_words_of(v);
+            (replaced, translated)
+        };
+        assert_eq!(of(None), (false, false));
+        assert_eq!(of(Some("0")), (false, false));
+        assert_eq!(of(Some("on")), (true, true));
+        assert_eq!(of(Some(" Replaced ")), (true, false));
+        assert_eq!(of(Some("translated")), (false, true));
+    }
+
+    /// Every `.words` file parses, belongs to a source that declares its lists through the header,
+    /// and gives a graphics program no more root constants than the source has.
+    #[test]
+    fn list_words_files_match_the_sources() {
+        use super::Words;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if !name.ends_with(".words") {
+                continue;
+            }
+            let words = Words::parse(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut source = std::fs::read_to_string(path.with_extension("hlsl")).unwrap();
+            for header in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()) {
+                let header_name = header.file_name().unwrap().to_str().unwrap().to_owned();
+                if header_name.ends_with(".hlsli")
+                    && header_name != "list_words.hlsli"
+                    && source.contains(&format!("#include \"{header_name}\""))
+                {
+                    source += &std::fs::read_to_string(&header).unwrap();
+                }
+            }
+            assert!(source.contains("XIAOHU_TABLE_LISTS("), "{name}: its source reads the lists itself");
+            let rows = source.split("XIAOHU_USER_DATA(ud, ").nth(1).and_then(|s| s.split(')').next()).unwrap();
+            let rows: u32 = rows.parse().unwrap();
+            assert!(words.rows >= rows, "{name}");
+            if !name.ends_with(".compute.words") {
+                assert_eq!(words.rows, rows, "{name}: the stages of a draw share 64 root dwords");
+                assert!(words.zero.is_some(), "{name}: no host's zero");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -3627,6 +4513,15 @@ mod tests {
     }
 
     #[test]
+    fn the_rigid_plants_that_lose_triangles_run_as_translated() {
+        for hash in LOSES_TRIANGLES {
+            assert!(NVIDIA_ONLY.contains(&hash), "{hash} is a replacement of ours");
+        }
+        // The plants that bend have a list entry of their own and lose none.
+        assert!(!LOSES_TRIANGLES.contains(&"89a622617919c92a") && !LOSES_TRIANGLES.contains(&"fe660f2d6d57de76"));
+    }
+
+    #[test]
     fn nvidia_only_replacements_are_left_out_off_nvidia() {
         let none = MakerSet::default();
         for hash in NVIDIA_ONLY {
@@ -3854,6 +4749,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4076,6 +4978,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4094,6 +5003,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4112,6 +5028,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4162,6 +5085,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4194,6 +5124,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4212,6 +5149,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4230,6 +5174,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: None,
             intel: None,
         };
@@ -4256,6 +5207,13 @@ mod tests {
         local_shadow_avg: None,
         road_sample_grad: None,
         loop_bounds: None,
+        list_words: None,
+        words: None,
+        short_wind: None,
+        short_chain: None,
+        group_vote: None,
+        vote: false,
+        pair_halves: None,
             wide: Some(Box::new(wide)),
             intel: None,
         };
@@ -4341,8 +5299,9 @@ mod env_tests {
                 let Ok(source) = std::fs::read_to_string(dir.join(format!("{hash}.{stage}.hlsl"))) else {
                     continue;
                 };
-                // The other mesh programs take theirs from a shared include.
-                if source.contains("cbuffer UserData") {
+                // The other mesh programs take theirs from a shared include. (`XIAOHU_USER_DATA` is the
+                // same declaration in the ordinary build, `list_words.hlsli`.)
+                if source.contains("cbuffer UserData") || source.contains("\nXIAOHU_USER_DATA(") {
                     read += 1;
                     assert!(source.contains("XIAOHU_HOST_ZERO("), "{hash}.{stage}: root constants at a constant row");
                 }
@@ -4550,6 +5509,21 @@ mod env_tests {
         }
         assert!(checked_files >= 50, "expected >= 50 guarded replacement files, saw {checked_files}");
         assert!(checked_getters >= 1000, "expected >= 1000 guarded getters, saw {checked_getters}");
+    }
+
+    /// The candidates were proven on NVIDIA's waves of 32 alone, so each of them is left out
+    /// on another maker's card.
+    #[test]
+    fn candidate_replacements_are_for_nvidia_only() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-candidates");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()) {
+            if let Some((hash, "compute.hlsl" | "pixel.hlsl" | "mesh.hlsl")) = name.split_once('.') {
+                assert!(super::NVIDIA_ONLY.contains(&hash), "{name}");
+            }
+        }
     }
 
     #[test]
@@ -4799,12 +5773,116 @@ mod env_tests {
         }
     }
 
+    #[test]
+    fn short_chains_are_asked_for_whole_or_by_hash() {
+        use super::ShortChain;
+        for off in [None, Some(""), Some(" 0 "), Some("off"), Some("No"), Some(",")] {
+            assert!(!ShortChain::parse(off).any(), "{off:?}");
+            assert!(!ShortChain::parse(off).takes("adc5c689b0552cc2"));
+        }
+        assert!(ShortChain::parse(Some("1")).takes("adc5c689b0552cc2"));
+        let some = ShortChain::parse(Some("ADC5, fd08"));
+        assert!(some.takes("adc5c689b0552cc2") && some.takes("fd08d25a8c755b78"));
+        assert!(!some.takes("89a622617919c92a"));
+        assert_eq!(some.asked(), "adc5,fd08");
+    }
+
+    /// Two programs go together or not at all, and only for the code their files hold.
+    #[test]
+    fn pairs_are_taken_whole() {
+        fn file(bytes: &[u8], pair: Option<&[u8]>) -> super::File {
+            super::File {
+                path: std::path::PathBuf::from("x.dxil"),
+                bytes: bytes.to_vec(),
+                digest_set: false,
+                bindings: Vec::new(),
+                views: Vec::new(),
+                heap: false,
+                interface: None,
+                od: None,
+                small: None,
+                structured: None,
+                rt_counters: None,
+                local_shadow_avg: None,
+                road_sample_grad: None,
+                loop_bounds: None,
+                list_words: None,
+                words: None,
+                short_wind: None,
+                group_vote: None,
+        vote: false,
+                short_chain: None,
+                pair_halves: pair.map(|p| Box::new(file(p, None))),
+                wide: None,
+                intel: None,
+            }
+        }
+        let (mesh, pixel, alone) = (file(&[1], Some(&[11])), file(&[2], Some(&[12])), file(&[3], None));
+        let [m, p] = super::pair_of((&mesh, &[1]), (&pixel, &[2])).unwrap();
+        assert_eq!((&m.bytes[..], &p.bytes[..]), (&[11][..], &[12][..]));
+        assert!(super::pair_of((&mesh, &[1]), (&alone, &[3])).is_none(), "another pixel program");
+        assert!(super::pair_of((&alone, &[3]), (&pixel, &[2])).is_none(), "another mesh program");
+        assert!(super::pair_of((&mesh, &[9]), (&pixel, &[2])).is_none(), "the translation's code");
+        assert!(super::pair_of((&mesh, &[1]), (&pixel, &[9])).is_none(), "the translation's code");
+    }
+
+    /// The sources that name the pair's define: two mesh programs and the one pixel program that
+    /// takes what they send.
+    #[test]
+    fn pair_builds_are_two_mesh_programs_and_their_pixel_program() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let named = |define: &str| {
+            let mut found: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().into_string().unwrap())
+                .filter(|n| n.ends_with(".hlsl") && std::fs::read_to_string(dir.join(n)).unwrap().contains(define))
+                .collect();
+            found.sort();
+            found
+        };
+        let meshes = ["18bbb989c875c8fb.mesh.hlsl", "fd08d25a8c755b78.mesh.hlsl"];
+        assert_eq!(named("XIAOHU_PAIR_HALVES"), [meshes[0], "2af15279e972b948.pixel.hlsl", meshes[1]]);
+        assert_eq!(named("XIAOHU_SHORT_PAIR"), meshes);
+    }
+
+    /// The four programs that have such a build name its define themselves (the build looks in the
+    /// `.hlsl` alone), and it stands between the ordinary `main` and the other.
+    #[test]
+    fn short_chain_builds_are_the_four_mesh_programs() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            if name.ends_with(".hlsl") && std::fs::read_to_string(entry.path()).unwrap().contains("XIAOHU_SHORT_CHAIN") {
+                found.push(name);
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                "18bbb989c875c8fb.mesh.hlsl",
+                "89a622617919c92a.mesh.hlsl",
+                "adc5c689b0552cc2.mesh.hlsl",
+                "fd08d25a8c755b78.mesh.hlsl"
+            ]
+        );
+        for (common, short) in [
+            ("world_mesh_common.hlsli", "#include \"world_mesh_short.hlsli\""),
+            ("foliage_mesh_common.hlsli", "#include \"foliage_mesh_short.hlsli\""),
+        ] {
+            let source = std::fs::read_to_string(dir.join(common)).unwrap().replace("\r\n", "\n");
+            assert!(source.contains(&format!("#ifdef XIAOHU_SHORT_CHAIN\n{short}\n#else\n")), "{common}");
+        }
+    }
+
     /// Where they are off, builds that only lie there change neither the folder's identity nor,
     /// with it, the pipelines kept from the last run.
     #[test]
     fn capped_builds_are_not_taken_unasked() {
-        if super::loop_bounds_enabled() {
-            return; // an Intel card
+        if super::loop_bounds_enabled() || crate::group_vote::enabled() {
+            return; // an Intel card, or asked for
         }
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4823,7 +5901,59 @@ mod env_tests {
         let builds = tmp.join(super::LOOP_BOUNDS_SUBDIR);
         std::fs::create_dir_all(&builds).unwrap();
         std::fs::write(builds.join("07fb4c723c4241ed.compute.dxil"), b"not dxil").unwrap();
+        let votes = tmp.join(super::GROUP_VOTE_SUBDIR);
+        std::fs::create_dir_all(&votes).unwrap();
+        std::fs::write(votes.join("89a622617919c92a.mesh.dxil"), b"not dxil").unwrap();
         assert_eq!(super::folder_identity_with(&tmp, false), before);
+    }
+
+    /// The two foliage programs of the sun's shadow maps have a `short-wind/` build and no other
+    /// source has; without the define their shared code is what it was.
+    #[test]
+    fn short_wind_builds_are_the_shadow_foliage_alone() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().into_string().unwrap();
+            if name.ends_with(".hlsl")
+                && std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .lines()
+                    .any(|line| line.trim() == "#include \"short_wind.hlsli\"")
+            {
+                found.push(name);
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["9b330a4c15bc3e97.mesh.hlsl", "ff2afa5e9a460ff0.mesh.hlsl"]);
+
+        let shared = std::fs::read_to_string(dir.join("cascade_foliage_mesh_common.hlsli")).unwrap();
+        // Which side of the define a line is on; `None` outside, and for the file's other conditions.
+        let (mut plain, mut short) = (String::new(), String::new());
+        let mut open: Vec<Option<bool>> = Vec::new();
+        for line in shared.lines().map(str::trim) {
+            if line.starts_with("#if") {
+                open.push(match line {
+                    "#ifdef XIAOHU_SHORT_WIND" => Some(true),
+                    "#ifndef XIAOHU_SHORT_WIND" => Some(false),
+                    _ => None,
+                });
+            } else if line.starts_with("#else") {
+                let last = open.last_mut().unwrap();
+                *last = last.map(|on| !on);
+            } else if line.starts_with("#endif") {
+                open.pop().unwrap();
+            } else if open.contains(&Some(true)) {
+                short.push_str(line);
+            } else {
+                plain.push_str(line);
+            }
+        }
+        assert!(open.is_empty());
+        for word in ["trunkOnly", "sideBySide", "WaveReadLaneAt"] {
+            assert!(short.contains(word), "{word}");
+            assert!(!plain.contains(word), "{word}");
+        }
     }
 
     #[test]
@@ -4844,6 +5974,13 @@ mod env_tests {
                 local_shadow_avg: None,
                 road_sample_grad: None,
                 loop_bounds: None,
+        list_words: None,
+        words: None,
+                short_wind: None,
+                short_chain: None,
+                group_vote: None,
+        vote: false,
+                pair_halves: None,
                 wide: wide.then(|| Box::new(file(None, false))),
                 intel: intel.map(Box::new),
             }
@@ -4887,5 +6024,130 @@ mod env_tests {
             taken.wide.as_deref().unwrap(),
             complete.intel.as_deref().unwrap().wide.as_deref().unwrap()
         ));
+    }
+
+    #[test]
+    fn vote_build_flag_does_not_depend_on_parent_directory_name() {
+        let mut f = super::File {
+            path: std::path::PathBuf::from("group-vote/6318f669e4f17d65.pixel.dxil"),
+            bytes: vec![1],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            small: None,
+            structured: None,
+            rt_counters: None,
+            local_shadow_avg: None,
+            road_sample_grad: None,
+            loop_bounds: None,
+            list_words: None,
+            words: None,
+            short_wind: None,
+            short_chain: None,
+            group_vote: None,
+            vote: false,
+            pair_halves: None,
+            wide: None,
+            intel: None,
+        };
+        assert!(!super::is_vote_build(&f), "custom dir named group-vote must not rewrite USER_ZERO");
+        f.vote = true;
+        assert!(super::is_vote_build(&f));
+    }
+
+    #[test]
+    fn pair_of_refuses_structure_kind_mismatch() {
+        let binding = |structure: bool| super::Binding {
+            kind: 4,
+            space: 1,
+            lower: 252,
+            upper: 252,
+            structure,
+        };
+        let make = |bytes: &[u8], bindings: Vec<super::Binding>, pair: Option<super::File>| super::File {
+            path: std::path::PathBuf::from("x.dxil"),
+            bytes: bytes.to_vec(),
+            digest_set: false,
+            bindings,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            od: None,
+            small: None,
+            structured: None,
+            rt_counters: None,
+            local_shadow_avg: None,
+            road_sample_grad: None,
+            loop_bounds: None,
+            list_words: None,
+            words: None,
+            short_wind: None,
+            short_chain: None,
+            group_vote: None,
+            vote: false,
+            pair_halves: pair.map(Box::new),
+            wide: None,
+            intel: None,
+        };
+        let mesh_ok = make(&[1], vec![binding(false)], Some(make(&[11], vec![binding(false)], None)));
+        let pixel_bad = make(&[2], vec![binding(false)], Some(make(&[12], vec![binding(true)], None)));
+        let pixel_ok = make(&[2], vec![binding(false)], Some(make(&[12], vec![binding(false)], None)));
+        assert!(super::pair_of((&mesh_ok, &[1]), (&pixel_bad, &[2])).is_none());
+        assert!(super::pair_of((&mesh_ok, &[1]), (&pixel_ok, &[2])).is_some());
+    }
+
+    #[test]
+    fn match_mode_switch_defaults_off_and_parses_values() {
+        use super::{MatchMode, parse_match_mode};
+        for off in [None, Some(""), Some(" 0 "), Some("off"), Some("FALSE"), Some("no"), Some("bogus")] {
+            assert_eq!(parse_match_mode(off), MatchMode::Off, "{off:?}");
+        }
+        for bundled in [Some("1"), Some("on"), Some("TRUE"), Some("yes"), Some("bundled"), Some(" BUNDLED ")] {
+            assert_eq!(parse_match_mode(bundled), MatchMode::Bundled, "{bundled:?}");
+        }
+        for strict in [Some("strict"), Some(" STRICT "), Some("all")] {
+            assert_eq!(parse_match_mode(strict), MatchMode::Strict, "{strict:?}");
+        }
+    }
+
+    #[test]
+    fn build_manifest_refuses_stray_and_stale_replacement_files() {
+        let good_bytes = b"valid-build-dxil-bytes";
+        let stale_bytes = b"older-build-dxil-bytes";
+        let good_hash = *blake3::hash(good_bytes).as_bytes();
+        let entries: &[(&str, [u8; 32])] = &[
+            ("002e93a6cc2aa355.compute.dxil", good_hash),
+            ("heap-2097152/002e93a6cc2aa355.compute.dxil", good_hash),
+        ];
+        // Matching path and digest pass.
+        assert!(super::verify_manifest_entry("002e93a6cc2aa355.compute.dxil", good_bytes, entries).is_ok());
+        assert!(super::verify_manifest_entry("heap-2097152/002e93a6cc2aa355.compute.dxil", good_bytes, entries).is_ok());
+        // Stray file not in manifest is refused.
+        let stray = super::verify_manifest_entry("0908c3a85098c08c.compute.dxil", good_bytes, entries)
+            .expect_err("stray shader must be refused");
+        assert!(stray.contains("does not belong to this build"));
+        // Matching filename with stale bytes is refused.
+        let stale = super::verify_manifest_entry("002e93a6cc2aa355.compute.dxil", stale_bytes, entries)
+            .expect_err("stale shader must be refused");
+        assert!(stale.contains("does not match this build's digest"));
+
+        // End-to-end folder read: a stray `.dxil` file is refused before container parsing.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("xiaohu-manifest-guard-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0908c3a85098c08c.compute.dxil"), good_bytes).unwrap();
+        let before = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+        let manifest = super::ExpectedManifest { root: &dir, entries };
+        let loaded = super::read_with_candidates_checked(&dir, false, true, Some(manifest)).unwrap();
+        let refused = super::REFUSED.load(std::sync::atomic::Ordering::Relaxed) - before;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(loaded.is_empty());
+        assert_eq!(refused, 1);
     }
 }

@@ -513,11 +513,12 @@ impl Pass {
         // signature through the call.
         let _igc = crate::intelgen::igc_lock();
         unsafe {
-            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            let made = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
-            })
+            });
+            crate::host::own_pipeline(made, "NIS sharpening of DLSS's picture")
         }
     }
 
@@ -669,6 +670,7 @@ pub(crate) fn prepare(list: &HostList, output: *mut c_void, upscale: [u32; 2], h
     crate::barriers::record_textures(&list.list, &[written_by_dlss(&copy)[0]]);
     crate::barriers::drop_covered::opaque(list);
     crate::barriers::dirty_stages::mark_all(list);
+    crate::live_words::small_did();
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!("sharpening: DLSS writes its texture itself, no copy (XIAOHU_SHARPEN_DIRECT)"));
     Some(Direct { copy, pipeline, strength })

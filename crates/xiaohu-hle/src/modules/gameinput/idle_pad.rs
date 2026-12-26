@@ -14,7 +14,7 @@
 
 use std::sync::OnceLock;
 
-use super::{LastInput, PADS, PadState};
+use super::{AXIS_HELD, AXIS_MOVE, AXIS_OFF_REST, LastInput, PADS, PadState};
 
 /// Every host slot, a bit each.
 pub(super) const ALL: u8 = (1 << PADS) - 1;
@@ -32,12 +32,42 @@ pub(super) const OF_THE_SLOT: u64 = u64::MAX;
 /// in microseconds). The time is the pad's, not the slot's: it goes along to
 /// another slot, and with the pad when that leaves.
 #[derive(Default)]
-pub(super) struct Used([Option<(Who, u64)>; PADS]);
+pub(super) struct Used(
+    [Option<(Who, u64)>; PADS],
+    [Option<(u64, [f32; PadState::AXES])>; PADS],
+);
 
 /// A pad: its id, and its slot if the id is only [`OF_THE_SLOT`].
 type Who = (u64, usize);
 
 impl Used {
+    /// A stick resting off centre at connection is not held. Unlike the
+    /// prompt detector, keep the starting point while a light push is held
+    /// still, so steering with the mouse in the other hand keeps the motors.
+    pub(super) fn held(&mut self, pads: &[Option<PadState>; PADS], ids: [u64; PADS]) -> u8 {
+        let mut held = 0;
+        for (slot, entry) in self.1.iter_mut().enumerate() {
+            let Some(pad) = pads[slot] else {
+                *entry = None;
+                continue;
+            };
+            if entry.is_some_and(|(id, _)| id != ids[slot]) {
+                *entry = None;
+            }
+            let (_, rest) = entry.get_or_insert_with(|| (ids[slot], pad.axes()));
+            if !pad.pressed() {
+                continue;
+            }
+            let pushed = |(axis, start): (f32, f32)| {
+                axis.abs() > AXIS_HELD || (axis.abs() > AXIS_OFF_REST && (axis - start).abs() > AXIS_MOVE)
+            };
+            if pad.buttons != 0 || pad.axes().into_iter().zip(*rest).any(pushed) {
+                held |= 1 << slot;
+            }
+        }
+        held
+    }
+
     /// A poll at `now`, with the pads and their ids. Returns the slots (a bit
     /// each) whose pads lie there while another connected one is played with.
     pub(super) fn poll(&mut self, pads: &[Option<PadState>; PADS], ids: [u64; PADS], now: u64) -> u8 {
@@ -149,6 +179,25 @@ mod tests {
     }
 
     const SECOND: u64 = 1_000_000;
+
+    #[test]
+    fn a_lone_worn_stick_does_not_vibrate_until_pushed() {
+        let mut used = Used::default();
+        let mut motors = Motors::default();
+        let mut poll = |left_x, call| {
+            let pad = PadState { left_x, ..Default::default() };
+            let held = used.held(&[Some(pad), None, None, None], XBOX);
+            let idle = idle(Some(LastInput::KeyboardMouse), held, 0);
+            motors.next(call, idle & 1 != 0)
+        };
+        for x in [0.35, 0.36, 0.34, 0.35] {
+            assert_eq!(poll(x, Some(SHOT)), None);
+        }
+        assert_eq!(poll(0.47, None), Some(SHOT));
+        assert_eq!(poll(0.47, Some(ROAD)), Some(ROAD));
+        assert_eq!(poll(0.35, None), Some(STOP));
+        assert_eq!(poll(0.9, Some(SHOT)), Some(SHOT));
+    }
 
     #[test]
     fn of_two_pads_the_one_left_lying_is_idle_until_it_is_picked_up() {

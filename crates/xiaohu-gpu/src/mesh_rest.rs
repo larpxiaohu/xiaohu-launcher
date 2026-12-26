@@ -278,6 +278,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Rest> {
         };
         let _igc = crate::intelgen::igc_lock();
         let pso = device.CreateGraphicsPipelineState(&desc)?;
+        crate::host::name(&pso, || "layer: mesh rest".to_owned());
         Ok(Rest { root, pso })
     }
 }

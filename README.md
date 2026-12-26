@@ -1,4 +1,4 @@
-# Xiaohu v3.1.4
+# Xiaohu
 
 **Xiaohu** is an open-source Xbox Series compatibility layer and launcher
 tuned for **NVIDIA RTX** and **AMD Radeon (RDNA 2/3/3.5/4)** GPUs on Windows.
@@ -57,6 +57,7 @@ Every action in the GUI also works directly from the `.cmd` entrypoints:
 | **`Xiaohu-Launcher.cmd`** | Opens the **Xiaohu Launcher** GUI (`Xiaohu-Launcher.cmd selftest` runs headless verification). |
 | **`PLAY_FRAMEGEN.cmd`** | Interactive console launcher (`1`..`8`, `8` = 16 GB RAM profile, default `3` Recommended, `check`, `preload`, `report`). |
 | **`PLAY_16GB.cmd`** | 16 GB RAM profile (Series S, frame generation off, lower `--stream-budget` / worker caps; ignores stale `VICTORY_MENU_FRAMEGEN`). |
+| **`PLAY-FASTER.cmd`** | Experimental: opens the launcher with switches for faster and more even frames with frame generation 2x. Measured on one RTX 4070 only; the controls answer about 3 ms later. For that start only: it saves nothing, and what you have set yourself stays (`PLAY-FASTER.cmd check` only says what it would set). |
 | **`Get-NVIDIA-DLSS.cmd`** | Fetches NVIDIA Streamline + DLSS / DLSS-G DLLs (~70 MB) directly from NVIDIA's GitHub into `nvidia-sdk\Streamline\bin\x64`. |
 | **`Get-AMD-FSR.cmd`** | Fetches signed AMD FidelityFX SDK v2.4.0 DLLs (~85 MB, FSR 3.1 / FSR 4 upscaler + FSR 3 / FSR 4 FG) directly from AMD's GitHub into `amd-sdk\FidelityFX\bin`. |
 | **`Get-NVIDIA-VFG.cmd`** | Optional NVIDIA Video Effects (VFG, `nvidia-vfx` 0.2.0.0, ~210 MB) runtime into `nvidia-sdk\vfg`. |

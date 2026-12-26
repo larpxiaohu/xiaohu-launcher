@@ -385,13 +385,33 @@ const OUR_LOGS: [&str; 11] = [
     "arc_",
 ];
 
-/// Whether a file in a logs folder goes into the zip: of [`OUR_LOGS`] the logs,
-/// the text files diagnostics leave there (`*.txt`), and a launcher's separate
-/// stderr sidecar (`play.log.err`).
+/// Shared folders can contain unrelated text even under a familiar prefix.
+/// Accept only fixed diagnostics and the names our writers generate.
 fn is_log_text(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
-    OUR_LOGS.iter().any(|ours| name.starts_with(ours))
-        && (name == "play.log.err" || name.ends_with(".log") || name.ends_with(".txt"))
+    if matches!(
+        name.as_str(),
+        "play.log" | "play.log.err" | "launcher-leftover.log" | "launcher-error.txt" | "last-run.txt"
+            | "stacks.txt" | "stalls.log" | "trigger-trace.log"
+    ) {
+        return true;
+    }
+    let Some(stem) = name.strip_suffix(".log") else { return false };
+    let stamp = if let Some(stamp) = stem.strip_prefix("shader-build-") {
+        stamp
+    } else {
+        let Some(run) = stem.strip_prefix("xiaohu-v3-").or_else(|| stem.strip_prefix("victory-nvidia-")) else {
+            return false;
+        };
+        let Some((stamp, pid)) = run.rsplit_once('-') else { return false };
+        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        stamp
+    };
+    stamp.split_once('-').is_some_and(|(day, time)| {
+        day.len() == 8 && time.len() == 6 && day.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
+    })
 }
 
 /// The name a log goes into the zip under, and its ending apart: between how
@@ -1082,7 +1102,10 @@ mod contents_tests {
         let root = scratch("logs");
         let logs = root.join("logs");
         std::fs::create_dir_all(&logs).unwrap();
-        for name in ["play.log", "stacks.TXT", "xiaohu-logs-1.zip", "frame.png", "my diary.txt", "othermod.log"] {
+        for name in [
+            "play.log", "stacks.TXT", "xiaohu-logs-1.zip", "frame.png", "my diary.txt", "othermod.log",
+            "playlist.txt", "unrelated.log", "victory-nvidia-notes.log", "xiaohu-v3-20261225-120000-me.log",
+        ] {
             std::fs::write(logs.join(name), name).unwrap();
         }
         let mut entries = Vec::new();

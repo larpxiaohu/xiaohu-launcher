@@ -179,7 +179,7 @@ fn source() -> String {
 static PASS: OnceLock<Option<Pass>> = OnceLock::new();
 
 fn build(device: &ID3D12Device) -> Option<Pass> {
-    crate::gi_fill::make_from(device, &source(), s!("steady"))
+    crate::gi_fill::make_named(device, &source(), s!("steady"), "layer: GI without a history")
         .inspect_err(|error| tracing::warn!(%error, "GI: no pass to steady light without a history; it stays as it is"))
         .ok()
 }

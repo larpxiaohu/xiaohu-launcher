@@ -15,9 +15,10 @@
 
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_USER_DATA(ud, 2)
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 SamplerState samp0 : register(s0, space0);
@@ -2185,7 +2186,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v29 = v28.x;
     v30 = asuint(v29);
     v31 = (v30 > v15);
-    v40 = float4(asfloat(table_lists.Load2(XIAOHU_FIRST_LANE(gs_u[1u]))), 0.0f, 0.0f);
+    v40 = float4(asfloat(XIAOHU_COMPUTED(table_lists).Load2(XIAOHU_FIRST_LANE(gs_u[1u]))), 0.0f, 0.0f);
     v41 = v40.x;
     v42 = asuint(v41);
     v59 = (XIAOHU_FIRST_LANE(gs_u[3u]) != 0u);
@@ -2193,7 +2194,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v62 = select(v59, XIAOHU_FIRST_LANE(gs_u[4u]), 0u);
     v65 = (v62 + 16u);
     v70 = (v62 + 80u);
-    v85 = float4(asfloat(table_lists.Load2(XIAOHU_FIRST_LANE(gs_u[5u]))), 0.0f, 0.0f);
+    v85 = float4(asfloat(XIAOHU_COMPUTED(table_lists).Load2(XIAOHU_FIRST_LANE(gs_u[5u]))), 0.0f, 0.0f);
     v86 = v85.x;
     v87 = asuint(v86);
     v187 = (XIAOHU_FIRST_LANE(gs_u[7u]) != 0u);
@@ -2210,7 +2211,7 @@ void main(uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex)
     v226 = select(v225, HEAP_VIEW_SLOT, XIAOHU_FIRST_LANE(gs_u[9u]));
     v228 = select(v225, XIAOHU_FIRST_LANE(gs_u[11u]), 0u);
     v231 = (v228 + 192u);
-    v538 = asfloat(table_lists.Load4(XIAOHU_FIRST_LANE(gs_u[12u])));
+    v538 = asfloat(XIAOHU_COMPUTED(table_lists).Load4(XIAOHU_FIRST_LANE(gs_u[12u])));
     v539 = v538.x;
     v540 = asuint(v539);
     v565 = v538.z;

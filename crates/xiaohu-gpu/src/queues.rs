@@ -98,12 +98,16 @@ fn selected_native(shared: bool, native: Option<bool>) -> bool {
 pub(crate) fn native_compute_queue() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = xiaohu_core::switch::asked_either(NATIVE, NATIVE_ALIAS);
+        let beside = xiaohu_core::queue_beside::asked();
+        let lanes = crate::lanes::wanted();
+        let asked = xiaohu_core::switch::asked_either(NATIVE, NATIVE_ALIAS).or((beside.is_some() || lanes).then_some(true));
         let on = selected_native(one(), asked);
         if asked == Some(true) {
             tracing::info!(
                 on,
-                "host queues: classified native COMPUTE queue routing ({NATIVE}){}",
+                ?beside,
+                lanes,
+                "host queues: classified native COMPUTE queue routing ({NATIVE}, or XIAOHU_QUEUE_BESIDE, or XIAOHU_LANES){}",
                 if on { "" } else { ": not taken (XIAOHU_ONE_QUEUE=1)" }
             );
         }
@@ -139,6 +143,19 @@ pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     } else {
         COMPUTE_TYPE
     }
+}
+
+/// The priority host queue [`COMPUTE`] is made with: `XIAOHU_QUEUE_BESIDE=1`
+/// asks for the high one, so that what the graphics queue waits for there is
+/// not held back behind graphics work; so do the lanes (`crate::lanes`).
+pub(crate) fn compute_priority() -> i32 {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_PRIORITY_HIGH, D3D12_COMMAND_QUEUE_PRIORITY_NORMAL};
+    let high = native_compute_queue()
+        && match xiaohu_core::queue_beside::asked() {
+            Some(asked) => asked == xiaohu_core::queue_beside::Priority::High,
+            None => crate::lanes::high(),
+        };
+    if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0 } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0 }
 }
 
 /// `XIAOHU_COMPUTE_QUEUE=compute` (also `1`, `on`; alias
@@ -194,6 +211,13 @@ pub(crate) fn compute_list(kind: u32) -> bool {
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
+    for_kind_with(kind, one() || crate::queue_beside::one())
+}
+
+/// The host queue the capture tools' marks of a title queue of `kind` go to:
+/// the same one for the whole run, so that an event ends where it began while
+/// `crate::queue_beside::one` moves the submissions.
+pub(crate) fn for_marks(kind: u32) -> usize {
     for_kind_with(kind, one())
 }
 
@@ -390,8 +414,7 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 pub(crate) fn waited(queue: usize, why: usize) {
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
+    crate::queue_beside::waited(queue, why);
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a
@@ -429,7 +452,8 @@ pub(crate) fn narrow_sends() -> bool {
             tracing::info!("host queues: the layer's sends wait only for compute flights that name what they write (XIAOHU_COMPUTE_WAITS=narrow)");
         }
         on
-    })
+    }) || crate::queue_beside::part(crate::queue_beside::SENDS)
+        || crate::lanes::over() != 0
 }
 
 fn parse_narrow(value: Option<&str>) -> bool {
@@ -746,5 +770,13 @@ mod tests {
         assert_eq!(for_kind_with(2, true), GRAPHICS);
         assert_eq!(for_kind_with(0, false), GRAPHICS);
         assert_eq!(for_kind_with(2, false), COMPUTE);
+    }
+
+    #[test]
+    fn marks_stay_on_their_queue_while_the_submissions_move() {
+        // What `queue_one` changes is only read by `for_kind`.
+        let moved = |kind, live: bool| (for_kind_with(kind, live), super::for_marks(kind));
+        assert_eq!([moved(2, false), moved(2, true)], [(COMPUTE, COMPUTE), (GRAPHICS, COMPUTE)]);
+        assert_eq!([moved(0, false), moved(0, true)], [(GRAPHICS, GRAPHICS); 2]);
     }
 }

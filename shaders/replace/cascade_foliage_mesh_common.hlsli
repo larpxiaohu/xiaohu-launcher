@@ -16,13 +16,11 @@
 
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[5];
-};
+XIAOHU_USER_DATA(ud, 5)
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 ByteAddressBuffer geom_vb     : register(t3, space1);
 SamplerState      s0          : register(s0, space0);
@@ -1126,6 +1124,12 @@ void main(
         float4 cM1 = raw_f4(currMatBuf, mOff + 16u);
         float4 cM2 = raw_f4(currMatBuf, mOff + 32u);
         uint instExtraPacked = raw_u1(currMatBuf, mOff + 60u);
+#ifdef XIAOHU_SHORT_WIND
+        // Beside the reads above, all of them one step behind the instance's number.
+        RawView visMaskBuf = make_raw(table_entry(t1Base, T1_VIS_MASK));
+        uint visWord = raw_u1(visMaskBuf, (instIdx >> 5u) << 2u);
+        uint visBit  = visWord & (1u << (instIdx & 31u));
+#endif
 
         float3 currRelTrans = adjust_world_origin(float3(cM0.w, cM1.w, cM2.w), camOff, cellXY);
         float  instWindFlag = float((instExtraPacked >> 16u) & 0xffu) * INV_255;
@@ -1177,6 +1181,10 @@ void main(
         {
             skipWind = (raw_u1(folMatBuf, folMatOff + 0x48u) & 1u) != 0u;
         }
+#ifdef XIAOHU_SHORT_WIND
+        // An instance hidden in this view: none of its vertices keeps the position worked out here.
+        skipWind = skipWind || visBit != 0u;
+#endif
 
         float3 disp = float3(0.0f, 0.0f, 0.0f);
 
@@ -1238,10 +1246,33 @@ void main(
             float3 worldWind1 = float3(0.0f, 0.0f, 0.0f);
             float3 worldWind2 = float3(0.0f, 0.0f, 0.0f);
             uint numWindEvals = (fade < 1.0f) ? 2u : 1u;
+#ifdef XIAOHU_SHORT_WIND
+            // With a fade of 0 only the second sample (the trunk's) is used below.
+            bool trunkOnly = fade == 0.0f;
+            uint firstWindEval = trunkOnly ? 1u : 0u;
+            // Both samples are one value for an instance. Where every thread of the wave here has the same one,
+            // the even threads work out the first and the odd the second, and each reads the other from thread 0 or 1.
+            uint laneIdx = WaveGetLaneIndex();
+            bool sidePossible = WaveActiveAllTrue(instEntryIdx == WaveReadLaneFirst(instEntryIdx))
+                && !WaveActiveAllTrue(laneIdx != 0u) && !WaveActiveAllTrue(laneIdx != 1u);
+            bool sideBySide = sidePossible && WaveActiveAllTrue(numWindEvals == 2u && !trunkOnly);
+            if (sideBySide)
+            {
+                numWindEvals = 1u;
+            }
+            [loop]
+            for (uint wi = firstWindEval; wi < numWindEvals; ++wi)
+#else
             [loop]
             for (uint wi = 0u; wi < numWindEvals; ++wi)
+#endif
             {
+#ifdef XIAOHU_SHORT_WIND
+                bool firstSample = sideBySide ? ((laneIdx & 1u) == 0u) : (wi == 0u);
+                float3 sPos = firstSample ? samplePos1 : samplePos2;
+#else
                 float3 sPos = (wi == 0u) ? samplePos1 : samplePos2;
+#endif
                 float3 wVec = lmul3(eval_wind_field(wctx, sPos), float3(wctx.windScale, wctx.windScale, wctx.windScale));
                 if (wi == 0u)
                 {
@@ -1252,6 +1283,14 @@ void main(
                     worldWind2 = wVec;
                 }
             }
+#ifdef XIAOHU_SHORT_WIND
+            if (sideBySide)
+            {
+                float3 sampled = worldWind1;
+                worldWind1 = WaveReadLaneAt(sampled, 0u);
+                worldWind2 = WaveReadLaneAt(sampled, 1u);
+            }
+#endif
 
             // Instance 3-channel 24-bit PRNG
             uint pa = mad_u24(instSeed, PRNG_MUL, PRNG_ADD);
@@ -1323,7 +1362,11 @@ void main(
             SamplerState smp67 = SamplerDescriptorHeap[67];
 
             // Hierarchical branch bending loop (0..levelCount-1)
+#ifdef XIAOHU_SHORT_WIND
+            if (levelCount != 0u && !trunkOnly)
+#else
             if (levelCount != 0u)
+#endif
             {
                 float leafRigT0 = f16tof32(rigW12 & 0xffffu);
 
@@ -1405,6 +1448,9 @@ void main(
             }
 
             // Vertex's own rig level bend (uses accumulated frame R and rigT)
+#ifdef XIAOHU_SHORT_WIND
+            if (!trunkOnly)
+#endif
             {
                 float leafMask = (levelCount == 0u) ? invMask : 1.0f;
                 float rLen     = max(f16tof32(rigW0 >> 16u), EPS_SMALL);
@@ -1601,9 +1647,11 @@ void main(
         precise float4 clipPos = mad(vp2, currWorld.z, mad(vp1, currWorld.y, lmul4(vp0, float4(currWorld.x, currWorld.x, currWorld.x, currWorld.x)))) + vp3;
 
         // Instance visibility bitmask cull
+#ifndef XIAOHU_SHORT_WIND
         RawView visMaskBuf = make_raw(table_entry(t1Base, T1_VIS_MASK));
         uint visWord = raw_u1(visMaskBuf, (instIdx >> 5u) << 2u);
         uint visBit  = visWord & (1u << (instIdx & 31u));
+#endif
 #if !CASCADE_FOLIAGE_LEAF_FLUTTER
         stalePrimWord = visBit;
 #endif

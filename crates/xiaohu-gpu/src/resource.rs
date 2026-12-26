@@ -3970,6 +3970,13 @@ fn hand_out_resource(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // A probe must not replace a live target at the same address.
+    if !object::is(iid, &RESOURCE_IIDS) {
+        return object::answer(RESOURCE, iid, None, out);
+    }
+    if out.is_null() {
+        return object::S_FALSE;
+    }
     let resource = new_resource(desc, heap, heap_flags, backing, state, clear, casts);
     resource.host.placed.store(for_views, std::sync::atomic::Ordering::Relaxed);
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -4616,10 +4623,8 @@ pub(crate) fn placed_desc_from(desc: &[u32; 14], first: u32, mips: u32) -> [u32;
     d.width = (d.width >> first.min(63)).max(1);
     d.height = (d.height >> first.min(31)).max(1);
     d.mip_levels = mips.saturating_sub(first).clamp(1, u32::from(u16::MAX)) as u16;
-    let mut out = [0u32; 14];
-    // SAFETY: as above, into 56 bytes.
-    unsafe { out.as_mut_ptr().cast::<ResourceDesc>().write_unaligned(d) };
-    out
+    // SAFETY: the temporary holds a complete description. Skip its padding.
+    unsafe { desc1_words(&ResourceDesc1::from_desc(d)) }
 }
 
 /// The console layout of plane 0 of a texture with the resource
@@ -4714,6 +4719,42 @@ static PLACED_TWINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 #[cfg(feature = "diagnostics")]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Diagnostics: every texture of the title for the frame recorder (`crate::framerec`), a
+/// line each: its address as an object, its title memory and the bytes it takes there, its
+/// description, its host copy and that one's place in the alias pool (textures whose places
+/// overlap share memory on the card).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn frame_record(mut say: impl FnMut(String)) {
+    for &t in textures().iter() {
+        let r = resource(t as This);
+        let d = &r.desc;
+        let at = match r.backing {
+            Backing::Handle(handle) => format!("handle {handle:#x}"),
+            _ => format!("{:#x}", texture_memory(t as This).map_or(0, |(p, _)| p as u64)),
+        };
+        let made = r.host.made.get().and_then(Option::as_ref).map(|(h, _)| h);
+        let host = made.map_or("none".to_owned(), |h| {
+            let pool = h
+                .pool_span
+                .as_ref()
+                .map_or(String::new(), |p| format!(" pool {} at {:#x}+{:#x} shares {}", p.pool_id, p.offset, p.size, p.has_overlap));
+            format!("{:?}{pool}", windows::core::Interface::as_raw(&h.texture))
+        });
+        say(format!(
+            "{t:#x} at {at} bytes {:#x} dim {} {}x{}x{} mips {} f{} flags {:#x} {} host {host}",
+            footprint(d).map_or(0, |f| f.size),
+            d.dimension,
+            d.width,
+            d.height,
+            d.depth_or_array_size,
+            d.mip_levels,
+            d.format,
+            d.flags,
+            creation(t as This).name(),
+        ));
+    }
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -5224,6 +5265,17 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ResourceDesc, alignment), 8);
         assert_eq!(std::mem::offset_of!(ResourceDesc, flags), 48);
         assert_eq!(std::mem::size_of::<ResourceDesc>(), 56);
+    }
+
+    #[test]
+    fn a_mip_description_keeps_only_initialized_words() {
+        let desc = [3, u32::MAX, 65536, 0, 64, 0, 32, (7 << 16) | 16, 28, 1, 0, 0, 4, u32::MAX];
+        let mut expected = placed_desc_key(&desc);
+        assert_eq!(placed_desc_from(&desc, 0, 7), expected);
+        expected[4] = 16;
+        expected[6] = 8;
+        expected[7] = (5 << 16) | 16;
+        assert_eq!(placed_desc_from(&desc, 2, 7), expected);
     }
 
     #[test]
@@ -7540,6 +7592,30 @@ mod host_init_tests {
         assert!(!textures().contains(&key), "it ends");
         assert!(!ended_here.get(), "not on this thread");
         assert!(target_at(address).is_none());
+        assert_eq!(heap_release(caller), 0);
+    }
+
+    #[test]
+    fn probing_a_target_leaves_the_live_target_at_its_address() {
+        let _alone = alone();
+        let memory = vec![0u8; 1 << 16];
+        let address = memory.as_ptr() as u64;
+        let mut desc = copyable_footprints_tests::tex2d_desc(28, 64, 16, 1, 1);
+        desc.flags = 4;
+        let desc = ResourceDesc1::from_desc(desc);
+        let caller = heap();
+        let create = |iid: *const Iid, out: *mut This| {
+            create_at_address(caller, address, &desc, 0, std::ptr::null(), iid, out)
+        };
+        let mut target = std::ptr::null();
+        assert_eq!(create(&RESOURCE_IIDS[0], &mut target), S_OK);
+        assert_eq!(create(&RESOURCE_IIDS[0], std::ptr::null_mut()), object::S_FALSE);
+        assert_eq!(target_at(address).map(|pin| pin.get()), Some(target));
+        let mut out = target;
+        assert_eq!(create(std::ptr::null(), &mut out), object::E_NOINTERFACE);
+        assert!(out.is_null());
+        assert_eq!(target_at(address).map(|pin| pin.get()), Some(target));
+        assert_eq!(resource_release(target), 0);
         assert_eq!(heap_release(caller), 0);
     }
 

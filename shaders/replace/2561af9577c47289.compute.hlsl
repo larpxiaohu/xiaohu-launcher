@@ -101,12 +101,13 @@
 
 #include "view_heap_layout.hlsli"
 #include "loop_bounds.hlsli"
+#include "list_words.hlsli"
 
 static uint _151;
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+XIAOHU_USER_DATA(ud, 2)
 
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
 ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }

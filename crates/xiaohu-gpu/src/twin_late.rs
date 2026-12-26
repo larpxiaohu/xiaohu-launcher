@@ -54,6 +54,11 @@ impl Live {
         self.asked.store(1 + u8::from(on), Relaxed);
     }
 
+    /// As the switch says again, whatever was asked since.
+    pub(crate) fn as_set(&self) {
+        self.asked.store(0, Relaxed);
+    }
+
     /// Off before [`Live::init`].
     #[inline]
     pub(crate) fn on(&self) -> bool {
@@ -66,6 +71,8 @@ impl Live {
 
 pub(crate) static LISTS: Live = Live::new();
 pub(crate) static UPSCALE: Live = Live::new();
+/// `XIAOHU_TWIN_ONE_PLANE` ([`planes_out`]).
+static ONE_PLANE: Live = Live::new();
 
 /// Once, when the host device is made.
 pub(crate) fn init() {
@@ -79,12 +86,61 @@ pub(crate) fn init() {
         "VICTORY_DEPTH_UPSCALE_LAZY",
         "the depth scaled up to the output's size copied out of its twin only if something reads it",
     );
+    ONE_PLANE.init(
+        "XIAOHU_TWIN_ONE_PLANE",
+        "VICTORY_TWIN_ONE_PLANE",
+        "depth textures with a stencil plane: only the plane programs wrote is copied, and none that is as it was",
+    );
+}
+
+/// The planes of a depth texture with a stencil plane, each of which has a
+/// twin of its own.
+pub(crate) const STENCIL: u8 = 1;
+pub(crate) const DEPTH: u8 = 2;
+pub(crate) const BOTH: u8 = STENCIL | DEPTH;
+
+/// Whether a list keeps count of the planes ([`planes_out`]). The title
+/// writes both planes of its material masks with one program, reads them, then
+/// writes the stencil plane alone with another (`bad01f53f53248e5`): the copy
+/// into the twin before that one gives it what it has, and the drawing of the
+/// depth plane behind it draws what is there.
+#[inline]
+pub(crate) fn one_plane() -> bool {
+    ONE_PLANE.on()
+}
+
+/// The planes to give back to a depth texture that leaves unordered access.
+/// `watched`: its list took it in, whole, and noted in `given` each plane whose
+/// twin it gave a program since. None noted: a program nobody saw, or none.
+pub(crate) fn planes_out(watched: bool, given: u8) -> u8 {
+    match given & BOTH {
+        one @ (STENCIL | DEPTH) if watched => one,
+        _ => BOTH,
+    }
+}
+
+/// Since the start: copies into a twin, stencil planes copied and depth planes
+/// drawn that were left out.
+static PLANES_SAVED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn plane_saved(which: usize) {
+    let n = PLANES_SAVED[which].fetch_add(1, Relaxed);
+    if matches!(n, 0 | 2_000 | 20_000) {
+        let [into_twins, stencil, depth] = [0, 1, 2].map(|i| PLANES_SAVED[i].load(Relaxed));
+        tracing::info!(
+            into_twins,
+            stencil,
+            depth,
+            "depth textures with a stencil plane: copies left out, so far (XIAOHU_TWIN_ONE_PLANE)"
+        );
+    }
 }
 
 /// `XIAOHU_AT` (`crate::frameplan`): switches whose picture is the same, thrown
 /// while the game runs. `depth_copy`: 0 off, 1 `XIAOHU_DEPTH_COPY_DIRECT`, 2 with
-/// `XIAOHU_DEPTH_COPY_LISTS`; `depth_upscale` and `sharpen_direct`: 0, 1. False
-/// for anything else.
+/// `XIAOHU_DEPTH_COPY_LISTS`; `depth_upscale`, `sharpen_direct`, `twin_planes` and
+/// `split_made`: 0, 1; `copies`: all of them but the last at once, 0 or 1; `nothing`
+/// (0, 1) does nothing, to show the noise of a run. False for anything else.
 #[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
 pub(crate) fn ask_live(what: &str, value: &str) -> bool {
     let Ok(value) = value.parse::<u8>() else { return false };
@@ -95,9 +151,30 @@ pub(crate) fn ask_live(what: &str, value: &str) -> bool {
         }
         ("depth_upscale", 0..=1) => UPSCALE.ask(value == 1),
         ("sharpen_direct", 0..=1) => crate::sharpen::DIRECT.ask(value == 1),
+        ("split_made", 0..=1) => crate::indirect::SPLIT_AS_MADE.ask(value == 1),
+        // Switches nothing: what it seems to do is the noise of the run.
+        ("nothing", 0..=1) => {}
+        ("twin_planes", 0..=1) => ONE_PLANE.ask(value == 1),
+        ("copies", 0..=1) => {
+            crate::host::ask_depth_copy(value == 1);
+            for switch in [&LISTS, &UPSCALE, &crate::sharpen::DIRECT, &ONE_PLANE] {
+                switch.ask(value == 1);
+            }
+        }
         _ => return false,
     }
     true
+}
+
+/// `XIAOHU_TWIN_ONE_PLANE` decides again (`crate::live_words`).
+pub(crate) fn one_plane_as_set() {
+    ONE_PLANE.as_set();
+}
+
+/// Copies left out so far by the lamps' maps from list to list, by the upscaled
+/// depth and by single planes (`crate::live_words::did`).
+pub(crate) fn left_out() -> u64 {
+    DONE[0].load(Relaxed) + DONE[4].load(Relaxed) + PLANES_SAVED.iter().map(|n| n.load(Relaxed)).sum::<u64>()
 }
 
 fn queues_allow() -> bool {
@@ -450,8 +527,25 @@ mod tests {
 
     #[test]
     fn only_known_live_values_are_taken() {
-        for (what, value) in [("depth_copy", "3"), ("depth_upscale", "2"), ("sharpen_direct", "on"), ("light", "1")] {
+        for (what, value) in [
+            ("depth_copy", "3"),
+            ("depth_upscale", "2"),
+            ("sharpen_direct", "on"),
+            ("light", "1"),
+            ("twin_planes", "2"),
+            ("copies", "2"),
+            ("split_made", "2"),
+        ] {
             assert!(!ask_live(what, value), "{what}={value}");
+        }
+    }
+
+    #[test]
+    fn a_plane_is_left_out_only_where_the_list_saw_the_other_given_alone() {
+        assert_eq!(planes_out(true, STENCIL), STENCIL);
+        assert_eq!(planes_out(true, DEPTH), DEPTH);
+        for (watched, given) in [(true, 0), (true, BOTH), (false, 0), (false, STENCIL), (false, DEPTH), (false, BOTH)] {
+            assert_eq!(planes_out(watched, given), BOTH, "{watched} {given}");
         }
     }
 

@@ -86,6 +86,14 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+static BEFORE_THREAD_TEARDOWN: OnceLock<fn()> = OnceLock::new();
+
+/// Register before running title code. The title's CRT exit functions may
+/// submit work of their own. Finish it before stopping the worker threads.
+pub fn before_thread_teardown(finish: fn()) {
+    let _ = BEFORE_THREAD_TEARDOWN.set(finish);
+}
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
@@ -117,6 +125,9 @@ extern "C" fn detach_all() {
     );
     xiaohu_core::logging::flush_on_termination();
     EXITING.store(true, Ordering::SeqCst);
+    if let Some(finish) = BEFORE_THREAD_TEARDOWN.get() {
+        finish();
+    }
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or
@@ -401,6 +412,12 @@ fn collect_targets_nt(
     }
 }
 
+// A thread ID from the snapshot may have been reused before OpenThread.
+// Zero means querying the opened handle failed.
+fn snapshot_owner_matches(process: u32, owner: u32) -> bool {
+    owner != 0 && owner == process
+}
+
 fn collect_targets_snapshot(
     process: u32,
     seen: &mut StackThreadSet,
@@ -412,7 +429,7 @@ fn collect_targets_snapshot(
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenThread, THREAD_QUERY_INFORMATION, THREAD_TERMINATE,
+        GetProcessIdOfThread, OpenThread, THREAD_QUERY_INFORMATION, THREAD_TERMINATE,
     };
     // SAFETY: a snapshot of every thread, walked with a sized entry on the stack.
     unsafe {
@@ -429,7 +446,9 @@ fn collect_targets_snapshot(
             if entry.th32OwnerProcessID == process && seen.insert(entry.th32ThreadID) {
                 let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
                 if !thread.is_null() {
-                    if thread_in_span(thread, ntdll) {
+                    if !snapshot_owner_matches(process, GetProcessIdOfThread(thread))
+                        || thread_in_span(thread, ntdll)
+                    {
                         CloseHandle(thread);
                     } else {
                         let _ = targets.push(thread);
@@ -774,6 +793,13 @@ mod tests {
         assert!(in_span(proc as usize, Some(span)));
         assert!(!in_span(pe_image_span as *const () as usize, Some(span)));
         assert!(!in_span(span.1, Some(span)));
+    }
+
+    #[test]
+    fn snapshot_rejects_reused_thread_ids_and_failed_owner_queries() {
+        assert!(snapshot_owner_matches(17, 17));
+        assert!(!snapshot_owner_matches(17, 42));
+        assert!(!snapshot_owner_matches(17, 0));
     }
 
     #[test]

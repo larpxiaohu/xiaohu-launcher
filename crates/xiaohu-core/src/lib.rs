@@ -33,12 +33,14 @@ pub mod out;
 pub mod pad;
 pub mod pipeline_in_flight;
 pub mod policy;
+pub mod queue_beside;
 pub mod runinfo;
 pub mod sim_pc;
 pub mod switch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_home;
 pub mod threads;
+pub mod tune;
 pub mod version;
 pub mod upscale;
 

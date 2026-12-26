@@ -45,6 +45,7 @@ const NOT_LISTED: &[(&str, &str)] = &[
 
 /// Files only tests or the host test runner compile (as `tests/sources.rs`'s `AUX`).
 const AUX: &[&str] = &[
+    "accesses.rs",
     "emit/bary_gs.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
@@ -54,6 +55,7 @@ const AUX: &[&str] = &[
     "emit/structural_tests.rs",
     "emit/tail_tests.rs",
     "emit/validator.rs",
+    "places.rs",
 ];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {

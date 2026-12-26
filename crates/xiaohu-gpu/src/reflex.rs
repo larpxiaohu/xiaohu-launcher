@@ -79,7 +79,9 @@ use windows::core::Interface;
 
 pub(crate) mod band;
 pub(crate) mod feed;
+mod forecast;
 pub(crate) mod hold;
+mod learns;
 pub(crate) mod rest;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
@@ -439,6 +441,20 @@ fn give() {
     let mut invalid_through = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     let (wanted, interval_us) = wanted_effective();
     if GIVEN.load(Relaxed) == wanted && GIVEN_INTERVAL_US.load(Relaxed) == interval_us {
+        return;
+    }
+    // Only the number of pictures per frame changed. Keep posted ticks
+    // and a presentation that has begun but has not pinned its token yet.
+    if GIVEN.load(Relaxed) == wanted && matches!(API.get(), Some(Ok(api)) if api.streamline)
+        && submitting().active
+    {
+        let Some(_guard) = SUBMITTING.try_begin_pause_sync() else { return };
+        let status = crate::slfg::reflex_set(1 + u32::from(wanted == Mode::Boost as u8), interval_us);
+        if status != 0 {
+            tracing::warn!(status, interval_us, "Reflex: frame limit change refused, keeping the previous mode");
+        }
+        // As for a refused mode, do not retry the same request every tick.
+        GIVEN_INTERVAL_US.store(interval_us, Relaxed);
         return;
     }
     // Order: GIVING then SUBMITTING. Invalidate before changing the driver,
@@ -891,21 +907,26 @@ pub fn tick_begin() {
         let _ = sync_cpu_pause(api);
     }
     // (The token holds the mode until the marker is out.)
-    let waited = std::cell::Cell::new(false);
+    // (How long the driver slept and the hold held.)
+    let waited = std::cell::Cell::new(None);
     let token = Token::tick(&SUBMITTING, |frame| {
         let slept = driver_sleep(frame, pacing);
         // Ahead of the simulation's start: the input is read behind it.
-        hold::before_tick(slept);
-        waited.set(true);
+        waited.set(Some((slept, hold::before_tick(slept))));
     });
-    if !waited.get() {
-        // Without Reflex (other cards, or turned off) all the same.
-        hold::before_tick(0);
-    }
+    // Without Reflex (other cards, or turned off) all the same.
+    let (slept, held) = waited.get().unwrap_or_else(|| (0, hold::before_tick(0)));
+    let traced = if crate::tick_trace::on() {
+        let now = crate::present_trace::qpc_now();
+        crate::tick_trace::tick(now, slept, held);
+        Some(now)
+    } else {
+        None
+    };
     let Some(token) = token else { return };
     mark(token.frame, Kind::SimulationStart);
     if crate::present_trace::enabled() {
-        note_tick(&TICKS, token.frame, crate::present_trace::qpc_now());
+        note_tick(&TICKS, token.frame, traced.unwrap_or_else(crate::present_trace::qpc_now));
     }
 }
 
@@ -2281,7 +2302,6 @@ impl Drop for PauseSyncGuard<'_> {
     }
 }
 
-#[cfg(test)]
 impl State {
     /// Reserves exclusive access against `Token::tick` / `Token::acquire`
     /// while `NvAPI_D3D_SetSleepMode` runs. Returns `None` if a `Sleep` or
@@ -3151,6 +3171,27 @@ mod tests {
         assert_eq!(present.id(), 0);
         assert_eq!(*events.borrow(), [(41, Kind::SubmitEnd), (41, Kind::PresentStart), (41, Kind::PresentEnd)]);
         assert_eq!(state.lock().begin_submission(), 42);
+    }
+
+    #[test]
+    fn a_streamline_limit_update_keeps_the_frame_between_begin_and_pin() {
+        let state = State::new(Submitting {
+            active: true,
+            every_frame: true,
+            last: 42,
+            current: Some((41, true)),
+            posted: VecDeque::from([42]),
+            ..Default::default()
+        });
+        let tick = Token::tick(&state, |_| {}).unwrap();
+        assert!(state.try_begin_pause_sync().is_none());
+        let mut present = Presentation::begin(&state, &|_, _| {});
+        drop(tick);
+        let guard = state.try_begin_pause_sync().unwrap();
+        assert!(state.lock().syncing_pause);
+        drop(guard);
+        assert_eq!(present.pin(), 41);
+        assert_eq!(state.lock().posted.front(), Some(&42));
     }
 
     #[test]

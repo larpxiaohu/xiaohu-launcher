@@ -387,7 +387,7 @@ impl Loc {
 
 struct Entry {
     key: Key,
-    path: Box<str>,
+    path: Arc<str>,
     bytes: Vec<u8>,
 }
 
@@ -458,7 +458,7 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Kept) -> bool {
 
 fn enqueue_entry_with_wake(store: &Store, writing: &AtomicBool, entry: Kept, wake: impl FnOnce()) -> bool {
     let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-    if !writing.load(Acquire) {
+    if !writing.load(Acquire) || queue.try_reserve(1).is_err() {
         return false;
     }
     // The single writer waits only while this same mutex's queue is empty.
@@ -680,11 +680,7 @@ fn open_zlib_segment(dir: &Path, id: u64, header: &[u8], keep: bool) -> std::io:
     };
     let data = open(&data_path)?;
     let index = open(&index_path)?;
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
+    if !headers_match(&data, &index, header)? {
         if !keep {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
@@ -723,10 +719,13 @@ fn restore_zlib_segment(
     let data_len = seg.data.metadata()?.len();
     let index_len = seg.index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut staged: Vec<(Key, Loc)> = Vec::with_capacity(whole);
+    let mut staged: Vec<(Key, Loc)> = Vec::new();
+    staged.try_reserve_exact(whole).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    seg.keys.try_reserve_exact(whole).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     let mut data_end = HEADER;
     let mut index_end = HEADER;
-    let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
+    let mut chunk = Vec::new();
+    grow_zeroed(&mut chunk, INDEX_CHUNK_RECORDS.min(whole) * INDEX_RECORD)?;
     let mut remaining = whole;
     let mut at = HEADER;
     while remaining > 0 {
@@ -778,6 +777,7 @@ fn restore_zlib_segment(
     }
     seg.data_end = data_end;
     seg.index_end = index_end;
+    map.try_reserve(staged.len()).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     for (key, loc) in staged {
         map.insert(key, loc);
     }
@@ -908,6 +908,22 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
     Ok(())
 }
 
+/// Only a confirmed short or different header permits a rebuild. Check
+/// both files before truncating either, even if the first is new.
+fn headers_match(data: &std::fs::File, index: &std::fs::File, header: &[u8]) -> std::io::Result<bool> {
+    let mut matched = true;
+    for file in [data, index] {
+        if file.metadata()?.len() < HEADER {
+            matched = false;
+            continue;
+        }
+        let mut found = [0u8; HEADER as usize];
+        read_all_at(file, &mut found, 0)?;
+        matched &= found == header;
+    }
+    Ok(matched)
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
@@ -932,11 +948,7 @@ fn load_with(store: &Store, dir: &Path, keep: bool) -> std::io::Result<Files> {
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
     header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
-        let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
-    };
-    if !(ours(&data) && ours(&index)) {
+    if !headers_match(&data, &index, &header)? {
         if !keep {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
@@ -978,9 +990,11 @@ fn load_with(store: &Store, dir: &Path, keep: bool) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let mut map = IndexMap::default();
+    map.try_reserve(whole).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     let (mut data_end, mut bad) = (HEADER, 0u64);
-    let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
+    let mut chunk = Vec::new();
+    grow_zeroed(&mut chunk, INDEX_CHUNK_RECORDS.min(whole) * INDEX_RECORD)?;
     let mut remaining = whole;
     let mut at = HEADER;
     while remaining > 0 {
@@ -1166,7 +1180,10 @@ fn stage_entry(
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
-    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+    write_buf.try_reserve(if merge { head_len + bytes.len() } else { head_len })
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    batch.records.try_reserve(INDEX_RECORD).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    batch.pending.try_reserve(1).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
     write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
     write_buf.extend_from_slice(&entry.key.0);
@@ -1213,6 +1230,7 @@ impl IndexBatch {
         let mut bytes = 0u64;
         let entries = {
             let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+            index.try_reserve(self.pending.len()).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
             for (key, loc) in self.pending.drain(..) {
                 bytes += u64::from(loc.len);
                 index.insert(key, loc);
@@ -1303,7 +1321,9 @@ fn append_zlib_entry(
     let head_len = RECORD_HEAD + entry.path.len();
     let merge = bytes.len() <= WRITE_MERGE_MAX;
     write_buf.clear();
-    write_buf.reserve(if merge { head_len + bytes.len() } else { head_len });
+    write_buf.try_reserve(if merge { head_len + bytes.len() } else { head_len })
+        .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    seg.keys.try_reserve(1).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     write_buf.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
     write_buf.extend_from_slice(&loc.path_len.to_le_bytes());
     write_buf.extend_from_slice(&entry.key.0);
@@ -1339,6 +1359,7 @@ fn append_zlib_entry(
 
     let entries = {
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+        index.try_reserve(1).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
         index.insert(entry.key, loc);
         index.len()
     };
@@ -1491,7 +1512,7 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
+    path: Arc<str>,
     path_hash: u64,
     size: u64,
     time: u64,
@@ -1510,7 +1531,7 @@ impl FileId {
 
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
-        let path: Box<str> = path.to_lowercase().into();
+        let path: Arc<str> = path.to_lowercase().into();
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
@@ -1685,8 +1706,23 @@ impl Drop for Stored {
     }
 }
 
-/// Why a stored result was not served: this thread has no handle on the
-/// data file, or the record did not check (dropped from the index).
+pub(super) fn grow_zeroed(buf: &mut Vec<u8>, need: usize) -> std::io::Result<()> {
+    if buf.len() < need {
+        buf.try_reserve_exact(need - buf.len()).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+        buf.resize(need, 0);
+    }
+    Ok(())
+}
+
+fn copy_for_cache(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
+}
+
+/// A missing handle or scratch buffer is temporary. Only a bad record
+/// is dropped from the index.
 #[derive(Debug)]
 enum Unread {
     NoReader,
@@ -1773,8 +1809,9 @@ impl Wanted<'_> {
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
-            if record.len() < need {
-                record.resize(need, 0);
+            if grow_zeroed(&mut record, need).is_err() {
+                reader.return_scratch(record);
+                return (Vec::new(), None);
             }
             if let Some(seg) = &loc.segment {
                 let ok = read_all_at(seg.reader(), &mut record[..need], loc.offset).is_ok();
@@ -1816,16 +1853,17 @@ impl Wanted<'_> {
             OVER_CAP.fetch_add(1, Relaxed);
             return None;
         }
-        self.keep_in(STORE.get()?, bytes, <[u8]>::to_vec)
+        self.keep_in(STORE.get()?, bytes, copy_for_cache)
     }
 
-    fn keep_in(&self, store: &Store, bytes: &[u8], copy: impl FnOnce(&[u8]) -> Vec<u8>) -> Option<Kept> {
+    fn keep_in(&self, store: &Store, bytes: &[u8], copy: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> Option<Kept> {
         let n = bytes.len() as u64;
         let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.keys.len() >= queue_keys() || n > queue_bytes().saturating_sub(pending.bytes) {
             DROPPED.fetch_add(1, Relaxed);
             return None;
         }
+        pending.keys.try_reserve(1).ok()?;
         if !pending.keys.insert(self.key) {
             DUPLICATES.fetch_add(1, Relaxed);
             return None;
@@ -1833,10 +1871,10 @@ impl Wanted<'_> {
         pending.bytes += n;
         drop(pending);
 
-        // Arm Drop before either allocation. No pending lock across the
+        // Arm Drop before allocating. No pending lock across the
         // index lookup, payload copy or enqueue.
         let mut kept = Kept {
-            entry: Entry { key: self.key, path: Box::default(), bytes: Vec::new() },
+            entry: Entry { key: self.key, path: self.file.path.clone(), bytes: Vec::new() },
             pending: Arc::clone(&store.pending),
             reserved: n,
         };
@@ -1846,8 +1884,7 @@ impl Wanted<'_> {
             DUPLICATES.fetch_add(1, Relaxed);
             return None;
         }
-        kept.entry.path = self.file.path.clone();
-        kept.entry.bytes = copy(bytes);
+        kept.entry.bytes = copy(bytes)?;
         Some(kept)
     }
 
@@ -2072,7 +2109,7 @@ mod tests {
     }
 
     fn fake_file(path: &str) -> FileId {
-        let lower: Box<str> = path.to_lowercase().into();
+        let lower: Arc<str> = path.to_lowercase().into();
         FileId {
             path_hash: fnv(lower.as_bytes()),
             path: lower,
@@ -2225,6 +2262,26 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+    }
+
+    #[test]
+    fn a_header_read_error_does_not_authorize_a_rebuild() {
+        let dir = TempDir::new("header-read");
+        let store = Store::new(&dir.0, 16 << 20);
+        let files = load(&store, &dir.0).unwrap();
+        let header = files.header;
+        drop(files);
+        let data = std::fs::File::open(&store.data).unwrap();
+        let path = dir.0.join("index.bin");
+        let index = OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(headers_match(&data, &index, &header).is_err());
+        drop(index);
+        assert_eq!(std::fs::read(&store.data).unwrap(), header);
+        assert_eq!(std::fs::read(&path).unwrap(), header);
+        std::fs::write(&path, [0; HEADER as usize]).unwrap();
+        drop(data);
+        drop(load(&store, &dir.0).unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), header);
     }
 
     #[test]
@@ -2688,7 +2745,7 @@ mod tests {
 
     fn pending_entry(store: &Store, file: &FileId, offset: u64, bytes: &[u8]) -> Kept {
         let wanted = Wanted { key: fake_key(file, offset, bytes.len() as u32), file };
-        wanted.keep_in(store, bytes, <[u8]>::to_vec).expect("new pending write")
+        wanted.keep_in(store, bytes, copy_for_cache).expect("new pending write")
     }
 
     fn assert_drained(store: &Store) {
@@ -2766,7 +2823,7 @@ mod tests {
         let mut copied = 0;
         let mut keep = || wanted.keep_in(&store, &bytes, |src| {
             copied += src.len();
-            src.to_vec()
+            copy_for_cache(src)
         });
         let first = keep().expect("first decode");
         assert!(keep().is_none(), "copy already reserved");
@@ -2780,7 +2837,7 @@ mod tests {
         assert_eq!(store.pending.lock().unwrap().bytes, bytes.len() as u64);
         let other = pending_entry(&store, &file, 1, &bytes);
         drop(in_flight);
-        assert!(wanted.keep_in(&store, &bytes, <[u8]>::to_vec).is_some());
+        assert!(wanted.keep_in(&store, &bytes, copy_for_cache).is_some());
         drop(other);
         assert_drained(&store);
     }
@@ -2794,7 +2851,7 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    if let Some(kept) = wanted.keep_in(&store, b"data", <[u8]>::to_vec) {
+                    if let Some(kept) = wanted.keep_in(&store, b"data", copy_for_cache) {
                         assert!(enqueue_entry(&store, &writing, kept));
                     }
                 });
@@ -2810,6 +2867,21 @@ mod tests {
         assert!(!writing.load(Acquire));
         assert!(store.queue.lock().unwrap().is_empty());
         assert_drained(&store);
+    }
+
+    #[test]
+    fn failed_cache_allocations_preserve_scratch_and_release_pending_bytes() {
+        let mut scratch = vec![42];
+        assert_eq!(grow_zeroed(&mut scratch, usize::MAX).unwrap_err().kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(scratch, [42]);
+        let store = Store::new(Path::new(""), 64 << 20);
+        let file = fake_file("stream");
+        let bytes = b"decoded";
+        let wanted = Wanted { key: fake_key(&file, 0, bytes.len() as u32), file: &file };
+        assert!(wanted.keep_in(&store, bytes, |_| None).is_none());
+        assert_drained(&store);
+        let retry = wanted.keep_in(&store, bytes, copy_for_cache).unwrap();
+        assert_eq!(retry.entry.bytes.as_slice(), bytes);
     }
 
     #[test]
@@ -2857,7 +2929,7 @@ mod tests {
         let next = Wanted { key: fake_key(&file, 4, 1), file: &file };
         assert!(next.keep_in(&store, b"x", |_| panic!("byte limit")).is_none());
         drop(fits);
-        assert!(next.keep_in(&store, b"x", <[u8]>::to_vec).is_some());
+        assert!(next.keep_in(&store, b"x", copy_for_cache).is_some());
         let pending = store.pending.lock().unwrap();
         assert!(pending.keys.is_empty());
         assert_eq!(pending.bytes, limit - 4);
@@ -2873,7 +2945,7 @@ mod tests {
         let wanted = Wanted { key: fake_key(&file, u64::MAX, 0), file: &file };
         assert!(wanted.keep_in(&store, &[], |_| panic!("key limit")).is_none());
         drop(held.pop());
-        assert!(wanted.keep_in(&store, &[], <[u8]>::to_vec).is_some());
+        assert!(wanted.keep_in(&store, &[], copy_for_cache).is_some());
         drop(held);
         assert_drained(&store);
     }

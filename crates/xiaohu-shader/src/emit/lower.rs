@@ -70,6 +70,8 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// Only the unpromoted probe populates this. Never persisted with a shader.
+    word_scores: FxMap<TableEntry, u32>,
     #[cfg(all(test, windows))]
     pub(super) blocks_and_phis: (usize, usize),
     #[cfg(all(test, windows))]
@@ -1062,11 +1064,16 @@ pub(super) fn match_unused_interpolation(inputs: &mut [SigElement]) {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    let lowered = lower_once(parts);
+    lower_ranked(parts, user_table_hot())
+}
+
+fn lower_ranked(parts: &Parts, hot: bool) -> Result<Lowered, ShaderError> {
+    let lowered = lower_once(parts, WordPlan::First);
     // List words in the user data are kept under the stage's cap. A program whose
     // user data passed it is lowered again with as many words as leave room for the
     // rest of its user data (the base dword of each table whose words it gives up
-    // may come back), the first ones it reads; and without words if that still passes.
+    // may come back). Ranking can swap entries within a table, never between
+    // tables. Retry without words if even this budget passes the cap.
     if user_table_words()
         && let Ok(l) = &lowered
         && rounded_user_dwords(l) > user_words_cap(parts.native.stage)
@@ -1077,16 +1084,35 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         let others = l.user_data.len() as u32 - words;
         let budget = user_words_cap(parts.native.stage).saturating_sub(others + tables);
         if budget > 0 {
+            let plan = if hot {
+                // Count the loads that survive without promotion. If the probe
+                // fails we can still take the ordinary budget retry.
+                match lower_once(parts, WordPlan::Probe) {
+                    Ok(probe) => rank_words(&l.user_data, budget, &probe.word_scores),
+                    Err(_) => WordPlan::First,
+                }
+            } else {
+                WordPlan::First
+            };
             let again = {
                 let _reset = ResetWords::with_budget(budget);
-                lower_once(parts)
+                lower_once(parts, plan)
             };
-            if again.as_ref().is_ok_and(|l| rounded_user_dwords(l) <= user_words_cap(parts.native.stage)) {
+            if let Ok(ranked) = &again
+                && rounded_user_dwords(ranked) <= user_words_cap(parts.native.stage)
+            {
+                if hot {
+                    let swaps = l.user_data.iter().filter(|u| is_table_word(u)).take(budget as usize)
+                        .filter(|u| !ranked.user_data.iter().any(|r| {
+                            is_table_word(r) && r.slot == u.slot && r.dword == u.dword
+                        })).count();
+                    HOT_SWAPS.fetch_add(swaps, std::sync::atomic::Ordering::Relaxed);
+                }
                 return again;
             }
         }
         let _reset = ResetWords::without_words();
-        return lower_once(parts);
+        return lower_once(parts, WordPlan::First);
     }
     lowered
 }
@@ -1127,9 +1153,36 @@ fn rounded_user_dwords(l: &Lowered) -> u32 {
     l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4)
 }
 
-fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
+type TableEntry = (u8, u32);
+
+enum WordPlan {
+    First,
+    Probe,
+    Keep(FxSet<TableEntry>),
+}
+
+// Host words are allocated in first-use order after the console layout.
+// Stable ties keep that order, including when the optimizer removed a read.
+// Preserving each slot's original quota preserves which table bases return.
+fn rank_words(data: &[UserData], budget: u32, scores: &FxMap<TableEntry, u32>) -> WordPlan {
+    let mut tables = BTreeMap::<u8, (usize, Vec<u32>)>::new();
+    for (i, u) in data.iter().filter(|u| is_table_word(u)).enumerate() {
+        let (quota, entries) = tables.entry(u.slot).or_default();
+        *quota += usize::from(i < budget as usize);
+        entries.push(u.dword);
+    }
+    let mut keep = FxSet::default();
+    for (slot, (quota, mut entries)) in tables {
+        entries.sort_by_key(|&entry| std::cmp::Reverse(scores.get(&(slot, entry)).copied().unwrap_or(0)));
+        keep.extend(entries.into_iter().take(quota).map(|entry| (slot, entry)));
+    }
+    WordPlan::Keep(keep)
+}
+
+fn lower_once(parts: &Parts, plan: WordPlan) -> Result<Lowered, ShaderError> {
     let _zone = xiaohu_tracy::zone!("shader: lower");
-    let fixed = Fixed::new(parts);
+    let mut fixed = Fixed::new(parts);
+    fixed.word_plan = plan;
     let exact = lower_with_ieee(parts, &fixed, &fixed.ieee);
     if parts.native.stage != HwStage::Cs
         && fixed.ieee.runtime_med3
@@ -1896,6 +1949,7 @@ impl LivePrepass {
 /// which differ only in what earlier attempts found (`bad`, `ask`, `together`, `wavewise`) or
 /// the ray-query lifting plan, so made once and borrowed by each.
 struct Fixed<'a> {
+    word_plan: WordPlan,
     max_val: usize,
     phi_at: FxMap<Value, (usize, usize)>,
     def_block: Vec<u32>,
@@ -2074,6 +2128,7 @@ impl<'a> Fixed<'a> {
             IeeeUses::default()
         };
         Fixed {
+            word_plan: WordPlan::First,
             max_val,
             phi_at,
             def_block,
@@ -2235,10 +2290,15 @@ struct Lower<'a> {
     params: &'a FxMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Probe only. Instruction IDs stay stable across dead-code removal and reuse.
+    word_sites: FxMap<V, TableEntry>,
     /// Under [`user_data_dense`]: each user-data index read (the console's,
     /// or a host word's past the layout) and the dword of the root
     /// constants it takes, in the order of first read.
     user_dense: BTreeMap<u32, u32>,
+    /// The raw buffer of the groups' rows and the byte where this group's row begins
+    /// ([`with_fused_groups`]).
+    fused_rows: Option<(V, V)>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -4933,12 +4993,15 @@ pub fn parse_table_atomics_scope(value: Option<&str>) -> TableAtomicsScope {
     }
     let mut hashes = Vec::new();
     for part in lower.split([',', ';', ' ', '\t']) {
-        let token = part.trim().trim_start_matches("0x");
-        if token.is_empty() {
+        let part = part.trim();
+        if part.is_empty() {
             continue;
         }
-        if let Ok(h) = u64::from_str_radix(token, 16) {
+        let token = part.strip_prefix("0x").unwrap_or(part);
+        if token.len() == 16 && !token.starts_with('+') && let Ok(h) = u64::from_str_radix(token, 16) {
             hashes.push(h);
+        } else {
+            return TableAtomicsScope::ByHost;
         }
     }
     if hashes.is_empty() {
@@ -5172,6 +5235,9 @@ pub fn user_data_dense() -> bool {
     if CONSOLE_LAYOUT.get() {
         return false;
     }
+    if LIST_WORDS_LAYOUT.get() {
+        return true;
+    }
     #[cfg(test)]
     if let Some(on) = TEST_USER_DATA_DENSE.get() {
         return on;
@@ -5253,11 +5319,89 @@ pub(crate) fn with_user_data_layout<R>(dense: bool, words: bool, f: impl FnOnce(
 /// load through the texture path. Part of the translation: the shader cache
 /// keys on the answer ([`user_data_layout`]).
 pub fn user_table_words() -> bool {
+    if LIST_WORDS_LAYOUT.get() {
+        return user_data_dense();
+    }
     #[cfg(test)]
     if let Some(on) = TEST_USER_TABLE_WORDS.get() {
         return on && user_data_dense();
     }
     user_data_layout().1 && user_data_dense()
+}
+
+/// What `XIAOHU_SHIFT_WORDS` asks for, from its value and that of the binding
+/// promotion: the promotion packs the list words for itself, so with it on the
+/// switch does nothing.
+pub fn shift_words_in(value: Option<&std::ffi::OsStr>, direct: super::DirectBindings) -> bool {
+    xiaohu_core::switch::value_on("XIAOHU_SHIFT_WORDS", value) && !direct.phase_a()
+}
+
+/// [`shift_words_in`] of this process, read once: whether the host packs shifts into
+/// its list words and keeps the joined table ([`super::shader::JOINED_SHIFT`]). As
+/// [`user_data_layout`], this ignores [`with_console_layout`].
+pub fn shift_words_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        shift_words_in(std::env::var_os("XIAOHU_SHIFT_WORDS").as_deref(), super::startup_direct_bindings())
+    })
+}
+
+/// Whether the translation made now takes the shift of a raw view from a table's list
+/// from bits 28..29 of its list word, which it has already, instead of from
+/// `t<SLOT_SHIFTS>` at the word's slot (one dependent read less before the data), and
+/// the stride and the shift of a view picked from the heap from one dword of the joined
+/// table (`XIAOHU_SHIFT_WORDS`: `1`/`on`). Not under [`with_console_layout`]: a
+/// replacement and the visibility programs read plain list words and the plain tables.
+///
+/// The packed shift is the slot's for as long as the word is read: a list word names a
+/// staged slot, which shows the same view until every list that may name it has ended
+/// (`xiaohu-gpu` `descriptor/stage.rs`, the order of lists), a single slot of the list's
+/// own, made once, or the null slot. Title slots, which are written again in place, are
+/// picked by index only, and their shift stays in the table.
+///
+/// With `XIAOHU_GPU_TIMING` the host gives a list's slots back at its submission: a list the
+/// title submitted again without a reset would then name slots that show other views, with or
+/// without shift words (`State::tables_done` says so in the log).
+pub fn shift_words() -> bool {
+    if CONSOLE_LAYOUT.get() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_SHIFT_WORDS.get() {
+        return on;
+    }
+    shift_words_asked()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHIFT_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with shift words on or off, whatever `XIAOHU_SHIFT_WORDS` says.
+#[cfg(test)]
+pub(crate) fn with_shift_words<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHIFT_WORDS.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_SHIFT_WORDS.replace(Some(on)));
+    f()
+}
+
+static HOT_SWAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Fixed entries displaced by ranked retries across translations in this process.
+pub fn user_table_swaps() -> usize {
+    HOT_SWAPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Startup-only. The list of translation switches keys both caches.
+pub fn user_table_hot() -> bool {
+    static HOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    user_table_words() && *HOT.get_or_init(|| xiaohu_core::switch::on("XIAOHU_USER_TABLE_HOT"))
 }
 
 /// Why a view table's entry is read where it is (a census, [`take_list_reads`]).
@@ -5287,15 +5431,40 @@ thread_local! {
     /// Set while [`with_console_layout`] runs: user data at the console's
     /// places, whatever the switches say.
     static CONSOLE_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while [`with_list_words`] runs: dense user data with list words, whatever the
+    /// switches say.
+    static LIST_WORDS_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while [`with_fused_groups`] runs.
+    static FUSED_GROUPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The bytes a group's row of root constants takes ([`with_fused_groups`]).
+pub const FUSED_ROW: u32 = 64;
+
+/// Runs `f` (a translation of a compute program) so that one dispatch of n groups does the work
+/// of n dispatches of one group: group x reads its root constants from row x ([`FUSED_ROW`]
+/// bytes) of a raw buffer, and to the program its group id is 0. The buffer's slot in the view
+/// heap is root constant 0 and the byte where row 0 begins root constant 1. Nothing else
+/// changes: the program asks for the same root parameters.
+pub fn with_fused_groups<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FUSED_GROUPS.set(self.0);
+        }
+    }
+    let _reset = Reset(FUSED_GROUPS.replace(true));
+    f()
 }
 
 /// Whether a switch in force moves user data off the places the console
-/// layout gives them. Every such switch answers here: a replacement
+/// layout gives them, or changes what the list words and the tables by slot
+/// hold ([`shift_words`]). Every such switch answers here: a replacement
 /// (`xiaohu-gpu`'s `shader_replace`) reads its user data at the console's
 /// places and is refused for a translation not made under
 /// [`with_console_layout`] while this is true.
 pub fn moves_user_data() -> bool {
-    user_data_dense() || user_table_words()
+    user_data_dense() || user_table_words() || shift_words()
 }
 
 /// Runs `f` (a translation) with the user data at the console layout's places:
@@ -5311,6 +5480,21 @@ pub fn with_console_layout<R>(f: impl FnOnce() -> R) -> R {
         }
     }
     let _reset = Reset(CONSOLE_LAYOUT.replace(true));
+    f()
+}
+
+/// Runs `f` (a translation) with dense user data and list words ([`user_data_dense`],
+/// [`user_table_words`]), whatever `XIAOHU_USER_DATA_DENSE` and `XIAOHU_USER_TABLE_WORDS` say: for
+/// single programs of a process that keeps the console layout for all others. The caller sees to
+/// [`nvidia_user_zero`], which goes by the process's layout.
+pub fn with_list_words<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LIST_WORDS_LAYOUT.set(self.0);
+        }
+    }
+    let _reset = Reset(LIST_WORDS_LAYOUT.replace(true));
     f()
 }
 
@@ -5469,8 +5653,8 @@ pub fn host_nvidia() -> bool {
 }
 
 /// Parses an explicit `XIAOHU_NVIDIA_USER_ZERO` / `VICTORY_NVIDIA_USER_ZERO` override:
-/// `Some(true)` forces `USER_ZERO` indirection on any GPU, `Some(false)` turns it off
-/// even on NVIDIA, and `None` keeps the vendor default (`host_nvidia()`).
+/// `Some(true)` forces `USER_ZERO` indirection on any GPU, `Some(false)` asks to turn
+/// it off, and `None` keeps the vendor default (`host_nvidia()`).
 pub fn parse_nvidia_user_zero_override(value: Option<&str>) -> Option<bool> {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("1" | "true" | "on" | "yes") => Some(true),
@@ -5489,11 +5673,18 @@ pub fn nvidia_user_zero_override() -> Option<bool> {
     })
 }
 
-/// Whether graphics-stage user-data reads add the host zero dword (`USER_ZERO`):
-/// default ON on NVIDIA GPUs (`VendorId == 0x10de`), OFF elsewhere; overridden by
-/// `XIAOHU_NVIDIA_USER_ZERO=0|1` (alias `VICTORY_NVIDIA_USER_ZERO`).
+/// A stale row on NVIDIA can select a different view when list words are
+/// enabled. Ignore a request to disable the workaround in that case. Shared
+/// with the launcher's readiness key, before the device has been opened.
+pub fn effective_nvidia_user_zero(nvidia: bool, requested: Option<bool>, words: bool) -> bool {
+    requested.unwrap_or(nvidia) || (nvidia && words)
+}
+
+/// Whether graphics-stage user-data reads add the host zero dword (`USER_ZERO`).
+/// Use the process layout even inside a console-layout translation. The cache
+/// key and all translations must agree about this workaround.
 pub fn nvidia_user_zero() -> bool {
-    nvidia_user_zero_override().unwrap_or_else(host_nvidia)
+    effective_nvidia_user_zero(host_nvidia(), nvidia_user_zero_override(), user_data_layout().1)
 }
 
 /// Default for [`ps_keep_waterfall_enabled`]; set once at device startup
@@ -7604,7 +7795,9 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            word_sites: FxMap::default(),
             user_dense: BTreeMap::new(),
+            fused_rows: None,
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -8666,14 +8859,27 @@ impl<'a> Lower<'a> {
         let blocks_and_phis = self.s.m.blocks_and_phis();
         #[cfg(test)]
         let private_globals = self.s.m.private_global_uses();
+        let mut word_scores = FxMap::default();
         let dxil = {
             let _zone = xiaohu_tracy::zone!("shader: write DXIL");
             if self.x.native.stage == HwStage::Ps {
                 match_unused_interpolation(&mut self.s.inputs);
             }
-            self.s.finish()
+            if self.word_sites.is_empty() {
+                self.s.finish()
+            } else {
+                self.s.finish_inspecting(None, None, &mut |m| {
+                    m.visit_live_calls(|id, in_loop| {
+                        if let Some(&key) = self.word_sites.get(&id) {
+                            *word_scores.entry(key).or_default() += if in_loop { 4 } else { 1 };
+                        }
+                    });
+                })
+                .0
+            }
         };
         Ok(Lowered {
+            word_scores,
             #[cfg(all(test, windows))]
             blocks_and_phis,
             #[cfg(all(test, windows))]
@@ -8788,7 +8994,11 @@ impl<'a> Lower<'a> {
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
             Input::GroupId(c) => {
-                let id = self.compute_id("groupId.i32", 94, c);
+                let id = if FUSED_GROUPS.get() {
+                    Val::I32(self.s.m.i32(0))
+                } else {
+                    self.compute_id("groupId.i32", 94, c)
+                };
                 if !self.one_dimensional() {
                     return id;
                 }
@@ -9238,6 +9448,9 @@ impl<'a> Lower<'a> {
             index
         };
         self.s.user_data = self.s.user_data.max(index + 1);
+        if FUSED_GROUPS.get() {
+            return self.fused_user_at(index);
+        }
         let h = match self.user_data {
             Some(h) => h,
             None => {
@@ -9258,6 +9471,37 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// User-data dword `index` of the group's own row ([`with_fused_groups`]), loaded in the
+    /// entry block.
+    fn fused_user_at(&mut self, index: u32) -> V {
+        self.s.user_data = self.s.user_data.max(2);
+        let entry = self.s.entry;
+        let i32t = self.s.t.i32;
+        let (h, row) = match self.fused_rows {
+            Some(rows) => rows,
+            None => {
+                let user = self.s.user_data_handle();
+                let first = self.s.m.i32(0);
+                let r = self.s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[user, first]);
+                let (slot, start) = (self.s.m.extract(entry, r, 0), self.s.m.extract(entry, r, 1));
+                let h = self.s.heap_handle(entry, slot, false, false, (11, 0));
+                self.s.flags |= super::shader::flags::RAW_BUFFERS;
+                let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { unreachable!() };
+                let size = self.s.m.i32(FUSED_ROW);
+                let at = self.s.m.bin(entry, Bin::Mul, group, size);
+                let rows = (h, self.s.m.bin(entry, Bin::Add, start, at));
+                self.fused_rows = Some(rows);
+                rows
+            }
+        };
+        let offset = self.s.m.i32(4 * index);
+        let at = self.s.m.bin(entry, Bin::Add, row, offset);
+        let (none, mask, align) = (self.s.m.undef(i32t), self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, none, mask, align]);
+        let f = self.s.m.extract(entry, r, 0);
+        self.s.m.cast(entry, Cast::Bitcast, f, i32t)
     }
 
     /// Constant-buffer row `row`, plus the host's zero dword where dynamic row
@@ -16262,7 +16506,12 @@ impl<'a> Lower<'a> {
         let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
-        let h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+        // (Named also where the joined table is read: the host readies the heap's
+        // buffer views for a stage that has it.)
+        let mut h = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+        if self.direct.shift_words {
+            h = self.s.root_srv_handle(super::shader::SLOT_SHIFTS);
+        }
         let iu = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
@@ -16275,7 +16524,12 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let word = self.as_int(f);
+        if !self.direct.shift_words {
+            return word;
+        }
+        let rest = self.s.m.i32(!super::shader::JOINED_SHIFT);
+        self.s.m.bin(c, Bin::And, word, rest)
     }
 
     /// The host's dword for the buffer view `src` names: its stride and kind
@@ -16412,6 +16666,23 @@ impl<'a> Lower<'a> {
         if !allow_in_heap && !self.direct.packed_shifts {
             return self.shift_at(index);
         }
+        if self.direct.shift_words && self.through_tables(src, true) {
+            // The word has it: bits 28..29 count steps of 4 bytes in both of its
+            // forms (`PACKED_SHIFT_MASK`, `BYTES_PLACE`).
+            let c = self.cur;
+            let at = self.s.m.i32(super::PACKED_SHIFT_BIT - 2);
+            let high = self.s.m.bin(c, Bin::LShr, index, at);
+            let mask = self.s.m.i32(super::PACKED_SHIFT_MASK >> (super::PACKED_SHIFT_BIT - 2));
+            let steps = self.s.m.bin(c, Bin::And, high, mask);
+            if !allow_in_heap {
+                return steps;
+            }
+            // In the heap view, the bytes of the word's 16-byte units besides.
+            let (in_heap, _, units) = self.in_heap(index);
+            let zero = self.s.m.i32(0);
+            let units = self.s.m.select(c, in_heap, units, zero);
+            return self.s.m.bin(c, Bin::Or, units, steps);
+        }
         let (in_heap, _, _) = self.in_heap(index);
         let c = self.cur;
         let plain = if self.direct.packed_shifts {
@@ -16462,7 +16733,14 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let word = self.as_int(f);
+        if !self.direct.shift_words {
+            return word;
+        }
+        let at = self.s.m.i32(super::shader::JOINED_SHIFT_AT);
+        let high = self.s.m.bin(c, Bin::LShr, word, at);
+        let mask = self.s.m.i32(super::shader::JOINED_SHIFT >> super::shader::JOINED_SHIFT_AT);
+        self.s.m.bin(c, Bin::And, high, mask)
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -16589,7 +16867,7 @@ impl<'a> Lower<'a> {
             .m
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
-        Ok(self.heap_slot(root, at, sampler))
+        Ok(self.heap_slot(root, at, sampler, None))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -16613,6 +16891,7 @@ impl<'a> Lower<'a> {
             };
             LIST_READS.with_borrow_mut(|c| c[why as usize] += 1);
         }
+        let mut probe = None;
         // A view table's entry at a fixed place: its list word from the root
         // constants (`XIAOHU_USER_TABLE_WORDS`); within the budget of words a
         // program over its stage's cap is lowered again with (`lower`).
@@ -16632,7 +16911,15 @@ impl<'a> Lower<'a> {
             let taken = || {
                 self.user_reads.values().filter(|u| u.root == RootType::Other(super::shader::USER_TABLE_WORD)).count() as u32
             };
-            if known || WORD_BUDGET.get().is_none_or(|budget| taken() < budget) {
+            let chosen = match &self.fixed.word_plan {
+                WordPlan::Probe => {
+                    probe = Some((slot, entry));
+                    false
+                }
+                WordPlan::Keep(keep) => keep.contains(&(slot, entry)),
+                WordPlan::First => true,
+            };
+            if chosen && (known || WORD_BUDGET.get().is_none_or(|budget| taken() < budget)) {
                 return Ok(self.host_word(RootType::Other(super::shader::USER_TABLE_WORD), slot, entry));
             }
         }
@@ -16661,7 +16948,7 @@ impl<'a> Lower<'a> {
             let so = self.operand(li, soffset)?;
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
-        Ok(self.heap_slot(root, addr, sampler))
+        Ok(self.heap_slot(root, addr, sampler, probe))
     }
 
     /// The heap index of the descriptor at byte `addr` of what a root
@@ -16671,7 +16958,7 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::SLOT_TABLES`]), and an index the program computes
     /// into the view heap stops at the end of the title's slots
     /// ([`super::shader::view_title_limit`], a null slot).
-    fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
+    fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool, probe: Option<TableEntry>) -> V {
         let c = self.cur;
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
         let index = self.s.m.bin(c, Bin::LShr, addr, shift);
@@ -16695,6 +16982,9 @@ impl<'a> Lower<'a> {
                     139,
                     &[h, byte, iu, mask, align],
                 );
+                if let Some(key) = probe {
+                    self.word_sites.insert(r, key);
+                }
                 let f = self.s.m.extract(c, r, 0);
                 self.as_int(f)
             }
@@ -24333,11 +24623,15 @@ mod int_image_load_tests {
     }
 
     fn lower_image_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+        lower_image_ranked(native, p, super::user_table_hot())
+    }
+
+    fn lower_image_ranked(native: &NativeProgram, p: &ir::Program, hot: bool) -> super::Lowered {
         let st = structure::structure(p).expect("structure");
         let res = resource::track(p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
         let stage_io = io::raise(p, native).expect("io::raise");
-        super::lower(&super::Parts {
+        super::lower_ranked(&super::Parts {
             native,
             p,
             st: &st,
@@ -24347,7 +24641,7 @@ mod int_image_load_tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
-        })
+        }, hot)
         .expect("lower")
     }
 
@@ -24782,6 +25076,10 @@ mod int_image_load_tests {
 
     /// [`table_read_cs`] with each of `loads` in turn, `s0` stored through each view.
     fn table_reads_cs(prelude: &[u32], loads: &[[u32; 2]], used: &[u32]) -> super::Lowered {
+        table_reads_ranked(prelude, loads, used, super::user_table_hot())
+    }
+
+    fn table_reads_ranked(prelude: &[u32], loads: &[[u32; 2]], used: &[u32], hot: bool) -> super::Lowered {
         let mut words = vec![s_mov_b32(5, 0x80)];
         words.extend_from_slice(prelude);
         words.push(vop1(0x001, 0, 0)); // v_mov_b32 v0, s0
@@ -24827,7 +25125,7 @@ mod int_image_load_tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        lower_image_program(&native, &p)
+        lower_image_ranked(&native, &p, hot)
     }
 
     /// A compute program with `constants` root constants (from user data 0; it reads the
@@ -25049,6 +25347,56 @@ mod int_image_load_tests {
     }
 
     #[test]
+    fn hot_list_words_respect_table_quotas_ties_and_other_host_words() {
+        let word = |slot, dword| super::UserData {
+            root: RootType::Other(crate::emit::USER_TABLE_WORD), slot, dword, index: 0,
+        };
+        let rtas = super::UserData { root: RootType::Other(crate::emit::sites::USER_RTAS), ..word(1, 99) };
+        let data = [rtas, word(1, 9), word(2, 5), word(1, 3), word(2, 6), word(1, 4), word(3, 0)];
+        let scores = [
+            ((1, 9), 1), ((1, 3), 1), ((1, 4), 4),
+            ((2, 5), 2), ((2, 6), 8), ((3, 0), 90),
+        ].into_iter().collect();
+        let super::WordPlan::Keep(keep) = super::rank_words(&data, 3, &scores) else { panic!() };
+        let mut keep: Vec<_> = keep.into_iter().collect();
+        keep.sort_unstable();
+        assert_eq!(keep, [(1, 4), (1, 9), (2, 6)]);
+    }
+
+    #[test]
+    fn hot_list_words_prefer_a_late_loop_load_and_keep_dynamic_access() {
+        // Store through 24 fixed entries, the last in a loop, and through
+        // one computed entry. Its table base must remain in the layout.
+        let mut body = vec![vop1(0x001, 0, 0)];
+        for entry in 0..23 {
+            body.extend(s_load_dwordx4_offset(8, 4, entry * 32));
+            body.extend(buffer_store_dword(0, 8, 0));
+        }
+        body.push(s_mov_b32(24, 0x80)); // s24 = 0
+        body.extend(s_load_dwordx4_offset(8, 4, 23 * 32));
+        body.extend(buffer_store_dword(0, 8, 0));
+        body.extend([
+            0x8018_8118, // s24 += 1
+            0xBF0A_0018, // s_cmp_lt_u32 s24, s0
+            0xBF85_FFF9, // s_cbranch_scc1 -7
+            0x8000_0000 | 0x1E << 23 | 13 << 16 | (128 + 5) << 8, // s13 = s0 << 5
+        ]);
+        let used: Vec<_> = (0..24).map(|i| i * 8).collect();
+        let run = |hot| super::with_user_data_layout(true, true, || {
+            table_reads_ranked(&body, &[s_load_dwordx4_soffset(8, 4, 13)], &used, hot)
+        });
+        let first = run(false);
+        let ranked = run(true);
+        assert!(!table_words(&first).contains(&(1, 23)));
+        assert!(table_words(&ranked).contains(&(1, 23)));
+        assert_eq!(table_words(&ranked).len(), table_words(&first).len());
+        assert_eq!(super::rounded_user_dwords(&ranked), 24);
+        assert!(reads_table_base(&ranked, 1));
+        assert!(ranked.root_srvs.contains(&crate::emit::SLOT_TABLES));
+        assert_eq!(ranked.dxil, run(true).dxil);
+    }
+
+    #[test]
     fn a_program_past_its_cap_keeps_the_list_words_that_fit() {
         // A compute program (cap 24) that reads `s0` and the first `entries` entries of its
         // table at fixed places.
@@ -25102,6 +25450,17 @@ mod int_image_load_tests {
             (false, HwStage::Cs, false),
         ] {
             assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");
+        }
+    }
+
+    #[test]
+    fn nvidia_list_words_require_the_zero_even_if_disabled() {
+        for nvidia in [false, true] {
+            for words in [false, true] {
+                assert_eq!(super::effective_nvidia_user_zero(nvidia, None, words), nvidia);
+                assert!(super::effective_nvidia_user_zero(nvidia, Some(true), words));
+                assert_eq!(super::effective_nvidia_user_zero(nvidia, Some(false), words), nvidia && words);
+            }
         }
     }
 
@@ -26457,6 +26816,16 @@ mod intel_form_tests {
         assert_eq!(parse_table_atomics_scope(Some("all")), TableAtomicsScope::All);
         assert_eq!(parse_table_atomics_scope(Some("exposure")), TableAtomicsScope::Exposure);
         assert_eq!(parse_table_atomics_scope(Some("HISTOGRAMS")), TableAtomicsScope::Exposure);
+        for invalid in ["bad", "214cae4f6e1ef745,broken", "0x0x214cae4f6e1ef745", "+14cae4f6e1ef745"] {
+            let scope = parse_table_atomics_scope(Some(invalid));
+            assert_eq!(scope, TableAtomicsScope::ByHost, "{invalid}");
+            assert!(scope.takes(true, false, 0x214c_ae4f_6e1e_f745));
+            assert!(!scope.takes(false, false, 0x214c_ae4f_6e1e_f745));
+        }
+        assert_eq!(
+            parse_table_atomics_scope(Some("0X214CAE4F6E1EF745")),
+            TableAtomicsScope::Named(vec![0x214c_ae4f_6e1e_f745])
+        );
         assert_eq!(
             parse_table_atomics_scope(Some("0xbf7d40e70aecfd3f, 214cae4f6e1ef745, 214cae4f6e1ef745")),
             TableAtomicsScope::Named(vec![0x214c_ae4f_6e1e_f745, 0xbf7d_40e7_0aec_fd3f])

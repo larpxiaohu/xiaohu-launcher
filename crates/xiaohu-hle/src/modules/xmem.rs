@@ -1005,6 +1005,16 @@ fn virtual_alloc_with(
         // An unaligned commit inside a view goes through the host directly.
         placeholder_commit = physical().wanted(at as usize).is_some();
     }
+    if on_touch && !xiaohu_gpu::ontouch::reserved(at as usize, size, protect) {
+        // Not followed there: committed whole, as the title asked.
+        // SAFETY: the reservation just made.
+        let done = unsafe { VirtualAlloc(at, size, MEM_COMMIT, protect) };
+        if done.is_null() {
+            // SAFETY: this fresh reservation has not been published anywhere.
+            unsafe { release_failed_heap(at, size) };
+            return std::ptr::null_mut();
+        }
+    }
     let regions_kind = if placeholder_commit { asked_kind & !MEM_COMMIT } else { asked_kind };
     reserved(at as usize, size, regions_kind, flags, asked_protect, !base.is_null());
     if tracking() && records(kind) {
@@ -1012,15 +1022,6 @@ fn virtual_alloc_with(
     }
     if on_demand {
         xiaohu_gpu::wcdemand::reserved(at as usize, size, protect);
-    }
-    if on_touch && !xiaohu_gpu::ontouch::reserved(at as usize, size, protect) {
-        // Not followed there: committed whole, as the title asked.
-        // SAFETY: the reservation just made.
-        let done = unsafe { VirtualAlloc(at, size, MEM_COMMIT, protect) };
-        if done.is_null() {
-            tracing::error!(size, error = %std::io::Error::last_os_error(), "XMemVirtualAlloc: a heap could not be committed");
-            return std::ptr::null_mut();
-        }
     }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
@@ -1039,6 +1040,16 @@ fn virtual_alloc_with(
         }
     }
     at
+}
+
+/// SAFETY: `at` must be the base of our unpublished reservation.
+unsafe fn release_failed_heap(at: *mut c_void, size: usize) {
+    // SAFETY: release the whole reservation and preserve this thread's commit error.
+    let code = unsafe { GetLastError() };
+    let released = unsafe { VirtualFree(at, 0, MEM_RELEASE) } != 0;
+    let error = std::io::Error::from_raw_os_error(code as i32);
+    tracing::error!(size, released, %error, "XMemVirtualAlloc: a heap could not be committed");
+    unsafe { SetLastError(code) };
 }
 
 /// `MEMORY_BASIC_INFORMATION` (the console's first 0x30 bytes are the
@@ -2591,14 +2602,19 @@ fn map_joined(physical: &mut Physical, mut base: usize, mut len: usize, mut slic
     }
     // `map` unwound any pages it mapped during a page-by-page fallback;
     // restore every live view we lifted before returning.
-    if let Some((at, size, s)) = lifted_left {
-        restore_lifted(physical, at, size, s);
+    let mut intact = true;
+    for (at, size, s) in [lifted_left, lifted_right].into_iter().flatten() {
+        // Retry transient failures, including gaps left by a partial rollback.
+        intact &= restore_lifted(physical, at, size, s.clone())
+            || restore_lifted(physical, at, size, s);
     }
-    let fresh_restored = lifted_fresh.is_some_and(|(at, size, s)| restore_lifted(physical, at, size, s));
-    if let Some((at, size, s)) = lifted_right {
-        restore_lifted(physical, at, size, s);
+    if !intact {
+        // A rollback unmap may itself have failed. Do not leave the new
+        // range published on a failed request or claim the join succeeded.
+        unmap(physical, fresh.0, fresh.1 - fresh.0);
+        return false;
     }
-    fresh_restored
+    lifted_fresh.is_some_and(|(at, size, s)| restore_lifted(physical, at, size, s))
 }
 
 /// Restores a live view lifted for coalescing after the combined mapping
@@ -4127,6 +4143,20 @@ mod tests {
         assert_eq!(places, first_fit_places);
         assert!(asked_before > 200 * PIECES, "{asked_before}");
         assert!(asked < 2 * PIECES + 1000, "{asked}");
+    }
+
+    #[test]
+    fn refused_heap_commit_releases_the_reservation_and_keeps_the_error() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+        // SAFETY: this test owns the reservation and simulates a failed commit.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!at.is_null());
+            SetLastError(1455);
+            release_failed_heap(at, PAGE);
+            assert_eq!(GetLastError(), 1455);
+            assert_eq!(query_region(at as usize).unwrap().State, MEM_FREE);
+        }
     }
 
     #[test]
@@ -6437,6 +6467,30 @@ mod tests {
             1
         );
         teardown_five(pages, address, base);
+
+        // A permanent refusal to restore either neighbour must fail the request.
+        // The other neighbour is restored even when it comes second.
+        for fail_left in [true, false] {
+            let (pages, address, base, fresh, right, section) = setup_five();
+            let (lost, live, index, mark) = if fail_left {
+                (base, right, 4, RIGHT_MARK)
+            } else {
+                (right, base, 0, LEFT_MARK)
+            };
+            let fault = test_faults::install(
+                Some(Box::new(move |at, len| (at == base && len == 5 * PAGE) || at == lost)),
+                None,
+                None,
+            );
+            assert!(XMemMapPhysicalPages(fresh as *mut c_void, 3, &pages[1]).is_null());
+            drop(fault);
+            mapped.clear();
+            assert!(mapped_pages(base, base + 5 * PAGE, &mut mapped));
+            assert_eq!(mapped, vec![(live, [section, index])]);
+            // SAFETY: only the surviving neighbour is mapped.
+            unsafe { assert_eq!((live as *const u64).read_volatile(), mark) };
+            teardown_five(pages, address, base);
+        }
 
         // 2. Pre-map itself falls back to page-by-page mapping -> leaves neighbours
         //    untouched and keeps all three fresh 1-page views published.

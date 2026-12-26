@@ -440,7 +440,7 @@ fn no_wild_input_holds_a_tick_longer_than_the_bound() {
                 hold.pacer_us = dice.about(8_000);
                 let (slept, asked) = (dice.about(1_000), dice.about(14_000));
                 hold.arrive(now, slept, Ok(asked));
-                let most = if hold.lead == 0 {
+                let most = if hold.period == 0 && hold.lead == 0 {
                     HELD_MOST_US
                 } else {
                     HELD_MOST_US.min(hold.period * 3 / 4)

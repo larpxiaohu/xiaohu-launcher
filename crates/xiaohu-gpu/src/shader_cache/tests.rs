@@ -75,11 +75,14 @@ fn base_settings<'a>(extra_switches: &'a BTreeMap<&'a str, Vec<u8>>) -> Settings
         sampler_sec_bias: None,
         user_data_dense: false,
         user_table_words: false,
+        shift_words: false,
+        user_table_hot: false,
         nvidia_promoted_zero: false,
         quad_mask_zero: false,
         deriv_lanes: false,
         road_sample_grad: false,
         mesh_fold: false,
+        mesh_flat: false,
         extra_switches,
     }
 }
@@ -109,6 +112,7 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "XIAOHU_TESS_MESH_FIX",
         "XIAOHU_USER_DATA_DENSE",
         "XIAOHU_USER_TABLE_WORDS",
+        "XIAOHU_SHIFT_WORDS",
         "XIAOHU_WIDE_JOINS_ANY_GROUP",
     ];
     let got = collect_extra_switches(&names, |name| match name {
@@ -128,6 +132,7 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
         "VICTORY_SUN_TILE_PACK" => Some(OsString::from("1")),
         "XIAOHU_USER_DATA_DENSE" => Some(OsString::from("1")),
         "XIAOHU_USER_TABLE_WORDS" => Some(OsString::from("1")),
+        "XIAOHU_SHIFT_WORDS" => Some(OsString::from("1")),
         "XIAOHU_WIDE_JOINS_ANY_GROUP" => Some(OsString::from("1")),
         "XIAOHU_NAN_SCRUB" => Some(OsString::from("")),
         _ => None,
@@ -139,6 +144,7 @@ fn collect_extra_switches_omits_unset_and_normalized_switches() {
     assert!(!got.contains_key("XIAOHU_TESS_MESH_FIX"));
     assert!(!got.contains_key("XIAOHU_USER_DATA_DENSE"));
     assert!(!got.contains_key("XIAOHU_USER_TABLE_WORDS"));
+    assert!(!got.contains_key("XIAOHU_SHIFT_WORDS"));
     assert!(!got.contains_key("XIAOHU_SHADER_OPT"));
     assert!(!got.contains_key("XIAOHU_MESH_EDGE_FLAGS"));
     assert!(!got.contains_key("XIAOHU_HOST_NATIVE16"));
@@ -769,12 +775,21 @@ fn user_data_layout_changes_both_keys_and_list_words_need_the_dense_layout() {
     let dense = digests(SettingsKeyInputs { user_data_dense: true, ..base });
     let both = SettingsKeyInputs { user_data_dense: true, user_table_words: true, ..base };
     let words = digests(both);
-    for (a, b) in [(off, dense), (off, words), (dense, words)] {
+    let hot = digests(SettingsKeyInputs { user_table_hot: true, ..both });
+    for (a, b) in [(off, dense), (off, words), (dense, words), (words, hot)] {
         assert_ne!(a.0, b.0);
         assert_ne!(a.1, b.1);
     }
+    // Shift words work with every layout.
+    for (with, layout) in [(off, base), (words, both)] {
+        let shift = digests(SettingsKeyInputs { shift_words: true, ..layout });
+        assert_ne!(shift.0, with.0);
+        assert_ne!(shift.1, with.1);
+    }
     // No list word is made without the dense layout: the same translations, the same key.
     assert_eq!(digests(SettingsKeyInputs { user_table_words: true, ..base }), off);
+    // Ranking without list words to rank: the same translation, the same keys.
+    assert_eq!(digests(SettingsKeyInputs { user_table_hot: true, ..base }), off);
 }
 
 #[test]
@@ -1378,6 +1393,7 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
     assert!(!base.deriv_lanes);
     assert!(!base.road_sample_grad);
     assert!(!base.mesh_fold);
+    assert!(!base.mesh_flat);
 
     let sources = [0x55u8; 32];
     let d_off = settings_digest_from(&base);
@@ -1393,6 +1409,7 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
         ("deriv_lanes", |s: &mut SettingsKeyInputs<'_>| s.deriv_lanes = true),
         ("road_sample_grad", |s: &mut SettingsKeyInputs<'_>| s.road_sample_grad = true),
         ("mesh_fold", |s: &mut SettingsKeyInputs<'_>| s.mesh_fold = true),
+        ("mesh_flat", |s: &mut SettingsKeyInputs<'_>| s.mesh_flat = true),
     ] {
         let mut s = base;
         mutate(&mut s);
@@ -1420,6 +1437,7 @@ fn v9_nvflicker_switches_key_only_when_active_and_are_normalized() {
         "VICTORY_ROAD_SAMPLE_GRAD",
         "XIAOHU_MESH_FOLD",
         "VICTORY_MESH_FOLD",
+        "XIAOHU_MESH_FLAT",
     ];
     for val in ["0", "1"] {
         let got = collect_extra_switches(&names, |_| Some(OsString::from(val)));

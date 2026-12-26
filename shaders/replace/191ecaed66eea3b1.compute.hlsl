@@ -100,12 +100,13 @@
 // Bindings: the translation's interface (README "Bindings").
 
 #include "view_heap_layout.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };   // ud[1].x table 0, .y table 1, .w Other(260)
+XIAOHU_USER_DATA(ud, 2)   // ud[1].x table 0, .y table 1, .w Other(260)
 
 // The lists of host view slots the tables are read through, and the bytes (0, 4, 8, 12) the raw view at
 // each slot begins before the console's view.
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 // The immediate samplers, from the console's words (s[0:3] of each sample), numbered in the order the

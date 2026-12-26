@@ -39,6 +39,9 @@ pub const FLAG_INCOMPLETE_INPUT: u32 = 1 << 4;
 pub const FLAG_INCOMPLETE_OUTPUT: u32 = 1 << 5;
 /// Dispatch exceeded `PART` in X and ran in split parts using `USER_GROUP_BASE`.
 pub const FLAG_SPLIT_PARTS: u32 = 1 << 6;
+/// The record stands for `groups[0]` dispatches of one group behind one another with no barrier
+/// between them (`crate::fuse_groups`): each block of root constants holds one row a dispatch.
+pub const FLAG_ROWS: u32 = 1 << 7;
 
 /// Errors returned when decoding or loading an `XRC1` capture bundle.
 #[derive(Debug)]

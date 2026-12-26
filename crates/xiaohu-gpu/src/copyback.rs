@@ -48,7 +48,7 @@ use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use crate::host::{Host, HostList};
+use crate::host::{Host, HostList, bus_beside};
 use crate::resource::HostTexture;
 
 pub mod buffers;
@@ -233,6 +233,12 @@ pub(crate) fn mapped(
 pub(crate) struct Behind {
     pub(crate) list: ID3D12CommandList,
     pub(crate) sources: Vec<(usize, bool, bool, Option<crate::poolheap::PoolSpan>)>,
+    /// Those of its copies that stop on the card: the rest of their way, once
+    /// the list has run (`crate::host::bus_beside`).
+    pub(crate) down: Option<bus_beside::Down>,
+    /// It writes a buffer that a copy down of an earlier submission may still be
+    /// writing: its queue goes behind those first.
+    pub(crate) after_down: bool,
 }
 
 /// The list behind submission `number` of `runs` that copies each texture
@@ -243,12 +249,14 @@ pub(crate) struct Behind {
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
-pub(crate) fn behind(
+/// between the host queues. With `by_card` the big copies into textures'
+/// buffers stop on the card, where there is room for them.
+pub(crate) fn behind_by(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
+    by_card: Option<&bus_beside::Made>,
 ) -> Option<Behind> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
@@ -286,11 +294,20 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
+    let big: Vec<Option<u64>> = kept.iter().map(|Back(k, ..)| k.by_card()).collect();
+    let places = by_card.map_or_else(Vec::new, |made| made.places(number, &big));
+    let place = |i: usize| places.get(i).copied().flatten();
+    let after_down = (0..kept.len()).any(|i| big[i].is_some() && place(i).is_none()) && bus_beside::still_open();
+    let down: Vec<_> = kept
+        .iter()
+        .enumerate()
+        .filter_map(|(i, Back(k, ..))| Some((k.buffer().clone(), place(i)?, big[i]?)))
+        .collect();
     compatible = compatible && to.iter().chain(&from).all(crate::barriers::compute_copy);
     let list = last.record_behind(compatible, |list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, by_card.map(bus_beside::Made::card), &places);
         crate::barriers::record_textures(list, &from);
         readbacks::record(list, &buffer_copies);
     });
@@ -301,7 +318,13 @@ pub(crate) fn behind(
     };
     readbacks::recorded(last, buffer_copies, frame);
     textures_recorded(last, kept, frame);
-    Some(Behind { list, sources: scope })
+    let down = (!down.is_empty()).then_some(bus_beside::Down(down));
+    Some(Behind { list, sources: scope, down, after_down })
+}
+
+#[cfg(test)]
+pub(crate) fn behind(host: &Host, runs: &[&HostList], number: u64, moved: &mut Vec<usize>) -> Option<Behind> {
+    behind_by(host, runs, number, moved, None)
 }
 
 fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {

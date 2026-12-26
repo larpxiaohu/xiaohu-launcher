@@ -878,6 +878,7 @@ fn tries_at_landing(
         &at.rest,
         false,
         &now,
+        held,
         // (Its first try is the one above.)
         || if std::mem::take(&mut known) { None } else { ask() },
         |ms| {
@@ -3338,6 +3339,7 @@ fn ask_again<T>(
     rest: &AtomicU64,
     title: bool,
     now: impl Fn() -> u64,
+    stop: impl Fn() -> bool,
     mut make: impl FnMut() -> Option<T>,
     mut wait: impl FnMut(u64),
 ) -> Option<T> {
@@ -3347,7 +3349,7 @@ fn ask_again<T>(
     }
     let mut stood = 0;
     for ms in ASK_AGAIN_MS {
-        if now() < rest.load(Relaxed) {
+        if now() < rest.load(Relaxed) || stop() {
             return None;
         }
         wait(ms);
@@ -3373,6 +3375,7 @@ fn make_upload_or_wait(want: Want, title: bool) -> Option<Made> {
         &REST[usize::from(title)],
         title,
         crate::host::now_ms,
+        || false,
         || make_upload(want),
         |ms| {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -3405,6 +3408,7 @@ fn refused_upload_memory_for_loaded_levels_is_asked_for_again_and_not_for_ever()
             &rest,
             title,
             || clock.get(),
+            || false,
             || {
                 tries.set(tries.get() + 1);
                 (tries.get() > refusals).then_some(7)
@@ -4052,16 +4056,36 @@ pub(crate) fn held_pictures_line(frames: f64) {
 /// card memory the CPU maps, in a ring of at most [`CARD_ARENAS_MOST`], where the graphics queue copies out of them
 /// without the bus. Only on a card whose budget is 10 GB or more, and only within the budget for what may be placed
 /// there; with every arena of the ring in use (a burst of streaming) an arena is made in the PC's memory as before.
-fn arena_on_card() -> bool {
+/// Live as `tex_arena` in `XIAOHU_AT` ([`ask_arena`]).
+pub(crate) fn arena_on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either("XIAOHU_TEX_ARENA_ON_CARD", "VICTORY_TEX_ARENA_ON_CARD")
-            || crate::roomy_card::on(crate::roomy_card::Item::TexArena);
-        if on {
-            tracing::info!("texture events: upload arenas in card-mapped memory (XIAOHU_TEX_ARENA_ON_CARD)");
-        }
-        on
-    })
+    match ARENA_ASKED.load(Relaxed) {
+        ARENA_UNSAID => *ON.get_or_init(|| {
+            let on = xiaohu_core::switch::on_either("XIAOHU_TEX_ARENA_ON_CARD", "VICTORY_TEX_ARENA_ON_CARD")
+                || crate::roomy_card::on(crate::roomy_card::Item::TexArena);
+            if on {
+                tracing::info!("texture events: upload arenas in card-mapped memory (XIAOHU_TEX_ARENA_ON_CARD)");
+            }
+            on
+        }),
+        asked => asked == 1,
+    }
+}
+
+const ARENA_UNSAID: u32 = u32::MAX;
+/// What [`ask_arena`] said last: 0, 1 or nothing yet.
+static ARENA_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(ARENA_UNSAID);
+
+/// The frame plan's `tex_arena`: from now on arenas on the card (`1`) or in the PC's memory (`0`). The arena in use is
+/// let go, so that the next cut is made where it was asked for; what was cut from it holds its memory until its
+/// submission has finished, as with one that is used up.
+pub(crate) fn ask_arena(value: &str) -> bool {
+    let Ok(on @ 0..=1) = value.parse::<u32>() else { return false };
+    if ARENA_ASKED.swap(on, Relaxed) != on {
+        let old = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|q| q.arena.take());
+        drop(old);
+    }
+    true
 }
 
 /// The size of an arena on the card: the largest cut ([`OWN_UPLOAD`]) twice.
@@ -4669,24 +4693,29 @@ pub(crate) fn placed(view: &View) {
     // Initialize any opt-in texture worker pool/shards before taking `REGISTRY`
     // so thread spawning never runs under the registry lock.
     let target = prepare_late_target();
-    let (kind, refill, others) = with_registry(|r| {
+    #[cfg(feature = "diagnostics")]
+    let mut others = Vec::new();
+    let (kind, refill) = with_registry(|r| {
         let found = match r.entries.get(&address) {
             Some(e) if e.key == key && e.first == first => (AGAIN, Some(e.hosted.clone())),
             Some(e) if e.key == key => (LEVELS, None),
             Some(_) => (OTHER, None),
             None => (NEW, None),
         };
-        // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
-            .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
-            .collect();
-        if !others.is_empty() {
-            add(OVERLAPS, 1);
+        #[cfg(feature = "diagnostics")]
+        {
+            // Other entries this event's range meets, with their events.
+            others = r
+                .meeting(address, address + shape.len.max(1))
+                .into_iter()
+                .filter(|&a| a != address)
+                .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
+                .collect();
+            if !others.is_empty() {
+                add(OVERLAPS, 1);
+            }
         }
-        (found.0, found.1, others)
+        found
     });
     add(EVENTS + kind, 1);
     let refilled = refill.is_some();
@@ -4767,8 +4796,6 @@ pub(crate) fn placed(view: &View) {
         let late = Late::new(hosted, shape, address);
         dispatch_late(late, frame, &target);
     });
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = others;
     #[cfg(feature = "diagnostics")]
     add(EVENT_US, began.elapsed().as_micros() as u64);
 }
@@ -8049,6 +8076,14 @@ impl Upload {
         self.from.as_ref().map(|(buffer, _, _, _)| buffer.clone())
     }
 
+    /// Its bytes from `from` on are at `to` of `card` now: the buffer they were
+    /// in, to hold until its submission finished. `None`: it copies from there still.
+    pub(crate) fn moved(&mut self, card: &ID3D12Resource, from: u64, to: u64) -> Option<ID3D12Resource> {
+        let (buffer, offset, _, _) = self.from.as_mut()?;
+        *offset = (*offset + to).checked_sub(from)?;
+        Some(std::mem::replace(buffer, card.clone()))
+    }
+
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
@@ -8471,11 +8506,43 @@ struct Doubt {
 }
 
 #[cfg(feature = "diagnostics")]
+type DoubtKey = (usize, (u64, u64), Option<(u64, u64)>);
+
+#[cfg(feature = "diagnostics")]
 #[derive(Default)]
 struct Doubts {
     open: Vec<Doubt>,
-    /// The open ones and those found standing: a doubt is followed once.
-    known: std::collections::HashSet<(usize, (u64, u64), Option<(u64, u64)>)>,
+    /// Open doubts and the most recent standing ones.
+    known: std::collections::HashSet<DoubtKey>,
+    standing: VecDeque<DoubtKey>,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Doubts {
+    fn stood(&mut self, key: DoubtKey) {
+        if self.standing.len() == OPEN_BOUND {
+            let oldest = self.standing.pop_front().unwrap();
+            self.known.remove(&oldest);
+        }
+        self.standing.push_back(key);
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn standing_doubts_have_a_bound_separate_from_open_ones() {
+    let mut d = Doubts::default();
+    let open = (OWN_WRITE, (1, 0), None);
+    d.known.insert(open);
+    for serial in 1..=OPEN_BOUND as u64 + 1 {
+        let key = (OWN_WRITE, (1, serial), None);
+        assert!(d.known.insert(key));
+        d.stood(key);
+        assert!(!d.known.insert(key));
+    }
+    assert_eq!(d.known.len(), OPEN_BOUND + 1);
+    assert!(!d.known.contains(&(OWN_WRITE, (1, 1), None)));
+    assert!(!d.known.insert(open));
 }
 
 #[cfg(feature = "diagnostics")]
@@ -8575,6 +8642,7 @@ fn settle(frame: u64) {
     with_registry(|r| {
         let mut kept = Vec::with_capacity(open.len());
         let mut done = Vec::new();
+        let mut standing = Vec::new();
         for doubt in open {
             let answer = match doubt.other {
                 // An overlap stands while both entries are there and their
@@ -8599,6 +8667,7 @@ fn settle(frame: u64) {
                     done.push((doubt.kind, doubt.entry, doubt.other));
                 }
                 None if took >= WAIT => {
+                    standing.push((doubt.kind, doubt.entry, doubt.other));
                     count[STANDING].fetch_add(1, Relaxed);
                     if SAID[doubt.kind].fetch_add(1, Relaxed) < SAID_BOUND {
                         let what = [
@@ -8627,6 +8696,9 @@ fn settle(frame: u64) {
         let d = d.get_or_insert_with(Doubts::default);
         for key in done {
             d.known.remove(&key);
+        }
+        for key in standing {
+            d.stood(key);
         }
         // (Found during the settling: after the ones kept.)
         kept.append(&mut d.open);
@@ -10869,6 +10941,19 @@ mod make_ahead_tests {
         held.set(true);
         assert_eq!(land(1, true), (None, 1, 0, false));
         held.set(false);
+        // A pause that starts during a wait cancels the remaining waits
+        // without charging the next reader for a full failed round.
+        let before = at.rest.load(Relaxed);
+        let made = tries_at_landing(&at, || held.get(), || clock.get(), || Tried::Short, |ms| {
+            assert_eq!(ms, 5);
+            held.set(true);
+        });
+        assert_eq!(made, None);
+        assert!(held.get());
+        assert!(!at.taken.load(Relaxed));
+        assert_eq!(at.rest.load(Relaxed), before);
+        held.set(false);
+        assert_eq!(land(1, true), (Some(true), 2, 5, true));
         // Without the second tries (`XIAOHU_BG_TEX_RETRY=0`) the first is the verdict.
         assert_eq!(land(1, false), (Some(false), 1, 0, true));
         assert_eq!(came(&pace), [0, 0, 0], "none of them is a second try by one that needs it");

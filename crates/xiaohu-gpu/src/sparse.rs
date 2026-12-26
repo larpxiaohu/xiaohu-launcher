@@ -458,7 +458,12 @@ pub(crate) fn whole(class: Class) {
     WHOLE[class as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Buffers of `class` made whole since the start.
+/// A buffer of `class` made whole was given back (counted).
+pub(crate) fn unwhole(class: Class) {
+    let _ = WHOLE[class as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+}
+
+/// Buffers of `class` currently whole.
 pub(crate) fn made_whole(class: Class) -> u64 {
     WHOLE[class as usize].load(Ordering::Relaxed)
 }

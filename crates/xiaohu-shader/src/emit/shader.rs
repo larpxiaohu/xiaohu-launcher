@@ -77,7 +77,23 @@ pub const VIEW_ATOMIC_INT: u32 = 1 << 29;
 ///
 /// A slot that shows a host ray-tracing structure has [`SHIFT_STRUCTURE`]
 /// there instead.
+///
+/// With shift words ([`super::shift_words`]) the host binds another table there
+/// for the stage: dword `i` is slot `i`'s [`SLOT_STRIDES`] dword and, in
+/// [`JOINED_SHIFT`], its shift (0 for a slot that shows a ray-tracing structure).
 pub const SLOT_SHIFTS: u8 = 253;
+
+/// The bits of a dword of the joined table ([`SLOT_SHIFTS`] with shift words) that
+/// hold the slot's shift: free in every [`SLOT_STRIDES`] dword (a stride has 14
+/// bits, the kinds are bits 29 and up).
+pub const JOINED_SHIFT: u32 = 0x0C00_0000;
+/// How far down [`JOINED_SHIFT`] is shifted to give the shift in bytes.
+pub const JOINED_SHIFT_AT: u32 = 24;
+
+/// The bits [`JOINED_SHIFT`] holds for a slot whose [`SLOT_SHIFTS`] dword is `shift`.
+pub const fn joined_shift(shift: u32) -> u32 {
+    if shift <= 12 && shift & 3 == 0 { shift << JOINED_SHIFT_AT } else { 0 }
+}
 
 /// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
 /// ray-tracing structure (`xiaohu_gpu::rt::show`), and of no other slot. A
@@ -255,7 +271,13 @@ pub const USER_PROMOTED_SHIFTS: u32 = 0x10b;
 /// (`XIAOHU_USER_TABLE_WORDS`, `lower.rs` `heap_index`). The host takes it from
 /// the list it builds for the bind, so the program reads it from its root
 /// constants instead of a buffer.
-pub const USER_TABLE_WORD: u32 = 0x110;
+pub const USER_TABLE_WORD: u32 = 0x10c;
+// (0x110 was the first structure view's code too: the host took every program that traces rays
+// for one with list words, and looked a word up at each of its dispatches)
+const _: () = assert!(
+    USER_TABLE_WORD < super::sites::USER_RTAS || USER_TABLE_WORD > super::sites::USER_RTAS_HEAP,
+    "the list words and the structure views share a code"
+);
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
@@ -1224,6 +1246,7 @@ impl Shader {
         let passes = threads / 32;
         if self.m.fold_mesh_wave32_with(passes, self.t.i32, mesh_fold_asked()) {
             self.threads = Some([32, 1, 1]);
+            FOLDED_TRANSLATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(test)]
             MESH_FOLDS.set(MESH_FOLDS.get() + 1);
             true
@@ -1259,9 +1282,19 @@ impl Shader {
     }
 
     fn finish_with_options(
+        self,
+        defer_override: Option<bool>,
+        early_depth_override: Option<bool>,
+    ) -> (Vec<u8>, usize, u64, Option<Vec<u32>>) {
+        self.finish_inspecting(defer_override, early_depth_override, &mut |_| {})
+    }
+
+    /// Inspect surviving calls after the normal cleanup, before serialization.
+    pub(super) fn finish_inspecting(
         mut self,
         defer_override: Option<bool>,
         early_depth_override: Option<bool>,
+        inspect: &mut dyn FnMut(&Module),
     ) -> (Vec<u8>, usize, u64, Option<Vec<u32>>) {
         let recover_early_depth = early_depth_override.unwrap_or_else(super::early_depth_recover);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1299,6 +1332,16 @@ impl Shader {
             } else {
                 self.m.optimise(passes);
             }
+            if self.mesh.is_some() && mesh_flat_asked() {
+                let (folds, reads) = self.m.fold_read_diamonds();
+                if folds > 0 {
+                    // The arms share a block now: one value for what both computed.
+                    use super::bitcode::opt::{DEAD, FOLD, LOADS, REUSE};
+                    self.m.optimise(passes & (DEAD | FOLD | LOADS | REUSE));
+                    FLAT_BRANCHES.fetch_add(folds, std::sync::atomic::Ordering::Relaxed);
+                    FLAT_READS.fetch_add(reads, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let used = self.m.usage();
             if dxil_opt != 0 && used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
@@ -1325,6 +1368,7 @@ impl Shader {
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        inspect(&self.m);
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         // After the clean-up passes: none counts or takes out barriers behind it.
@@ -2802,6 +2846,31 @@ pub fn mesh_fold_asked() -> bool {
     })
 }
 
+/// Whether `XIAOHU_MESH_FLAT` (default off) asks for
+/// [`super::bitcode::Module::fold_read_diamonds`] in mesh programs, on any host. Part of
+/// the shader cache key ([`crate::SWITCHES`]).
+pub fn mesh_flat_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_MESH_FLAT"))
+}
+
+static FLAT_BRANCHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FLAT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The branches `XIAOHU_MESH_FLAT` made selects in this process's translations, and the
+/// buffer reads in them.
+pub fn flat_mesh_branches() -> (usize, usize) {
+    let of = |n: &std::sync::atomic::AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
+    (of(&FLAT_BRANCHES), of(&FLAT_READS))
+}
+
+static FOLDED_TRANSLATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Successful folds in this process, before shader replacement. Cache hits skip translation.
+pub fn folded_mesh_translations() -> usize {
+    FOLDED_TRANSLATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_MESH_FOLD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -3459,6 +3528,37 @@ mod mesh_fold_tests {
         write_row(&mut s, rest, row);
         s.m.terminate(rest, Term::Ret);
         s
+    }
+
+    #[test]
+    fn shared_return_sets_do_not_prove_lanes_return_together() {
+        let _nvidia = Hosts::set(true, false, Some(true));
+        let mut s = mesh_program(128);
+        let entry = s.entry;
+        let (zero, one, total) = (s.m.i32(0), s.m.i32(1), s.m.i32(128));
+        set_counts(&mut s, entry, total, total);
+        let tid = thread_id(&mut s, entry);
+        let group = group_id(&mut s, entry);
+        let bit = s.m.bin(entry, Bin::And, tid, one);
+        let even = s.m.cmp(entry, pred::IULT, bit, one);
+        let first_group = s.m.cmp(entry, pred::IULT, group, one);
+        let (left, right) = (s.m.new_block(), s.m.new_block());
+        let (a, b) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(entry, Term::CondBr(even, left, right));
+        // Both arms reach {a, b}, but for any given group they take opposite exits.
+        write_row(&mut s, left, tid);
+        s.m.terminate(left, Term::CondBr(first_group, a, b));
+        s.flags |= flags::WAVE_OPS;
+        let i32t = s.t.i32;
+        let first = s.op(right, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[tid]);
+        let void = s.t.void;
+        s.op(right, "emitIndices", Attr::NoUnwind, void, 169, &[tid, first, zero, zero]);
+        s.m.terminate(right, Term::CondBr(first_group, b, a));
+        s.m.terminate(a, Term::Ret);
+        s.m.terminate(b, Term::Ret);
+
+        assert!(!s.try_fold_mesh_wave32());
+        assert_eq!(s.threads, Some([128, 1, 1]));
     }
 
     #[test]

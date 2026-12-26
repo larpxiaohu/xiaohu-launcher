@@ -23,11 +23,11 @@ use xiaohu_shader::RootType;
 use xiaohu_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_BIAS, USER_ZERO, sites,
+    USER_TABLE_WORD, USER_VIEW_BIAS, USER_ZERO, sites,
 };
 
 use super::format::{
-    self, BufferViewData, DispatchRecord, FLAG_INCOMPLETE_INPUT, FLAG_INCOMPLETE_OUTPUT,
+    self, BufferViewData, DispatchRecord, FLAG_INCOMPLETE_INPUT, FLAG_INCOMPLETE_OUTPUT, FLAG_ROWS,
     FLAG_USES_DYNAMIC_HEAP, FLAG_USES_MEMORY, FLAG_USES_RTAS, Manifest, ProgramEntry, SamplerData,
     SubresourceData, TableEntryKind, TextureViewData,
 };
@@ -47,6 +47,9 @@ pub struct ReplayOptions {
     pub warp: bool,
     pub filter: Option<String>,
     pub no_replace: bool,
+    /// Runs records of one-group dispatches ([`FLAG_ROWS`]) as one dispatch each, as
+    /// `XIAOHU_FUSE_GROUPS=1` does in the game.
+    pub fuse: bool,
 }
 
 impl Default for ReplayOptions {
@@ -57,6 +60,7 @@ impl Default for ReplayOptions {
             warp: false,
             filter: None,
             no_replace: false,
+            fuse: crate::fuse_groups::enabled(),
         }
     }
 }
@@ -509,6 +513,7 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
 
 struct CompiledProgram {
     container: Vec<u8>,
+    console_layout: bool,
     replaced: bool,
     shader: HostShader,
     root_sig: ID3D12RootSignature,
@@ -517,6 +522,30 @@ struct CompiledProgram {
     root_cbvs: Vec<(u8, u32)>,
     root_srvs: Vec<(u8, u32)>,
     root_uavs: Vec<(u8, u32)>,
+    /// The form that takes each group's root constants from a row (`crate::fuse_groups`).
+    fused: Option<ID3D12PipelineState>,
+}
+
+/// The other form of `prog` for records of one-group dispatches.
+fn fused_form(dev: &ReplayDevice, prog: &CompiledProgram) -> Result<ID3D12PipelineState> {
+    let shader = xiaohu_shader::emit::with_fused_groups(|| xiaohu_shader::emit::translate(&prog.container))
+        .map_err(|e| anyhow::anyhow!("fused groups: {e}"))?;
+    if !crate::fuse_groups::same_interface(&prog.shader, &shader) || shader.user_data_dwords() as usize > crate::fuse_groups::ROW {
+        bail!("fused groups: the other form binds something else");
+    }
+    // SAFETY: the root signature and the code live through the call.
+    unsafe {
+        dev.device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&prog.root_sig),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: shader.dxil.as_ptr().cast(),
+                    BytecodeLength: shader.dxil.len(),
+                },
+                ..Default::default()
+            })
+            .context("fused groups: CreateComputePipelineState")
+    }
 }
 
 fn compile_program(
@@ -528,7 +557,9 @@ fn compile_program(
     let container = format::read_program(folder, entry)
         .with_context(|| format!("failed to read program {}", entry.hash))?;
     let want_replace = !no_replace && (entry.replaced || std::env::var_os("XIAOHU_SHADER_REPLACE").is_some());
-    let console = want_replace && crate::shader_replace::has(&entry.hash, "compute");
+    let console = (want_replace && crate::shader_replace::has(&entry.hash, "compute"))
+        || u64::from_str_radix(&entry.hash, 16)
+            .is_ok_and(|hash| crate::pipeline::visibility_program_hashes().any(|h| h == hash));
     let mut host_shader = if console {
         xiaohu_shader::emit::with_console_layout(|| xiaohu_shader::emit::translate(&container))
     } else {
@@ -707,6 +738,7 @@ fn compile_program(
     };
 
     Ok(CompiledProgram {
+        console_layout: console,
         container,
         replaced,
         shader: host_shader,
@@ -716,6 +748,7 @@ fn compile_program(
         root_cbvs,
         root_srvs,
         root_uavs,
+        fused: None,
     })
 }
 
@@ -739,7 +772,12 @@ fn compile_specialized_pso(
             (slot, u32::from(dword), val)
         })
         .collect();
-    let spec_shader = xiaohu_shader::emit::translate_assuming(&prog.container, &assumptions).ok()?;
+    let translate = || xiaohu_shader::emit::translate_assuming(&prog.container, &assumptions);
+    let spec_shader = if prog.console_layout {
+        xiaohu_shader::emit::with_console_layout(translate)
+    } else {
+        translate()
+    }.ok()?;
     if !crate::pipeline::spec::compatible_interface(&prog.shader, &spec_shader)
         || spec_shader.dxil == prog.shader.dxil
     {
@@ -761,6 +799,26 @@ fn compile_specialized_pso(
 
 // ----------------------------------------------------------------------------
 // Per-dispatch replay & verification
+
+/// The same replay heap slots packed into SLOT_TABLES, with no read past
+/// the end of a short list into the next table.
+fn replay_table_word(tables: &BTreeMap<u8, BTreeMap<u32, u32>>, slot: u8, entry: u32, null: u32) -> u32 {
+    tables.get(&slot).and_then(|words| words.get(&entry)).copied().unwrap_or(null)
+}
+
+/// Shift words (`XIAOHU_SHIFT_WORDS`) in a replay: each list word takes its slot's shift, as
+/// `State::stand` packs them, and the table bound for the shifts is the joined one
+/// (`xiaohu_shader::emit::JOINED_SHIFT`), returned.
+fn replay_shift_words(tables: &mut BTreeMap<u8, BTreeMap<u32, u32>>, shifts: &[u32], strides: &[u32]) -> Vec<u32> {
+    for word in tables.values_mut().flat_map(|words| words.values_mut()) {
+        *word = crate::draw::pack_table_word(*word, shifts.get(*word as usize).copied().unwrap_or(0));
+    }
+    strides
+        .iter()
+        .zip(shifts)
+        .map(|(stride, &shift)| stride & !xiaohu_shader::emit::JOINED_SHIFT | xiaohu_shader::emit::joined_shift(shift))
+        .collect()
+}
 
 fn skip_reason(d: &DispatchRecord) -> Option<&'static str> {
     if d.flags & FLAG_USES_RTAS != 0 {
@@ -1459,6 +1517,11 @@ fn replay_dispatch(
         }
     }
 
+    // (As the layer binds a stage whose program has shift words: `State::view_shifts`.)
+    if prog.shader.packed_shifts && xiaohu_shader::emit::shift_words_asked() {
+        shifts = replay_shift_words(&mut view_tables, &shifts, &strides);
+    }
+
     // Pack view table lists into `SLOT_TABLES` buffer.
     let mut table_byte_offsets: HashMap<u8, u32> = HashMap::new();
     let mut table_list_words: Vec<u32> = Vec::new();
@@ -1557,6 +1620,7 @@ fn replay_dispatch(
                     0
                 }
             }
+            RootType::Other(USER_TABLE_WORD) => replay_table_word(&view_tables, u.slot, u.dword, null_slot),
             RootType::Other(USER_VIEW_BIAS) => root_srv_va
                 .get(&u.slot)
                 .map(|&(_, bias)| bias)
@@ -1570,6 +1634,50 @@ fn replay_dispatch(
             _ => 0,
         };
     }
+
+    // One-group dispatches: the user data of each, and for their other form the rows in upload
+    // memory, as in the game.
+    let one_group_each = d.flags & FLAG_ROWS != 0;
+    let mut rows = vec![user_data.clone()];
+    if one_group_each {
+        for r in 1..d.groups[0] as usize {
+            let mut row = user_data.clone();
+            for u in prog.shader.user_data.iter().filter(|u| u.root == RootType::Constants) {
+                if let (Some(word), Some(dw)) = (row.get_mut(u.index as usize), rc_map.get(&u.slot)) {
+                    *word = dw.get(r * (dw.len() / d.groups[0] as usize) + u.dword as usize).copied().unwrap_or(0);
+                }
+            }
+            rows.push(row);
+        }
+    }
+    let fused = if one_group_each && let Some(pso) = &prog.fused {
+        let size = crate::fuse_groups::ROW;
+        let mut words = vec![0u32; rows.len() * size];
+        for (to, row) in words.chunks_mut(size).zip(&rows) {
+            to[..row.len()].copy_from_slice(row);
+        }
+        let bytes = words_to_bytes(&words);
+        let buffer = dev.make_upload_with_bytes(&bytes, bytes.len() as u64)?;
+        let slot = alloc_view_slot()?;
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 0,
+                    NumElements: words.len() as u32,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer and a slot of the heap made above.
+        unsafe { dev.device.CreateShaderResourceView(&buffer, Some(&view), view_cpu(slot)) };
+        Some((pso.clone(), slot, buffer))
+    } else {
+        None
+    };
 
     let zero_va = unsafe { zero_buf.GetGPUVirtualAddress() };
     let shifts_va = unsafe { shifts_buf.GetGPUVirtualAddress() };
@@ -1617,7 +1725,18 @@ fn replay_dispatch(
             }
         }
         let [gx, gy, gz] = d.groups;
-        if gx > crate::indirect::PART
+        if one_group_each && let Some((param, dwords)) = prog.user_data_param {
+            if let Some((pso, slot, _)) = &fused {
+                list.SetPipelineState(pso);
+                list.SetComputeRoot32BitConstants(param, 2, [*slot, 0].as_ptr().cast(), 0);
+                list.Dispatch(gx, 1, 1);
+            } else {
+                for row in &rows {
+                    list.SetComputeRoot32BitConstants(param, dwords, row.as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                }
+            }
+        } else if gx > crate::indirect::PART
             && let (Some((ud_param, _)), Some(gb_word)) = (prog.user_data_param, group_base_word)
         {
             let mut base = 0u32;
@@ -2094,7 +2213,13 @@ pub fn run_replay(opts: &ReplayOptions) -> Result<ReplayReport> {
         let entry = &manifest.programs[p_idx];
         total_dispatches += dispatches.len();
 
-        let compiled = match compile_program(&dev, &opts.folder, entry, opts.no_replace) {
+        let rows = opts.fuse && dispatches.iter().any(|d| d.flags & FLAG_ROWS != 0);
+        let compiled = match compile_program(&dev, &opts.folder, entry, opts.no_replace).and_then(|mut c| {
+            if rows {
+                c.fused = Some(fused_form(&dev, &c)?);
+            }
+            Ok(c)
+        }) {
             Ok(c) => c,
             Err(e) => {
                 any_compile_error = true;
@@ -2201,6 +2326,29 @@ pub fn run_cli(opts: ReplayOptions) -> Result<()> {
 mod tests {
     use super::super::format::{RootConstants, TableEntry};
     use super::*;
+
+    #[test]
+    fn replay_list_words_use_the_remapped_slot_or_the_null_view() {
+        let tables = BTreeMap::from([
+            (1, BTreeMap::from([(0, 17), (2, 23)])),
+            (2, BTreeMap::from([(0, 37)])),
+        ]);
+        assert_eq!(replay_table_word(&tables, 1, 2, 4095), 23);
+        assert_eq!(replay_table_word(&tables, 2, 0, 4095), 37);
+        for (slot, entry) in [(1, 1), (1, 3), (3, 0)] {
+            assert_eq!(replay_table_word(&tables, slot, entry, 4095), 4095);
+        }
+    }
+
+    #[test]
+    fn replay_shift_words_pack_the_lists_and_join_the_tables() {
+        let mut tables = BTreeMap::from([(1, BTreeMap::from([(0, 0), (2, 1), (3, 3)])), (2, BTreeMap::from([(0, 2)]))]);
+        let joined = super::replay_shift_words(&mut tables, &[0, 12, 4, 0x80], &[8, 0x8000_0010, 0, 4]);
+        assert_eq!(joined, [8, 0x8000_0010 | 12 << 24, 4 << 24, 4]);
+        assert_eq!(tables[&1], BTreeMap::from([(0, 0), (2, 3 << 28 | 1), (3, 3)]));
+        assert_eq!(tables[&2], BTreeMap::from([(0, 1 << 28 | 2)]));
+        assert_eq!(replay_table_word(&tables, 1, 2, 4095), 3 << 28 | 1, "a list word in the user data too");
+    }
 
     /// Packs a minimal valid console DXBC container carrying one wave32 compute
     /// program inside `DXIL` -> `XDAT` -> `XBCH` (zlib) -> `FSSM`.
@@ -2448,6 +2596,7 @@ mod tests {
             warp: true,
             filter: None,
             no_replace: true,
+            fuse: false,
         };
         let report = run_replay(&opts).expect("WARP replay succeeds");
         assert_eq!(report.dispatches_executed, 1);
@@ -2480,5 +2629,108 @@ mod tests {
         assert_eq!(diff.actual, orig_byte);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Five dispatches of one group and the one dispatch that stands for them
+    /// (`crate::fuse_groups`) give the same bytes, and those that were asked for.
+    #[test]
+    fn warp_replay_of_one_group_dispatches_is_the_same_as_one_dispatch() {
+        let _serial = crate::warp_test_lock();
+        if let Err(e) = ReplayDevice::open(true) {
+            eprintln!("WARP SM 6.6 device unavailable ({e}); skipping WARP replay test");
+            return;
+        }
+        // As the program of the test above, but it stores at byte offset s1 of the output:
+        // each dispatch has its own addend (s0) and its own place (s1).
+        let code: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | 2,
+            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+            (0x3D << 26) | (0x02 << 18) | (12 << 6) | 2,
+            (125 << 25) | 32, // s_load_dwordx4 s[12:15], s[4:5], 32
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            (0x38 << 26) | (0x0C << 18) | (1 << 12),
+            (0x80 << 24) | ((8 >> 2) << 16) | (2 << 8) | 1, // buffer_load_dword v2, v1, s[8:11], 0 offen
+            0x4A04_0400, // v_add_nc_u32 v2, s0, v2
+            (0x38 << 26) | (0x1C << 18) | (1 << 12),
+            (0x01 << 24) | ((12 >> 2) << 16) | (2 << 8) | 1, // buffer_store_dword v2, v1, s[12:15], s1 offen
+            0xBF81_0000, // s_endpgm
+        ];
+        let cdxil = build_synthetic_compute_cdxil(&code, [8, 1, 1]);
+        let full_hash = *blake3::hash(&cdxil).as_bytes();
+        let short_hash = format::hex32(&full_hash)[..16].to_owned();
+        const N: u32 = 5;
+        // (the places in another order than the dispatches)
+        let constants: Vec<u32> = (0..N).flat_map(|r| [0x100 * (r + 1), 32 * ((r * 2) % N), 0, 0]).collect();
+        let input: Vec<u32> = (1..=8).map(|x| x * 10).collect();
+        let mut output = vec![0u32; 8 * N as usize];
+        for row in constants.chunks(4) {
+            for (k, x) in input.iter().enumerate() {
+                output[row[1] as usize / 4 + k] = x + row[0];
+            }
+        }
+        let bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let blobs = [bytes(&input), vec![0u8; output.len() * 4], bytes(&output)];
+        let [input_hash, zero_hash, output_hash] = [0, 1, 2].map(|k: usize| *blake3::hash(&blobs[k]).as_bytes());
+        let view = |key: u64, words: usize, pre: [u8; 32], post: Option<[u8; 32]>| BufferViewData {
+            resource_key: key,
+            format: 0,
+            raw: true,
+            stride_word: 4,
+            shift: 0,
+            first_element: 0,
+            num_elements: words as u32,
+            byte_len: words as u64 * 4,
+            pre_blob: Some(pre),
+            post_blob: post,
+        };
+        let manifest = Manifest {
+            frame: 1,
+            flags: 0,
+            programs: vec![ProgramEntry {
+                hash: short_hash.clone(),
+                full_hash,
+                container_len: cdxil.len() as u64,
+                replaced: false,
+            }],
+            dispatches: vec![DispatchRecord {
+                dispatch_id: 0,
+                program_idx: 0,
+                groups: [N, 1, 1],
+                submission: 1,
+                list_id: 1,
+                flags: FLAG_ROWS,
+                root_constants: vec![RootConstants { slot: 0, dwords: constants }],
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                table_entries: vec![
+                    TableEntry {
+                        table_slot: 1,
+                        entry_index: 0,
+                        kind: TableEntryKind::BufferSrv(view(1, input.len(), input_hash, None)),
+                    },
+                    TableEntry {
+                        table_slot: 1,
+                        entry_index: 1,
+                        kind: TableEntryKind::BufferUav(view(2, output.len(), zero_hash, Some(output_hash))),
+                    },
+                ],
+            }],
+        };
+        let folder = std::env::temp_dir().join(format!("xiaohu-replay-rows-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let programs = BTreeMap::from([(short_hash, cdxil)]);
+        let [input_blob, zero_blob, output_blob] = blobs;
+        let blobs = BTreeMap::from([(input_hash, input_blob), (zero_hash, zero_blob), (output_hash, output_blob)]);
+        format::write_bundle(&folder, &manifest, &programs, &blobs).expect("write synthetic bundle");
+        for fuse in [false, true] {
+            let opts = ReplayOptions { folder: folder.clone(), runs: 2, warp: true, filter: None, no_replace: true, fuse };
+            let report = run_replay(&opts).expect("WARP replay succeeds");
+            assert_eq!(report.dispatches_executed, 1);
+            assert!(!report.any_compile_error, "fuse {fuse}: {:?}", report.programs);
+            assert!(!report.any_diff, "fuse {fuse}: {:?}", report.programs);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

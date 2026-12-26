@@ -287,7 +287,9 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Opt("frame_warp"),
     Page0Item::Opt("frame_rate"),
     Page0Item::Extra("adaptive_frame"),
+    Page0Item::Extra("neural_forecast"),
     Page0Item::Extra("skip_hidden"),
+    Page0Item::Extra("tune_pc"),
     Page0Item::Extra("steady_fps"),
     Page0Item::Extra("fast_detail"),
     Page0Item::Extra("road_ahead"),
@@ -499,7 +501,7 @@ fn page_button_hints(style: MenuPromptStyle) -> (&'static str, &'static str, Opt
 #[derive(Default)]
 pub(super) struct Menu {
     wheel_remaining: i32,
-    open: bool,
+    pub(super) open: bool,
     /// Earliest instant a debounced `When::Reset` block change may be handed
     /// over while the settings menu remains open (`None` when idle or flushed on close).
     pub(super) reset_hold_until: Option<Instant>,
@@ -577,6 +579,25 @@ pub(super) fn opt_offered(key: &str) -> bool {
 /// ray tracing is the run's; frame generation the menu's, and `generated` what
 /// runs: 3x chosen runs at 2x with FSR and on 8 GB cards. `maker`: Streamline
 /// makes frames in its own way, whatever the rows of the layer's say.
+/// Formats a live tuner status into a short translated sentence for the F1 info card.
+fn format_tuner_status(status: xiaohu_gpu::tuner::Status) -> String {
+    match status {
+        xiaohu_gpu::tuner::Status::Trying { done, total, kept } => {
+            let current = done.saturating_add(1).min(total.max(1));
+            xiaohu_core::i18n::format("status.tune_trying", &[&current, &total.max(1), &kept])
+        }
+        xiaohu_gpu::tuner::Status::Paused { kept } => {
+            xiaohu_core::i18n::format("status.tune_paused", &[&kept])
+        }
+        xiaohu_gpu::tuner::Status::Done { kept: 0 } => {
+            xiaohu_core::i18n::text("status.tune_done_none").to_owned()
+        }
+        xiaohu_gpu::tuner::Status::Done { kept } => {
+            xiaohu_core::i18n::format("status.tune_done", &[&kept])
+        }
+    }
+}
+
 fn idle_note(
     key: &str,
     ray_tracing: bool,
@@ -1880,8 +1901,12 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "VICTORY_LOAD_TIP",
     "XIAOHU_BRAIN",
     "VICTORY_BRAIN",
+    "XIAOHU_BRAIN_NEURAL",
+    "VICTORY_BRAIN_NEURAL",
     "XIAOHU_SKIP_HIDDEN",
     "VICTORY_SKIP_HIDDEN",
+    "XIAOHU_TUNE",
+    "VICTORY_TUNE",
 ];
 
 /// The variables cleared before the F1 "Save & Restart" shell starts:
@@ -3063,8 +3088,9 @@ fn extra_icon(key: &str) -> MenuIcon {
         "dlss_preset" => MenuIcon::Cube,
         "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
-        "even_frames" | "fg_by_load" | "adaptive_frame" => MenuIcon::Wave,
+        "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" => MenuIcon::Wave,
         "skip_hidden" => MenuIcon::Eye,
+        "tune_pc" => MenuIcon::StarGear,
         "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
         "skip_intro" | "load_tip" => MenuIcon::Bolt,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
@@ -4171,9 +4197,14 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                             (ex.def.key == "fg_by_load" && !xiaohu_gpu::dlssfg::auto_possible())
                                 .then_some("status.fg_by_load_idle")
                         });
-                    match idle {
-                        Some(note) => (format!("{about} {}", xiaohu_core::i18n::text(note)), false),
-                        None => (about.to_owned(), false),
+                    let live_status = (ex.def.key == "tune_pc")
+                        .then(xiaohu_gpu::tuner::status)
+                        .flatten()
+                        .map(format_tuner_status);
+                    match (idle, live_status) {
+                        (Some(note), _) => (format!("{about} {}", xiaohu_core::i18n::text(note)), false),
+                        (None, Some(status)) => (format!("{about} {status}"), false),
+                        (None, None) => (about.to_owned(), false),
                     }
                 }
             }
@@ -4267,7 +4298,23 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the menu was shown, for the tests.
+    pub(super) static SHOW_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Shows an open menu again after something else than its own input changed
+/// what is in it: it is painted only when told to.
+pub(super) fn refresh(s: &State) {
+    if s.menu.open {
+        show(s);
+    }
+}
+
 fn show(s: &State) {
+    #[cfg(test)]
+    SHOW_COUNT.set(SHOW_COUNT.get() + 1);
     overlay::show_menu(build_menu_view(s));
 }
 
@@ -6657,6 +6704,22 @@ mod swallow_tests {
         // The generator's row waits for a start where that helps, and does nothing where it does not.
         assert_eq!(super::idle_note("frame_generator", true, Some(1.0), 0, FrameMaker::Streamline), None);
         assert_eq!(super::idle_note("frame_generator", true, Some(1.0), 0, FrameMaker::StreamlineAlways), Some(note));
+    }
+
+    #[test]
+    fn tuner_status_formats_every_variant_with_translated_keys() {
+        use xiaohu_gpu::tuner::Status;
+        for key in ["status.tune_trying", "status.tune_paused", "status.tune_done", "status.tune_done_none"] {
+            assert!(xiaohu_core::i18n::lookup(key).is_some(), "missing {key}");
+        }
+        let trying = super::format_tuner_status(Status::Trying { done: 1, total: 5, kept: 1 });
+        assert!(trying.contains('2') && trying.contains('5') && trying.contains('1'), "{trying}");
+        let paused = super::format_tuner_status(Status::Paused { kept: 2 });
+        assert!(paused.contains('2'), "{paused}");
+        let done_some = super::format_tuner_status(Status::Done { kept: 3 });
+        assert!(done_some.contains('3'), "{done_some}");
+        let done_none = super::format_tuner_status(Status::Done { kept: 0 });
+        assert!(!done_none.is_empty() && done_none != done_some, "{done_none}");
     }
 
     /// The selection on a row of the first page, or of its own page.

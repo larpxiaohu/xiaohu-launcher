@@ -77,6 +77,60 @@ fn candidate_replacement_sources_do_not_use_noinline() {
     }
 }
 
+/// The fog march under trial keeps the constant rows it reads in group memory. A constant outside the
+/// copied rows would read another block's row (or past the array) without a word from the compiler.
+#[test]
+fn the_fog_candidate_copies_every_constant_row_it_reads() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace-candidates");
+    if !dir.join("fog_march.hlsli").is_file() {
+        // A tree without candidates (a release may ship none).
+        return;
+    }
+    let march = std::fs::read_to_string(dir.join("fog_march.hlsli")).unwrap();
+    for (hash, define) in [("8bbcbda6008eaa37", "#define LOCAL_FOG 0"), ("915ed81ea580a276", "#define LOCAL_FOG 1")] {
+        let source = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        assert!(source.lines().any(|l| l == "// xiaohu-dxc: -Gis"), "{hash}: strict floats");
+        assert!(source.contains(define), "{hash}");
+        assert!(source.contains("view_heap_layout.hlsli"), "{hash}: a build for either heap size");
+    }
+    // The body after the block accessors; the macros' own definitions come before it.
+    let body = &march[march.find("float MulZero(float a, float b)").unwrap()..];
+    let rows = |call: &str, scale: u32| -> Vec<u32> {
+        body.match_indices(call)
+            .filter(|(at, _)| !body[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+            .filter_map(|(at, _)| {
+                let digits: String =
+                    body[at + call.len()..].chars().take_while(char::is_ascii_hexdigit).collect();
+                u32::from_str_radix(&digits, 16).ok().map(|v| v / scale)
+            })
+            .collect()
+    };
+    let define = |name: &str| -> u32 {
+        let line = march.lines().find_map(|l| l.strip_prefix(&format!("#define {name} "))).unwrap();
+        let digits = line.trim().trim_end_matches('u');
+        digits.strip_prefix("0x").map_or_else(|| digits.parse().unwrap(), |h| u32::from_str_radix(h, 16).unwrap())
+    };
+    let mut fog = rows("FOG(0x", 16);
+    fog.extend(rows("FogRow(0x", 1));
+    for layer in rows("LayerDensity(0x", 1).into_iter().chain(rows("LayerDensityFar(0x", 1)) {
+        // Five rows, and one value at 0x60.
+        fog.extend([layer / 16, layer / 16 + 4, (layer + 0x60) / 16]);
+    }
+    let shadow: Vec<u32> = rows("SHD(0x", 16).into_iter().chain([9, 16]).collect();
+    for (name, read, first, count) in [
+        ("fog", fog, define("FOG_FIRST"), define("FOG_ROWS")),
+        ("shadow", shadow, 0, define("SHD_ROWS")),
+        ("air", rows("AIR(0x", 16), define("AIR_FIRST"), define("AIR_ROWS")),
+        ("view", rows("VIEW(0x", 16), define("VIEW_FIRST"), define("VIEW_ROWS")),
+    ] {
+        assert!(read.len() > 1, "{name}");
+        assert_eq!(read.iter().min(), Some(&first), "{name}: the first row");
+        assert_eq!(read.iter().max(), Some(&(first + count - 1)), "{name}: the last row");
+    }
+    // The two smaller blocks are read by one row a lane, without a loop.
+    assert!(define("AIR_ROWS") <= 32 && define("VIEW_ROWS") <= 32);
+}
+
 const SHADOWS: [(&str, &str, &str); 3] = [
     (
         "1250dc0656b3c091",
@@ -1117,6 +1171,53 @@ fn write_if_changed_skips_matching_bytes_and_updates_stale() {
     assert!(shader_sources::write_if_changed(&dst, b"bbb").unwrap());
     assert_eq!(std::fs::read(&dst).unwrap(), b"bbb");
     assert!(!root.join(".sync-tmp").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn find_untracked_outputs_reports_stray_shaders_and_ignores_state_dirs() {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("xiaohu-untracked-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(root.join("heap-2097152")).unwrap();
+    std::fs::create_dir_all(root.join(".build-state")).unwrap();
+    std::fs::create_dir_all(root.join(".sync-tmp")).unwrap();
+
+    std::fs::write(root.join("002e93a6cc2aa355.compute.dxil"), b"ok").unwrap();
+    std::fs::write(root.join("heap-2097152").join("002e93a6cc2aa355.compute.dxil"), b"ok-wide").unwrap();
+    std::fs::write(root.join("0908c3a85098c08c.compute.dxil"), b"stale").unwrap();
+    std::fs::write(root.join("heap-2097152").join("0908c3a85098c08c.compute.dxil"), b"stale-wide").unwrap();
+    std::fs::write(root.join(".build-state").join("generated-manifest"), b"# manifest\n").unwrap();
+    std::fs::write(root.join(".sync-tmp").join("temp.dxil"), b"tmp").unwrap();
+    std::fs::write(root.join("README.txt"), b"note").unwrap();
+
+    let expected = BTreeSet::from([
+        PathBuf::from("002e93a6cc2aa355.compute.dxil"),
+        PathBuf::from("heap-2097152").join("002e93a6cc2aa355.compute.dxil"),
+    ]);
+    let untracked = shader_sources::find_untracked_outputs(&root, &expected).unwrap();
+    assert_eq!(
+        untracked,
+        vec![
+            PathBuf::from("0908c3a85098c08c.compute.dxil"),
+            PathBuf::from("heap-2097152").join("0908c3a85098c08c.compute.dxil"),
+        ]
+    );
+
+    let formatted = shader_sources::format_manifest_rs(&[(
+        "002e93a6cc2aa355.compute.dxil".to_owned(),
+        [0xab; 32],
+    )]);
+    assert!(formatted.contains("SHADER_REPLACE_MANIFEST"));
+    assert!(formatted.contains("\"002e93a6cc2aa355.compute.dxil\""));
+    assert!(formatted.contains("0xab, 0xab"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

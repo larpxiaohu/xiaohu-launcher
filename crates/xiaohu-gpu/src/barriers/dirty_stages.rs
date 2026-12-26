@@ -183,13 +183,19 @@ impl DirtyStages {
         Some(candidate)
     }
 
-    /// Prunes `SyncBefore` (and `AccessBefore` when `SyncBefore` becomes
-    /// `SYNC_NONE`) of a `D3D12_TEXTURE_BARRIER`. Never drops a texture
-    /// barrier and never touches `LAYOUT_UNDEFINED` or `SYNC_SPLIT`.
+    /// Prunes `SyncBefore` (and `AccessBefore`) of a `D3D12_TEXTURE_BARRIER`.
+    /// Never drops a texture barrier and never touches `LAYOUT_UNDEFINED` or
+    /// `SYNC_SPLIT`.
+    ///
+    /// Where no stage is left the barrier stays as it is: `SYNC_NONE` before
+    /// says that nothing in the same `ExecuteCommandLists` touched the texture,
+    /// and its layout may then change ahead of the global barrier that cleared
+    /// the stages. The submission is cut by what the title stated, noted before
+    /// this. (There is nothing left to wait for, so the wait costs little.)
     pub(crate) fn prune_texture(self, t: Texture) -> Texture {
         let [sb, sa] = t.sync;
         let [ab, aa] = t.access;
-        if t.layout[0] == LAYOUT_UNDEFINED
+        if t.layout.contains(&LAYOUT_UNDEFINED)
             || (sb | sa) & SYNC_SPLIT != 0
             || sb == SYNC_NONE
         {
@@ -201,11 +207,7 @@ impl DirtyStages {
 
         let pruned_sb = self.prune_sync_before(sb, ab, false);
         if pruned_sb == SYNC_NONE {
-            return Texture {
-                sync: [SYNC_NONE, sa],
-                access: [ACCESS_NO_ACCESS, aa],
-                ..t
-            };
+            return t;
         }
 
         let pruned_ab = if ab == ACCESS_COMMON || ab == ACCESS_NO_ACCESS {
@@ -213,11 +215,7 @@ impl DirtyStages {
         } else {
             let masked = ab & sync_supported_accesses(pruned_sb);
             if masked == 0 {
-                return Texture {
-                    sync: [SYNC_NONE, sa],
-                    access: [ACCESS_NO_ACCESS, aa],
-                    ..t
-                };
+                return t;
             }
             masked
         };
@@ -972,6 +970,29 @@ mod tests {
         assert_eq!(p2.sync, [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING]);
     }
 
+    /// `SYNC_NONE` before would say that nothing in the submission touched it.
+    #[test]
+    fn a_texture_barrier_behind_clean_stages_still_waits() {
+        let written = tex(
+            [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+        );
+        let mut s = DirtyStages::NONE;
+        s.mark(DirtyStages::COMPUTE);
+        assert_eq!(s.prune_texture(written), written);
+        s.update_after_global(FULL);
+        assert!(!s.contains(DirtyStages::COMPUTE));
+        assert_eq!(s.prune_texture(written), written);
+        for bits in 0..=DirtyStages::ALL_BITS {
+            let s = DirtyStages { bits, clean_dst_sync: 0, clean_dst_access: 0 };
+            for sync in [SYNC_ALL, SYNC_ALL_SHADING, SYNC_COPY, SYNC_RENDER_TARGET] {
+                let t = Texture { sync: [sync, SYNC_PIXEL_SHADING], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], ..written };
+                assert_ne!(s.prune_texture(t).sync[0], SYNC_NONE, "{bits:#x} {sync:#x}");
+            }
+        }
+    }
+
     #[test]
     fn undefined_layout_and_split_barriers_are_never_pruned() {
         let s = DirtyStages::NONE;
@@ -981,6 +1002,14 @@ mod tests {
             [LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ],
         );
         assert_eq!(s.prune_texture(pooled_undef), pooled_undef);
+        let given_up = tex(
+            [SYNC_ALL_SHADING, SYNC_ALL],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED],
+        );
+        let mut compute = DirtyStages::NONE;
+        compute.mark(DirtyStages::COMPUTE);
+        assert_eq!(compute.prune_texture(given_up), given_up);
 
         let split_g = Global {
             sync: [SYNC_COMPUTE_SHADING | SYNC_SPLIT, SYNC_PIXEL_SHADING],

@@ -21,13 +21,11 @@
 
 #include "view_heap_layout.hlsli"
 #include "host_forms.hlsli"
+#include "list_words.hlsli"
 
-cbuffer UserData : register(b0, space0)
-{
-    uint4 ud[5];
-};
+XIAOHU_USER_DATA(ud, 5)
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 SamplerComparisonState s0 : register(s0, space0);

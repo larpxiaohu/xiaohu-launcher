@@ -734,6 +734,7 @@ impl CopyPool {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct CopySubresources(Vec<(u32, u32)>);
 
 impl CopySubresources {
@@ -3371,6 +3372,9 @@ fn effective_kept_bytes_cap_info() -> (u64, bool) {
         let card12 = crate::cardmem::card12_profile();
         let (cap, override_env) = resolve_kept_bytes_cap_for_profile(raw.as_deref(), total_phys, card12);
         let unlimited = cap == u64::MAX;
+        // `XIAOHU_BUS_BESIDE`'s buffer on the card comes out of it.
+        let bus = if unlimited || override_env { 0 } else { crate::host::bus_beside::card_at_start() };
+        let cap = cap.saturating_sub(bus);
         tracing::info!(
             cap_mb = if unlimited { 0 } else { cap >> 20 },
             unlimited,
@@ -4047,36 +4051,35 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            has_upload = d.upload.is_some();
             let layout = shape.layout();
             let slices = if layout.desc.dimension == xiaohu_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
+            if d.misplaced || missing > 0 || d.upload.is_none() {
                 premise(PLACE, || {
                     format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
+                        "loaded texture {texture:#x}: incomplete upload ({missing} missing pieces, {:#x} bytes, \
+                         layout size {:#x}): not shown",
                         l.size, layout.size
                     )
                 });
-            }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+            } else if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
+                has_upload = true;
                 loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            // First use can be a descriptor write or a submission drain. Finish
-            // creation before either can see this handle, outside both locks.
-            if crate::perf_flags::loaded_tex_ahead() {
-                let start = std::time::Instant::now();
-                let (_, created) = hosted.texture_making(Maker::Thread);
-                if created {
-                    LOADED_PLACEMENT_STATS.record_ns(start.elapsed().as_nanos() as u64);
+                // First use can be a descriptor write or a submission drain. Finish
+                // creation before either can see this handle, outside both locks.
+                if crate::perf_flags::loaded_tex_ahead() {
+                    let start = std::time::Instant::now();
+                    let (_, created) = hosted.texture_making(Maker::Thread);
+                    if created {
+                        LOADED_PLACEMENT_STATS.record_ns(start.elapsed().as_nanos() as u64);
+                    }
                 }
+                ops.extend(d.upload);
+                ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
+                record.shown = Some((0, shape.clone(), hosted.clone()));
             }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
         }
         _ => premise(PLACE, || {
             format!(
@@ -5831,6 +5834,36 @@ mod upload_image_tests {
         assert_eq!(&*stale, &[9; 4]);
         assert_rows_rebuilt(handle);
         field_names(handle, false);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn incomplete_loaded_arrays_keep_their_prefix_and_never_show() {
+        const NAME: &str = "incomplete_loaded_arrays_keep_their_prefix_and_never_show";
+        crate::host::alone_in_process::alone(module_path!(), NAME, &[], || {
+            assert!(crate::host::host().is_some());
+            let desc = [3, 0, 0, 0, 53, 0, 32, 3 | (2 << 16), 28, 1, 0, 0, 0, 0];
+            let shape = crate::texevents::handle_shape(&desc, 0).unwrap();
+            let layout = shape.layout();
+            let tiled = vec![7u8; layout.size as usize];
+            let check = |size| {
+                let handle = hand_out_loaded(&Loaded {
+                    texture: 0x1001, desc, memory: tiled.as_ptr() as usize, size, row_prefix_len: 16,
+                });
+                field_names(handle, true);
+                assert_eq!(&*row_memory(handle, 16).unwrap(), &tiled[..16]);
+                assert!(level_image(handle, 0).is_none());
+                assert!(take().is_empty(), "neither a partial upload nor Shows");
+                assert!(level_image(handle, 0).is_none());
+                assert!(matches!(object_asked(handle, &desc, 6), AtHandle::Bare));
+                field_names(handle, false);
+                assert!(is_loaded(handle));
+                object_gone(handle);
+                assert!(!is_loaded(handle));
+            };
+            crate::texevents::fail_next_upload_for_test(|| check(layout.size));
+            check(2 * layout.slice_size);
+        });
     }
 
     #[test]

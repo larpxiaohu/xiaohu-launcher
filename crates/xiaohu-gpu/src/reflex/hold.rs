@@ -50,6 +50,10 @@
 //! hold came to drain, and it then sinks by 6 us a frame: in heavy scenes the
 //! floor steers for half a minute and the goal does not. By the new one it
 //! starts from the goal.
+//!
+//! With `XIAOHU_BRAIN_NEURAL` a small network says when the frame of the coming tick
+//! will be done, as long as it was nearer lately than the time between two ends
+//! ([`super::forecast`]). Nothing else of the hold goes by it.
 
 use std::sync::atomic::Ordering::AcqRel;
 use std::time::Duration;
@@ -60,6 +64,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
+use super::forecast::Forecast;
 use super::*;
 use crate::dlssfg::{FsrKeptTimer, FsrWaitOutcome};
 use crate::host::{instant_for_us, now_us};
@@ -249,6 +254,8 @@ const MOST_US: u64 = 16_000;
 /// driver's own sleep without frame generation is 12 to 16, and a full queue
 /// only drains while the hold is longer than the steady one.)
 const HELD_MOST_US: u64 = 25_000;
+/// Beyond this many frames the hold cannot use either prediction.
+pub(super) const AHEAD: std::ops::RangeInclusive<u64> = 1..=5;
 /// So long after the last tick the title or the PC stood still: this tick is not
 /// held, and the hold begins anew.
 const GAP_US: u64 = 250_000;
@@ -471,6 +478,8 @@ struct Hold {
     exits: u32,
     active: u32,
     window: Window,
+    /// The network's say in when a frame will be done; `None`: turned off.
+    forecast: Option<Box<Forecast>>,
 }
 
 /// `have` moved an eighth of the way to `new`, a stray value counting as 4 ms off.
@@ -527,7 +536,38 @@ impl Hold {
             exits: 0,
             active: 0,
             window: Window::default(),
+            forecast: None,
         }
+    }
+
+    /// Prepare the network outside the lock shared with submission and fence waits.
+    fn prepare_forecast() -> Option<Box<Forecast>> {
+        match Forecast::new() {
+            Ok(forecast) => {
+                tracing::info!("neural forecast: ready; it has to be the better one before the hold goes by it");
+                Some(Box::new(forecast))
+            }
+            Err(why) => {
+                tracing::warn!("neural forecast: its file is no use ({why}); off");
+                crate::brain::ask_neural(false);
+                None
+            }
+        }
+    }
+
+    fn forecasts(&mut self, wanted: bool, ready: Option<Box<Forecast>>) {
+        if wanted != self.forecast.is_some() {
+            self.forecast = if wanted { ready } else { None };
+        }
+    }
+
+    /// When the card will be done with frame `number`, `ahead` after the one it was
+    /// done with at `at`.
+    fn ends(&mut self, number: u64, at: u64, ahead: u64) -> u64 {
+        self.forecast
+            .as_mut()
+            .and_then(|forecast| forecast.use_end(number))
+            .unwrap_or(at + ahead * self.period)
     }
 
     /// The card work to be left when a frame has been sent whole.
@@ -592,6 +632,12 @@ impl Hold {
     }
 
     fn let_go(&mut self, why: Why, now: u64) {
+        // A menu can open while a tick waits, after arrive checked the switch.
+        if matches!(why, Why::NotAsked | Why::Hidden | Why::Limit)
+            && let Some(forecast) = &mut self.forecast
+        {
+            forecast.rests();
+        }
         self.unheld = 0;
         // (Behind a hitch or a load there is no even step to keep, and a cutscene
         // or a menu is the title's own at once.)
@@ -637,7 +683,15 @@ impl Hold {
         self.blocked = asked.is_err();
         match asked {
             Ok(us) => self.asked_us = us,
-            Err(why) => return self.let_go(why, now),
+            Err(why) => {
+                // Frame generation is off, which no hitch says here ([`asked_now`]).
+                if matches!(why, Why::NoFrames)
+                    && let Some(forecast) = &mut self.forecast
+                {
+                    forecast.rests();
+                }
+                return self.let_go(why, now);
+            }
         }
         if self.last_sent != 0 && self.quiet(self.last_sent, now) {
             self.let_go(Why::NoFrames, now);
@@ -654,8 +708,16 @@ impl Hold {
 
     /// What the tick of frame `number` does at `now`, having come at `arrived`.
     fn step(&mut self, now: u64, number: u64, arrived: u64) -> Step {
+        if !self.blocked
+            && let Some(forecast) = &mut self.forecast
+        {
+            forecast.look(number, now, self.period);
+        }
         if self.lead == 0 {
-            let until = arrived + self.fading.min(HELD_MOST_US);
+            // A late wake can make the preceding tick look held longer
+            // than requested. Never ask for that much on the next tick.
+            let most = if self.period == 0 { HELD_MOST_US } else { HELD_MOST_US.min(self.period * 3 / 4) };
+            let until = arrived + self.fading.min(most);
             return if now < until {
                 Step::Until(until)
             } else {
@@ -666,10 +728,10 @@ impl Hold {
             return Step::Go;
         };
         let ahead = number.saturating_sub(landed);
-        if !(1..=5).contains(&ahead) {
+        if !AHEAD.contains(&ahead) {
             return Step::Go;
         }
-        let due = (at + ahead * self.period).saturating_sub(self.lead);
+        let due = self.ends(number, at, ahead).saturating_sub(self.lead);
         let next = at + self.period;
         let mut until = due;
         if due > next {
@@ -715,6 +777,11 @@ impl Hold {
             started: 0,
             sent: 0,
         };
+        if let Some(forecast) = &mut self.forecast {
+            let (landed, at) = self.landed.unwrap_or_default();
+            let ahead = number.saturating_sub(landed);
+            forecast.ticked(number, now, landed, at.saturating_add(ahead.saturating_mul(self.period)));
+        }
         self.active = self.active.saturating_add(u32::from(under));
         self.window.ticks += 1;
         self.window.held += u64::from(under);
@@ -820,6 +887,9 @@ impl Hold {
             return;
         }
         self.landed = Some((number, at));
+        if let Some(forecast) = &mut self.forecast {
+            forecast.landed(number, at);
+        }
         let Some(frame) = self
             .frame(number)
             .map(|frame| *frame)
@@ -1029,6 +1099,49 @@ fn state() -> MutexGuard<'static, Hold> {
 /// The submit thread is in a frame whose first work has not gone out.
 static UNSTARTED: AtomicBool = AtomicBool::new(false);
 static STOOD: AtomicU64 = AtomicU64::new(0);
+/// Count only within one submission. A frame without generated pictures may
+/// never reach sent(), so the next frame must start from zero either way.
+#[derive(Default)]
+struct Lists {
+    counting: AtomicBool,
+    total: AtomicU32,
+}
+
+impl Lists {
+    fn begin(&self, wanted: bool) {
+        if wanted {
+            self.total.store(0, Relaxed);
+        }
+        if self.counting.load(Relaxed) != wanted {
+            self.counting.store(wanted, Release);
+        }
+    }
+
+    #[inline]
+    fn add(&self, lists: usize) {
+        if self.counting.load(Acquire) {
+            self.total.fetch_add(lists as u32, Relaxed);
+        }
+    }
+
+    fn count(&self) -> u32 {
+        if self.counting.load(Acquire) {
+            self.total.load(Relaxed)
+        } else {
+            0
+        }
+    }
+}
+
+static LISTS: Lists = Lists {
+    counting: AtomicBool::new(false),
+    total: AtomicU32::new(0),
+};
+
+fn wants_forecast() -> bool {
+    crate::brain::neural() && crate::dlssfg::generated_each() != 0
+}
+
 static PACER: AtomicU64 = AtomicU64::new(0);
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 /// The rate of the window's screen, as `f32` bits; 0: not known. Kept while
@@ -1048,7 +1161,9 @@ pub(super) fn frame_posted(token: u64) {
 /// The submit thread begins a frame ([`super::submit_begin`]).
 pub(super) fn submit_begin() {
     chain().submit_begins();
-    if on() {
+    let enabled = on();
+    LISTS.begin(enabled && wants_forecast());
+    if enabled {
         UNSTARTED.store(true, Release);
     }
 }
@@ -1071,11 +1186,30 @@ pub(crate) fn card_stood(us: u64) {
     }
 }
 
+/// The submitting thread has sent `lists` of the title's command lists.
+#[inline]
+pub(crate) fn lists_sent(lists: usize) {
+    LISTS.add(lists);
+}
+
+/// For the brain's line in the log: who says when the card will be done, and how far
+/// each was off. (Only asked with the network on.)
+pub(crate) fn forecast_says() -> String {
+    let mut hold = state();
+    match &mut hold.forecast {
+        Some(forecast) => forecast.says(),
+        None => "none (no hold runs)".to_owned(),
+    }
+}
+
 /// What the even-show pacer needs in front of the card at a frame's end to put
 /// pictures between the title's lists; 0: it does not run.
 #[inline]
 pub(crate) fn pacer_needs(us: u64) {
     PACER.store(us, Relaxed);
+    if us == 0 && crate::dlssfg::generated_each() == 0 {
+        news();
+    }
 }
 
 /// After a present that gave `result`: whether anybody can see the window, and
@@ -1132,6 +1266,9 @@ fn titles_own() -> bool {
 
 /// The target now, or why there is none.
 fn asked_now(period: u64, held: bool) -> Result<u64, Why> {
+    if crate::dlssfg::generated_each() == 0 {
+        return Err(Why::NoFrames);
+    }
     let asked = asked_us(mode(), period)
         .filter(|_| !titles_own())
         .ok_or(Why::NotAsked)?;
@@ -1195,8 +1332,8 @@ fn latest(arrived: u64, now: u64) -> Option<u64> {
 }
 
 /// The update thread, right before a game tick and behind the driver's sleep
-/// of `slept` us: returns when the tick is to start.
-pub(super) fn before_tick(slept: u64) {
+/// of `slept` us: returns when the tick is to start, with how long it was held (us).
+pub(super) fn before_tick(slept: u64) -> u64 {
     static RAN: AtomicBool = AtomicBool::new(false);
     let number = chain().tick();
     if !on() {
@@ -1205,18 +1342,28 @@ pub(super) fn before_tick(slept: u64) {
         if RAN.load(Relaxed) && RAN.swap(false, Relaxed) {
             anew();
         }
-        return;
+        return 0;
     }
     RAN.store(true, Relaxed);
+    let neural = wants_forecast();
     let arrived = now_us();
-    let (period, held) = {
+    let (period, held, loaded) = {
         let hold = state();
-        (hold.period, hold.lead != 0)
+        (hold.period, hold.lead != 0, hold.forecast.is_some())
     };
     // (Asked without our lock: it takes others.)
     let asked = asked_now(period, held);
+    let ready = if neural && !loaded && asked.is_ok() {
+        Hold::prepare_forecast()
+    } else {
+        None
+    };
     {
         let mut hold = state();
+        hold.forecasts(neural, ready);
+        if let Some(forecast) = &mut hold.forecast {
+            forecast.renders_at(crate::tick_trace::size());
+        }
         hold.pacer_us = PACER.load(Relaxed);
         hold.arrive(arrived, slept, asked);
     }
@@ -1225,9 +1372,19 @@ pub(super) fn before_tick(slept: u64) {
         let Some(latest) = latest(arrived, now) else {
             break;
         };
-        if titles_own() || asked_us(mode(), period).is_none() {
+        if crate::dlssfg::generated_each() == 0 {
+            let mut hold = state();
+            hold.let_go(Why::NoFrames, now);
+            // (Not in `let_go`: a hitch comes there with the same reason, and
+            // what the network has shown of itself outlives that.)
+            if let Some(forecast) = &mut hold.forecast {
+                forecast.rests();
+            }
+            break;
+        } else if titles_own() || asked_us(mode(), period).is_none() {
             // Since it began to wait.
             state().let_go(Why::NotAsked, now);
+            break;
         }
         let step = state().step(now, number, arrived);
         match step {
@@ -1249,6 +1406,9 @@ pub(super) fn before_tick(slept: u64) {
     if held {
         // (Not work of the processor's, as the driver's sleep is not.)
         crate::loadwatch::reflex_slept(now - arrived);
+        now - arrived
+    } else {
+        0
     }
 }
 
@@ -1281,7 +1441,14 @@ pub(crate) fn sent(fence: &ID3D12Fence, value: u64) {
     }
     let stood = STOOD.swap(0, Relaxed);
     let number = std::mem::take(&mut chain().submitting);
-    state().sent(number, now_us(), stood);
+    {
+        let mut hold = state();
+        let now = now_us();
+        hold.sent(number, now, stood);
+        if let Some(forecast) = &mut hold.forecast {
+            forecast.sent(number, now, LISTS.count());
+        }
+    }
     if stood >= STOOD_US {
         news();
     }
@@ -1377,7 +1544,14 @@ pub(super) fn line() {
     let said = {
         let mut hold = state();
         let window = std::mem::take(&mut hold.window);
-        text(&hold, &window)
+        let mut said = text(&hold, &window);
+        // (With the brain on, its own line has it: `forecast_says`.)
+        if let (Some(said), Some(forecast)) = (&mut said, &mut hold.forecast)
+            && !crate::brain::on()
+        {
+            *said += &format!("; forecast={}", forecast.says());
+        }
+        said
     };
     if let Some(said) = said {
         tracing::info!("{said}");
@@ -1538,7 +1712,12 @@ mod tests {
                 let (at, number, what) = self.to_come.remove(0);
                 match what {
                     What::Started => self.hold.started(number, at),
-                    What::Sent(stood) => self.hold.sent(number, at, stood),
+                    What::Sent(stood) => {
+                        self.hold.sent(number, at, stood);
+                        if let Some(forecast) = &mut self.hold.forecast {
+                            forecast.sent(number, at, 200);
+                        }
+                    }
                     What::Landed => self.hold.landed(number, at),
                 }
             }
@@ -1635,6 +1814,85 @@ mod tests {
             assert!(mean(&steady, |r| r.interval).abs_diff(CARD.card) < 100);
             assert_eq!(queue.hold.window.let_go, [0; WHYS]);
         }
+    }
+
+    #[test]
+    fn list_counts_do_not_cross_skipped_frames_or_switches() {
+        let lists = Lists::default();
+        lists.begin(false);
+        lists.add(40);
+        assert_eq!(lists.total.load(Relaxed), 0);
+        lists.begin(true);
+        lists.add(10);
+        lists.add(15);
+        assert_eq!(lists.count(), 25);
+        lists.begin(true);
+        lists.add(12);
+        assert_eq!(lists.count(), 12);
+        lists.begin(false);
+        lists.add(9);
+        assert_eq!(lists.count(), 0);
+        assert_eq!(lists.total.load(Relaxed), 12);
+    }
+
+    #[test]
+    fn a_network_that_has_not_shown_itself_better_changes_nothing() {
+        let load = Load { jitter: 2_000, ..CARD };
+        let (mut with, mut without) = (Queue::new(AUTO), Queue::new(AUTO));
+        with.hold.forecasts(true, Hold::prepare_forecast());
+        without.hold.forecasts(false, None);
+        assert!(with.hold.forecast.is_some() && without.hold.forecast.is_none());
+        for n in 0..600 {
+            with.hold.forecast.as_mut().unwrap().judged(None);
+            with.frame(load);
+            without.frame(load);
+            let [a, b] = [&with, &without].map(|q| {
+                let row = q.rows[n];
+                (row.held, row.depth, row.delay, row.interval, row.stood)
+            });
+            assert_eq!(a, b, "frame {n}");
+        }
+        with.hold.forecasts(false, None);
+        assert!(with.hold.forecast.is_none());
+    }
+
+    #[test]
+    fn a_menu_opened_during_the_wait_cancels_the_forecast() {
+        let mut queue = Queue::new(AUTO);
+        queue.hold.forecasts(true, Hold::prepare_forecast());
+        queue.run(200, CARD);
+        let hold = &mut queue.hold;
+        let now = queue.tick_end;
+        let number = queue.number + 1;
+        hold.arrive(now, 0, Ok(12_000));
+        hold.forecast.as_mut().unwrap().judged(Some(true));
+        hold.step(now, number, now);
+        assert!(hold.forecast.as_ref().unwrap().end(number).is_some());
+        hold.let_go(Why::NotAsked, now);
+        assert_eq!((hold.lead, hold.fading), (0, 0));
+        assert_eq!(hold.forecast.as_ref().unwrap().end(number), None);
+    }
+
+    #[test]
+    fn what_the_network_says_stays_near_what_the_hold_thinks() {
+        let mut queue = Queue::new(AUTO);
+        queue.hold.forecasts(true, Hold::prepare_forecast());
+        let mut said = 0;
+        for n in 0..900u64 {
+            let card = CARD.card + if n % 200 < 60 { 9_000 } else { 0 };
+            queue.frame(Load { card, jitter: 3_000, ..CARD });
+            let (number, period) = (queue.number, queue.hold.period);
+            let Some((landed, at)) = queue.hold.landed else { continue };
+            // A completion during frame() can change the verdict. Check every
+            // available answer here, including the ones the rule beat.
+            let forecast = queue.hold.forecast.as_mut().unwrap();
+            forecast.judged(Some(true));
+            let Some(end) = forecast.end(number) else { continue };
+            let usual = at + (number - landed) * period;
+            assert!(end + period / 2 + 10 >= usual && end <= usual + period + 10, "frame {n}");
+            said += 1;
+        }
+        assert!(said > 700, "{said}");
     }
 
     #[test]
@@ -1757,6 +2015,26 @@ mod tests {
     }
 
     #[test]
+    fn generation_stopping_cancels_an_outstanding_deadline() {
+        let mut hold = Hold::new(AUTO);
+        (hold.lead, hold.period) = (40_000, 20_000);
+        hold.landed = Some((8, 1_000_000));
+        let now = 1_001_000;
+        assert_eq!(hold.step(now, 11, now), Step::Until(now + 15_000));
+        hold.arrive(now, 0, Err(Why::NoFrames));
+        assert_eq!(hold.step(now, 11, now), Step::Go);
+    }
+
+    #[test]
+    fn a_late_wake_cannot_extend_the_next_fade_past_three_quarters() {
+        let mut hold = Hold::new(AUTO);
+        (hold.lead, hold.period) = (40_000, 16_000);
+        hold.ticked(5, 1_020_000, 1_000_000);
+        hold.arrive(1_021_000, 0, Err(Why::Limit));
+        assert_eq!(hold.step(1_021_000, 6, 1_021_000), Step::Until(1_033_000));
+    }
+
+    #[test]
     fn a_pc_that_slept_or_a_stall_never_holds_a_tick() {
         for asleep in [200_000, 300_000_000] {
             // It slept while the tick was held; then the hold fades.
@@ -1767,13 +2045,11 @@ mod tests {
             let now = 1_000_000 + asleep;
             hold.let_go(Why::Processor, now);
             assert!(hold.fading < HELD_MOST_US);
-            assert_eq!(
-                hold.step(now, 6, now),
-                Step::Until(now + HELD_MOST_US - FADE_US)
-            );
+            let most = hold.period * 3 / 4;
+            assert_eq!(hold.step(now, 6, now), Step::Until(now + most));
             // And whatever stands there.
             hold.fading = asleep;
-            assert_eq!(hold.step(now, 6, now), Step::Until(now + HELD_MOST_US));
+            assert_eq!(hold.step(now, 6, now), Step::Until(now + most));
         }
         // The loop's own guard: by the clock, and nothing for a clock gone back.
         let end = 1_000_000 + HELD_MOST_US;

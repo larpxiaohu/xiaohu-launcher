@@ -123,12 +123,13 @@
 
 #include "view_heap_layout.hlsli"
 #include "loop_bounds.hlsli"
+#include "list_words.hlsli"
 
 #define P precise
 
-cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
+XIAOHU_USER_DATA(ud, 2)
 
-ByteAddressBuffer table_lists : register(t252, space1);
+XIAOHU_TABLE_LISTS(table_lists)
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 SamplerState samp_a : register(s0, space0);              // 0x92, 0x00c00000, 0x14000000, 0

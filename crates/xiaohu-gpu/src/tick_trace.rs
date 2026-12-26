@@ -1,0 +1,314 @@
+//! `XIAOHU_TICK_TRACE=<file path>` (off by default): one CSV line per game tick,
+//! with what is known when the tick begins and nothing of what comes after it.
+//! A forecast of the card's time (`crate::reflex::hold`) is made from exactly
+//! that, so this is what one can be taught by and tested with.
+//!
+//! Licensed under GPL-3.0-or-later.
+//!
+//! `tick_qpc` is the same number as in the present trace
+//! (`crate::present_trace`), which has what came of the tick: the two files
+//! are joined by it. The sums run from the start of the program and never go back,
+//! so a line that is missing loses nothing: the difference between two ticks is what
+//! was done in between, mostly of the frame before.
+//!
+//! - `draws`, `dispatches`: of the lists closed by then.
+//! - `structures`: instances in the ray tracing tables built; `builds`: structures
+//!   built, refitted and taken from a stored form.
+//! - `loaded`: bytes sent to the card by the processor's copies and the copy queue;
+//!   `textures`: streamed textures that landed.
+//!
+//! As they are at the tick: `picked`, the objects the title has picked for drawing, and
+//! `batches` of them (its list of the frame it works on; 0: not known); the size
+//! rendered; the card's memory in use, in thousandths of what Windows gives; `lists`,
+//! the command lists sent so far (a sum too).
+//!
+//! Off, a tick costs one relaxed load. On, the update thread pushes a line into
+//! a ring that never blocks; a thread of its own writes them, four times a
+//! second, so the last quarter of a second of a run may be missing.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
+
+use crate::present_trace::BoundedRing;
+
+pub const CSV_HEADER: &str = "qpc_hz,tick_qpc,slept_us,held_us,known,playing,cinematic,vehicle,drives,aircraft,\
+zoomed,jumped,speed,turn,look_off,forward_x,forward_y,forward_z,fov,guard,recording,\
+draws,dispatches,structures,builds,loaded,textures,lists,picked,batches,render_width,render_height,memory\n";
+
+/// What one tick is told of.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Tick {
+    pub qpc: i64,
+    /// The driver's sleep before it, and our own hold behind that.
+    pub slept_us: u64,
+    pub held_us: u64,
+    pub moment: Option<crate::moment::Moment>,
+    /// Where the title's camera looked as its last frame was recorded, and its field of view.
+    pub view: Option<([f32; 3], f32)>,
+    /// `crate::guard::sign`, 0: play. `None`: nobody feeds it.
+    pub guard: Option<u32>,
+    /// The render thread's number of the frame it records (`crate::turns`).
+    pub recording: u64,
+    pub draws: u64,
+    pub dispatches: u64,
+    pub sums: [u64; SUMS],
+    pub textures: u64,
+    pub picked: u64,
+    pub batches: u64,
+    pub size: (u32, u32),
+    /// Thousandths.
+    pub memory: u64,
+}
+
+/// A sum that nobody else keeps without taking it back.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Sum {
+    Structures,
+    Builds,
+    Loaded,
+    Lists,
+}
+const SUMS: usize = 4;
+static TOTALS: [AtomicU64; SUMS] = [const { AtomicU64::new(0) }; SUMS];
+
+/// `n` more of `what`; nothing with the trace off.
+#[inline]
+pub(crate) fn add(what: Sum, n: u64) {
+    if on() {
+        TOTALS[what as usize].fetch_add(n, Relaxed);
+    }
+}
+
+/// The size the title renders at: the width above 32 bits of height.
+static SIZE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_size(width: i32, height: i32) {
+    if width > 0 && height > 0 {
+        SIZE.store(
+            (u64::from(width as u32) << 32) | u64::from(height as u32),
+            Relaxed,
+        );
+    }
+}
+
+/// The same as one number; 0: not known yet.
+pub(crate) fn size() -> u64 {
+    SIZE.load(Relaxed)
+}
+
+/// The title's list of the objects it has picked: the first entry, where the pointer
+/// behind the last one lies, the size of an entry, and where the count of batches lies.
+static PICKED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+/// # Safety
+/// `end_at` (8 bytes) and `batches_at` (4) lie in the title's image, which stays mapped.
+pub unsafe fn picks_at(first: usize, end_at: usize, entry: usize, batches_at: usize) {
+    for (at, value) in PICKED[1..].iter().zip([end_at, entry, batches_at]) {
+        at.store(value, Relaxed);
+    }
+    PICKED[0].store(first, std::sync::atomic::Ordering::Release);
+}
+
+fn picked() -> (u64, u64) {
+    let first = PICKED[0].load(std::sync::atomic::Ordering::Acquire);
+    if first == 0 {
+        return (0, 0);
+    }
+    let [end_at, entry, batches_at] = [1, 2, 3].map(|i| PICKED[i].load(Relaxed));
+    // SAFETY: by the contract of [`picks_at`]; the title writes them while we read.
+    let (end, batches) = unsafe {
+        (
+            (end_at as *const usize).read_volatile(),
+            (batches_at as *const u32).read_volatile(),
+        )
+    };
+    (
+        (end.saturating_sub(first) / entry.max(1)) as u64,
+        u64::from(batches),
+    )
+}
+
+fn write_line(out: &mut impl Write, hz: i64, tick: &Tick) -> std::io::Result<()> {
+    let m = tick.moment.unwrap_or_default();
+    let ([x, y, z], fov) = tick.view.unwrap_or_default();
+    write!(
+        out,
+        "{hz},{},{},{},{}",
+        tick.qpc,
+        tick.slept_us,
+        tick.held_us,
+        u8::from(tick.moment.is_some())
+    )?;
+    for on in [
+        m.playing,
+        m.cinematic,
+        m.vehicle,
+        m.drives,
+        m.aircraft,
+        m.zoomed,
+        m.jumped,
+    ] {
+        write!(out, ",{}", u8::from(on))?;
+    }
+    write!(
+        out,
+        ",{:.2},{:.1},{:.0}",
+        m.speed,
+        m.turn,
+        m.look_off.unwrap_or(-1.0)
+    )?;
+    write!(out, ",{x:.5},{y:.5},{z:.5},{fov:.2}")?;
+    let guard = tick.guard.map_or(-1, i64::from);
+    write!(
+        out,
+        ",{guard},{},{},{}",
+        tick.recording, tick.draws, tick.dispatches
+    )?;
+    let [structures, builds, loaded, lists] = tick.sums;
+    for n in [
+        structures,
+        builds,
+        loaded,
+        tick.textures,
+        lists,
+        tick.picked,
+        tick.batches,
+    ] {
+        write!(out, ",{n}")?;
+    }
+    writeln!(out, ",{},{},{}", tick.size.0, tick.size.1, tick.memory)
+}
+
+static RING: OnceLock<Option<BoundedRing<Tick>>> = OnceLock::new();
+
+/// Some two minutes of ticks wait at most, should the disk stand.
+const KEPT: usize = 8192;
+
+fn ring() -> Option<&'static BoundedRing<Tick>> {
+    RING.get_or_init(open).as_ref()
+}
+
+#[cold]
+fn open() -> Option<BoundedRing<Tick>> {
+    let path = ["XIAOHU_TICK_TRACE", "VICTORY_TICK_TRACE"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))?;
+    let path = std::path::PathBuf::from(path.trim());
+    let started = File::create(&path).and_then(|file| {
+        let mut out = BufWriter::new(file);
+        out.write_all(CSV_HEADER.as_bytes())?;
+        out.flush()?;
+        std::thread::Builder::new()
+            .name("xiaohu-tick-trace".into())
+            .spawn(move || write_all(out))
+    });
+    match started {
+        Ok(_) => {
+            // (What the title's frame says of the player and the camera.)
+            crate::moment::want();
+            tracing::info!(path = %path.display(), "tick trace: on (XIAOHU_TICK_TRACE)");
+            Some(BoundedRing::with_power_of_two_capacity(KEPT))
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "tick trace: could not begin; off (XIAOHU_TICK_TRACE)");
+            None
+        }
+    }
+}
+
+fn write_all(mut out: BufWriter<File>) {
+    let hz = crate::present_trace::qpc_frequency();
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let Some(Some(ring)) = RING.get() else {
+            continue;
+        };
+        let mut written = Ok(());
+        while let Some(tick) = ring.try_pop() {
+            written = written.and_then(|()| write_line(&mut out, hz, &tick));
+        }
+        if let Err(error) = written.and_then(|()| out.flush()) {
+            tracing::warn!(%error, "tick trace: could not write; it ends here (XIAOHU_TICK_TRACE)");
+            return;
+        }
+    }
+}
+
+/// Whether anybody asked for it. One relaxed load where nobody did.
+#[inline]
+pub(crate) fn on() -> bool {
+    ring().is_some()
+}
+
+/// The tick that begins now, at `qpc`.
+pub(crate) fn tick(qpc: i64, slept_us: u64, held_us: u64) {
+    let Some(ring) = ring() else { return };
+    let (picked, batches) = picked();
+    let size = size();
+    ring.try_push(Tick {
+        qpc,
+        slept_us,
+        held_us,
+        moment: crate::moment::now(),
+        view: crate::moment::view(),
+        guard: crate::moment::guard(),
+        recording: crate::turns::recording(),
+        draws: crate::draw::drawn(),
+        dispatches: crate::draw::dispatched(),
+        sums: TOTALS.each_ref().map(|sum| sum.load(Relaxed)),
+        textures: crate::mips::landings_so_far(),
+        picked,
+        batches,
+        size: ((size >> 32) as u32, size as u32),
+        memory: crate::cardmem::last_used_and_budget().map_or(0, |(used, budget)| {
+            used.saturating_mul(1000) / budget.max(1)
+        }),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_has_as_many_fields_as_the_header() {
+        let moment = crate::moment::Moment {
+            speed: 12.5,
+            turn: 80.0,
+            drives: true,
+            ..Default::default()
+        };
+        let full = Tick {
+            qpc: 7,
+            slept_us: 100,
+            held_us: 9_000,
+            moment: Some(moment),
+            view: Some(([0.0, 1.0, 0.0], 50.0)),
+            guard: Some(4),
+            recording: 3,
+            draws: 11,
+            dispatches: 12,
+            sums: [1, 2, 3, 4],
+            textures: 5,
+            picked: 6,
+            batches: 7,
+            size: (1114, 626),
+            memory: 900,
+        };
+        for tick in [Tick::default(), full] {
+            let mut line = Vec::new();
+            write_line(&mut line, 10_000_000, &tick).unwrap();
+            let line = String::from_utf8(line).unwrap();
+            assert_eq!(
+                line.matches(',').count(),
+                CSV_HEADER.matches(',').count(),
+                "{line}"
+            );
+            assert!(line.ends_with('\n') && !line.contains(' '), "{line}");
+        }
+    }
+}

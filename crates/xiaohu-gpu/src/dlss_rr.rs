@@ -1421,6 +1421,7 @@ fn guide_pipeline(device: &ID3D12Device) -> Result<&'static GuidePipeline, Strin
                         ..Default::default()
                     })
                     .map_err(|e| format!("guide PSO failed: {e}"))?;
+                crate::host::name(&pso, || "layer: DLSS-RR guide conversion".to_owned());
                 tracing::info!(
                     "DLSS Ray Reconstruction (shadows): guide conversion compute pipeline ready"
                 );

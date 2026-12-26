@@ -189,6 +189,9 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// Its rows fill their pitch: a copy of the whole buffer writes the texels
+    /// and nothing else, as a copy of the texture does.
+    tight: bool,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -197,6 +200,20 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+impl Kept {
+    pub(super) fn buffer(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+
+    /// Its bytes, if its copies may stop on the card on their way
+    /// (`crate::host::bus_beside`). Not a Mapped texture's: the title reads
+    /// those with no fence, so a copy must not come later than it did.
+    pub(super) fn by_card(&self) -> Option<u64> {
+        let fits = self.tight && self.case != Case::ReadMap && crate::host::bus_beside::big(self.size);
+        fits.then_some(self.size)
+    }
 }
 
 /// An item's block.
@@ -345,6 +362,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     }
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
+    let mut row = 0u64;
     let mut total = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
@@ -355,11 +373,12 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             0,
             Some(&raw mut footprint),
             Some(&raw mut rows),
-            None,
+            Some(&raw mut row),
             Some(&raw mut total),
         )
     };
     let total = footprint_bytes(&footprint, rows, total).ok_or("no copyable footprint")?;
+    let texels = row * u64::from(rows) * u64::from(footprint.Footprint.Depth);
     // The readers find texels in the console's plain layout, rows at its
     // pitch of level 0: the buffer's rows must be at the same.
     let console = crate::resource::texture_layout(&desc).and_then(|texture| {
@@ -386,6 +405,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        tight: texels == block.size && footprint.Offset == 0,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -513,17 +533,31 @@ fn note_written(
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
-/// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[Back]) {
-    for Back(k, copy, _) in work {
+/// source state (`super::behind_by`'s barriers). Those with a place in `places`
+/// go to there in the buffer `card` instead.
+pub(super) fn record(
+    list: &ID3D12GraphicsCommandList,
+    work: &[Back],
+    card: Option<&ID3D12Resource>,
+    places: &[Option<u64>],
+) {
+    for (i, Back(k, copy, _)) in work.iter().enumerate() {
+        let mut footprint = k.footprint;
+        let buffer = match (card, places.get(i).copied().flatten()) {
+            (Some(card), Some(at)) => {
+                footprint.Offset = at;
+                card
+            }
+            _ => &k.buffer,
+        };
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
+                pResource: std::mem::transmute_copy(buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&copy.texture),
@@ -994,6 +1028,7 @@ pub(crate) mod tests {
             data: 0,
             size: 0,
             footprint: Default::default(),
+            tight: false,
             in_air: Mutex::default(),
             ran_sent: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]

@@ -29,7 +29,7 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::stop_rumble();
     xiaohu_loader::log_crash(&format!("xiaohu: host GPU failure: {what}"));
-    super::lifecycle::finish_saves_before_exit();
+    let _idle = super::lifecycle::hold_saves_before_exit();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

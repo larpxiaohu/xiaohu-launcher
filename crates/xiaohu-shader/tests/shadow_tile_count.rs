@@ -185,8 +185,9 @@ fn the_count_and_the_writer_read_the_tile_alike() {
     let count = code(COUNT);
     let write = code(WRITE);
     for start in [
-        "cbuffer UserData",
-        "ByteAddressBuffer table_lists",
+        // (the user data and the table lists, `list_words.hlsli`)
+        "XIAOHU_USER_DATA(",
+        "XIAOHU_TABLE_LISTS(",
         "ByteAddressBuffer view_shifts",
         "static const uint MAX_BYTE",
         "static const uint MAX_ELEMENT",

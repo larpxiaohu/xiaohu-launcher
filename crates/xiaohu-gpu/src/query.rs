@@ -567,6 +567,11 @@ pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
     open
 }
 
+/// Whether a query of the title is open on `list`.
+pub(crate) fn is_open(list: &crate::host::HostList) -> bool {
+    list.queries().open.load(Ordering::Relaxed)
+}
+
 /// The queries `open` of the part before `list` go on in it.
 pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
     if open.is_empty() {

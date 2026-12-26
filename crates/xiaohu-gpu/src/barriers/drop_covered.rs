@@ -290,8 +290,31 @@ const STATE_WORK_CLEAN: u8 = 2;
 const STATE_WORK_DIRTY: u8 = 3;
 const STATE_OPAQUE: u8 = 4;
 
+/// The first count of a recording ([`recorded`]): no two recordings share one.
+fn new_count() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1 << 32);
+    NEXT.fetch_add(1 << 32, Ordering::Relaxed)
+}
+
+/// A count that changes with every barrier and every piece of work recorded into `list` and with
+/// its reset, and that no other recording has. Kept while `crate::fuse_groups` is on, which
+/// alone asks.
+pub(crate) fn recorded(list: &HostList) -> u64 {
+    list.barrier_edges.recorded.load(Ordering::Relaxed)
+}
+
+/// Counts for [`recorded`], where somebody asks.
+#[inline]
+fn count(list: &HostList) {
+    if crate::fuse_groups::enabled() {
+        list.barrier_edges.recorded.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Per-`HostList` barrier-edge tracker.
 pub(crate) struct OnList {
+    /// [`recorded`].
+    recorded: AtomicU64,
     state: AtomicU8,
     inner: Mutex<Edges>,
 }
@@ -299,6 +322,7 @@ pub(crate) struct OnList {
 impl Default for OnList {
     fn default() -> Self {
         Self {
+            recorded: AtomicU64::new(new_count()),
             state: AtomicU8::new(STATE_EMPTY),
             inner: Mutex::new(Edges::default()),
         }
@@ -309,6 +333,7 @@ impl OnList {
     /// Resets edge tracking when a `HostList` is cleared for reuse.
     #[inline]
     pub(crate) fn reset(&self) {
+        self.recorded.store(new_count(), Ordering::Relaxed);
         if self.state.load(Ordering::Acquire) == STATE_EMPTY {
             return;
         }
@@ -419,6 +444,7 @@ impl OnList {
 /// Records GPU work on `list` when `XIAOHU_BARRIER_DROP_COVERED` is enabled.
 #[inline]
 pub(crate) fn work(list: &HostList) {
+    count(list);
     if crate::perf_flags::barrier_drop_covered() {
         list.barrier_edges.note_work();
     }
@@ -428,6 +454,7 @@ pub(crate) fn work(list: &HostList) {
 /// is enabled.
 #[inline]
 pub(crate) fn opaque(list: &HostList) {
+    count(list);
     if crate::perf_flags::barrier_drop_covered() {
         list.barrier_edges.note_opaque();
     }
@@ -438,6 +465,7 @@ pub(crate) fn opaque(list: &HostList) {
 /// the tracked barriers match what D3D12 actually received).
 #[inline]
 pub(crate) fn barrier(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    count(list);
     if !crate::perf_flags::barrier_drop_covered() {
         return;
     }

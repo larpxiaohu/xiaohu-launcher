@@ -2535,7 +2535,7 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
     // Each part is a call of its own, with no lock held between two: what waits
     // for one goes on before the next.
     let mut made = false;
-    for _ in 0..parts {
+    for part in 1..=parts {
         if !refill_to(device, kind_idx, parts) {
             if !made {
                 let until = crate::host::now_us().saturating_add(PARTS_REFUSED_SPAN_US);
@@ -2544,6 +2544,11 @@ pub(crate) fn refill_from_bg(device: &ID3D12Device, kind_idx: usize) -> bool {
             break;
         }
         made = true;
+        // Only claim a refill this loop will actually run. Another worker
+        // may already own the flag after the last part was installed.
+        if part == parts {
+            break;
+        }
         let mut p = pools();
         let pool = &mut p[kind_idx];
         if pool.refill_in_flight || pool.empty_heap_count() >= parts {

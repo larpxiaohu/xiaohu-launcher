@@ -1430,6 +1430,21 @@ fn render_phase_program_lines(frames: f64, reports: &mut [PhaseProgramReport]) -
     reports.iter().map(|r| format_phase_programs_line(frames, r)).collect()
 }
 
+/// What the name of the layer's own work starts with, here and on its pipelines ([`crate::host::own_pipeline`]).
+const LAYER: &str = "layer: ";
+
+/// Milliseconds a frame of the layer's own work in `rows`: all but the upscaler, and the upscaler (DLSS, FSR, XeSS).
+fn layer_sums<'a>(rows: impl Iterator<Item = (&'a str, f64)>) -> [f64; 2] {
+    let mut sums = [0.0; 2];
+    for (name, ms) in rows {
+        if let Some(what) = name.strip_prefix(LAYER) {
+            let upscaler = what.starts_with("upscaler (") || what.contains(" upscaling");
+            sums[usize::from(upscaler)] += ms;
+        }
+    }
+    sums
+}
+
 pub(crate) fn report() {
     if !times() {
         return;
@@ -1526,11 +1541,12 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let [own, upscaler] = layer_sums(all.iter().map(|(ms, .., name)| (name.as_str(), *ms)));
     // (Behind the heaviest forty, the layer's own work that is lighter.)
     let heaviest: Vec<String> = all
         .iter()
         .take(40)
-        .chain(all.iter().skip(40).filter(|(.., name)| name.starts_with("layer: ")))
+        .chain(all.iter().skip(40).filter(|(.., name)| name.starts_with(LAYER)))
         .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
         .collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -1550,6 +1566,10 @@ pub(crate) fn report() {
         heaviest.join("; "),
         last_stage.len(),
         draws.join("; ")
+    );
+    tracing::info!(
+        "the card's time for the layer's own work (XIAOHU_CARD_TIMES), per frame over {frames:.0} frames: {own:.3} ms, and {upscaler:.3} ms in \
+         the upscaler (the sums of the rows \"layer: \" above; a row holds the title's copies and clears up to the next mark)"
     );
     if !phases_all.is_empty() {
         phases_all.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1865,10 +1885,24 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod phase_tests {
-    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans, sum, take_sums};
+    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans, layer_sums, sum, take_sums};
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn the_layers_own_work_is_summed_apart_from_the_upscaler() {
+        let rows = [
+            ("layer: GI hole fill", 0.25),
+            ("layer: upscaler mask", 0.5),
+            ("layer: preludes (compute queue)", 1.0),
+            ("layer: DLSS upscaling", 2.0),
+            ("layer: upscaler (DLSS)", 4.0),
+            ("between lists: a list the queue had and not begun, after layer: GI hole fill", 8.0),
+            ("compute 0123456789abcdef", 16.0),
+        ];
+        assert_eq!(layer_sums(rows.into_iter()), [1.75, 6.0]);
+    }
 
     #[test]
     fn phase_spans_coalesce_contiguous_marks_and_bucket_unscoped() {

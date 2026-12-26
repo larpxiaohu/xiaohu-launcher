@@ -256,6 +256,9 @@ pub fn root_dwords_of(shader: &HostShader) -> u32 {
 #[derive(Debug, Default)]
 pub(crate) struct DirectPlan {
     pub(crate) packed_shifts: bool,
+    /// The program takes a table's raw views' shifts from its list words, and
+    /// other views' from the joined table ([`super::shift_words`]).
+    pub(crate) shift_words: bool,
     pub(crate) cbvs: Vec<PromotedCbv>,
     cbv_map: FxMap<(u8, u32), u8>,
     pub(crate) srvs: Vec<PromotedSrv>,
@@ -619,7 +622,8 @@ pub(crate) fn plan(
     mode: DirectBindings,
 ) -> DirectPlan {
     if !mode.phase_a() {
-        return DirectPlan::off();
+        let shift_words = super::shift_words();
+        return DirectPlan { packed_shifts: shift_words, shift_words, ..DirectPlan::off() };
     }
     let packed_shifts = true;
     let promote_srvs = mode.phase_b();
@@ -811,6 +815,7 @@ pub(crate) fn plan(
     if cbv_scores.is_empty() && srv_candidates.is_empty() {
         return DirectPlan {
             packed_shifts,
+            shift_words: false,
             cbvs: Vec::new(),
             cbv_map: FxMap::default(),
             srvs: Vec::new(),
@@ -855,6 +860,7 @@ pub(crate) fn plan(
         }
         return DirectPlan {
             packed_shifts,
+            shift_words: false,
             cbvs,
             cbv_map,
             srvs: Vec::new(),
@@ -1010,6 +1016,7 @@ pub(crate) fn plan(
 
     DirectPlan {
         packed_shifts,
+        shift_words: false,
         cbvs,
         cbv_map,
         srvs,

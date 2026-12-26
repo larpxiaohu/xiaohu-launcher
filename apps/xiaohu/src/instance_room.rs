@@ -114,6 +114,10 @@ unsafe fn place(list: &InstanceList, base: usize, size: usize) -> Result<(), Not
         return Err(NotPlaced::None("the list is outside the image".into()));
     }
     let (end, batches) = limits(list, base).ok_or_else(|| NotPlaced::None("no room in the list".into()))?;
+    // SAFETY: both lie in the image, by the check above.
+    unsafe {
+        xiaohu_gpu::tick_trace::picks_at(base + list.first, base + list.end_at, list.entry, base + list.batches_at);
+    }
     END_AT.store(base + list.end_at, Ordering::Relaxed);
     END_LIMIT.store(end, Ordering::Relaxed);
     BATCHES_AT.store(base + list.batches_at, Ordering::Relaxed);

@@ -533,6 +533,7 @@ fn compile_pipeline(
             },
             ..Default::default()
         })?;
+        crate::host::name(&pso, || "layer: indirect guard".to_owned());
         Ok(pso)
     }
 }
@@ -766,13 +767,16 @@ impl Grid {
 /// tiles of the screen runs as the title made it while the scene is small enough for one dispatch: no clamp, no wait
 /// behind it, no empty parts. A part with a count of its own takes the card 5.4 us even when it is empty.
 fn split_as_made() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = xiaohu_core::switch::on_either("XIAOHU_SPLIT_AS_MADE", "VICTORY_SPLIT_AS_MADE");
-        tracing::info!(on, "indirect: screen tile dispatches run as made where they fit one dispatch (XIAOHU_SPLIT_AS_MADE)");
-        on
-    })
+    SPLIT_AS_MADE.init(
+        "XIAOHU_SPLIT_AS_MADE",
+        "VICTORY_SPLIT_AS_MADE",
+        "indirect: screen tile dispatches run as made where they fit one dispatch",
+    );
+    SPLIT_AS_MADE.on()
 }
+
+/// [`split_as_made`]; `split_made` of `XIAOHU_AT` (`crate::twin_late::ask_live`). Read once for a dispatch.
+pub(crate) static SPLIT_AS_MADE: crate::twin_late::Live = crate::twin_late::Live::new();
 
 /// The largest scene the title was given sizes for, each side by itself.
 struct LargestScene {
@@ -1082,6 +1086,7 @@ impl FirstStageFacts {
         }
         let made = self.as_made_at(crate::dlss::answers(), SCENE.get());
         if made.is_some() {
+            crate::live_words::small_did();
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::info!(

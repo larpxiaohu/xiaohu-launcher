@@ -37,7 +37,7 @@ pub(crate) struct ShaderInputs {
 }
 
 /// Walks `root` recursively and collects directories (`dirs`), tracked shader
-/// inputs (`.hlsl`, `.hlsli`, `.h`, `.views`, `.interface` in `files`), and
+/// inputs (`.hlsl`, `.hlsli`, `.h`, `.views`, `.interface`, `.words` in `files`), and
 /// shared headers (`.hlsli`, `.h` in `includes`) in sorted order.
 pub(crate) fn collect_shader_inputs(root: &Path) -> Result<ShaderInputs, String> {
     let mut dirs = Vec::new();
@@ -57,7 +57,7 @@ pub(crate) fn collect_shader_inputs(root: &Path) -> Result<ShaderInputs, String>
             let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+            if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface" | "words") {
                 continue;
             }
             if matches!(kind, "hlsli" | "h") {
@@ -765,4 +765,89 @@ fn read_manifest(manifest_path: &Path) -> Result<BTreeSet<String>, String> {
         entries.insert(normalize_rel_path(&rel)?);
     }
     Ok(entries)
+}
+
+/// Returns relative paths of `.dxil`, `.views`, `.interface`, and `.words` files under `root`
+/// (excluding `.build-state/` and `.sync-tmp/`) that are not listed in `expected_rel`, sorted.
+pub(crate) fn find_untracked_outputs(
+    root: &Path,
+    expected_rel: &BTreeSet<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut expected = BTreeSet::new();
+    for rel in expected_rel {
+        expected.insert(normalize_rel_path(rel)?);
+    }
+    let mut untracked = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{}: cannot inspect replacement output dir: {e}", dir.display()))?;
+        let children = collect_paths(&dir, entries.map(|entry| entry.map(|e| e.path())))?;
+        for path in children {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && matches!(name, STATE_DIR | STAGING_DIR)
+            {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !["dxil", "views", "interface", "words"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+            {
+                continue;
+            }
+            let rel = path.strip_prefix(root).map_err(|_| {
+                format!(
+                    "{}: replacement output lies outside {}",
+                    path.display(),
+                    root.display()
+                )
+            })?;
+            let norm = normalize_rel_path(rel)?;
+            let listed = expected.contains(&norm) || {
+                #[cfg(windows)]
+                {
+                    expected.iter().any(|cur| cur.eq_ignore_ascii_case(&norm))
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+            if !listed {
+                untracked.push(rel.to_path_buf());
+            }
+        }
+    }
+    untracked.sort();
+    Ok(untracked)
+}
+
+/// Formats a sorted slice of `(relative_path, blake3_digest)` pairs as Rust source defining
+/// `SHADER_REPLACE_MANIFEST` for embedding into the executable.
+pub(crate) fn format_manifest_rs(entries: &[(String, [u8; 32])]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from(
+        "/// Replacement shader files produced by this build: `(relative_path, blake3)` sorted by path.\n\
+         pub(crate) const SHADER_REPLACE_MANIFEST: &[(&str, [u8; 32])] = &[\n",
+    );
+    for (rel, digest) in entries {
+        let _ = write!(out, "    ({rel:?}, [");
+        for (i, b) in digest.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "0x{b:02x}");
+        }
+        out.push_str("]),\n");
+    }
+    out.push_str("];\n");
+    out
 }

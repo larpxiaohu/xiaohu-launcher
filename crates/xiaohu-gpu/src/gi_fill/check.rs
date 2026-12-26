@@ -33,10 +33,10 @@ fn apart(source: &str) -> String {
 #[test]
 fn the_quick_texts_and_the_plain_ones_apart_compile() {
     let compiles = |source: &str, entry| crate::host::compile(source, entry, s!("cs_5_1")).is_ok();
-    for own in [false, true] {
-        assert!(compiles(&quick_both_source(own), s!("fill_both")), "both, apart: {own}");
+    for (set, own) in [(Set::Quick, false), (Set::Quick, true), (Set::Skip, false), (Set::Skip, true)] {
+        assert!(compiles(&quick_both_source(set, own), s!("fill_both")), "both, {set:?}, apart: {own}");
         for mode in [1, 2] {
-            assert!(compiles(&quick_despeckle_source(mode, own), s!("despeckle")), "specks {mode}, apart: {own}");
+            assert!(compiles(&quick_despeckle_source(set, mode, own), s!("despeckle")), "specks {mode}, {set:?}, apart: {own}");
         }
     }
     assert!(compiles(&apart(SMOOTH_SOURCE), s!("smooth")));
@@ -96,16 +96,27 @@ impl Dice {
     }
 
     /// A float of the light's format: five bits of exponent near `level` over `fraction` bits.
-    fn float(&mut self, level: u32, fraction: u32) -> u32 {
-        let exponent = level + self.roll() % 3;
+    fn float(&mut self, level: u32, unlike: u32, fraction: u32) -> u32 {
+        let exponent = level + self.roll() % unlike;
         (exponent << fraction) | (self.roll() % (1 << fraction))
     }
 }
 
+/// What the passes are run over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scene {
+    /// Lit in blotches, a fifth of the pixels empty: sums nearly everywhere.
+    Rough,
+    /// Even light with few holes, as most of a real picture is: the fill of [`Set::Skip`] leaves much of it out.
+    Calm,
+}
+
 /// The light, the specular light and the depth of a made-up scene: slanted surfaces with steps between them and a sky,
-/// lit in blotches with a fifth of the pixels empty, and a few that are not finite.
-fn scene([w, h]: [u32; 2]) -> [Vec<u32>; 3] {
+/// lit as `kind` says, and a few pixels that are not finite.
+fn scene(kind: Scene, [w, h]: [u32; 2]) -> [Vec<u32>; 3] {
     let mut dice = Dice(0x9e37_79b9);
+    // Of how many pixels one is empty, and how many powers of two the light of neighbours is spread over.
+    let (empty, unlike) = if kind == Scene::Rough { (5, 3) } else { (60, 1) };
     let (mut light, mut shine, mut depth) = (Vec::new(), Vec::new(), Vec::new());
     for y in 0..h {
         for x in 0..w {
@@ -113,16 +124,16 @@ fn scene([w, h]: [u32; 2]) -> [Vec<u32>; 3] {
             let far = if surface == 0 && y < h / 3 { 0.0 } else { 0.02 + surface as f32 * 0.03 + x as f32 * 1e-5 };
             depth.push(f32::to_bits(far));
             let level = 9 + (x / 50 + y / 40) % 8;
-            let lit = dice.float(level, 6) | (dice.float(level, 6) << 11) | (dice.float(level, 5) << 22);
-            light.push(if dice.one_in(5) {
+            let lit = dice.float(level, unlike, 6) | (dice.float(level, unlike, 6) << 11) | (dice.float(level, unlike, 5) << 22);
+            light.push(if dice.one_in(empty) {
                 0
             } else if dice.one_in(3000) {
                 31 << 6
             } else {
                 lit
             });
-            let shines = dice.float(level, 27);
-            shine.push(if dice.one_in(5) { 0 } else { shines });
+            let shines = dice.float(level, unlike, 27);
+            shine.push(if dice.one_in(empty) { 0 } else { shines });
         }
     }
     [light, shine, depth]
@@ -229,8 +240,8 @@ const ROUNDS: usize = 48;
 /// What a set of passes left: the light, the specular light, and the middle one of its times in microseconds.
 type Left = ([Vec<u32>; 2], f64);
 
-/// Runs the two sets over [`scene`].
-fn run(device: &ID3D12Device, size: [u32; 2], sets: [&[Turn]; 2]) -> [Left; 2] {
+/// Runs the two sets over a [`scene`].
+fn run(device: &ID3D12Device, kind: Scene, size: [u32; 2], sets: [&[Turn]; 2]) -> [Left; 2] {
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     let formats = [DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT];
     let given = formats.map(|format| texture(device, size, format));
@@ -242,7 +253,7 @@ fn run(device: &ID3D12Device, size: [u32; 2], sets: [&[Turn]; 2]) -> [Left; 2] {
     let (times, times_at) = buffer(device, 8 * stamps as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     let [w, h] = size.map(|side| side as usize);
     let row = pitch(size[0]) as usize;
-    for (at, image) in scene(size).iter().enumerate() {
+    for (at, image) in scene(kind, size).iter().enumerate() {
         for (y, line) in image.chunks_exact(w).enumerate() {
             // SAFETY: row `y` of image `at`, inside the mapped buffer.
             unsafe {
@@ -251,18 +262,18 @@ fn run(device: &ID3D12Device, size: [u32; 2], sets: [&[Turn]; 2]) -> [Left; 2] {
             }
         }
     }
-    let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    let table = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: a live device; everything made here lives past the wait at the end; the mapped ranges are the buffers' own.
     unsafe {
         let views: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
+                Type: table,
                 NumDescriptors: VIEWS as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
             .expect("a heap of views");
-        let step = device.GetDescriptorHandleIncrementSize(kind) as usize;
+        let step = device.GetDescriptorHandleIncrementSize(table) as usize;
         let cpu = |at: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + at * step };
         let gpu =
             |at: usize| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: views.GetGPUDescriptorHandleForHeapStart().ptr + (at * step) as u64 };
@@ -351,16 +362,22 @@ fn run(device: &ID3D12Device, size: [u32; 2], sets: [&[Turn]; 2]) -> [Left; 2] {
 }
 
 /// Both sets over one scene: the first `written` images changed by them, the same bits in both, and the times said.
-fn compare(device: &ID3D12Device, size: [u32; 2], what: &str, plain: &[Turn], quick: &[Turn], written: usize) {
-    let [(was, before), (is, after)] = run(device, size, [plain, quick]);
-    let given = scene(size);
+fn compare(
+    device: &ID3D12Device,
+    (kind, size): (Scene, [u32; 2]),
+    what: &str,
+    [plain, quick]: [&[Turn]; 2],
+    written: usize,
+) {
+    let [(was, before), (is, after)] = run(device, kind, size, [plain, quick]);
+    let given = scene(kind, size);
     for at in 0..written {
         let changed = was[at].iter().zip(&given[at]).filter(|(a, b)| a != b).count();
         assert!(changed > was[at].len() / 100, "{what} {size:?} image {at}: only {changed} pixels written, a test of nothing");
         let other = was[at].iter().zip(&is[at]).filter(|(a, b)| a != b).count();
         assert_eq!(other, 0, "{what} {size:?} image {at}: pixels that differ, of {changed} written");
     }
-    println!("{what} {}x{}: plain {before:.1} us, quick {after:.1} us", size[0], size[1]);
+    println!("{what} {kind:?} {}x{}: plain {before:.1} us, quick {after:.1} us", size[0], size[1]);
 }
 
 #[test]
@@ -371,31 +388,51 @@ fn the_quick_passes_leave_the_same_images() {
     // SAFETY: plain creation into an out pointer of ours.
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.expect("a device");
     let device = device.expect("a device");
+    for size in [[1120, 624], [1119, 625], [1920, 1080]] {
+        for kind in [Scene::Rough, Scene::Calm] {
+            for set in [Set::Quick, Set::Skip] {
+                against_the_plain_set(&device, set, kind, size);
+            }
+        }
+    }
+}
+
+/// The same without a card, by the software device, whose times say nothing.
+#[test]
+fn the_quick_sets_leave_the_same_images_by_the_software_device() {
+    let warp = crate::ambient::tests::WarpHarness::new();
+    for kind in [Scene::Rough, Scene::Calm] {
+        for set in [Set::Quick, Set::Skip] {
+            against_the_plain_set(&warp.device, set, kind, [235, 131]);
+        }
+    }
+}
+
+/// The fill and both speck removals of `set` against the plain ones.
+fn against_the_plain_set(device: &ID3D12Device, set: Set, kind: Scene, size: [u32; 2]) {
     let turn = |source: &str, entry, words: &[u32], tables: &[usize], group| Turn {
-        pass: make_from(&device, source, entry).expect("a pass"),
+        pass: make_from(device, source, entry).expect("a pass"),
         words: words.to_vec(),
         tables: tables.to_vec(),
         group,
     };
-    for size in [[1120, 624], [1119, 625], [1920, 1080]] {
-        let [w, h] = size;
-        let level = 3;
-        let smooth = [w, h, QUICK_REACH, level];
-        let plain = [
-            turn(&apart(SMOOTH_SOURCE), s!("smooth"), &smooth, &[PLAIN, DEPTH, GIVEN], 8),
-            turn(&apart(SMOOTH_PACKED_SOURCE), s!("smooth"), &smooth, &[PLAIN + 1, DEPTH, GIVEN], 8),
-        ];
-        let both = quick_both_source(true);
-        let tables = [QUICKS, QUICKS + 1, DEPTH, GIVEN];
-        let quick = [turn(&both, s!("fill_both"), &quick_words(size, level), &tables, QUICK_GROUP)];
-        compare(&device, size, "fill", &plain, &quick, 2);
-        for mode in [1, 2] {
-            let strong = u32::from(mode == 2);
-            let plain = [turn(&apart(DESPECKLE_SOURCE), s!("despeckle"), &[w, h, strong], &[PLAIN, DEPTH, GIVEN], 8)];
-            let specks = quick_despeckle_source(mode, true);
-            let tables = [QUICKS, DEPTH, GIVEN];
-            let quick = [turn(&specks, s!("despeckle"), &quick_words(size, strong), &tables, QUICK_GROUP)];
-            compare(&device, size, if strong != 0 { "specks, strong" } else { "specks" }, &plain, &quick, 1);
-        }
+    let [w, h] = size;
+    let level = 3;
+    let smooth = [w, h, QUICK_REACH, level];
+    let plain = [
+        turn(&apart(SMOOTH_SOURCE), s!("smooth"), &smooth, &[PLAIN, DEPTH, GIVEN], 8),
+        turn(&apart(SMOOTH_PACKED_SOURCE), s!("smooth"), &smooth, &[PLAIN + 1, DEPTH, GIVEN], 8),
+    ];
+    let both = quick_both_source(set, true);
+    let tables = [QUICKS, QUICKS + 1, DEPTH, GIVEN];
+    let quick = [turn(&both, s!("fill_both"), &quick_words(size, level), &tables, QUICK_GROUP)];
+    compare(device, (kind, size), &format!("fill, {set:?}"), [&plain, &quick], 2);
+    for mode in [1, 2] {
+        let strong = u32::from(mode == 2);
+        let plain = [turn(&apart(DESPECKLE_SOURCE), s!("despeckle"), &[w, h, strong], &[PLAIN, DEPTH, GIVEN], 8)];
+        let specks = quick_despeckle_source(set, mode, true);
+        let tables = [QUICKS, DEPTH, GIVEN];
+        let quick = [turn(&specks, s!("despeckle"), &quick_words(size, strong), &tables, QUICK_GROUP)];
+        compare(device, (kind, size), &format!("specks {mode}, {set:?}"), [&plain, &quick], 1);
     }
 }

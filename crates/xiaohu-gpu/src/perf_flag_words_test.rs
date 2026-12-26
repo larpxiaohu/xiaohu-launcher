@@ -57,7 +57,6 @@ const SWITCHES: &[Row] = &[
     ("XIAOHU_BTREE_RANGE_FAST", false, btree_range_fast),
     ("XIAOHU_BUF_COMMIT_POOL", false, buf_commit_pool),
     ("XIAOHU_BUILT_REUSE_FAST", false, built_reuse_fast),
-    ("XIAOHU_BURY_INPLACE", true, bury_inplace),
     ("XIAOHU_BYTE_VIEW_WORD_HASH", false, byte_view_word_hash),
     ("XIAOHU_CACHE_KEY_SCOPED", true, cache_key_scoped),
     ("XIAOHU_CAPTURE_ASYNC", true, || after(init_capture_async, capture_async)),

@@ -270,6 +270,8 @@ pub(crate) fn listed(n: u64) -> bool {
             std::fs::remove_file(f.join("now")).is_ok()
         };
         if triggered {
+            #[cfg(feature = "diagnostics")]
+            crate::framerec::arm();
             NOW.store(n + 2, Relaxed);
         }
     }
@@ -287,6 +289,18 @@ pub(crate) fn listed(n: u64) -> bool {
 /// stays empty.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
+    if crate::framerec::on() {
+        let what = what();
+        crate::framerec::title(list, &what);
+        op_listed(list, || what);
+        return;
+    }
+    op_listed(list, what);
+}
+
+/// [`op`]'s line in the frame's own file.
+#[cfg(feature = "diagnostics")]
+fn op_listed(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
     if dump_setting() == Some(false) {
         return;

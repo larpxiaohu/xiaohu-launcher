@@ -385,6 +385,12 @@ struct SettingsKeyInputs<'a> {
     /// Whether list words go in the user data (`XIAOHU_USER_TABLE_WORDS`): only
     /// with [`SettingsKeyInputs::user_data_dense`].
     user_table_words: bool,
+    /// Whether raw views' shifts come from the list words (`XIAOHU_SHIFT_WORDS`), as
+    /// `xiaohu_shader::emit::shift_words_asked` answers it for the process.
+    shift_words: bool,
+    /// Whether the words go to the entries read most (`XIAOHU_USER_TABLE_HOT`): only
+    /// with [`SettingsKeyInputs::user_table_words`].
+    user_table_hot: bool,
     /// Opt-in NVIDIA/visual translator switches (each hashed into the cache key
     /// only when ON so default-OFF keys stay byte-identical).
     nvidia_promoted_zero: bool,
@@ -392,6 +398,7 @@ struct SettingsKeyInputs<'a> {
     deriv_lanes: bool,
     road_sample_grad: bool,
     mesh_fold: bool,
+    mesh_flat: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
 }
 
@@ -437,6 +444,7 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "XIAOHU_MESH_EDGE_FLAGS",
     "XIAOHU_MESH_FOLD",
     "VICTORY_MESH_FOLD",
+    "XIAOHU_MESH_FLAT",
     "XIAOHU_DEFER_DISCARDS",
     "VICTORY_DEFER_DISCARDS",
     "XIAOHU_DIRECT_BINDINGS",
@@ -507,6 +515,8 @@ const NORMALIZED_SWITCHES: &[&str] = &[
     "XIAOHU_HOST_F32TOF16",
     "XIAOHU_USER_DATA_DENSE",
     "XIAOHU_USER_TABLE_WORDS",
+    "XIAOHU_SHIFT_WORDS",
+    "XIAOHU_USER_TABLE_HOT",
 ];
 
 /// Canonicalizes `xiaohu_shader::SWITCHES` from `lookup`:
@@ -645,7 +655,13 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         hash_tagged(hash, b"opt", b"user_data_dense", &[1]);
         if settings.user_table_words {
             hash_tagged(hash, b"opt", b"user_table_words", &[1]);
+            if settings.user_table_hot {
+                hash_tagged(hash, b"opt", b"user_table_hot", &[1]);
+            }
         }
+    }
+    if settings.shift_words {
+        hash_tagged(hash, b"opt", b"shift_words", &[1]);
     }
     if settings.nvidia_promoted_zero {
         hash_tagged(hash, b"opt", b"nvidia_promoted_zero", &[1]);
@@ -661,6 +677,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     }
     if settings.mesh_fold {
         hash_tagged(hash, b"opt", b"mesh_fold", &[1]);
+    }
+    if settings.mesh_flat {
+        hash_tagged(hash, b"opt", b"mesh_flat", &[1]);
     }
 
     for (&name, value) in settings.extra_switches {
@@ -748,11 +767,14 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         sampler_sec_bias: crate::sampler::sec_bias_mode().cache_key(),
         user_data_dense,
         user_table_words,
+        shift_words: xiaohu_shader::emit::shift_words_asked(),
+        user_table_hot: xiaohu_shader::emit::user_table_hot(),
         nvidia_promoted_zero: xiaohu_shader::emit::nvidia_promoted_zero(),
         quad_mask_zero: xiaohu_shader::emit::quad_mask_zero(),
         deriv_lanes: xiaohu_shader::emit::deriv_lanes(),
         road_sample_grad: xiaohu_shader::emit::road_sample_grad(),
         mesh_fold: xiaohu_shader::emit::mesh_fold_asked(),
+        mesh_flat: xiaohu_shader::emit::mesh_flat_asked(),
         extra_switches: &extra_switches,
     };
     f(&settings)
@@ -851,6 +873,15 @@ fn log_amd_translator_guards_once() {
             });
         }
     }
+    if xiaohu_shader::emit::user_table_hot() {
+        let swaps = xiaohu_shader::emit::user_table_swaps();
+        if swaps > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(swaps, "XIAOHU_USER_TABLE_HOT=1: fixed list words exchanged so far in translation");
+            });
+        }
+    }
     if xiaohu_shader::emit::nvidia_promoted_zero() {
         let sites = xiaohu_shader::emit::nvidia_promoted_zero_count();
         if sites > 0 {
@@ -933,10 +964,10 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
 /// (`crate::shader_replace`), with its user data at the console layout's
 /// places (`xiaohu_shader::emit::with_console_layout`), from the cache when
 /// there is one: an entry of its own, so the dense translation of the same
-/// container is never taken for it. Needed only while the dense layout is on
-/// (`XIAOHU_USER_DATA_DENSE`); otherwise this is the program's translation.
+/// container is never taken for it. Needed only while a switch makes the two differ
+/// (`xiaohu_shader::emit::moves_user_data`); otherwise this is the program's translation.
 pub(crate) fn host_shader_console_layout(container: &[u8]) -> Result<HostShader, String> {
-    if !xiaohu_shader::emit::user_data_dense() {
+    if !xiaohu_shader::emit::moves_user_data() {
         return host_shader(container);
     }
     let translate = |c: &[u8]| {
@@ -949,6 +980,32 @@ pub(crate) fn host_shader_console_layout(container: &[u8]) -> Result<HostShader,
         (false, false) => "shader-console-layout-unlifted.dxil",
         (true, true) => "shader-console-layout-lean.dxil",
         (false, true) => "shader-console-layout-unlifted-lean.dxil",
+    };
+    translation(container, id, translate)
+}
+
+/// The translation of one of the heavy programs with dense user data and list words
+/// (`xiaohu_shader::emit::with_list_words`) in a process whose other programs keep the console
+/// layout, from the cache when there is one: an entry of its own, so that the settings digest, and
+/// with it every other program's entry, stays what it was.
+pub(crate) fn host_shader_list_words(container: &[u8]) -> Result<HostShader, String> {
+    if xiaohu_shader::emit::user_table_words() {
+        return host_shader(container);
+    }
+    let translate = |c: &[u8]| {
+        xiaohu_shader::emit::with_list_words(|| xiaohu_shader::emit::translate(c)).map_err(|e| e.to_string())
+    };
+    let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
+    let hot = xiaohu_shader::emit::with_list_words(xiaohu_shader::emit::user_table_hot);
+    let id = match (xiaohu_shader::emit::hw_rt_lift(), lean, hot) {
+        (true, false, false) => "shader-list-words.dxil",
+        (false, false, false) => "shader-list-words-unlifted.dxil",
+        (true, true, false) => "shader-list-words-lean.dxil",
+        (false, true, false) => "shader-list-words-unlifted-lean.dxil",
+        (true, false, true) => "shader-list-words-hot.dxil",
+        (false, false, true) => "shader-list-words-unlifted-hot.dxil",
+        (true, true, true) => "shader-list-words-lean-hot.dxil",
+        (false, true, true) => "shader-list-words-unlifted-lean-hot.dxil",
     };
     translation(container, id, translate)
 }

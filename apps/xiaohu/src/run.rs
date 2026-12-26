@@ -610,6 +610,11 @@ pub fn run(
         crate::hooks::record_set_guard(&hash, image.base(), image.info().size_of_image as usize);
     }
     crate::hooks::frame_batch_take(&hash, image.base());
+    let sections = image.info().sections.iter().map(|s| (s.name.as_str(), s.rva, s.virtual_size));
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { crate::stale_job::install(&hash, image.base(), crate::stale_job::constant_data(sections)) };
+    // SAFETY: as above.
+    unsafe { crate::bare_vehicle::install(&hash, image.base()) };
     crate::hooks::stream_stop(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
@@ -673,6 +678,14 @@ pub fn run(
     unsafe { xiaohu_hle::moment_feed::install(&hash, image.base()) };
     crate::hooks::viewports(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    // Things just made count as standing still, for the smoothing of the ray-traced sun shadows
+    // (XIAOHU_FIRST_MOVE, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::first_move::install(&hash, image.base()) };
+    // Hair in the sun shadowed as hair at every setting of the ray-traced local shadows
+    // (XIAOHU_HAIR_SUN_SHADOWS, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::hair_shadows::install(&hash, image.base()) };
     let weather_status = crate::hooks::weather(&hash, image.base(), image.info().size_of_image as usize);
     let _sun_shadow_status =
         crate::hooks::sun_shadow_rate(&hash, image.base(), image.info().size_of_image as usize);
@@ -760,16 +773,21 @@ pub fn run(
     let _achievements = xiaohu_hle::achievements::start();
     let _keep_awake = crate::keepawake::start();
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    xiaohu_loader::before_thread_teardown(xiaohu_hle::modules::lifecycle::seal_saves_before_exit);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, || {
             xiaohu_gpu::mainwake::mark_main();
             xiaohu_hle::modules::placement::title_thread();
         })? };
+    // Once title code can run, a worker or a CRT exit callback can still
+    // touch the saves after run returns. Let process teardown close the
+    // two file handles so another game or import cannot race those writes.
+    std::mem::forget(_saves_in_use);
     xiaohu_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    xiaohu_hle::modules::lifecycle::finish_saves_before_exit();
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     drop(_keep_awake);
     crate::outln!("title exited with {code}");

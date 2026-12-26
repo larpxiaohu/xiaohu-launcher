@@ -97,6 +97,7 @@ use crate::host::HostList;
 
 pub(crate) mod dirty_stages;
 pub(crate) mod drop_covered;
+pub(crate) mod let_go;
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -325,6 +326,102 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     pub(crate) flags: u32,
+}
+
+impl Texture {
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
+
+    /// An entry between two reads of a resource that is only a number.
+    #[cfg(test)]
+    pub(crate) fn between_reads_for_test(resource: usize) -> Texture {
+        Texture {
+            sync: [SYNC_ALL; 2],
+            access: [ACCESS_COMMON; 2],
+            layout: [LAYOUT_COMMON; 2],
+            resource: resource as *mut core::ffi::c_void,
+            sub: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+        }
+    }
+
+    /// The same entry between all work before it and all work behind it, whatever
+    /// the list held where it was recorded.
+    pub(crate) fn between_all(mut self) -> Texture {
+        if !self.changes_hands() {
+            self.sync = [SYNC_ALL; 2];
+        }
+        self
+    }
+
+    /// Whether memory comes into use, is given up or thrown away by it, or it is
+    /// one half of a split barrier: what must stay where it was recorded.
+    pub(crate) fn changes_hands(&self) -> bool {
+        changes_hands(self.sync, self.access, self.layout, self.flags)
+    }
+}
+
+fn changes_hands(sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> bool {
+    const SPLIT: u32 = 0x8000_0000;
+    flags != 0
+        || layout.contains(&LAYOUT_UNDEFINED)
+        || access.contains(&ACCESS_NO_ACCESS)
+        || sync.iter().any(|s| s & SPLIT != 0)
+}
+
+/// The resources a title call `(count, groups)` names, to `see`, each with
+/// whether its entry [`changes_hands`]. False: not every entry was understood.
+pub(crate) fn named_in(count: u32, groups: *const u8, mut see: impl FnMut(usize, bool)) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return count == 0;
+    }
+    // SAFETY: the title passes `count` groups, each with its records.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    for group in groups {
+        if group.count == 0 {
+            continue;
+        }
+        if group.records.is_null() || group.count > MOST_RECORDS {
+            return false;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: as above.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                for r in records {
+                    see(r.resource, changes_hands(r.sync, r.access, [0, 0], 0));
+                }
+            }
+            GROUP_TEXTURE => {
+                // SAFETY: as above.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize) };
+                for r in records {
+                    see(r.resource, changes_hands(r.sync, r.access, r.layout, r.flags));
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// One `Barrier` call on the host list `list`, as given ([`crate::fill_waits`]).
+///
+/// # Safety
+/// `list` is an open host list, and lives.
+pub(crate) unsafe fn record_raw(
+    list: *mut core::ffi::c_void,
+    globals: &[Global],
+    buffers: &[Buffer],
+    textures: &[Texture],
+) {
+    // SAFETY: the caller's word.
+    if let Some(list) = unsafe { ID3D12GraphicsCommandList7::from_raw_borrowed(&list) } {
+        record_as_given(list, globals, buffers, textures);
+    }
 }
 
 /// Both layouts allow shader reads, but only the direct one allows depth reads.
@@ -1289,6 +1386,133 @@ pub(crate) fn compute_record(kind: u32, words: &[u64]) -> bool {
     }
 }
 
+/// [`compute_record`] of every barrier of the title's call `(count, groups)`.
+pub(crate) fn compute_groups(count: u32, groups: *const u8) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return false;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().filter(|g| g.count != 0).all(|g| {
+        let bytes = match g.kind {
+            0 => size_of::<Global>(),
+            GROUP_BUFFER => size_of::<BufferRecord>(),
+            GROUP_TEXTURE => size_of::<TextureRecord>(),
+            _ => return false,
+        };
+        if g.records.is_null() || g.count > MOST_RECORDS {
+            return false;
+        }
+        // SAFETY: the group holds `count` records of whole, aligned words.
+        let words = unsafe { std::slice::from_raw_parts(g.records.cast::<u64>(), bytes / 8 * g.count as usize) };
+        words.chunks_exact(bytes / 8).all(|record| compute_record(g.kind, record))
+    })
+}
+
+#[test]
+fn a_call_goes_on_a_compute_list_only_as_a_whole() {
+    let texture = |layout: [u32; 2]| TextureRecord {
+        sync: [SYNC_COMPUTE_SHADING; 2],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        layout,
+        resource: 0,
+        sub: [u32::MAX, 0, 0, 0, 0, 0],
+        flags: 0,
+        _pad: 0,
+    };
+    let good = [texture([LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE]); 2];
+    let mixed = [good[0], texture([LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE])];
+    let group = |records: &[TextureRecord]| Group { kind: GROUP_TEXTURE, count: 2, records: records.as_ptr().cast() };
+    let asks = |groups: &[Group]| compute_groups(groups.len() as u32, groups.as_ptr().cast());
+    assert!(asks(&[group(&good)]));
+    assert!(!asks(&[group(&good), group(&mixed)]));
+    assert!(!asks(&[Group { records: std::ptr::null(), ..group(&good) }]));
+    assert!(!compute_groups(1, std::ptr::null()));
+}
+
+/// A piece of a lane begins (`crate::lanes`): behind what the pieces before it
+/// wrote on its queue. The title's barrier between them may stand in a list that
+/// went to the graphics queue.
+pub(crate) fn piece_begins(list: &HostList) {
+    let g = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT],
+        access: [
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_INDIRECT_ARGUMENT,
+        ],
+    };
+    list.noted_barrier();
+    record(&list.list7, &[g], &[]);
+    dirty_stages::observe_global(list, g);
+}
+
+/// A piece of a lane that may outlast its submission ends: the title's own compute
+/// may be next on the queue, and has no barrier for it, since on the title's side
+/// the piece ran on another queue. For whatever that begins with: a copy, a clear
+/// or a structure build too.
+pub(crate) fn piece_ends(list: &HostList) {
+    let g = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+    list.noted_barrier();
+    record(&list.list7, &[g], &[]);
+    dirty_stages::observe_global(list, g);
+}
+
+/// For a layout of the graphics queue's own in which programs may use a texture,
+/// the one that both queues know and that holds the same use by programs.
+pub(crate) fn both_queues(layout: u32) -> Option<u32> {
+    match layout {
+        LAYOUT_DIRECT_COMMON => Some(LAYOUT_COMMON),
+        LAYOUT_DIRECT_GENERIC_READ => Some(LAYOUT_GENERIC_READ),
+        LAYOUT_DIRECT_UNORDERED_ACCESS => Some(LAYOUT_UNORDERED_ACCESS),
+        LAYOUT_DIRECT_SHADER_RESOURCE => Some(LAYOUT_SHADER_RESOURCE),
+        _ => None,
+    }
+}
+
+/// For a texture with its subresources in `layouts`: the barriers of the graphics
+/// queue that take them ahead of a piece of a lane to layouts of both queues, and
+/// those behind it back ([`both_queues`]). None for what stands in another layout.
+pub(crate) fn around_piece(texture: *mut core::ffi::c_void, layouts: &[u32]) -> Vec<[Texture; 2]> {
+    let pair = |sub: [u32; 6], layout: u32| {
+        let both = both_queues(layout)?;
+        let to = |layout| Texture {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            layout,
+            resource: texture,
+            sub,
+            flags: 0,
+        };
+        Some([to([layout, both]), to([both, layout])])
+    };
+    match layouts {
+        [first, rest @ ..] if rest.iter().all(|l| l == first) => pair(WHOLE, *first).into_iter().collect(),
+        _ => layouts.iter().zip(0..).filter_map(|(&layout, index)| pair([index, 0, 0, 0, 0, 0], layout)).collect(),
+    }
+}
+
+#[test]
+fn a_texture_goes_to_a_layout_of_both_queues_and_back_as_it_was() {
+    let around = |layouts: &[u32]| around_piece(std::ptr::null_mut(), layouts);
+    for own in 0..=30 {
+        let Some(both) = both_queues(own) else {
+            assert!(around(&[own]).is_empty());
+            continue;
+        };
+        assert!(!is_native_compute_layout(own) && is_native_compute_layout(both), "{own}");
+        // (As one barrier of the whole texture where all of it stands alike.)
+        let [[there, back]] = around(&[own, own])[..] else { panic!("{own}") };
+        assert_eq!((there.layout, back.layout), ([own, both], [both, own]));
+        assert_eq!((there.sub, back.sub), (WHOLE, WHOLE));
+    }
+    // The depth plane read, the stencil plane a target; three levels, one of them.
+    let depth = around(&[LAYOUT_DIRECT_GENERIC_READ, LAYOUT_DEPTH_STENCIL_WRITE]);
+    assert_eq!(depth.iter().map(|b| b[0].sub[..2].to_vec()).collect::<Vec<_>>(), [[0, 0]]);
+    let levels = around(&[LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_SHADER_RESOURCE]);
+    assert_eq!(levels.iter().map(|b| b[1].sub[0]).collect::<Vec<_>>(), [2]);
+    assert!(around(&[]).is_empty());
+}
+
 /// Only accept global scopes expressible on the compute engine. Do not erase a
 /// graphics dependency to make a barrier appear legal.
 fn is_native_compute_global(g: Global) -> bool {
@@ -2080,6 +2304,10 @@ pub(crate) struct Read {
     /// texture barriers via `layout_sync_access`, and coalesce globals within
     /// each `Barrier` call.
     narrow_buffers: bool,
+    /// `XIAOHU_LET_GO_JOINED`, read once a call ([`let_go`]).
+    let_go_joined: bool,
+    /// `zero_fill=0` of `XIAOHU_AT`, read once a call (`crate::discard_zero::ask_fill`).
+    fills_left_out: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -2519,11 +2747,14 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let mut before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
-        let (mut after, terminal, tex_narrowed) =
+        let (mut after, mut terminal, tex_narrowed) =
             after_side_for(r.layout[1], r.access[1], r.sync[1], depth_unordered, self.narrow_buffers, self.direct);
         if copy.srv_exact() {
             before = exact_read(r.layout[0], before);
             after = exact_read(r.layout[1], after);
+        }
+        if self.let_go_joined {
+            (after.2, terminal) = let_go::after(after.0, copy.pool_span(), after.2, terminal);
         }
         if tex_narrowed && !self.verify_shadow {
             NARROW_BUF_TEX_TERMINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2607,6 +2838,16 @@ impl Read {
         } else {
             taken
         };
+        // (A compute list clears nothing: only its copies are fills.)
+        let fills = taken == Taken::Copied || (self.direct && taken == Taken::Cleared);
+        if fills && self.fills_left_out {
+            if !self.verify_shadow {
+                crate::discard_zero::note_fill_left_out();
+            }
+            // The title's own barrier stands, with its wait and its discard.
+            preserve_skipped_discard_transition(r.layout, sync_before, flags);
+            return true;
+        }
         if self.direct {
             if matches!(taken, Taken::Cleared | Taken::Copied) && !crate::discard_zero::mode().is_off() {
                 match crate::discard_zero::classify(&desc, r.layout[1], r.sub, !self.verify_shadow) {
@@ -2852,11 +3093,14 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let mut before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
-        let (mut after, terminal, tex_narrowed) =
+        let (mut after, mut terminal, tex_narrowed) =
             after_side_for(r.layout[1], r.access[1], r.sync[1], depth_unordered, self.narrow_buffers, self.direct);
         if copy.srv_exact() {
             before = exact_read(r.layout[0], before);
             after = exact_read(r.layout[1], after);
+        }
+        if self.let_go_joined {
+            (after.2, terminal) = let_go::after(after.0, copy.pool_span(), after.2, terminal);
         }
         if tex_narrowed && !self.verify_shadow {
             NARROW_BUF_TEX_TERMINAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5227,6 +5471,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
         read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         read.narrow_indirect_clamp = crate::perf_flags::indirect_clamp_narrow();
         read.narrow_buffers = crate::perf_flags::barrier_narrow_buffers();
+        read.let_go_joined = let_go::on();
+        read.fills_left_out = crate::discard_zero::fills_left_out();
         let after_full = list.after_full_barrier.load(std::sync::atomic::Ordering::Relaxed);
         let keep_cp_reads = crate::perf_flags::barrier_keep_indirect_reads();
         match mode {
@@ -5244,6 +5490,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> In
                     fast.direct = read.direct;
                     fast.narrow_indirect_clamp = read.narrow_indirect_clamp;
                     fast.narrow_buffers = read.narrow_buffers;
+                    fast.let_go_joined = read.let_go_joined;
+                    fast.fills_left_out = read.fills_left_out;
                     fast.verify_shadow = true;
                     read_fused_with(count, groups, fast, linear, after_full, keep_cp_reads);
                     verify_reads_equal(read, fast);
