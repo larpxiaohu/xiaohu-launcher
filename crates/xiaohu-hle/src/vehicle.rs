@@ -332,6 +332,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         // SAFETY: the caller's promise.
         unsafe { install_auto_center(base, ac_mode) };
     }
+    // SAFETY: the caller's promise.
+    unsafe { gameinput::prompted::install(blake3_hex, base) };
 }
 
 /// # Safety
@@ -556,6 +558,21 @@ pub(crate) unsafe fn picture_signs(base: usize) -> [bool; 3] {
     }
 }
 
+/// Whether a fade runs that covers nothing: its first frame, or one that stays
+/// behind. [`picture_signs`] counts it as a fade; the log tells the two apart.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn fade_covers_nothing(base: usize) -> bool {
+    // SAFETY: `.data` globals of that image; the title writes them meanwhile.
+    unsafe {
+        let bare = |at: usize| ((base + at) as *const f32).read_volatile() <= 0.0;
+        ((base + FADE_RUNS) as *const i32).read_volatile() >= 0
+            && bare(FADE_COVERS)
+            && bare(FADE_DRAWN)
+    }
+}
+
 unsafe fn seat_in(base: usize) -> Seat {
     // SAFETY: the 1.0.2.1 image's local player, then its entity state,
     // each pointer checked before it is read through.
@@ -574,6 +591,15 @@ unsafe fn seat_in(base: usize) -> Seat {
             }
         }
     }
+}
+
+/// Whether the local player sits in a vehicle.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn rides(base: usize) -> bool {
+    // SAFETY: the caller's.
+    unsafe { seat_in(base) != Seat::None }
 }
 
 /// The image whose state may be read (0: none, or not build 1.0.2.1).
@@ -693,6 +719,22 @@ pub(crate) unsafe fn player_on_foot_at(base: usize) -> Option<[f64; 3]> {
             return None;
         }
         unpack_place(((player + ENTITY_PLACE_OFF) as *const [f32; 4]).read_unaligned())
+    }
+}
+
+/// Where the local player is, whatever they do and whichever camera draws. For any thread, so all
+/// of it is read with care.
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn player_at(base: usize) -> Option<[f64; 3]> {
+    // SAFETY: the 1.0.2.1 image's local player, read through the kernel.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || peek::<true, u8>(player + 0x30) != Some(ENTITY_TYPE_PED) {
+            return None;
+        }
+        peek::<true, [f32; 4]>(player + ENTITY_PLACE_OFF).and_then(unpack_place)
     }
 }
 
@@ -1385,8 +1427,15 @@ mod tests {
         arena[CAM_FRAME_FLAGS] = 0x33;
         assert_eq!(read(), [false; 3], "other flags of the camera's frame");
         // A fade from its first frame, held black, and what is still drawn of it.
+        // SAFETY: `arena` reaches past the last of them.
+        let bare = || unsafe { fade_covers_nothing(base) };
+        assert!(!bare(), "none runs");
         write_u32(&mut arena, FADE_RUNS, 0);
         assert_eq!(read(), [false, false, true]);
+        assert!(bare());
+        write_u32(&mut arena, FADE_COVERS, 0.5f32.to_bits());
+        assert!(!bare());
+        write_u32(&mut arena, FADE_COVERS, 0);
         write_u32(&mut arena, FADE_RUNS, u32::MAX);
         for at in [FADE_COVERS, FADE_DRAWN] {
             for part in [0.01f32, 1.0, f32::NAN] {

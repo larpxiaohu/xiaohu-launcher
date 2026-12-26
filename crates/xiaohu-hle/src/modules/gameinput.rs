@@ -38,6 +38,7 @@ pub mod mouse;
 mod pedals;
 mod drop_pause;
 mod playstation;
+pub(crate) mod prompted;
 mod script;
 mod sdl;
 mod stats;
@@ -436,7 +437,9 @@ fn default_on_zero_off(
     primary: Option<&std::ffi::OsStr>,
     alias: Option<&std::ffi::OsStr>,
 ) -> bool {
-    primary.or(alias).is_none_or(|v| v != "0")
+    // The names are only for the warning about a word that is none.
+    xiaohu_core::switch::asked_either_in("XIAOHU input switch", primary, "VICTORY input switch", alias)
+        .unwrap_or(true)
 }
 
 /// Fast input mode (default ON; `XIAOHU_INPUT_FAST=0` / `VICTORY_INPUT_FAST=0`
@@ -1076,12 +1079,13 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
 /// a single poll.
 fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, u32, Vec<u8>) {
     use crate::settings as menu;
-    // Virtual keys: F1, F10, F7, the arrows, Enter, Escape, Page Up, Page Down
+    // Virtual keys: F1, F10, F7, F3, the arrows, Enter, Escape, Page Up, Page Down
     // (Tab is handled below so Shift+Tab goes to PREV_PAGE and Tab to NEXT_PAGE).
-    const KEYS: [(u8, u32); 11] = [
+    const KEYS: [(u8, u32); 12] = [
         (0x70, menu::TOGGLE),
         (0x79, menu::TOGGLE),
         (0x76, menu::FIRST_PERSON),
+        (0x72, menu::AUTOSAVE),
         (0x26, menu::UP),
         (0x28, menu::DOWN),
         (0x25, menu::LEFT),
@@ -1104,7 +1108,7 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
     let mut held = KEYS
         .iter()
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
-        .filter(|(_, action)| *action != menu::FIRST_PERSON || !hook_keys::theirs())
+        .filter(|(_, action)| !matches!(*action, menu::FIRST_PERSON | menu::AUTOSAVE) || !hook_keys::theirs())
         .fold(0, |all, (_, action)| all | action);
     if keys.iter().any(|k| k.virtual_key == 0x09) {
         let shift = keys
@@ -1179,6 +1183,10 @@ fn menu_input(
     // The mouse wheel turned over the open menu since the last poll: it
     // scrolls the menu (and never reaches the title while the menu is open).
     menu::wheel(mouse::take_menu_wheel_steps());
+    // And what it pressed and dragged there: a row's slider.
+    if let Some(did) = mouse::take_menu_pointer() {
+        menu::pointer(did);
+    }
     match &take {
         menu::InputTake::All => mouse::clear_key_latch(),
         menu::InputTake::Swallow(mask) => mouse::clear_latched_vks(&mask.vks),
@@ -1375,6 +1383,16 @@ fn f7_is_a_script_hook_mods_key_when_one_is_loaded() {
     let with_a_mod = held();
     hook_keys::tests::THEIRS.set(None);
     assert_eq!(with_a_mod, menu::TOGGLE, "the menu's own key stays");
+}
+#[cfg(test)]
+#[test]
+fn f3_asks_for_an_autosave_and_is_a_script_hook_mods_key_too() {
+    let held = || menu_poll_state(&[None; PADS], &[KeyState { virtual_key: 0x72, ..Default::default() }]).0;
+    assert_eq!(held(), crate::settings::AUTOSAVE);
+    hook_keys::tests::THEIRS.set(Some(true));
+    let with_a_mod = held();
+    hook_keys::tests::THEIRS.set(None);
+    assert_eq!(with_a_mod, 0);
 }
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
@@ -3062,7 +3080,10 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
             use xiaohu_core::mod_api::{INPUT, Input};
             let event = Input { kind: 2, message: 0, hwnd: 0, wparam: 0, lparam: 0, pad: std::ptr::from_ref(state).cast() };
             let consume = INPUT.active() && INPUT.dispatch(&event);
-            unsafe { out.write(if consume { PadState::default() } else { *state }) };
+            let given = if consume { PadState::default() } else { *state };
+            let PadState { left_trigger, right_trigger, left_x, left_y, right_x, right_y, .. } = given;
+            xiaohu_gpu::tick_trace::note_pad([right_x, right_y, left_x, left_y, right_trigger, left_trigger]);
+            unsafe { out.write(given) };
             true
         }
         _ => false,
@@ -4217,6 +4238,12 @@ mod cpug_tests {
         assert!(!default_on_zero_off(None, Some(OsStr::new("0"))));
         assert!(!default_on_zero_off(Some(OsStr::new("0")), Some(OsStr::new("1"))));
         assert!(default_on_zero_off(Some(OsStr::new("1")), Some(OsStr::new("0"))));
+        // Every off word, as a command window writes it too; an empty one says nothing.
+        for off in ["0 ", "\"0\"", "off", "False", "no"] {
+            assert!(!default_on_zero_off(Some(OsStr::new(off)), None), "{off:?}");
+        }
+        assert!(!default_on_zero_off(Some(OsStr::new("")), Some(OsStr::new("0"))));
+        assert!(default_on_zero_off(Some(OsStr::new("")), None));
     }
 
     #[test]

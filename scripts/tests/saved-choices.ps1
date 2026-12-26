@@ -5,7 +5,8 @@
 # functions below, after resolve_settings_updates (crates\xiaohu-core\src\config.rs) and wanted / resolve_upscaler
 # (crates\xiaohu-gpu\src\dlss.rs): change those, change these. Asked of every case:
 # - As Series S the game's upscaler is never left alone (black screen).
-# - Off by hand (XIAOHU_UPSCALER) apart, a card without DLSS ends with FSR or XeSS as Series S.
+# - Off by hand (XIAOHU_UPSCALER) apart, a card without DLSS ends with FSR or XeSS as Series S. As Series X, off by hand
+#   leaves the game's upscaler alone.
 # - The script counts on frame generation exactly where the game runs it (GTX 16).
 param([string]$Only = '', [string]$Work = '', [string]$Script = '')
 $ErrorActionPreference = 'Stop'
@@ -107,6 +108,8 @@ foreach ($card in $cards) {
         $ends["$(if ($out.SeriesS) { 'S' } else { 'X' }) $up"]++
         if ($out.SeriesS -and $up -eq 'unhooked') { [void]$bad.Add("$case -> black screen") }
         if ($out.SeriesS -and $up -eq 'own' -and -not $card.Dlss -and -not $card.Name.Contains('RTX') -and $file.XIAOHU_UPSCALER -ne 'off') { [void]$bad.Add("$case -> the game's own upscaler") }
+        if ($file.XIAOHU_UPSCALER -eq 'off' -and -not $out.SeriesS -and $up -ne 'unhooked') { [void]$bad.Add("$case -> off by hand, and yet $up") }
+        if ($file.XIAOHU_UPSCALER -eq 'off' -and $opts.Res -ne '1080' -and $card.Dlss -and $out.SeriesS) { [void]$bad.Add("$case -> off by hand made it Series S") }
         if ($set.Fg -and $out.FgOn -ne (Test-GameFrameGen $e)) { [void]$bad.Add("$case -> frame generation: script $($out.FgOn), game $(-not $out.FgOn)") }
     } } }
     Write-Host "$(if ($bad.Count) { 'FAIL' } else { 'ok  ' }) $($card.Id): $count cases; $(($ends.Keys | Sort-Object | ForEach-Object { "$_ $($ends[$_])" }) -join ', ')"

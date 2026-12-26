@@ -192,6 +192,19 @@ fn descs(at: u64, count: u32) -> Option<Vec<Desc>> {
     Some(d)
 }
 
+/// The instances of the top level `job` would build, for the tick trace
+/// (`crate::tick_trace`): only a list that lies in title memory alone.
+pub(super) fn trace_around(job: &Job) {
+    if !job.top || job.count == 0 || !crate::tick_trace::counts_around() {
+        return;
+    }
+    if let Some((at, false)) = job.listed
+        && let Some(descs) = descs(at, job.count)
+    {
+        crate::tick_trace::note_around(&descs);
+    }
+}
+
 fn bottom_of(d: &Desc) -> u64 {
     u64::from(d[14]) | u64::from(d[15]) << 32
 }

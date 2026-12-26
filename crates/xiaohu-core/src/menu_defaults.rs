@@ -24,6 +24,8 @@ pub const FAST_DETAIL: bool = false;
 pub const ROAD_AHEAD: bool = false;
 /// "Console pace for hidden work" (`XIAOHU_CONSOLE_PACE`, `crate::console_pace`).
 pub const CONSOLE_PACE: bool = false;
+/// "Stand where I saved (experimental)" (`XIAOHU_SAVED_PLACE`, `apps/xiaohu` `saved_place.rs`).
+pub const SAVED_PLACE: bool = false;
 /// "Quicker controls (experimental)" (`XIAOHU_BRAIN`, `xiaohu_gpu::brain`).
 pub const ADAPTIVE_FRAME: bool = false;
 /// "Neural forecast (experimental)" (`XIAOHU_BRAIN_NEURAL`, `xiaohu_gpu::brain`).
@@ -32,3 +34,7 @@ pub const NEURAL_FORECAST: bool = false;
 pub const SKIP_HIDDEN: bool = false;
 /// "Tune for this PC (experimental)" (`XIAOHU_TUNE`, `xiaohu_gpu::tuner`).
 pub const TUNE_PC: bool = false;
+/// "Phone photos as files" (`XIAOHU_PHONE_PHOTOS`, `xiaohu_hle::phone_photos`).
+pub const PHONE_PHOTOS: bool = false;
+/// "Fresh autosave before missions (experimental)" (`XIAOHU_FRESH_AUTOSAVE`, `xiaohu_hle::fresh_autosave`).
+pub const FRESH_AUTOSAVE: bool = false;

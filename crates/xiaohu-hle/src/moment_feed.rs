@@ -18,8 +18,8 @@
 //!
 //! `XIAOHU_MOMENT_PROBE=1` logs each change of what is read, on both threads.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use xiaohu_gpu::guard::{self, sign};
@@ -63,8 +63,10 @@ mod raw {
     /// though there is a player and nothing is paused.
     pub const NO_HUD: u32 = 1 << 24;
     pub const NO_CONTEXT: u32 = 1 << 25;
+    /// Beside `FADE`: it covers nothing. Only for the log.
+    pub const FADE_BARE: u32 = 1 << 26;
 
-    pub const NAMES: [&str; 26] = [
+    pub const NAMES: [&str; 27] = [
         "front end",
         "user pause",
         "menu pause",
@@ -91,6 +93,7 @@ mod raw {
         "fade",
         "no HUD",
         "no context",
+        "fade that covers nothing",
     ];
 }
 
@@ -187,6 +190,23 @@ fn signs_of(raw: u32) -> u32 {
     signs
 }
 
+/// For the hold's line in the log (`guard::note_read`): of what was read, that
+/// which by itself makes the tick the title's own. A fade is told as one of two.
+fn lets_go(raw: u32) -> u32 {
+    static BITS: OnceLock<u32> = OnceLock::new();
+    let bits = *BITS.get_or_init(|| {
+        (0..raw::NAMES.len())
+            .map(|i| 1u32 << i)
+            .filter(|&bit| signs_of(bit) & guard::OWN_WAY != 0)
+            .sum()
+    });
+    if raw & raw::FADE_BARE != 0 {
+        raw & bits & !raw::FADE | raw::FADE_BARE
+    } else {
+        raw & bits
+    }
+}
+
 /// Whether the player plays, as `Moment::playing` means it.
 fn playing(signs: u32) -> bool {
     signs
@@ -225,11 +245,12 @@ fn bits_of(on: &[(bool, u32)]) -> u32 {
 /// `base` is the mapped 1.0.2.1 image.
 unsafe fn look_at_image(base: usize) -> u32 {
     // SAFETY: the caller's.
-    let (stops, other_camera, [scene, cut, fade]) = unsafe {
+    let (stops, other_camera, [scene, cut, fade], bare) = unsafe {
         (
             crate::vehicle::stops(base),
             crate::vehicle::other_camera_draws(base),
             crate::vehicle::picture_signs(base),
+            crate::vehicle::fade_covers_nothing(base),
         )
     };
     bits_of(&[
@@ -244,6 +265,7 @@ unsafe fn look_at_image(base: usize) -> u32 {
         (scene, raw::SCENE),
         (cut, raw::CUT),
         (fade, raw::FADE),
+        (fade && bare, raw::FADE_BARE),
     ])
 }
 
@@ -297,6 +319,22 @@ unsafe fn look(base: usize, whole: bool) -> Look {
     seen
 }
 
+/// Whether the player plays and nothing else goes on: no menu, map, scene, fade,
+/// pause, loading or aiming, and all of it could be read. (A fade that covers
+/// nothing may stay behind for ever and counts for nothing.)
+///
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+pub(crate) unsafe fn plain_play(base: usize) -> bool {
+    // SAFETY: the caller's.
+    plain(unsafe { look(base, true) }.raw)
+}
+
+fn plain(raw: u32) -> bool {
+    let bare = if raw & raw::FADE_BARE != 0 { raw::FADE } else { 0 };
+    signs_of(raw & !bare) == 0
+}
+
 /// Whether one of the switches rests work at a pace of its own, without the
 /// load governor (`xiaohu_core::console_pace` and the five it stands for).
 fn rests_by_a_switch() -> bool {
@@ -337,6 +375,37 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// For the tick trace: the title's pools of people and vehicles (a pointer to each; how many
+/// it holds at [`POOL_HOLDS`]), the hour and minute of its clock, and the two kinds of weather
+/// it mixes.
+const PEOPLE: usize = 0xABB_6918;
+const VEHICLES: usize = 0xABB_E8C8;
+const POOL_HOLDS: u64 = 0x10;
+const HOUR: usize = 0xAB5_CDC0 + 16;
+const WEATHERS: usize = 0xAB4_6190;
+
+/// # Safety
+/// `base` is the mapped 1.0.2.1 image.
+unsafe fn world(base: usize) -> xiaohu_gpu::tick_trace::World {
+    // SAFETY: globals of that image; what the pools' pointers name comes through the kernel.
+    unsafe {
+        let holds = |pool: usize| {
+            let at = ((base + pool) as *const u64).read_volatile();
+            if at == 0 {
+                return 0;
+            }
+            crate::process_memory::peek::<true, u32>(at.wrapping_add(POOL_HOLDS)).unwrap_or(0)
+        };
+        let [hour, minute] = ((base + HOUR) as *const [i32; 2]).read_volatile();
+        xiaohu_gpu::tick_trace::World {
+            people: holds(PEOPLE),
+            vehicles: holds(VEHICLES),
+            minute: hour.wrapping_mul(60).wrapping_add(minute),
+            weathers: ((base + WEATHERS) as *const [u32; 2]).read_volatile(),
+        }
+    }
+}
+
 /// Game ticks seen, for the probe.
 static TICKS: AtomicU32 = AtomicU32::new(0);
 
@@ -355,6 +424,7 @@ pub(crate) fn frame() {
     let took = from.elapsed();
     let signs = signs_of(seen.raw);
     guard::note_tick(signs);
+    guard::note_read(lets_go(seen.raw), &raw::NAMES);
     if guard::probe() {
         TICKS.fetch_add(1, Ordering::Relaxed);
         static LAST: Mutex<Last> = Mutex::new(Last::NEW);
@@ -370,6 +440,10 @@ pub(crate) fn frame() {
         input.aims = signs & (sign::AIM | sign::LOCK_ON) != 0;
     }
     moment::sample(input);
+    if xiaohu_gpu::tick_trace::wanted() {
+        // SAFETY: as above.
+        xiaohu_gpu::tick_trace::note_world(unsafe { world(base) });
+    }
     xiaohu_gpu::load_governor::frame();
 }
 
@@ -505,6 +579,27 @@ mod tests {
     }
 
     #[test]
+    fn plain_play_is_play_with_nothing_on_it() {
+        for raw in [0, raw::HUD_MAP, raw::FADE | raw::FADE_BARE] {
+            assert!(plain(raw), "{raw:#x}");
+        }
+        for raw in [
+            raw::FADE,
+            raw::SCENE,
+            raw::NO_PLAYER,
+            raw::MENU_PAUSE,
+            raw::OVERLAY,
+            raw::MOUSE_MAP,
+            raw::CONTEXT_MENU,
+            raw::CONTEXT_NO_CONTROL,
+            raw::CONTEXT_AIM,
+            raw::NO_HUD,
+        ] {
+            assert!(!plain(raw), "{raw:#x}");
+        }
+    }
+
+    #[test]
     fn contexts_of_play_are_no_sign() {
         // All that was seen on in play without a screen (`crate::inputrules`),
         // but for the lock-on and the aim, which are signs that stop no rest.
@@ -603,13 +698,14 @@ mod tests {
 
     #[test]
     fn each_thing_read_is_the_sign_it_stands_for() {
-        assert_eq!(raw::NO_CONTEXT, 1 << (raw::NAMES.len() - 1));
+        assert_eq!(raw::FADE_BARE, 1 << (raw::NAMES.len() - 1));
         for i in 0..raw::NAMES.len() {
             let bit = 1u32 << i;
             let signs = signs_of(bit);
             match bit {
                 // Not known to be more than the small map of play.
-                raw::HUD_MAP => assert_eq!(signs, 0),
+                // The other is only ever there beside the fade itself.
+                raw::HUD_MAP | raw::FADE_BARE => assert_eq!(signs, 0),
                 raw::CONTEXT_AIM | raw::CONTEXT_LOCK_ON => {
                     assert!(signs != 0 && signs & guard::OWN_WAY == 0 && playing(signs));
                 }
@@ -632,6 +728,29 @@ mod tests {
         }
         assert_eq!(signs_of(0), 0);
         assert!(playing(0) && !playing(sign::UNKNOWN));
+    }
+
+    #[test]
+    fn the_log_is_told_what_lets_go_and_a_fade_once() {
+        for raw in [
+            raw::OTHER_CAMERA,
+            raw::SCENE,
+            raw::CONTEXT_NO_CONTROL,
+            raw::CONTEXT_CUTSCENE,
+            raw::FADE,
+            raw::USER_PAUSE,
+        ] {
+            assert_eq!(lets_go(raw), raw);
+        }
+        assert_eq!(
+            lets_go(raw::FADE | raw::FADE_BARE | raw::SCENE),
+            raw::FADE_BARE | raw::SCENE
+        );
+        // Aiming, a cut and the small map let nothing go.
+        assert_eq!(
+            lets_go(raw::CONTEXT_AIM | raw::CONTEXT_LOCK_ON | raw::CUT | raw::HUD_MAP),
+            0
+        );
     }
 
     #[test]

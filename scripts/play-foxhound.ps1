@@ -479,6 +479,41 @@ function Read-NamedFrameGen([string]$Rate, [string]$Kind) {
     }
     $named
 }
+# The size of the picture the player chose, as text ('' where nobody chose), and where it stands. A mode names a size too
+# (VICTORY_MENU_RES and VICTORY_NATIVE_1440P, below), and in the game the environment wins over its settings.ini: a choice
+# that stands only there was lost at every start. $Menu, $More: victory-settings.txt, -More. $OldMenu: the settings file of
+# the program's own folder, which the game reads where this folder has none (else $null). $Ini: `resolution` in settings.ini.
+# $Restart: by F1's "Save & Restart", with the window of the start before it: what the file says counts there, "Default" too.
+function Get-ChosenSize($Menu, [hashtable]$More, $OldMenu, [string]$Ini, [bool]$Restart, [hashtable]$Own, [string[]]$WindowNames) {
+    $names = 'XIAOHU_NATIVE_OUTPUT', 'VICTORY_NATIVE_OUTPUT', 'XIAOHU_NATIVE_SIZE', 'VICTORY_NATIVE_SIZE', 'XIAOHU_RESOLUTION', 'VICTORY_RESOLUTION'
+    $size = '^(?:\d{3,4}x\d{3,4}|\d{3,4}p?|4k)$'
+    $in = {
+        param($From)
+        foreach ($n in $names) { $v = "$($From[$n])".Trim(); if ($v -match $size) { return $v } }
+        # 1440 alone is what version 2 wrote with every Series X mode: the game does not take it as a choice either.
+        $v = "$($From['VICTORY_MENU_RES'])".Trim()
+        if ($v -match $size -and $v -ne '1440') { return $v }
+        return ''
+    }
+    $says = { param($From) @(@($names) + 'VICTORY_MENU_RES' | Where-Object { $From.Contains($_) }).Count -gt 0 }
+    foreach ($from in $Menu, $More) {
+        if ($from) { $v = & $in $from; if ($v) { return @{ Size = $v; At = 'victory-settings.txt' } } }
+    }
+    $fileSays = [bool]($Menu -and (& $says $Menu))
+    if (-not ($Restart -and $fileSays)) {
+        foreach ($n in $names) {
+            $v = "$([Environment]::GetEnvironmentVariable($n))".Trim()
+            # At a restart VICTORY_ names are the start's before it: "Reset to Defaults" leaves no line of them in the file.
+            if ($Restart -and $n -like 'VICTORY_*' -and $WindowNames -notcontains $n) { continue }
+            # Our own, still there from an earlier start in the same window, is nobody's choice.
+            if ($v -match $size -and ($Restart -or -not $Own -or $Own[$n] -ne $v)) { return @{ Size = $v; At = $n } }
+        }
+    }
+    if ($fileSays) { return @{ Size = ''; At = '' } }
+    if ($OldMenu -and (& $says $OldMenu)) { return @{ Size = (& $in $OldMenu); At = 'the older victory-settings.txt' } }
+    if ($Ini -match $size) { return @{ Size = $Ini; At = 'settings.ini, where the F1 menu keeps it' } }
+    return @{ Size = ''; At = '' }
+}
 # End of Format-RestartArgs.
 # As given, before the menu's saved choices stand in for them below.
 $given = @{
@@ -493,6 +528,9 @@ $given = @{
 # Get-LaunchReadings, Format-LaunchChecks). Without that file: no checks and no profile by itself; the start goes on.
 $checks = $false
 try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) } catch { }
+# What play-gta6-framegen.ps1 found out for this one start (XIAOHU_LAUNCH_FAST).
+$ahead = $global:XiaohuStartAhead
+$global:XiaohuStartAhead = $null
 # XIAOHU_STABLE_PATH=1 or auto (off by default): start the game through one fixed path, a junction to this folder, so the GPU
 # driver's per-program shader cache carries over to the next release instead of starting empty in every new folder
 # (Get-StableRepo). Everything below that is built from $repo (the exe, the settings file, the working folder) then
@@ -501,7 +539,7 @@ try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Comm
 $repoReal = $repo
 $stablePathOn = if ($checks -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue)) { Test-StablePathEnabled -Repo $repo } else { "$($env:XIAOHU_STABLE_PATH)".Trim() -match '^(?i)(1|on|true|yes)$' }
 if ($checks -and $stablePathOn -and (Get-Command Get-StableRepo -ErrorAction SilentlyContinue)) {
-    $repo = Get-StableRepo $repo
+    $repo = Get-StableRepo $repo -Hold
     $viaLink = $env:LOCALAPPDATA -and ($repo.TrimEnd('\') -ieq (Join-Path $env:LOCALAPPDATA 'victory-run'))
     if ($viaLink -and $repo -ne $repoReal) { Write-Host "Fixed launch path (XIAOHU_STABLE_PATH): $repo -> $repoReal" }
     elseif ($viaLink) { Write-Host "Fixed launch path (XIAOHU_STABLE_PATH): $repo" }
@@ -519,6 +557,30 @@ $prebuildPipelines = "$($env:VICTORY_PREBUILD_PIPELINES)".Trim()   # the folder 
 # switches go over the settings below. An empty value unsets a switch.
 $menuFile = Join-Path $repo 'victory-settings.txt'
 $menu = Read-SettingsMenuFile $menuFile
+# What the player chose beats what the mode names, wherever it stands: in a new version's folder the F1 menu's choices are
+# in the game's settings.ini alone (Add-KeptChoices in launch-checks.ps1).
+$iniRows = @{}
+$fromWindow = @{}
+$ownNames = @{}
+$windowNames = @("$env:VICTORY_WINDOW_NAMES" -split ' ' | Where-Object { $_ })
+if ($checks -and (Get-Command Add-KeptChoices -ErrorAction SilentlyContinue)) {
+    $iniRows = Read-GameIniRows $menu $repo
+    $skipRows = @()
+    # Only modes 5 and 6 go over a cap; else the game takes it from there itself.
+    if ($Fps -le 0) { $skipRows += 'frame_rate' }
+    # Saved frame generation does not count in a fresh start of the 16 GB profile (below).
+    if ($Ram16 -and -not $menuRestart) { $skipRows += 'frame_generation' }
+    # A render scale named by hand: GTA6_RENDER_SCALE, which the launcher sets only where the player chose one.
+    if ((Resolve-RenderScaleValue "$env:GTA6_RENDER_SCALE") -or (Resolve-RenderScaleValue $RenderScale) -notin '', '0.58') { $skipRows += 'upscaler_mode' }
+    foreach ($from in $global:XiaohuOwnChoices, $global:XiaohuOwnFrameGen) { if ($from) { foreach ($k in $from.Keys) { if ($from[$k]) { $ownNames[$k] = $from[$k] } } } }
+    # Restarted by F1, this window has all the start before it set, also what the menu has taken back since. Of its VICTORY_
+    # names only those the player had set in the window before that start ($windowNames) are a choice.
+    if ($menuRestart) { foreach ($n in $ChoiceRows.Window) { if ($windowNames -notcontains $n) { $ownNames[$n] = "$([Environment]::GetEnvironmentVariable($n))".Trim() } } }
+    $kept = @(Add-KeptChoices $menu $More $iniRows $skipRows $ownNames $fromWindow)
+    if ($kept.Count) { Write-Host "Chosen in F1, and kept whatever the mode says (settings.ini): $($kept -join ', '). F1 changes it." }
+}
+# Nothing that is proven ready is asked for again (launch-checks.ps1).
+$launchFast = $checks -and (Get-Command Test-LaunchFast -ErrorAction SilentlyContinue) -and (Test-LaunchFast $menu)
 $ram16Request = if ($menu.Contains('VICTORY_RAM16_PROFILE')) { $menu['VICTORY_RAM16_PROFILE'] }
     elseif ($menu.Contains('XIAOHU_RAM16_PROFILE')) { $menu['XIAOHU_RAM16_PROFILE'] }
     elseif ($env:VICTORY_RAM16_PROFILE) { $env:VICTORY_RAM16_PROFILE }
@@ -580,6 +642,19 @@ foreach ($u in $fgNamed.Unknown) { Write-Host "Not known, so left out: $u (off o
 if (-not ($Ram16 -and -not $menuRestart) -and $menu.Contains('VICTORY_MENU_CONSOLE')) { $SeriesS = $menu['VICTORY_MENU_CONSOLE'] -eq 'series-s' }
 if ($SeriesS -and -not $resExplicit) { $Res = '1080' }
 if ($menu['VICTORY_MENU_RES'] -in '1080', '1440', '1080to1440', '4k', '936', '720') { $Res = $menu['VICTORY_MENU_RES'] }
+$oldMenu = $null
+if (-not (Test-Path -LiteralPath $menuFile -PathType Leaf)) {
+    $oldHome = @($env:XIAOHU_HOME, $env:VICTORY_HOME, $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'victory' }) | Where-Object { $_ })[0]
+    if ($oldHome) { $oldMenu = Read-SettingsMenuFile (Join-Path $oldHome.Trim().Trim('"') 'victory-settings.txt') }
+}
+$sizeChosen = Get-ChosenSize $menu $More $oldMenu "$($iniRows['resolution'])" ([bool]$menuRestart) $global:XiaohuOwnSize $windowNames
+$resByHand = [bool]$sizeChosen.Size
+if ($resByHand) {
+    foreach ($known in @('4k', '^(4k|2160p?|3840x2160)$'), @('1440', '^(1440p?|2560x1440)$'), @('1080', '^(1080p?|1920x1080)$'), @('936', '^(936p?|1664x936)$'), @('720', '^(720p?|1280x720)$')) {
+        if ($sizeChosen.Size -match $known[1]) { $Res = $known[0] }
+    }
+    Write-Host "Picture size: $($sizeChosen.Size), as you chose ($($sizeChosen.At)). It stays whatever the mode says; F1, Resolution changes it."
+}
 if ($menu.Contains('VICTORY_MENU_DLSS')) { $Dlss = Resolve-MenuDlssMode $menu['VICTORY_MENU_DLSS'] $Dlss }
 $explicitDlssOff = ($Dlss -eq 'off')
 $timesWanted = $FrameGenX
@@ -938,7 +1013,7 @@ $ram16Settings = $ram16Auto
 # The card the game will take: the one the menu file names, else -More, else this window (XIAOHU_ADAPTER or
 # VICTORY_ADAPTER, both kept for the game below).
 $adapter = if ($checks) { Get-NamedLine 'ADAPTER' $menu $More } else { '' }
-$selectedCard = if ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
+$selectedCard = if ($launchFast -and $ahead -and $ahead.Card -and $ahead.Adapter -ceq $adapter) { $ahead.Card } elseif ($checks -and (Get-Command Get-SelectedCard -ErrorAction SilentlyContinue)) { Get-SelectedCard $adapter } else { $null }
 $gpuName = if ($selectedCard) { [string]$selectedCard.Name } elseif ($checks) { Get-CardOwnMB $adapter -NameOnly } else { '' }
 $vram8gbBelowMB = 8704
 $cardMB = if ($NoCard8GB -or -not $checks) { [int64]0 } elseif ($selectedCard) { [int64]$selectedCard.DedicatedMB } else { Get-CardOwnMB $adapter }
@@ -1004,7 +1079,7 @@ if ($gtx16Fsr -and $pcFsr) {
     if (-not $SeriesS) {
         Write-Host 'Series X modes 1, 2, 4 and 6 need DLSS. Switching this run to Series S.'
         $SeriesS = $true
-        if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES']) { $Res = '1080' }
+        if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES'] -and -not $resByHand) { $Res = '1080' }
     }
 }
 # The upscaler saved as off: FSR upscales all the same (Series S has no picture without it), from this size. A GTX 16 keeps
@@ -1078,7 +1153,19 @@ if ($intelCard -and -not $SeriesS) {
         if ($reportDetails) { $launchReasons += 'Intel card: Series S with PC FSR 3.1 upscaling (DLSS and Reflex off).' }
     }
     $SeriesS = $true
-    if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES']) { $Res = '1080' }
+    if (-not $resExplicit -and -not $menu['VICTORY_MENU_RES'] -and -not $resByHand) { $Res = '1080' }
+}
+# XIAOHU_UPSCALER=off (victory-settings.txt, -More or this window) holds as Series X: with VICTORY_DLSS=1 or VICTORY_PC_FSR=1
+# beside it victory.exe takes it for a leftover and upscales all the same. Frame generation has no input then and rests, MVFG
+# too, which would make the run Series S. There the game has no picture without an upscaler, and off is not taken (below).
+$upscalerByHand = "$($menu['XIAOHU_UPSCALER'])".Trim()
+if (-not $upscalerByHand -and $More) { $upscalerByHand = "$($More['XIAOHU_UPSCALER'])".Trim() }
+if (-not $upscalerByHand) { $upscalerByHand = "$env:XIAOHU_UPSCALER".Trim() }
+$upscalerOff = -not $SeriesS -and $upscalerByHand -in 'off', '0'
+if ($upscalerOff) {
+    Write-Host "The upscaler is off (XIAOHU_UPSCALER=$upscalerByHand): the game's own is used, and frame generation rests."
+    $Dlss = 'off'; $explicitDlssOff = $true; $pcFsr = $false
+    $isMvfg = $false; $FrameGen = $false; $FrameGenReady = $false; $fgAsked = $false
 }
 if ($pcFsr) {
     if (-not $checks) {
@@ -1219,6 +1306,7 @@ if ($ram16On) {
 # Asked on a card not under the limit (or not read): said here; under it, the checks below say it.
 if ($card8On -and -not $cardSmall) { Write-Host "The 8 GB profile is on $card8How." }
 # The checks before the game loads (scripts\launch-checks.ps1): a line for each thing wrong, none when all is well.
+if ($checks) { try { Set-FoundGameDir (Split-Path -Parent (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath) } catch { } }
 $checkLines = @()
 $checkRead = ''
 $readings = $null
@@ -1226,7 +1314,9 @@ if ($checks) {
     $gameDir = try { Split-Path -Parent (Resolve-Path -LiteralPath $Exe -ErrorAction Stop).ProviderPath } catch { '' }
     $cacheNamed = Get-NamedLine 'CACHE_DIR' $menu $More
     try {
-        $readings = Get-LaunchReadings $gameDir (Get-CacheDir $cacheNamed $repo $menu)
+        $readCache = Get-CacheDir $cacheNamed $repo $menu
+        $readings = if ($launchFast -and $ahead) { Receive-ReadingsAhead $ahead.Readings $gameDir $readCache } else { $null }
+        if (-not $readings) { $readings = Get-LaunchReadings $gameDir $readCache }
         if (Get-Command Get-NvidiaDriverAdvice -ErrorAction SilentlyContinue) {
             $gpuDrv = if ($selectedCard) { [string]$selectedCard.DriverVersion } else { '' }
             $readings.DriverAdvice = Get-NvidiaDriverAdvice $readings.WindowsBuild $gpuName $gpuDrv
@@ -1260,7 +1350,11 @@ if ($ram16AutoOn) {
     Write-Host "Automatic 16 GB RAM savings are on $ram16AutoHow."
     if ($reportDetails) { $launchReasons += "Auto 16 GB RAM savings on $ram16AutoHow." }
 }
-$null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
+# A scale named in the window beats the mode's as well (not one an earlier start left there).
+$scaleHere = "$env:XIAOHU_UPSCALER_SCALE".Trim()
+if ("$($ownNames['XIAOHU_UPSCALER_SCALE'])" -eq $scaleHere -or -not ((Resolve-RenderScaleValue $scaleHere) -or $scaleHere -match '^(?:native|dlaa|quality|balanced|performance|ultra[ _-]?(?:quality|performance))$')) {
+    $null = Set-RenderScaleSetting $settings $RenderScale $menu $explicitDlssOff
+}
 Join-Settings $settings $menu $More
 Resolve-UpscalerSettings $settings $More ([bool]$pcFsr) $Dlss "$env:XIAOHU_UPSCALER"
 Set-IntelXessDefault $settings ([bool]$hasIntelXess) $dlssAsked "$env:XIAOHU_UPSCALER"
@@ -1273,6 +1367,8 @@ if ($xessNote) {
 }
 Resolve-ReflexSettings $settings $menu $More
 Clear-ShadowedXiaohuSettings $settings $menu $More ([bool]$FixedStep) $fpsWanted
+# A line of the F1 menu's (VICTORY_PC_FSR=1 for FSR) does not bring back the upscaler turned off by hand: 0, as the game reads the file too.
+if ($upscalerOff) { foreach ($k in 'VICTORY_DLSS', 'VICTORY_PC_FSR') { if ($settings[$k]) { $settings[$k] = '0' } } }
 # Self-heal stale VICTORY_UPSCALER=off / XIAOHU_UPSCALER=off left in victory-settings.txt when DLSS/PC FSR
 # is active or on Series S (where unhooked Xbox FSR returns E_NOTIMPL -> black screen).
 if ($settings.VICTORY_UPSCALER -eq 'off' -and -not ($More -and $More.ContainsKey('VICTORY_UPSCALER')) -and ($settings.VICTORY_DLSS -eq '1' -or $settings.VICTORY_PC_FSR -eq '1' -or $SeriesS)) {
@@ -1456,6 +1552,14 @@ $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 # (VICTORY_MENU_ARGS below, once the game's path is whole).
 $settings.VICTORY_MENU_CONSOLE = $console
 $settings.VICTORY_MENU_RES = $Res
+$sizeNames = 'XIAOHU_NATIVE_OUTPUT', 'VICTORY_NATIVE_OUTPUT', 'XIAOHU_NATIVE_SIZE', 'VICTORY_NATIVE_SIZE', 'XIAOHU_RESOLUTION', 'VICTORY_RESOLUTION'
+# The name that beats the mode's two in the game (config.rs).
+if ($resByHand -and -not @($sizeNames | Where-Object { "$($settings[$_])".Trim() })) { $settings.VICTORY_RESOLUTION = $sizeChosen.Size }
+# What the player set in the window, for a restart by F1. (A size named there is handed on as VICTORY_RESOLUTION.)
+$byWindow = @(@($fromWindow.Keys) + $(if ($sizeChosen.At -in $sizeNames) { $sizeChosen.At, 'VICTORY_RESOLUTION' }) | Where-Object { $_ } | Sort-Object -Unique)
+if ($byWindow.Count) { $settings.VICTORY_WINDOW_NAMES = $byWindow -join ' ' }
+$global:XiaohuOwnSize = @{}
+if ($sizeChosen.At -notin $sizeNames) { foreach ($n in $sizeNames) { if ($settings[$n]) { $global:XiaohuOwnSize[$n] = "$($settings[$n])".Trim() } } }
 $settings.VICTORY_MENU_DLSS = if ($settings.VICTORY_DLSS -eq '1') { $Dlss } elseif ($settings.VICTORY_PC_FSR -eq '1') { if ($Dlss -eq 'off') { $fsrWhenOff } else { $Dlss } } elseif ($gtx16Fsr) { $dlssAsked } else { 'off' }
 $settings.VICTORY_MENU_FRAMEGEN = if ($isMvfg) {
     if ($FrameGen) { [string]$timesWanted } else { '0' }
@@ -1590,7 +1694,9 @@ if (-not $PreloadOnly -and -not $menuRestart -and $checks `
     -and $settings['VICTORY_NO_NV_HEAP_AUTO'] -ne '1' -and $env:VICTORY_NO_NV_HEAP_AUTO -ne '1' `
     -and (Get-Command Get-NvidiaShaderHeapStatus -ErrorAction SilentlyContinue)) {
     try {
-        $nvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $victory -GpuName $gpuName -CardMB $realMB
+        $nvStamp = if ($launchFast) { Get-NvidiaHeapStamp $victory $repo $realMB } else { '' }
+        $nvHeap = if ($nvStamp -and (Test-LaunchReady 'nv-heap' $nvStamp)) { $null } else { Get-NvidiaShaderHeapStatus -VictoryExe $victory -GpuName $gpuName -CardMB $realMB }
+        if ($nvStamp -and $nvHeap -and $nvHeap.Checked -and $nvHeap.IsNvidia -and -not $nvHeap.NeedsFix) { Save-LaunchReady 'nv-heap' $nvStamp }
         if ($nvHeap -and $nvHeap.NeedsFix) {
             if ($nvHeap.CanAutoFix) {
                 $nvFixScript = Join-Path $PSScriptRoot 'fix-nvidia-shader-heap.ps1'
@@ -1625,7 +1731,14 @@ if (-not $settings['XIAOHU_DATA_DIR'] -and -not $env:XIAOHU_DATA_DIR) {
 if (-not $settings['XIAOHU_CACHE_DIR'] -and -not $env:XIAOHU_CACHE_DIR) {
     if ($settings['VICTORY_CACHE_DIR']) { $settings['XIAOHU_CACHE_DIR'] = $settings['VICTORY_CACHE_DIR'] }
     elseif ($env:VICTORY_CACHE_DIR) { $settings['XIAOHU_CACHE_DIR'] = $env:VICTORY_CACHE_DIR }
-    elseif ($victoryHome) { $settings['XIAOHU_CACHE_DIR'] = Join-Path $victoryHome 'cache' }
+    elseif ($victoryHome) {
+        $settings['XIAOHU_CACHE_DIR'] = Join-Path $victoryHome 'cache'
+        if ($checks) {
+            $besideGame = Get-GameVolumeCache $settings['XIAOHU_CACHE_DIR'] $repo $menu
+            $settings['XIAOHU_CACHE_DIR'] = $besideGame.Path
+            if ($besideGame.Note) { Write-Host $besideGame.Note }
+        }
+    }
 }
 if (-not $settings['XIAOHU_DLSS_PATH'] -and -not $env:XIAOHU_DLSS_PATH) {
     $dlssWire = if ($settings['VICTORY_STREAMLINE_DIR']) { $settings['VICTORY_STREAMLINE_DIR'] }
@@ -1722,6 +1835,12 @@ if ($rtNote) {
 if ($card12On -and ($settings['XIAOHU_HW_RT'] -eq '1' -or $settings['VICTORY_HW_RT'] -eq '1' -or $env:XIAOHU_HW_RT -eq '1' -or $env:VICTORY_HW_RT -eq '1')) {
     Write-Host '12 GB profile note: Series X + Ray Tracing adds ~470 MB of RT acceleration structures and may exceed a 10-10.8 GB Windows VRAM budget. If you see stutter or VRAM warnings, turn Ray Tracing off or switch to Mode 3 (Series S).'
     $launchReasons += '12 GB profile note: Series X + Ray Tracing may exceed a 10-10.8 GB budget (turn RT off or use Mode 3 if VRAM is tight)'
+}
+
+# What this start names itself stays in the window it was started from: no choice of the player's at the next start there.
+$global:XiaohuOwnChoices = @{}
+if ($checks) {
+    foreach ($n in $ChoiceRows.Names) { if ("$($settings[$n])".Trim() -and -not $fromWindow[$n]) { $global:XiaohuOwnChoices[$n] = "$($settings[$n])".Trim() } }
 }
 
 # Compute Xiaohu CLI budgets (--stream-budget / --card-budget).
@@ -1952,7 +2071,7 @@ try {
         $pbStatus = Get-ShaderCacheStatus -Repo $repo -SettingsFile $menuFile -CacheNamed $pbCacheDir -VictoryExe $victory -EnvReady
         if ($pbStatus.PipelinesDir) { $libDir = $pbStatus.PipelinesDir }
         $pbSaved = Get-SavedPrebuildChoice $repo
-        $pbDec = Resolve-PrebuildDecision $pbStatus $pbSaved
+        $pbDec = Resolve-PrebuildDecision $pbStatus $pbSaved ([bool]$launchFast)
         $pbAction = [string]$pbDec.Action
         $pbHasListed = ([int]$pbStatus.V3Listed -ne 0) -or ($libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'created-pipelines.bin') -PathType Leaf))
 
@@ -2073,6 +2192,17 @@ if ($cardBudgetMB) { $runArgs += @('--card-budget', [string]$cardBudgetMB) }
 if ($NoRam16GB) { $runArgs += '--no-ram-16gb' } elseif ($ram16On -or $ram16AutoOn) { $runArgs += '--ram-16gb' }
 if ($NoCard8GB) { $runArgs += '--no-card-8gb' } elseif ($card8On) { $runArgs += '--card-8gb' }
 if ($NoCard12GB) { $runArgs += '--no-card-12gb' } elseif ($Card12GB) { $runArgs += '--card-12gb' }
+# The fixed launch path must still lead to this folder. The start of an older version, which does not know that the link is
+# taken, may have turned it: then the game starts from the folder itself, with every path it was given.
+if ($repo -ine $repoReal -and (Get-Command Get-StableTarget -ErrorAction SilentlyContinue) -and (Get-StableTarget $repo) -ine $repoReal.TrimEnd('\')) {
+    $linkNow = $repo.TrimEnd('\'); $realNow = $repoReal.TrimEnd('\')
+    foreach ($e in @(Get-ChildItem Env:)) {
+        if ("$($e.Value)".StartsWith("$linkNow\", [StringComparison]::OrdinalIgnoreCase)) { Set-Item -LiteralPath "Env:$($e.Name)" ($realNow + $e.Value.Substring($linkNow.Length)) }
+    }
+    if ($victory.StartsWith("$linkNow\", [StringComparison]::OrdinalIgnoreCase)) { $victory = $realNow + $victory.Substring($linkNow.Length) }
+    $repo = $repoReal
+    Write-Host 'The fixed launch path was turned to another folder meanwhile; starting from this folder.'
+}
 $highPerformance = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
 $planMutex = $null
 $ownsPlanMutex = $false
@@ -2118,6 +2248,7 @@ finally {
     } finally {
         if ($ownsPlanMutex) { $planMutex.ReleaseMutex() }
         if ($planMutex) { $planMutex.Dispose() }
+        if (Get-Command Clear-StableHold -ErrorAction SilentlyContinue) { Clear-StableHold }
         Pop-Location
         Close-RunLog
     }

@@ -106,6 +106,25 @@ fn load_library(_path: &Path) -> Result<(), u32> {
     Err(0)
 }
 
+/// Loads the DLL at the full `path` with its own folder the first one searched for what it imports.
+#[cfg(windows)]
+pub fn load_from_its_folder(path: &Path) -> Result<(), u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // SAFETY: NUL-terminated full UTF-16 path.
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    // SAFETY: plain query.
+    if handle.is_null() { Err(unsafe { GetLastError() }) } else { Ok(()) }
+}
+
+#[cfg(not(windows))]
+pub fn load_from_its_folder(_path: &Path) -> Result<(), u32> {
+    Err(0)
+}
+
 /// Whether an external MFG Unlocker DLL was loaded.
 #[allow(dead_code)]
 pub fn mfg_loaded() -> bool {
@@ -614,8 +633,9 @@ fn load_folders(
 /// Loads `.dll` and `.asi` mods from `<xiaohu-root>\mods`, `<exe-dir>\mods`, the release
 /// folder's own `mods` (two above `target\release`), `%LOCALAPPDATA%\victory\mods` and
 /// `%LOCALAPPDATA%\xiaohu\mods` ([`load_folders`]). Says in the log which folders were
-/// looked in when none holds a mod, so a mod put in the wrong folder shows at once.
-pub fn load_mods() {
+/// looked in when none holds a mod, so a mod put in the wrong folder shows at once. With
+/// `amdnr`, the player's AMDNR is loaded: no MFG Unlocker and no second OptiScaler then.
+pub fn load_mods(amdnr: bool) {
     if std::env::var("XIAOHU_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -643,8 +663,8 @@ pub fn load_mods() {
     }
 
     let looked_in = folders(&dirs);
-    let mfg = mfg_asked();
-    let optiscaler = optiscaler_enabled();
+    let mfg = mfg_asked() && !amdnr;
+    let optiscaler = optiscaler_enabled() && !amdnr;
     let mod_folders: Vec<Vec<PathBuf>> = dirs
         .iter()
         .filter_map(|dir| std::fs::read_dir(dir).ok())
@@ -702,15 +722,21 @@ pub fn load_mods() {
     });
 }
 
-/// Loads MFG Unlocker, `winmm.dll` (a proxy beside `victory.exe`, else Windows'
-/// own), and `mods\`, in that order. `host` (from `host_name::apply`,
+/// Loads the player's AMDNR (`crate::amdnr`) or MFG Unlocker, never both, then `winmm.dll` (a proxy
+/// beside `victory.exe`, else Windows' own), and `mods\`, in that order. `host` (from `host_name::apply`,
 /// called before anything else that can load a mod) is dropped, and the main
 /// module's real name back, when they are loaded.
 pub fn load_all(host: crate::host_name::Guard) {
-    load_mfg();
+    let amdnr = crate::amdnr::load();
+    if !amdnr {
+        load_mfg();
+    } else if mfg_asked() {
+        tracing::warn!("MFG Unlocker not loaded: AMDNR is, and the two never run together (XIAOHU_AMDNR=0 brings it back)");
+        eprintln!("MFG Unlocker stays out: AMDNR is loaded, and the two never run together.");
+    }
     note_fg_tools();
     load_winmm(host.shown_as());
-    load_mods();
+    load_mods(amdnr);
     drop(host);
 }
 

@@ -400,6 +400,122 @@ struct Window {
     let_go: [u64; WHYS],
 }
 
+/// What kept the ticks of the last minute from being held, for a line of the
+/// log: that of five seconds says how long they were held, and not why not.
+#[derive(Debug, Default)]
+struct Minute {
+    since: u64,
+    ticks: u32,
+    held: u32,
+    /// Asked for, but the queue is short, or what it holds is still being learned.
+    short: u32,
+    /// By [`Why`]; of `NotAsked` those that are not in `own`.
+    not: [u32; WHYS],
+    /// The title's own way, and why: each thing read (`crate::guard::note_read`),
+    /// in how many ticks it was there and in how many by itself; where none was,
+    /// the signs of the render thread; and shortly behind one.
+    own: u32,
+    read: [[u32; 2]; 32],
+    signs: [u32; 32],
+    behind: u32,
+}
+
+impl Minute {
+    const LONG_US: u64 = 60_000_000;
+
+    /// One tick at `now`; `under`: the hold has it; `own`: why it is the title's
+    /// own, if it is (`crate::guard::why_own`).
+    fn tick(&mut self, now: u64, under: bool, asked: Result<u64, Why>, own: Option<(u32, u32)>) {
+        if self.ticks == 0 {
+            self.since = now;
+        }
+        self.ticks += 1;
+        if under {
+            self.held += 1;
+            return;
+        }
+        let Some((read, signs)) = own else {
+            match asked {
+                Ok(_) => self.short += 1,
+                Err(why) => self.not[why as usize] += 1,
+            }
+            return;
+        };
+        self.own += 1;
+        let on = |bits: u32| (0..32usize).filter(move |&i| bits & (1u32 << i) != 0);
+        for i in on(read) {
+            self.read[i][0] += 1;
+            self.read[i][1] += u32::from(read.count_ones() == 1);
+        }
+        if read == 0 {
+            for i in on(signs) {
+                self.signs[i] += 1;
+            }
+            self.behind += u32::from(signs == 0);
+        }
+    }
+
+    /// Itself, once it is over, and how long it was; then the next one begins.
+    fn over(&mut self, now: u64) -> Option<(Self, u64)> {
+        let long = now.saturating_sub(self.since);
+        (self.ticks != 0 && long >= Self::LONG_US).then(|| (std::mem::take(self), long))
+    }
+
+    /// The line.
+    fn said(&self, long: u64) -> String {
+        let minute = self;
+        let part = |of: u32| 100.0 * f64::from(of) / f64::from(minute.ticks);
+        let mut said = format!(
+            "tick hold, the last {} s: held {:.1} % of {} ticks",
+            long / 1_000_000,
+            part(minute.held),
+            minute.ticks
+        );
+        if minute.own != 0 {
+            said += &format!("; the game's own way {:.1} %, by:", part(minute.own));
+            for (i, [all, alone]) in minute.read.iter().enumerate().filter(|(_, n)| n[0] != 0) {
+                said += &format!(
+                    " {} {:.1} ({:.1} alone),",
+                    crate::guard::read_name(i),
+                    part(*all),
+                    part(*alone)
+                );
+            }
+            for (i, n) in minute.signs.iter().enumerate().filter(|(_, n)| **n != 0) {
+                said += &format!(
+                    " {} as we count {:.1},",
+                    crate::guard::sign::text(1 << i),
+                    part(*n)
+                );
+            }
+            said += &format!(" shortly behind one {:.1}", part(minute.behind));
+        }
+        for (why, n) in [
+            (Why::Limit, "a frame rate limit or V-Sync"),
+            (
+                Why::NotAsked,
+                "the queue is short enough or the brain asks for none",
+            ),
+            (Why::NoFrames, "nothing generated"),
+            (Why::Hidden, "window hidden"),
+        ]
+        .map(|(why, name)| (name, minute.not[why as usize]))
+        .into_iter()
+        .chain([("asked for, but not begun", minute.short)])
+        {
+            if n != 0 {
+                said += &format!("; {why} {:.1} %", part(n));
+            }
+        }
+        said
+    }
+}
+
+fn minute() -> MutexGuard<'static, Minute> {
+    static MINUTE: LazyLock<Mutex<Minute>> = LazyLock::new(|| Mutex::new(Minute::default()));
+    MINUTE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     Go,
@@ -1090,6 +1206,26 @@ fn chain() -> MutexGuard<'static, Chain> {
     CHAIN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The number of the frame whose tick comes next, for [`super::start`].
+pub(super) fn next_number() -> u64 {
+    chain().tick()
+}
+
+/// The number of the frame the submit thread is in; 0: not known.
+pub(super) fn submitting() -> u64 {
+    chain().submitting
+}
+
+/// What the even-show pacer asks for ([`pacer_needs`]); 0: it does not run.
+pub(super) fn pictures_need() -> u64 {
+    PACER.load(Relaxed)
+}
+
+/// Whether that tick is the title's own ([`titles_own`]).
+pub(super) fn next_is_titles_own() -> bool {
+    titles_own()
+}
+
 /// Never held while anything else is locked or waited for.
 fn state() -> MutexGuard<'static, Hold> {
     static STATE: LazyLock<Mutex<Hold>> = LazyLock::new(|| Mutex::new(Hold::new(mode())));
@@ -1352,7 +1488,7 @@ pub(super) fn before_tick(slept: u64) -> u64 {
         (hold.period, hold.lead != 0, hold.forecast.is_some())
     };
     // (Asked without our lock: it takes others.)
-    let asked = asked_now(period, held);
+    let mut asked = asked_now(period, held);
     let ready = if neural && !loaded && asked.is_ok() {
         Hold::prepare_forecast()
     } else {
@@ -1380,10 +1516,12 @@ pub(super) fn before_tick(slept: u64) -> u64 {
             if let Some(forecast) = &mut hold.forecast {
                 forecast.rests();
             }
+            asked = Err(Why::NoFrames);
             break;
         } else if titles_own() || asked_us(mode(), period).is_none() {
             // Since it began to wait.
             state().let_go(Why::NotAsked, now);
+            asked = Err(Why::NotAsked);
             break;
         }
         let step = state().step(now, number, arrived);
@@ -1397,12 +1535,15 @@ pub(super) fn before_tick(slept: u64) -> u64 {
         }
     }
     let now = now_us();
-    let held = {
+    let (held, under) = {
         let mut hold = state();
-        let held = hold.lead != 0 || hold.fading != 0;
+        let under = hold.lead != 0;
+        let held = under || hold.fading != 0;
         hold.ticked(number, now, arrived);
-        held
+        (held, under)
     };
+    let own = (asked == Err(Why::NotAsked) && titles_own()).then(crate::guard::why_own);
+    minute().tick(now, under, asked, own);
     if held {
         // (Not work of the processor's, as the driver's sleep is not.)
         crate::loadwatch::reflex_slept(now - arrived);
@@ -1417,6 +1558,8 @@ struct Landing {
     fence: ID3D12Fence,
     value: u64,
     number: u64,
+    /// When it was sent ([`now_us`]).
+    sent: u64,
 }
 
 // SAFETY: a fence is free-threaded, the rest are numbers.
@@ -1437,10 +1580,14 @@ static LANDINGS: Landings = Landings {
 /// Nothing of the frame but the showing comes after it.
 pub(crate) fn sent(fence: &ID3D12Fence, value: u64) {
     if !on() {
+        // Nobody waits for the frame's end then: the relay sees it.
+        let (started, finished) = crate::host::submissions();
+        crate::freeze::frame_sent(started, finished);
         return;
     }
     let stood = STOOD.swap(0, Relaxed);
     let number = std::mem::take(&mut chain().submitting);
+    let sent_at = now_us();
     {
         let mut hold = state();
         let now = now_us();
@@ -1473,6 +1620,7 @@ pub(crate) fn sent(fence: &ID3D12Fence, value: u64) {
         fence: fence.clone(),
         value,
         number,
+        sent: sent_at,
     });
     drop(waiting);
     LANDINGS.more.notify_one();
@@ -1509,14 +1657,19 @@ fn watch_landings() {
             let now = now_us();
             state().landed(landing.number, now);
             news();
+            crate::freeze::landed(now.saturating_sub(landing.sent));
         }
     }
 }
 
 /// Waits for the card. False where the device is gone or stands for seconds.
 fn reached(landing: &Landing, event: HANDLE) -> bool {
+    // Looked at once where the card holds it for long (`crate::freeze`): the
+    // first wait ends there.
+    let held = landing.sent + crate::freeze::HELD.as_micros() as u64;
+    let mut looked = false;
     // (The event may still be signalled for a frame given up before.)
-    for _ in 0..4 {
+    for _ in 0..5 {
         // SAFETY: a live fence and this thread's own event.
         unsafe {
             let done = landing.fence.GetCompletedValue();
@@ -1530,7 +1683,14 @@ fn reached(landing: &Landing, event: HANDLE) -> bool {
             {
                 return false;
             }
-            WaitForSingleObject(event, 1_000);
+            let wait_ms = if looked { 1_000 } else { held.saturating_sub(now_us()).div_ceil(1_000).max(1) };
+            WaitForSingleObject(event, wait_ms as u32);
+            if !looked && now_us() >= held {
+                looked = true;
+                if landing.fence.GetCompletedValue() < landing.value {
+                    crate::freeze::still_out(landing.sent);
+                }
+            }
         }
     }
     false
@@ -1555,6 +1715,11 @@ pub(super) fn line() {
     };
     if let Some(said) = said {
         tracing::info!("{said}");
+    }
+    // (Put into words behind the lock: a tick may be waiting for it.)
+    let over = minute().over(now_us());
+    if let Some((minute, long)) = over {
+        tracing::info!("{}", minute.said(long));
     }
 }
 
@@ -1607,6 +1772,54 @@ mod tests {
     use std::cell::Cell;
 
     mod new_rule;
+
+    /// Every tick is counted once, each thing that lets go by name, and alone
+    /// where it was; the line comes when a minute is over and not before.
+    #[test]
+    fn a_minute_says_what_let_the_ticks_go() {
+        const NAMES: [&str; 2] = ["another camera", "fade"];
+        crate::guard::note_read(0, &NAMES);
+        let limit = Err(Why::Limit);
+        let own = Err(Why::NotAsked);
+        let mut minute = Minute::default();
+        assert!(minute.over(u64::MAX).is_none(), "no tick");
+        let (mut now, mut n) = (5_000_000, 0);
+        for (ticks, under, asked, why) in [
+            (400, true, Ok(12_000), None),
+            (100, false, Ok(12_000), None),
+            (200, false, limit, None),
+            (100, false, own, None),
+            (80, false, own, Some((0b01, crate::guard::sign::CUTSCENE))),
+            (40, false, own, Some((0b11, crate::guard::sign::CUTSCENE))),
+            (60, false, own, Some((0, crate::guard::sign::LOADING))),
+            (20, false, own, Some((0, 0))),
+        ] {
+            for _ in 0..ticks {
+                assert!(minute.over(now).is_none(), "at {n}");
+                minute.tick(now, under, asked, why);
+                (now, n) = (now + 59_000, n + 1);
+            }
+        }
+        let sum = minute.held + minute.short + minute.own + minute.not.iter().sum::<u32>();
+        assert_eq!((sum, minute.ticks), (n, 1_000));
+        let (all, long) = minute.over(5_000_000 + Minute::LONG_US).unwrap();
+        let said = all.said(long);
+        for part in [
+            "the last 60 s: held 40.0 % of 1000 ticks",
+            "the game's own way 20.0 %",
+            " 12.0 (8.0 alone)",
+            " 4.0 (0.0 alone)",
+            "loading as we count 6.0",
+            "shortly behind one 2.0",
+            "V-Sync 20.0 %",
+            "asks for none 10.0 %",
+            "not begun 10.0 %",
+        ] {
+            assert!(said.contains(part), "{part} is not in: {said}");
+        }
+        assert!(!said.contains("hidden"));
+        assert_eq!(minute.ticks, 0, "the next one begins");
+    }
 
     thread_local! {
         /// The rule for the holds this thread's test makes; none: what the switch says.

@@ -179,6 +179,63 @@ pub(crate) fn optiscaler_generates() -> bool {
     OPTISCALER.get().is_some_and(|(_, generates)| *generates)
 }
 
+/// What the menu says of the player's own AMDNR (`apps/xiaohu/src/amdnr.rs`), if a copy is there.
+static RADEON_TOOL_NOTE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// 0: not loaded; 1: loaded; 2: loaded, and xiaohu's own frame generation is held off.
+static RADEON_TOOL: AtomicU8 = AtomicU8::new(0);
+
+/// The sentence for the menu (the first call stands).
+pub fn note_radeon_tool(note: String) {
+    let _ = RADEON_TOOL_NOTE.set(note);
+}
+
+pub(crate) fn radeon_tool_note() -> Option<&'static str> {
+    RADEON_TOOL_NOTE.get().map(String::as_str)
+}
+
+/// It is loaded, before the host device is made. `holds_frames`: it generates the frames itself, or
+/// its input would answer our generator's calls.
+pub fn radeon_tool_loaded(holds_frames: bool) {
+    RADEON_TOOL.store(if holds_frames { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether it is in this process. Its hooks answer our FSR calls then, and NVIDIA's libraries are not
+/// asked, whatever card it makes DXGI name.
+pub(crate) fn radeon_tool() -> bool {
+    RADEON_TOOL.load(Ordering::Relaxed) != 0
+}
+
+/// Whether our own frame generation is held off for it.
+pub(crate) fn radeon_tool_holds_frames() -> bool {
+    RADEON_TOOL.load(Ordering::Relaxed) == 2
+}
+
+/// The generation of the Radeon the game will run on, where that tool is made for it: RDNA 2 cards,
+/// RDNA 3 and 4. `Err` names the card. Asked before the tool is loaded: every adapter's own ids are
+/// kept from here on, also where Windows' kernel cannot be asked later (Wine).
+pub fn radeon_tool_card() -> Result<&'static str, String> {
+    let ranked = crate::dxgi::ranked_hardware_adapters();
+    let ids: Vec<_> = ranked.iter().map(|sel| crate::adapter_ids::keep(&sel.adapter)).collect();
+    let (vendor, device) = ids.first().copied().flatten().ok_or_else(|| "not known".to_owned())?;
+    tool_is_made_for(vendor, device)
+}
+
+fn tool_is_made_for(vendor: u32, device: u32) -> Result<&'static str, String> {
+    use crate::amdgen::{AmdGen, generation, is_integrated};
+    let card = match vendor {
+        0x1002 => "an AMD card",
+        0x10DE => "an NVIDIA card",
+        0x8086 => "an Intel card",
+        _ => "of another maker",
+    };
+    match generation(device).filter(|_| vendor == 0x1002) {
+        Some(AmdGen::Rdna2) if is_integrated(device) => Err("an AMD chip of the RDNA2 generation built into a processor".to_owned()),
+        Some(AmdGen::Rdna1) => Err("an AMD card of the RDNA1 generation".to_owned()),
+        Some(made_for) => Ok(made_for.label()),
+        None => Err(format!("{card} ({vendor:#06x}:{device:#06x})")),
+    }
+}
+
 /// The unlocker's note and OptiScaler's, as one.
 pub(crate) fn join_notes(unlocker: Option<String>, optiscaler: Option<&str>) -> Option<String> {
     match (unlocker, optiscaler) {
@@ -263,8 +320,8 @@ fn detect_arch_dxgi() -> Arch {
             }) else {
                 break;
             };
-            // SAFETY: querying the adapter descriptor on a live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            // The card's own ids: a DLL before DXGI may name another vendor's.
+            let Ok(desc) = crate::adapter_ids::desc(&adapter) else {
                 continue;
             };
             if let Some(detected) = arch_from_desc(&desc, skip_flags) {
@@ -288,8 +345,8 @@ fn detect_arch_dxgi() -> Arch {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
             break;
         };
-        // SAFETY: querying the adapter descriptor on a live adapter.
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+        // The card's own ids: a DLL before DXGI may name another vendor's.
+        let Ok(desc) = crate::adapter_ids::desc(&adapter) else {
             continue;
         };
         if let Some(detected) = arch_from_desc(&desc, skip_flags) {
@@ -335,8 +392,8 @@ pub fn set_device_adapter(luid: windows::Win32::Foundation::LUID) {
     let Some(adapter) = adapter else {
         return;
     };
-    // SAFETY: querying the adapter descriptor on a live adapter.
-    let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+    // The card's own ids: a DLL before DXGI may name another vendor's.
+    let Ok(desc) = crate::adapter_ids::desc(&adapter) else {
         return;
     };
     let detected = if desc.VendorId == 0x10DE {
@@ -1296,6 +1353,18 @@ mod tests {
         assert!(!eligible(true, false, Arch::Blackwell, Some(true)));
         assert!(!eligible(true, false, Arch::AmpereTuring, Some(true)));
         assert!(!eligible(true, false, Arch::Other, Some(true)));
+    }
+
+    #[test]
+    fn the_radeon_tool_is_for_the_cards_it_names_and_no_other() {
+        for (device, label) in [(0x73BF, "RDNA2"), (0x743F, "RDNA2"), (0x744C, "RDNA3"), (0x15BF, "RDNA3"), (0x7550, "RDNA4")] {
+            assert_eq!(tool_is_made_for(0x1002, device), Ok(label), "{device:#x}");
+        }
+        // RX 5700 XT, a Polaris card, the first Steam Deck; NVIDIA's and Intel's, one with a number AMD has too.
+        for (vendor, device) in [(0x1002, 0x731F), (0x1002, 0x67DF), (0x1002, 0x163F), (0x10DE, 0x2786), (0x10DE, 0x744C), (0x8086, 0xE20B)] {
+            assert!(tool_is_made_for(vendor, device).is_err(), "{vendor:#x}:{device:#x}");
+        }
+        assert!(tool_is_made_for(0x10DE, 0x2786).is_err_and(|card| card.starts_with("an NVIDIA card")));
     }
 
     #[test]

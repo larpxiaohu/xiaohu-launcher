@@ -70,6 +70,8 @@ pub fn run(
     // Before the title is read, which takes seconds: the player may go elsewhere meanwhile.
     if execute {
         xiaohu_hle::modules::lifecycle::remember_front();
+        crate::start_priority::look();
+        crate::driver_cache_ahead::begin(exe);
     }
     if let Some(log) = log_path {
         crate::outln!("log            {}", log.display());
@@ -282,9 +284,19 @@ pub fn run(
     xiaohu_hle::modules::files::mount_at('G', title_dir);
     let temp = cfg.data_subdir(&format!("{title_id}/temp"))?;
     xiaohu_hle::modules::files::mount_at('T', &temp);
-    xiaohu_hle::runtime::set_title(xiaohu_hle::runtime::Title { storage, ..title });
+    // Read with the saves held (`hold_the_saves`): nobody changes the choice any more.
+    let playthrough = execute
+        .then(|| playthrough_to_play(xiaohu_hle::playthroughs::enabled(), &cfg.data_dir, &title_id))
+        .transpose()
+        .map_err(|why| stop_for_the_saves(&why))?;
+    let played_data = playthrough.as_ref().map_or_else(|| cfg.data_dir.clone(), |p| p.data_dir.clone());
+    xiaohu_hle::runtime::set_title(xiaohu_hle::runtime::Title {
+        storage,
+        playthrough: playthrough.as_ref().filter(|p| !p.is_first()).map(|p| p.data_dir.join(&title_id)),
+        ..title
+    });
     if execute {
-        let import = xiaohu_hle::settings::save_share::import_at_start(&cfg.data_dir, &title_id)
+        let import = xiaohu_hle::settings::save_share::import_at_start(&played_data, &title_id)
             .map_err(|why| stop_for_the_saves(&why))?;
         if let Some(msg) = import.applied {
             tracing::info!(title_id = %title_id, "{msg}");
@@ -298,7 +310,7 @@ pub fn run(
             crate::launch_gate::show_message_box(&told);
         }
         if save_backup_enabled() {
-            let title_data = cfg.data_dir.join(&title_id);
+            let title_data = played_data.join(&title_id);
             let backups = title_data.join("save-backups");
             let stamp = local_backup_stamp();
             match backup_saves_before_start(&title_data, &backups, &stamp) {
@@ -579,6 +591,12 @@ pub fn run(
     xiaohu_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     xiaohu_hle::modules::d3d12x::stacks_at_stall(xiaohu_loader::dump_stacks);
+    // And the title's threads in a late frame (`XIAOHU_LATE_FRAMES`, off).
+    xiaohu_gpu::late::look_with(xiaohu_gpu::late::Eyes {
+        stack_of: xiaohu_loader::stack_of,
+        threads: xiaohu_loader::own_threads,
+        name_at: xiaohu_loader::name_at,
+    });
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // The stack sampler also in release builds (profiling the shipped program): does nothing unless
@@ -600,6 +618,8 @@ pub fn run(
     #[cfg(windows)]
     crate::p1_ops::install(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
+    // SAFETY: the mapped title image, never unmapped; no title thread runs yet.
+    unsafe { crate::wait_events::install(&hash, image.base()) };
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     if crate::hooks::record_set_guard_enabled(
@@ -616,6 +636,12 @@ pub fn run(
     // SAFETY: as above.
     unsafe { crate::bare_vehicle::install(&hash, image.base()) };
     crate::hooks::stream_stop(&hash, image.base());
+    // SAFETY: as above, for all three.
+    unsafe {
+        crate::full_pool::install(&hash, image.base());
+        crate::phone_light::install(&hash, image.base());
+        crate::loading_screen::install(&hash, image.base());
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -639,6 +665,7 @@ pub fn run(
     crate::hooks::boot_pool_guard(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    xiaohu_loader::empty_reads::install(&hash, image.base(), image.info().size_of_image as usize);
     dlss(&hash, &image)?;
     {
         let requested_res = xiaohu_hle::settings::requested_resolution();
@@ -703,6 +730,9 @@ pub fn run(
     // The title's own limits on a frame's work (`XIAOHU_TIMED_CALLS_SHARE`, `XIAOHU_TITLE_LIMIT_COUNTS`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { xiaohu_hle::title_limits::install(&hash, image.base()) };
+    // The wait for a save's memory, in time instead of frames (`XIAOHU_SAVE_WAIT`, on).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { xiaohu_hle::save_wait::install(&hash, image.base()) };
     crate::hooks::audio_lock_fix(&hash, image.base());
     crate::hooks::spatial_audio_init(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
@@ -727,6 +757,11 @@ pub fn run(
         // SAFETY: this is the image loaded from the plan's input, before title execution.
         unsafe { plan.install(&image) };
     }
+    // Room for materials (`XIAOHU_MATERIAL_POOL_MIB`, off), after the records, whose room it keeps.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::material_room::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::texture_room::install(&hash, image.base()) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::instance_room::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::heap_events::heap_events(&hash, image.base());
@@ -784,7 +819,11 @@ pub fn run(
     // touch the saves after run returns. Let process teardown close the
     // two file handles so another game or import cannot race those writes.
     std::mem::forget(_saves_in_use);
-    xiaohu_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
+    let playtime = match playthrough.as_ref().filter(|p| !p.is_first()) {
+        Some(other) => other.data_dir.join(&title_id).join("playtime.txt"),
+        None => settings.with_file_name("playtime.txt"),
+    };
+    xiaohu_hle::playtime::track(&main, playtime);
     let joined = main.join();
     xiaohu_hle::modules::lifecycle::finish_saves_before_exit();
     let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -1910,6 +1949,35 @@ fn hold_the_saves(
     Ok((alone, xiaohu_hle::settings::save_share::play_with_saves(data_dir, import)?))
 }
 
+/// Which playthrough this start plays. In doubt none, with a text for the player: the first
+/// one in its place would put a new game's autosave over an old one. With the feature off it
+/// is the first one, and the player is told before the game begins if they had chosen another.
+/// The log has its id and never its name, which is the player's own.
+fn playthrough_to_play(
+    on: bool,
+    data_dir: &Path,
+    title_id: &str,
+) -> Result<xiaohu_hle::playthroughs::Chosen, String> {
+    let chosen = xiaohu_hle::playthroughs::chosen_when(on, data_dir, title_id);
+    if on && let Some(why) = &chosen.trouble {
+        return Err(format!(
+            "The playthrough you chose cannot be used: {why}. None of your saves was changed. \
+             Choose a playthrough in the launcher and start again. Without the launcher: \
+             victory.exe playthrough choose first"
+        ));
+    }
+    xiaohu_hle::playthroughs::plays(&chosen, data_dir, title_id);
+    if let Some(why) = &chosen.trouble {
+        tracing::warn!("saves: the first playthrough is played instead of the chosen one: {why}");
+        crate::outln!("playthrough    WARNING: the first one, not the chosen one: {why}");
+        crate::launch_gate::show_message_box(&xiaohu_core::i18n::format("saves.playthrough_fallback", &[why]));
+    } else if !chosen.is_first() {
+        tracing::info!(playthrough = %chosen.id, "saves: a playthrough of its own is played");
+        crate::outln!("playthrough    {} (its own saves)", chosen.id);
+    }
+    Ok(chosen)
+}
+
 /// Tells the player why the title does not start for the sake of the saves; the error to end with.
 fn stop_for_the_saves(why: &str) -> anyhow::Error {
     let why = format!("Xiaohu did not start the game, to keep your saves safe. {why}.");
@@ -2922,9 +2990,42 @@ where
 
 #[cfg(test)]
 mod hold_the_saves_tests {
-    use super::hold_the_saves;
+    use super::{hold_the_saves, playthrough_to_play};
     use std::time::Duration;
     use xiaohu_hle::one_game::Waits;
+
+    #[test]
+    fn a_start_plays_the_chosen_playthrough_or_nothing() {
+        use xiaohu_hle::playthroughs::{FIRST, choose, make};
+        const TITLE: &str = "7952987A";
+        let data = std::env::temp_dir().join(format!("xiaohu-start-playthrough-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let old = data.join(TITLE).join("saves");
+        std::fs::create_dir_all(&old).unwrap();
+        // Never used: the saves of always, on or off, and nothing is made.
+        for on in [false, true] {
+            assert_eq!(playthrough_to_play(on, &data, TITLE).unwrap().data_dir, data);
+        }
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(data.join(TITLE)).unwrap().count(), 1);
+        let id = make(&data, TITLE, "Second").unwrap();
+        let folder = data.join(TITLE).join("playthroughs");
+        assert_eq!(playthrough_to_play(true, &data, TITLE).unwrap().data_dir, folder.join(&id));
+        // In doubt never the old saves.
+        for text in ["", "\0\0\0\0", "xiaohu playthrough chosen 1\r\nplaythrough=p2026"] {
+            std::fs::write(folder.join("chosen.txt"), text).unwrap();
+            assert!(playthrough_to_play(true, &data, TITLE).unwrap_err().contains("cannot be used"));
+        }
+        std::fs::remove_file(folder.join("chosen.txt")).unwrap();
+        assert!(playthrough_to_play(true, &data, TITLE).is_err());
+        choose(&data, TITLE, &id).unwrap();
+        std::fs::rename(folder.join(&id), data.join("moved away")).unwrap();
+        assert!(playthrough_to_play(true, &data, TITLE).is_err());
+        choose(&data, TITLE, FIRST).unwrap();
+        assert_eq!(playthrough_to_play(true, &data, TITLE).unwrap().data_dir, data);
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0);
+        std::fs::remove_dir_all(&data).unwrap();
+    }
 
     #[test]
     fn a_second_start_on_the_same_saves_is_refused_until_the_first_has_ended() {

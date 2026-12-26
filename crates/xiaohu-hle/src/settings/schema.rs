@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use xiaohu_game::settings::{Page, SETTINGS, Setting, Target, When};
+use xiaohu_game::settings::{Page, SETTINGS, Setting, Slider, Target, When};
 
 use super::file::victory_txt;
 use super::menu::{PAD_LAYOUT, PAGE0_LAYOUT, Page0Item, UNREAD, opt_offered, section_fallback};
@@ -77,6 +77,10 @@ struct SettingSpec {
     kind: &'static str,
     default_id: String,
     restart_needed: bool,
+    /// The row is a bar of whole numbers, with the least and the most of them that
+    /// can be asked for. `values` then names a few of them, for a launcher that
+    /// knows no bar.
+    slider: Option<(&'static Slider, u32, u32)>,
     values: Vec<ValueSpec>,
 }
 
@@ -334,6 +338,20 @@ fn opt_choice_aliases(def: &Setting, choice_text: &str, primary_val: &str) -> Ve
             }
             _ => {}
         },
+        "view_menu" => match choice_text {
+            "off" => {
+                for a in ["0", "false", "no"] {
+                    push_unique_str(&mut aliases, a);
+                }
+            }
+            "on" => {
+                for a in ["1", "true", "yes", "entry"] {
+                    push_unique_str(&mut aliases, a);
+                }
+            }
+            "order" => push_unique_str(&mut aliases, "2"),
+            _ => {}
+        },
         "weather" => match choice_text {
             "game" => {
                 for a in ["0", "off"] {
@@ -423,7 +441,16 @@ fn build_opt_spec(
         });
     }
 
-    for choice in def.choices {
+    let slider = def.slider().and_then(|bar| {
+        let numbers = || def.choices.iter().filter_map(|c| c.text.parse::<u32>().ok());
+        Some((bar, numbers().next()?, numbers().next_back()?))
+    });
+    // Of a bar's numbers the listed ones alone; what is no number always.
+    let named = |text: &str| match (slider, text.parse::<u32>()) {
+        (Some((bar, ..)), Ok(n)) => bar.listed.contains(&n),
+        _ => true,
+    };
+    for choice in def.choices.iter().filter(|c| named(c.text)) {
         let writes: Vec<WritePair> = victory_writes_for_opt(def.key, Some(choice.text))
             .into_iter()
             .map(|(key, value)| WritePair { key, value })
@@ -520,6 +547,7 @@ fn build_opt_spec(
             "default".to_owned()
         },
         restart_needed: matches!(def.when, When::Start(_)),
+        slider,
         values,
     }
 }
@@ -699,6 +727,7 @@ fn build_extra_spec(
         kind: if def.is_toggle { "toggle" } else { "choice" },
         default_id,
         restart_needed: !def.live,
+        slider: None,
         values,
     }
 }
@@ -770,6 +799,7 @@ fn build_button_spec(def: &'static bindings::ButtonDef, page: &'static str, sect
         kind: "choice",
         default_id: TargetAction::Default.to_ini_value(),
         restart_needed: false,
+        slider: None,
         values,
     }
 }
@@ -979,6 +1009,8 @@ pub fn menu_schema_json() -> String {
     let mut out = String::with_capacity(64 * 1024);
     out.push_str("{\n");
     out.push_str("  \"version\": 1,\n");
+    // For the ends and the stops of the sliders that go by it.
+    let _ = writeln!(out, "  \"screen_hz\": {},", xiaohu_gpu::main_screen_hz());
     out.push_str("  \"header\": ");
     push_json_str(&mut out, victory_txt::header());
     out.push_str(",\n");
@@ -1070,6 +1102,13 @@ pub fn menu_schema_json() -> String {
         push_json_str(&mut out, &s.default_id);
         out.push_str(",\n      \"restart_needed\": ");
         out.push_str(if s.restart_needed { "true" } else { "false" });
+        if let Some((bar, from, to)) = s.slider {
+            let _ = write!(
+                out,
+                ",\n      \"slider\": {{\"least\": {}, \"most\": {}, \"by_screen\": {}, \"stops\": {:?}, \"big_step\": {}, \"from\": {from}, \"to\": {to}}}",
+                bar.least, bar.most, bar.by_screen, bar.stops, bar.big_step
+            );
+        }
         out.push_str(",\n      \"values\": [\n");
         for (vi, v) in s.values.iter().enumerate() {
             out.push_str("        {\"id\": ");
@@ -1256,6 +1295,18 @@ mod tests {
                 "SETTINGS key {k} missing from managed_keys"
             );
         }
+
+        // The frame-rate cap says that it is a bar, and names the choices of the older versions.
+        for cap in schema.settings.iter().filter(|s| s.id == "frame_rate") {
+            assert_eq!(cap.slider.map(|(_, from, to)| (from, to)), Some((10, 999)));
+            let ids: Vec<&str> = cap.values.iter().map(|v| v.id.as_str()).collect();
+            assert_eq!(ids, ["default", "15", "20", "25", "30", "40", "60", "90", "120", "uncapped"]);
+            assert_eq!(cap.kind, "choice");
+        }
+        assert!(json.contains(
+            "\"slider\": {\"least\": 30, \"most\": 240, \"by_screen\": true, \"stops\": [30, 60, 120], \"big_step\": 10, \"from\": 10, \"to\": 999}"
+        ));
+        assert!(schema.settings.iter().all(|s| s.slider.is_some() == (s.id == "frame_rate")));
 
         // V-Sync must export as a toggle (default off, restart_needed=true) with XIAOHU_TEARING=0 fallback match.
         let vsync = schema
@@ -1606,6 +1657,9 @@ mod tests {
             ("fast_detail", "XIAOHU_FAST_DETAIL", "VICTORY_FAST_DETAIL", "framegen", true, defaults::FAST_DETAIL),
             ("road_ahead", "XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD", "framegen", false, defaults::ROAD_AHEAD),
             ("console_pace", "XIAOHU_CONSOLE_PACE", "VICTORY_CONSOLE_PACE", "framegen", false, defaults::CONSOLE_PACE),
+            ("phone_photos", "XIAOHU_PHONE_PHOTOS", "VICTORY_PHONE_PHOTOS", "display", true, defaults::PHONE_PHOTOS),
+            ("fresh_autosave", "XIAOHU_FRESH_AUTOSAVE", "VICTORY_FRESH_AUTOSAVE", "framegen", true, defaults::FRESH_AUTOSAVE),
+            ("saved_place", "XIAOHU_SAVED_PLACE", "VICTORY_SAVED_PLACE", "framegen", false, defaults::SAVED_PLACE),
         ] {
             assert!(SWITCH_ROWS.contains(&id), "{id}");
             let s = &schema.settings[at(id)];

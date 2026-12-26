@@ -313,6 +313,59 @@ const fn effective_idle_ms(trim_pressure: bool, low_reserve: bool) -> u64 {
     }
 }
 
+/// Arenas beside the current one that stay however long they lie idle, with
+/// `XIAOHU_STAGING_KEEP` and memory to spare. An arena of 32 MiB in card memory
+/// the CPU maps takes 12 ms to make, on the thread that wanted a piece of it
+/// (52 of them in 26 minutes of play on 24 Dec 2026). Uploads that fill one in
+/// more than [`IDLE_MS`] let the other go just before its turn and had it made
+/// again: the picture then came 7 ms late at the card.
+const KEPT_SPARES: usize = 1;
+/// Free card memory with which a spare in it stays.
+const KEEP_CARD_FREE: u64 = 1 << 30;
+
+/// How many idle spares stay: none under pressure (`squeezed`), none without
+/// `room` where the arenas lie.
+fn kept_spares(on: bool, squeezed: bool, room: impl FnOnce() -> bool) -> usize {
+    if on && !squeezed && room() { KEPT_SPARES } else { 0 }
+}
+
+/// Whether there is memory to spare where the arenas lie: the card's, or the
+/// PC's where the card's does not take them. (The card's figures are being
+/// looked at by another thread now and then: that alone lets nothing go.)
+fn room_to_keep() -> bool {
+    if crate::perf_flags::card_staging_on_card() {
+        crate::cardmem::last_figures()
+            .is_none_or(|f| crate::alloc_bg::has_vram_headroom(f.budget, f.used, 0, KEEP_CARD_FREE))
+    } else {
+        crate::heaps::sampled_free_ram().is_some_and(|free| free >= crate::alloc_bg::RAM_PREALLOC_RESERVE)
+    }
+}
+
+/// `XIAOHU_STAGING_KEEP`, or what `staging_keep` of `XIAOHU_AT` said last.
+fn keeps_spare() -> bool {
+    crate::live_words::STAGING_KEEP.asked().unwrap_or_else(crate::perf_flags::staging_keep)
+}
+
+/// The making of an arena or of a buffer for one upload that is told of.
+const SLOW_MAKE: Duration = Duration::from_millis(4);
+
+fn note_slow_make(name: &str, own: bool, bytes: u64, took: Duration) {
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let times = TOLD.fetch_add(1, Relaxed) + 1;
+    if times <= 512 {
+        tracing::info!(
+            name,
+            own,
+            mb = bytes >> 20,
+            us = took.as_micros() as u64,
+            frame = crate::frame::current(),
+            kept = keeps_spare(),
+            times,
+            "staging: upload memory took long to make"
+        );
+    }
+}
+
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {
@@ -704,10 +757,32 @@ impl Staging {
         let trim_pressure = crate::cardmem::trim_pressure() || crate::vram_stock::should_trim_spares();
         let low_reserve = crate::cardmem::low_reserve() || crate::vram_stock::should_pause_pregrow();
         let idle_ms = effective_idle_ms(trim_pressure, low_reserve);
+        let squeezed = trim_pressure || low_reserve;
+        self.trim_with(finished, now, idle_ms, squeezed, || kept_spares(keeps_spare(), squeezed, room_to_keep))
+    }
+
+    /// `keep` is asked once, and only where an arena would go.
+    fn trim_with(
+        &mut self,
+        finished: u64,
+        now: u64,
+        idle_ms: u64,
+        squeezed: bool,
+        keep: impl FnOnce() -> usize,
+    ) -> Vec<ID3D12Resource> {
+        let mut keep = Some(keep);
+        let mut may_stay = 0;
         let mut released = Vec::new();
         let mut released_bytes = 0u64;
         for (i, slot) in self.arenas.iter_mut().enumerate() {
             if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired_after(finished, now, idle_ms)) {
+                if let Some(keep) = keep.take() {
+                    may_stay = keep();
+                }
+                if may_stay > 0 {
+                    may_stay -= 1;
+                    continue;
+                }
                 let arena = slot.take().unwrap();
                 released_bytes = released_bytes.saturating_add(arena.len);
                 released.push(arena.buffer);
@@ -726,7 +801,7 @@ impl Staging {
                 name = self.name,
                 "staging: trimmed idle upload arenas"
             );
-            if trim_pressure || low_reserve {
+            if squeezed {
                 crate::cardmem::note_watermark_saved(
                     crate::cardmem::WatermarkConsumer::Staging,
                     released_bytes,
@@ -929,6 +1004,7 @@ impl Want {
         let on_wine = crate::host::on_wine();
         let on_card = crate::perf_flags::card_staging_on_card();
         let target = self.target(on_card, on_wine, on_wine && staging_host_on());
+        let began = Instant::now();
         let (buffer, data) = match target {
             UploadTarget::CardMapped => {
                 let slot = std::cell::RefCell::new(None);
@@ -969,6 +1045,10 @@ impl Want {
             }
             UploadTarget::Upload => host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?,
         };
+        let took = began.elapsed();
+        if took >= SLOW_MAKE {
+            note_slow_make(self.name, self.own, bytes, took);
+        }
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -1183,6 +1263,42 @@ mod tests {
         let _ = staging.cut_with(piece_most, make()).ok().unwrap();
         assert_eq!(staging.arenas.len(), 2);
         assert_eq!(staging.arenas[1].as_ref().unwrap().usage.sent_in, 9);
+    }
+
+    #[test]
+    fn a_spare_stays_while_there_is_memory_to_spare() {
+        assert_eq!(kept_spares(true, false, || true), 1);
+        assert_eq!(kept_spares(true, false, || false), 0, "no room");
+        assert_eq!(kept_spares(true, true, || panic!("under pressure nothing is asked")), 0);
+        assert_eq!(kept_spares(false, false, || panic!("off: nothing is asked")), 0);
+
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let piece_most = arena_piece_most();
+        let make = || Want { len: piece_most, own: false, card_32mb: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        // Three arenas, the last one current; all that was cut has finished.
+        let fill = |staging: &mut Staging| {
+            let piece = staging.cut_with(piece_most, make()).ok().unwrap();
+            staging.taken(piece.arena, 7);
+            for _ in 1..arena_bytes() / piece_most {
+                let piece = staging.cut(piece_most).ok().unwrap();
+                staging.taken(piece.arena, 7);
+            }
+        };
+        for _ in 0..3 {
+            // (Nothing has finished yet: no arena is used again.)
+            fill(&mut staging);
+        }
+        let live = |staging: &Staging| staging.arenas.iter().flatten().count();
+        assert_eq!(live(&staging), 3);
+        let never = || -> usize { panic!("asked though nothing would go") };
+        assert!(staging.trim_with(7, 1_000, IDLE_MS, false, never).is_empty());
+        let late = 1_000 + IDLE_MS;
+        assert_eq!(staging.trim_with(7, late, IDLE_MS, false, || 1).len(), 1);
+        assert_eq!(live(&staging), 2, "the current one and one beside it");
+        // It stays, also as more time goes by, until there is no room for it.
+        assert!(staging.trim_with(7, late * 9, IDLE_MS, false, || 1).is_empty());
+        assert_eq!(staging.trim_with(7, late * 9, 0, true, || 0).len(), 1);
+        assert_eq!(live(&staging), 1);
     }
 
     #[test]

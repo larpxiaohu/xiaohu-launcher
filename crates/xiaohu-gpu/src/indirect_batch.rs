@@ -770,6 +770,9 @@ pub(crate) struct PreludeListInfo {
     pub(crate) pool_init: bool,
     pub(crate) repeat_syncs: bool,
     pub(crate) released: bool,
+    /// Its tables lie in scratch that its own prelude copies up first
+    /// (`XIAOHU_SCRATCH_ON_CARD`): an earlier prelude would read old bytes.
+    pub(crate) copies_scratch: bool,
 }
 
 /// Starting from a non-released list at `start` that has prelude clamp jobs,
@@ -792,7 +795,7 @@ pub(crate) fn coalesce_prelude_span(
             break;
         }
         let cur = info(end);
-        if cur.released || cur.compute != queue_compute || cur.pool_init || cur.repeat_syncs {
+        if cur.released || cur.compute != queue_compute || cur.pool_init || cur.repeat_syncs || cur.copies_scratch {
             break;
         }
         prev = cur;
@@ -2201,6 +2204,7 @@ mod tests {
             PreludeListInfo { pool_init: true, ..clean },
             PreludeListInfo { repeat_syncs: true, ..clean },
             PreludeListInfo { released: true, ..clean },
+            PreludeListInfo { copies_scratch: true, ..clean },
             PreludeListInfo { compute: true, ..clean },
         ] {
             let infos = [clean, clean, blocker, clean];

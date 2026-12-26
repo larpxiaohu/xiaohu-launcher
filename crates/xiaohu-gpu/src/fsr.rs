@@ -117,6 +117,10 @@ const _: () = assert!(std::mem::size_of::<ResourceRequirements>() == 32);
 /// Whether `context` reads a reactive mask it is given: FSR 4 may not, and
 /// older versions do not answer.
 fn reads_reactive(api: &ffx::Api, context: &mut ffx::Context) -> Option<bool> {
+    // It says "done" to this question and answers nothing.
+    if crate::mfg::radeon_tool() {
+        return None;
+    }
     let mut asked = ResourceRequirements {
         header: Header::new(ffx::QUERY_UPSCALE_RESOURCE_REQUIREMENTS),
         required: 0,
@@ -809,7 +813,8 @@ fn make(title: &Asked) -> Result<Arc<Runtime>, u32> {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    let running = ffx::provider(&mut context);
+    // (With the player's AMDNR the context is a number of its own, which AMD's runtime would take for an address.)
+    let running = if crate::mfg::radeon_tool() { None } else { ffx::provider(&mut context) };
     tracing::info!(
         flags = format_args!("{:#x}", create_flags),
         title_flags = format_args!("{:#x}", title.flags),

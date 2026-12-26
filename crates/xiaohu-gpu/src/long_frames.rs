@@ -5,7 +5,7 @@
 //! A frame is long over [`LONG_US`] and over the usual by half. The usual is
 //! the median of the last [`KEPT`] frames, so that a PC on which every frame
 //! takes 45 ms does not have each of them told. What is over the usual is
-//! *lost*, and goes to one of four:
+//! *lost*, and goes to one of seven:
 //!
 //! - **made**: frame threads stood for memory (`crate::heaps`) or a pipeline
 //!   being made, for half of what was lost or more. Threads' time: made by
@@ -15,7 +15,15 @@
 //!   the game (Windows, drivers and services among it: work done for the game
 //!   too) held half of them or more, a quarter in a frame over [`TICKS_US`],
 //!   and over its usual by half. What it holds in every frame does not make
-//!   one of them long.
+//!   one of them long by itself (but see *full*).
+//! - **ours**: our work on submissions took longer than it does on average, by
+//!   half of what was lost or more. A heap made on another thread meanwhile
+//!   holds it up too.
+//! - **present**: the time behind the last submission until the present was
+//!   done, likewise: Windows' present call stood.
+//! - **full**: as *others*, but they hold no more than in every other frame. No
+//!   cause by itself; on such a PC any wait gets longer, and the frame says
+//!   little of the port.
 //! - **unnamed**: none of these. The title's own work, or a wait nothing here
 //!   sees (`XIAOHU_HITCH_EXPLAIN` with `XIAOHU_HITCH_WAITS` names those).
 //!
@@ -31,6 +39,13 @@
 //! which they had nothing to send yet. Why they had not is seen from outside
 //! only (`crate::threads_look`, `XIAOHU_LONG_FRAME_THREADS`).
 //!
+//! Four stands that no figure of the seven has (`crate::freeze::Stand`: a
+//! buffer made with memory of its own, a heap made on another thread, the pass
+//! over the heap's buffer views, a pipeline bind the driver sits in) are told
+//! behind that, and how many of the *unnamed* frames one of them explains: it
+//! took half of what was lost or more. The seven stay as they were, so that old
+//! logs can be compared.
+//!
 //! Cost: with a world on the screen two system calls and a few relaxed loads a
 //! present, no clock of its own (`crate::frame_links`); a median of [`KEPT`]
 //! numbers for a frame over [`LONG_US`]. Nothing while the screen is dark or
@@ -39,6 +54,7 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
+use crate::freeze::{STAGE_NAMES, STAGES, STAND_NAMES, STANDS};
 use crate::hitch_subphase::CpuTimesSample;
 
 /// No shorter frame is told of.
@@ -69,8 +85,12 @@ struct Totals {
     cpu: Option<CpuTimesSample>,
     reflex_us: u64,
     helpers_us: u64,
+    /// `crate::freeze::Stand`.
+    stood_us: [u64; STANDS],
     /// Of the frame that ends here, not a total, but for `ahead_us`.
     submitted: Submitted,
+    /// Likewise: the longest of each `crate::freeze::Stage`.
+    stages_us: [u64; STAGES],
 }
 
 /// Where a frame's submissions lay (`crate::frame_links`).
@@ -110,21 +130,30 @@ const LINKS: [&str; 6] = [
 
 type Links = [u64; LINKS.len()];
 
-/// The means of [`LINKS`] over some frames.
+/// The place in [`LINKS`] of the time until the present was done.
+const PRESENT: usize = 2;
+
+/// The means of [`LINKS`] over some frames, and of the work on submissions.
 #[derive(Clone, Copy, Debug)]
 struct LinkSum {
     frames: u64,
     us: Links,
+    submissions_us: u64,
 }
 
 impl LinkSum {
-    const NONE: LinkSum = LinkSum { frames: 0, us: [0; LINKS.len()] };
+    const NONE: LinkSum = LinkSum { frames: 0, us: [0; LINKS.len()], submissions_us: 0 };
 
-    fn add(&mut self, links: Links) {
+    fn add(&mut self, links: Links, submissions_us: u64) {
         self.frames += 1;
+        self.submissions_us += submissions_us;
         for (sum, us) in self.us.iter_mut().zip(links) {
             *sum += us;
         }
+    }
+
+    fn mean_us(&self, sum_us: u64) -> u64 {
+        sum_us / self.frames.max(1)
     }
 
     fn mean_ms(&self, link: usize) -> f64 {
@@ -198,7 +227,7 @@ impl Totals {
         ]
     }
 
-    fn now(submitted: Submitted) -> Totals {
+    fn now(submitted: Submitted, stages_us: [u64; STAGES]) -> Totals {
         Totals {
             heaps_us: crate::heaps::waited_creates_us_total(),
             pipelines_us: crate::pipeline::waited_so_far().1,
@@ -208,7 +237,9 @@ impl Totals {
             cpu: crate::hitch_subphase::sample_cpu_times(),
             reflex_us: crate::loadwatch::reflex_slept_so_far(),
             helpers_us: crate::shadow::helpers_waited_us(),
+            stood_us: crate::freeze::stood_us(),
             submitted,
+            stages_us,
         }
     }
 }
@@ -225,6 +256,9 @@ enum Cause {
     Made,
     Card,
     Others,
+    Ours,
+    Present,
+    Full,
     Unnamed,
 }
 
@@ -278,6 +312,10 @@ struct Long {
     streamed: Streamed,
     load: Load,
     links: Links,
+    /// `crate::freeze::Stand`, threads' time.
+    stood_us: [u64; STANDS],
+    /// The longest of each `crate::freeze::Stage`.
+    stages_us: [u64; STAGES],
     /// The longest stand between two of its submissions.
     stand_us: u64,
     /// Since a world, or the scene shown while loading, came on the screen.
@@ -285,8 +323,8 @@ struct Long {
 }
 
 impl Long {
-    /// `usual`: every frame of the world before it.
-    fn cause(&self, processors: u32, usual: &Load) -> Cause {
+    /// `usual`, `means`: every frame of the world before it.
+    fn cause(&self, processors: u32, usual: &Load, means: &LinkSum) -> Cause {
         let half = self.lost_us / 2;
         if self.heaps_us + self.pipelines_us >= half {
             return Cause::Made;
@@ -297,14 +335,54 @@ impl Long {
         let of = f64::from(processors.max(1));
         let least = if self.took_us < TICKS_US { of / 2.0 } else { of / 4.0 };
         let usual = usual.held(processors).map_or(0.0, |(_, others)| others);
-        match self.load.held(processors) {
-            Some((ours, others))
-                if ours + others >= of * FULL && others >= least && others * 2.0 >= usual * 3.0 =>
-            {
-                Cause::Others
-            }
-            _ => Cause::Unnamed,
+        let full = self
+            .load
+            .held(processors)
+            .and_then(|(ours, others)| (ours + others >= of * FULL && others >= least).then_some(others));
+        if full.is_some_and(|others| others * 2.0 >= usual * 3.0) {
+            return Cause::Others;
         }
+        if self.submissions_us >= means.mean_us(means.submissions_us) + half {
+            return Cause::Ours;
+        }
+        if self.links[PRESENT] >= means.mean_us(means.us[PRESENT]) + half {
+            return Cause::Present;
+        }
+        if full.is_some() { Cause::Full } else { Cause::Unnamed }
+    }
+
+    /// The stand that took half of what was lost or more, the longest if several did.
+    fn stood_at(&self) -> Option<usize> {
+        let (at, &us) = self.stood_us.iter().enumerate().max_by_key(|&(_, us)| us)?;
+        (us != 0 && us >= self.lost_us / 2).then_some(at)
+    }
+}
+
+/// Of the unnamed frames: how many each stand explains, and what they lost.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Named {
+    frames: [u32; STANDS],
+    lost_us: [u64; STANDS],
+}
+
+impl Named {
+    fn add(&mut self, at: usize, lost_us: u64) {
+        self.frames[at] += 1;
+        self.lost_us[at] += lost_us;
+    }
+
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for (i, name) in STAND_NAMES.iter().enumerate().filter(|&(i, _)| self.frames[i] != 0) {
+            let _ = write!(
+                out,
+                "{}{name} {} ({:.0} ms)",
+                if out.is_empty() { "" } else { ", " },
+                self.frames[i],
+                self.lost_us[i] as f64 / 1e3
+            );
+        }
+        if out.is_empty() { "none".into() } else { out }
     }
 }
 
@@ -330,11 +408,15 @@ impl Sum {
             format!("{} ({:.0} ms)", self.frames[c as usize], self.lost_us[c as usize] as f64 / 1e3)
         };
         format!(
-            "memory or pipelines made on a frame thread {}, the card {}, the rest of the PC on the processors {}, unnamed {}",
+            "memory or pipelines made on a frame thread {}, the card {}, the rest of the PC on the processors {}, unnamed \
+             {}, our work on submissions {}, the present call {}, a PC as full as ever {}",
             one(Cause::Made),
             one(Cause::Card),
             one(Cause::Others),
             one(Cause::Unnamed),
+            one(Cause::Ours),
+            one(Cause::Present),
+            one(Cause::Full),
         )
     }
 }
@@ -345,6 +427,7 @@ struct Window {
     since_us: u64,
     usual_us: u64,
     sum: Sum,
+    named: Named,
     longest: Long,
 }
 
@@ -369,6 +452,7 @@ struct LongFrames {
     long_links: LinkSum,
     window: Option<Window>,
     total: Sum,
+    named: Named,
     lines: u32,
 }
 
@@ -388,6 +472,7 @@ impl LongFrames {
             long_links: LinkSum::NONE,
             window: None,
             total: Sum { frames: [0; CAUSES], lost_us: [0; CAUSES] },
+            named: Named { frames: [0; STANDS], lost_us: [0; STANDS] },
             lines: 0,
         }
     }
@@ -420,7 +505,7 @@ impl LongFrames {
                 self.seen += 1;
                 self.all.add(Load::between(&before, &now));
                 self.all_landed.add(now.streamed.since(before.streamed).landed, took_us);
-                self.all_links.add(now.links_since(&before));
+                self.all_links.add(now.links_since(&before), now.submissions_us.saturating_sub(before.submissions_us));
             }
             // What is usual is learnt again after a loading screen.
             _ => (self.seen, self.shown_at_us) = (0, now_us),
@@ -448,16 +533,28 @@ impl LongFrames {
             streamed: now.streamed.since(before.streamed),
             load: Load::between(before, now),
             links: now.links_since(before),
+            stood_us: std::array::from_fn(|i| now.stood_us[i].saturating_sub(before.stood_us[i])),
+            stages_us: now.stages_us,
             stand_us: now.submitted.most_us,
             shown_us: now_us.saturating_sub(self.shown_at_us),
         };
-        let cause = long.cause(self.processors, &self.all);
+        let cause = long.cause(self.processors, &self.all, &self.all_links);
         self.long.add(long.load);
         self.long_landed.add(long.streamed.landed, took_us);
-        self.long_links.add(long.links);
+        self.long_links.add(long.links, long.submissions_us);
         self.total.add(cause, long.lost_us);
-        let w = self.window.get_or_insert(Window { since_us: now_us, usual_us, sum: Sum::default(), longest: long });
+        let w = self.window.get_or_insert(Window {
+            since_us: now_us,
+            usual_us,
+            sum: Sum::default(),
+            named: Named::default(),
+            longest: long,
+        });
         w.sum.add(cause, long.lost_us);
+        if let Some(at) = long.stood_at().filter(|_| cause == Cause::Unnamed) {
+            w.named.add(at, long.lost_us);
+            self.named.add(at, long.lost_us);
+        }
         if long.took_us > w.longest.took_us {
             w.longest = long;
         }
@@ -521,6 +618,19 @@ impl LongFrames {
                 self.all_links.mean_ms(i),
             );
         }
+        let _ = write!(
+            out,
+            "; of the unnamed, half or more was: {}; since the start: {}; in the longest, in threads' time",
+            w.named.text(),
+            self.named.text()
+        );
+        for (i, name) in STAND_NAMES.iter().enumerate() {
+            let _ = write!(out, "{} {name} {:.1} ms", if i == 0 { ":" } else { "," }, ms(l.stood_us[i]));
+        }
+        out.push_str("; the longest stages of its submissions");
+        for (i, name) in STAGE_NAMES.iter().enumerate() {
+            let _ = write!(out, "{} {name} {:.1} ms", if i == 0 { ":" } else { "," }, ms(l.stages_us[i]));
+        }
         let _ = write!(out, "; the longest stand between two submissions of the longest {:.1} ms", ms(l.stand_us));
         // The scene shown while loading is drawn as a world is: its frames are not frames of play.
         let _ = write!(out, "; the longest came {:.1} s after the last loading or streaming pause", ms(l.shown_us) / 1e3);
@@ -533,14 +643,16 @@ impl LongFrames {
 /// the world, and the title does not hold the game.
 pub(crate) fn presented(frame: u64, now_us: u64, host_us: u64, took_us: u64, world: bool, storage: Storage) {
     static STATE: Mutex<Option<LongFrames>> = Mutex::new(None);
+    crate::hitch_more::counter_starts();
     let submitted = Submitted::of(crate::frame_links::take(), host_us, took_us);
+    let stages = crate::freeze::take_stages();
     let line = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(|| LongFrames::new(crate::hitch_subphase::logical_cpus()));
         if state.lines >= MOST_LINES {
             return;
         }
-        let line = state.step(frame, now_us, took_us, world.then(|| Totals::now(submitted)), storage);
+        let line = state.step(frame, now_us, took_us, world.then(|| Totals::now(submitted, stages)), storage);
         if crate::threads_look::on() {
             crate::threads_look::presented(host_us, world, state.usual_us());
         }
@@ -630,8 +742,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn our_submissions_and_the_present_call_have_names() {
+        let mut r = Run::new();
+        let usual = Submitted { before_us: 2 * MS, between_us: 12 * MS, most_us: 3 * MS, behind_us: MS, ahead_us: 0 };
+        r.totals.submitted = usual;
+        // 10 ms of work on submissions are nothing special here.
+        for _ in 0..40 {
+            r.totals.submissions_us += 10 * MS;
+            r.frame(25, 9, 1, true);
+        }
+        r.totals.submissions_us += 29 * MS;
+        r.frame(65, 9, 1, true);
+        assert_eq!(r.long.total, sum(&[(Cause::Unnamed, 1, 40)]), "less than half of the 40 ms");
+        r.totals.submissions_us += 31 * MS;
+        r.frame(65, 9, 1, true);
+        r.totals.submissions_us += 10 * MS;
+        r.totals.submitted = Submitted { behind_us: 23 * MS, ..usual };
+        r.frame(65, 7, 1, true);
+        assert_eq!(r.long.total, sum(&[(Cause::Unnamed, 1, 40), (Cause::Ours, 1, 40), (Cause::Present, 1, 40)]));
+        r.play(210, 25);
+        let line = r.lines.last().unwrap();
+        assert!(line.contains(", our work on submissions 1 (40 ms), the present call 1 (40 ms), a PC as full as ever 0 (0 ms); the longest"), "{line}");
+    }
+
     /// A PC on which something always runs beside the game: its long frames
-    /// are not that program's, until it takes more than it always does.
+    /// are not that program's, until it takes more than it always does; but
+    /// they are not told as nameless ones either.
     #[test]
     fn what_others_hold_in_every_frame_is_not_the_cause() {
         let mut r = Run::new();
@@ -639,9 +776,12 @@ mod tests {
             r.frame(25, 7, 8, true);
         }
         r.frame(75, 6, 8, true);
-        assert_eq!(r.long.total, sum(&[(Cause::Unnamed, 1, 50)]));
+        assert_eq!(r.long.total, sum(&[(Cause::Full, 1, 50)]));
         r.frame(75, 2, 13, true);
-        assert_eq!(r.long.total, sum(&[(Cause::Others, 1, 50), (Cause::Unnamed, 1, 50)]));
+        assert_eq!(r.long.total, sum(&[(Cause::Others, 1, 50), (Cause::Full, 1, 50)]));
+        // Processors free, whatever is usual here.
+        r.frame(75, 3, 8, true);
+        assert_eq!(r.long.total, sum(&[(Cause::Others, 1, 50), (Cause::Full, 1, 50), (Cause::Unnamed, 1, 50)]));
     }
 
     #[test]
@@ -690,7 +830,7 @@ mod tests {
         assert_eq!(r.lines.len(), 1);
         let line = &r.lines[0];
         assert!(line.starts_with("long frames: 2 over 40 ms, 120 ms lost over the usual 25.0; "), "{line}");
-        assert!(line.contains("the rest of the PC on the processors 2 (120 ms), unnamed 0 (0 ms); the longest, frame 42, took 105.0 ms"), "{line}");
+        assert!(line.contains("the rest of the PC on the processors 2 (120 ms), unnamed 0 (0 ms), our work on submissions 0 (0 ms), the present call 0 (0 ms), a PC as full as ever 0 (0 ms); the longest, frame 42, took 105.0 ms"), "{line}");
         assert!(line.contains("3 storage reads (7.0 ms); since the start 2, 120 ms: "), "{line}");
         assert!(line.contains("; of 16 processors the game held 4.0 in them and the rest of the PC (Windows, "), "{line}");
         assert!(line.contains(" programs) 12.0, in all frames 8."), "{line}");
@@ -777,6 +917,43 @@ mod tests {
         ] {
             assert!(line.contains(part), "{part} in {line}");
         }
+    }
+
+    /// Heaps made elsewhere, buffers, the heap's pass and binds were in no figure:
+    /// their frames stay with the unnamed, and the line says which they are.
+    #[test]
+    fn an_unnamed_frame_is_told_with_the_stand_that_explains_it() {
+        let mut r = Run::new();
+        r.play(40, 25);
+        // 131 ms in one buffer's making, a bind beside it.
+        r.totals.stood_us[0] += 131 * MS;
+        r.totals.stood_us[3] += 6 * MS;
+        r.totals.stages_us = [MS / 2, 4 * MS, 9 * MS];
+        r.frame(159, 4, 2, true);
+        r.totals.stages_us = [0; STAGES];
+        // Two recorders in the driver's binds.
+        r.totals.stood_us[3] += 30 * MS;
+        r.frame(65, 4, 2, true);
+        // Less than half of what was lost.
+        r.totals.stood_us[2] += 19 * MS;
+        r.frame(65, 4, 2, true);
+        // One with a cause of its own keeps it.
+        r.totals.stood_us[1] += 60 * MS;
+        r.totals.card_us += 40 * MS;
+        r.frame(75, 4, 2, true);
+        assert_eq!(r.long.total, sum(&[(Cause::Unnamed, 3, 214), (Cause::Card, 1, 50)]));
+        r.play(210, 25);
+        assert_eq!(r.lines.len(), 1);
+        for part in [
+            "; of the unnamed, half or more was: buffers made with memory of their own 1 (134 ms), slow pipeline binds in the driver 1 (40 ms); since the start: buffers ",
+            "in the longest, in threads' time: buffers made with memory of their own 131.0 ms, heaps made on another thread 0.0 ms, the pass over the heap's buffer views 0.0 ms, slow pipeline binds in the driver 6.0 ms; ",
+            "; the longest stages of its submissions: waiting for the submission lock 0.5 ms, preparing a submission 4.0 ms, handing a submission to the driver 9.0 ms; the longest stand ",
+        ] {
+            assert!(r.lines[0].contains(part), "{part} in {}", r.lines[0]);
+        }
+        r.frame(65, 4, 2, true);
+        r.play(210, 25);
+        assert!(r.lines[1].contains("; of the unnamed, half or more was: none; since the start: buffers "), "{}", r.lines[1]);
     }
 
     #[test]

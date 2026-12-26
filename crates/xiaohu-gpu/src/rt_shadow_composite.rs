@@ -335,6 +335,8 @@ fn build_pipe(device: &ID3D12Device, hlsl: &str, label: &str) -> Result<ComputeP
         .map_err(|e| format!("{label}: compile failed: {e}"))?;
     let root = crate::root_sig_fallback::create_root_signature_or_text(device, &bytecode, hlsl)
         .map_err(|e| format!("{label}: CreateRootSignature failed: {e}"))?;
+    // (Intel: not beside the pipeline workers' own calls into its compiler)
+    let _igc = crate::intelgen::igc_lock();
     // SAFETY: `root` and `bytecode` live through the call.
     unsafe {
         let pso: ID3D12PipelineState = device

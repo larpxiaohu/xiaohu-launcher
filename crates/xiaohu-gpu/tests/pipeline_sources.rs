@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 /// translation/replacement, or pipeline blob naming (either runtime-only or
 /// captured directly by `translation_settings()` / `Parts`).
 const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
+    ("admission", "counts bytes of the card's memory before the driver is asked for them: no PSO, root signature or descriptor layout"),
     ("adapter_ids", "which vendor's card the adapter is; what depends on it is captured by `translation_settings()` and `Parts` (driver, AMD, static samplers)"),
     ("antilag2", "its vendor number alone is read (which replacement files a card takes, chosen by name): no PSO, root signature or descriptor layout"),
     ("affinity", "runtime CPU placement of background pipeline workers"),
@@ -43,6 +44,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("lite_cache", "our own compute passes ahead of the light caches' check, with pipelines of their own that no blob holds"),
     ("refl_record", "diagnostic recorder of the reflections at run time"),
     ("later", "when a texture of the layer's own that could not be made is tried again: run time only"),
+    ("freeze", "names what stood while the card held a frame (one log line): clocks and counts at run time, no PSO, root signature or descriptor layout"),
     ("ambient", "ambient stand-in texture runtime tracking"),
     ("amdgen", "AMD GPU generation lookup helper"),
     ("askwhy", "stall diagnostics and GPU hang wait reporting"),
@@ -76,6 +78,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("heapfeed", "runtime descriptor copy batching into GPU heaps"),
     ("heaps", "descriptor heap allocation pools, not descriptor limits in translation"),
     ("hitch", "runtime frame-time hitch diagnostics"),
+    ("late", "bench only: names what a late frame waited for (XIAOHU_LATE_FRAMES): no PSO, root signature or descriptor layout"),
     ("hitch_more", "runtime hitch-explainer card, title thread, display, and event telemetry"),
     ("host", "calls `set_host_max_wave`, `set_host_native16`, and `set_host_f32tof16` once at init (captured via `host_uses_wave32()`, `native_f16()`, and `host_f32tof16()` in `shader_cache`) and exposes adapter/driver/capability queries hashed in `warm_map_fingerprint`"),
     ("hostmem", "host-visible upload memory allocator"),
@@ -110,6 +113,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("query", "timestamp/occlusion query heap management"),
     ("queue", "command queue submission wrapper"),
     ("queues", "host command queue indices and helpers"),
+    ("ray_counters", "which host view of the traced rays' counters a bound replacement gets; runtime descriptors, not PSO descriptions"),
     ("ram_back", "memory given back to Windows once at the start or when commit runs short: run time only, no PSO, root signature or blob name"),
     ("depth_pixel", "which mesh pipelines get the empty pixel program (XIAOHU_DEPTH_ONLY_PIXELS): said by a mark in the pipeline state text that names the blob, and in warm_map_fingerprint"),
     ("rayless_hits", "which of the title's pipelines are neither made nor run with ray tracing off (XIAOHU_RAYLESS_HITS_SKIP): it leaves pipelines out, it changes no PSO, root signature or blob name"),
@@ -748,7 +752,8 @@ const TRANSLATOR_STATE: &[(&str, Option<&str>)] = &[
 ];
 
 /// Overrides of one translation this crate may ask for: each has cache ids of
-/// its own (`host_shader*` in `shader_cache.rs`), which no list covers.
+/// its own (`host_shader*` in `shader_cache.rs`), and a list names what it holds
+/// of them by those ids (`digest_manifest::other_form`).
 const TRANSLATION_OVERRIDES: &[&str] = &["with_console_layout", "with_direct_bindings", "with_hw_rt_lift", "with_list_words"];
 
 /// An override whose translation is kept nowhere, neither on disk nor in the shader

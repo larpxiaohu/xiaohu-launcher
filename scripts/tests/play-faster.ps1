@@ -6,11 +6,13 @@ $script = Join-Path $PSScriptRoot '..\play-faster.ps1'
 $dir = Join-Path $Work "play-faster-test-$PID"
 $null = New-Item -ItemType Directory -Force $dir
 Get-ChildItem Env: | Where-Object { $_.Name -match '^(XIAOHU|VICTORY)_' } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
+$env:XIAOHU_SETTINGS_INI = Join-Path $dir 'settings.ini'   # never the player's own
 $fails = 0
 $small = 'GI_FILL_FAST=1 DEPTH_COPY_DIRECT=1 SPLIT_AS_MADE=1 CLEAR_BARS_ONLY=1'
 $nv = "$small REFLEX=boost BRAIN=1 BRAIN_NEURAL=1 SKIP_HIDDEN=1 QUEUE_BESIDE=1 LET_GO_JOINED=1"
 $even = 'FG_EVEN_MVFG=1 FG_BESIDE=1'
-function Check([string]$What, [string]$Card, [string]$Lines, [string]$Want, [hashtable]$Env = @{}, [switch]$Neural) {
+function Check([string]$What, [string]$Card, [string]$Lines, [string]$Want, [hashtable]$Env = @{}, [switch]$Neural, [string]$Ini = '') {
+    [IO.File]::WriteAllText($env:XIAOHU_SETTINGS_INI, "[picture]`n$Ini`n")
     $file = Join-Path $dir 'settings.txt'; $out = Join-Path $dir 'out.txt'
     [IO.File]::WriteAllText($file, $Lines)
     foreach ($k in $Env.Keys) { Set-Item "Env:$k" $Env[$k] }
@@ -26,6 +28,11 @@ try {
     Check 'what the environment says stays' $n '' ($nv.Replace(' QUEUE_BESIDE=1', '') + " FRAME_GENERATOR=mvfg $even") @{ XIAOHU_QUEUE_BESIDE = '0' }
     Check 'DLSS by name stays, without what is for MVFG' $n 'VICTORY_MENU_FG_TYPE=dlss' $nv
     Check 'MVFG by name' $n 'VICTORY_MENU_FG_TYPE=mvfg' "$nv $even"
+    Check 'chosen in F1, in settings.ini alone' $n '' ($nv.Replace(' REFLEX=boost', '')) -Ini "reflex = off`nframe_generator = dlss"
+    Check 'settings.ini as the game writes it' $n '' "$nv FRAME_GENERATOR=mvfg $even" -Ini "reflex = default`nframe_generator = default`nframe_generation = default`nupscaler = default"
+    Check 'a row put back there is no choice' $n '' "$nv FRAME_GENERATOR=mvfg $even" -Ini "adaptive_frame = off`nskip_hidden = off"
+    Check 'the file goes over settings.ini' $n "VICTORY_REFLEX=`nVICTORY_MENU_FG_TYPE=mvfg" "$nv $even" -Ini "reflex = off`nframe_generator = dlss"
+    Check 'the neural button: 4x in settings.ini stays' $n '' $nv -Neural -Ini 'frame_generation = 4x'
     Check 'automatic is no choice' $n 'VICTORY_MENU_FG_TYPE=auto' "$nv FRAME_GENERATOR=mvfg $even"
     Check '4x keeps its generator' $n 'VICTORY_MENU_FRAMEGEN=4' $nv
     Check 'lanes: no second order of the work' $n 'XIAOHU_LANES=1' ($nv.Replace(' QUEUE_BESIDE=1 LET_GO_JOINED=1', '') + " FRAME_GENERATOR=mvfg $even")

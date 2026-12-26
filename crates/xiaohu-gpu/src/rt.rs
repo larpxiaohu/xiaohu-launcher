@@ -1075,8 +1075,14 @@ fn ranges() -> std::sync::MutexGuard<'static, Option<Pool>> {
 
 /// A range of `len` bytes (on 16), or `None` when the pool has no room. In a reserved pool the
 /// range takes the span of its bytes now (memory for its chunks that have none): where no heap
-/// memory can be had it is refused as with no room.
+/// memory can be had it is refused as with no room. The heap may be made here (Windows: up to
+/// 100 ms), so never with [`map`]'s lock held: every bind of a top level and the title's pager
+/// would stand behind it ([`lock_with_range`]).
 fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
+    #[cfg(test)]
+    if range_tests::ASKED.with(|a| a.borrow_mut().as_mut().map(|f| f(len))).is_some() {
+        return Some(Arc::new(Range { at: 0, len, triangles, array, span: None }));
+    }
     let len = len.max(16).next_multiple_of(16);
     let (taken, sparse) = {
         let mut p = ranges();
@@ -1094,6 +1100,32 @@ fn allocate(len: u64, triangles: u64, array: bool) -> Option<Arc<Range>> {
         POS[if array { X_ARRAYS_REFUSED } else { X_REFUSED }].fetch_add(1, Ordering::Relaxed);
     }
     r
+}
+
+/// What a new range is asked for: length, triangles, an array ([`allocate`]).
+type RangeAsk = (u64, u64, bool);
+
+/// The lock `lock` takes, with a range of the pool for what `wanted` says under it (`None`: none
+/// is needed). The range is asked for with the lock let go, and `wanted` is asked again behind
+/// it, for the map may be another by then; an answer already asked for is not asked for twice,
+/// so a refusal ends it as well.
+fn lock_with_range<G>(
+    lock: impl Fn() -> G,
+    wanted: impl Fn(&G) -> Option<RangeAsk>,
+) -> (G, Option<Arc<Range>>) {
+    let mut asked: Option<RangeAsk> = None;
+    let mut range = None;
+    loop {
+        let guard = lock();
+        match wanted(&guard) {
+            Some(ask) if asked != Some(ask) => {
+                drop(guard);
+                range = allocate(ask.0, ask.1, ask.2);
+                asked = Some(ask);
+            }
+            _ => return (guard, range),
+        }
+    }
 }
 
 /// The triangles of a geometry as the host builds it (D3D12's primitive indices run below it).
@@ -1252,12 +1284,27 @@ mod refused_top_tests {
         slots.by_handle.insert(2, (0x100, Some(shown(0x900))));
         slots.by_handle.insert(3, (0x100, None));
         slots.by_handle.insert(4, (0x200, Some(shown(0x200))));
-        let (old, handles) = slots.unshow(0x100);
+        let (old, handles) = slots.unshow(0x100, Some(0x900));
         assert_eq!(old.map(|s| s.gpu), Some(0x100));
         assert_eq!(handles, [1]);
         // The next slot made for it shows the empty one, and its next build is a first one.
         assert!(!slots.built.contains_key(&0x100));
         assert!(slots.built.contains_key(&0x200));
+    }
+}
+
+#[cfg(test)]
+mod committed_tests {
+    /// No device in a test: the text says that the bytes are counted ahead of the call.
+    #[test]
+    fn a_committed_buffer_is_counted_before_it_is_made() {
+        let text = include_str!("rt.rs");
+        let at = text.find("\nfn committed_buffer(").unwrap();
+        let body = &text[at..];
+        let place = |what: &str| body.find(what).unwrap();
+        assert!(place("begin_committed_buffer(") < place(".CreateCommittedResource("));
+        assert!(place(".CreateCommittedResource(") < place("reservation.commit()"));
+        assert!(place("reservation.commit()") < place("\n// ---- counts ----"));
     }
 }
 
@@ -1332,6 +1379,9 @@ fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str)
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    // Counted ahead of the driver's call, as every committed buffer of the card's: until the
+    // system's next count nothing else would know of these bytes.
+    let reservation = crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, desc.Width)?;
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device
@@ -1339,6 +1389,7 @@ fn committed_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str)
     };
     match r {
         Ok(()) => made.inspect(|b| {
+            reservation.commit();
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
             // Made alone because a heap of ours was refused (a full card) or
             // is too small for it: as much in use as a piece of one.
@@ -1720,6 +1771,48 @@ impl Structure {
 struct PostBuild {
     resource: ID3D12Resource,
     data: *mut u8,
+    /// Of [`POST_BYTES`], and so kept for a later call when nothing holds it any more.
+    again: bool,
+}
+
+/// The bytes of a [`PostBuild`] that is used again: what the smallest buffer takes anyway.
+const POST_BYTES: u64 = 64 << 10;
+
+/// The most of them kept (1 MiB). A frame takes about one and gives one back some frames later.
+const POST_SPARES: usize = 16;
+
+/// Buffers of [`POST_BYTES`] no list and no structure holds, and where each is mapped. Made anew
+/// every frame, each was a buffer placed, mapped and zeroed twice, and on a PC short of memory a
+/// heap of 32 MiB made on the recording thread.
+static SPARE_POSTS: Mutex<Vec<(ID3D12Resource, usize)>> = Mutex::new(Vec::new());
+
+/// Keeps `resource`, mapped at `data`, in `spares` if there is room and nothing else holds it:
+/// a list the card has not finished does.
+fn keep_post(spares: &mut Vec<(ID3D12Resource, usize)>, resource: &ID3D12Resource, data: usize) {
+    if spares.len() < POST_SPARES && only_reference(resource) {
+        spares.push((resource.clone(), data));
+    }
+}
+
+/// Whether `object` is the only reference to it: no list that uses it is left.
+fn only_reference<T: windows::core::Interface>(object: &T) -> bool {
+    let raw = object.as_raw();
+    // SAFETY: a live COM object, whose first table is `IUnknown`'s; the reference added is
+    // given back at once, and `object`'s own stays.
+    unsafe {
+        let methods = &**raw.cast::<*const windows::core::IUnknown_Vtbl>();
+        (methods.AddRef)(raw);
+        (methods.Release)(raw) == 1
+    }
+}
+
+impl Drop for PostBuild {
+    fn drop(&mut self) {
+        if self.again {
+            let mut spares = SPARE_POSTS.lock().unwrap_or_else(|e| e.into_inner());
+            keep_post(&mut spares, &self.resource, self.data as usize);
+        }
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded; `data` is a persistent mapping only read.
@@ -2002,6 +2095,7 @@ fn take_stale(frame: u64) -> Option<Arc<Live>> {
 /// recorded before a build and run behind it could trace is held by that record, and goes by
 /// [`crate::host::retire`] with it; the table goes the same way, [`STALE_FRAMES`] later.
 pub(crate) fn stale_tick(frame: u64) {
+    unshow_tick();
     if made().is_none() || !crate::perf_flags::rt_drop_stale() {
         return;
     }
@@ -2091,10 +2185,16 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    let old = heap_slots().as_mut().and_then(|s| s.built.remove(&at));
+    let (old, shown) =
+        heap_slots().as_mut().map_or((None, false), |s| (s.built.remove(&at), s.shows(at, empty_gpu())));
     if let Some(old) = old {
         old.retire();
+    }
+    // The heap slots that show it let go of it too: each keeps the bottom levels of the whole
+    // world, and nothing writes the slot again if the next world's lies elsewhere. Not here: the
+    // title's pager may be locked, and a slot is made again under locks of the descriptors.
+    if shown {
+        look_again(at);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -3016,15 +3116,28 @@ impl Slots {
     }
 
     /// No structure stands at `dest` any more: what the slots made from now on would have shown
-    /// for it, and the handles of those that show it still.
-    fn unshow(&mut self, dest: u64) -> (Option<Shown>, Vec<u64>) {
-        let handles = self
-            .by_handle
-            .iter()
-            .filter(|(_, (title, now))| *title == dest && now.as_ref().is_some_and(|n| n.gpu == dest))
-            .map(|(&h, _)| h)
-            .collect();
+    /// for it, and the handles of those that show it still (not the empty one, at `empty`).
+    fn unshow(&mut self, dest: u64, empty: Option<u64>) -> (Option<Shown>, Vec<u64>) {
+        let handles = self.showing(dest, empty).collect();
         (self.built.remove(&dest), handles)
+    }
+
+    fn showing(&self, dest: u64, empty: Option<u64>) -> impl Iterator<Item = u64> {
+        self.by_handle
+            .iter()
+            .filter(move |(_, (title, now))| *title == dest && now.as_ref().is_some_and(|n| Some(n.gpu) != empty))
+            .map(|(&h, _)| h)
+    }
+
+    fn shows(&self, dest: u64, empty: Option<u64>) -> bool {
+        self.showing(dest, empty).next().is_some()
+    }
+
+    /// Lets go of those of `handles` that are still noted for the top level at `dest`.
+    fn remove_of(&mut self, dest: u64, handles: &[u64]) -> Vec<Shown> {
+        let of: Vec<u64> =
+            handles.iter().copied().filter(|h| self.by_handle.get(h).is_some_and(|(t, _)| *t == dest)).collect();
+        self.remove_stale(&of)
     }
 }
 
@@ -3145,10 +3258,37 @@ struct Remake {
     shown: Option<Shown>,
 }
 
-/// Whether the top level built at `dest`, on the card at `gpu`, is still there. Asked where a
-/// submission's end drops things, which may be under any lock: the map is not waited for, and one
-/// that stays taken answers yes.
-fn top_stands(dest: u64, gpu: u64) -> bool {
+/// The card address of our empty top level, once made.
+fn empty_gpu() -> Option<u64> {
+    made().map(|r| r.empty_gpu)
+}
+
+/// The top levels looked for again at the next title frame ([`unshow_tick`]): those that ended
+/// while a heap slot showed them, and those a map that stayed taken said nothing of.
+static LOOK_AGAIN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn look_again(dest: u64) {
+    let mut again = LOOK_AGAIN.lock().unwrap_or_else(|e| e.into_inner());
+    if !again.contains(&dest) {
+        again.push(dest);
+    }
+}
+
+fn take_look_again() -> Vec<Unshow> {
+    let again = std::mem::take(&mut *LOOK_AGAIN.lock().unwrap_or_else(|e| e.into_inner()));
+    again.into_iter().map(|dest| Unshow { dest }).collect()
+}
+
+/// Once a title frame, with no lock held: the slots of the top levels in [`LOOK_AGAIN`] show the
+/// empty one once the submissions counted now have finished, where none stands there then.
+fn unshow_tick() {
+    take_look_again().into_iter().for_each(crate::host::retire);
+}
+
+/// The card address of the top level that stands at `dest` (`Some(None)`: none does). Asked where
+/// a submission's end drops things, which may be under any lock: the map is not waited for, and
+/// one that stays taken says nothing (`None`).
+fn top_at(dest: u64) -> Option<Option<u64>> {
     for _ in 0..200 {
         let m = match MAP.try_read() {
             Ok(m) => m,
@@ -3158,9 +3298,9 @@ fn top_stands(dest: u64, gpu: u64) -> bool {
                 continue;
             }
         };
-        return m.as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| s.top && s.gpu == gpu);
+        return Some(m.as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top).map(|s| s.gpu));
     }
-    true
+    None
 }
 
 impl Drop for Remake {
@@ -3184,7 +3324,11 @@ impl Drop for Remake {
         }
         // Looked at after the note: an end takes the structure out of the map first and then
         // the note, so one before this is seen here and one after it finds the note.
-        if !top_stands(self.dest, gpu) {
+        let stands = top_at(self.dest);
+        if stands.is_none() {
+            look_again(self.dest);
+        }
+        if stands.is_some_and(|at| at != Some(gpu)) {
             let dead = heap_slots().as_mut().and_then(|s| {
                 s.built.get(&self.dest).is_some_and(|b| b.gpu == gpu).then(|| s.built.remove(&self.dest))?
             });
@@ -3241,22 +3385,28 @@ struct Unshow {
 
 impl Drop for Unshow {
     fn drop(&mut self) {
-        // (A top level the title allocates is on the card at its name.)
-        if top_stands(self.dest, self.dest) {
-            return;
+        match top_at(self.dest) {
+            Some(None) => {}
+            Some(Some(_)) => return,
+            None => return look_again(self.dest),
         }
         let (old, handles) = match heap_slots().as_mut() {
-            Some(s) => s.unshow(self.dest),
+            Some(s) => s.unshow(self.dest, empty_gpu()),
             None => return,
         };
         if let Some(old) = old {
             old.retire();
         }
-        for handle in handles {
-            // Only a slot that still holds a view of this top level.
-            if crate::descriptor::structure_view_at(handle) == Some(self.dest) {
-                crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-            }
+        // Only a slot that still holds a view of this top level is made again; one the title
+        // wrote with another view since, or whose heap is gone, leaves the registry.
+        let (now, stale): (Vec<u64>, Vec<u64>) =
+            handles.into_iter().partition(|&h| crate::descriptor::structure_view_at(h) == Some(self.dest));
+        if !stale.is_empty() {
+            let removed = heap_slots().as_mut().map(|s| s.remove_of(self.dest, &stale));
+            removed.into_iter().flatten().for_each(Shown::retire);
+        }
+        for handle in now {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
         }
     }
 }
@@ -3859,6 +4009,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             }
             job.posts = posts;
             kept_tops::census(&job);
+            kept_tops::trace_around(&job);
             if kept_tops::stands(list, &mut job, &jobs) {
                 // Nothing reads its instance array: no refresh of it either.
                 if let Some(copies) = copies {
@@ -4596,6 +4747,20 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     });
 }
 
+/// The range of the structure at `dest` for a copy into `gpu` of one whose range is `f`: where
+/// the copy lies in the place of the one there (a top level built over that one still reads its
+/// range, and it names the old place) and the range holds it.
+fn own_copy_range(m: &BTreeMap<u64, Structure>, dest: u64, gpu: u64, top: bool, f: &Range) -> Option<Arc<Range>> {
+    m.get(&dest).filter(|s| s.top == top && s.gpu == gpu)?.range.clone().filter(|d| d.len >= f.len)
+}
+
+/// What a new range is asked for, where a copy of `source` needs one ([`own_copy_range`]).
+fn copy_range_wanted(m: &BTreeMap<u64, Structure>, source: u64, dest: u64, gpu: u64) -> Option<RangeAsk> {
+    let from = m.get(&source)?;
+    let f = from.range.as_ref()?;
+    own_copy_range(m, dest, gpu, from.top, f).is_none().then_some((f.len, f.triangles, f.array))
+}
+
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
 /// compacted size the card has written compacts the host structure to that size; any other
@@ -4686,7 +4851,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         None
     };
     let done = crate::list::with_recording(list as crate::object::This, 4, |l| {
-        let mut guard = map();
+        // (dropped behind the map's lock where it is not used)
+        let (mut guard, fresh_range) =
+            lock_with_range(map, |m| m.as_ref().and_then(|m| copy_range_wanted(m, source, dest, dest_gpu)));
         let m = guard.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
@@ -4764,11 +4931,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (resource, gpu) = (dest_resource, dest_gpu);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
-        let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
-        let range = from_range.as_ref().and_then(|f| {
-            let own = m.get(&dest).filter(|s| s.top == top && fits(s)).and_then(|s| s.range.clone());
-            own.or_else(|| allocate(f.len, f.triangles, f.array))
-        });
+        let range = from_range.as_ref().and_then(|f| own_copy_range(m, dest, gpu, top, f).or(fresh_range));
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
             let old = gone(m, dest);
@@ -4949,7 +5112,7 @@ fn job_with_header(dest: u64, hdr: Result<Header, Refusal>) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
-        if kept_tops::active() {
+        if kept_tops::active() || crate::tick_trace::on() {
             let unreadable = kept_tops::instance_copy_unreadable(
                 copy.owned(),
                 copy.fed(),
@@ -6418,6 +6581,9 @@ fn record_jobs(
             let mut span_bytes = job.placed_bytes;
             let range = job.block.as_ref().map(|b| b.range);
             let mut may_grow = true;
+            // A new range for its copy, asked for with the map let go: `None` not asked for yet.
+            // (Declared ahead of the map's lock: one not used goes behind it.)
+            let mut fresh_range: Option<Option<Arc<Range>>> = None;
             let (mut guard, plan, compactable, sizes) = loop {
                 let Some((m, plan)) = lock_for_span(
                     || {
@@ -6508,6 +6674,14 @@ fn record_jobs(
                         unsafe { l.list.ResourceBarrier(&[barrier]) };
                         l.keep(&out);
                         passes = true;
+                        continue;
+                    }
+                }
+                if !job.top && fresh_range.is_none() {
+                    let (len, triangles) = copy_len(&job.geometries);
+                    if triangles != 0 && own_build_range(current, gpu, len).is_none() {
+                        drop(m);
+                        fresh_range = Some(allocate(len, triangles, false));
                         continue;
                     }
                 }
@@ -6602,17 +6776,14 @@ fn record_jobs(
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
-                let own = current
-                    .filter(|s| s.gpu == gpu)
-                    .and_then(|s| s.range.clone())
-                    .filter(|r| r.len >= len);
+                let own = own_build_range(current, gpu, len);
                 let range = if triangles == 0 {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     Some(own)
                 } else {
-                    allocate(len, triangles, false)
+                    fresh_range.take().flatten()
                 };
                 if let Some(r) = &range {
                     writes.push((k, r.clone()));
@@ -6746,6 +6917,9 @@ fn record_jobs(
         C[counter].fetch_add(1, Ordering::Relaxed);
         if !job.top {
             crate::tick_trace::add(crate::tick_trace::Sum::Builds, 1);
+            if counter == C_UPDATES {
+                crate::tick_trace::add(crate::tick_trace::Sum::Refits, 1);
+            }
         } else {
             crate::tick_trace::add(crate::tick_trace::Sum::Structures, u64::from(job.count));
             crate::rt_flags::note_tlas_fast_build_recorded(job.count);
@@ -7279,14 +7453,23 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// A [`PostBuild`] of `qwords` qwords, zeroed; `None` (counted: no buffer) when it cannot be
 /// made, and then the call's structures have no compacted size.
 fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
-    let (resource, data) = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, qwords * 8).or_else(|| {
-        C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
-        None
-    })?;
-    crate::host::name(&resource, || "host ray tracing: compacted sizes".into());
+    let bytes = (qwords * 8).max(POST_BYTES);
+    let again = bytes == POST_BYTES;
+    let spare = again.then(|| SPARE_POSTS.lock().unwrap_or_else(|e| e.into_inner()).pop()).flatten();
+    let (resource, data) = match spare {
+        Some((resource, data)) => (resource, data as *mut u8),
+        None => {
+            let made = host()?.shared_scratch(crate::hostmem::Pool::RayTracing, bytes).or_else(|| {
+                C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
+                None
+            })?;
+            crate::host::name(&made.0, || "host ray tracing: compacted sizes".into());
+            made
+        }
+    };
     // SAFETY: the mapping of a buffer of that many bytes.
     unsafe { std::ptr::write_bytes(data, 0, qwords as usize * 8) };
-    Some(Arc::new(PostBuild { resource, data }))
+    Some(Arc::new(PostBuild { resource, data, again }))
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
@@ -7327,6 +7510,8 @@ fn give_sizes(
             }
         }
         l.keep(&post.resource);
+        // (And the whole of it, so that it is given back for a later call when the list has run.)
+        l.hold(Box::new(post.clone()));
     }
     let mut post_barriers = scoped.then(|| PostCopyBarriers::new(uav_barrier));
     for (_, k, slot) in descs {
@@ -7832,6 +8017,12 @@ impl BuildPlan {
         *reserved = next;
         Some((Err(offset), bytes))
     }
+}
+
+/// The range of the structure `current`, for a build of it into `gpu` whose copy takes `len`
+/// bytes: where it is built in place and the range holds them.
+fn own_build_range(current: Option<&Structure>, gpu: u64, len: u64) -> Option<Arc<Range>> {
+    current.filter(|s| s.gpu == gpu)?.range.clone().filter(|r| r.len >= len)
 }
 
 /// Select under the map lock. Retake the lock after acquiring a larger span. One attempt per
@@ -10783,6 +10974,56 @@ mod helper_shader_gpu_tests {
 }
 
 #[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    thread_local! {
+        /// What a test on this thread hears of each ask for a range.
+        #[allow(clippy::type_complexity)]
+        pub(super) static ASKED: std::cell::RefCell<Option<Box<dyn FnMut(u64)>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A range is asked for with the lock let go, once an answer, and what is wanted is looked at
+    /// again behind it.
+    #[test]
+    fn a_range_is_asked_for_with_the_map_let_go() {
+        let lock = std::rc::Rc::new(Mutex::new(64u64));
+        let asks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (l, a) = (lock.clone(), asks.clone());
+        ASKED.set(Some(Box::new(move |len| {
+            a.borrow_mut().push(len);
+            // Another thread changes the source meanwhile, once.
+            *l.try_lock().expect("the lock is held over the making of a heap") = 128;
+        })));
+        let (guard, range) = lock_with_range(|| lock.lock().unwrap(), |g| Some((**g, 1, false)));
+        assert_eq!((*guard, range.map(|r| r.len)), (128, Some(128)));
+        assert_eq!(*asks.borrow(), [64, 128]);
+        drop(guard);
+        let (_guard, range) = lock_with_range(|| lock.lock().unwrap(), |_| None);
+        assert!(range.is_none());
+        assert_eq!(asks.borrow().len(), 2);
+        ASKED.set(None);
+    }
+
+    /// The two that take the map's lock for writing and need a range: neither asks under it.
+    #[test]
+    fn no_range_is_asked_for_under_the_map() {
+        let text = include_str!("rt.rs").replace("\r\n", "\n");
+        let body = |from: &str, to: &str| {
+            let at = text.find(from).unwrap();
+            text[at..at + text[at..].find(to).unwrap()].to_owned()
+        };
+        let copied = body("\npub(crate) fn copied(", "\n}\n");
+        assert!(!copied.contains(" allocate("));
+        let build = body("let mut fresh_range: Option<Option<Arc<Range>>>", "pending.stage(");
+        let ask = concat!("allocate", "(len, triangles, false)");
+        assert_eq!(build.matches(ask).count(), 1);
+        let ahead = &build[..build.find(ask).unwrap()];
+        assert!(ahead.trim_end().ends_with("drop(m);\n                        fresh_range = Some("));
+    }
+}
+
+#[cfg(test)]
 mod heap_slot_tests {
     use super::*;
 
@@ -10831,6 +11072,21 @@ mod heap_slot_tests {
         assert!(range.upgrade().is_none() && world.upgrade().is_none());
     }
 
+    /// A copy whose destination moves (a slab for a block, `XIAOHU_RT_COMPACT`) does not write
+    /// over the positions of the structure that stood there: a top level in flight reads them.
+    #[test]
+    fn a_copy_to_another_place_takes_a_range_of_its_own() {
+        const DEST: u64 = 0x0000_7E57_0300_0000;
+        const SOURCE: u64 = DEST + 256;
+        let range = || Some(Arc::new(Range { at: 0, len: 64, triangles: 1, array: false, span: None }));
+        let bottom = |gpu| Structure { top: false, holds: None, range: range(), ..top(gpu, &Arc::default()) };
+        let m = BTreeMap::from([(DEST, bottom(DEST)), (SOURCE, bottom(SOURCE))]);
+        assert_eq!(copy_range_wanted(&m, SOURCE, DEST, DEST), None);
+        assert_eq!(copy_range_wanted(&m, SOURCE, DEST, DEST + 4096), Some((64, 1, false)));
+        assert_eq!(copy_range_wanted(&m, SOURCE, DEST + 512, DEST + 512), Some((64, 1, false)));
+        assert_eq!(copy_range_wanted(&m, DEST + 512, DEST, DEST), None);
+    }
+
     /// The build of a top level has run: the slots may show it.
     fn build_ran(dest: u64, gpu: u64, holds: &Arc<Holds>) {
         let resource = crate::resource::copyback_tests::resource_interface();
@@ -10839,6 +11095,45 @@ mod heap_slot_tests {
 
     fn noted(dest: u64) -> bool {
         heap_slots().as_ref().is_some_and(|s| s.built.contains_key(&dest))
+    }
+
+    /// The world ends, and the title writes no slot again (the next world's top levels lie
+    /// elsewhere): the slot that showed the old one's keeps none of its bottom levels.
+    #[test]
+    fn a_top_level_that_ended_is_let_go_of_by_the_slots_that_showed_it() {
+        const DEST: u64 = 0x0000_7E57_0200_0000;
+        const HANDLE: u64 = 0x7E57_0200;
+        let world = Arc::new(Holds::default());
+        let shown = |world: &Arc<Holds>| Shown {
+            resource: crate::resource::copyback_tests::resource_interface(),
+            gpu: DEST,
+            span: None,
+            holds: Some(world.clone()),
+        };
+        let kept = || heap_slots().as_ref().is_some_and(|s| s.by_handle.contains_key(&HANDLE));
+        // The looks at DEST, as a title frame's tick hands them to the submissions' end.
+        let look = || take_look_again().into_iter().filter(|u| u.dest == DEST).map(drop).count();
+        drop(put(map().get_or_insert_with(BTreeMap::new), DEST, top(DEST, &world)));
+        heap_slots().get_or_insert_with(Slots::default).by_handle.insert(HANDLE, (DEST, Some(shown(&world))));
+        assert_eq!(look(), 0);
+        // One that stands keeps its slot.
+        drop(Unshow { dest: DEST });
+        assert!(kept());
+        end_at(DEST);
+        assert!(kept(), "not under the title's locks");
+        // A map that stays taken says nothing: it is asked again, not taken for a yes.
+        {
+            let _taken = map();
+            assert_eq!(look(), 1);
+        }
+        assert!(kept());
+        assert_eq!(look(), 1);
+        assert!(!kept(), "the slot keeps the old world");
+        assert_eq!(look(), 0);
+        // One the title wrote for another top level meanwhile is left alone.
+        let mut s = Slots::default();
+        s.by_handle.insert(HANDLE, (DEST + 256, Some(shown(&world))));
+        assert!(s.remove_of(DEST, &[HANDLE]).is_empty() && s.by_handle.len() == 1);
     }
 
     /// A save is loaded again within the frames the first build of a new top level takes to
@@ -12260,6 +12555,36 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
+    }
+}
+
+#[cfg(test)]
+mod spare_post_tests {
+    use super::{POST_SPARES, keep_post};
+    use crate::pieces::test_support::counted_resource;
+    use std::sync::atomic::Ordering;
+
+    /// A size buffer a list still holds is not taken for another call.
+    #[test]
+    fn a_size_buffer_a_list_holds_is_no_spare() {
+        let (post, references) = counted_resource();
+        let mut spares = Vec::new();
+        let list = post.clone();
+        keep_post(&mut spares, &post, 0);
+        assert!(spares.is_empty());
+        drop(list);
+        keep_post(&mut spares, &post, 0);
+        assert_eq!(spares.len(), 1);
+        assert_eq!(references.load(Ordering::Relaxed), 2, "the spare's and this one's");
+    }
+
+    #[test]
+    fn spare_size_buffers_are_bounded() {
+        let mut spares = Vec::new();
+        for _ in 0..POST_SPARES * 3 {
+            keep_post(&mut spares, &counted_resource().0, 0);
+        }
+        assert_eq!(spares.len(), POST_SPARES);
     }
 }
 

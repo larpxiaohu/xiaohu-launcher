@@ -440,7 +440,7 @@ pub extern "system" fn CreateFileW(
 ) -> Handle {
     let p = wide(path);
     let flags = title_io::flags(access, flags);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let file = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -448,7 +448,9 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    crate::phone_photos::opened(p.1.as_deref(), access, file as usize);
+    file
 }
 
 pub extern "system" fn CreateFileA(
@@ -461,7 +463,8 @@ pub extern "system" fn CreateFileA(
     template: Handle,
 ) -> Handle {
     let flags = title_io::flags(access, flags);
-    match narrow(path) {
+    let p = narrow(path);
+    let file = match &p {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -484,7 +487,9 @@ pub extern "system" fn CreateFileA(
                 template,
             )
         }
-    }
+    };
+    crate::phone_photos::opened(p.as_deref(), access, file as usize);
+    file
 }
 
 /// Used by Bink.
@@ -512,13 +517,50 @@ pub extern "system" fn CreateFile2(
             }
         }
     }
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let file = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    crate::phone_photos::opened(p.1.as_deref(), access, file as usize);
+    file
+}
+
+/// The host's own. What the title writes into a photo of the in-game camera is looked at once it is written
+/// (`crate::phone_photos`); for every other file that is one comparison.
+pub extern "system" fn WriteFile(
+    file: Handle,
+    buffer: *const u8,
+    len: u32,
+    done: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    let ok = host!("kernel32.dll", "WriteFile": extern "system" fn(Handle, *const u8, u32, *mut u32, *mut c_void) -> i32)(
+        file, buffer, len, done, overlapped,
+    );
+    if crate::phone_photos::watches(file as usize) {
+        photo_written(file, buffer, len, done, overlapped, ok);
+    }
+    ok
+}
+
+#[cold]
+fn photo_written(file: Handle, buffer: *const u8, len: u32, done: *mut u32, overlapped: *mut c_void, ok: i32) {
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let bytes = (ok != 0 && !buffer.is_null()).then(|| {
+        // SAFETY: the host has just written the count there.
+        let count = if done.is_null() { len } else { unsafe { done.read_unaligned() }.min(len) };
+        // SAFETY: the host has just read these bytes of the title's.
+        unsafe { std::slice::from_raw_parts(buffer, count as usize) }
+    });
+    let place = (!overlapped.is_null()).then(|| {
+        // SAFETY: the title's own, which names the place in the file.
+        let at = unsafe { (*overlapped.cast::<OVERLAPPED>()).Anonymous.Anonymous };
+        u64::from(at.OffsetHigh) << 32 | u64::from(at.Offset)
+    });
+    crate::phone_photos::wrote(file as usize, bytes, place);
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -1316,6 +1358,7 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
+            hle_export!(WriteFile),
             hle_export!(fread),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),

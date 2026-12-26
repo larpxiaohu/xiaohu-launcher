@@ -332,6 +332,7 @@ pub fn frame_begins() {
     // Last: who sees the new number, and may ask a frame ahead of it, sees the
     // cut and the plan of this frame too, not those of the one before.
     BEGUN.store(begun, Release);
+    crate::tick_trace::frame_began();
 }
 
 /// The picture has nothing to do with the one before it: a cut of the camera

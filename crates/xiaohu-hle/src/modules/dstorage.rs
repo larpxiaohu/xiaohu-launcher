@@ -680,6 +680,10 @@ mod buffer_pool {
 
     #[inline]
     pub(super) fn current_pressure_sample() -> PressureSample {
+        #[cfg(test)]
+        if let Some(sample) = TEST_PRESSURE.with(std::cell::Cell::get) {
+            return sample;
+        }
         let (avail_phys, avail_commit) = cached_avail_memory();
         PressureSample {
             avail_phys,
@@ -690,9 +694,22 @@ mod buffer_pool {
 
     #[inline]
     pub(super) const fn is_memory_pressure(sample: PressureSample) -> bool {
-        sample.avail_phys < WARM_MIN_AVAIL_PHYS
-            || sample.avail_commit < WARM_MIN_AVAIL_COMMIT
-            || sample.pager_pressure_level > 0
+        is_host_memory_pressure(sample) || sample.pager_pressure_level > 0
+    }
+
+    /// Only the PC's own memory is short. The streaming pressure is the
+    /// card's: on an 8 GB card it can stand for minutes with plenty of RAM
+    /// free, and giving a reader's few MB of RAM back does nothing for it.
+    #[inline]
+    pub(super) const fn is_host_memory_pressure(sample: PressureSample) -> bool {
+        sample.avail_phys < WARM_MIN_AVAIL_PHYS || sample.avail_commit < WARM_MIN_AVAIL_COMMIT
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// What this thread's looks at the memory find, in place of the PC's.
+        pub(super) static TEST_PRESSURE: std::cell::Cell<Option<PressureSample>> =
+            const { std::cell::Cell::new(None) };
     }
 
     #[inline]
@@ -1750,7 +1767,8 @@ impl CoalescedRead {
 /// Maximum capacity retained per worker TLS scratch slot (4 MiB) when
 /// `XIAOHU_DSTORAGE_TLS_SCRATCH` is enabled (the default). Two slots (`Read` and
 /// `Packed`) hold at most 8 MiB per worker. After 5 idle seconds regular readers
-/// release slots over 256 KiB. Pressure on return clears the affected slot.
+/// release slots over 256 KiB. A PC short of RAM or commit on return clears the
+/// affected slot; a card short of memory does not.
 /// Outliers above 4 MiB are dropped immediately after the request
 /// finishes so a single large read never pins memory on the worker thread.
 const SCRATCH_RETAIN_CAP: usize = 4 << 20;
@@ -1961,7 +1979,7 @@ impl Drop for ScratchBuf {
         if buf.capacity() == 0 {
             return;
         }
-        if buffer_pool::is_memory_pressure(buffer_pool::current_pressure_sample()) {
+        if buffer_pool::is_host_memory_pressure(buffer_pool::current_pressure_sample()) {
             self.slot.with(|cached| {
                 *cached = Vec::new();
             });
@@ -3221,13 +3239,19 @@ impl Scheduler {
         }
     }
 
-    /// Wakes the readers that rest in play while they still work (none without
-    /// `XIAOHU_FEW_CORES_READERS`). All that sleep here: the spare ones of a
-    /// load wait for the same call, and one of them alone would let it go by.
+    /// Wakes the readers that rest in play while they still work, and the spare
+    /// ones while it is their time: they too went to sleep for want of room
+    /// (none without `XIAOHU_FEW_CORES_READERS` or `XIAOHU_LOAD_BOOST`). All that
+    /// sleep here: they wait for the same call, and one of the wrong kind alone
+    /// would let it go by.
     fn wake_resting(&self) {
-        if RESTING.load(Ordering::Acquire) > 0 && spare_works_now(true) {
+        if self.sleepers_work(RESTING.load(Ordering::Acquire), spare_works_now) {
             self.spare.notify_all();
         }
+    }
+
+    fn sleepers_work(&self, resting: usize, works: impl Fn(bool) -> bool) -> bool {
+        self.spares.load(Ordering::Acquire) > 0 && ((resting > 0 && works(true)) || works(false))
     }
 
     fn wait_for_work<'a>(
@@ -3998,6 +4022,7 @@ impl Lanes {
             match command {
                 Command::Read(mut request, into) => {
                     request.submitted_us = submitted_us;
+                    xiaohu_gpu::tick_trace::asked_storage(u64::from(request.destination_size));
                     lane.reads.push_back((seq, request, now, into));
                 }
                 Command::Status(mut status) => {
@@ -7157,6 +7182,24 @@ mod queue_tests {
     }
 
     #[test]
+    fn spare_readers_wake_when_there_is_room_again() {
+        let scheduler = |spares| Scheduler {
+            lanes: Mutex::new(test_lanes_with_staging(32 << 20)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            spare: Condvar::new(),
+            spares: AtomicUsize::new(spares),
+            workers: AtomicUsize::new(1),
+        };
+        // `XIAOHU_LOAD_BOOST` alone: no usual reader rests.
+        assert!(scheduler(2).sleepers_work(0, |rests| !rests));
+        assert!(!scheduler(2).sleepers_work(0, |_| false), "a world is on the screen");
+        assert!(!scheduler(2).sleepers_work(0, |rests| rests), "none that rests");
+        assert!(scheduler(2).sleepers_work(1, |rests| rests));
+        assert!(!scheduler(0).sleepers_work(0, |_| panic!("not asked without the switches")));
+    }
+
+    #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
@@ -9461,6 +9504,28 @@ mod queue_tests {
         ScratchSlot::clear_current_thread();
         assert_eq!(ScratchSlot::Read.with(|b| b.capacity()), 0);
         assert_eq!(ScratchSlot::Packed.with(|b| b.capacity()), 0);
+    }
+
+    /// On an 8 GB card the streaming pressure stands through loads and dense
+    /// streets: each read gave its reader's buffer away and asked for a new one.
+    #[test]
+    fn a_card_short_of_memory_leaves_the_readers_their_scratch() {
+        const GIB: u64 = 1 << 30;
+        let slot = ScratchSlot::Read;
+        let kept_after = |avail_phys, avail_commit, pager_pressure_level| {
+            ScratchSlot::clear_current_thread();
+            let sample = buffer_pool::PressureSample { avail_phys, avail_commit, pager_pressure_level };
+            buffer_pool::TEST_PRESSURE.with(|c| c.set(Some(sample)));
+            drop(ScratchBuf::take(slot, 4096).unwrap());
+            buffer_pool::TEST_PRESSURE.with(|c| c.set(None));
+            slot.with(|cached| cached.capacity())
+        };
+        for level in 0..=4 {
+            assert!(kept_after(8 * GIB, 8 * GIB, level) >= 4096, "level {level}");
+        }
+        assert_eq!(kept_after(GIB, 8 * GIB, 0), 0, "RAM short");
+        assert_eq!(kept_after(8 * GIB, GIB, 0), 0, "commit short");
+        ScratchSlot::clear_current_thread();
     }
 
     #[test]

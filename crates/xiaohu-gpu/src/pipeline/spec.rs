@@ -754,7 +754,7 @@ fn compile_job(job: SpecJob) {
         );
         return;
     }
-    if let Ok(generic_code) = spec.shader.dxil(generic_translated, false, false)
+    if let Ok(generic_code) = spec.shader.dxil(generic_translated, false, spec.lean)
         && spec_host.dxil == &generic_code[..]
     {
         tracing::debug!(
@@ -774,6 +774,11 @@ fn compile_job(job: SpecJob) {
         return;
     };
     let blob_key = spec_blob_key(&spec.root_blob, &spec_host.dxil, &assumptions);
+    let named = [xiaohu_core::pipeline_in_flight::ShaderRef {
+        stage: xiaohu_core::pipeline_in_flight::Stage::Compute,
+        hash: spec.shader.hash_u64,
+        replaced: false,
+    }];
     let pso = match super::blobs::pipeline_key_with_ir(
         &host.device,
         blob_key,
@@ -797,8 +802,11 @@ fn compile_job(job: SpecJob) {
             CachedPSO: cached_pso,
             ..Default::default()
         };
-        // SAFETY: live device, root signature, DXIL bytecode, and optional cached blob.
-        unsafe { host.device.CreateComputePipelineState(&desc) }
+        // As every other creation: one at a time in Intel's compiler, named in a crash record.
+        super::host::track_pipeline_call("compute", cached.is_some(), &blob_key, &named, || {
+            // SAFETY: live device, root signature, DXIL bytecode, and optional cached blob.
+            unsafe { host.device.CreateComputePipelineState(&desc) }
+        })
     }) {
         Ok(pso) => pso,
         Err(e) => {

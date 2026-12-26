@@ -309,10 +309,15 @@ function Get-PrepareFailureText([int]$Code, [string[]]$Lines = @(), [string]$Las
     return "Shader build stopped with exit code $Code."
 }
 
+# What these two switches are where nobody set them: '0', or '1' for the fast click and 'auto' for the fixed launch path.
+$script:LaunchFastDefault = '0'
+$script:StablePathDefault = '0'
+
 # True when XIAOHU_STABLE_PATH (or VICTORY_STABLE_PATH when XIAOHU_STABLE_PATH is unset/blank) asks for the fixed launch path.
-# `auto` decides per folder (Test-StablePathAuto) and needs -Repo; without -Repo it is off. Unset is off.
+# `auto` decides per folder (Test-StablePathAuto) and needs -Repo; without -Repo it is off. Unset: $StablePathDefault.
 function Test-StablePathEnabled([string]$Primary = $env:XIAOHU_STABLE_PATH, [string]$Alias = $env:VICTORY_STABLE_PATH, [string]$Repo = '') {
     $raw = if ("$Primary".Trim().Length -gt 0) { "$Primary".Trim() } else { "$Alias".Trim() }
+    if (-not $raw) { $raw = "$script:StablePathDefault" }
     if ($raw -ieq 'auto') { return [bool]($Repo -and (Test-StablePathAuto $Repo)) }
     return [bool]($raw -match '^(?i)(1|on|true|yes)$')
 }
@@ -374,7 +379,13 @@ function Test-DriverCacheFilled([string]$Repo, [string]$CacheRoot = '', [long]$M
 # through it, so every release shares one cache. Returns the junction's path, or $Repo unchanged when the link cannot
 # be used: no LOCALAPPDATA, something that is not a link already at that path, a game still running through the link
 # to another folder, or a file system without junctions. Never deletes anything but the link itself.
-function Get-StableRepo([string]$Repo, [string]$Link = '') {
+# -Hold: for the start of the game itself. Until this PowerShell ends no other start turns the link: between this and the
+# game's own process lie seconds in which nothing else shows that the link is taken, and a second folder started then
+# made the first start run the second folder's program.
+function Get-StableRepo([string]$Repo, [string]$Link = '', [switch]$Hold) {
+    $mutex = $null
+    $owns = $false
+    if ($Hold) { Clear-StableHold }
     try {
         if (-not $Repo) { return $Repo }
         if (-not $Link) {
@@ -384,24 +395,217 @@ function Get-StableRepo([string]$Repo, [string]$Link = '') {
         $Link = $Link.TrimEnd('\')
         $real = (Resolve-Path -LiteralPath $Repo -ErrorAction Stop).ProviderPath.TrimEnd('\')
         if ($real -ieq $Link) { return $Link }   # already started through the link
+        $mutex = New-Object Threading.Mutex($false, ('Local\XiaohuStablePath-' + (Get-TextSha256 $Link.ToLowerInvariant()).Substring(0, 16)))
+        try { $owns = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owns = $true }
         $item = Get-Item -LiteralPath $Link -Force -ErrorAction SilentlyContinue
         if ($item) {
             # A real folder or file at that path is somebody's data: leave it, start from the folder itself.
             if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $Repo }
             $target = "$(@($item.Target)[0])" -replace '^\\\?\?\\', ''
-            if ($target -and ($target.TrimEnd('\') -ieq $real)) { return $Link }
-            # Re-pointing the link under a running game would hand that game another release's files.
-            $busy = @(Get-Process -Name victory -ErrorAction SilentlyContinue |
-                Where-Object { $_.Path -and $_.Path.StartsWith($Link + '\', [StringComparison]::OrdinalIgnoreCase) })
+            if ($target -and ($target.TrimEnd('\') -ieq $real)) {
+                if ($Hold -and $owns) { $global:XiaohuStableHold = $mutex }
+                return $Link
+            }
+            if (-not $owns) { return $Repo }
+            # Re-pointing the link under a running game would hand that game another release's files. One whose path this
+            # window may not read (started as administrator) may be running through it.
+            $busy = @(Get-Process -Name victory -ErrorAction SilentlyContinue | Where-Object {
+                    if ($_.Path) { $_.Path.StartsWith($Link + '\', [StringComparison]::OrdinalIgnoreCase) }
+                    else { [bool](Get-Process -Id $_.Id -ErrorAction SilentlyContinue) }
+                })
             if ($busy.Count) { return $Repo }
             [IO.Directory]::Delete($Link, $false)   # the link only: never recursive
         }
+        elseif (-not $owns) { return $Repo }
         $null = New-Item -ItemType Junction -Path $Link -Target $real -ErrorAction Stop
-        if (Test-Path -LiteralPath (Join-Path $Link 'scripts') -PathType Container) { return $Link }
+        if (Test-Path -LiteralPath (Join-Path $Link 'scripts') -PathType Container) {
+            if ($Hold) { $global:XiaohuStableHold = $mutex }
+            return $Link
+        }
         # The link does not show a release folder (no scripts\ through it): take it away again.
         try { [IO.Directory]::Delete($Link, $false) } catch { }
     } catch { }
+    finally {
+        if ($mutex -and -not ($Hold -and [object]::ReferenceEquals($global:XiaohuStableHold, $mutex))) {
+            if ($owns) { try { $mutex.ReleaseMutex() } catch { } }
+            $mutex.Dispose()
+        }
+    }
     return $Repo
+}
+
+# Lets the link go again (Get-StableRepo -Hold), once the game has ended.
+function Clear-StableHold {
+    if (-not $global:XiaohuStableHold) { return }
+    try { $global:XiaohuStableHold.ReleaseMutex() } catch { }
+    $global:XiaohuStableHold.Dispose()
+    $global:XiaohuStableHold = $null
+}
+
+# Where the fixed launch path leads now, without a backslash at the end; '' where it is no link.
+function Get-StableTarget([string]$Link = '') {
+    try {
+        if (-not $Link) { if (-not $env:LOCALAPPDATA) { return '' }; $Link = Join-Path $env:LOCALAPPDATA 'victory-run' }
+        $item = Get-Item -LiteralPath $Link.TrimEnd('\') -Force -ErrorAction SilentlyContinue
+        if (-not $item -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return '' }
+        return ("$(@($item.Target)[0])" -replace '^\\\?\?\\', '').TrimEnd('\')
+    } catch { return '' }
+}
+
+# $Path with the fixed launch path replaced by the folder it leads to; any other path as it is. Windows names a program
+# started through the link by the link.
+function ConvertFrom-StablePath([string]$Path, [string]$Link = '') {
+    # (Not Join-Path: it stops on a drive that is not there, and every player's start comes by here.)
+    if (-not $Link) { if (-not $env:LOCALAPPDATA) { return $Path }; $Link = $env:LOCALAPPDATA.TrimEnd('\') + '\victory-run' }
+    $Link = $Link.TrimEnd('\')
+    if (-not "$Path\".StartsWith("$Link\", [StringComparison]::OrdinalIgnoreCase)) { return $Path }
+    $target = Get-StableTarget $Link
+    if (-not $target) { return $Path }
+    return $target + $Path.Substring($Link.Length)
+}
+
+# ---- The fast click (XIAOHU_LAUNCH_FAST) ------------------------------------------------------------------------
+# A start asks again for nothing that is proven ready. A proof is a stamp over everything the answer depends on: the
+# version, the folder, the program file, the driver, the settings. A stamp that is missing, damaged or different, or one
+# of whose parts cannot be read, proves nothing: that start asks as before. The backup of the saves has no part in it.
+
+# True when XIAOHU_LAUNCH_FAST (or VICTORY_LAUNCH_FAST), from victory-settings.txt ($Menu) or this window, asks for it.
+function Test-LaunchFast($Menu = $null) {
+    $raw = Get-NamedLine 'LAUNCH_FAST' $Menu
+    if (-not $raw) { $raw = "$script:LaunchFastDefault" }
+    return [bool]($raw -match '^(?i)(1|on|true|yes)$')
+}
+
+function Get-TextSha256([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text))).Replace('-', '').ToLowerInvariant() }
+    finally { $sha.Dispose() }
+}
+
+# A file by its whole path, size and time of change; '-' where there is none.
+function Get-FileId([string]$Path) {
+    if (-not $Path) { return '-' }
+    $i = New-Object IO.FileInfo($Path)
+    if (-not $i.Exists) { return '-' }
+    return "$($i.FullName.ToLowerInvariant())|$($i.Length)|$($i.LastWriteTimeUtc.Ticks)"
+}
+
+# Every display driver Windows has written down, with version and date: another card, or another driver, changes it. ''
+# where the registry cannot be read. (No WMI: a few ms.)
+function Get-DisplayDriverId {
+    try {
+        $class = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}')
+        if (-not $class) { return '' }
+        try {
+            $all = foreach ($n in ($class.GetSubKeyNames() | Sort-Object)) {
+                if ($n -notmatch '^\d{4}$') { continue }
+                $k = $class.OpenSubKey($n)
+                if ($k) { try { "$n|$($k.GetValue('DriverDesc'))|$($k.GetValue('DriverVersion'))|$($k.GetValue('DriverDate'))" } finally { $k.Dispose() } }
+            }
+            return (@($all) -join "`n")
+        } finally { $class.Dispose() }
+    } catch { return '' }
+}
+
+# The files NVIDIA's driver keeps its profiles in, the shader heap's size among them: every change of a profile, and a
+# driver put in again under the same version, writes them. '' where they are not there.
+function Get-NvidiaProfileId([string]$Dir = '') {
+    if (-not $Dir) { $Dir = Join-Path "$env:ProgramData" 'NVIDIA Corporation\Drs' }
+    $ids = @(foreach ($n in 'nvdrsdb0.bin', 'nvdrsdb1.bin', 'nvdrssel.bin') { Get-FileId (Join-Path $Dir $n) })
+    if ($ids[0] -eq '-' -and $ids[1] -eq '-') { return '' }
+    return ($ids -join "`n")
+}
+
+# The folders of compiled pipelines in $Pipes, by name: blobs-windows-v1-<card>-<driver>-..., one for each card and driver
+# (crates\xiaohu-gpu\src\pipeline\blobs.rs), and `blobs` of versions before 7 Dec 2026. '' where there is none.
+function Get-PipelineStoreNames([string]$Pipes) {
+    if (-not [IO.Directory]::Exists($Pipes)) { return '' }
+    $names = @([IO.Directory]::GetDirectories($Pipes, 'blobs*') | ForEach-Object { [IO.Path]::GetFileName($_).ToLowerInvariant() } | Where-Object { $_ -eq 'blobs' -or $_ -like 'blobs-windows-v1-*' } | Sort-Object)
+    return ($names -join '|')
+}
+
+# What a shader status ($St, of Get-ShaderCacheStatus) was true for. '': cannot be told. That is so too where victory.exe
+# counted no compiled pipelines, or could not open the card: it then names no driver, and says that none has changed.
+function Get-ShaderStatusStamp([string]$Repo, [string]$SettingsFile, [string]$VictoryExe, [bool]$Ram16, $St) {
+    try {
+        $driver = Get-DisplayDriverId
+        $exe = Get-FileId $VictoryExe
+        $pipes = "$($St.PipelinesDir)"
+        if (-not $driver -or $exe -eq '-' -or -not $pipes -or [int]$St.V3Blobs -le 0 -or "$($St.DriverStamp)" -notmatch '^[0-9a-fA-F]{64}$') { return '' }
+        $built = Get-FileId (Join-Path $pipes 'prebuild-state.txt')
+        $stores = Get-PipelineStoreNames $pipes
+        if ($built -eq '-' -or -not $stores) { return '' }
+        $menu = if ($SettingsFile) { Read-VictorySettingsMap $SettingsFile } else { $null }
+        $data = Get-GameDataDir $menu $Repo
+        $ini = if ($data) { Get-FileId (Join-Path $data '7952987A\settings.ini') } else { '-' }
+        return (Get-TextSha256 (@('shaders 1', (Get-XiaohuVersion $Repo), $Repo.TrimEnd('\').ToLowerInvariant(), $exe, $driver, "$($St.DriverStamp)", $built, $stores, (Get-FileId $SettingsFile), $ini, "ram16=$Ram16") -join "`n"))
+    } catch { return '' }
+}
+
+# Whether that status still holds: nothing it was read from has changed since.
+function Test-ShaderStatusFresh($St, [string]$Repo, [string]$SettingsFile, [string]$VictoryExe = '') {
+    if (-not $St -or -not "$($St.Stamp)") { return $false }
+    if (-not $VictoryExe) { $VictoryExe = Resolve-XiaohuExe $Repo 'release' }
+    return (Get-ShaderStatusStamp $Repo $SettingsFile $VictoryExe ([bool]$St.Ram16) $St) -ceq "$($St.Stamp)"
+}
+
+# What the answer of `victory.exe nv-profile` depends on. '': cannot be told (no NVIDIA driver's files, no program).
+function Get-NvidiaHeapStamp([string]$VictoryExe, [string]$Repo, [int64]$CardMB = 0, [string]$ProfileDir = '') {
+    try {
+        $driver = Get-DisplayDriverId
+        $profiles = Get-NvidiaProfileId $ProfileDir
+        $exe = Get-FileId $VictoryExe
+        if (-not $driver -or -not $profiles -or $exe -eq '-') { return '' }
+        return (Get-TextSha256 (@('nv-heap 1', (Get-XiaohuVersion $Repo), $exe, $driver, $profiles, "mb=$(Get-RecommendedNvidiaShaderHeapMB $CardMB)") -join "`n"))
+    } catch { return '' }
+}
+
+# launch-ready.txt in this user's folder of the program: a line NAME=<stamp> for each proof, the newest last.
+function Get-LaunchReadyFile { if ($env:LOCALAPPDATA) { return (Join-Path $env:LOCALAPPDATA 'victory\launch-ready.txt') }; return '' }
+function Read-LaunchReady([string]$File) {
+    try {
+        $i = New-Object IO.FileInfo($File)
+        if (-not $i.Exists -or $i.Length -gt 64KB) { return @() }
+        return @([IO.File]::ReadAllLines($File) | Where-Object { $_ -cmatch '^[a-z-]+=[0-9a-f]{64}$' })
+    } catch { return @() }
+}
+function Test-LaunchReady([string]$Name, [string]$Stamp, [string]$File = (Get-LaunchReadyFile)) {
+    if ($Stamp -cnotmatch '^[0-9a-f]{64}$' -or -not $File) { return $false }
+    return @(Read-LaunchReady $File) -ccontains "$Name=$Stamp"
+}
+function Save-LaunchReady([string]$Name, [string]$Stamp, [string]$File = (Get-LaunchReadyFile)) {
+    if ($Stamp -cnotmatch '^[0-9a-f]{64}$' -or -not $File) { return }
+    $tmp = "$File.$PID.tmp"
+    try {
+        $line = "$Name=$Stamp"
+        # A few, for a player who goes back and forth between two folders.
+        $lines = @(@(Read-LaunchReady $File | Where-Object { $_ -cne $line } | Select-Object -Last 7) + $line)
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($File))
+        [IO.File]::WriteAllText($tmp, (($lines -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($false)))
+        if ([IO.File]::Exists($File)) { [IO.File]::Replace($tmp, $File, [NullString]::Value) } else { [IO.File]::Move($tmp, $File) }
+    } catch { try { [IO.File]::Delete($tmp) } catch { } }
+}
+
+# Get-LaunchReadings in a second runspace, while the caller makes the backup of the saves. Receive- returns its answer for
+# the same two folders, or $null: the caller then reads them itself.
+function Start-ReadingsAhead([string]$GameDir, [string]$CacheDir) {
+    try {
+        $ps = [PowerShell]::Create()
+        $null = $ps.AddScript('param($File, $Game, $Cache) . $File; Get-LaunchReadings $Game $Cache').AddArgument((Join-Path $PSScriptRoot 'launch-checks.ps1')).AddArgument($GameDir).AddArgument($CacheDir)
+        return @{ Ps = $ps; Wait = $ps.BeginInvoke(); GameDir = $GameDir; CacheDir = $CacheDir }
+    } catch { return $null }
+}
+function Receive-ReadingsAhead($Ahead, [string]$GameDir, [string]$CacheDir) {
+    if (-not $Ahead -or -not $Ahead.Ps) { return $null }
+    try {
+        # (One that hangs is left to itself: to end it could take as long again.)
+        if (-not $Ahead.Wait.AsyncWaitHandle.WaitOne(3000)) { return $null }
+        $got = @($Ahead.Ps.EndInvoke($Ahead.Wait))
+        $Ahead.Ps.Dispose()
+        if ($Ahead.GameDir -cne $GameDir -or $Ahead.CacheDir -cne $CacheDir) { return $null }
+        if ($got.Count -eq 1 -and $got[0] -is [hashtable] -and $got[0].RamMB -gt 0) { return $got[0] }
+    } catch { }
+    return $null
 }
 
 # The same program file, named through the fixed launch path (Get-StableRepo): for anything that starts victory.exe
@@ -586,13 +790,13 @@ function Get-NotNvidiaSignedText([string]$Path) {
 }
 
 # The lines of a log that speak of DLSS 5. The game may be writing it: Windows PowerShell's Select-String would then fail.
-function Get-Dlss5LogLines([string]$Path) {
+function Get-Dlss5LogLines([string]$Path, [string]$Mark = 'DLSS 5: ') {
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
     $file = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
     try {
         $reader = New-Object IO.StreamReader($file, [Text.Encoding]::UTF8)
-        $found = @(while ($null -ne ($line = $reader.ReadLine())) { if ($line.Contains('DLSS 5: ')) { $line } })
+        $found = @(while ($null -ne ($line = $reader.ReadLine())) { if ($line.Contains($Mark)) { $line } })
     } finally { $file.Dispose() }
     return $found
 }
@@ -670,6 +874,201 @@ function Import-Dlss5File([string]$Source, [string]$Repo, [scriptblock]$NotSigne
     return @{ Ok = $true; Text = $good }
 }
 
+# ---- AMDNR with a copy of the player's own (apps/xiaohu/src/amdnr.rs reads the same folder) ----
+# It is not ours: we have no copy, name no place to get one and fetch nothing. Its files are only read here (their
+# version names) and copied. Every text comes as a key of locales\*.json (launcher.amdnr.*) and what goes in its places.
+$amdnrFile = 'OptiScaler.dll'
+$amdnrFolder = 'amd-sdk\AMDNR'
+$amdnrIni = 'OptiScaler.ini'
+$amdnrRuntimes = @('MochizukiNrRuntime.dll', 'LmxxfNrRuntime.dll')
+# Under these names a copy beside victory.exe is loaded by Windows itself, whatever is switched here.
+$amdnrProxies = @('dxgi.dll', 'winmm.dll', 'version.dll', 'd3d12.dll', 'dbghelp.dll', 'wininet.dll', 'winhttp.dll')
+$amdnrMostFiles = 3000
+$amdnrMostMB = 3000
+
+# The English words, where no locales\*.json can be read: those of locales\en.json.
+$amdnrEnglish = @{
+    ask = 'Remove the copy in {0}? The settings made in its own menu (OptiScaler.ini) go with it. Files elsewhere stay.'
+    beside = 'A tool of this kind also lies beside victory.exe ({0}). Windows loads that one at every start, whatever is chosen here: take it out of that folder.'
+    card = 'Not for this card'
+    card_sub = 'AMDNR is made for AMD Radeon RX 6000, RX 7000 and RX 9000 cards and for newer Radeon chips in handhelds and laptops. This PC has: {0}.'
+    copied = 'Copied into {0}. It stays off until you tick the box.'
+    err_copy = 'That did not work: {0} If the game is running, close it first.'
+    err_folder = 'The folder of this file holds other things too, or too much ({0}). Unpack your copy into a folder of its own and choose the file there. Nothing was copied.'
+    err_name = 'Choose the file called OptiScaler.dll. This one is called {0}.'
+    err_unknown = 'This OptiScaler.dll does not name itself as OptiScaler or AMDNR. Nothing was copied.'
+    found = 'Found: {0}.'
+    label = 'AMDNR (your own copy)'
+    no_runtime = 'The files for its neural picture are missing (MochizukiNrRuntime.dll or LmxxfNrRuntime.dll). Unpack the runtime zip into the same folder and choose the copy again.'
+    none = 'No copy (optional)'
+    none_sub = 'Unpack your own copy into a folder of its own, together with its runtime files. Then choose OptiScaler.dll there.'
+    not_ours = 'Not ours: made by others, its source is not published, at your own risk. Single player only. This program does not bring or download it.'
+    on = 'On from the next start'
+    open = 'Open folder'
+    out = 'Left out at the last start'
+    out_sub = 'The game said: {0}'
+    pick = 'Choose your own copy...'
+    ran = 'Loaded at the last start'
+    ready = 'Copy found, switched off'
+    remove = 'Remove from the slot'
+    removed = 'The slot is empty. Your own files elsewhere were not touched.'
+    saved = 'Saved. It counts from the next start of the game.'
+    unknown = 'Not recognised'
+    unknown_sub = 'The OptiScaler.dll in {0} does not name itself as OptiScaler or AMDNR and is not used. Choose another copy or remove it.'
+    unlocker = 'MFG Unlocker is switched on too. The two never run together: MFG Unlocker stays out while this is on.'
+    use = 'Use it from the next start'
+}
+
+# yes / no / unknown: whether it is made for the card of this name. The game asks again by the card's own number.
+function Test-AmdnrCard([string]$GpuName) {
+    $n = "$GpuName" -replace '\((TM|R)\)', ''
+    if (-not $n.Trim()) { return 'unknown' }
+    if ($n -notmatch 'Radeon|\bAMD\b') { return 'no' }
+    if ($n -match '\bRX\s*(6[3-9]\d\d|7[4-9]\d\d|90\d\d)(?!\d)' -or $n -match '\bW[67]\d{3}(?!\d)' -or $n -match '\b(7[4-8]0M|8[2-9]0M|80[4-6]0S)\b') { return 'yes' }
+    if ($n -match '\bRadeon\s+Graphics\s*$') { return 'unknown' }
+    return 'no'
+}
+
+# Whether the file names itself as OptiScaler or AMDNR in its version words. Nothing of it runs.
+function Test-AmdnrNamed([string]$Path) {
+    try { $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($Path) } catch { return $false }
+    foreach ($w in $v.ProductName, $v.OriginalFilename, $v.InternalName, $v.FileDescription) {
+        if ("$w".Trim() -match '^OptiScaler(\.dll)?$|^OptiScaler v\d|\bAMDNR\b') { return $true }
+    }
+    return $false
+}
+
+# What the last run's log says of it: loaded / ran / out (with Why); '' nothing.
+function Read-AmdnrAnswer([string[]]$Lines) {
+    $said = @{ State = ''; Why = '' }
+    foreach ($l in $Lines) {
+        if ($l -cnotmatch 'AMDNR: (.+)$') { continue }
+        $t = $Matches[1]
+        if ($t -match '^loaded ') { $said = @{ State = 'loaded'; Why = '' } }
+        elseif ($t -match '^the start came through') { $said = @{ State = 'ran'; Why = '' } }
+        elseif ($t -match '^not loaded: (.+)$') { $said = @{ State = 'out'; Why = $Matches[1].Trim() } }
+    }
+    return $said
+}
+
+# The launcher's row. State; Dot; Value and Subs (each @{ Key; Args }); On: switched on; Usable: the buttons work.
+function Get-AmdnrState([string]$Repo, [string]$GpuName = '', [hashtable]$Settings = @{}, $Said = $null, [scriptblock]$Named = { param($p) Test-AmdnrNamed $p }) {
+    $say = { param([string]$Key, [object[]]$With = @()) @{ Key = $Key; Args = @($With) } }
+    $yes = '1', 'on', 'true', 'yes'
+    $set = { param([string]$Name) foreach ($k in "XIAOHU_$Name", "VICTORY_$Name") { $v = "$($Settings[$k])".Trim(); if ($v) { return ($v -in $yes) } }; return $false }
+    $on = [bool](& $set 'AMDNR')
+    $folder = Join-Path $Repo $amdnrFolder
+    $file = Join-Path $folder $amdnrFile
+    $there = Test-Path -LiteralPath $file -PathType Leaf
+    $r = @{ State = ''; Dot = 'none'; Value = $null; Subs = @(); On = $on; Usable = $true; HasCopy = $there; CanSwitch = $false }
+    if ((Test-AmdnrCard $GpuName) -eq 'no') {
+        $r.State = 'card'; $r.Usable = $false; $r.Value = & $say 'card'; $r.Subs = @((& $say 'card_sub' @($GpuName)))
+        return $r
+    }
+    if (-not $there) {
+        $r.State = 'none'; $r.Value = & $say 'none'; $r.Subs = @((& $say 'none_sub'))
+    } elseif (-not (& $Named $file)) {
+        $r.State = 'unknown'; $r.Dot = 'warn'; $r.Value = & $say 'unknown'; $r.Subs = @((& $say 'unknown_sub' @($amdnrFolder)))
+    } else {
+        $r.CanSwitch = $true
+        $runtimes = @($amdnrRuntimes | Where-Object { Test-Path -LiteralPath (Join-Path $folder $_) -PathType Leaf })
+        $names = @($amdnrFile) + @($amdnrIni | Where-Object { Test-Path -LiteralPath (Join-Path $folder $_) -PathType Leaf }) + $runtimes
+        $subs = @((& $say 'found' @($names -join ', ')))
+        if (-not $runtimes.Count) { $subs += & $say 'no_runtime' }
+        $last = if ($Said) { [string]$Said.State } else { '' }
+        if (-not $on) { $r.State = 'ready'; $r.Value = & $say 'ready' }
+        elseif ($last -eq 'out') { $r.State = 'out'; $r.Dot = 'warn'; $r.Value = & $say 'out'; $subs += & $say 'out_sub' @([string]$Said.Why) }
+        elseif ($last) { $r.State = 'ran'; $r.Dot = 'ok'; $r.Value = & $say 'ran' }
+        else { $r.State = 'on'; $r.Dot = 'ok'; $r.Value = & $say 'on' }
+        if ($on -and (& $set 'MFG_UNLOCKER')) { $subs += & $say 'unlocker' }
+        $r.Subs = $subs
+    }
+    $bin = Join-Path $Repo 'target\release'
+    $stray = @($amdnrProxies | Where-Object { $p = Join-Path $bin $_; (Test-Path -LiteralPath $p -PathType Leaf) -and (& $Named $p) })
+    if ($stray.Count) { $r.Dot = 'warn'; $r.Subs = @($r.Subs) + (& $say 'beside' @($stray -join ', ')) }
+    return $r
+}
+
+# The slot's own folder, never another: a link in its place would lead a copy or a removal elsewhere.
+function Get-AmdnrSlot([string]$Repo) {
+    $folder = [IO.Path]::GetFullPath((Join-Path $Repo $amdnrFolder))
+    $i = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+    if ($i -and ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$folder is a link to another folder." }
+    return $folder
+}
+
+# Takes everything out of a folder of ours; the marks "read only" would keep files there.
+function Clear-AmdnrFolder([string]$Folder) {
+    if (-not (Test-Path -LiteralPath $Folder)) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath $Folder -Recurse -Force -File -ErrorAction SilentlyContinue)) { try { $f.Attributes = 'Normal' } catch { } }
+    Remove-Item -LiteralPath $Folder -Recurse -Force -ErrorAction Stop
+}
+
+# Copies the folder of the OptiScaler.dll the player picked into the slot, once it is found to be such a copy and
+# nothing else. @{ Ok; Key; Args }. The settings the player made in its own menu (OptiScaler.ini) stay.
+function Import-AmdnrCopy([string]$Source, [string]$Repo, [scriptblock]$Named = { param($p) Test-AmdnrNamed $p }) {
+    $no = { param([string]$Key, [object[]]$With = @()) @{ Ok = $false; Key = $Key; Args = @($With) } }
+    if (-not $Source -or -not (Test-Path -LiteralPath $Source -PathType Leaf) -or [IO.Path]::GetFileName($Source) -ine $amdnrFile) {
+        return (& $no 'err_name' @([IO.Path]::GetFileName("$Source")))
+    }
+    if (-not (& $Named $Source)) { return (& $no 'err_unknown') }
+    $part = ''; $old = ''
+    try {
+        $slot = Get-AmdnrSlot $Repo
+        $from = [IO.Path]::GetFullPath((Split-Path $Source -Parent)).TrimEnd('\')
+        if ($from -ieq $slot) { return @{ Ok = $true; Key = 'copied'; Args = @($amdnrFolder) } }
+        if ("$slot\".StartsWith("$from\", [StringComparison]::OrdinalIgnoreCase)) { return (& $no 'err_folder' @([IO.Path]::GetFileName($from))) }
+        # A folder with programs of its own is a game's or the downloads, not an unpacked copy.
+        $other = @(Get-ChildItem -LiteralPath $from -Filter '*.exe' -File -Force | Where-Object { $_.Name -notmatch '^(AMDNR|NativeNr|OptiScaler)' } | Select-Object -First 1)
+        if ($other.Count) { return (& $no 'err_folder' @($other[0].Name)) }
+        # By hand, not by -Recurse: links are left out, and a large tree is given up early.
+        $files = New-Object System.Collections.ArrayList; $bytes = [int64]0
+        $todo = New-Object System.Collections.Queue; $todo.Enqueue($from)
+        while ($todo.Count) {
+            foreach ($i in @(Get-ChildItem -LiteralPath $todo.Dequeue() -Force)) {
+                if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if ($i.PSIsContainer) { $todo.Enqueue($i.FullName); continue }
+                # Programs and scripts are not needed beside a game and are not taken along.
+                if ($i.Extension -in '.exe', '.cmd', '.bat', '.ps1', '.vbs', '.js', '.msi', '.reg', '.lnk', '.sh', '.zip', '.7z', '.rar') { continue }
+                [void]$files.Add($i.FullName); $bytes += $i.Length
+                if ($files.Count -gt $amdnrMostFiles -or $bytes -gt ([int64]$amdnrMostMB * 1MB)) { return (& $no 'err_folder' @([IO.Path]::GetFileName($from))) }
+            }
+        }
+        $part = "$slot.part"; $old = "$slot.old"
+        Clear-AmdnrFolder $part
+        foreach ($f in $files) {
+            $to = Join-Path $part $f.Substring($from.Length + 1)
+            [void][IO.Directory]::CreateDirectory((Split-Path $to -Parent))
+            [IO.File]::Copy($f, $to, $true)
+            [IO.File]::SetAttributes($to, [IO.FileAttributes]::Normal)
+        }
+        $mine = Join-Path $slot $amdnrIni
+        if (Test-Path -LiteralPath $mine -PathType Leaf) { [IO.File]::Copy($mine, (Join-Path $part $amdnrIni), $true) }
+        # The old copy goes only once the new one is whole; in use, the move fails and it stays.
+        Clear-AmdnrFolder $old
+        if (Test-Path -LiteralPath $slot) { [IO.Directory]::Move($slot, $old) }
+        try { [IO.Directory]::Move($part, $slot) }
+        catch { if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $slot) }; throw }
+        try { Clear-AmdnrFolder $old } catch { }
+        return @{ Ok = $true; Key = 'copied'; Args = @($amdnrFolder) }
+    } catch {
+        if ($part) { try { Clear-AmdnrFolder $part } catch { } }
+        return (& $no 'err_copy' @($_.Exception.Message))
+    }
+}
+
+# Empties the slot, and nothing else.
+function Remove-AmdnrCopy([string]$Repo) {
+    try {
+        $slot = Get-AmdnrSlot $Repo
+        $old = "$slot.old"
+        Clear-AmdnrFolder $old
+        # Moved first: with the game running the move fails, and nothing is half gone.
+        if (Test-Path -LiteralPath $slot) { [IO.Directory]::Move($slot, $old); Clear-AmdnrFolder $old }
+        return @{ Ok = $true; Key = 'removed'; Args = @() }
+    } catch { return @{ Ok = $false; Key = 'err_copy'; Args = @($_.Exception.Message) } }
+}
+
 # Resolves the "Let the game fill the screen (recommended)" choice (default: on/$true).
 # Returns $false only for explicit off values ('0', 'off', 'false', 'no'); empty/unknown defaults to $true.
 function Resolve-FlipCoverChoice([string]$Raw) {
@@ -733,10 +1132,79 @@ function Get-Ram16CommitAdvisory([double]$TotalRamGB, [double]$CommitLimitGB) {
     return "16 GB RAM commit headroom: Windows sees $ramText GB RAM with a $commitText GB total commit limit (under $checkRam16CommitGB GB). Set a 24-32 GB page file on an SSD and close browsers or background apps before starting to avoid out-of-memory crashes."
 }
 
+# The game's folder once a script has found it, for Get-GameVolumeCache: known in this whole process (the window reads the
+# PC in runspaces of its own), and to no program started from it.
+function Set-FoundGameDir([string]$Dir) { if ($Dir) { [AppDomain]::CurrentDomain.SetData('XiaohuGameDir', $Dir) } }
+
+# XIAOHU_CACHE_ON_GAME_VOLUME=1 (off by default): the folder <game>.xiaohu-cache beside the game in place of $UserCache, as
+# resolve_default_cache_dir in crates\xiaohu-core\src\config.rs has it. victory.exe cannot choose it by itself after a start
+# from here: it is given its folder by name. A cache there already is never left behind, moved or deleted: with anything in
+# $UserCache the game stays there. Also where the game's folder is not known, or nothing can be written beside it.
+# Note: why it stays, for the player ('' with the switch off).
+function Get-GameVolumeCache([string]$UserCache, [string]$Repo, $Menu = $null) {
+    $stay = @{ Path = $UserCache; Note = '' }
+    if (-not $UserCache -or (Get-NamedLine 'CACHE_ON_GAME_VOLUME' $Menu) -notin '1', 'on', 'true', 'yes') { return $stay }
+    $say = "XIAOHU_CACHE_ON_GAME_VOLUME: the shader cache stays in $UserCache"
+    try {
+        $txt = if ($Repo) { Join-Path $Repo 'game_dir.txt' } else { '' }
+        $first = if ($txt -and [IO.File]::Exists($txt)) { @([IO.File]::ReadAllLines($txt))[0] } else { '' }
+        $game = ''
+        foreach ($d in [string][AppDomain]::CurrentDomain.GetData('XiaohuGameDir'), (Get-NamedLine 'GAME_DIR' $Menu), $first) {
+            $d = "$d".Trim().Trim('"').TrimEnd('\')
+            if ($d -match '^([A-Za-z]:|\\)\\' -and [IO.File]::Exists("$d\game_scarlett_master.exe")) { $game = $d; break }
+        }
+        if (-not $game) { $stay.Note = "$say, as the game's folder is not known yet."; return $stay }
+        # A link to the game's folder: beside the folder itself, on its drive.
+        for ($i = 0; $i -lt 8 -and ([IO.File]::GetAttributes($game) -band [IO.FileAttributes]::ReparsePoint); $i++) {
+            $to = "$(@((Get-Item -LiteralPath $game -Force -ErrorAction Stop).Target)[0])"
+            if (-not $to) { break }
+            if (-not [IO.Path]::IsPathRooted($to)) { $to = [IO.Path]::Combine([IO.Path]::GetDirectoryName($game), $to) }
+            $to = [IO.Path]::GetFullPath($to).TrimEnd('\')
+            if (-not [IO.Directory]::Exists($to)) { break }
+            $game = $to
+        }
+        $cache = "$game.xiaohu-cache"
+        # As holds_existing_cache: a file in it, or a folder in it that is not empty.
+        $used = {
+            param($dir)
+            if (-not [IO.Directory]::Exists($dir)) { return $false }
+            foreach ($f in [IO.Directory]::EnumerateFiles($dir)) { return $true }
+            foreach ($d in [IO.Directory]::EnumerateDirectories($dir)) { foreach ($e in [IO.Directory]::EnumerateFileSystemEntries($d)) { return $true } }
+            return $false
+        }
+        if (& $used (ConvertTo-LongPath $UserCache)) {
+            $stay.Note = "$say, where there are shaders already."
+            if (-not (& $used (ConvertTo-LongPath $cache))) { $stay.Note += " To move them, close the game and the launcher, then move that folder to $cache" }
+            return $stay
+        }
+        if (-not [IO.Path]::GetDirectoryName($game)) { $stay.Note = "$say, as the game lies in the root of a drive."; return $stay }
+        for ($up = $cache; $up; $up = [IO.Path]::GetDirectoryName($up)) {
+            foreach ($m in '.xiaohu-root', '.victory-root') {
+                if ([IO.File]::Exists([IO.Path]::Combine($up, $m))) { $stay.Note = "$say, as the game lies inside this program's folder."; return $stay }
+            }
+        }
+        $at = ConvertTo-LongPath $cache
+        $there = [IO.Directory]::Exists($at)
+        try {
+            [void][IO.Directory]::CreateDirectory($at)
+            $probe = "$at\.write-test-$([guid]::NewGuid().ToString('N'))"
+            [IO.File]::Open($probe, [IO.FileMode]::CreateNew).Dispose()
+            [IO.File]::Delete($probe)
+        } finally {
+            # Only the empty folder just made: this Delete takes none with something in it.
+            if (-not $there) { try { [IO.Directory]::Delete($at) } catch { } }
+        }
+        return @{ Path = $cache; Note = '' }
+    } catch {
+        $stay.Note = "$say, as it could not be put beside the game: $($_.Exception.GetBaseException().Message)"
+        return $stay
+    }
+}
+
 # The folder the game keeps its caches in, as crates\victory-core\src\config.rs finds it: $Named (VICTORY_CACHE_DIR as
 # this start sets it), else cache_dir in the config file (VICTORY_CONFIG, else victory.toml in $Repo), else cache in the
-# program's folder (Resolve-AppHome, with victory-settings.txt as $Menu). A relative path is taken from $Repo, the folder
-# the game is started in. '' where none can be made out.
+# program's folder (Resolve-AppHome, with victory-settings.txt as $Menu) or beside the game (Get-GameVolumeCache). A
+# relative path is taken from $Repo, the folder the game is started in. '' where none can be made out.
 function Get-CacheDir([string]$Named, [string]$Repo, $Menu = $null) {
     $full = { param($p) if ([IO.Path]::IsPathRooted($p) -or -not $Repo) { $p } else { [IO.Path]::GetFullPath((Join-Path $Repo $p)) } }
     try {
@@ -749,7 +1217,7 @@ function Get-CacheDir([string]$Named, [string]$Repo, $Menu = $null) {
             }
         }
         $appHome = (Resolve-AppHome $Menu $Repo).Path
-        if ($appHome) { return Join-Path $appHome 'cache' }
+        if ($appHome) { return (Get-GameVolumeCache (Join-Path $appHome 'cache') $Repo $Menu).Path }
     }
     catch { }
     return ''
@@ -1913,6 +2381,143 @@ function Set-ShaderKeyEnv([Diagnostics.ProcessStartInfo]$Psi, [string]$SettingsF
     }
 }
 
+# ---- What the player chose, against what a mode names ------------------------------------------------------------
+# The F1 menu writes a choice into victory-settings.txt and into the game's settings.ini beside the saves. A new version's
+# folder has no victory-settings.txt, and there the values every start names (a mode's, or the start script's own) went over
+# the choice, as the game takes the environment before settings.ini. These are the rows a start names a value for; the others
+# (sharpening, DLSS preset, ray tracing, V-Sync, ...) the game takes from settings.ini by itself. Names: under which
+# victory-settings.txt, -More and the window know the row; Window: names of the window that a start would clear; Alias: a
+# name the game asks for only after what a start sets, and the one it asks for first.
+$ChoiceRows = @(
+    @{ Key = 'upscaler'; What = 'upscaler'; Names = 'VICTORY_UPSCALER', 'XIAOHU_UPSCALER', 'VICTORY_PC_FSR', 'VICTORY_DLSS'; Window = @('VICTORY_UPSCALER'); Alias = @{} }
+    @{ Key = 'upscaler_mode'; What = 'upscaler mode'; Names = 'VICTORY_MENU_DLSS', 'XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE'; Window = @('VICTORY_UPSCALER_SCALE')
+        Alias = @{ VICTORY_UPSCALER_SCALE = 'XIAOHU_UPSCALER_SCALE' } }
+    @{ Key = 'frame_generation'; What = 'frame generation'; Window = @()
+        Names = 'VICTORY_MENU_FRAMEGEN', 'XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'XIAOHU_FRAMEGEN', 'XIAOHU_FRAMEGEN_X', 'VICTORY_FRAMEGEN', 'VICTORY_FRAMEGEN_X', 'GTA6_FRAMEGEN_X'
+        Alias = @{ VICTORY_FRAME_GENERATION = 'XIAOHU_FRAME_GENERATION' } }
+    @{ Key = 'frame_generator'; What = 'frame generator'; Names = 'VICTORY_MENU_FG_TYPE', 'XIAOHU_FRAME_GENERATOR', 'VICTORY_FRAME_GENERATOR'; Window = @()
+        Alias = @{ VICTORY_FRAME_GENERATOR = 'XIAOHU_FRAME_GENERATOR' } }
+    @{ Key = 'frame_rate'; What = 'frame-rate cap'; Window = 'VICTORY_FRAME_RATE', 'VICTORY_FPS_CAP'
+        Names = 'VICTORY_MENU_FPS', 'XIAOHU_FRAME_RATE', 'VICTORY_FRAME_RATE', 'VICTORY_FPS_CAP', 'XIAOHU_FRAME_INTERVAL_MS', 'VICTORY_FRAME_INTERVAL_MS', 'XIAOHU_FRAME_INTERVAL_US', 'VICTORY_FRAME_INTERVAL_US'
+        Alias = @{ VICTORY_FRAME_RATE = 'XIAOHU_FRAME_RATE'; VICTORY_FPS_CAP = 'XIAOHU_FRAME_RATE' } }
+    @{ Key = 'reflex'; What = 'Reflex'; Names = 'VICTORY_REFLEX', 'XIAOHU_REFLEX', 'VICTORY_REFLEX_BOOST', 'XIAOHU_REFLEX_BOOST'; Window = @('VICTORY_REFLEX') }
+    @{ Key = 'mnk_mode'; What = 'mouse and keyboard'; Names = 'VICTORY_MNK', 'XIAOHU_CONTROLS', 'VICTORY_CONTROLS'; Window = @() }
+    # Here for their names in the window alone.
+    @{ Key = ''; What = 'sharpening'; Names = 'VICTORY_NIS_SHARPEN', 'XIAOHU_SHARPENING'; Window = @('VICTORY_NIS_SHARPEN') }
+    @{ Key = ''; What = 'DLSS preset'; Names = 'VICTORY_DLSS_PRESET', 'XIAOHU_DLSS_PRESET'; Window = @('VICTORY_DLSS_PRESET') }
+)
+
+# The lines of victory-settings.txt the F1 menu writes for a choice of settings.ini, as victory_writes_for_opt has them
+# (crates\xiaohu-hle\src\settings.rs); none for "default" and for what is no choice. A number there is the choice's own.
+function Get-LinesOfIniChoice([string]$Key, [string]$Value) {
+    $v = $Value.Trim().ToLowerInvariant()
+    $number = 0.0
+    $isNumber = [double]::TryParse($v, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$number)
+    $words = @(switch ($Key) {
+            'upscaler' { 'off', 'dlss', 'fsr', 'xess' }
+            'frame_generation' { 'off', '2x', '3x', '4x', '5x', '6x' }
+            'frame_generator' { '', 'dlss', 'fsr', 'mvfg' }
+            'reflex' { 'off', 'on', 'boost' }
+        })
+    if ($isNumber -and $number -ge 0 -and $number -lt $words.Count -and $number -eq [math]::Floor($number)) { $v = $words[[int]$number] }
+    $lines = [ordered]@{}
+    switch ($Key) {
+        'upscaler' {
+            if ($v -eq 'off') { $lines['VICTORY_UPSCALER'] = ''; $lines['VICTORY_MENU_DLSS'] = 'off'; $lines['VICTORY_PC_FSR'] = '' }
+            elseif ($v -in 'dlss', 'fsr', 'xess') { $lines['VICTORY_UPSCALER'] = $v; $lines['VICTORY_PC_FSR'] = $(if ($v -eq 'fsr') { '1' } else { '' }) }
+        }
+        'upscaler_mode' {
+            if ($isNumber) {
+                foreach ($m in @(1.0, 'native'), @(0.77, 'ultra quality'), @((2.0 / 3), 'quality'), @(0.58, 'balanced'), @(0.5, 'performance'), @((1.0 / 3), 'ultra performance')) {
+                    if ([math]::Abs($m[0] - $number) -lt 0.0001) { $v = $m[1] }
+                }
+            }
+            $v = $v -replace '^ultra[_-]?(quality|performance)$', 'ultra $1'
+            if ($v -in 'native', 'dlaa') { $lines['VICTORY_MENU_DLSS'] = 'dlaa' }
+            elseif ($v -in 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance') { $lines['VICTORY_MENU_DLSS'] = $v.Replace(' ', '') }
+        }
+        'frame_generation' {
+            if ($v -eq 'off') { $lines['VICTORY_MENU_FRAMEGEN'] = '0' }
+            elseif ($v -match '^([2-6])x$') { $lines['VICTORY_MENU_FRAMEGEN'] = $Matches[1] }
+        }
+        'frame_generator' { if ($v -in 'dlss', 'fsr', 'mvfg') { $lines['VICTORY_MENU_FG_TYPE'] = $v } }
+        'frame_rate' {
+            if ($v -in 'uncapped', '1000') { $lines['VICTORY_MENU_FPS'] = '1000'; $lines['VICTORY_FRAME_INTERVAL_MS'] = '0' }
+            elseif ($v -match '^[1-9]\d{1,2}$') { $lines['VICTORY_MENU_FPS'] = $v; $lines['VICTORY_FRAME_INTERVAL_MS'] = '' }
+        }
+        'reflex' { if ($v -in 'off', 'on', 'boost') { $lines['VICTORY_REFLEX'] = $v } }
+        # (On is what every start has, and what the row says once it is put back.)
+        'mnk_mode' { if ($v -in 'off', 'foxhound', 'mapper') { $lines['VICTORY_MNK'] = $(if ($v -eq 'off') { '0' } else { $v }) } }
+    }
+    return $lines
+}
+
+# The game's settings.ini as a start from here has it; '' where that cannot be made out.
+function Get-TitleIniPath($Menu, [string]$Repo) {
+    $path = "$env:XIAOHU_SETTINGS_INI".Trim().Trim('"')
+    if ($path) { return $path }
+    $data = Get-GameDataDir $Menu $Repo
+    if ($data) { return (Join-Path $data '7952987A\settings.ini') }
+    return ''
+}
+
+# The rows of the game's settings.ini, the last line of each; empty where there is no such file or it cannot be read.
+function Read-GameIniRows($Menu, [string]$Repo) {
+    $rows = @{}
+    try {
+        $path = Get-TitleIniPath $Menu $Repo
+        if (-not $path) { return $rows }
+        foreach ($l in ((Read-VictorySettingsText $path) -split "`n")) {
+            if ($l -match '^\s*([a-z0-9_]+)\s*=([^;#]*)') { $rows[$Matches[1]] = $Matches[2].Trim().Trim('"').Trim() }
+        }
+    } catch { }
+    # The Performance preset of older versions wrote an upscaler mode of its own there and kept the player's beside it. That
+    # one is the player's, as long as the preset's still stands.
+    if ($rows['performance_preset_backup'] -eq '1' -and $rows['upscaler_mode'] -eq 'ultra performance' -and $rows.ContainsKey('performance_preset_backup_upscaler_mode')) {
+        $rows['upscaler_mode'] = $rows['performance_preset_backup_upscaler_mode']
+    }
+    return $rows
+}
+
+# Puts into $Menu (the lines of victory-settings.txt, as read) what the player chose elsewhere and a start would go over, so
+# that everything after it takes the choice as one of that file. The file is not written. In this order, each only where the
+# ones before say nothing of the row: the file (an empty line is "default", chosen last), -More, the window, settings.ini.
+# $Skip: rows not to be taken from settings.ini. $Own: names an earlier start in this window set there itself, with their
+# values: nobody's choice. $Window gets the names taken from the window. Returns what came from settings.ini, in words.
+function Add-KeptChoices($Menu, $More, [hashtable]$Rows, [string[]]$Skip = @(), [hashtable]$Own = @{}, [hashtable]$Window = @{}) {
+    $said = @()
+    $byHand = { param($n) $v = "$([Environment]::GetEnvironmentVariable($n))".Trim(); if ($v -and "$($Own[$n])" -ne $v) { $v } }
+    foreach ($row in $ChoiceRows) {
+        $inFile = @($row.Names | Where-Object { $Menu.Contains($_) }).Count -gt 0
+        $inMore = $More -and @($row.Names | Where-Object { "$($More[$_])".Trim() }).Count -gt 0
+        # Of the VICTORY_ names of the window, which a start sets and clears, only those listed can be a choice.
+        $inWindow = @($row.Names | Where-Object { $_ -notlike 'VICTORY_*' -and (& $byHand $_) }).Count -gt 0
+        if (-not $inFile -and -not $inMore -and -not $inWindow) {
+            $named = @($row.Window | Where-Object { & $byHand $_ })
+            if ($named.Count) {
+                $Window[$named[0]] = $true
+                $Menu[$named[0]] = & $byHand $named[0]
+                if ($row.Key -eq 'upscaler') { $lines = Get-LinesOfIniChoice 'upscaler' $Menu[$named[0]]; foreach ($k in $lines.Keys) { $Menu[$k] = $lines[$k] } }
+            } elseif ($row.Key -and $Skip -notcontains $row.Key -and $Rows[$row.Key]) {
+                $lines = Get-LinesOfIniChoice $row.Key $Rows[$row.Key]
+                # The upscaler's "off" is said by the line of its mode: one the file has already was chosen later.
+                if ($lines.Count -and -not @($lines.Keys | Where-Object { "$($Menu[$_])".Trim() }).Count) {
+                    foreach ($k in $lines.Keys) { $Menu[$k] = $lines[$k] }
+                    foreach ($n in $row.Names) { if ($Own[$n]) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue } }
+                    $said += "$($row.What) $($Rows[$row.Key])"
+                }
+            }
+        }
+        if ($null -ne $row.Alias -and -not $inWindow) {
+            $on = @($row.Names | Where-Object { "$($Menu[$_])".Trim() })
+            if ($on.Count -eq 1 -and $row.Alias[$on[0]]) { $Menu[$row.Alias[$on[0]]] = $Menu[$on[0]] }
+            # FSR typed by hand without the line F1 writes beside it: the mode's DLSS went over it.
+            if ($on.Count -eq 1 -and $on[0] -eq 'VICTORY_UPSCALER' -and $Menu['VICTORY_UPSCALER'] -in 'fsr', '2') { $Menu['VICTORY_PC_FSR'] = '1' }
+        }
+    }
+    return $said
+}
+
 # What the player named under either name of a switch, in the order victory.exe takes it: XIAOHU_ before VICTORY_, each in
 # victory-settings.txt ($Menu) and -More before this window's environment. '' for none.
 function Get-NamedLine([string]$Name, $Menu, $More) {
@@ -2144,6 +2749,8 @@ function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [strin
     $cacheDir = Get-CacheDir $cacheEff $Repo $said
     $exePath = if ($VictoryExe) { $VictoryExe } elseif ($Repo) { Resolve-XiaohuExe $Repo 'release' } else { '' }
     $needProbe = [bool]$cacheDir
+    # For Test-ShaderStatusFresh: a program or a setting that changes while victory.exe is asked leaves no stamp.
+    $asked = if (Test-LaunchFast $said) { "$(Get-FileId $exePath)`n$(Get-FileId $SettingsFile)" } else { '' }
     $k = Get-ShaderKey -VictoryExe $exePath -SettingsFile $SettingsFile -Repo $Repo -CacheDir $cacheDir -ProbeCache:$needProbe -Ram16:$Ram16 -GpuName $GpuName -EnvReady:$EnvReady
     $st = Get-ShaderPreloadStatus -Hash $k.Hash -CacheDir $cacheDir -LegacyHits $k.LegacyHits -Reason $k.Error -V3Blobs $k.V3Blobs -Brand (Get-XiaohuBrand $Repo) -PipelinesDir $k.PipelinesDir
     $st.CacheDir = $cacheDir
@@ -2160,6 +2767,7 @@ function Get-ShaderCacheStatus([string]$Repo, [string]$SettingsFile = '', [strin
     $st.CommonTarget = $k.CommonTarget
     $st.CacheFreeMB = $k.CacheFreeMB
     $st.DriverCacheFreeMB = $k.DriverCacheFreeMB
+    $st.Stamp = if ($asked -and $k.Ok -and "$(Get-FileId $exePath)`n$(Get-FileId $SettingsFile)" -ceq $asked) { Get-ShaderStatusStamp $Repo $SettingsFile $exePath ([bool]$Ram16) $st } else { '' }
     if ($k.DriverChanged -and $st.State -eq 'UpToDate') {
         $st.State = 'Changed'
         $st.Summary = "GPU driver changed since last shader build (hash $($st.Short))"
@@ -2663,8 +3271,10 @@ function Get-DriverShaderCacheDriveInfo {
 }
 
 # Pure decision engine for whether to show the shader prebuild choice after pressing Play.
-# SavedChoice: ask | all | common | now.
-function Resolve-PrebuildDecision($Status, [string]$SavedChoice = 'ask') {
+# SavedChoice: ask | all | common | now. Fast (Test-LaunchFast, and a status that holds now): the common shaders, built for
+# this version, card and driver, are neither asked for nor gone through a second time. All of them can still be built from
+# the Settings page. Not where victory.exe could not read the card (no DriverStamp): nothing is proven there.
+function Resolve-PrebuildDecision($Status, [string]$SavedChoice = 'ask', [bool]$Fast = $false) {
     $choice = "$SavedChoice".Trim().ToLowerInvariant()
     if ($choice -notin @('ask', 'all', 'common', 'now')) { $choice = 'ask' }
 
@@ -2698,7 +3308,7 @@ function Resolve-PrebuildDecision($Status, [string]$SavedChoice = 'ask') {
             Reason = 'Remembered choice: Play now.'
         }
     }
-    if ($choice -eq 'common' -and $scope -eq 'used' -and -not $drvChanged) {
+    if (($choice -eq 'common' -or ($Fast -and $choice -eq 'ask' -and $v3Listed -ne 0 -and "$($Status.DriverStamp)")) -and $scope -eq 'used' -and -not $drvChanged) {
         return @{
             Action = 'launch'; ShowChoice = $false; Choice = 'common'; Resuming = $false
             RemainingAll = $remAll; RemainingCommon = 0
@@ -2748,7 +3358,7 @@ function Test-GameCommandLine([string]$CommandLine, [switch]$IncludeBuilds) {
     $rest = $CommandLine.Trim() -replace '^("[^"]*"|\S+)\s*', ''
     $verb = (($rest -split '\s+') | Where-Object { $_ } | Select-Object -First 1)
     if (-not $verb) { return $true }
-    $helpers = @('shader-key', 'settings-schema', 'zip-logs', 'get-fsr', 'export-common', 'nv-profile', 'config', 'help', '--help', '-h', '--version', '-V')
+    $helpers = @('shader-key', 'settings-schema', 'zip-logs', 'get-fsr', 'export-common', 'nv-profile', 'playthrough', 'config', 'help', '--help', '-h', '--version', '-V')
     if ($helpers -contains $verb.ToLowerInvariant()) { return $false }
     if ($verb -ieq 'preload') { return [bool]$IncludeBuilds }
     return $true
@@ -2918,13 +3528,13 @@ function Resolve-RunningGameProcesses {
         }
         [void]$enriched.Add([pscustomobject]@{
             ProcessId          = $procId
-            ExecutablePath     = $exePath
+            ExecutablePath     = (ConvertFrom-StablePath $exePath)
             HasWindow          = $hasWin
             AgeSeconds         = $ageSec
             CommandLineUnknown = $cmdUnknown
         })
     }
-    return (Split-RunningGameProcesses -Processes $enriched.ToArray() -RepoRoot $RepoRoot -StartupGraceSeconds $StartupGraceSeconds)
+    return (Split-RunningGameProcesses -Processes $enriched.ToArray() -RepoRoot (ConvertFrom-StablePath $RepoRoot) -StartupGraceSeconds $StartupGraceSeconds)
 }
 
 # Sleeps for $Milliseconds in short slices, invoking $Pump (WPF Dispatcher pump

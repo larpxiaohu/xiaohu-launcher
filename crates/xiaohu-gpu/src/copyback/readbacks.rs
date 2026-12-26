@@ -34,7 +34,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::Weak;
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
+use crate::barriers::Buffer as BufferBarrier;
 use crate::host::{Host, HostList};
 use crate::shadow::{Shadow, joined};
 
@@ -601,53 +603,51 @@ fn readback_narrow_uav() -> bool {
     )
 }
 
-// One entry per readback generation, each with a distinct exclusive
-// buffer. A single unproven producer replaces the whole batch with NULL.
-fn plan_barriers<'a>(
-    producers: impl Iterator<Item = (bool, Option<&'a ID3D12Resource>)>,
-    out: &mut Vec<D3D12_RESOURCE_BARRIER>,
-) -> bool {
+/// Puts the barrier ahead of the copy of each buffer in `out`, once, given whether all its writers
+/// are known and its memory is its own. `false` where one's are not: the copies are then ordered
+/// with everything as well ([`crate::barriers::before_copy_reads`]).
+fn plan_barriers<'a>(copied: impl Iterator<Item = (bool, &'a ID3D12Resource)>, out: &mut Vec<BufferBarrier>) -> bool {
     out.clear();
-    for producer in producers {
-        let (true, Some(resource)) = producer else {
-            out.clear();
-            out.push(D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() });
-            return false;
-        };
-        out.push(crate::host::uav_barrier_for(resource));
+    let mut known = true;
+    for (own, buffer) in copied {
+        known &= own;
+        if !out.iter().any(|b| b.resource == buffer.as_raw()) {
+            out.push(crate::barriers::before_copy_read(buffer));
+        }
     }
-    true
+    known
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// Records `copies` on `list`, behind what the submission's shaders wrote: the
+/// list goes to the card in one call with theirs, so nothing else orders the two.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
-    if readback_narrow_uav() {
-        thread_local! {
-            static BARRIERS: std::cell::RefCell<Vec<D3D12_RESOURCE_BARRIER>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        BARRIERS.with_borrow_mut(|batch| {
-            let producers = copies.iter().map(|c| {
-                (c.tracked, c.shadow.exclusive_readback().then_some(&c.shadow.buffer))
-            });
-            if !plan_barriers(producers, batch) {
-                #[cfg(feature = "diagnostics")]
-                add(GLOBAL_BATCHES, 1);
-            }
-            // SAFETY: copies keep the borrowed resources live through submission.
-            unsafe { list.ResourceBarrier(batch) };
-            batch.clear();
-        });
-    } else {
-        #[cfg(feature = "diagnostics")]
-        add(GLOBAL_BATCHES, 1);
-        // SAFETY: an open list; global NULL UAV barrier.
-        unsafe {
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
-        }
+    thread_local! {
+        static BARRIERS: std::cell::RefCell<Vec<BufferBarrier>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    BARRIERS.with_borrow_mut(|batch| {
+        let copied = copies.iter().map(|c| (c.tracked && c.shadow.exclusive_readback(), &c.shadow.buffer));
+        let known = plan_barriers(copied, batch);
+        let all = !known || !readback_narrow_uav();
+        if all {
+            #[cfg(feature = "diagnostics")]
+            add(GLOBAL_BATCHES, 1);
+        }
+        // The copies keep the borrowed buffers live through submission.
+        crate::barriers::before_copy_reads(list, batch, all);
+        record_regions(list, copies);
+        batch.clear();
+    });
+}
+
+#[cfg(test)]
+pub(super) fn exclusive(copies: &[Copy]) -> bool {
+    copies.iter().all(|c| c.tracked && c.shadow.exclusive_readback())
+}
+
+fn record_regions(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).

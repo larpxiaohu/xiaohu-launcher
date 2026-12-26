@@ -2,7 +2,9 @@
 # -Out writes the switches there as NAME=value for the .cmd, whose launcher (and the game after it) then has them.
 #   scripts\play-faster.ps1 [-Out <file>] [-Card <name>] [-Settings <file>]     (-Card and -Settings: for its test)
 # - What the player set, in victory-settings.txt or in the environment, stays (under either name, XIAOHU_ or VICTORY_).
-#   An empty line in the file is "back to the default" and counts as not set.
+#   An empty line in the file is "back to the default" and counts as not set. Reflex and frame generation also where they
+#   were chosen in F1 and stand in the game's settings.ini alone, as after an update into a new folder. (The other rows say
+#   "off" there for "back to the default" too, so they are not taken from it.)
 # - -Neural (the launcher's "Play with neural network"): frame generation 2x too where the player said nothing of it, since
 #   the network forecasts for it; and a line #SAID= in -Out where something the player set keeps the network from working.
 # - NVIDIA: all of them, as they were measured together on an RTX 4070.
@@ -20,6 +22,7 @@ $file = @{}
 try {
     . (Join-Path $PSScriptRoot 'launch-checks.ps1')
     $file = Read-VictorySettingsMap $Settings
+    $null = Add-KeptChoices $file $null (Read-GameIniRows $file $repo) @('upscaler', 'upscaler_mode', 'frame_rate', 'mnk_mode')
     if (-not $Card) { $Card = "$((Get-SelectedCard (Get-NamedLine 'ADAPTER' $file)).Name)" }
 } catch { }
 $nvidia = [bool]((Get-Command Test-NvidiaCard -ErrorAction SilentlyContinue) -and (Test-NvidiaCard $Card))

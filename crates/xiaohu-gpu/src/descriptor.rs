@@ -2892,6 +2892,40 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// [`view_at`], with what keeps the title's object the view is of for as long
+/// as the caller reads it. The makings of slots on threads of ours (the
+/// pre-resolve worker, a submission, its drain) stand behind no use of the
+/// title's: it may release the object meanwhile. `None` too for a view whose
+/// object the title let go of, whose end ([`forget`]) waits for the lock.
+fn view_held(i: u32, generation: u32) -> Option<(View, Option<crate::resource::Pinned>)> {
+    if generation >> KIND_SHIFT != 0 {
+        return view_at(i, generation).map(|view| (view, None));
+    }
+    // Under the views' lock: a resource's views end before it is freed.
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let (view, _) = views.list.get(i as usize).filter(|(_, current)| *current == generation)?;
+    let [object, _] = view.resources();
+    let pin = if crate::resource::plausible_object(object) {
+        Some(crate::resource::pin_listed(object)?)
+    } else {
+        None
+    };
+    let view = view.clone();
+    drop(views);
+    #[cfg(test)]
+    if let Some(found) = VIEW_FOUND.take() {
+        found();
+    }
+    Some((view, pin))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once, when this thread has found a view and is about to read its
+    /// object ([`view_held`]).
+    static VIEW_FOUND: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// Diagnostics: what the record at a handle names ([`named`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) enum Named {
@@ -4174,6 +4208,32 @@ mod tests {
         assert!(!view_generation_alive(i, gen1));
         forget(fake_res2);
         assert!(!view_generation_alive(i2, gen2));
+    }
+
+    /// The title's last release of a buffer while a thread of ours reads a
+    /// view of it: the buffer and its views stay until that is over.
+    #[test]
+    fn a_view_held_outlives_the_titles_last_release_of_its_object() {
+        let buffer = crate::resource::test_buffer(4096);
+        let view = View::Shader(buffer as usize, None);
+        let [i, generation] = words_for(view.clone());
+        let left = std::rc::Rc::new(std::cell::Cell::new(None));
+        let told = left.clone();
+        VIEW_FOUND.set(Some(Box::new(move || told.set(Some(crate::resource::test_release(buffer))))));
+        let (found, pin) = view_held(i, generation).expect("a live view");
+        assert_eq!(left.get(), Some(1), "the pin has the last reference");
+        assert!(found == view && found.is_buffer());
+        assert!(view_generation_alive(i, generation));
+        drop(pin);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while view_generation_alive(i, generation) && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(!view_generation_alive(i, generation), "it ends");
+        assert!(view_held(i, generation).is_none());
+        // A view of no object has nothing to keep.
+        let [i, generation] = words_for(View::Shader(0, None));
+        assert!(view_held(i, generation).is_some_and(|(_, pin)| pin.is_none()));
     }
 
     #[test]

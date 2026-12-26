@@ -126,11 +126,20 @@ fn classify(product: Option<&str>, original: Option<&str>) -> Option<Tool> {
     };
     if is(product, "MFG Unlocker") || is(original, "MFGUnlocker.dll") {
         Some(Tool::MfgUnlocker)
-    } else if is(product, "OptiScaler") || is(original, "OptiScaler.dll") {
+    } else if is(original, "OptiScaler.dll") || product.is_some_and(is_an_optiscaler) {
         Some(Tool::OptiScaler)
     } else {
         None
     }
+}
+
+/// `OptiScaler`, `OptiScaler v0.9...` (its later builds), or AMDNR, a fork of
+/// it that signs the version resource with its own name.
+fn is_an_optiscaler(product: &str) -> bool {
+    let product = product.trim().to_ascii_lowercase();
+    product == "optiscaler"
+        || product.strip_prefix("optiscaler v").is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+        || product.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "amdnr")
 }
 
 /// The tool the `.rsrc` section `rsrc` names.
@@ -315,6 +324,14 @@ pub fn find_in(
     }
 }
 
+/// The name of an MFG Unlocker in `bin` that Windows loads by itself: one under any of the proxy names.
+pub fn unlocker_proxy(bin: &Path) -> Option<&'static str> {
+    OPTISCALER_NAMES
+        .into_iter()
+        .filter(|name| !name.starts_with("OptiScaler"))
+        .find(|name| identify(&bin.join(name)) == Some(Tool::MfgUnlocker))
+}
+
 /// The tools beside this `victory.exe`, looked for once.
 pub fn found() -> &'static Found {
     static FOUND: std::sync::OnceLock<Found> = std::sync::OnceLock::new();
@@ -347,7 +364,7 @@ pub enum Level {
 fn fg_label(value: Option<&str>) -> &str {
     match value {
         None => "auto",
-        Some(v @ ("nofg" | "dlssg" | "nukems" | "fsrfg" | "xefg" | "upscaler")) => v,
+        Some(v @ ("nofg" | "dlssg" | "nukems" | "nvngxfg" | "fsrfg" | "fsrfg30" | "xefg" | "upscaler" | "flipmeter")) => v,
         Some(_) => "unknown",
     }
 }
@@ -513,13 +530,19 @@ pub fn plan(optiscaler: Option<Option<&OptiScaler>>, run: Run) -> Plan {
     plan
 }
 
+/// A file with the version words `pairs` and nothing else, for tests.
+#[cfg(test)]
+pub fn made_up_dll(pairs: &[(&str, &str)]) -> Vec<u8> {
+    tests::pe_with_rsrc(&tests::string_table(pairs))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A `.rsrc` section's string table: each key and value as the resource
     /// compiler lays them out (UTF-16, NUL, padding to 32 bits).
-    fn string_table(pairs: &[(&str, &str)]) -> Vec<u8> {
+    pub(super) fn string_table(pairs: &[(&str, &str)]) -> Vec<u8> {
         let mut out = vec![0u8; 6];
         for (key, value) in pairs {
             while out.len() % 4 != 2 {
@@ -537,7 +560,7 @@ mod tests {
     }
 
     /// A PE file whose only section is `.rsrc` with `rsrc` in it.
-    fn pe_with_rsrc(rsrc: &[u8]) -> Vec<u8> {
+    pub(super) fn pe_with_rsrc(rsrc: &[u8]) -> Vec<u8> {
         let mut pe = vec![0u8; 0x400];
         pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
         pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
@@ -596,6 +619,12 @@ mod tests {
         // A product that only mentions the name is not it.
         assert_eq!(classify(Some("OptiScaler Helper"), None), None);
         assert_eq!(classify(Some(" optiscaler "), None), Some(Tool::OptiScaler));
+        for product in ["OptiScaler v0.9.1-final (abc)", "AMDNR", "AMDNR by its makers", "OptiScaler - AMDNR 0.3.5"] {
+            assert_eq!(classify(Some(product), Some("dxgi.dll")), Some(Tool::OptiScaler), "{product}");
+        }
+        for product in ["OptiScaler viewer", "amdnrx", "ReShade"] {
+            assert_eq!(classify(Some(product), None), None, "{product}");
+        }
         assert_eq!(
             classify(None, Some("mfgunlocker.dll")),
             Some(Tool::MfgUnlocker)

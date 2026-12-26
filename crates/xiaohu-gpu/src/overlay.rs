@@ -19,7 +19,8 @@ mod menu_ui;
 pub mod perf;
 
 pub use menu_ui::{
-    MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, render_menu_rgba, render_notice_rgba,
+    MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, SliderHit, render_menu_rgba, render_notice_rgba,
+    slider_hit, slider_part,
 };
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -164,6 +165,18 @@ pub fn show(panel: Panel) {
 /// from the next present on, rendered with proportional typography & SDF icons.
 pub fn show_menu(view: MenuView) {
     put_content(Place::Middle, Content::Menu(view));
+}
+
+/// Where the settings menu lay in the last picture it was in: its left and top
+/// edge, width and height, as parts of the back buffer.
+static MENU_AT: Mutex<Option<[f32; 4]>> = Mutex::new(None);
+
+/// The point of the menu's panel under `at`, `[x, y]` as parts of the window's
+/// client area, which the back buffer fills. In the units the panel is laid out
+/// in ([`slider_hit`]); outside the panel too. `None`: no menu was shown yet.
+pub fn menu_point(at: [f32; 2]) -> Option<[f32; 2]> {
+    let menu = (*MENU_AT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some(menu_ui::panel_point(menu, at))
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -2212,6 +2225,11 @@ float4 ps(V v) : SV_Target {
             }
         };
         let rect = (x, y, f.Width, f.Height);
+        if place == Place::Middle {
+            let part = |v: u32, of: u32| v as f32 / of.max(1) as f32;
+            let at = [part(x, width), part(y, height), part(f.Width, width), part(f.Height, height)];
+            *super::MENU_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+        }
 
         if d.alpha_blend {
             let need_upload = d.uploaded_number != d.number;

@@ -59,6 +59,18 @@ pub fn main_screen_hz() -> u32 {
     u32::try_from(hz).ok().filter(|&hz| hz > 1).unwrap_or(0)
 }
 
+/// The rate in whole Hz of the screen the game's window is on (59.94 is 60), before
+/// there is a window that of the main screen; 0 where Windows does not say.
+pub fn shown_screen_hz() -> u32 {
+    let rate = crate::host::shown_window().and_then(|hwnd| monitor_refresh(hwnd.0 as usize));
+    rate.map_or_else(main_screen_hz, whole_hz)
+}
+
+fn whole_hz(rate: RefreshRate) -> u32 {
+    let (num, den) = (u64::from(rate.num), u64::from(rate.den.max(1)));
+    u32::try_from((num + den / 2) / den).unwrap_or(0)
+}
+
 fn monitor_device_name(hwnd: usize) -> Option<[u16; 32]> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{

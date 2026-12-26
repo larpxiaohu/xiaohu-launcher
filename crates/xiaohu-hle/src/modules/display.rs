@@ -170,22 +170,43 @@ impl TakeScreenshotResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LocalTimestamp {
-    year: u16,
-    month: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
+pub(crate) struct LocalTimestamp {
+    pub(crate) year: u16,
+    pub(crate) month: u16,
+    pub(crate) day: u16,
+    pub(crate) hour: u16,
+    pub(crate) minute: u16,
+    pub(crate) second: u16,
 }
 
 impl LocalTimestamp {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         let mut st = windows_sys::Win32::Foundation::SYSTEMTIME::default();
         // SAFETY: `st` is valid writable storage for `GetLocalTime`.
         unsafe {
             windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut st);
         }
+        Self::from_system(&st)
+    }
+
+    /// The local time of a file's date; `None` for one Windows cannot express.
+    pub(crate) fn of(time: std::time::SystemTime) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+        use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+
+        /// 100 ns steps from 1601 to 1970.
+        const TO_1970: u64 = 116_444_736_000_000_000;
+        let since = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let steps = u64::try_from(since.as_nanos() / 100).ok()?.checked_add(TO_1970)?;
+        let utc = FILETIME { dwLowDateTime: steps as u32, dwHighDateTime: (steps >> 32) as u32 };
+        let (mut local, mut st) = (FILETIME::default(), SYSTEMTIME::default());
+        // SAFETY: valid storage for both calls.
+        let known = unsafe { FileTimeToLocalFileTime(&utc, &mut local) != 0 && FileTimeToSystemTime(&local, &mut st) != 0 };
+        known.then(|| Self::from_system(&st))
+    }
+
+    fn from_system(st: &windows_sys::Win32::Foundation::SYSTEMTIME) -> Self {
         Self {
             year: st.wYear,
             month: st.wMonth,
@@ -196,7 +217,7 @@ impl LocalTimestamp {
         }
     }
 
-    fn format_stem(self) -> String {
+    pub(crate) fn format_stem(self) -> String {
         format!(
             "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
             self.year, self.month, self.day, self.hour, self.minute, self.second
@@ -223,6 +244,11 @@ fn known_pictures_dir() -> Option<std::path::PathBuf> {
 
 fn screenshot_dir(pictures_root: &std::path::Path) -> std::path::PathBuf {
     pictures_root.join(SCREENSHOT_SUBFOLDER)
+}
+
+/// Where the player's pictures of this title go. Need not be there yet.
+pub(crate) fn picture_dir() -> Option<std::path::PathBuf> {
+    known_pictures_dir().map(|pictures| screenshot_dir(&pictures))
 }
 
 /// Ensures `<pictures_root>\Grand Theft Auto VI` exists and reserves a unique

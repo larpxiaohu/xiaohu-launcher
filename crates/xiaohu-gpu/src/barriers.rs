@@ -4792,6 +4792,32 @@ fn buffer_barrier(resource: &ID3D12Resource, g: Global) -> Buffer {
     }
 }
 
+/// The barrier ahead of the layer's own copy out of `resource`, for [`before_copy_reads`].
+pub(crate) fn before_copy_read(resource: &ID3D12Resource) -> Buffer {
+    buffer_barrier(resource, Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_SOURCE] })
+}
+
+/// The global barrier ahead of a copy out of memory that shaders and copies may have written. It
+/// names those accesses, not any access to any ([`Wait::CopyBefore`]).
+static BEFORE_COPY_READS: Global = Global {
+    sync: [SYNC_ALL, SYNC_COPY],
+    access: [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+};
+
+/// Records on `list`, one of the layer's own lists, what the copies out of buffers behind it wait
+/// for: whatever wrote the buffers of `before` ([`before_copy_read`]) and, with `all`, whatever
+/// wrote any memory, for buffers that may share theirs. It takes more than a UAV barrier: that
+/// orders accesses through unordered access views alone, and a copy's read is none. Both come in
+/// one call, in the place of that one. Nothing follows the copies: what writes the buffers next
+/// is in a later call to the queue.
+pub(crate) fn before_copy_reads(list: &ID3D12GraphicsCommandList, before: &[Buffer], all: bool) {
+    let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => list7,
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    };
+    record_groups(&list7, if all { std::slice::from_ref(&BEFORE_COPY_READS) } else { &[] }, before, &[]);
+}
+
 /// Opt-in (`XIAOHU_NARROW_BUFFERS` / `VICTORY_NARROW_BUFFERS`, default OFF):
 /// narrow eligible exclusive title buffer barriers, owned copy waits, clamp
 /// waits, and card constants UAV barriers to per-resource barriers.
@@ -10856,6 +10882,13 @@ mod scoped_barrier_tests {
         assert!(!g.orders_indirect());
         assert!(g.global_takes());
         assert!(dirty_stages::valid_sync_access(g.sync[0], g.access[0]));
+    }
+
+    #[test]
+    fn the_global_barrier_ahead_of_a_copys_read_is_taken_by_the_host() {
+        let g = BEFORE_COPY_READS;
+        assert!(g.global_takes() && g.known(), "{g:?}");
+        assert_eq!(g.access[0], ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, "not any access");
     }
 
     #[test]

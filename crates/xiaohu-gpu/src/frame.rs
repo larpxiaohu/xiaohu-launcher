@@ -606,7 +606,9 @@ pub fn set_menu_frame_rate(fps: Option<f64>, live: bool) {
         .max()
         .unwrap_or(0);
     let mut guard = clock();
-    if let Some(prev) = guard.as_ref() {
+    if let Some(prev) = guard.as_ref()
+        && !goes_on(prev, interval, crate::reflex::start::on())
+    {
         let changed = prev.pacing.interval != interval;
         let keep_pacer = (!changed).then(|| prev.pacer.clone()).flatten();
         if keep_pacer.is_none() {
@@ -787,6 +789,13 @@ struct Asked {
 
 static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
 
+/// Whether the clock goes on as it is: its own interval set again, with the limit at
+/// the tick (`XIAOHU_LIMIT_AT_TICK`). Begun anew it would put the next flip, and the
+/// tick that goes by it, up to a frame later. Without the switch as before.
+fn goes_on(clock: &Clock, interval: Duration, at_tick: bool) -> bool {
+    at_tick && clock.pacing.interval == interval
+}
+
 /// Keeps `now` in `last`; whether it differs from what was there.
 fn asked_anew(last: &mut Option<Asked>, now: Asked) -> bool {
     last.replace(now) != Some(now)
@@ -826,6 +835,9 @@ pub(crate) extern "system" fn set_interval(
         .max()
         .unwrap_or(0);
     let mut guard = clock();
+    if guard.as_ref().is_some_and(|c| goes_on(c, interval, crate::reflex::start::on())) {
+        return S_OK;
+    }
     let changed = guard.as_ref().is_none_or(|c| c.pacing.interval != interval);
     let keep_pacer = (!changed)
         .then(|| guard.as_ref().and_then(|prev| prev.pacer.clone()))
@@ -1000,6 +1012,16 @@ pub(crate) extern "system" fn wait(
     }
     let interval = pacing.interval;
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    // For the limit at the tick (`XIAOHU_LIMIT_AT_TICK`): when the title came to
+    // wait for this flip, and how long it is until the clock's next one.
+    let stepped = (kind == FLIP
+        && !by_driver
+        && !interval.is_zero()
+        && flip_pacer.is_none()
+        && VBLANK_HOLD_NS.load(Ordering::Relaxed) == 0
+        && crate::reflex::start::on())
+    .then(|| (crate::host::now_us(), wait));
+    let mut passed = false;
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if pacing.is_poll(limit) {
         crate::framewaits::Call::EventPoll
@@ -1028,6 +1050,7 @@ pub(crate) extern "system" fn wait(
     } else if !sleep_late && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
+        passed = true;
     }
 
     // Opt-in adaptive blocking-flip pacer (`XIAOHU_FRAME_PACER=1`, default off).
@@ -1090,6 +1113,13 @@ pub(crate) extern "system" fn wait(
         plan.run();
         slept
     };
+    if let Some((came, ahead)) = stepped
+        && wait <= limit
+    {
+        let interval = interval.as_micros() as u64;
+        let next = came + ahead.as_micros() as u64;
+        crate::reflex::start::flipped(came, if passed { next.saturating_sub(interval) } else { next }, interval);
+    }
     if kind == FLIP && true_frame_limit() && asked_interval().is_some() {
         // The present does not wait for that limit again, so this is the wait
         // for the cap that `XIAOHU_REFLEX_CPU_PAUSE` goes by.
@@ -2216,7 +2246,8 @@ mod tests {
 
     #[test]
     fn a_chosen_frame_rate_is_the_one_kept() {
-        for fps in [15, 20, 25, 30, 40, 45, 60, 75, 90, 120, 144] {
+        // (Every place on the menu's bar and every number a file may hold: 47 and 97 as well as 60.)
+        for fps in 10..=999 {
             let title = by_the_titles_table(fps);
             let limit = limit_interval(f64::from(fps));
             // Older launchers set an interval of 0 beside a rate above 60: the rate counts.
@@ -2323,6 +2354,15 @@ mod tests {
             assert!(!asked_anew(&mut last, changed), "{changed:?}");
             assert!(asked_anew(&mut last, first), "back from {changed:?}");
         }
+    }
+
+    #[test]
+    fn the_same_limit_again_leaves_the_clock_as_it_is_with_the_limit_at_the_tick() {
+        let limit = Duration::from_millis(25);
+        let clock = Clock::new(Instant::now(), Pacing { interval: limit, margin: Duration::ZERO }, 7);
+        assert!(goes_on(&clock, limit, true));
+        assert!(!goes_on(&clock, limit, false), "without the switch as before");
+        assert!(!goes_on(&clock, 2 * limit, true) && !goes_on(&clock, Duration::ZERO, true));
     }
 
     #[test]

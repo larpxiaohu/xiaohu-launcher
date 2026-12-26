@@ -34,7 +34,7 @@
 //! `crate::long_first`); `bar_clear` (0, 1: `XIAOHU_CLEAR_BARS_ONLY`,
 //! `crate::planes`); `fg_beside` (0, or a list from 2 to 200: `XIAOHU_FG_BESIDE`,
 //! `crate::dlssfg`); `small`, `record_first`, `thin_light`, `overlap` and `copy_early` (1,
-//! 0: `crate::live_words`); `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
+//! 0: `crate::live_words`), and so `staging_keep`; `bus_beside` (0 to 3), `bus_up` and `bus_down` (0, 1:
 //! `XIAOHU_BUS_BESIDE`, `crate::host::bus_beside`); `tex_arena` (0, 1:
 //! `XIAOHU_TEX_ARENA_ON_CARD`, `crate::texevents`); `lanes` (0, 1, or lanes by name:
 //! `crate::lanes`), `lane_guard` (0, tell, 1: `crate::lane_guard`); `tune` (0, 1:
@@ -198,7 +198,9 @@ pub(crate) fn take(what: &str, value: &str) -> bool {
         "tex_arena" => crate::texevents::ask_arena(value),
         "group_vote" => crate::group_vote::ask(value),
         "tune" => crate::tuner::ask_word(value),
-        "small" | "record_first" | "thin_light" | "overlap" | "copy_early" => crate::live_words::ask(what, value),
+        "small" | "record_first" | "thin_light" | "overlap" | "copy_early" | "staging_keep" => {
+            crate::live_words::ask(what, value)
+        }
         "fuse_groups" => crate::fuse_groups::ask(value),
         "fill_waits" => crate::fill_waits::ask(value),
         _ => crate::rests::ask_by_word(what, value) || crate::twin_late::ask_live(what, value),

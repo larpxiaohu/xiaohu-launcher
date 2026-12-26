@@ -9,6 +9,7 @@
 mod file;
 mod menu;
 mod schema;
+mod slider;
 pub mod pause;
 
 use std::path::{Path, PathBuf};
@@ -22,10 +23,10 @@ use xiaohu_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, s
 use crate::modules::gameinput::{bindings, feel};
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
+    AUTOSAVE, BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input,
     input_with_keys, input_with_state, is_open, wheel,
 };
-pub(crate) use menu::{InputTake, input_take, is_swallowed_vk, swallows_pad};
+pub(crate) use menu::{InputTake, Pointer, input_take, is_swallowed_vk, pointer, swallows_pad};
 pub use schema::menu_schema_json;
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow, SwallowMask};
@@ -124,7 +125,7 @@ pub(super) struct ExtraDef {
 
 /// The rows for switches that were first to be had in `victory-settings.txt`
 /// alone. Their defaults are one line each in `xiaohu_core::menu_defaults`.
-pub(super) const SWITCH_ROWS: [&str; 13] = [
+pub(super) const SWITCH_ROWS: [&str; 16] = [
     "steady_shadows",
     "reflection_rays",
     "room_light",
@@ -138,6 +139,9 @@ pub(super) const SWITCH_ROWS: [&str; 13] = [
     "fast_detail",
     "road_ahead",
     "console_pace",
+    "phone_photos",
+    "fresh_autosave",
+    "saved_place",
 ];
 
 pub(super) const EXTRAS: &[ExtraDef] = &[
@@ -368,7 +372,7 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         label_key: "setting.road_ahead.label",
         label_fallback: "Load ahead while driving",
         about_key: "setting.road_ahead.about",
-        about_fallback: "The game asks for buildings and objects around you and does not look at your speed. On also asks for those where you will be in about 3 seconds, from 36 km/h on, so that they can be there sooner. Needs 700 MB of free graphics memory or more, and loads more at once. If things ahead of you flicker or stand there twice, turn it off. What it gains is not measured yet. Takes effect after a restart.",
+        about_fallback: "The game asks for buildings and objects around you and does not look at your speed. On also asks for those where you will be in about 2 seconds, from 36 km/h on, so that they can be there sooner. Needs 700 MB of free graphics memory or more, and loads more at once. If things ahead of you flicker or stand there twice, turn it off. What it gains is not measured yet. Takes effect after a restart.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::ROAD_AHEAD as usize,
         live: false,
@@ -384,6 +388,32 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         about_fallback: "The console shows 30 frames a second, and the game does some work once a frame that hardly shows. On does it 30 times a second at any frame rate: the fine shape of faces, the upkeep of stored light (with ray tracing) and water that is out of view; the puddle map rests while it would come out the same. Faces and changing light can follow a moment later. The gain is not measured yet. Takes effect after a restart.",
         choices: &[("off", "0", "off"), ("on", "1", "on")],
         default_idx: menu_defaults::CONSOLE_PACE as usize,
+        live: false,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "phone_photos",
+        victory_var: "XIAOHU_PHONE_PHOTOS",
+        xiaohu_var: Some("VICTORY_PHONE_PHOTOS"),
+        label_key: "setting.phone_photos.label",
+        label_fallback: "Phone photos as files",
+        about_key: "setting.phone_photos.about",
+        about_fallback: "Photos you take with the phone in the game are also saved as picture files, in Pictures\\Grand Theft Auto VI\\Phone photos. The game keeps 32 for each character; delete some there when it is full, your files stay. The first time, the photos you already have are saved too. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::PHONE_PHOTOS as usize,
+        live: true,
+        is_toggle: true,
+    },
+    ExtraDef {
+        key: "saved_place",
+        victory_var: "XIAOHU_SAVED_PLACE",
+        xiaohu_var: Some("VICTORY_SAVED_PLACE"),
+        label_key: "setting.saved_place.label",
+        label_fallback: "Stand where I saved (experimental)",
+        about_key: "setting.saved_place.about",
+        about_fallback: "After loading a save you stand where you saved, not at the game's spawn point near it. For your own saves and the fresh autosaves (F3) made while this is on, on foot under the open sky: in buildings, vehicles, water and missions, and whenever something does not fit, the game's own place stays. The save itself is not changed. Takes effect after a restart.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::SAVED_PLACE as usize,
         live: false,
         is_toggle: true,
     },
@@ -419,6 +449,19 @@ pub(super) const EXTRAS: &[ExtraDef] = &[
         default_idx: 0,
         live: false,
         is_toggle: false,
+    },
+    ExtraDef {
+        key: "fresh_autosave",
+        victory_var: "XIAOHU_FRESH_AUTOSAVE",
+        xiaohu_var: Some("VICTORY_FRESH_AUTOSAVE"),
+        label_key: "setting.fresh_autosave.label",
+        label_fallback: "Fresh autosave before missions (experimental)",
+        about_key: "setting.fresh_autosave.about",
+        about_fallback: "Keeps the game's own autosave young, so that there is one from shortly before when a mission or an encounter begins. While you play freely, the game is asked for its autosave once the last save is 10 minutes old, or 4 minutes when you get out of a vehicle. F3 asks for one at any time. Never in a mission and never over a save you made yourself; the autosave from before is copied to save-backups first. Changes at once.",
+        choices: &[("off", "0", "off"), ("on", "1", "on")],
+        default_idx: menu_defaults::FRESH_AUTOSAVE as usize,
+        live: true,
+        is_toggle: true,
     },
     ExtraDef {
         key: "display_mode",
@@ -1316,6 +1359,8 @@ fn apply_extra(def: &ExtraDef, idx: usize) {
         "skip_hidden" => xiaohu_gpu::brain::ask_skip_hidden(idx != 0),
         "tune_pc" => xiaohu_gpu::tuner::ask(idx != 0),
         "fast_detail" => crate::fast_detail::ask(idx != 0),
+        "phone_photos" => crate::phone_photos::ask(idx != 0),
+        "fresh_autosave" => crate::fresh_autosave::ask(idx != 0),
         "ds_light" => crate::modules::gameinput::ask_light(def.choices[idx].0),
         row => {
             feel::ask(row, def.choices[idx].0);
@@ -1346,6 +1391,7 @@ pub(super) fn victory_key_for_opt(key: &str) -> String {
         "aniso_16" => "XIAOHU_ANISO_16".to_owned(),
         "draw_scale" => "XIAOHU_DRAW_SCALE".to_owned(),
         "first_person" => "XIAOHU_FIRST_PERSON".to_owned(),
+        "view_menu" => "XIAOHU_VIEW_MENU".to_owned(),
         "weather" => "XIAOHU_WEATHER".to_owned(),
         "language" => "XIAOHU_LANGUAGE".to_owned(),
         "nvapi_cvv" => "XIAOHU_CVV".to_owned(),
@@ -1569,6 +1615,7 @@ pub(super) fn sync_victory_for_opt(key: &str, pick_text: Option<&str>) {
         ],
         "draw_scale" => &["VICTORY_DRAW_SCALE"],
         "first_person" => &["VICTORY_FIRST_PERSON"],
+        "view_menu" => &["VICTORY_VIEW_MENU"],
         "weather" => &["VICTORY_WEATHER"],
         "language" => &["VICTORY_LANGUAGE"],
         "nvapi_cvv" => &["VICTORY_CVV"],
@@ -1621,6 +1668,7 @@ pub(super) fn victory_env_alias(xiaohu_var: &str) -> Option<&'static str> {
         "XIAOHU_CVV" => Some("VICTORY_CVV"),
         "XIAOHU_VSYNC" => Some("VICTORY_VSYNC"),
         "XIAOHU_FIRST_PERSON" => Some("VICTORY_FIRST_PERSON"),
+        "XIAOHU_VIEW_MENU" => Some("VICTORY_VIEW_MENU"),
         "XIAOHU_WEATHER" => Some("VICTORY_WEATHER"),
         _ => None,
     }
@@ -2366,6 +2414,7 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::ViewMenu => crate::firstperson::view_menu_value(&text),
         Target::Weather => xiaohu_game::weather::WeatherMode::parse(&text).map(|m| match m {
             xiaohu_game::weather::WeatherMode::Game => 0.0,
             xiaohu_game::weather::WeatherMode::Story => 1.0,
@@ -2438,7 +2487,7 @@ fn env_values(s: &Setting) -> String {
         Target::ShadowSharpness => "off, or a percentage from 0 to 100".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::Reflex | Target::ReflCalm => format!("{}, or 1 for on", names()),
-        Target::Stabilise | Target::Weather | Target::Fov(_) => names(),
+        Target::Stabilise | Target::Weather | Target::ViewMenu | Target::Fov(_) => names(),
         Target::DrawScale => format!("{}, or a number from 0.2 to 1.5", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -2525,6 +2574,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => xiaohu_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::Vsync => xiaohu_gpu::dxgi::ask_vsync(value.map(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::ViewMenu => crate::firstperson::ask_view_menu(value),
         Target::Weather => {
             let mode = match value {
                 Some(v) if (v - 1.0).abs() < 0.25 => 1,
@@ -2572,9 +2622,11 @@ pub(super) fn choice_label_key(text: &str) -> Option<&'static str> {
         "game" => Some("menu.choice.game"),
         "story" => Some("menu.choice.story"),
         "varied" => Some("menu.choice.varied"),
+        "order" => Some("menu.choice.order"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "uncapped" => Some("menu.choice.uncapped"),
         _ => None,
     }
 }
@@ -2609,6 +2661,7 @@ fn ours_status(target: Target) -> String {
         | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares
         | Target::Language
         | Target::FirstPerson
+        | Target::ViewMenu
         | Target::Weather
         | Target::Fov(_)
         | Target::Field { .. }
@@ -4054,6 +4107,7 @@ pub(crate) unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
+            | Target::ViewMenu
             | Target::Weather
             | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares
             | Target::Fov(_)
@@ -4095,6 +4149,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
+            | Target::ViewMenu
             | Target::Weather
             | Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares
             | Target::Fov(_)
@@ -5248,6 +5303,14 @@ pub mod save_share {
             damaged.retain(|f| !f.older_copy);
         }
 
+        // An archive with several playthroughs: which one is meant is the player's to say, and
+        // they are never mixed, not even where no save is in both.
+        let of_playthroughs = |f: &Found| f.set.split('/').any(|p| p == crate::playthroughs::FOLDER);
+        let sets: BTreeSet<&str> = found.iter().filter(|f| in_container(f)).map(|f| f.set.as_str()).collect();
+        if sets.len() > 1 && found.iter().any(of_playthroughs) {
+            return Err(NothingToImport::ManySets);
+        }
+
         let players: BTreeSet<String> = found.iter().filter_map(|f| f.player.clone()).collect();
         if players.len() > 1 {
             let ours = default_user();
@@ -5349,7 +5412,7 @@ pub mod save_share {
     /// Renames a folder of saves. Windows refuses that while anybody holds a file
     /// in it, and a virus scanner looks into the files that were just written:
     /// asked again for about a second.
-    fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
+    pub(crate) fn rename_folder(from: &Path, to: &Path) -> io::Result<()> {
         const RETRY_MS: [u64; 8] = [4, 8, 16, 32, 64, 128, 256, 512];
         let mut delays = RETRY_MS.into_iter();
         loop {
@@ -6093,26 +6156,44 @@ pub mod save_share {
         Ok(done)
     }
 
+    /// The files of `saves` and `storage` while the title runs. It goes on saving
+    /// behind the menu, and a version of a save that comes or goes under the copy
+    /// ended it with an error, or left a half-written one in it: no save is
+    /// written as long as this reads. An error names the folder.
+    fn own_files(data: &Path) -> Result<Vec<(String, Vec<u8>)>, (&'static str, io::Error)> {
+        crate::modules::xgamesave::with_saves_at_rest(|| {
+            let mut entries = Vec::new();
+            for part in PARTS {
+                let dir = data.join(part);
+                if dir.is_dir() {
+                    collect_files(&dir, Path::new(part), &mut entries).map_err(|e| (part, e))?;
+                }
+            }
+            Ok(entries)
+        })
+    }
+
     /// Exports the current title's `saves` and `storage` to a timestamped `.zip`
     /// in `Saves`. Returns the created file name on success.
     pub(crate) fn export_save() -> Result<String, String> {
         let data = data_dir().ok_or_else(|| "save data folder unavailable".to_owned())?;
         let share = share_dir().ok_or_else(|| "Saves folder unavailable".to_owned())?;
-        let mut entries = Vec::new();
-        for part in PARTS {
-            let dir = data.join(part);
-            if dir.is_dir() {
-                collect_files(&dir, Path::new(part), &mut entries)
-                    .map_err(|e| format!("read {part} failed: {e}"))?;
-            }
-        }
+        let entries = own_files(&data).map_err(|(part, e)| format!("read {part} failed: {e}"))?;
         if entries.is_empty() {
             return Err("no save files found yet".to_owned());
         }
-        let file_name = format!("Xiaohu Save {}.zip", stamp());
+        let playthrough = crate::playthroughs::played()
+            .map(|name| format!("{} ", crate::playthroughs::in_a_file_name(name)))
+            .unwrap_or_default();
+        let file_name = format!("Xiaohu Save {playthrough}{}.zip", stamp());
         let dest = share.join(&file_name);
         write_zip(&dest, &entries).map_err(|e| format!("write zip failed: {e}"))?;
-        println!("save_share     exported {} files -> {}", entries.len(), dest.display());
+        if playthrough.is_empty() {
+            println!("save_share     exported {} files -> {}", entries.len(), dest.display());
+        } else {
+            // The name is the player's own, and logs are sent to others.
+            println!("save_share     exported {} files of this playthrough -> {}", entries.len(), share.display());
+        }
         Ok(file_name)
     }
 
@@ -6305,13 +6386,7 @@ pub mod save_share {
 
     /// Zips `saves` and `storage` as they are into the `Saves` folder; without any there is nothing to do.
     fn back_up_before_import(data: &Path, share: &Path) -> io::Result<()> {
-        let mut entries = Vec::new();
-        for part in PARTS {
-            let dir = data.join(part);
-            if dir.is_dir() {
-                collect_files(&dir, Path::new(part), &mut entries)?;
-            }
-        }
+        let entries = own_files(data).map_err(|(_, e)| e)?;
         if entries.is_empty() {
             return Ok(());
         }
@@ -6770,6 +6845,48 @@ pub mod save_share {
             fn text(&self, folder: &str, version: u32) -> String {
                 let ours = self.title_dir().join("saves").join(our_folder(&self.title_dir()));
                 text_of(&ours.join(folder).join(format!("v{version}/0")))
+            }
+        }
+
+        /// The title commits a save while F1 copies the folder: the copy waits for
+        /// it and has the new save whole, with nothing of the old or a half-written one.
+        #[test]
+        fn a_copy_from_the_menu_waits_for_the_save_being_written() {
+            let menu = Menu::new("menu-copy-beside-a-save");
+            let copies: [(&str, fn(&Path, &Path)); 2] = [
+                ("Xiaohu Save ", |_, _| drop(export_save().unwrap())),
+                ("backup before import ", |data, share| back_up_before_import(data, share).unwrap()),
+            ];
+            for (version, (zip_name, copy)) in (1..).zip(copies) {
+                menu.own(SLOT_0, version, "old");
+                let data = menu.0.data_dir();
+                let slot = data.join("saves").join(our_folder(&menu.title_dir())).join(SLOT_0);
+                let (half, whole) = (slot.join("v9.new"), slot.join(format!("v{}", version + 1)));
+                let old = slot.join(format!("v{version}"));
+                let (writes, writing) = std::sync::mpsc::channel();
+                let title = std::thread::spawn(move || {
+                    crate::modules::xgamesave::with_saves_at_rest(|| {
+                        write_file(&half.join("0"), "ne");
+                        writes.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        write_file(&half.join("0"), "new");
+                        std::fs::write(half.join("manifest"), manifest_of(SLOT_0)).unwrap();
+                        std::fs::rename(&half, &whole).unwrap();
+                        std::fs::remove_dir_all(&old).unwrap();
+                    });
+                });
+                writing.recv().unwrap();
+                let share = menu.0.path().join("Saves");
+                copy(&data, &share);
+                title.join().unwrap();
+                let name = list_imports().into_iter().find(|n| n.starts_with(zip_name)).unwrap();
+                let zip = read_zip(&std::fs::read(share.join(name)).unwrap()).unwrap();
+                let files: Vec<_> = zip
+                    .iter()
+                    .map(|(path, bytes)| (path.split_once(SLOT_0).unwrap().1.to_owned(), bytes.clone()))
+                    .collect();
+                assert_eq!(files.len(), 2, "{files:?}");
+                assert!(files.contains(&(format!("/v{}/0", version + 1), b"new".to_vec())), "{files:?}");
             }
         }
 
@@ -8190,6 +8307,35 @@ mod tests {
         assert_eq!(read("30"), Some(("30".to_owned(), 30.0)));
         assert_eq!(read("uncapped"), Some(("uncapped".to_owned(), 1000.0)));
         assert_eq!(read("0"), Some(("0".to_owned(), 1000.0)));
+        assert_eq!(read("1000"), Some(("1000".to_owned(), 1000.0)));
+        assert_eq!(read("1001"), None);
+        // Whatever the environment may ask for is a place on the menu's bar.
+        for n in 10..=1000 {
+            let (_, v) = read(&n.to_string()).unwrap();
+            assert!(def.choices.iter().any(|c| c.value == v), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_frame_rate_of_the_settings_file_is_any_whole_number_of_ten_or_more() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let read = |text: &str| parse(def, text).map(|pick| pick.map(|i| def.choices[i].text));
+        for old in ["15", "20", "25", "30", "40", "60", "90", "120", "uncapped"] {
+            assert_eq!(read(old), Some(Some(old)));
+        }
+        assert_eq!(read("Default"), Some(None));
+        assert_eq!(read("Uncapped"), Some(Some("uncapped")));
+        assert_eq!(read("1000"), Some(Some("uncapped")));
+        for new in ["10", "47", "97", "144", "999"] {
+            assert_eq!(read(new), Some(Some(new)));
+        }
+        for refused in ["0", "3", "9", "1001", "-60", "59.94", "fast", ""] {
+            assert_eq!(read(refused), None, "{refused}");
+        }
+        assert_eq!(file::values(def), "default, a whole number from 10 to 999, uncapped");
+        // The title is told the number itself, and 59 for no cap, as before.
+        assert_eq!(super::effective_title_value("frame_rate", 47.0, false, false), 47.0);
+        assert_eq!(super::effective_title_value("frame_rate", 1000.0, false, false), 59.0);
     }
 
     #[test]
@@ -9451,6 +9597,12 @@ mod hdr_settings_tests {
         )
         .unwrap();
 
+        // Any whole number is saved as it is, and stands alone.
+        super::sync_victory_for_opt("frame_rate", Some("47"));
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("VICTORY_MENU_FPS=47\r\n"), "{saved:?}");
+        assert!(saved.contains("VICTORY_FRAME_INTERVAL_MS=\r\n"), "{saved:?}");
+
         super::sync_victory_for_opt("frame_rate", Some("uncapped"));
 
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -9719,7 +9871,7 @@ mod menu_audit_tests {
     fn every_row_that_needs_a_line_has_a_word_for_each_choice() {
         let rows: Vec<&ExtraDef> =
             EXTRAS.iter().filter(|def| !def.live && !READ_FROM_THE_INI.contains(&def.key)).collect();
-        assert_eq!(rows.len(), 15, "a new restart row: does its switch read settings.ini, or the environment alone?");
+        assert_eq!(rows.len(), 16, "a new restart row: does its switch read settings.ini, or the environment alone?");
         for def in rows {
             for (idx, choice) in def.choices.iter().enumerate() {
                 assert!(idx == def.default_idx || !choice.1.is_empty(), "{} = {}", def.key, choice.0);

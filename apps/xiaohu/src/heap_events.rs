@@ -626,6 +626,7 @@ extern "system" fn flipping() -> u64 {
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
+            crate::material_room::tell();
         }
     }
     original()

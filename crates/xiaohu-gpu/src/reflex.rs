@@ -83,6 +83,7 @@ mod forecast;
 pub(crate) mod hold;
 mod learns;
 pub(crate) mod rest;
+pub(crate) mod start;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -887,6 +888,14 @@ enum TickPacing {
     Feed(Option<feed::Plan>),
 }
 
+/// Our own waits before a game tick, behind the driver's sleep of `slept` us: for
+/// a frame rate limit, then for the card. (The hold takes the tick to begin where
+/// it ends.) Back: how long they took, in microseconds.
+fn before_tick(slept: u64) -> u64 {
+    let limit = start::before_tick(slept);
+    limit + hold::before_tick(slept)
+}
+
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
@@ -899,7 +908,8 @@ pub fn tick_begin() {
     } else {
         TickPacing::Native
     };
-    if (!matches!(pacing, TickPacing::Native) || rest::on())
+    let alone = start::ask_driver();
+    if (!matches!(pacing, TickPacing::Native) || rest::on() || alone)
         && cpu_pause_needs_sync()
         && let Some(Ok(api)) = API.get()
         && !api.streamline
@@ -912,10 +922,11 @@ pub fn tick_begin() {
     let token = Token::tick(&SUBMITTING, |frame| {
         let slept = driver_sleep(frame, pacing);
         // Ahead of the simulation's start: the input is read behind it.
-        waited.set(Some((slept, hold::before_tick(slept))));
+        waited.set(Some((slept, before_tick(slept))));
     });
     // Without Reflex (other cards, or turned off) all the same.
-    let (slept, held) = waited.get().unwrap_or_else(|| (0, hold::before_tick(0)));
+    let (slept, held) = waited.get().unwrap_or_else(|| (0, before_tick(0)));
+    crate::late::mark(crate::hitch_more::Role::Update);
     let traced = if crate::tick_trace::on() {
         let now = crate::present_trace::qpc_now();
         crate::tick_trace::tick(now, slept, held);
@@ -989,6 +1000,7 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::tick_trace::tick_ended();
     apply_mode();
     let frame = std::mem::take(&mut submitting().tick);
     if frame != 0 {
@@ -1036,8 +1048,10 @@ pub fn frame_built() {
 /// ([`Submitting::own_number`]).
 pub fn frame_posted(token: u64) {
     crate::hitch_more::title_thread(crate::hitch_more::Role::Render);
+    crate::late::mark(crate::hitch_more::Role::Render);
     crate::framewarp::on_frame_posted(token);
     hold::frame_posted(token);
+    start::frame_posted(token);
     if token != 0 {
         crate::frame::REPEATED.fetch_add(1, Relaxed);
     }
@@ -1059,6 +1073,7 @@ pub fn frame_posted(token: u64) {
 pub(crate) fn submit_begin() {
     crate::framewarp::on_submit_begin();
     hold::submit_begin();
+    start::submit_begin();
     apply_mode();
     submitting().begin_submission();
 }
@@ -1652,6 +1667,7 @@ pub(crate) fn line() {
         feed::line(slept, sleeps);
     }
     hold::line();
+    start::line();
     if !submitting().active {
         return;
     }
@@ -2266,7 +2282,7 @@ fn cpu_pause_held(wanted: u8, interval_us: u32) -> bool {
         || interval_us != 0
         || !sleep_enabled()
         || crate::slfg::live()
-        || (!rest::resting() && (crate::dlssfg::asked_count() != 0 || crate::dlssfg::generated_each() != 0))
+        || (!rest::resting() && !start::driver_rests() && (crate::dlssfg::asked_count() != 0 || crate::dlssfg::generated_each() != 0))
 }
 
 fn paused_sleep_mode() -> SleepMode {
@@ -2505,7 +2521,7 @@ fn sync_cpu_pause(api: &Api) -> SyncOutcome {
         wanted,
         interval_us,
         held,
-        feed::enabled() || rest::resting(),
+        feed::enabled() || rest::resting() || start::driver_rests(),
         min_queue_enabled(),
         crate::host::now_us(),
         |mode| {

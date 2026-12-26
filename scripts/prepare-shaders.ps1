@@ -91,6 +91,7 @@ if ($checks -and (Get-Command Read-VictorySettingsMap -ErrorAction SilentlyConti
     if ($rawMap) { foreach ($k in $rawMap.Keys) { $settingsMap[[string]$k] = [string]$rawMap[$k] } }
 }
 
+if ($checks) { Set-FoundGameDir (Resolve-Path -LiteralPath $GameDir).ProviderPath }
 $effectiveCacheNamed = if ($CacheDir) { $CacheDir } elseif ($checks -and (Get-Command Get-NamedLine -ErrorAction SilentlyContinue)) { Get-NamedLine 'CACHE_DIR' $settingsMap } else { '' }
 $resolvedCacheDir = if ($checks -and (Get-Command Get-CacheDir -ErrorAction SilentlyContinue)) {
     Get-CacheDir $effectiveCacheNamed $repo $settingsMap

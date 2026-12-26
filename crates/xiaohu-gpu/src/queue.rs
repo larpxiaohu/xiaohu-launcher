@@ -1718,6 +1718,8 @@ extern "system" fn present<const MODS: bool>(
     }
     // Minimized for a while, the next frame waits.
     crate::minimised::presented();
+    // So it does on a loading screen.
+    crate::loading_rest::presented();
     // The profiler's frame: from present to present.
     xiaohu_tracy::frame_mark();
     S_OK

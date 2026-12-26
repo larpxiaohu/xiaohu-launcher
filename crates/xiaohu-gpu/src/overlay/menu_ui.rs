@@ -77,6 +77,15 @@ pub enum RowControl {
         /// from the value in effect in this run (e.g. `"(restart to apply)"`).
         pending_tag: Option<String>,
     },
+    /// A bar to drag along, its number beside it. Places on the bar are in
+    /// 65,535ths of it from the left.
+    Slider {
+        value: String,
+        live: bool,
+        amber_dot: bool,
+        at: u16,
+        marks: Vec<u16>,
+    },
     /// Wide amber-framed action button (`Enter Opens`, `Enter Applies`, `Press Again`, etc.).
     Action {
         badge: String,
@@ -176,6 +185,75 @@ const ROW_CARD_X1: f32 = 1092.0;
 const CTRL_X1: f32 = 1086.0;
 const SCROLL_X0: f32 = 1110.0;
 const SCROLL_W: f32 = 3.5;
+
+// The bar of a slider, between the two chevrons of its box.
+const SLIDER_X0: f32 = CTRL_X0_FULL + 28.0;
+const SLIDER_X1: f32 = CTRL_X1 - 28.0;
+
+/// What a press of the mouse on a slider's box met.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SliderHit {
+    /// The chevron at the left (`false`) or the right end.
+    Step { right: bool },
+    /// The bar, at this part of it.
+    Bar(f32),
+}
+
+/// The part of a slider's bar at `x` of the panel; under 0 and over 1 beside it.
+pub fn slider_part(x: f32) -> f32 {
+    (x - SLIDER_X0) / (SLIDER_X1 - SLIDER_X0)
+}
+
+/// The slider of `view` under the point `[x, y]` of the panel: which of
+/// [`MenuView::rows`] it is, and what of it.
+pub fn slider_hit(view: &MenuView, [x, y]: [f32; 2]) -> Option<(usize, SliderHit)> {
+    // The knob at an end of the bar reaches past it by its radius.
+    const PAST: f32 = 8.0;
+    if !(CTRL_X0_FULL..=CTRL_X1).contains(&x) {
+        return None;
+    }
+    let slot = row_bands(view).position(|(y0, h)| (y0..y0 + h).contains(&y))?;
+    let MenuRow::Item { control: RowControl::Slider { .. }, .. } = view.rows.get(slot)? else {
+        return None;
+    };
+    let hit = if x < SLIDER_X0 - PAST {
+        SliderHit::Step { right: false }
+    } else if x > SLIDER_X1 + PAST {
+        SliderHit::Step { right: true }
+    } else {
+        SliderHit::Bar(slider_part(x))
+    };
+    Some((slot, hit))
+}
+
+/// The point of the panel at `[x, y]`, where the picture of the menu lies at
+/// `[left, top, width, height]`, all as parts of one area.
+pub(super) fn panel_point([left, top, width, height]: [f32; 4], [x, y]: [f32; 2]) -> [f32; 2] {
+    [
+        (x - left) / width.max(f32::EPSILON) * TOTAL_W - HALO_PAD,
+        (y - top) / height.max(f32::EPSILON) * TOTAL_H - HALO_PAD,
+    ]
+}
+
+/// The bottom of the status strip: on pages with tabs above it, and without.
+fn status_bottom(view: &MenuView) -> f32 {
+    if view.page_tabs.is_empty() { SUBBAR_Y1_NO_TABS } else { STATUS_Y1_WITH_TABS }
+}
+
+/// The upper edge and the height of each row of the list that has room.
+fn row_bands(view: &MenuView) -> impl Iterator<Item = (f32, f32)> {
+    let (section_h, item_h) = if view.page_tabs.is_empty() { (28.0f32, 30.8f32) } else { (26.5f32, 29.5f32) };
+    let mut y = status_bottom(view) + 5.0;
+    view.rows.iter().map_while(move |row| {
+        let h = match row {
+            MenuRow::Section { .. } => section_h,
+            MenuRow::Item { .. } => item_h,
+        };
+        let at = y;
+        y += h;
+        (y <= BODY_Y1 - 2.0).then_some((at, h))
+    })
+}
 
 /// Computes the native raster scale factor for a target back buffer `(width, height)`.
 pub(super) fn menu_scale(back_w: u32, back_h: u32) -> f32 {
@@ -347,11 +425,8 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
     }
 
     // 4. Status Strip (`y = 98..124` below tab bar, or `y = 54..92` on sub-screens).
-    let (status_y0, status_y1) = if has_page_tabs {
-        (TABBAR_Y1, STATUS_Y1_WITH_TABS)
-    } else {
-        (HEADER_H, SUBBAR_Y1_NO_TABS)
-    };
+    let status_y0 = if has_page_tabs { TABBAR_Y1 } else { HEADER_H };
+    let status_y1 = status_bottom(view);
     let sub_cy = py((status_y0 + status_y1) * 0.5);
     let sub_font = fpx(if has_page_tabs { 11.5 } else { 12.0 });
     let mut sx = px(16.0).round() as i32;
@@ -543,25 +618,12 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
     }
 
     // 6. Settings List (`y = status_y1 + 4 .. BODY_Y1 - 4`).
-    let (section_h, item_h) = if has_page_tabs {
-        (26.5f32, 29.5f32)
-    } else {
-        (28.0f32, 30.8f32)
-    };
     let sec_font = fpx(12.2);
     let label_font = fpx(14.2);
     let val_font = fpx(13.5);
     let live_font = fpx(11.6);
 
-    let mut ry = status_y1 + 5.0;
-    for (idx, row) in view.rows.iter().enumerate() {
-        let rh = match row {
-            MenuRow::Section { .. } => section_h,
-            MenuRow::Item { .. } => item_h,
-        };
-        if ry + rh > BODY_Y1 - 2.0 {
-            break;
-        }
+    for (idx, (row, (ry, rh))) in view.rows.iter().zip(row_bands(view)).enumerate() {
         let rcy = py(ry + rh * 0.5);
 
         match row {
@@ -630,7 +692,15 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                     [222, 229, 240]
                 };
                 let label_x = px(row_label_x).round() as i32;
-                let label_max_x = px(ctrl_x0 - 14.0).round() as i32;
+                // A slider's number stands left of its box, at the end of the label's room.
+                let label_end = match control {
+                    RowControl::Slider { value, live, amber_dot, .. } => {
+                        let right = px(ctrl_x0 - 12.0);
+                        draw_slider_value(&mut c, value, *live, *amber_dot, *selected, right, rcy, s, traditional_cjk)
+                    }
+                    _ => px(ctrl_x0),
+                };
+                let label_max_x = (label_end - sc(14.0)).round() as i32;
                 if *restart_only {
                     let (star_w, _) = font::measure_proportional(" *", label_font, Weight::Bold, 0, traditional_cjk);
                     let text_max = (label_max_x - star_w as i32).max(label_x + 8);
@@ -866,6 +936,22 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                             c.fill_circle(tx as f32 + sc(9.0), rcy, sc(2.6), [236, 176, 56, 240]);
                         }
                     }
+                    RowControl::Slider { at, marks, .. } => {
+                        c.round_rect(
+                            cx0,
+                            pill_y0,
+                            cx1,
+                            pill_y1,
+                            sc(4.5),
+                            if *selected { [17, 21, 31, 220] } else { [14, 18, 28, 218] },
+                            sc(if *selected { 1.1 } else { 1.0 }).max(1.0),
+                            if *selected { [230, 176, 62, 248] } else { [44, 52, 72, 220] },
+                        );
+                        let chevron = if *selected { [238, 186, 68, 255] } else { [120, 100, 62, 220] };
+                        draw_chevron_left(&mut c, cx0 + sc(12.0), rcy, sc(4.2), s, chevron);
+                        draw_chevron_right(&mut c, cx1 - sc(12.0), rcy, sc(4.2), s, chevron);
+                        draw_slider_bar(&mut c, px(SLIDER_X0), px(SLIDER_X1), rcy, s, *at, marks, *selected);
+                    }
                     RowControl::Action { badge, confirming } => {
                         let fill = if *confirming {
                             [96, 58, 14, 228]
@@ -915,7 +1001,6 @@ pub(super) fn raster_menu_at_scale(view: &MenuView, s: f32) -> Picture {
                 }
             }
         }
-        ry += rh;
     }
 
     // 7. Vertical Scrollbar on right edge of settings pane.
@@ -1409,6 +1494,59 @@ fn draw_menu_shell(c: &mut Canvas<'_>, x0: f32, y0: f32, x1: f32, y1: f32, r: f3
             }
         }
     }
+}
+
+/// The number of a slider, set against `right`; where it begins.
+#[allow(clippy::too_many_arguments)]
+fn draw_slider_value(
+    c: &mut Canvas<'_>,
+    value: &str,
+    live: bool,
+    amber_dot: bool,
+    selected: bool,
+    mut right: f32,
+    cy: f32,
+    s: f32,
+    traditional_cjk: bool,
+) -> f32 {
+    if live {
+        let font_px = (11.6 * s).round().max(8.0) as u32;
+        let (w, _) = font::measure_proportional("(Live)", font_px, Weight::Regular, 0, traditional_cjk);
+        right -= w as f32;
+        let x = right.round() as i32;
+        draw_text_centered_y(c, x, cy, "(Live)", font_px, Weight::Regular, 0, traditional_cjk, [56, 216, 134], None);
+        right -= 7.0 * s;
+    } else if amber_dot {
+        c.fill_circle(right - 4.0 * s, cy, 2.6 * s, [236, 176, 56, 255]);
+        right -= 12.0 * s;
+    }
+    let (weight, colour) =
+        if selected { (Weight::SemiBold, [248, 206, 92]) } else { (Weight::Regular, [222, 228, 238]) };
+    let font_px = (13.5 * s).round().max(8.0) as u32;
+    let (w, _) = font::measure_proportional(value, font_px, weight, 0, traditional_cjk);
+    let x = right - w as f32;
+    draw_text_centered_y(c, x.round() as i32, cy, value, font_px, weight, 0, traditional_cjk, colour, None);
+    x
+}
+
+/// The bar of a slider from `x0` to `x1`: filled up to the knob, a tick at each mark.
+#[allow(clippy::too_many_arguments)]
+fn draw_slider_bar(c: &mut Canvas<'_>, x0: f32, x1: f32, cy: f32, s: f32, at: u16, marks: &[u16], selected: bool) {
+    let x_of = |at: u16| x0 + (x1 - x0) * f32::from(at) / f32::from(u16::MAX);
+    let half = 2.0 * s;
+    let knob = x_of(at);
+    c.round_rect(x0, cy - half, x1, cy + half, half, [46, 54, 74, 245], 0.0, [0; 4]);
+    let fill = if selected { [242, 188, 66, 255] } else { [176, 136, 58, 240] };
+    c.round_rect(x0, cy - half, knob.max(x0 + 2.0 * half), cy + half, half, fill, 0.0, [0; 4]);
+    for &mark in marks {
+        let x = x_of(mark);
+        let w = (0.7 * s).max(0.5);
+        c.round_rect(x - w, cy - 5.5 * s, x + w, cy + 5.5 * s, 0.0, [150, 162, 188, 210], 0.0, [0; 4]);
+    }
+    let (edge, face) =
+        if selected { ([92, 64, 18, 255], [255, 226, 142, 255]) } else { ([40, 48, 66, 255], [206, 214, 230, 255]) };
+    c.fill_circle(knob, cy, 7.0 * s, edge);
+    c.fill_circle(knob, cy, 5.4 * s, face);
 }
 
 /// Glowing emerald (ON) or recessed slate (OFF) toggle switch tuned to match the mockup.
@@ -3507,5 +3645,105 @@ mod tests {
                 assert!(font::run_is_kept(text, px, weight, extra, trad));
             }
         }
+    }
+
+    fn view_with_sliders(page_tabs: Vec<PageTab>) -> MenuView {
+        let slider = |value: &str, at: u16, selected| MenuRow::Item {
+            icon: MenuIcon::Gauge,
+            label: "Frame-Rate Cap".to_owned(),
+            restart_only: false,
+            selected,
+            control: RowControl::Slider {
+                value: value.to_owned(),
+                live: true,
+                amber_dot: false,
+                at,
+                marks: vec![3277, 11_700, 28_500],
+            },
+        };
+        MenuView {
+            brand: "XIAOHU".to_owned(),
+            title: "SETTINGS".to_owned(),
+            close_keys: "F1".to_owned(),
+            close_label: "CLOSE".to_owned(),
+            page_badge: None,
+            playtime: None,
+            page_tabs,
+            prev_page_hint: None,
+            next_page_hint: None,
+            next_page_alt_hint: None,
+            current_index: 1,
+            total_items: 3,
+            tabs: Vec::new(),
+            rows: vec![
+                MenuRow::Section { icon: MenuIcon::Gauge, title: "FRAME GEN".to_owned() },
+                slider("60 (120 shown with 2x)", 0, true),
+                MenuRow::Item {
+                    icon: MenuIcon::Close,
+                    label: "Close".to_owned(),
+                    restart_only: false,
+                    selected: false,
+                    control: RowControl::Action { badge: "Enter".to_owned(), confirming: false },
+                },
+                slider("Unlimited", u16::MAX, false),
+            ],
+            scroll_top: 0,
+            visible_rows: 19,
+            total_rows: 4,
+            info_text: String::new(),
+            info_amber: false,
+            footer_move: ("UP/DOWN".to_owned(), "MOVE".to_owned()),
+            footer_change: ("L/R".to_owned(), "CHANGE".to_owned()),
+            footer_page: None,
+            footer_restart: None,
+            footer_apply: ("Enter".to_owned(), String::new(), "APPLY".to_owned()),
+            footer_close: ("F1".to_owned(), "CLOSE".to_owned()),
+            restart_legend: None,
+        }
+    }
+
+    #[test]
+    fn the_mouse_meets_a_slider_where_it_is_drawn() {
+        let tab = PageTab { icon: MenuIcon::Monitor, label: "Xiaohu".to_owned(), active: true };
+        for tabs in [Vec::new(), vec![tab]] {
+            let view = view_with_sliders(tabs);
+            let bands: Vec<(f32, f32)> = row_bands(&view).collect();
+            assert_eq!(bands.len(), 4);
+            let middle = |slot: usize| bands[slot].0 + bands[slot].1 * 0.5;
+            let half = (SLIDER_X0 + SLIDER_X1) * 0.5;
+            assert_eq!(slider_hit(&view, [half, middle(1)]), Some((1, SliderHit::Bar(0.5))));
+            assert_eq!(slider_hit(&view, [half, middle(3)]), Some((3, SliderHit::Bar(0.5))));
+            let left = SliderHit::Step { right: false };
+            assert_eq!(slider_hit(&view, [CTRL_X0_FULL + 12.0, middle(1)]), Some((1, left)));
+            let right = SliderHit::Step { right: true };
+            assert_eq!(slider_hit(&view, [CTRL_X1 - 12.0, middle(3)]), Some((3, right)));
+            // No slider there: another row's control, a label, below the list.
+            assert_eq!(slider_hit(&view, [half, middle(2)]), None);
+            assert_eq!(slider_hit(&view, [CTRL_X0_FULL - 40.0, middle(1)]), None);
+            assert_eq!(slider_hit(&view, [half, BODY_Y1]), None);
+
+            // The knob of the first slider is drawn at the left end of the bar, that of the
+            // second at the right end: the picture has it where the mouse meets that part.
+            let (w, _, rgba) = render_menu_rgba(&view, 1920, 1080);
+            let light = |x: f32, y: f32| {
+                let at = (((y + HALO_PAD) as usize) * w as usize + (x + HALO_PAD) as usize) * 4;
+                u32::from(rgba[at]) + u32::from(rgba[at + 1]) + u32::from(rgba[at + 2])
+            };
+            assert!(light(SLIDER_X0, middle(1)) > 480, "knob at the left end");
+            assert!(light(SLIDER_X1, middle(1)) < 300, "none at the right one");
+            assert!(light(SLIDER_X1, middle(3)) > 480, "knob at the right end");
+        }
+        assert_eq!((slider_part(SLIDER_X0), slider_part(SLIDER_X1)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn a_point_of_the_window_is_found_on_the_panel() {
+        // The menu in the middle of a picture twice its size.
+        let menu = [0.25, 0.25, 0.5, 0.5];
+        let near = |[a, b]: [f32; 2], [c, d]: [f32; 2]| (a - c).abs() < 0.01 && (b - d).abs() < 0.01;
+        assert!(near(panel_point(menu, [0.5, 0.5]), [PANEL_W * 0.5, PANEL_H * 0.5]));
+        assert!(near(panel_point(menu, [0.25, 0.25]), [-HALO_PAD, -HALO_PAD]));
+        assert!(panel_point(menu, [0.1, 0.5])[0] < -HALO_PAD);
+        assert!(panel_point([0.0; 4], [0.5, 0.5])[0].is_finite());
     }
 }

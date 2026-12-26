@@ -75,6 +75,14 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** Your game folder is missing **`data\ttdb\graphics\ttdb_graphics.ttpf`** (exact size **`34,411,776` bytes**). Certain repacks/downloads only have `ttdb_peds.ttpf`, `ttdb_props.ttpf`, and `textures_loose.ttpf` inside `data\ttdb\` with no `graphics\` subfolder. When the game looks up a graphics texture database key while entering the world, it hits this exact breakpoint.
 - **Fix:** Check `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf`. Restore/recheck that file from a complete game package, and verify `game_dir.txt` points to the complete game directory.
 
+### `+0x3e425da` — Crashes After a Long Session or as a Mission Changes the Area
+- **Exact Cause:** The title keeps what its streaming knows of each texture in a pool of 40,000 records and stops itself when the pool is empty. xiaohu has it made for 60,000 (`XIAOHU_TEXTURE_ROOM`, on by default; `play.log`: `texture records: the title's pool holds 60000 instead of 40000`).
+- **Fix:** Start again from the last save. If the line above is missing from `play.log`, remove `XIAOHU_TEXTURE_ROOM=0` from your settings; if it is there and the crash came all the same, add your zip-logs to a report.
+
+### `+0xfa05d` / `+0xf9f58` — Crashes After a Very Long Session
+- **Exact Cause:** The title keeps the constants and texture tables of all materials in one pool of 18 MiB, and its allocator does not check that it found room. With none left it writes or reads far outside its own list.
+- **Fix:** Start again from the last save. If it comes again, set `XIAOHU_MATERIAL_POOL_MIB=64` (46 MB more of memory and of card memory) and add your zip-logs to a report: `play.log` has lines `material pool: ... in use, the most so far`.
+
 ### `+0x247af2d` — Crashes Immediately at Startup (`System Init, Frame 0`) After Changing Resolution
 - **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` in Series X, `1920x1080` in Series S) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`) and for `3840x2160` when it is chosen on Series X, so this error now only triggers on older versions or unsupported custom dimensions.
 - **Fix:**
@@ -113,15 +121,24 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** A worker of the title came to a job whose object was destroyed while the job was queued, and called a method through memory that was used for something else by then. xiaohu leaves such jobs out (`XIAOHU_STALE_JOB_GUARD`, on by default; `play.log`: `stale jobs: 1 so far left out`); one whose object goes in the last moment can still end the run.
 - **Fix:** Start again from the last save. If `XIAOHU_STALE_JOB_GUARD=0` is in your settings, remove it; if it is not, report the crash with `xiaohu zip-logs`.
 
-### `+0x4aad563` — A Vehicle Without Seats
-- **Registers:** `rax = r14 = 0`, `rbx = rbp = 0`, `r15 = 0x40`
-- **Exact Cause:** A script of the game looked for a vehicle near a place, and one of the vehicles there had no seats (a part of its own, which is not there at every moment). The game's test of the vehicle reads through the missing part. Seen twice, both times in our own test scenes, seconds after the world appeared; the game's scripts use the same test. xiaohu passes such a vehicle over (`XIAOHU_BARE_VEHICLE_GUARD`, on by default; `play.log`: `bare vehicle: a script asked for a vehicle`).
+### `+0x4aad563` or `+0x4bebb60` — A Vehicle That Is Not Finished
+- **Registers:** at `+0x4aad563` `rax = r14 = 0`, `r15 = 0x40` (read of `0x8`); at `+0x4bebb60` `rax = 0` (read of `0x650`)
+- **Exact Cause:** A script of the game looked for a vehicle near a place. The game gives its vehicles and people their parts by need, while they already stand there, and its test of a vehicle reads through some of these parts without a look whether they are there: the vehicle's seats (the first address), and what steers a person who sits in it (the second). Seen in our own test scenes only, seconds after the world appeared; the game's scripts use the same test. xiaohu passes such a vehicle over (`XIAOHU_BARE_VEHICLE_GUARD`, on by default; `play.log`: `bare vehicle: a script asked for a vehicle`).
 - **Fix:** Start again from the last save. If `XIAOHU_BARE_VEHICLE_GUARD=0` is in your settings, remove it; if it is not, report the crash with `xiaohu zip-logs`.
+
+### `xiaohu-image-....dll+0x3de....` — Script Read of an Address Below `0x10000`
+- **What it looks like:** `crashes.log` has an unhandled exception `0xc0000005` at `xiaohu-image-b99f876b74d4a77f.dll+0x3de....` with `read 0x2c`, `read 0x8` or another small number, and `+0x3de2054` as the next frame. It comes while a save, a mission or a chapter loads, or shortly after.
+- **Exact Cause:** A script of the game reads through the address of something that is not there yet, or no longer: a character, a vehicle, an entry of a list.
+- **Fix:** With `XIAOHU_EMPTY_READS=1` (off by default: a mission could then stay stuck, so save in another slot) the script gets a 0 for it, as if that memory were empty, and the game goes on (`play.log` logs `empty reads:`). If a mission step does not advance after that line, load the last save. If it still crashes there, `XIAOHU_EMPTY_READS=0` is set, or the script wrote, copied a block, or called through the null address (left alone to avoid corrupting state); attach `xiaohu zip-logs` to a report.
 
 ### `+0x8f67e7` — Crashes After Minutes of Play (Frame Batch Pool Empty)
 - **Registers:** `eax = 0x1fffe` (the low half of `rax`), `rsi = 0xffffffff00000000`, the batch's kind in `r8`
 - **Exact Cause:** Each parallel batch of the game's job system takes one of a small fixed pool of contexts (three on the Series S profile) and gives it back when its jobs are done. A batch that finds none free breaks the game at once instead of waiting. On the console that never happens; during a hitch the pool can be briefly empty even though a context comes back a few milliseconds later. Not a memory or VRAM problem.
 - **Fix:** Fixed in xiaohu: the game's breakpoint is caught, the batch waits for a context to come back (up to 5 seconds) and then takes it. It is installed wherever the title's code matches the table byte for byte: the handler acts on that one breakpoint with the pool reading empty, and every other exception goes on to the search untouched, so a debugger's own breakpoint elsewhere still reaches it. A background thread summarizes the catches in the runtime log: `frame batch pool: N empty takes recovered since the last report, longest recovered wait observed since start M ms` (the count is per report, the longest wait is the largest since the game started). If it still crashes here, either no context came back within 5 seconds, or the break came by another path to the same `int3` (another register pattern, for example `rsi` zero), which xiaohu leaves alone. A timeout is summarized as `frame batch pool: N empty takes timed out after 5000 ms`, but the game can end before the reporter writes that line, so its absence does not tell the two cases apart. If the reporter could not start, the log says `reporting thread not started`.
+
+### `+0xc32642` — No Room for One More Thing of the World
+- **Exact Cause:** The game makes copies of things of the world in a pool with a fixed number of slots, and stops itself when none is free.
+- **Fix:** Handled automatically: the copy is left out and the game goes on (`full pool: no room for a copy ...` in the log). If `XIAOHU_FULL_POOL_GUARD=0` is in your settings, remove it.
 
 ### `+0x2279daa` — Crashes Shortly After the World Appears or at a Scripted Streaming Wait (6–8 GB GPUs)
 - **Seen on:** 6 GB and 8 GB cards (e.g. RTX 3050 6 GB Laptop), or with the streaming budget lowered well below the title's (one report also used Series X on an 8 GB card).

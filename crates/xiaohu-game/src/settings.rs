@@ -83,6 +83,10 @@ pub enum Target {
     /// The title's first-person view (`xiaohu_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// First person in the title's own camera controls
+    /// (`xiaohu_hle::firstperson`): 0 as the title has it, 1 its entry
+    /// offered, 2 also a step of the distance control.
+    ViewMenu,
     /// Weather cycle mode (`xiaohu_game::weather`, `xiaohu_hle::weather`, `XIAOHU_WEATHER`):
     /// 0 game (unchanged), 1 story (follow story chapters & clear stuck holds/locks,
     /// mission weather untouched), 2 varied (walk every weather type on the game clock).
@@ -135,7 +139,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Vsync => Some("off"),
             Target::Language => Some("auto"),
-            Target::FirstPerson => Some("off"),
+            Target::FirstPerson | Target::ViewMenu => Some("off"),
             Target::Weather => Some("game"),
             Target::Vignette | Target::ScreenGradient | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
@@ -167,6 +171,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::Vsync
             | Target::FirstPerson
+            | Target::ViewMenu
             | Target::Weather
             | Target::Vignette
             | Target::ScreenGradient
@@ -285,7 +290,79 @@ const DRAW_SCALE: &[Choice] = &[
     c("140%", 1.40), c("150%", 1.50),
 ];
 
+/// A row whose choices are whole numbers side by side, shown as a bar to drag
+/// along ([`Setting::slider`]). Its choices are every number that can be asked
+/// for, in rising order, and last the one that stands for no number at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slider {
+    /// The number at the left end of the bar. Smaller ones that are choices can
+    /// stand in a file and are kept.
+    pub least: u32,
+    /// The number at the right end, before the last choice.
+    pub most: u32,
+    /// Whether a screen with a faster rate moves [`Self::most`] up to it, and the
+    /// screen's rate and half of it are stops.
+    pub by_screen: bool,
+    /// Numbers a drag catches on and a held key pauses at.
+    pub stops: &'static [u32],
+    /// The step of a key pressed with Shift.
+    pub big_step: u32,
+    /// The numbers named one by one for a launcher that knows no bar.
+    pub listed: &'static [u32],
+}
+
+/// The bar of the frame-rate cap.
+const FRAME_RATE_BAR: Slider = Slider {
+    least: 30,
+    most: 240,
+    by_screen: true,
+    stops: &[30, 60, 120],
+    big_step: 10,
+    listed: &[15, 20, 25, 30, 40, 60, 90, 120],
+};
+
+/// The least and the most frames a second that are a cap: under 10 a slip of the
+/// hand would lock the game, and 1000 stands for none.
+pub const FRAME_RATES: std::ops::RangeInclusive<u32> = LEAST_RATE..=MOST_RATE;
+const LEAST_RATE: u32 = 10;
+const MOST_RATE: u32 = 999;
+const RATES: usize = (MOST_RATE - LEAST_RATE + 1) as usize;
+
+/// The digits of each rate, from the left; one of two digits ends in a zero byte.
+const RATE_DIGITS: &[[u8; 3]; RATES] = &{
+    let mut all = [[0u8; 3]; RATES];
+    let mut i = 0;
+    while i < RATES {
+        let n = LEAST_RATE + i as u32;
+        let (tens, ones) = (b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8);
+        all[i] = if n < 100 { [tens, ones, 0] } else { [b'0' + (n / 100) as u8, tens, ones] };
+        i += 1;
+    }
+    all
+};
+
+/// Every whole frame rate of [`FRAME_RATES`], and no cap.
+const FRAME_RATE_CHOICES: &[Choice] = &{
+    let mut all = [c("uncapped", 1000.0); RATES + 1];
+    let mut i = 0;
+    while i < RATES {
+        let n = LEAST_RATE + i as u32;
+        let (digits, _) = RATE_DIGITS[i].split_at(if n < 100 { 2 } else { 3 });
+        all[i] = match std::str::from_utf8(digits) {
+            Ok(text) => c(text, n as f64),
+            Err(_) => panic!("digits are text"),
+        };
+        i += 1;
+    }
+    all
+};
+
 impl Setting {
+    /// How the row is shown as a bar, if it is one.
+    pub fn slider(&self) -> Option<&'static Slider> {
+        (self.key == "frame_rate").then_some(&FRAME_RATE_BAR)
+    }
+
     /// Text of a value this setting's field can carry in the title's own
     /// settings block even though it is not offered in [`Self::choices`].
     pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
@@ -535,23 +612,13 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_rate",
         page: Page::Picture,
         label: "Frame-rate cap",
-        about: "Frames a second the title aims for (15 to 120), or uncapped to remove the frame-rate cap.",
+        about: "The most frames a second the game itself draws, any whole number, or uncapped for none. Frame generation comes on top: 60 with 2x shows 120.",
         // video.frameRateLimit: frame_settings_apply_display_q makes the
         // target interval and the game timer's least step from it at
         // every apply. "uncapped" (1000.0) writes 59 to the title so its
         // simulation steps cleanly while removing the host frame wait.
         target: field(0x660, Kind::U32),
-        choices: &[
-            c("15", 15.0),
-            c("20", 20.0),
-            c("25", 25.0),
-            c("30", 30.0),
-            c("40", 40.0),
-            c("60", 60.0),
-            c("90", 90.0),
-            c("120", 120.0),
-            c("uncapped", 1000.0),
-        ],
+        choices: FRAME_RATE_CHOICES,
         when: When::Now,
         env: Some("XIAOHU_FRAME_RATE"),
     },
@@ -799,6 +866,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("XIAOHU_FIRST_PERSON"),
+    },
+    Setting {
+        key: "view_menu",
+        page: Page::Picture,
+        label: "First person in the camera menu",
+        about: "First person in the game's own camera controls (D-pad down), wherever the game itself allows that view; cutscenes stay as they are. The game has the entry but never offers it. Distance step: first person also comes after the last camera distance, and the next press goes back. F7 works beside it. Save files stay as without it. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::ViewMenu,
+        choices: &[c("off", 0.0), c("on", 1.0), c("order", 2.0)],
+        when: When::Start("the title's camera controls are changed before it runs"),
+        env: Some("XIAOHU_VIEW_MENU"),
     },
     fov("fov_third_on_foot", "FOV: third person, on foot", "Width of the view behind the character on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdOnFoot),
     fov("fov_third_vehicle", "FOV: third person, vehicle", "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdVehicle),
@@ -1063,27 +1140,22 @@ mod renamed_tests {
     use super::{RENAMED_KEYS, SETTINGS, renamed_key};
 
     #[test]
-    fn frame_rate_offers_low_power_and_high_refresh_caps() {
+    fn frame_rate_takes_every_whole_number_a_cap_can_be() {
         let setting = SETTINGS.iter().find(|setting| setting.key == "frame_rate").unwrap();
         assert_eq!(setting.env, Some("XIAOHU_FRAME_RATE"));
-        assert_eq!(
-            setting
-                .choices
-                .iter()
-                .map(|choice| (choice.text, choice.value))
-                .collect::<Vec<_>>(),
-            [
-                ("15", 15.0),
-                ("20", 20.0),
-                ("25", 25.0),
-                ("30", 30.0),
-                ("40", 40.0),
-                ("60", 60.0),
-                ("90", 90.0),
-                ("120", 120.0),
-                ("uncapped", 1000.0),
-            ]
-        );
+        let (last, numbers) = setting.choices.split_last().unwrap();
+        assert_eq!((last.text, last.value), ("uncapped", 1000.0));
+        assert_eq!(numbers.len(), 990);
+        for (choice, n) in numbers.iter().zip(super::FRAME_RATES) {
+            assert_eq!((choice.text, choice.value), (n.to_string().as_str(), f64::from(n)));
+        }
+        // The numbers of the bar are choices, and so are those of the older versions.
+        let bar = setting.slider().unwrap();
+        for n in bar.stops.iter().chain(bar.listed).chain([&bar.least, &bar.most]) {
+            assert!(super::FRAME_RATES.contains(n), "{n}");
+        }
+        assert_eq!(bar.listed, [15, 20, 25, 30, 40, 60, 90, 120]);
+        assert_eq!(SETTINGS.iter().filter(|s| s.slider().is_some()).count(), 1);
     }
 
     #[test]

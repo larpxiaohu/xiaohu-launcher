@@ -91,7 +91,8 @@ extern "system" fn searched(renderer: usize, all: u8) {
     }
     count.store(after + 1, Ordering::Release);
     let added = ADDED.fetch_add(1, Ordering::Relaxed) + 1;
-    if added == 1 || added.is_multiple_of(3_000) {
+    // The first, the ramp behind it (about 3 and 7 s at 45 frames a second), then now and then.
+    if matches!(added, 1 | 120 | 300) || added.is_multiple_of(3_000) {
         let way = (sphere.middle[0] - place[0]).hypot(sphere.middle[1] - place[1]);
         tracing::info!(added, metres = way, radius = sphere.radius, "road ahead: models asked for where the player will be (XIAOHU_ROAD_AHEAD)");
     }

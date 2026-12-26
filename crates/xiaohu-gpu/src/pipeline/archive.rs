@@ -68,6 +68,11 @@ pub fn set_game_dir(dir: PathBuf) {
     }
 }
 
+/// The directory given to [`set_game_dir`].
+pub(super) fn given_game_dir() -> Option<&'static PathBuf> {
+    GAME_DIR.get()
+}
+
 /// Resolves the title directory containing `shaders.rpf`.
 pub(super) fn resolve_game_dir() -> Option<PathBuf> {
     if let Some(dir) = GAME_DIR.get()
@@ -363,7 +368,11 @@ fn find_external_recipes_file() -> Option<PathBuf> {
 /// decompression, zero allocations).
 pub(super) fn load_recipes() -> Option<ArchiveRecipes> {
     match crate::perf_flags::archive_precompile_mode() {
-        ArchivePrecompileMode::Off if !crate::perf_flags::first_start() => None,
+        ArchivePrecompileMode::Off
+            if !crate::perf_flags::first_start() || crate::perf_flags::archive_precompile_ruled_out() =>
+        {
+            None
+        }
         ArchivePrecompileMode::File(path) => match std::fs::read(path) {
             Ok(bytes) => match decode_recipes(&bytes, "file") {
                 Ok(table) => Some(table),

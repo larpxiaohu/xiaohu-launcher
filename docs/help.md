@@ -38,6 +38,15 @@ Opens the launcher with switches for faster and more even frames with frame gene
 - **It saves nothing.** What you have set yourself stays, also a frame generator you chose by name: the gain was measured with **MVFG**. To go back, start `Xiaohu-Launcher.cmd`.
 - **AMD and Intel cards:** it sets only four small switches there, which keep the picture and the order of the card's work. We have not measured them on such cards.
 
+### Fresh autosave before missions (experimental)
+
+In **F1** (under **FRAME GEN / PERFORMANCE**) or `Xiaohu-Launcher.cmd` -> **Settings**, **Fresh autosave before missions (experimental)** (`XIAOHU_FRESH_AUTOSAVE=1`, off by default) has the game make its own autosave now and then while you play freely, so that one from shortly before is there when a mission or an encounter begins. **F3** asks for one at once.
+
+- **It is the game's save,** in the game's autosave slot. Your own saves are never touched, and the game still refuses in a mission. Loading it puts you where the game always puts you after an autosave.
+- **When:** the last save is 10 minutes old, or 4 minutes as you get out of a vehicle. Not in menus, cutscenes or missions.
+- **There is one autosave slot.** The game uses it for whatever you have loaded, also when that is an older save of yours.
+- **The way back:** before each of these autosaves, the one it replaces is copied to `save-backups` as `before-autosave-...` (the newest 10 stay); `Import Save` in the launcher takes such a folder and leaves your other saves alone.
+
 ### Tune for this PC (experimental)
 
 In **F1** (under **FRAME GEN / PERFORMANCE**) or `Xiaohu-Launcher.cmd` -> **Settings**, **Tune for this PC (experimental)** (`XIAOHU_TUNE=1`, off by default) tests Xiaohu's exact speed switches on your own hardware while you play:

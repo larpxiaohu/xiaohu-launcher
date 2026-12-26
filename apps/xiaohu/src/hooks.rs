@@ -4249,11 +4249,11 @@ mod lod_scale_tests {
 }
 
 /// The title's camera selector as it was, the accessor of the object that
-/// holds the view mode, and the mode's offset in it
+/// holds the view mode, and where things are in it
 /// (`xiaohu_game::hooks::FirstPerson`).
 static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
 static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
-static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON: std::sync::OnceLock<&'static xiaohu_game::hooks::FirstPerson> = std::sync::OnceLock::new();
 
 /// At the entry of the title's camera selector, on its camera thread: the
 /// view mode is held at first person or given back
@@ -4262,9 +4262,9 @@ extern "C" fn first_person_selecting() {
     // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
     // as the title calls it.
     let state = unsafe { std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire)) }();
-    if state != 0 {
+    if let Some(p) = FIRST_PERSON.get().filter(|_| state != 0) {
         // SAFETY: the live object whose view mode the title's own test reads.
-        unsafe { xiaohu_hle::firstperson::selecting((state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32) };
+        unsafe { xiaohu_hle::firstperson::selecting(state as *mut u8, &p.fields) };
     }
 }
 
@@ -4322,16 +4322,154 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         return;
     };
     FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
-    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    let _ = FIRST_PERSON.set(p);
     let f = &p.select;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet; the hook keeps the selector's registers and stack.
     match unsafe {
         xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            view_menu(&p.menu, base);
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
+}
+
+/// The three functions of the title's view controls as they were
+/// (`xiaohu_game::hooks::ViewMenu`), and where the title's image is.
+static VIEW_MENU_CONDITION: AtomicUsize = AtomicUsize::new(0);
+static VIEW_MENU_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static VIEW_MENU_SAVING: AtomicUsize = AtomicUsize::new(0);
+static VIEW_MENU_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the condition of the title's first-person entry.
+extern "C" fn view_menu_condition(control: usize, player: usize) -> u32 {
+    // SAFETY: the title's function as it was, called as the title calls it.
+    let answer = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(usize, usize) -> u32>(VIEW_MENU_CONDITION.load(Ordering::Acquire))
+    }(control, player);
+    xiaohu_hle::firstperson::offered(answer)
+}
+
+/// Offers the player the title's first-person control for this frame, as the
+/// title's update of the view object offers the distance controls.
+///
+/// # Safety
+/// The image is mapped at `base` and its code checked ([`view_menu`]); on the
+/// title's thread that updates the view object; `controls` is what the title's
+/// pointer to its controls holds.
+unsafe fn offer_first_person(m: &xiaohu_game::hooks::ViewMenu, base: usize, controls: usize) {
+    use xiaohu_hle::firstperson::{CONTROL_FIRST_PERSON, CONTROLS_DISTANCE};
+    /// More than the 56 bytes the title fills, aligned as its vector writes need.
+    #[repr(C, align(16))]
+    struct About([u8; 128]);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if controls == 0 {
+        return;
+    }
+    // SAFETY: the title's functions, with the arguments the title's own update gives them.
+    unsafe {
+        let definition = std::mem::transmute::<usize, extern "C" fn(u32) -> usize>(base + m.definition.rva);
+        if definition(CONTROLS_DISTANCE[1]) != 0 {
+            xiaohu_hle::firstperson::distance_leaves();
+        }
+        if definition(CONTROL_FIRST_PERSON) == 0 {
+            // (Before the data is read none of them is there.)
+            if definition(CONTROLS_DISTANCE[0]) != 0 {
+                xiaohu_hle::firstperson::entry_missing();
+            }
+            return;
+        }
+        let player = std::mem::transmute::<usize, extern "C" fn() -> usize>(base + m.player.rva)();
+        if player == 0 {
+            return;
+        }
+        let mut about = About([0; 128]);
+        std::mem::transmute::<usize, extern "C" fn(*mut u8, usize) -> usize>(base + m.about.rva)(
+            about.0.as_mut_ptr(),
+            player,
+        );
+        let offered = std::mem::transmute::<usize, extern "C" fn(usize, u32, *const u8) -> usize>(base + m.offer.rva)(
+            controls,
+            CONTROL_FIRST_PERSON,
+            about.0.as_ptr(),
+        );
+        if offered != 0 && !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!("view menu: the title's first-person control is there for the player");
+        }
+    }
+}
+
+/// In place of the title's update of its view object, which it does once a frame.
+extern "C" fn view_menu_update(view: usize) {
+    // SAFETY: the title's function as it was, called as the title calls it.
+    let original = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(usize)>(VIEW_MENU_UPDATE.load(Ordering::Acquire))
+    };
+    let Some(p) = FIRST_PERSON.get().filter(|_| view != 0) else {
+        return original(view);
+    };
+    let base = VIEW_MENU_BASE.load(Ordering::Acquire);
+    // SAFETY: the live object the title updates here, on its thread; the pointer is a global of
+    // the mapped image, which the update itself reads.
+    unsafe {
+        let controls = (base + p.menu.controls) as *const *const u8;
+        offer_first_person(&p.menu, base, controls.read_unaligned() as usize);
+        let before = xiaohu_hle::firstperson::before_update(view as *mut u8, &p.fields);
+        original(view);
+        xiaohu_hle::firstperson::after_update(view as *mut u8, &p.fields, before, controls.read_unaligned());
+    }
+}
+
+/// In place of the title's function that fills the view's block of a save file.
+extern "C" fn view_menu_saving(block: usize) {
+    // SAFETY: the title's function as it was, called as the title calls it.
+    let original = unsafe {
+        std::mem::transmute::<usize, extern "C" fn(usize)>(VIEW_MENU_SAVING.load(Ordering::Acquire))
+    };
+    original(block);
+    if let Some(p) = FIRST_PERSON.get().filter(|_| block != 0) {
+        // SAFETY: the flag the function just wrote.
+        unsafe { xiaohu_hle::firstperson::saving((block + p.menu.saved_prefers_third) as *mut u8) };
+    }
+}
+
+/// `XIAOHU_VIEW_MENU`: first person in the title's own camera controls. The
+/// condition goes in last: without the two others, which keep it apart from
+/// F7 and out of save files, the entry stays as the title has it.
+fn view_menu(m: &xiaohu_game::hooks::ViewMenu, base: usize) {
+    let asked = xiaohu_hle::firstperson::view_menu();
+    if asked == xiaohu_hle::firstperson::ViewMenu::Off {
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    if unsafe { ((base + m.answer_rva) as *const [u8; 5]).read() } != m.answer {
+        tracing::warn!("hook: XIAOHU_VIEW_MENU left out: the title's code at title+{:#x} is not the one expected", m.answer_rva);
+        return;
+    }
+    for f in [&m.definition, &m.player, &m.about, &m.offer] {
+        // SAFETY: as above.
+        if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+            tracing::warn!("hook: XIAOHU_VIEW_MENU left out: the title's code at title+{:#x} is not the one expected", f.rva);
+            return;
+        }
+    }
+    VIEW_MENU_BASE.store(base, Ordering::Release);
+    let places = [
+        (&m.saving, view_menu_saving as *const () as usize, &VIEW_MENU_SAVING),
+        (&m.update, view_menu_update as *const () as usize, &VIEW_MENU_UPDATE),
+        (&m.condition, view_menu_condition as *const () as usize, &VIEW_MENU_CONDITION),
+    ];
+    for (f, hook, original) in places {
+        // SAFETY: as above; no title code runs yet, and each hook has its function's signature.
+        if let Err(e) = unsafe { xiaohu_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            tracing::warn!("hook: XIAOHU_VIEW_MENU left out: title+{:#x} not placed: {e}", f.rva);
+            return;
+        }
+    }
+    tracing::info!("hook: first person is offered in the title's camera controls (XIAOHU_VIEW_MENU, {asked:?})");
 }
 
 /// Takes out the title's limit on the camera's turn between two frames. It

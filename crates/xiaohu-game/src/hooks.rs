@@ -1274,6 +1274,22 @@ pub struct InstanceList {
     pub batches: usize,
 }
 
+/// The pool of what the title's texture streaming knows of each texture. The
+/// title stops itself when a take finds it empty (`+0x3E425DA`).
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePool {
+    /// Image offsets of the one call that makes it, `maker(pool, count: u32,
+    /// size: u32)`, and of what it calls.
+    pub made: usize,
+    pub maker: usize,
+    /// How many the title makes, and how many it can. Its indices are 16
+    /// bits, 0xFFFE of them marks an empty pool, and the lookup table made
+    /// after it from the same count has `table_more` entries more.
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+}
+
 /// The record pool (R3) as `gpupool_record48_rebuild_q` writes it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordPool {
@@ -1326,6 +1342,28 @@ pub struct Speech {
     pub prepare_with_dsp: Function,
 }
 
+/// The title's pools whose free places are the set bits of a u64: the events
+/// its batches of jobs wait on, and the locks of its shared tables.
+#[derive(Debug, Clone, Copy)]
+pub struct BitPools {
+    pub events: BitPool,
+    pub locks: BitPool,
+}
+
+/// One of them, by offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct BitPool {
+    /// `take() -> address of a place` and `give(address)`, each with its whole
+    /// code: the only two, with what sets the pool up, that touch the word.
+    pub take: (usize, &'static [u8]),
+    pub give: (usize, &'static [u8]),
+    /// The word, the first place, the bytes from one to the next, how many.
+    pub mask: usize,
+    pub first: usize,
+    pub stride: usize,
+    pub count: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1361,6 +1399,8 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    /// Its wait events and table locks (`apps/xiaohu` `wait_events`).
+    pub bit_pools: Option<BitPools>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub boot_pool_guard: Option<BootPoolGuard>,
@@ -1377,6 +1417,8 @@ pub struct Hooks {
     pub record_set_guard: Option<RecordSetGuard>,
     /// The per-frame list of picked objects (`apps/xiaohu` `instance_room`).
     pub instance_list: Option<InstanceList>,
+    /// The pool of texture records (`apps/xiaohu` `texture_room`).
+    pub texture_pool: Option<TexturePool>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1452,9 +1494,9 @@ pub struct Hooks {
     /// Where its job worker takes the lock of a job's object (`apps/xiaohu`
     /// `stale_job`).
     pub job_lock: Option<JobLock>,
-    /// Where the test of a vehicle for a script takes the vehicle's seats
+    /// Where the title asks whether a vehicle will do for a script
     /// (`apps/xiaohu` `bare_vehicle`).
-    pub vehicle_seats: Option<VehicleSeats>,
+    pub vehicle_question: Option<VehicleQuestion>,
     /// Where the take of a frame batch context breaks on an empty pool
     /// (`apps/xiaohu` `hooks.rs` `frame_batch_take`).
     pub frame_batch_take: Option<FrameBatchTake>,
@@ -1478,6 +1520,58 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    bit_pools: Some(BitPools {
+        events: BitPool {
+            // mov rax, [mask]; tzcnt rcx, rax; mov edx, -2; rol edx, cl;
+            // movsxd rdx, edx; and rdx, rax; lock cmpxchg [mask], rdx; jne to
+            // its start; lea rax, [first]; lea rax, [rax+rcx*8]; ret.
+            take: (
+                0x55D_43A0,
+                &[
+                    0x48, 0x8B, 0x05, 0x59, 0x1B, 0xA1, 0x04, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3,
+                    0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x3E, 0x1B, 0xA1, 0x04, 0x75, 0xE3,
+                    0x48, 0x8D, 0x05, 0xF5, 0x17, 0xA1, 0x04, 0x48, 0x8D, 0x04, 0xC8, 0xC3,
+                ],
+            ),
+            // lea rax, [first]; sub ecx, eax; mov eax, 1; shr ecx, 3;
+            // shlx rax, rax, rcx; lock or [mask], rax; ret.
+            give: (
+                0x503_0CD0,
+                &[
+                    0x48, 0x8D, 0x05, 0xE9, 0x4E, 0xFB, 0x04, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC1, 0xE9, 0x03, 0xC4,
+                    0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0x12, 0x52, 0xFB, 0x04, 0xC3,
+                ],
+            ),
+            mask: 0x9FE_5F00,
+            first: 0x9FE_5BC0,
+            stride: 8,
+            count: 40,
+        },
+        locks: BitPool {
+            // As the events', the place's address 0x140 further and 32 bytes apart.
+            take: (
+                0xAD_5DB0,
+                &[
+                    0x48, 0x8B, 0x05, 0x51, 0x01, 0x51, 0x09, 0xF3, 0x48, 0x0F, 0xBC, 0xC8, 0xBA, 0xFE, 0xFF, 0xFF, 0xFF, 0xD3,
+                    0xC2, 0x48, 0x63, 0xD2, 0x48, 0x21, 0xC2, 0xF0, 0x48, 0x0F, 0xB1, 0x15, 0x36, 0x01, 0x51, 0x09, 0x75, 0xE3,
+                    0xC1, 0xE1, 0x05, 0x48, 0x8D, 0x05, 0xE2, 0xFD, 0x50, 0x09, 0x48, 0x8D, 0x84, 0x01, 0x40, 0x01, 0x00, 0x00,
+                    0xC3,
+                ],
+            ),
+            give: (
+                0x44_8320,
+                &[
+                    0x48, 0x8D, 0x05, 0x99, 0xD8, 0xB9, 0x09, 0x29, 0xC1, 0xB8, 0x01, 0x00, 0x00, 0x00, 0x81, 0xC1, 0xC0, 0xFE,
+                    0xFF, 0xFF, 0xC1, 0xE9, 0x05, 0xC4, 0xE2, 0xF1, 0xF7, 0xC0, 0xF0, 0x48, 0x09, 0x05, 0xC4, 0xDB, 0xB9, 0x09,
+                    0xC3,
+                ],
+            ),
+            mask: 0x9FE_5F08,
+            first: 0x9FE_5D00,
+            stride: 32,
+            count: 16,
+        },
+    }),
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
@@ -1893,6 +1987,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    texture_pool: Some(TexturePool {
+        // call +0x5B5_5A90 (E8 2A 4A D9 FF).
+        made: 0x5DC_1061,
+        maker: 0x5B5_5A90,
+        stock: 40_000,
+        most: 60_000,
+        table_more: 4_096,
     }),
     instance_list: Some(InstanceList {
         one: Function {
@@ -2321,7 +2423,46 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
-        view_mode_at: 0x98,
+        fields: ViewFields {
+            mode: 0x98,
+            mode_before: 0x9C,
+            distance: 0xAC,
+            refused: [0xD3, 0xDE],
+            again: 0xD4,
+            forced: 0xD6,
+            prefers_third: 0xD8,
+            cinematic: 0xD9,
+            pressed: 0xDF,
+        },
+        menu: ViewMenu {
+            // push rsi, rdi; sub rsp, 28h.
+            condition: Function { rva: 0x36C_A3C0, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+            // mov eax, 198h, the last answer.
+            answer_rva: 0x36C_A407,
+            answer: [0xB8, 0x98, 0x01, 0x00, 0x00],
+            // push rsi, rdi, rbp, rbx; sub rsp, 68h.
+            update: Function { rva: 0x422_40E0, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68], rip_relative: &[] },
+            // push rsi; sub rsp, 20h; mov rsi, rcx.
+            saving: Function { rva: 0x289_2F70, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE], rip_relative: &[] },
+            saved_prefers_third: 8,
+            controls: 0xA9B_3E18,
+            // push rsi; movzx edx, word [rip + ...].
+            definition: Function { rva: 0x41_7E10, entry: &[0x56, 0x0F, 0xB7, 0x15, 0xA8, 0xC0, 0x59, 0x0A], rip_relative: &[] },
+            // mov rax, [rip + ...]; ret.
+            player: Function { rva: 0x520_D610, entry: &[0x48, 0x8B, 0x05, 0xC1, 0x5B, 0x85, 0x04, 0xC3], rip_relative: &[] },
+            // push rsi; sub rsp, 20h; vxorps xmm0, xmm0, xmm0; xor r8d, r8d.
+            about: Function {
+                rva: 0x522_4AA0,
+                entry: &[0x56, 0x48, 0x83, 0xEC, 0x20, 0xC5, 0xF8, 0x57, 0xC0, 0x45, 0x31, 0xC0],
+                rip_relative: &[],
+            },
+            // push r15, r14, r12, rsi, rdi, rbp, rbx; sub rsp, 30h.
+            offer: Function {
+                rva: 0x41_7E80,
+                entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30],
+                rip_relative: &[],
+            },
+        },
     }),
     audio_lock_fix: Some(AudioLockFix {
         // `aud_mix_output_streams_q` (+0x5267720) acquires the recursive audio
@@ -2359,21 +2500,77 @@ const HOOKS: &[Hooks] = &[Hooks {
         lock: 0x4B40,
         lock_entry: [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
     }),
-    // test al, al; je the way out; mov rax, [rsp+60h] (the vehicle); mov ecx,
-    // [rax+9Ch] (its number); call the seats; mov r15, rax; mov r14, rax.
-    vehicle_seats: Some(VehicleSeats {
-        rva: 0x4AA_D506,
+    // mov rcx, rdi (the vehicle); what counts goes into the bytes at RDX; mov
+    // r8b, 1; call the test; xor ebx, ebx; mov ebp, 0; test al, al; je the way
+    // out with EBP as the answer.
+    vehicle_question: Some(VehicleQuestion {
+        rva: 0x4AA_D4E1,
         code: [
-            0x84, 0xC0, 0x0F, 0x84, 0xDD, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x44, 0x24, 0x60, 0x8B, 0x88, 0x9C, 0x00, 0x00, 0x00,
-            0xE8, 0x62, 0x62, 0x40, 0x00, 0x49, 0x89, 0xC7, 0x49, 0x89, 0xC6,
+            0x48, 0x89, 0xF9, 0x0F, 0x94, 0x42, 0x02, 0x44, 0x88, 0x42, 0x03, 0x41, 0xB0, 0x01, 0x44, 0x88,
+            0x4A, 0x04, 0x44, 0x88, 0x52, 0x05, 0x88, 0x42, 0x06, 0xE8, 0xA1, 0x78, 0xA2, 0xFB, 0x31, 0xDB,
+            0xBD, 0x00, 0x00, 0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84, 0xDD, 0x00, 0x00, 0x00,
         ],
-        call_at: 19,
-        seats: 0x4EB_3780,
-        // mov eax, 511h; lea rdx, [the parts' tables].
-        seats_entry: [0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x24, 0xBC, 0xD0, 0x05],
-        way_out: 0x4AA_D5EB,
-        // mov eax, ebp; add rsp, 78h.
-        way_out_code: [0x89, 0xE8, 0x48, 0x83, 0xC4, 0x78],
+        call_at: 25,
+        // push r15 .. push rbx; sub rsp, 48h; mov rdi, rcx; mov ecx, [rcx+9Ch].
+        will_do: TitleCode {
+            rva: 0x4D_4DA0,
+            code: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
+                0x48, 0x89, 0xCF, 0x8B,
+            ],
+        },
+        // The slot of the seats: [the kind's table+77h].
+        seats: TitleCode {
+            rva: 0x4EB_3780,
+            code: &[
+                0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0x24, 0xBC, 0xD0, 0x05, 0xC4, 0xE2, 0x78, 0xF7,
+                0xC1, 0x4C, 0x69, 0xC0, 0x38, 0x02, 0x00, 0x00, 0x41, 0x8B, 0x44, 0x10, 0x14, 0x85, 0xC0, 0x74,
+                0x41, 0x4C, 0x01, 0xC2, 0x44, 0x0F, 0xB6, 0x42, 0x77,
+            ],
+        },
+        // The byte 83Dh of the seats' layout.
+        seat_count: TitleCode {
+            rva: 0x4DB_6280,
+            code: &[
+                0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x0C, 0x0F, 0xB6,
+                0x80, 0x3D, 0x08, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x28, 0xC3,
+            ],
+        },
+        // cmp edx, 0Fh; ja none; mov edx, [rcx+rdx*4+44h].
+        occupant: TitleCode {
+            rva: 0x4DB_6390,
+            code: &[
+                0x83, 0xFA, 0x0F, 0x77, 0x5F, 0x89, 0xD0, 0x8B, 0x54, 0x81, 0x44, 0x48, 0x81, 0xFA, 0xFF, 0xFF,
+                0x01, 0x00, 0x75, 0x03, 0x31, 0xC0, 0xC3,
+            ],
+        },
+        // The peds' slot 12h.
+        body: TitleCode {
+            rva: 0x4E5_9150,
+            code: &[
+                0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81, 0xE1,
+                0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D, 0x61, 0x5D, 0xD6, 0x05, 0x48, 0x8B, 0x05, 0x66, 0x5D,
+                0xD6, 0x05, 0x83, 0xC1, 0x12, 0x0F, 0xB7, 0x04, 0x48,
+            ],
+        },
+        // The peds' slot 46h.
+        mind: TitleCode {
+            rva: 0x4DA_10F0,
+            code: &[
+                0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x3A, 0x81, 0xE1,
+                0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D, 0xC1, 0xDD, 0xE1, 0x05, 0x48, 0x8B, 0x05, 0xC6, 0xDD,
+                0xE1, 0x05, 0x83, 0xC1, 0x46, 0x0F, 0xB7, 0x04, 0x48,
+            ],
+        },
+        // The slot of the hitch: [the kind's table+39h].
+        hitch: TitleCode {
+            rva: 0x50E_D6C0,
+            code: &[
+                0xB8, 0x11, 0x05, 0x00, 0x00, 0x48, 0x8D, 0x15, 0xE4, 0x1C, 0xAD, 0x05, 0xC4, 0xE2, 0x78, 0xF7,
+                0xC1, 0x4C, 0x69, 0xC0, 0x38, 0x02, 0x00, 0x00, 0x41, 0x8B, 0x44, 0x10, 0x14, 0x85, 0xC0, 0x74,
+                0x2E, 0x4C, 0x01, 0xC2, 0x44, 0x0F, 0xB6, 0x42, 0x39,
+            ],
+        },
     }),
     frame_batch_take: Some(FrameBatchTake {
         pool: 0x99A_AD38,
@@ -2470,9 +2667,66 @@ pub struct FirstPerson {
     /// register.
     pub select: Function,
     /// Offset in the image of the accessor (no arguments) of the object
-    /// that holds the view mode, a u32 at `view_mode_at` in it.
+    /// that holds the view mode and what else `fields` names.
     pub view_state: usize,
-    pub view_mode_at: usize,
+    pub fields: ViewFields,
+    pub menu: ViewMenu,
+}
+
+/// Offsets in the title's view object (type hash 0x2B95EA5E), read in its
+/// update for each frame (title+0x42240E0).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewFields {
+    /// u32: 0 third person, 2 first person; and the one before the last change.
+    pub mode: usize,
+    pub mode_before: usize,
+    /// u32: the third-person distance, 0 to 2, and 3 for the cinematic camera.
+    pub distance: usize,
+    /// Two flags, either set while the title refuses first person where the
+    /// player is now; it then shows third person.
+    pub refused: [usize; 2],
+    /// Flag: first person comes back by itself once it is not refused.
+    pub again: usize,
+    /// Flag: a script or the title holds a view of its choice for now.
+    pub forced: usize,
+    /// Flag, kept in save files: the player's view is third person.
+    pub prefers_third: usize,
+    /// Flag: the cinematic camera is on.
+    pub cinematic: usize,
+    /// Flag: a view control was used in this frame.
+    pub pressed: usize,
+}
+
+/// The first-person entry of the title's own camera controls (D-pad down).
+/// Its text and its effect are in this build; what is missing is that the
+/// update offers it, as it offers the distance control in each frame, and its
+/// condition's last answer is a constant no (`xiaohu_hle::firstperson`,
+/// `XIAOHU_VIEW_MENU`).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewMenu {
+    /// `u32 condition(control, player)` of the entry: 1 offers it, any other
+    /// number is why not.
+    pub condition: Function,
+    /// The instruction in it that answers no where nothing speaks against it.
+    pub answer_rva: usize,
+    pub answer: [u8; 5],
+    /// `update(view object)`, once a frame. It acts on the view controls.
+    pub update: Function,
+    /// `saving(block)` fills the view's block of a save file; the block's flag
+    /// for [`ViewFields::prefers_third`] is at `saved_prefers_third` in it.
+    pub saving: Function,
+    pub saved_prefers_third: usize,
+    /// Offset in the image of the pointer to the title's controls, whose list
+    /// of the ones used in this frame the update reads.
+    pub controls: usize,
+    /// `definition(name)`: the control's definition in the game's data, or null.
+    pub definition: Function,
+    /// `player()`: the player's character, or null.
+    pub player: Function,
+    /// `about(out, player)` fills the 56 bytes that say whom an offer is for.
+    pub about: Function,
+    /// `offer(controls, name, about)`: the control is there for this frame.
+    pub offer: Function,
 }
 
 /// Where the title's job worker takes the lock of the object its job is about,
@@ -2496,30 +2750,61 @@ impl JobLock {
     }
 }
 
-/// Where the title's test whether a vehicle will do for a script
-/// (`(vehicle, model, flags) -> bool`, +0x4AAD3A0) takes the vehicle's seats.
-/// They are a part of their own (null for a vehicle that has none at the
-/// time), and the title's code behind the call reads through them unlooked.
+/// A function of the title: where it is and how it begins.
 #[derive(Debug, Clone, Copy)]
-pub struct VehicleSeats {
-    /// The code from the test in front of the call, whose jump goes to
-    /// `way_out`, to behind the call, and the call in it.
+pub struct TitleCode {
     pub rva: usize,
-    pub code: [u8; 30],
-    pub call_at: usize,
-    /// `seats(vehicle's number)` and its first bytes.
-    pub seats: usize,
-    pub seats_entry: [u8; 12],
-    /// The function's end, with the answer in EBP: 0 from in front of that
-    /// test on.
-    pub way_out: usize,
-    pub way_out_code: [u8; 6],
+    pub code: &'static [u8],
 }
 
-impl VehicleSeats {
-    /// The bytes of the call of `seats`.
+/// The question whether a vehicle will do for a script (`(vehicle, model,
+/// flags) -> bool`, +0x4AAD3A0). Vehicles and peds are made of parts of their
+/// own, which come and go while the entity stands, and the title's code behind
+/// this place reads through some of them unlooked: the vehicle's seats, and of
+/// each ped in them the body and the mind.
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleQuestion {
+    /// The code around the call of `will_do`, from the vehicle's address in
+    /// RCX to the jump a `false` takes to the question's end, with the answer
+    /// 0; and the call in it.
+    pub rva: usize,
+    pub code: [u8; 45],
+    pub call_at: usize,
+    /// `(vehicle, what counts, its train too) -> bool`: the first half of the
+    /// question.
+    pub will_do: TitleCode,
+    /// `(vehicle's number) -> seats` or null.
+    pub seats: TitleCode,
+    /// `(the seats' owner) -> their number`.
+    pub seat_count: TitleCode,
+    /// `(seats+40h, index) -> ped` or null.
+    pub occupant: TitleCode,
+    /// `(ped's number) -> part` or null.
+    pub body: TitleCode,
+    pub mind: TitleCode,
+    /// `(entity's number) -> what hangs on it and beside it` or null.
+    pub hitch: TitleCode,
+}
+
+impl VehicleQuestion {
+    /// The bytes of the call of `will_do`.
     pub fn call(&self) -> &[u8] {
         &self.code[self.call_at..self.call_at + 5]
+    }
+
+    /// Every stretch of the title's code this goes by.
+    pub fn all_code(&self) -> [(usize, &[u8]); 8] {
+        let of = |f: &TitleCode| (f.rva, f.code);
+        [
+            (self.rva, &self.code[..]),
+            of(&self.will_do),
+            of(&self.seats),
+            of(&self.seat_count),
+            of(&self.occupant),
+            of(&self.body),
+            of(&self.mind),
+            of(&self.hitch),
+        ]
     }
 }
 

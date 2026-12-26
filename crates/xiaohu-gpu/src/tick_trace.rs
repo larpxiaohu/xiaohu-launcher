@@ -22,21 +22,49 @@
 //! rendered; the card's memory in use, in thousandths of what Windows gives; `lists`,
 //! the command lists sent so far (a sum too).
 //!
+//! What may tell of a heavy frame before it is there (behind the columns above):
+//!
+//! - Sums: `refits` (of `builds`: structures that only move, as people and cars do);
+//!   `asked` and `read`, bytes the title has asked its storage for and has got (the
+//!   difference waits), `reads`, and `full_us`, the time all readers were busy; `refused`
+//!   memory of the streamed pool; pipelines `made`, `waited` for and for how long; heaps
+//!   made in a frame and waited for; waits for the card; `evicted` pieces.
+//! - As they are: pipelines `queued`; `held` for streaming by the title; `tick_us`, how long
+//!   the last tick ran; `frame_us`, how long ago the render thread began the frame it
+//!   records, and `frame_draws`, `frame_dispatches`, `frame_lists`, the sums as it did: from
+//!   one of its frames to the next they are one frame's own, and `draws` less `frame_draws`
+//!   is what is recorded of the one under way.
+//! - The place (metres) and the way over the ground (metres a second), the pad as the title
+//!   read it last (a turn is asked for before the camera follows), people and vehicles in
+//!   the title's pools, the minute of the day, the two weathers mixed, the part of the
+//!   object detail in use (thousandths).
+//! - `around0..7`: instances in the ray tracing table by where they lie from the player: 0
+//!   where x grows, 2 where y grows, an eighth of a circle each; `close0..7` within 40
+//!   metres. They are there whether the camera sees them or not, so they may say what a turn
+//!   will bring into view. Counted in one frame of eight, `around_at` (0: never, or the
+//!   table's list lies in memory of the card).
+//!
 //! Off, a tick costs one relaxed load. On, the update thread pushes a line into
 //! a ring that never blocks; a thread of its own writes them, four times a
 //! second, so the last quarter of a second of a run may be missing.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::present_trace::BoundedRing;
 
 pub const CSV_HEADER: &str = "qpc_hz,tick_qpc,slept_us,held_us,known,playing,cinematic,vehicle,drives,aircraft,\
 zoomed,jumped,speed,turn,look_off,forward_x,forward_y,forward_z,fov,guard,recording,\
-draws,dispatches,structures,builds,loaded,textures,lists,picked,batches,render_width,render_height,memory\n";
+draws,dispatches,structures,builds,loaded,textures,lists,picked,batches,render_width,render_height,memory,\
+refits,asked,read,reads,full_us,refused,made,waited,waited_us,heaps,heaps_us,card_waits,card_wait_us,evicted,\
+queued,held,tick_us,frame_us,frame_draws,frame_dispatches,frame_lists,\
+place_x,place_y,place_z,way_x,way_y,look_x,look_y,move_x,move_y,gas,brake,\
+people,vehicles,minute,weather_from,weather_to,detail,\
+around_at,around0,around1,around2,around3,around4,around5,around6,around7,\
+close0,close1,close2,close3,close4,close5,close6,close7\n";
 
 /// What one tick is told of.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -61,6 +89,230 @@ pub(crate) struct Tick {
     pub size: (u32, u32),
     /// Thousandths.
     pub memory: u64,
+    pub signs: Signs,
+}
+
+/// Sums and figures of loading and waiting: the columns from `read` to `queued`.
+const COUNTS: usize = 13;
+
+/// What may tell of a heavy frame before it is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Signs {
+    pub counts: [u64; COUNTS],
+    pub held: bool,
+    /// How long the last tick ran.
+    pub tick_us: u64,
+    /// How long ago the frame being recorded began, and the sums then.
+    pub frame_us: u64,
+    pub began: [u64; 3],
+    pub place: [f32; 3],
+    pub way: [f32; 2],
+    /// Right stick, left stick, right and left trigger.
+    pub pad: [f32; 6],
+    pub world: World,
+    /// Thousandths.
+    pub detail: u32,
+    pub around: Around,
+}
+
+/// What the title's image says of the world (`xiaohu_hle::moment_feed`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct World {
+    pub people: u32,
+    pub vehicles: u32,
+    /// Of the day.
+    pub minute: i32,
+    pub weathers: [u32; 2],
+}
+
+/// Instances of the ray tracing table by where they lie from the player.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Around {
+    /// The frame they were counted in; 0: never.
+    pub at: u64,
+    pub all: [u32; 8],
+    pub close: [u32; 8],
+}
+
+impl Around {
+    fn total(&self) -> u32 {
+        self.all.iter().sum()
+    }
+}
+
+fn locked<T>(of: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// What other threads leave for the next tick. Each lock is held for the copy of some words,
+// and taken with the trace on alone.
+static WORLD: Mutex<World> = Mutex::new(World {
+    people: 0,
+    vehicles: 0,
+    minute: 0,
+    weathers: [0; 2],
+});
+static PAD: Mutex<[f32; 6]> = Mutex::new([0.0; 6]);
+/// The player's place, and the way over the ground.
+static PLACE: Mutex<([f32; 3], [f32; 2])> = Mutex::new(([0.0; 3], [0.0; 2]));
+/// When the frame being recorded began (QPC), and the sums then.
+static BEGAN: Mutex<(i64, [u64; 3])> = Mutex::new((0, [0; 3]));
+static AROUND: Mutex<Around> = Mutex::new(Around {
+    at: 0,
+    all: [0; 8],
+    close: [0; 8],
+});
+/// When the tick under way began (QPC), and how long the last one ran.
+static TICK_AT: AtomicU64 = AtomicU64::new(0);
+static TICK_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's state is to be read for it.
+#[inline]
+pub fn wanted() -> bool {
+    on()
+}
+
+pub fn note_world(world: World) {
+    *locked(&WORLD) = world;
+}
+
+/// The pad as the title read it: right stick, left stick, right and left trigger.
+pub fn note_pad(axes: [f32; 6]) {
+    if on() {
+        *locked(&PAD) = axes;
+    }
+}
+
+pub(crate) fn note_place(place: Option<[f64; 3]>, way: [f32; 3]) {
+    if let (true, Some(place)) = (on(), place) {
+        *locked(&PLACE) = (place.map(|v| v as f32), [way[0], way[1]]);
+    }
+}
+
+/// The title asked its storage for `bytes`, as they will lie in its memory.
+pub fn asked_storage(bytes: u64) {
+    add(Sum::Asked, bytes);
+}
+
+/// The render thread began a frame.
+pub(crate) fn frame_began() {
+    if on() {
+        let sums = [
+            crate::draw::drawn(),
+            crate::draw::dispatched(),
+            TOTALS[Sum::Lists as usize].load(Relaxed),
+        ];
+        *locked(&BEGAN) = (crate::present_trace::qpc_now(), sums);
+    }
+}
+
+/// 0 where nothing has begun yet.
+fn micros(from: i64, to: i64) -> u64 {
+    if from == 0 {
+        return 0;
+    }
+    let hz = crate::present_trace::qpc_frequency().max(1) as u64;
+    (to.saturating_sub(from).max(0) as u64).saturating_mul(1_000_000) / hz
+}
+
+/// The tick has returned.
+pub(crate) fn tick_ended() {
+    if on() {
+        let from = TICK_AT.load(Relaxed) as i64;
+        TICK_US.store(micros(from, crate::present_trace::qpc_now()), Relaxed);
+    }
+}
+
+/// Metres: what lies nearer is `close`.
+const CLOSE: f32 = 40.0;
+/// Metres: whose instances lie further than this from a point was not made around it.
+const NEAR_CENTRE: f32 = 300.0;
+/// One frame of so many is counted.
+const AROUND_EVERY: u64 = 8;
+
+/// Whether the instances of a table recorded now are to be counted.
+pub(crate) fn counts_around() -> bool {
+    on() && crate::turns::recording().is_multiple_of(AROUND_EVERY)
+}
+
+/// The instance descriptions of a table (`D3D12_RAYTRACING_INSTANCE_DESC`) of the frame
+/// being recorded. Of the frame's tables the fullest counts.
+pub(crate) fn note_around(descs: &[[u32; 16]]) {
+    let (place, _) = *locked(&PLACE);
+    let found = Around {
+        at: crate::turns::recording(),
+        ..around(descs, place)
+    };
+    let mut last = locked(&AROUND);
+    if last.at != found.at || last.total() < found.total() {
+        *last = found;
+    }
+}
+
+/// By the eighths of a circle around the player at `place`. The table may be in the world's
+/// metres or around a point near the camera: whichever of the two has more of it near.
+fn around(descs: &[[u32; 16]], place: [f32; 3]) -> Around {
+    // (Without a structure or a mask an instance is off.)
+    let stand = descs
+        .iter()
+        .filter(|d| (d[14] | d[15]) != 0 && (d[12] >> 24) != 0)
+        .map(|d| (f32::from_bits(d[3]), f32::from_bits(d[7])));
+    let near = |x: f32, y: f32| {
+        let far = |p: &(f32, f32)| (p.0 - x).hypot(p.1 - y);
+        stand.clone().filter(|p| far(p) < NEAR_CENTRE).count()
+    };
+    let centre = if near(place[0], place[1]) > near(0.0, 0.0) {
+        (place[0], place[1])
+    } else {
+        (0.0, 0.0)
+    };
+    let mut found = Around::default();
+    for p in stand {
+        let (dx, dy) = (p.0 - centre.0, p.1 - centre.1);
+        let far = dx.hypot(dy);
+        if !far.is_finite() {
+            continue;
+        }
+        let eighth = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() as i32;
+        let eighth = eighth.rem_euclid(8) as usize;
+        found.all[eighth] += 1;
+        found.close[eighth] += u32::from(far < CLOSE);
+    }
+    found
+}
+
+fn signs(qpc: i64) -> Signs {
+    let seen = crate::hitch_light::Snap::now();
+    let [reads, read, full_us] = crate::loadwatch::storage_so_far();
+    let (began, sums) = *locked(&BEGAN);
+    let (place, way) = *locked(&PLACE);
+    Signs {
+        counts: [
+            read,
+            reads,
+            full_us,
+            crate::pager::refused_so_far(),
+            crate::pipeline::finished_so_far(),
+            seen.pipelines_waited,
+            seen.pipelines_blocked_us,
+            seen.heaps_made,
+            seen.heaps_us,
+            seen.card_waits,
+            seen.card_wait_us,
+            seen.evict_kept + seen.evict_pool + seen.evict_warm + seen.evict_upload,
+            crate::pipeline::waiting_now(),
+        ],
+        held: crate::pager::held_for_streaming(),
+        tick_us: TICK_US.load(Relaxed),
+        frame_us: micros(began, qpc),
+        began: sums,
+        place,
+        way,
+        pad: *locked(&PAD),
+        world: *locked(&WORLD),
+        detail: (crate::load_governor::detail() * 1000.0).round() as u32,
+        around: *locked(&AROUND),
+    }
 }
 
 /// A sum that nobody else keeps without taking it back.
@@ -71,8 +323,10 @@ pub(crate) enum Sum {
     Builds,
     Loaded,
     Lists,
+    Refits,
+    Asked,
 }
-const SUMS: usize = 4;
+const SUMS: usize = 6;
 static TOTALS: [AtomicU64; SUMS] = [const { AtomicU64::new(0) }; SUMS];
 
 /// `n` more of `what`; nothing with the trace off.
@@ -168,7 +422,7 @@ fn write_line(out: &mut impl Write, hz: i64, tick: &Tick) -> std::io::Result<()>
         ",{guard},{},{},{}",
         tick.recording, tick.draws, tick.dispatches
     )?;
-    let [structures, builds, loaded, lists] = tick.sums;
+    let [structures, builds, loaded, lists, refits, asked] = tick.sums;
     for n in [
         structures,
         builds,
@@ -180,7 +434,33 @@ fn write_line(out: &mut impl Write, hz: i64, tick: &Tick) -> std::io::Result<()>
     ] {
         write!(out, ",{n}")?;
     }
-    writeln!(out, ",{},{},{}", tick.size.0, tick.size.1, tick.memory)
+    write!(
+        out,
+        ",{},{},{},{refits},{asked}",
+        tick.size.0, tick.size.1, tick.memory
+    )?;
+    let s = &tick.signs;
+    for n in s.counts {
+        write!(out, ",{n}")?;
+    }
+    write!(out, ",{},{},{}", u8::from(s.held), s.tick_us, s.frame_us)?;
+    for n in s.began {
+        write!(out, ",{n}")?;
+    }
+    for metres in s.place.iter().chain(&s.way) {
+        write!(out, ",{metres:.2}")?;
+    }
+    for axis in s.pad {
+        write!(out, ",{axis:.3}")?;
+    }
+    let w = &s.world;
+    write!(out, ",{},{},{}", w.people, w.vehicles, w.minute)?;
+    let [from, to] = w.weathers;
+    write!(out, ",{from},{to},{},{}", s.detail, s.around.at)?;
+    for n in s.around.all.iter().chain(&s.around.close) {
+        write!(out, ",{n}")?;
+    }
+    writeln!(out)
 }
 
 static RING: OnceLock<Option<BoundedRing<Tick>>> = OnceLock::new();
@@ -247,6 +527,7 @@ pub(crate) fn on() -> bool {
 /// The tick that begins now, at `qpc`.
 pub(crate) fn tick(qpc: i64, slept_us: u64, held_us: u64) {
     let Some(ring) = ring() else { return };
+    TICK_AT.store(qpc as u64, Relaxed);
     let (picked, batches) = picked();
     let size = size();
     ring.try_push(Tick {
@@ -267,6 +548,7 @@ pub(crate) fn tick(qpc: i64, slept_us: u64, held_us: u64) {
         memory: crate::cardmem::last_used_and_budget().map_or(0, |(used, budget)| {
             used.saturating_mul(1000) / budget.max(1)
         }),
+        signs: signs(qpc),
     });
 }
 
@@ -292,13 +574,26 @@ mod tests {
             recording: 3,
             draws: 11,
             dispatches: 12,
-            sums: [1, 2, 3, 4],
+            sums: [1, 2, 3, 4, 5, 6],
             textures: 5,
             picked: 6,
             batches: 7,
             size: (1114, 626),
             memory: 900,
+            signs: Signs {
+                held: true,
+                place: [-1200.5, 33.0, 4.0],
+                pad: [-1.0, 0.0, 0.5, 0.0, 1.0, 0.0],
+                world: World {
+                    people: 40,
+                    vehicles: 12,
+                    minute: 700,
+                    weathers: [1, 2],
+                },
+                ..Default::default()
+            },
         };
+
         for tick in [Tick::default(), full] {
             let mut line = Vec::new();
             write_line(&mut line, 10_000_000, &tick).unwrap();
@@ -310,5 +605,84 @@ mod tests {
             );
             assert!(line.ends_with('\n') && !line.contains(' '), "{line}");
         }
+    }
+
+    #[test]
+    fn the_columns_stand_where_the_header_says() {
+        let mut close = [0; 8];
+        close[7] = 9;
+        let tick = Tick {
+            sums: [1, 2, 3, 4, 5, 6],
+            signs: Signs {
+                counts: std::array::from_fn(|i| 100 + i as u64),
+                detail: 750,
+                around: Around {
+                    at: 8,
+                    close,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut line = Vec::new();
+        write_line(&mut line, 1, &tick).unwrap();
+        let line = String::from_utf8(line).unwrap();
+        let mut names: Vec<_> = CSV_HEADER.trim_end().split(',').collect();
+        for (name, value) in [
+            ("structures", "1"),
+            ("lists", "4"),
+            ("refits", "5"),
+            ("asked", "6"),
+            ("read", "100"),
+            ("queued", "112"),
+            ("detail", "750"),
+            ("around_at", "8"),
+            ("close7", "9"),
+        ] {
+            let at = names.iter().position(|n| *n == name).unwrap();
+            assert_eq!(line.trim_end().split(',').nth(at), Some(value), "{name}");
+        }
+        names.sort_unstable();
+        assert!(names.windows(2).all(|two| two[0] != two[1]), "a name twice");
+    }
+
+    fn instance(x: f32, y: f32) -> [u32; 16] {
+        let mut d = [0u32; 16];
+        d[3] = x.to_bits();
+        d[7] = y.to_bits();
+        d[12] = 0xff00_0000;
+        d[14] = 0x1000;
+        d
+    }
+
+    #[test]
+    fn instances_are_counted_where_they_lie_around_the_player() {
+        const FAR_OUT: [f32; 3] = [-1500.0, 800.0, 30.0];
+        let table = |centre: [f32; 3]| {
+            let mut table: Vec<_> = [
+                (10.0, 0.0),
+                (100.0, 5.0),
+                (0.0, 20.0),
+                (-30.0, -30.0),
+                (3.0, -90.0),
+            ]
+            .iter()
+            .map(|(x, y)| instance(centre[0] + x, centre[1] + y))
+            .collect();
+            let mut off = instance(centre[0] + 5.0, centre[1]);
+            off[12] = 0;
+            table.push(off);
+            table
+        };
+        // In the world's metres, and around the camera: the same.
+        for centre in [FAR_OUT, [0.0; 3]] {
+            let found = around(&table(centre), FAR_OUT);
+            assert_eq!(found.all, [2, 0, 1, 0, 0, 1, 1, 0], "{centre:?}");
+            assert_eq!(found.close, [1, 0, 1, 0, 0, 0, 0, 0], "{centre:?}");
+        }
+        let wild = [instance(f32::NAN, 0.0), instance(f32::INFINITY, 1.0)];
+        assert_eq!(around(&wild, [0.0; 3]).total(), 0);
+        assert_eq!(around(&[], FAR_OUT), Around::default());
     }
 }

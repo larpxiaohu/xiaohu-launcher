@@ -920,6 +920,23 @@ fn log_amd_translator_guards_once() {
     }
 }
 
+/// The id a program's ordinary translation is kept under, by what is in force on this thread.
+///
+/// Reflects the live thread-local `hw_rt_lift()` state in the per-call cache id
+/// (because `build()` hashes the startup env switch once in a `OnceLock`), so
+/// an active replacement translating under `with_hw_rt_lift(false, ...)` never
+/// receives or poisons a lifted `HostShader` entry, while default un-overridden
+/// keys remain identical to existing cache entries on disk.
+fn plain_id() -> &'static str {
+    let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
+    match (xiaohu_shader::emit::hw_rt_lift(), lean) {
+        (true, false) => "shader.dxil",
+        (false, false) => "shader-unlifted.dxil",
+        (true, true) => "shader-lean.dxil",
+        (false, true) => "shader-unlifted-lean.dxil",
+    }
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
@@ -930,19 +947,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
         res
     };
-    // Reflect the live thread-local `hw_rt_lift()` state in the per-call cache id
-    // (because `build()` hashes the startup env switch once in a `OnceLock`), so
-    // an active replacement translating under `with_hw_rt_lift(false, ...)` never
-    // receives or poisons a lifted `HostShader` entry, while default un-overridden
-    // keys remain identical to existing cache entries on disk.
-    let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
-    let id = match (xiaohu_shader::emit::hw_rt_lift(), lean) {
-        (true, false) => "shader.dxil",
-        (false, false) => "shader-unlifted.dxil",
-        (true, true) => "shader-lean.dxil",
-        (false, true) => "shader-unlifted-lean.dxil",
-    };
-    translation(container, id, translate)
+    translation(container, plain_id(), translate)
 }
 
 /// The quad mask variant of a pixel program's translation
@@ -995,9 +1000,14 @@ pub(crate) fn host_shader_list_words(container: &[u8]) -> Result<HostShader, Str
     let translate = |c: &[u8]| {
         xiaohu_shader::emit::with_list_words(|| xiaohu_shader::emit::translate(c)).map_err(|e| e.to_string())
     };
+    translation(container, list_words_id(), translate)
+}
+
+/// The id the translation of [`host_shader_list_words`] is kept under.
+fn list_words_id() -> &'static str {
     let lean = xiaohu_shader::emit::direct_bindings() != xiaohu_shader::emit::startup_direct_bindings();
     let hot = xiaohu_shader::emit::with_list_words(xiaohu_shader::emit::user_table_hot);
-    let id = match (xiaohu_shader::emit::hw_rt_lift(), lean, hot) {
+    match (xiaohu_shader::emit::hw_rt_lift(), lean, hot) {
         (true, false, false) => "shader-list-words.dxil",
         (false, false, false) => "shader-list-words-unlifted.dxil",
         (true, true, false) => "shader-list-words-lean.dxil",
@@ -1006,8 +1016,7 @@ pub(crate) fn host_shader_list_words(container: &[u8]) -> Result<HostShader, Str
         (false, false, true) => "shader-list-words-unlifted-hot.dxil",
         (true, true, true) => "shader-list-words-lean-hot.dxil",
         (false, true, true) => "shader-list-words-unlifted-lean-hot.dxil",
-    };
-    translation(container, id, translate)
+    }
 }
 
 fn translation(
@@ -1329,19 +1338,12 @@ fn cached_replacing(
     let wave_b = [u8::from(wave32)];
     let diag_b = [u8::from(diagnostics)];
     let digest_lookup = if let Some(active) = active {
-        if let Some(variant) = digest_manifest::DigestVariant::from_cache_id(id) {
-            let container_hash = *blake3::hash(container).as_bytes();
-            match active.profile.lookup(&container_hash, variant) {
-                Some(expected) => Some((container_hash, expected)),
-                None => {
-                    digest_manifest::note_digest_fallback();
-                    None
-                }
-            }
-        } else {
+        let container_hash = *blake3::hash(container).as_bytes();
+        let expected = active.profile.expected(&container_hash, id);
+        if expected.is_none() {
             digest_manifest::note_digest_fallback();
-            None
         }
+        expected.map(|expected| (container_hash, expected))
     } else {
         None
     };

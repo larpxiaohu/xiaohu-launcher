@@ -52,6 +52,7 @@ mod clwb_patch;
 mod console_insn;
 mod crash;
 mod detour;
+pub mod empty_reads;
 pub mod frame_batch_take;
 mod hooks;
 pub mod prepare;
@@ -85,7 +86,7 @@ pub use relocate::{MoveError, Moved, function_ends, move_data, search as search_
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+pub use stacks::{dump_stacks, dump_stacks_on_schedule, name_at, stack_of, threads as own_threads};
 pub use threads::{before_thread_teardown, disable_thread_calls};
 pub use thunks::UnimplementedPolicy;
 pub use tls::{rewrite_as_loaded, title_code_matches, title_tls_block, title_tls_index};

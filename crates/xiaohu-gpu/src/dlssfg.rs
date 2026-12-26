@@ -310,16 +310,15 @@ fn vram_steady_guard_step(
 /// Parses `VICTORY_FRAMEGEN` / `VICTORY_FRAMEGEN_X` startup env vars into a
 /// generated-frame count (`1..=5` for `2x..=6x`, `None` if not requested).
 fn parse_env_framegen_count(fg_on: Option<&str>, fg_x: Option<&str>) -> Option<u32> {
-    if fg_on.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")) {
+    // (A multiplier can stand here too: no switch word is no mistake.)
+    let said = fg_on.and_then(|v| xiaohu_core::switch::on_off(v.trim().trim_matches('"')));
+    if said == Some(false) {
         return None;
     }
     if let Some(x) = fg_x.and_then(|v| v.trim().parse::<u32>().ok()) {
         return (2..=MOST_GENERATED + 1).contains(&x).then(|| x - 1);
     }
-    if fg_on.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")) {
-        return Some(1);
-    }
-    None
+    (said == Some(true)).then_some(1)
 }
 
 /// Whether real `f64` camera reprojection matrices are fed to DLSS-G
@@ -327,13 +326,13 @@ fn parse_env_framegen_count(fg_on: Option<&str>, fg_x: Option<&str>) -> Option<u
 fn camera_reprojection_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !env_var("VICTORY_DLSSG_CAMERA", "XIAOHU_DLSSG_CAMERA")
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        on_unless_off("XIAOHU_DLSSG_CAMERA", env_var("VICTORY_DLSSG_CAMERA", "XIAOHU_DLSSG_CAMERA").as_deref())
     })
 }
 
-fn parse_pace_made(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+/// Switch `name`, whose value is `raw`: on unless an off word of [`xiaohu_core::switch`] turns it off.
+fn on_unless_off(name: &str, raw: Option<&str>) -> bool {
+    xiaohu_core::switch::asked_in(name, raw.map(std::ffi::OsStr::new)).unwrap_or(true)
 }
 
 /// [`pace_made_enabled`] of values already read; on unless an off word turns it off.
@@ -417,7 +416,7 @@ fn fence_spacing_enabled() -> bool {
 fn even_pace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_pace_made(env_var("VICTORY_FG_EVEN_PACE", "XIAOHU_FG_EVEN_PACE").as_deref());
+        let on = on_unless_off("XIAOHU_FG_EVEN_PACE", env_var("VICTORY_FG_EVEN_PACE", "XIAOHU_FG_EVEN_PACE").as_deref());
         tracing::info!(
             on,
             "frame generation: even pacing guard (VICTORY_FG_EVEN_PACE=0 / XIAOHU_FG_EVEN_PACE=0 disables)"
@@ -1174,6 +1173,14 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    match (crate::mfg::radeon_tool_note(), own_status()) {
+        (None, own) => own,
+        (Some(note), own) if own.is_empty() => note.to_owned(),
+        (Some(note), own) => format!("{own} {note}"),
+    }
+}
+
+fn own_status() -> String {
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -1242,8 +1249,12 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for; nothing while another program's tool makes the frames
+/// (`crate::mfg::radeon_tool_holds_frames`).
 pub(crate) fn asked() -> u32 {
+    if crate::mfg::radeon_tool_holds_frames() {
+        return 0;
+    }
     ASKED.load(Relaxed)
 }
 
@@ -1332,6 +1343,21 @@ static RUNNING: AtomicU32 = AtomicU32::new(0);
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
+}
+
+/// How many pictures are shown for each of the title's frames, for a text about them: by
+/// what runs, or by what is asked for while it rests (a load, a menu of the title's).
+/// 1: none are generated.
+pub fn times_shown() -> u32 {
+    let rests = || {
+        let asked = asked();
+        if asked == 0 || !crate::dlss::on() || crate::slfg::live() || min_fps_paused() {
+            return 0;
+        }
+        offered().map_or(0, |(generator, most)| auto_count(generator, asked, asked.min(most), most))
+    };
+    let each = [generated_each(), crate::slfg::planned_each()].into_iter().find(|&each| each != 0);
+    each.unwrap_or_else(rests) + 1
 }
 
 /// [`generated_each`], or the most `XIAOHU_FG_AUTO` may go to by itself while it is on: what
@@ -2828,6 +2854,20 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };
     (desc, (desc.Width, desc.Height, desc.Format.0))
+}
+
+/// Whether a texture of this [`describe`]d shape is as large as the picture.
+fn is_of_size((width, height, _): (u64, u32, i32), size: [u32; 2]) -> bool {
+    (width, height) == (u64::from(size[0]), size[1])
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_without_the_interface_of_another_size_is_not_taken() {
+    assert!(is_of_size((1920, 1080, 28), [1920, 1080]));
+    assert!(is_of_size((1920, 1080, 24), [1920, 1080]), "its format is the capture's choice");
+    assert!(!is_of_size((1280, 1080, 28), [1920, 1080]));
+    assert!(!is_of_size((1920, 720, 28), [1920, 1080]));
 }
 
 /// Whether the title's interface is drawn once a frame at its size in the window
@@ -4446,28 +4486,25 @@ impl FrameReset {
     }
 }
 
-/// Whether the generation starts anew: as asked (`anew`), or behind a gap far
-/// longer than the usual frame, whose two pictures have too little to do with
-/// each other to make one between them. FSR is told the frame's time and is left
-/// to judge a gap itself; DLSS and MVFG do not.
-fn frame_reset(generator: Generator, history: &mut DlssHistory, now: Instant, anew: bool) -> FrameReset {
-    FrameReset(if generator != Generator::Fsr {
-        history.needs_reset(now, anew)
-    } else {
-        *history = DlssHistory::default();
-        anew
-    })
+/// Whether the generation of the frame presented `now` starts without the frame
+/// before it, whichever generator makes it. None of them knows how long ago that
+/// frame was shown: after a load or a long hitch they would blend two pictures
+/// that have little in common. With a reset, FSR's and MVFG's generated pictures
+/// are the title's new one, and the frame after has this one to go on from.
+fn frame_reset(history: &mut GapHistory, now: Instant, anew: bool) -> FrameReset {
+    FrameReset(history.needs_reset(now, anew))
 }
 
+/// The title's usual time between two generated frames, against which a gap shows.
 #[derive(Clone, Copy, Default)]
-struct DlssHistory {
+struct GapHistory {
     previous: Option<Instant>,
     usual: Duration,
     slow: Option<Duration>,
     slow_streak: u8,
 }
 
-impl DlssHistory {
+impl GapHistory {
     fn needs_reset(&mut self, now: Instant, anew: bool) -> bool {
         const FLOOR: Duration = Duration::from_millis(100);
         const MAX_CADENCE: Duration = Duration::from_millis(500);
@@ -4569,7 +4606,7 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
-    dlss_history: DlssHistory,
+    gap_history: GapHistory,
     /// What the generators were given here, each kind once ([`first_of_its_kind`]).
     given: Vec<Given>,
     /// The time between the title's last two presents.
@@ -7022,6 +7059,13 @@ fn crossing(judged: Option<(bool, Duration)>, step: Duration) -> Crossing {
     }
 }
 
+/// The step [`crossing`] goes by: that of the frame whose picture waits at the
+/// front (`each` generated to it), however many pictures of the next frame
+/// wait behind it.
+fn crossing_step(each: Option<u32>, interval: Duration) -> Duration {
+    interval / (each.unwrap_or(1).max(1) + 1)
+}
+
 impl Drop for Presenting {
     fn drop(&mut self) {
         disable_midframe();
@@ -7083,8 +7127,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
             let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, anchor.fence_value);
             (made, anchor.sent.elapsed())
         });
-        let each = (p.waiting.len() as u32).max(generated_each()).max(1);
-        let step = p.interval / (each + 1);
+        let step = crossing_step(p.waiting.front().map(|w| w.each), p.interval);
         match crossing(judged, step) {
             Crossing::Inject => {}
             Crossing::Shallow => {
@@ -7149,6 +7192,51 @@ unsafe impl Sync for NgxFeature {}
 static SWAP_PRESENT: Mutex<()> = Mutex::new(());
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+
+/// Held while the presenting side is out of [`PRESENTING`] to be drained. The
+/// title's frame reset drains on its render thread
+/// ([`crate::host::renderer_resetting`]) while a present may drain on the
+/// submitting thread: the second one would find the slot empty and go on (to
+/// `ResizeBuffers`, to a new swap chain, to a second FSR context) while the
+/// first still waits for the lists and holds the old swap chain.
+///
+/// Taken before [`SWAP_PRESENT`] and [`PRESENTING`], never with one of them
+/// held; who holds them only looks ([`drain_under_way`]).
+static DRAINING: Mutex<()> = Mutex::new(());
+
+/// Whether a thread drains the presenting side now, or makes it go. With
+/// [`PRESENTING`] held and empty, false says that it is nowhere else.
+fn drain_under_way() -> bool {
+    matches!(DRAINING.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+#[cfg(test)]
+#[test]
+fn a_second_drain_waits_until_the_first_is_through() {
+    crate::host::alone_in_process::alone(
+        module_path!(),
+        "a_second_drain_waits_until_the_first_is_through",
+        &[],
+        || {
+            let first = held(&DRAINING);
+            assert!(drain_under_way());
+            let drains: [fn() -> Option<()>; 3] =
+                [before_resize, before_fsr_switch, || before_swap_chain_recreate(|| {})];
+            let (through, seen) = std::sync::mpsc::channel();
+            for drain in drains {
+                let through = through.clone();
+                std::thread::spawn(move || through.send(drain()));
+            }
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err(), "one went on beside the first");
+            drop(first);
+            for _ in drains {
+                assert_eq!(seen.recv_timeout(Duration::from_secs(10)), Ok(Some(())));
+            }
+            assert!(!drain_under_way());
+        },
+    );
+}
+
 /// True while [`PRESENTING`] still holds a previous presenting side after turning
 /// frame generation off because its GPU fence did not drain within the 2 s bound.
 static RETAINED_OFF: AtomicBool = AtomicBool::new(false);
@@ -7485,7 +7573,7 @@ impl Presenting {
             interval_filter: IntervalFilter::new(),
             earlier: None,
             anew: true,
-            dlss_history: DlssHistory::default(),
+            gap_history: GapHistory::default(),
             given: Vec::new(),
             step: Duration::from_micros(33_333),
             failures: 0,
@@ -8772,6 +8860,7 @@ fn forget_inputs() {
 /// restores the presenter on incomplete drain so nothing bypasses its fence.
 /// Returns `Ok(())` when no previous presenting side remains in flight.
 fn drain_off<const MODS: bool>(host: &Host, current: u32) -> Result<(), ()> {
+    let _draining = held(&DRAINING);
     if current != 0 {
         disable_midframe();
     }
@@ -8915,6 +9004,11 @@ fn switch_on<const MODS: bool>(
             p.even_show.reset();
         }
         None => {
+            // The title's frame reset drains the one there is: this frame is
+            // presented as it is, and the next present looks again.
+            if drain_under_way() {
+                return 0;
+            }
             // Do not install a presenter or accept batches without a consumer.
             static PACER: Mutex<PacerStart> = Mutex::new(PacerStart::New);
             if !held(&PACER).ready(Instant::now(), || {
@@ -9380,8 +9474,8 @@ pub(crate) fn present<const MODS: bool>(
     let finer = generator == Generator::Mvfg && crate::mvfg::fine_ready();
     let cut_reset = cut.is_some() && (finer || cut_reset_enabled());
     let anew = crate::mvfg::starts_anew(p.anew, inputs.reset || cut_reset, p.earlier.is_some());
-    let mut dlss_history = p.dlss_history;
-    let decision = frame_reset(generator, &mut dlss_history, now, anew);
+    let mut gap_history = p.gap_history;
+    let decision = frame_reset(&mut gap_history, now, anew);
     let reset = decision.0;
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     {
@@ -9440,7 +9534,11 @@ pub(crate) fn present<const MODS: bool>(
     }
     // The colour without the interface is only wanted where the interface is no
     // plane of the present, and by a generator that reads it ([`crate::hudless`]).
-    let hudless = hudless.filter(|_| over.is_empty() && crate::hudless::read_by(generator));
+    // One of another size is an earlier picture's, taken by an address used again: DLSS
+    // refuses the frame for it (AMD's and MVFG look themselves).
+    let hudless = hudless
+        .filter(|_| over.is_empty() && crate::hudless::read_by(generator))
+        .filter(|bare| is_of_size(describe(bare).1, size));
     // Title's main rendering lists have been submitted; mark end of frame
     // rendering for Anti-Lag 2 before dispatching frame generation or presents
     // (matches `ffx_antilag2_dx12.h` and AMD's Cauldron2 sample).
@@ -9883,7 +9981,7 @@ pub(crate) fn present<const MODS: bool>(
         p.last_success = Some((wanted, each));
         p.anew = false;
         p.earlier = Some(view);
-        p.dlss_history = dlss_history;
+        p.gap_history = gap_history;
         RESETS.fetch_add(u64::from(reset), Relaxed);
         GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     }
@@ -10334,6 +10432,7 @@ fn fsrs_context_is_not_given_back_before_the_card_is_at_rest() {
 /// waits to be shown, and no list of ours that names a buffer still runs.
 /// On timeout keep the chain and retry on the next title present.
 pub(crate) fn before_resize() -> Option<()> {
+    let _draining = held(&DRAINING);
     let Ok(mut drained) = take_for_resize() else {
         let _ = for_streamline(false);
         return None;
@@ -10351,7 +10450,8 @@ pub(crate) fn before_resize() -> Option<()> {
 /// and that present sees the slot empty: it may have turned frame generation
 /// off meanwhile (the drained side then has no use: it would hold its
 /// pictures and the generator's memory for as long as it stays off) or on
-/// (the slot then holds the new one).
+/// (the slot then holds the new one). With [`DRAINING`] held neither should
+/// happen; it is looked at all the same.
 fn put_back(drained: Option<Presenting>) {
     let unused = restore(&PRESENTING, drained, || generated_each() != 0);
     // Outside the lock: a generator takes its time to go. All its lists ran.
@@ -10397,6 +10497,7 @@ fn a_drained_presenter_never_replaces_a_new_one_nor_outlives_being_turned_off() 
 /// and preventing `xiaohu-frame-pacer` teardown races), clears stale old-size
 /// `InputCopies` (`forget_inputs`), and resets `p.failures`.
 pub(crate) fn before_fsr_switch() -> Option<()> {
+    let _draining = held(&DRAINING);
     let Ok(mut drained) = take_for_resize() else {
         tracing::warn!(
             "FSR safe switch: frame generation GPU drain timed out during quality switch"
@@ -10430,6 +10531,7 @@ pub(crate) fn before_fsr_switch() -> Option<()> {
 /// released before another chain can be created on the same window. On
 /// timeout keep the presenter and its proxy intact for another attempt.
 pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
+    let _draining = held(&DRAINING);
     let Ok(old) = take_for_resize() else {
         let _ = for_streamline(false);
         return None;
@@ -10452,7 +10554,8 @@ pub(crate) fn between_presents<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The host serializes title presents with resize and retirement. Taking
+/// Called with [`DRAINING`] held: an empty slot then says that nothing of
+/// ours is left, and not that another thread still waits for it. Taking
 /// the slot stops the pacer and midframe submissions while we wait without
 /// holding PRESENTING. A timeout restores the old state for either path.
 fn take_for_resize() -> Result<Option<Presenting>, ()> {
@@ -10664,6 +10767,11 @@ pub(crate) mod recreate_test {
         assert!(slot.is_none());
         assert_eq!(generated_each(), 0);
         assert_eq!(running(), None);
+        {
+            let _draining = held(&DRAINING);
+            assert_eq!(switch_on::<false>(&mut slot, host, chain, window, (Generator::Mvfg, 1)), 0);
+            assert!(slot.is_none(), "made beside the one another thread drains");
+        }
         assert_eq!(switch_on::<false>(&mut slot, host, chain, window, (Generator::Mvfg, 1)), 1);
         let p = slot.as_ref().expect("presenting side rebuilt");
         assert_eq!(&p.swap_chain, chain);
@@ -11775,7 +11883,10 @@ mod tests {
     fn env_framegen_multiplier_supports_2x_through_6x() {
         assert_eq!(parse_env_framegen_count(None, None), None);
         assert_eq!(parse_env_framegen_count(None, Some("0")), None);
-        assert_eq!(parse_env_framegen_count(Some("0"), Some("4")), None);
+        for off in ["0", "off", "No", "\"0\""] {
+            assert_eq!(parse_env_framegen_count(Some(off), Some("4")), None, "{off:?}");
+        }
+        assert_eq!(parse_env_framegen_count(Some("3x"), Some("4")), Some(3), "a multiplier is no off word");
         assert_eq!(parse_env_framegen_count(Some("1"), None), Some(1));
         assert_eq!(parse_env_framegen_count(Some("1"), Some("2")), Some(1));
         assert_eq!(parse_env_framegen_count(Some("1"), Some("3")), Some(2));
@@ -11898,11 +12009,12 @@ mod tests {
         assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
         assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
 
-        assert!(parse_pace_made(None));
-        assert!(parse_pace_made(Some("1")));
-        assert!(!parse_pace_made(Some("0")));
-        assert!(!parse_pace_made(Some("off")));
-        assert!(!parse_pace_made(Some("false")));
+        for on in [None, Some("1"), Some("sometimes")] {
+            assert!(on_unless_off("XIAOHU_FG_EVEN_PACE", on), "{on:?}");
+        }
+        for off in ["0", "0 ", "off", "False", "no", "\"0\""] {
+            assert!(!on_unless_off("XIAOHU_FG_EVEN_PACE", Some(off)), "{off:?}");
+        }
     }
 
     #[test]
@@ -13241,6 +13353,17 @@ mod midframe_tests {
         assert_eq!(crossing(Some((true, ms(9))), step), Crossing::Inject);
         // The pacer looked first and left the target armed: deep.
         assert_eq!(crossing(None, step), Crossing::Inject);
+    }
+
+    // 2x, 32 ms a frame, and the next frame's two pictures wait behind the
+    // title's own: the step stays 16 ms. By the three that wait it was 8 ms,
+    // and a queue of 5 ms was taken for a deep one.
+    #[test]
+    fn the_next_frames_pictures_do_not_shorten_the_step() {
+        use super::{Crossing, crossing, crossing_step};
+        let step = crossing_step(Some(1), Duration::from_millis(32));
+        assert_eq!(step, Duration::from_millis(16));
+        assert_eq!(crossing(Some((true, Duration::from_millis(5))), step), Crossing::Shallow);
     }
 
     // A 32 ms title frame at 2x (16 ms step) whose generated picture took
@@ -17076,14 +17199,14 @@ mod even_show_tests {
 }
 
 #[cfg(test)]
-mod dlss_history_tests {
-    use super::{DlssHistory, Duration, Instant};
+mod gap_history_tests {
+    use super::{Duration, GapHistory, Instant};
 
     #[test]
     fn steady_rates_reset_only_above_the_larger_limit() {
         let us = Duration::from_micros;
         for (frame, limit) in [(16_667, 100_000), (33_333, 100_000), (50_000, 150_000)] {
-            let mut history = DlssHistory::default();
+            let mut history = GapHistory::default();
             let mut now = Instant::now();
             assert!(history.needs_reset(now, false));
             for _ in 0..60 {
@@ -17104,7 +17227,7 @@ mod dlss_history_tests {
     fn restart_discards_cadence_and_zero_deltas_do_not_change_it() {
         let ms = Duration::from_millis;
         let start = Instant::now();
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         assert!(history.needs_reset(start, true));
         assert!(!history.needs_reset(start, false));
         assert_eq!(history.usual, Duration::ZERO);
@@ -17119,7 +17242,7 @@ mod dlss_history_tests {
 
     #[test]
     fn gradual_slowdown_raises_the_gap_limit() {
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
         assert!(history.needs_reset(now, true));
         for ms in 16..=60 {
@@ -17132,7 +17255,7 @@ mod dlss_history_tests {
     #[test]
     fn sustained_slow_startup_rebases_after_consistent_intervals() {
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
         assert!(history.needs_reset(now, false));
         assert_eq!(history.usual, Duration::ZERO);
@@ -17165,22 +17288,22 @@ mod dlss_history_tests {
 
     #[test]
     fn long_pause_still_resets_after_rebasing_to_a_slow_cadence() {
-        use super::{Generator, frame_reset};
+        use super::frame_reset;
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
-        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        assert!(frame_reset(&mut history, now, true).0);
         for expected in [1, 1, 0, 0] {
             now += ms(300);
-            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), expected);
+            assert_eq!(frame_reset(&mut history, now, false).ngx_value(1), expected);
         }
         assert_eq!(history.usual, ms(300));
 
         now += ms(500);
-        assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+        assert_eq!(frame_reset(&mut history, now, false).ngx_value(1), 0);
         let usual = history.usual;
         now += ms(600);
-        let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+        let reset = frame_reset(&mut history, now, false);
         assert_eq!(reset.ngx_value(1), 1);
         assert_eq!(reset.ngx_value(2), 0);
         assert_eq!(history.usual, usual);
@@ -17189,7 +17312,7 @@ mod dlss_history_tests {
     #[test]
     fn sustained_step_down_rebases_while_hitches_and_long_pauses_still_reset() {
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
         assert!(history.needs_reset(now, false));
         for _ in 0..60 {
@@ -17221,7 +17344,7 @@ mod dlss_history_tests {
         }
 
         // Repeated pauses above MAX_CADENCE (500 ms) never rebase.
-        let mut paused = DlssHistory::default();
+        let mut paused = GapHistory::default();
         let mut pnow = Instant::now();
         assert!(paused.needs_reset(pnow, false));
         for _ in 0..60 {
@@ -17243,51 +17366,50 @@ mod dlss_history_tests {
     }
 
     #[test]
-    fn jittery_step_down_resets_at_most_twice_and_hitches_reach_dlss_eval_only() {
-        use super::{Generator, frame_reset};
+    fn jittery_step_down_resets_at_most_twice_and_a_hitch_drops_one_frame() {
+        use super::frame_reset;
         let ms = Duration::from_millis;
-        let mut history = DlssHistory::default();
+        let mut history = GapHistory::default();
         let mut now = Instant::now();
-        assert!(frame_reset(Generator::Dlss, &mut history, now, true).0);
+        assert!(frame_reset(&mut history, now, true).0);
         for _ in 0..60 {
             now += ms(16);
-            assert_eq!(frame_reset(Generator::Dlss, &mut history, now, false).ngx_value(1), 0);
+            assert_eq!(frame_reset(&mut history, now, false).ngx_value(1), 0);
         }
 
         for (gap, expected) in [(110, 1), (150, 1), (120, 0), (170, 0), (130, 0), (160, 0)] {
             now += ms(gap);
-            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            let reset = frame_reset(&mut history, now, false);
             assert_eq!(reset.ngx_value(1), expected, "gap {gap} ms");
         }
 
-        now += ms(600);
-        assert!(!frame_reset(Generator::Fsr, &mut history, now, false).0);
-        assert_eq!(history.usual, Duration::ZERO);
-        assert!(history.previous.is_none());
-
         // Only the first generated picture after each hitch drops history.
-        assert!(frame_reset(Generator::Dlss, &mut history, now, false).0);
+        now += ms(600);
+        assert!(frame_reset(&mut history, now, true).0);
         for gap in [16; 60].into_iter().chain([300]).chain([16; 10]).chain([300, 16]) {
             now += ms(gap);
-            let reset = frame_reset(Generator::Dlss, &mut history, now, false);
+            let reset = frame_reset(&mut history, now, false);
             assert_eq!(reset.ngx_value(1), u32::from(gap == 300), "gap {gap} ms");
             assert_eq!(reset.ngx_value(2), 0);
         }
     }
 
+    /// DLSS, FSR, and MVFG each receive the same gap-reset decision, with no
+    /// separate per-generator reset path.
     #[test]
-    fn our_own_generator_starts_anew_behind_a_long_gap_as_dlss_does() {
-        use super::{Generator, frame_reset};
-        let ms = Duration::from_millis;
-        let (mut dlss, mut ours) = (DlssHistory::default(), DlssHistory::default());
-        let mut now = Instant::now();
-        assert!(frame_reset(Generator::Mvfg, &mut ours, now, true).0);
-        assert!(frame_reset(Generator::Dlss, &mut dlss, now, true).0);
-        for gap in [20; 60].into_iter().chain([90, 20, 300, 20, 900, 20]) {
-            now += ms(gap);
-            let reset = frame_reset(Generator::Mvfg, &mut ours, now, false).0;
-            assert_eq!(reset, gap >= 300, "gap {gap} ms");
-            assert_eq!(reset, frame_reset(Generator::Dlss, &mut dlss, now, false).0);
+    fn every_generator_is_given_the_reset_after_a_gap() {
+        let source = include_str!("dlssfg.rs").replace('\r', "");
+        let present = source.split("\npub(crate) fn present<").nth(1).unwrap().split("\n}\n").next().unwrap();
+        assert!(present.contains("let decision = frame_reset(&mut gap_history, now, anew);\n    let reset = decision.0;\n"));
+        for (frame, field, count) in [
+            ("Evaluation {", "reset: decision,", 2),
+            ("crate::fsrfg::Frame {", "reset,", 1),
+            ("crate::mvfg::Frame {", "reset,", 2),
+        ] {
+            let given: Vec<_> =
+                present.split(frame).skip(1).map(|rest| rest.split("};").next().unwrap()).collect();
+            assert_eq!(given.len(), count, "{frame}");
+            assert!(given.iter().all(|fields| fields.contains(field)), "{frame}");
         }
     }
 

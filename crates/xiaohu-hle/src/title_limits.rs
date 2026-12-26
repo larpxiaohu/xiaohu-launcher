@@ -20,6 +20,14 @@
 //! Off, because the number is right and the gain is not known: it is one or
 //! two short calls a group, in frames in which more are due than allowed.
 //!
+//! **Sound commands** (`XIAOHU_SOUND_AGE`, 3 = the title's). A frame writes
+//! what it wants of the sound into one of two slots, and the mixer
+//! (`+0x43a6b40`) reads a slot no earlier than three of its mixes after the
+//! frame's stamp. The frame after the next needs the slot again: where two
+//! frames are shorter than that, it waits. The console never gets there. 1 or
+//! 2 lets the mixer read sooner. Off, because the wait has not been measured
+//! and sounds may begin less evenly.
+//!
 //! **Counts** (`XIAOHU_TITLE_LIMIT_COUNTS`, off; changes nothing). Every 5 s
 //! a line that says how often a limit of the title's cut work short, for the
 //! question whether they matter on a PC at all:
@@ -33,10 +41,13 @@
 //!   in a load: the one over the wanted pieces of a list (`+0x2287dc0`) and
 //!   the one that sets up what was loaded (`+0x227c000`);
 //! - the timed calls above: groups asked, groups with more calls due than
-//!   they may make, and groups whose oldest is over 750 ms late.
+//!   they may make, and groups whose oldest is over 750 ms late;
+//! - the sound commands of a frame lie in one of two slots, and a frame waits
+//!   (`+0x3a80b0`) until the mixer has read the one it needs: how many frames
+//!   asked, how many waited over 100 us, all of it together and the longest.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -118,13 +129,40 @@ enum Count {
     Groups,
     GroupsFull,
     GroupsLate,
+    SoundSlots,
+    SoundWaits,
+    SoundUs,
 }
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// The longest physics step, in microseconds.
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+/// The longest wait for a slot for sound commands, in microseconds.
+static SOUND_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 
 fn count(what: Count) {
     COUNTS[what as usize].fetch_add(1, Relaxed);
+}
+
+/// `wait(client)`: until the slot the client writes next has been read. The
+/// frame's one way to it is a jump at the end of a function.
+const SOUND_WAIT: usize = 0x3A_80B0;
+const SOUND_WAIT_JUMP: (usize, [u8; 5]) = (0x3A_80A0, [0xE9, 0x0B, 0x00, 0x00, 0x00]);
+/// Below this it is the asking and not a wait.
+const SOUND_WAIT_US: u64 = 100;
+
+/// In place of the jump: the wait, with its time taken.
+extern "system" fn sound_wait(client: u32) {
+    // SAFETY: the function the jump went to, of this image, with its argument.
+    let original: extern "system" fn(u32) = unsafe { std::mem::transmute(BASE.load(Relaxed) + SOUND_WAIT) };
+    let from = Instant::now();
+    original(client);
+    let us = from.elapsed().as_micros() as u64;
+    count(Count::SoundSlots);
+    if us > SOUND_WAIT_US {
+        count(Count::SoundWaits);
+    }
+    COUNTS[Count::SoundUs as usize].fetch_add(us, Relaxed);
+    SOUND_LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// `end(owner, step, ms)` at the end of a physics step, and its one call.
@@ -209,6 +247,38 @@ extern "system" fn step_end(owner: usize, step: usize, ms: f32) {
     LONGEST_US.fetch_max((ms * 1000.0) as u64, Relaxed);
 }
 
+/// In the mixer, once for each slot: add ecx, 3; cmp eax, ecx; jb: the
+/// slot's stamp and the age against the number of mixes done.
+const SOUND_AGE: [usize; 2] = [0x43A_6BE6, 0x43A_6C9F];
+const SOUND_AGE_CODE: [u8; 7] = [0x83, 0xC1, SOUND_AGE_TITLE, 0x39, 0xC8, 0x72, 0x75];
+const SOUND_AGE_TITLE: u8 = 3;
+
+/// The age asked for, `None` for the title's.
+fn sound_age(value: Option<&std::ffi::OsStr>) -> Option<u8> {
+    xiaohu_core::switch::number_in::<u8>("XIAOHU_SOUND_AGE", value).filter(|age| (1..SOUND_AGE_TITLE).contains(age))
+}
+
+/// Has the mixer read a frame's sound commands after `age` mixes.
+///
+/// # Safety
+/// As [`install`], and the image is of the build above.
+unsafe fn place_sound_age(base: usize, age: u8) {
+    let mut code = SOUND_AGE_CODE;
+    code[2] = age;
+    // SAFETY: mapped code of this build, compared for both slots before either
+    // is written: two ages would let the later frame's commands go first.
+    let known = SOUND_AGE.iter().all(|at| unsafe {
+        std::slice::from_raw_parts((base + at) as *const u8, SOUND_AGE_CODE.len()) == SOUND_AGE_CODE
+    });
+    // SAFETY: one byte of an instruction each, compared; no title thread runs.
+    let placed = |at: &usize| unsafe { xiaohu_loader::patch(base + at, &SOUND_AGE_CODE, &code) };
+    match known.then(|| SOUND_AGE.iter().try_for_each(placed)) {
+        Some(Ok(())) => tracing::info!(age, "title limits: the mixer reads a frame's sound commands sooner (XIAOHU_SOUND_AGE)"),
+        Some(Err(e)) => tracing::warn!("title limits: XIAOHU_SOUND_AGE not placed: {e}"),
+        None => tracing::warn!("title limits: XIAOHU_SOUND_AGE left out: unexpected code"),
+    }
+}
+
 /// Counts for a group that may make `number` timed calls now.
 ///
 /// # Safety
@@ -253,6 +323,8 @@ unsafe fn place_counters(base: usize) {
     unsafe {
         let (at, code) = STEP_END_CALL;
         told(at, xiaohu_loader::call_site(base + at, &code, step_end as *const () as usize));
+        let (at, code) = SOUND_WAIT_JUMP;
+        told(at, xiaohu_loader::jmp_site(base + at, &code, sound_wait as *const () as usize));
         let (at, code) = ROUND_DONE;
         told(at, xiaohu_loader::call_stub(base + at, &code, &counting_round(counter(Count::PhysicsCut))));
         for (at, code, taken, what) in TIME_UP {
@@ -281,6 +353,10 @@ fn tell() {
             call_groups = of(Count::Groups),
             call_groups_full = of(Count::GroupsFull),
             call_groups_late = of(Count::GroupsLate),
+            sound_slots = of(Count::SoundSlots),
+            sound_waits = of(Count::SoundWaits),
+            sound_wait_us = of(Count::SoundUs),
+            sound_wait_longest_us = SOUND_LONGEST_US.swap(0, Relaxed),
             "title limits: 5 s; what was cut short by the title's own limits on a frame (XIAOHU_TITLE_LIMIT_COUNTS)"
         );
     }
@@ -326,18 +402,26 @@ extern "system" fn number(group: usize) -> u32 {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let shares = xiaohu_core::switch::on_either("XIAOHU_TIMED_CALLS_SHARE", "VICTORY_TIMED_CALLS_SHARE");
     let counting = xiaohu_core::switch::on_either("XIAOHU_TITLE_LIMIT_COUNTS", "VICTORY_TITLE_LIMIT_COUNTS");
-    if !shares && !counting {
+    let sound_age = sound_age(std::env::var_os("XIAOHU_SOUND_AGE").as_deref());
+    if !shares && !counting && sound_age.is_none() {
         return;
     }
     if !blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
         tracing::warn!(
-            "title limits: XIAOHU_TIMED_CALLS_SHARE / XIAOHU_TITLE_LIMIT_COUNTS left out: not for this game build (1.0.2.1 only)"
+            "title limits: XIAOHU_TIMED_CALLS_SHARE / XIAOHU_TITLE_LIMIT_COUNTS / XIAOHU_SOUND_AGE left out: not for this              game build (1.0.2.1 only)"
         );
         return;
     }
     BASE.store(base, Relaxed);
     SHARES.store(shares, Relaxed);
     COUNTING.store(counting, Relaxed);
+    if let Some(age) = sound_age {
+        // SAFETY: the caller's image, of the build checked above.
+        unsafe { place_sound_age(base, age) };
+    }
+    if !shares && !counting {
+        return;
+    }
     // SAFETY: the function's first bytes, compared before anything is written;
     // no branch enters them, and no title thread runs yet.
     match unsafe { xiaohu_loader::detour(base + NUMBER, &NUMBER_ENTRY, &[], number as *const () as usize, &OWN_NUMBER) } {
@@ -429,10 +513,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_shorter_sound_age_is_taken() {
+        let read = |v: &str| sound_age(Some(std::ffi::OsStr::new(v)));
+        assert_eq!((read("1"), read("2")), (Some(1), Some(2)));
+        for own in ["", "0", "3", "4", "300", "-1", "soon"] {
+            assert_eq!(read(own), None, "{own:?}");
+        }
+        assert_eq!(sound_age(None), None);
+    }
+
+    #[test]
     fn the_counted_calls_name_the_functions_meant() {
         let (at, call) = STEP_END_CALL;
         let away = i32::from_le_bytes([call[1], call[2], call[3], call[4]]);
         assert_eq!((at + 5).wrapping_add_signed(away as isize), STEP_END);
+        let (at, jump) = SOUND_WAIT_JUMP;
+        let away = i32::from_le_bytes([jump[1], jump[2], jump[3], jump[4]]);
+        assert_eq!((jump[0], (at + 5).wrapping_add_signed(away as isize)), (0xE9, SOUND_WAIT));
         let goals = TIME_UP.map(|(at, code, ..)| {
             assert!(code[0] == 0x0F && code[1] & 0xF0 == 0x80);
             (at + 6).wrapping_add_signed(i32::from_le_bytes([code[2], code[3], code[4], code[5]]) as isize)

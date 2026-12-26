@@ -2073,6 +2073,14 @@ impl Registry {
         }
     }
 
+    /// The entry at `address` while it still has the texture `hosted`. None
+    /// once its memory went ([`release`], which takes no [`EVENT`]): what is
+    /// queued for the texture after that nobody drops any more, and the read
+    /// would put what lies there then into a texture slots still show.
+    fn entry_of(&mut self, address: u64, hosted: &Arc<Hosted>) -> Option<&mut Entry> {
+        self.entries.get_mut(&address).filter(|e| Arc::ptr_eq(&e.hosted, hosted))
+    }
+
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
         let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
@@ -4767,9 +4775,10 @@ pub(crate) fn placed(view: &View) {
                 old.hosted.leave();
             }
             told(address);
-        } else if let Some(e) = r.entries.get_mut(&address)
-            && Arc::ptr_eq(&e.hosted, &hosted)
-        {
+        } else {
+            let Some(e) = r.entry_of(address, &hosted) else {
+                return;
+            };
             (e.hash, e.frame, e.serial, e.kind) = (hash, frame, serial, kind);
             e.last_write = Default::default();
             #[cfg(feature = "diagnostics")]
@@ -6611,7 +6620,229 @@ pub(crate) fn upload_memory(len: u64, title: bool) -> Option<(ID3D12Resource, u6
     }
     // The drains take the same lock.
     let _raised = crate::ceiling::raise();
+    if !title && crate::perf_flags::upload_readers_share() {
+        return upload_shared(len);
+    }
     upload_then(len, Refused::Waits { title }, |_| true, |_, cut| cut)
+}
+
+/// The storage readers' own gate: they run below normal priority, and no
+/// thread of the frame is to wait for one of them.
+static READERS: crate::staging::UploadGate = crate::staging::UploadGate::new();
+const READERS_GATE: &str = "texevents upload arenas, storage readers";
+
+/// The longest a storage reader waits for arenas others make, all its waits
+/// together; then it makes one itself. The system makes heaps one after
+/// another, so whoever stops waiting for a slow one stands behind it all the
+/// same, and all of them would ask at once again. (A heap made alone took 142 ms
+/// at most, one in a burst 200.)
+const READERS_WAIT_MOST: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Since the last [`readers_share_line`]: arenas made for all, readers cut from
+/// one another made, readers that went on alone, microseconds the second kind
+/// took in all, the longest of them.
+static READERS_SHARED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`upload_memory`] for the storage readers with
+/// `XIAOHU_UPLOAD_READERS_SHARE`: one of those that find the arena used up
+/// makes the next, the others wait for it and are cut from it.
+///
+/// Why: at a load every reader finds the one arena full in the same moment.
+/// Each then made an arena of its own and, with no upload heap kept, a heap of
+/// 128 MiB under it; the system makes those one after another. Twelve readers:
+/// 1.5 GiB, the last after 0.6 to 0.8 s, and eleven of the arenas were let go
+/// unused. All they want then is at most twelve times [`OWN_UPLOAD`].
+fn upload_shared(len: u64) -> Option<Cut> {
+    let cut = || with_queue(|q| q.cut(len, None)).map(|(cut, _)| cut);
+    match cut() {
+        Ok(cut) => return Some(cut),
+        Err(Want::Arena) => {
+            let began = std::time::Instant::now();
+            let made_here = std::cell::Cell::new(false);
+            let got = one_for_all(
+                &READERS,
+                READERS_WAIT_MOST,
+                || cut().ok(),
+                || make_upload(Want::Arena),
+                |made| {
+                    ASKING.given();
+                    made_here.set(true);
+                    with_queue(|q| q.cut(len, Some(made))).ok()
+                },
+            );
+            let [made, shared, alone, us, longest] = &READERS_SHARED;
+            if made_here.get() {
+                made.fetch_add(1, Relaxed);
+            } else if got.is_some() {
+                let took = began.elapsed().as_micros() as u64;
+                shared.fetch_add(1, Relaxed);
+                us.fetch_add(took, Relaxed);
+                longest.fetch_max(took, Relaxed);
+            } else {
+                alone.fetch_add(1, Relaxed);
+            }
+            if got.is_some() {
+                return got;
+            }
+        }
+        Err(Want::Own(_)) => (),
+    }
+    // Refused, or waited long enough: asked again as without the switch, and
+    // nobody waits behind that.
+    upload_then(len, Refused::Waits { title: false }, |_| true, |_, cut| cut)
+}
+
+/// The rule of [`upload_shared`], with no lock held while a thread waits or
+/// makes. `cut`: a part of what is there. One thread at a time asks the system
+/// (`make`, once), puts it where the others find it (`install`: its own cut,
+/// and what is let go after the others are woken) and wakes them; refused or
+/// unwinding it wakes them too, and the next one asks. None: this thread was
+/// refused, or waited for `most` and there is still no room.
+/// (More readers than an arena has room for take turns again.)
+fn one_for_all<C, M, S>(
+    gate: &crate::staging::UploadGate,
+    most: std::time::Duration,
+    cut: impl Fn() -> Option<C>,
+    make: impl FnOnce() -> Option<M>,
+    install: impl FnOnce(M) -> Option<(C, S)>,
+) -> Option<C> {
+    use crate::staging::UploadTurn;
+    let began = std::time::Instant::now();
+    let ticket = loop {
+        let turn = gate.turn_with(READERS_GATE, most.saturating_sub(began.elapsed()));
+        // With the turn in hand too: another's may have come between the look
+        // and the turn.
+        if let Some(cut) = cut() {
+            return Some(cut);
+        }
+        match turn {
+            UploadTurn::Make(Some(ticket)) => break ticket,
+            UploadTurn::Make(None) => return None,
+            UploadTurn::Again => (),
+        }
+    };
+    // Heaps made below normal priority took up to 618 ms, and all wait for
+    // this one.
+    let _raised = crate::ceiling::raise_to_be_waited_for();
+    let (cut, spare) = install(make()?)?;
+    drop(ticket);
+    drop(spare);
+    Some(cut)
+}
+
+fn format_readers_share([made, shared, alone, us, longest]: [u64; 5]) -> String {
+    format!(
+        "  storage readers' upload memory (XIAOHU_UPLOAD_READERS_SHARE): {made} arenas made for all, {shared} readers cut \
+         from another's ({:.1} ms in all, the longest {:.1} ms), {alone} went on alone",
+        us as f64 / 1000.0,
+        longest as f64 / 1000.0
+    )
+}
+
+/// One line in the 5-second report, only when a reader found the arena used up
+/// since the last one with `XIAOHU_UPLOAD_READERS_SHARE` on.
+pub(crate) fn readers_share_line() {
+    if READERS_SHARED[..3].iter().all(|n| n.load(Relaxed) == 0) {
+        return;
+    }
+    let now: [u64; 5] = std::array::from_fn(|n| READERS_SHARED[n].swap(0, Relaxed));
+    tracing::info!("{}", format_readers_share(now));
+}
+
+#[cfg(test)]
+mod readers_share_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn part(room: &Mutex<usize>) -> Option<()> {
+        let mut left = room.lock().unwrap();
+        (*left > 0).then(|| *left -= 1)
+    }
+
+    #[test]
+    fn twelve_readers_that_find_the_arena_full_make_only_as_many_as_they_fill() {
+        // An arena holds four cuts, the maker's own among them.
+        let gate = crate::staging::UploadGate::new();
+        let (room, makes, served) = (Mutex::new(0usize), AtomicUsize::new(0), AtomicUsize::new(0));
+        let together = std::sync::Barrier::new(12);
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                s.spawn(|| {
+                    together.wait();
+                    let make = || {
+                        makes.fetch_add(1, Relaxed);
+                        std::thread::sleep(Duration::from_millis(5));
+                        Some(())
+                    };
+                    let install = |()| {
+                        *room.lock().unwrap() = 3;
+                        Some(((), ()))
+                    };
+                    if one_for_all(&gate, LONG, || part(&room), make, install).is_some() {
+                        served.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!((makes.load(Relaxed), served.load(Relaxed)), (3, 12));
+    }
+
+    /// The maker fails, by a refusal or a panic, with another waiting for it:
+    /// that one is woken and makes the arena.
+    #[test]
+    fn a_reader_behind_one_that_fails_makes_the_arena() {
+        for panics in [false, true] {
+            let gate = crate::staging::UploadGate::new();
+            let room = Mutex::new(0usize);
+            let (making, makes_now) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                let (gate, room) = (&gate, &room);
+                let first = s.spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let make = || -> Option<()> {
+                            making.send(()).unwrap();
+                            assert!(gate.wait_until_waiting(1, LONG));
+                            assert!(!panics, "on purpose");
+                            None
+                        };
+                        one_for_all(gate, LONG, || part(room), make, |()| Some(((), ())))
+                    }))
+                });
+                makes_now.recv().unwrap();
+                let got = one_for_all(gate, LONG, || part(room), || Some(()), |()| Some(((), ())));
+                assert!(got.is_some());
+                match first.join().unwrap() {
+                    Ok(got) => assert!(!panics && got.is_none(), "refused: it goes on alone"),
+                    Err(_) => assert!(panics),
+                }
+            });
+            assert_eq!(gate.timeouts(), 0, "woken, not timed out");
+            assert!(gate.try_ticket(READERS_GATE).is_some(), "the turn is free again");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_waited_long_enough_goes_on_alone() {
+        let gate = crate::staging::UploadGate::new();
+        let held = gate.try_ticket(READERS_GATE);
+        assert!(held.is_some());
+        let make = || -> Option<()> { panic!("another makes one") };
+        let got = one_for_all(&gate, Duration::from_millis(5), || None::<()>, make, |()| Some(((), ())));
+        assert!(got.is_none());
+        assert_eq!(gate.timeouts(), 1);
+    }
+
+    #[test]
+    fn the_report_says_who_made_and_who_waited() {
+        assert_eq!(
+            format_readers_share([1, 11, 0, 715_000, 66_400]),
+            "  storage readers' upload memory (XIAOHU_UPLOAD_READERS_SHARE): 1 arenas made for all, 11 readers cut from \
+             another's (715.0 ms in all, the longest 66.4 ms), 0 went on alone"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -11596,6 +11827,40 @@ mod make_ahead_tests {
                 assert!(matches!(state, Bytes::Waiting));
             }
         }
+    }
+
+    /// An event of a texture there already looks its entry up twice, and its
+    /// memory may go in between: then it finds no entry, nor another's.
+    #[test]
+    fn an_entry_whose_memory_went_is_not_filled_again() {
+        let address = 0x7E57_0003_0000;
+        let late = upload(address, false, Bytes::Waiting);
+        let entry = |hosted: &Arc<Hosted>| {
+            hosted.enter();
+            Entry {
+                key: late.shape.desc,
+                first: 0,
+                serial: 1,
+                kind: NEW,
+                shape: late.shape.clone(),
+                hosted: hosted.clone(),
+                last_write: Default::default(),
+                mip_id: None,
+                hash: None,
+                frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }
+        };
+        let mut r = super::Registry::default();
+        r.entries.insert(address, entry(&late.hosted));
+        assert!(r.entry_of(address, &late.hosted).is_some_and(|e| e.serial == 1));
+        r.remove_entry(address);
+        assert!(r.entry_of(address, &late.hosted).is_none(), "released");
+        let other = Hosted::never_made_shell();
+        r.entries.insert(address, entry(&other));
+        assert!(r.entry_of(address, &late.hosted).is_none(), "another texture's");
+        r.remove_entry(address);
     }
 
     /// A release during the read wins over a miss: the upload stays dropped.

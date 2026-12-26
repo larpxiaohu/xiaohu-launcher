@@ -104,6 +104,19 @@ pub fn storage_full(full: bool) {
     }
 }
 
+/// Since the start: reads, the bytes the title got by them, and for how long every reader was
+/// busy (microseconds).
+pub(crate) fn storage_so_far() -> [u64; 3] {
+    let since = FULL_SINCE.load(Relaxed);
+    let now = if since == 0 { 0 } else { (clock_us() + 1).saturating_sub(since) };
+    [READS.load(Relaxed), TITLE_BYTES.load(Relaxed), FULL_US.load(Relaxed) + now]
+}
+
+/// The readers' time at work since the start.
+pub(crate) fn storage_busy_us() -> u64 {
+    BUSY_NS.load(Relaxed) / 1_000
+}
+
 /// Whether someone asks [`load_state`]: without it the readers' idle time
 /// is not noted.
 static STATE_WANTED: AtomicBool = AtomicBool::new(false);
@@ -570,6 +583,7 @@ pub(crate) fn presented(frame: u64) {
         (told, dark, hitch, took, w.judged(held), storage)
     };
     crate::long_frames::presented(frame, now, on_the_hosts_clock(now), took, world, storage);
+    crate::late::presented(frame, world);
     DARK.store(dark && pass > 0, Relaxed);
     if crate::perf_flags::first_start() {
         NO_WORLD.store(dark, Relaxed);

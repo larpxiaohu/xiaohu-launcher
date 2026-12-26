@@ -1156,6 +1156,15 @@ pub(crate) fn present_fence() -> Option<&'static ID3D12Fence> {
     PROXIES.get()?.present.as_ref().map(|present| &present.fence)
 }
 
+/// Of the present queue the last value signalled and the value reached, waiting
+/// for no lock: for `crate::freeze`.
+pub(crate) fn present_stand() -> Option<(u64, u64)> {
+    let fence = present_fence()?;
+    let signalled = PRESENT_SYNC.try_lock().ok()?.signalled;
+    // SAFETY: a plain query of a live fence.
+    Some((signalled, unsafe { fence.GetCompletedValue() }))
+}
+
 /// For a diagnostic line: where a fence whose completed value is
 /// `completed` stands against `target` (`0`: no signal to reach;
 /// [`fence_reached`]).

@@ -125,7 +125,8 @@ fn cache_created<T>(
 /// the list reads the view and again whenever the list used `source` in
 /// another way since (wrote it). False if the copy cannot be made: the view
 /// shows what `placed`'s own host copy holds.
-pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+pub(crate) fn alias(list: &HostList, placed: This, source: &crate::resource::Pinned) -> bool {
+    let source = source.get();
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     let seen_generation = THROUGH_GENERATION.load(std::sync::atomic::Ordering::Acquire);

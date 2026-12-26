@@ -6,7 +6,9 @@ param(
     [int]$MB = 2048,
     [string]$Exe = '',
     [switch]$AllowExistingProfile,
-    [switch]$NoPause
+    [switch]$NoPause,
+    # The folder for XIAOHU_NV_DXCACHE_DIR=auto, handed to the Administrator step by the one that asked for it.
+    [string]$DxCacheDir = ''
 )
 
 $ErrorActionPreference = 'Continue'
@@ -79,6 +81,18 @@ $dxArgs = @()
 if ((Get-Command Read-VictorySettingsMap -ErrorAction SilentlyContinue) -and (Get-Command Get-NvDxcacheProfileArgs -ErrorAction SilentlyContinue)) {
     try { $dxArgs = @(Get-NvDxcacheProfileArgs (Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt'))) } catch { $dxArgs = @() }
 }
+# auto: nv-dxcache in the cache folder of the user who plays, by its name. The Administrator step can run as another Windows
+# user, and --isolate-dxcache would then name a folder the game can neither read nor write.
+if ($dxArgs -contains '--isolate-dxcache') {
+    if (-not $DxCacheDir) {
+        try {
+            $dxMap = Read-VictorySettingsMap (Join-Path $repo 'victory-settings.txt')
+            $dxCache = Get-CacheDir (Get-NamedLine 'CACHE_DIR' $dxMap) $repo $dxMap
+            if ($dxCache) { $DxCacheDir = Join-Path $dxCache 'nv-dxcache'; [void][IO.Directory]::CreateDirectory($DxCacheDir) }
+        } catch { }
+    }
+    if ($DxCacheDir) { $dxArgs = @('--dxcache-dir', $DxCacheDir) + @($dxArgs | Where-Object { $_ -ne '--isolate-dxcache' }) }
+}
 
 $xiaohuBrand = if (Get-Command Get-XiaohuBrand -ErrorAction SilentlyContinue) { Get-XiaohuBrand $repo } else { 'Xiaohu' }
 
@@ -109,6 +123,7 @@ if (-not (Test-IsAdministrator)) {
     )
     if ($AllowExistingProfile) { $elevArgs += '-AllowExistingProfile' }
     if ($NoPause) { $elevArgs += '-NoPause' }
+    if ($DxCacheDir) { $elevArgs += @('-DxCacheDir', "`"$DxCacheDir`"") }
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList $elevArgs
         $rc = if ($null -ne $proc) { [int]$proc.ExitCode } else { 1 }

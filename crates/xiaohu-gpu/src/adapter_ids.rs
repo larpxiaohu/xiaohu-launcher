@@ -26,7 +26,8 @@ pub(crate) type Ids = (u32, u32);
 pub(crate) fn desc(adapter: &IDXGIAdapter1) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
     // SAFETY: a live adapter fills a descriptor of value fields.
     let told = unsafe { adapter.GetDesc1() }?;
-    if crate::host::on_wine() {
+    // (With the player's AMDNR in the process every adapter was asked before it came: `keep`.)
+    if crate::host::on_wine() && !crate::mfg::radeon_tool() {
         return Ok(told);
     }
     let desc = corrected(told, kernel_ids(told.AdapterLuid));
@@ -52,6 +53,15 @@ pub(crate) fn desc(adapter: &IDXGIAdapter1) -> windows::core::Result<DXGI_ADAPTE
 pub(crate) fn told_ids(adapter: &IDXGIAdapter1) -> Option<Ids> {
     // SAFETY: a live adapter fills a descriptor of value fields.
     unsafe { adapter.GetDesc1() }.ok().map(|d| (d.VendorId, d.DeviceId))
+}
+
+/// The ids of the card `adapter` is on, kept for every later answer: for the time before a DLL that
+/// makes DXGI name another is loaded.
+pub(crate) fn keep(adapter: &IDXGIAdapter1) -> Option<Ids> {
+    let own = desc(adapter).ok()?;
+    let ids = (own.VendorId, own.DeviceId);
+    let key = (own.AdapterLuid.LowPart, own.AdapterLuid.HighPart);
+    remember(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), key, Some(ids))
 }
 
 /// `told` with the card's own ids where `ids`, the kernel's, are of another vendor of cards.
@@ -80,10 +90,11 @@ fn corrected(told: DXGI_ADAPTER_DESC1, ids: Option<Ids>) -> DXGI_ADAPTER_DESC1 {
     desc
 }
 
+static ASKED: Mutex<Vec<((u32, i32), Option<Ids>)>> = Mutex::new(Vec::new());
+
 /// The ids Windows' graphics kernel has for the adapter `luid`, kept once asked for: `None`
 /// where it does not say.
 fn kernel_ids(luid: LUID) -> Option<Ids> {
-    static ASKED: Mutex<Vec<((u32, i32), Option<Ids>)>> = Mutex::new(Vec::new());
     let key = (luid.LowPart, luid.HighPart);
     let asked = || ASKED.lock().unwrap_or_else(|e| e.into_inner());
     let known = asked().iter().find(|(k, _)| *k == key).map(|&(_, ids)| ids);

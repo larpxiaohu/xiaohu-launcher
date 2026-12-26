@@ -451,6 +451,11 @@ fn send_marker(active: &ActiveContext, frame: u32, kind: Marker) -> Result<(), X
     if res == XELL_RESULT_SUCCESS { Ok(()) } else { Err(res) }
 }
 
+/// Whether XeLL sleeps before the ticks of this run.
+pub(crate) fn is_active() -> bool {
+    SESSION.active.load(Ordering::Acquire)
+}
+
 /// Update thread: before the title's in-game tick (`xellSleep` + `SIMULATION_START` + `INPUT_SAMPLE`).
 pub fn tick_begin() {
     if !SESSION.active.load(Ordering::Acquire) {

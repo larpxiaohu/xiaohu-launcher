@@ -23,18 +23,38 @@ if /i "%~1"=="selftest" (
 )
 rem Windows can be told to run no scripts at all, over the Bypass below. The hidden window would end without a word.
 set "RULE=SOFTWARE\Policies\Microsoft\Windows\PowerShell"
-if "%PSH%"=="pwsh" set "RULE=SOFTWARE\Policies\Microsoft\PowerShellCore"
+set "CORE=SOFTWARE\Policies\Microsoft\PowerShellCore"
+if "%PSH%"=="pwsh" set "RULE=%CORE%"
+rem PowerShell 7 can be told to take the rule of Windows PowerShell.
+if "%PSH%"=="pwsh" for %%R in (HKLM HKCU) do (
+  reg query "%%R\%CORE%" /v UseWindowsPowerShellPolicySetting 2>nul | findstr /r /i /c:"REG_DWORD *0x1$" >nul && set "RULE=SOFTWARE\Policies\Microsoft\Windows\PowerShell"
+)
 set "BLOCKED="
+set "REMOTE="
 rem The PC's rule counts before the user's: one of the PC that allows scripts is not overruled.
 set "SEEN="
 for %%R in (HKLM HKCU) do if not defined SEEN (
   reg query "%%R\%RULE%" /v EnableScripts >nul 2>nul && set "SEEN=1"
   reg query "%%R\%RULE%" /v ExecutionPolicy 2>nul | findstr /r /i /c:"REG_SZ *AllSigned" /c:"REG_SZ *Restricted" >nul && set "BLOCKED=1"
+  reg query "%%R\%RULE%" /v ExecutionPolicy 2>nul | findstr /r /i /c:"REG_SZ *RemoteSigned" >nul && set "REMOTE=1"
   reg query "%%R\%RULE%" /v EnableScripts 2>nul | findstr /r /i /c:"REG_DWORD *0x0" >nul && set "BLOCKED=1"
 )
 if defined BLOCKED (
   echo A rule on this PC stops all PowerShell scripts, so the launcher cannot start.
   echo The rule is called "Turn on Script Execution" ^(ExecutionPolicy^).
+  echo On a work or school PC, please ask the person who looks after it.
+  pause
+  exit /b 1
+)
+rem RemoteSigned stops the scripts that carry the mark of a download, which Windows puts on every file out of a downloaded zip.
+if defined REMOTE (
+  (findstr /r /c:"ZoneId=[34]" < "%PS1%:Zone.Identifier") >nul 2>nul && set "BLOCKED=1"
+)
+if defined BLOCKED (
+  echo A rule on this PC stops PowerShell scripts that came from the internet, so the launcher cannot start.
+  echo The rule is called "Turn on Script Execution" ^(ExecutionPolicy RemoteSigned^).
+  echo Right-click the zip you downloaded, choose Properties, tick Unblock and click OK.
+  echo Then extract it again ^(Extract All^) and start Xiaohu-Launcher.cmd from the new folder.
   echo On a work or school PC, please ask the person who looks after it.
   pause
   exit /b 1

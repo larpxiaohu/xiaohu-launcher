@@ -52,6 +52,7 @@ function Get-File([string]$Url, [string]$To) {
 function Get-Range([string]$Url, [long]$First, [long]$Last) {
     $q = [Net.HttpWebRequest]::Create($Url)
     $q.UserAgent = 'get-nvidia-sdks'
+    if ($q.Proxy) { $q.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
     $q.AddRange($First, $Last)
     $r = $q.GetResponse()
     try {
@@ -68,6 +69,7 @@ function Get-Range([string]$Url, [long]$First, [long]$Last) {
 function Get-FromZip([string]$Url, [string]$Want, [string]$Into) {
     # Where the file really is (the download address redirects), and how long it is.
     $h = [Net.HttpWebRequest]::Create($Url); $h.Method = 'HEAD'; $h.UserAgent = 'get-nvidia-sdks'
+    if ($h.Proxy) { $h.Proxy.Credentials = [Net.CredentialCache]::DefaultNetworkCredentials }
     $r = $h.GetResponse(); $real = $r.ResponseUri.AbsoluteUri; $length = $r.ContentLength; $r.Close()
     $tailLen = [Math]::Min($length, 2MB)
     $tail = Get-Range $real ($length - $tailLen) ($length - 1)
@@ -163,7 +165,10 @@ if (-not $missing) {
         $zip = Join-Path $sdk "streamline-sdk-$StreamlineTag.zip"
         Get-File $url $zip
         $into = Join-Path $sdk 'streamline-unpacked'
-        Expand-Archive -LiteralPath $zip -DestinationPath $into -Force -ErrorAction Stop
+        # Not Expand-Archive: in a folder with [ ] in its name it fails on what a broken-off run left there.
+        if (Test-Path -LiteralPath $into) { Remove-Item -LiteralPath $into -Recurse -Force -ErrorAction Stop }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path -LiteralPath $zip).ProviderPath, (Join-Path (Resolve-Path -LiteralPath $sdk).ProviderPath 'streamline-unpacked'))
         $found = Get-ChildItem -LiteralPath $into -Recurse -Filter 'sl.interposer.dll' |
             Where-Object { $_.FullName -match '\\bin\\x64\\sl\.interposer\.dll$' -and $_.FullName -notmatch '\\development\\' } |
             Select-Object -First 1

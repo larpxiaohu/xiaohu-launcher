@@ -291,6 +291,41 @@ function Test-LeftOutOfBackup($Part) {
     return $Part.PSIsContainer -and ($Part.Name -in 'temp', 'save-backups' -or $Part.Name -like '.tmp-*' -or $Part.Name -like '.import-apply-*' -or $Part.Name -like 'import-not-applied-*')
 }
 
+# The folders of a title's playthroughs but the first (crates\xiaohu-hle\src\playthroughs.rs): playthroughs\<id>, each with a
+# title folder of its own. None where the player has made none.
+function Get-PlaythroughIds([string]$Title) {
+    if (-not [IO.Directory]::Exists("$Title\playthroughs")) { return }
+    foreach ($d in [IO.Directory]::GetDirectories("$Title\playthroughs")) { $id = [IO.Path]::GetFileName($d); if ($id -match '^p\d{8}-\d{6}(-\d+)?$') { $id } }
+}
+
+# How long what lies below the data folder can be (ConvertTo-LongPath): a playthrough's saves lie some 45 characters deeper.
+function Get-BelowDataDir([string]$DataDir, [string]$TitleId) {
+    if ([IO.Directory]::Exists("$((ConvertTo-LongPath $DataDir).TrimEnd('\'))\$TitleId\playthroughs")) { return 210 }
+    return 160
+}
+
+# What a backup takes from where to where: the title's folder, that of 00000000 if the game may still play from it, and each
+# playthrough's title folder with the small files that name it and say which one is chosen (Files: only the files of it).
+function Get-BackupSets([string]$DataDir, [string]$Destination, [string]$TitleId) {
+    $title = "$DataDir\$TitleId"
+    if (Test-Path -LiteralPath $title -PathType Container) {
+        @{ From = $title; To = $Destination; Files = $false }
+        $ids = @(Get-PlaythroughIds $title)
+        if ([IO.Directory]::Exists("$title\playthroughs")) { @{ From = "$title\playthroughs"; To = "$Destination\playthroughs"; Files = $true } }
+        foreach ($id in $ids) {
+            @{ From = "$title\playthroughs\$id"; To = "$Destination\playthroughs\$id"; Files = $true }
+            if ([IO.Directory]::Exists("$title\playthroughs\$id\$TitleId")) { @{ From = "$title\playthroughs\$id\$TitleId"; To = "$Destination\playthroughs\$id\$TitleId"; Files = $false } }
+        }
+    }
+    if (Test-ZeroIdSaves $DataDir $TitleId) { @{ From = "$DataDir\00000000"; To = "$Destination\00000000"; Files = $false } }
+}
+
+# Whether a part of such a folder is left to another set, or out of the backup.
+function Test-NotInSet($Set, $Part) {
+    if ($Set.Files) { return $Part.PSIsContainer }
+    return (Test-LeftOutOfBackup $Part) -or ($Part.PSIsContainer -and $Part.Name -eq 'playthroughs')
+}
+
 # Whether Backup-GameSaves has a file to copy. The first start makes empty folders before the game saves anything: those
 # are no saves. A folder that cannot be read counts as one with files, so that it is not passed over without a word.
 function Test-AnyToBackUp([string]$DataDir, [string]$TitleId = '7952987A') {
@@ -310,11 +345,11 @@ function Test-AnyToBackUp([string]$DataDir, [string]$TitleId = '7952987A') {
 
 # The bytes Backup-GameSaves would copy, without the older zips it keeps once. What cannot be read counts as nothing.
 function Get-SaveBackupBytes([string]$DataDir, [string]$TitleId = '7952987A') {
-    $DataDir = (ConvertTo-LongPath $DataDir).TrimEnd('\')
+    $DataDir = (ConvertTo-LongPath $DataDir (Get-BelowDataDir $DataDir $TitleId)).TrimEnd('\')
     $sum = [int64]0
-    foreach ($title in @("$DataDir\$TitleId") + @(if (Test-ZeroIdSaves $DataDir $TitleId) { "$DataDir\00000000" })) {
-        foreach ($part in @(Get-ChildItem -LiteralPath $title -Force -ErrorAction SilentlyContinue)) {
-            if (Test-LeftOutOfBackup $part) { continue }
+    foreach ($set in @(Get-BackupSets $DataDir '' $TitleId)) {
+        foreach ($part in @(Get-ChildItem -LiteralPath $set.From -Force -ErrorAction SilentlyContinue)) {
+            if (Test-NotInSet $set $part) { continue }
             foreach ($f in @(if ($part.PSIsContainer) { Get-ChildItem -LiteralPath $part.FullName -Recurse -File -Force -ErrorAction SilentlyContinue } else { $part })) { $sum += $f.Length }
         }
     }
@@ -341,17 +376,15 @@ function Backup-GameSaves {
         [string]$TitleId = '7952987A'
     )
     $out = @{ Files = 0; Bad = 0; Other = 0; Kept = 0 }
-    $DataDir = (ConvertTo-LongPath $DataDir).TrimEnd('\')
-    $Destination = (ConvertTo-LongPath $Destination).TrimEnd('\')
+    $below = Get-BelowDataDir $DataDir $TitleId
+    $DataDir = (ConvertTo-LongPath $DataDir $below).TrimEnd('\')
+    $Destination = (ConvertTo-LongPath $Destination $below).TrimEnd('\')
     $title = "$DataDir\$TitleId"
-    $sets = @()
-    if (Test-Path -LiteralPath $title -PathType Container) { $sets += @{ From = $title; To = $Destination } }
-    if (Test-ZeroIdSaves $DataDir $TitleId) { $sets += @{ From = "$DataDir\00000000"; To = "$Destination\00000000" } }
-    foreach ($set in $sets) {
+    foreach ($set in @(Get-BackupSets $DataDir $Destination $TitleId)) {
         $null = New-Item -ItemType Directory -Force -Path $set.To -ErrorAction Stop
         $base = (Get-Item -LiteralPath $set.From -Force -ErrorAction Stop).FullName.TrimEnd('\')
         foreach ($part in @(Get-ChildItem -LiteralPath $base -Force -ErrorAction Stop)) {
-            if (Test-LeftOutOfBackup $part) { continue }
+            if (Test-NotInSet $set $part) { continue }
             $vital = $part.PSIsContainer -and $part.Name -in 'saves', 'storage'
             try { Copy-Item -LiteralPath $part.FullName -Destination $set.To -Recurse -Force -ErrorAction Stop }
             catch {
@@ -371,9 +404,10 @@ function Backup-GameSaves {
             }
         }
     }
-    $older = "$title\save-backups"
-    if ($KeptRoot -and (Test-Path -LiteralPath $older -PathType Container)) {
-        $keptDir = ConvertTo-LongPath "$($KeptRoot.TrimEnd('\'))\$TitleId-imports" 190
+    foreach ($id in @('') + @(Get-PlaythroughIds $title)) {
+        $older = if ($id) { "$title\playthroughs\$id\$TitleId\save-backups" } else { "$title\save-backups" }
+        if (-not $KeptRoot -or -not (Test-Path -LiteralPath $older -PathType Container)) { continue }
+        $keptDir = ConvertTo-LongPath "$($KeptRoot.TrimEnd('\'))\$TitleId-imports$(if ($id) { "\$id" })" 190
         foreach ($item in @(Get-ChildItem -LiteralPath $older -Force -ErrorAction SilentlyContinue)) {
             # The game's own copies, which it renews; half-done ones; and this launcher's, if its folder is this one.
             if ($item.Name -match '^saves-\d{8}-\d{6}(-[1-9]\d*)?$' -or $item.Name -like '.tmp-*' -or $item.Name -like "$TitleId-*") { continue }
@@ -406,6 +440,7 @@ function New-StartBackup {
         [Parameter(Mandatory)][string]$DataDir,
         [Parameter(Mandatory)][string]$Root,
         [string]$TitleId = '7952987A',
+        [string]$Suffix = 'before-nvidia',
         $FreeBytes = $null,
         [scriptblock]$Copy = { param($From, $To, $Kept, $Id) Backup-GameSaves -DataDir $From -Destination $To -KeptRoot $Kept -TitleId $Id }
     )
@@ -414,7 +449,14 @@ function New-StartBackup {
     if ($free -ge 0 -and $free -lt $need) {
         return @{ Skipped = "the drive of $Root has only $(Format-BackupByteSize $free) free, $(Format-BackupByteSize $need) are needed" }
     }
-    $dst = "$($Root.TrimEnd('\'))\$('{0}-{1:yyyyMMdd-HHmmss}-before-nvidia' -f $TitleId, (Get-Date))"
+    $baseName = '{0}-{1:yyyyMMdd-HHmmss}-{2}' -f $TitleId, (Get-Date), $Suffix
+    $dst = "$($Root.TrimEnd('\'))\$baseName"
+    if (Test-Path -LiteralPath (ConvertTo-LongPath $dst)) {
+        for ($seq = 1; $seq -lt 1000; $seq++) {
+            $cand = "$($Root.TrimEnd('\'))\$baseName-$seq"
+            if (-not (Test-Path -LiteralPath (ConvertTo-LongPath $cand))) { $dst = $cand; break }
+        }
+    }
     $made = $false
     try {
         $null = New-Item -ItemType Directory -Path (ConvertTo-LongPath $dst) -ErrorAction Stop
@@ -439,7 +481,7 @@ function New-StartBackup {
         if ($made -and $full) {
             try { Remove-Item -LiteralPath (ConvertTo-LongPath $dst) -Recurse -Force -ErrorAction Stop; $made = $false } catch { }
         }
-        if ($made) { try { Rename-Item -LiteralPath (ConvertTo-LongPath $dst) -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { } }
+        if ($made -and $Suffix -notlike '*-incomplete') { try { Rename-Item -LiteralPath (ConvertTo-LongPath $dst) -NewName ((Split-Path -Leaf $dst) + '-incomplete') -ErrorAction Stop } catch { } }
         return @{ Skipped = $why }
     }
 }
@@ -469,6 +511,117 @@ function Find-BackupRoot([string[]]$Named = @(), [string[]]$Roots = @()) {
     }
     foreach ($p in $passed) { Write-Host "The backup folder you named cannot be used: $p." }
     return ''
+}
+
+# Whether the saves are copied again after the game closes: off unless XIAOHU_SAVE_BACKUP_AFTER=1 (or VICTORY_SAVE_BACKUP_AFTER=1).
+function Test-AfterPlayBackupEnabled([string]$XiaohuVal = "$($env:XIAOHU_SAVE_BACKUP_AFTER)", [string]$VictoryVal = "$($env:VICTORY_SAVE_BACKUP_AFTER)") {
+    $raw = $XiaohuVal.Trim()
+    if (-not $raw) { $raw = $VictoryVal.Trim() }
+    return $raw.ToLowerInvariant() -in @('1', 'on', 'true', 'yes')
+}
+
+# Deterministic SHA-256 digest of all vital save files (saves + storage of every playthrough, plus 00000000 when active).
+# Returns '' when no vital files exist, or $null if any file cannot be read. A game that starts meanwhile can still write,
+# rename and delete each file while it is read here.
+function Get-SaveTreeDigest {
+    param(
+        [Parameter(Mandatory)][string]$DataDir,
+        [string]$TitleId = '7952987A'
+    )
+    $DataDir = (ConvertTo-LongPath $DataDir (Get-BelowDataDir $DataDir $TitleId)).TrimEnd('\')
+    $roots = @(
+        @{ Prefix = $TitleId; Path = "$DataDir\$TitleId" }
+    )
+    # A list of the playthroughs that cannot be read is no digest either: "nothing changed" would be a guess.
+    try { $ids = @(Get-PlaythroughIds "$DataDir\$TitleId") } catch { return $null }
+    foreach ($id in $ids) { $roots += @{ Prefix = "$TitleId/playthroughs/$id"; Path = "$DataDir\$TitleId\playthroughs\$id\$TitleId" } }
+    if (Test-ZeroIdSaves $DataDir $TitleId) {
+        $roots += @{ Prefix = '00000000'; Path = "$DataDir\00000000" }
+    }
+    $entries = New-Object 'System.Collections.Generic.List[string]'
+    $fileSha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($r in $roots) {
+            if (-not [IO.Directory]::Exists($r.Path)) { continue }
+            $base = (Get-Item -LiteralPath $r.Path -Force -ErrorAction Stop).FullName.TrimEnd('\')
+            foreach ($sub in 'saves', 'storage') {
+                $subPath = "$base\$sub"
+                if (-not [IO.Directory]::Exists($subPath)) { continue }
+                foreach ($f in @(Get-ChildItem -LiteralPath $subPath -Recurse -File -Force -ErrorAction Stop)) {
+                    $rel = ($r.Prefix + $f.FullName.Substring($base.Length)).Replace('\', '/').ToLowerInvariant()
+                    $stream = [IO.File]::Open($f.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+                    try {
+                        $h = [BitConverter]::ToString($fileSha.ComputeHash($stream)).Replace('-', '')
+                    } finally {
+                        $stream.Dispose()
+                    }
+                    $entries.Add("$rel|$($f.Length)|$h")
+                }
+            }
+        }
+    } catch {
+        return $null
+    } finally {
+        $fileSha.Dispose()
+    }
+    if ($entries.Count -eq 0) { return '' }
+    $arr = $entries.ToArray()
+    [Array]::Sort($arr, [StringComparer]::Ordinal)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes(($arr -join "`n"))
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', ''))
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+# The backup after the game closed, in a new folder <title>-<date>-<time>-after-play under $Root. The folder is called
+# ...-after-play-incomplete until every file in it was compared and the saves are still those that were there before the copy:
+# one that is cut short (the window closed, the PC off) never passes for a whole one, and no other backup is touched. This
+# deletes nothing. None is made when the saves are those of $PreviousDigest, while a game still runs after $Seconds, or
+# when there is more than $MostBytes to copy: nobody is to wait for it, and the next start copies the saves in any case.
+# Two tries at most, the second only within $Seconds. $FreeBytes, $IsRunning and $AfterCopy: for the self test.
+function New-CloseBackup {
+    param(
+        [Parameter(Mandatory)][string]$DataDir,
+        [Parameter(Mandatory)][string]$Root,
+        [string]$TitleId = '7952987A',
+        [string]$PreviousDigest = '',
+        [double]$Seconds = 2,
+        [int64]$MostBytes = 64MB,
+        $FreeBytes = $null,
+        [scriptblock]$IsRunning = { [bool](Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) },
+        [scriptblock]$AfterCopy = $null
+    )
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (& $IsRunning) {
+        if ($clock.Elapsed.TotalSeconds -ge $Seconds) { return @{ Skipped = 'the game is still running' } }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not (Test-AnyToBackUp $DataDir $TitleId)) { return @{ Skipped = 'there are no saves' } }
+    $before = Get-SaveTreeDigest -DataDir $DataDir -TitleId $TitleId
+    if ($PreviousDigest -and $before -ceq $PreviousDigest) { return @{ Same = $true } }
+    $bytes = Get-SaveBackupBytes $DataDir $TitleId
+    if ($bytes -gt $MostBytes) { return @{ Skipped = "$(Format-BackupByteSize $bytes) would take too long now; the next start copies them" } }
+    for ($try = 1; $try -eq 1 -or ($try -eq 2 -and $clock.Elapsed.TotalSeconds -lt $Seconds); $try++) {
+        $copied = New-StartBackup -DataDir $DataDir -Root $Root -TitleId $TitleId -Suffix 'after-play-incomplete' -FreeBytes $FreeBytes
+        if ($copied.Skipped) { return $copied }
+        if ($copied.Bad) { return @{ Skipped = "$($copied.Bad) of $($copied.Files) files are not as in the saves" } }
+        if ($null -ne $AfterCopy) { & $AfterCopy $try $copied.Folder }
+        $after = Get-SaveTreeDigest -DataDir $DataDir -TitleId $TitleId
+        if ($before -and $before -ceq $after) {
+            $whole = (Split-Path -Leaf $copied.Folder) -replace '-incomplete(-\d+)?$', ''
+            $name = $whole
+            for ($n = 1; $n -lt 1000 -and (Test-Path -LiteralPath (ConvertTo-LongPath "$($Root.TrimEnd('\'))\$name")); $n++) { $name = "$whole-$n" }
+            try { Rename-Item -LiteralPath (ConvertTo-LongPath $copied.Folder) -NewName $name -ErrorAction Stop }
+            catch { return @{ Skipped = "the finished copy could not be given its name: $($_.Exception.Message)" } }
+            $copied.Folder = "$($Root.TrimEnd('\'))\$name"
+            return $copied
+        }
+        $before = $after
+    }
+    return @{ Skipped = 'the saves changed while they were copied' }
 }
 
 if ($MyInvocation.InvocationName -eq '.') { return }
@@ -580,6 +733,7 @@ $slCustom = [bool]($env:VICTORY_STREAMLINE_DIR -or $env:XIAOHU_DLSS_PATH)
 # The checks play-foxhound.ps1 makes before the game loads (scripts\launch-checks.ps1; GPU scheduling read there).
 $checks = $false
 try { . (Join-Path $PSScriptRoot 'launch-checks.ps1'); $checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) } catch { }
+if ($checks -and $GameDir -and -not $RecommendedMenuMode) { Set-FoundGameDir (Resolve-Path -LiteralPath $GameDir).ProviderPath }
 $victory = if ($checks -and (Get-Command Resolve-XiaohuExe -ErrorAction SilentlyContinue)) { Resolve-XiaohuExe $repo 'release' } else { '' }
 if (-not $victory) {
     $v1 = Join-Path $repo 'target\release\victory.exe'
@@ -768,7 +922,10 @@ if ($Check) {
     }
     exit 0
 }
-if (Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue) { Write-Host 'The game is already running. Close it first.'; exit 1 }
+# The game or a shader build; not one of the short helper runs the launcher window makes of the same program (shader-key,
+# nv-profile, ...), which stopped a start made while one of them was still at work.
+$running = @(if ($checks -and (Get-Command Get-GameProcesses -ErrorAction SilentlyContinue)) { Get-GameProcesses -IncludeBuilds } else { Get-Process -Name victory, xiaohu -ErrorAction SilentlyContinue })
+if ($running.Count) { Write-Host 'The game is already running. Close it first.'; exit 1 }
 
 if ($PreloadOnly) {
     $env:VICTORY_GAME_DIR = $GameDir
@@ -797,6 +954,17 @@ if ($checks -and (Get-Command Get-FolderTrouble -ErrorAction SilentlyContinue)) 
     if ($trouble) { Write-Host $trouble; exit 1 }
 }
 
+# XIAOHU_LAUNCH_FAST: what play-foxhound.ps1 reads of this PC before the game loads is read beside the backup, and the card
+# found above is handed on. The backup waits for neither.
+$global:XiaohuStartAhead = $null
+if ($checks -and (Get-Command Test-LaunchFast -ErrorAction SilentlyContinue)) {
+    $fastMenu = Read-VictorySettingsMap $menuFile
+    if (Test-LaunchFast $fastMenu) {
+        $global:XiaohuStartAhead = @{ Adapter = $adapter; Card = $selectedCard
+            Readings = Start-ReadingsAhead ([IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $gameExe).ProviderPath)) (Get-CacheDir (Get-NamedLine 'CACHE_DIR' $fastMenu) $repo $fastMenu) }
+    }
+}
+
 # 2. Saves backup, verified file by file.
 # Where: XIAOHU_SAVE_BACKUPS (or VICTORY_SAVE_BACKUPS) when set; else a backup folder an earlier version already made (the root of D: or the
 # user's folder); else %LOCALAPPDATA%\victory\save-backups. A folder that cannot be written is passed over (a D:
@@ -807,10 +975,14 @@ if ($checks -and (Get-Command Get-FolderTrouble -ErrorAction SilentlyContinue)) 
 # ever wrote (30 to 40 MB each). They were copied and read twice for their hashes at every start, and kept in every
 # backup: on one PC 458 of 466 MB, about 4 seconds a start and 76 GB of backups (22 Dec 2026).
 # The saves are taken from the folder this start hands to the game (Get-GameDataDir), not from a fixed one.
+$backupDataDir = ''
+$backupRoot = ''
+$preStartDigest = ''
 if (-not $NoBackup) {
     $dataDir = ''
     if ($checks -and (Get-Command Get-GameDataDir -ErrorAction SilentlyContinue)) { $dataDir = Get-GameDataDir (Read-VictorySettingsMap $menuFile) $repo }
     if (-not $dataDir) { $dataDir = Join-Path $env:LOCALAPPDATA 'victory\data' }
+    $backupDataDir = $dataDir
     $src = Join-Path $dataDir '7952987A'
     if (-not (Test-AnyToBackUp $dataDir)) {
         Write-Host "No saves yet in $dataDir (normal before the first start): nothing to back up."
@@ -822,6 +994,7 @@ if (-not $NoBackup) {
         }
         $roots += (Join-Path $env:LOCALAPPDATA 'victory\save-backups')
         $root = Find-BackupRoot @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS) $roots
+        $backupRoot = $root
         $copied = $null
         if ($root) {
             $copied = New-StartBackup -DataDir $dataDir -Root $root
@@ -840,6 +1013,7 @@ if (-not $NoBackup) {
                 exit 1
             }
             Write-Host "Saves backed up and checked: $dst ($($copied.Files) files)"
+            if (Test-AfterPlayBackupEnabled) { $preStartDigest = "$(Get-SaveTreeDigest -DataDir $dataDir)" }
             if ($copied.Kept) { Write-Host "  Older import zips and recovered saves kept once in $(Join-Path $root '7952987A-imports') ($($copied.Kept) new)." }
             if ($copied.Other) { Write-Host "  $($copied.Other) other file(s) (logs, settings, older zips) could not be copied; the saves are whole." }
         }
@@ -926,3 +1100,16 @@ if ($opts.FrameGen -and $amdFsr4) {
     }
 }
 & (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Exe $gameExe -Build release @opts
+
+# 5. The saves once more, now that the game has closed (XIAOHU_SAVE_BACKUP_AFTER=1; off by default). Not when it closed only
+# to start again. Whatever goes wrong here is said and changes nothing else.
+if (-not $NoBackup -and $backupDataDir -and (Test-AfterPlayBackupEnabled) -and -not ($env:LOCALAPPDATA -and (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'victory\menu-restarted.txt') -PathType Leaf))) {
+    try {
+        # (The first start of all had no saves yet, and looked for no folder.)
+        if (-not $backupRoot) { $backupRoot = Find-BackupRoot @($env:XIAOHU_SAVE_BACKUPS, $env:VICTORY_SAVE_BACKUPS) @(Join-Path $env:LOCALAPPDATA 'victory\save-backups') }
+        $late = if ($backupRoot) { New-CloseBackup -DataDir $backupDataDir -Root $backupRoot -PreviousDigest $preStartDigest } else { @{ Skipped = 'no backup folder could be written' } }
+        if ($late.Same) { Write-Host 'The saves are the same as before the start: no second backup.' }
+        elseif ($late.Skipped) { Write-Host "Saves NOT copied after play ($($late.Skipped))." }
+        else { Write-Host "Saves copied and checked after play: $($late.Folder) ($($late.Files) files)" }
+    } catch { Write-Host "Saves NOT copied after play ($($_.Exception.Message))." }
+}

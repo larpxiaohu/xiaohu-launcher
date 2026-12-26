@@ -72,7 +72,9 @@ pub(super) fn waits_for_nobody(key: &str) -> bool {
 /// first start was ended before the world. A whole catalog lacks some (about
 /// one in twelve: states of older versions).
 pub(super) fn catalog_lacks_first_use(keys: &HashSet<[u8; 16]>) -> bool {
-    on() && first_use::active().is_some_and(|m| lacks(keys, m.draw_order.iter().chain(&m.compute_order)))
+    on()
+        && !crate::perf_flags::archive_precompile_ruled_out()
+        && first_use::active().is_some_and(|m| lacks(keys, m.draw_order.iter().chain(&m.compute_order)))
 }
 
 fn lacks<'a>(keys: &HashSet<[u8; 16]>, listed: impl Iterator<Item = &'a String>) -> bool {
@@ -387,6 +389,25 @@ fn take_smallest() -> Option<Arc<Pending>> {
 /// What [`make_them`] makes now: the pipeline's address and the thread.
 static NOW: Mutex<Option<(usize, u32)>> = Mutex::new(None);
 
+/// [`NOW`] is this pipeline and thread while it lives; then the thread is back
+/// at [`LOW`] ([`hurry`] may have raised it).
+struct AtWork;
+
+impl AtWork {
+    fn on(p: &Arc<Pending>) -> AtWork {
+        *NOW.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Arc::as_ptr(p) as usize, crate::host::thread_id()));
+        AtWork
+    }
+}
+
+impl Drop for AtWork {
+    fn drop(&mut self) {
+        *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set_current_thread_priority(LOW);
+    }
+}
+
 /// A title thread waits for `p`: if [`make_them`] is at it, its thread goes on
 /// at the title's priority until it is made.
 pub(super) fn hurry(p: &Arc<Pending>) {
@@ -424,14 +445,9 @@ fn take_over(p: &Pending) -> bool {
 /// pipeline: a blob alone still costs the dispatch that asks 0.4 to 1 s. It is
 /// not among the queued, so nothing that waits for those waits for it.
 fn make_and_keep(p: &Arc<Pending>) {
-    *NOW.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((Arc::as_ptr(p) as usize, crate::host::thread_id()));
     if take_over(p) {
         p.make(None);
     }
-    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    // ([`hurry`] may have raised it.)
-    set_current_thread_priority(LOW);
 }
 
 /// The priority of [`make_them`]'s thread: below the workers, two under normal.
@@ -462,6 +478,9 @@ fn make_them() {
             continue;
         }
         let began = Instant::now();
+        // From here on, not only while it is kept: the long compile is the one
+        // for its blob, and who asks meanwhile waits for that.
+        let at_work = AtWork::on(&p);
         // With AMD's guard first for its blob: a crash in the driver parks this
         // thread here, and nobody waits for the pipeline yet; the rest is made
         // when asked for.
@@ -485,6 +504,7 @@ fn make_them() {
             }
         }
         make_and_keep(&p);
+        drop(at_work);
         let took = began.elapsed();
         if p.get_live().is_some() {
             MADE_LATER.fetch_add(1, Ordering::Relaxed);
@@ -733,6 +753,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn who_waits_raises_the_thread_at_work_until_it_is_done() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        // SAFETY: a plain query.
+        let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        std::thread::spawn(move || {
+            let [p, other] = [(); 2].map(|()| Arc::new(Pending::new(Vec::new(), None)));
+            let waits_for = |p: &Arc<Pending>| std::thread::scope(|s| s.spawn(|| hurry(p)).join().unwrap());
+            set_current_thread_priority(LOW);
+            let at_work = AtWork::on(&p);
+            waits_for(&other);
+            assert_eq!(mine(), LOW);
+            waits_for(&p);
+            assert_eq!(mine(), 0);
+            drop(at_work);
+            assert_eq!(mine(), LOW);
+            waits_for(&p);
+            assert_eq!(mine(), LOW, "done: nothing to hurry");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

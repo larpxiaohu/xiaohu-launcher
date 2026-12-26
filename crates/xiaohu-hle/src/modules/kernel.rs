@@ -548,6 +548,7 @@ pub extern "system" fn ExitProcess(code: u32) -> ! {
         super::lifecycle::finish_saves_before_exit,
         || {},
         || {
+            crate::playtime::checkpoint();
             xiaohu_core::logging::flush_on_termination();
             crate::achievements::finish();
         },

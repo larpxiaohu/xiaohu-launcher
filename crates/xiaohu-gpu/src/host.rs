@@ -5290,6 +5290,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             }
             if state.idle[other].is_some() {
                 state.none = Some((now, worked()));
+                CARD_DONE_SINCE_US.store(us_of(now).max(1), Ordering::Relaxed);
                 crate::hitch_more::card_idle(true);
             }
         }
@@ -5328,6 +5329,7 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
+    crate::late::add(crate::late::Count::PresentCalls, us);
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
@@ -5413,9 +5415,9 @@ fn slow_own_queue_present(graphics: &ID3D12Fence, compute: &ID3D12Fence, present
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
-    let mut p = presents_ahead();
-    let Some(p) = p.as_mut() else { return };
-    let mut landed = 0;
+    let mut presents = presents_ahead();
+    let Some(p) = presents.as_mut() else { return };
+    let (mut landed, mut longest) = (0, 0u64);
     while let Some(&(flown, since)) = p.flying.front() {
         if flown > last {
             break;
@@ -5424,7 +5426,12 @@ fn presents_landed(last: u64) {
         landed += 1;
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
+        longest = longest.max(us);
     }
+    drop(presents);
+    // (With frame generation a frame's end is seen in `crate::reflex::hold`, or
+    // without the hold by `crate::freeze::submissions_landed`.)
+    crate::freeze::landed(longest);
     crate::brain::note_landed(landed);
 }
 
@@ -5460,6 +5467,17 @@ fn presents_ahead_line() {
 /// idle time stays 0, which is not a card that was never idle.
 static CARD_CLOCK_WATCHED: [std::sync::atomic::AtomicBool; 2] =
     [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Since when neither host queue has work, as the card's clock saw it, in
+/// [`now_us`]; 0: one has.
+static CARD_DONE_SINCE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since when the card has nothing of ours to do; `None`: it works, or its clock
+/// does not watch ([`card_clock_watched`]).
+pub(crate) fn card_done_since_us() -> Option<u64> {
+    let since = CARD_DONE_SINCE_US.load(Ordering::Relaxed);
+    (since != 0).then_some(since)
+}
 
 /// Whether the card's clock watches both host queues ([`CARD_CLOCK_WATCHED`]).
 pub(crate) fn card_clock_watched() -> bool {
@@ -6049,11 +6067,47 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     fail_with_retirement(what, None)
 }
 
+/// The thread whose failure is being reported; 0: none.
+static FAILED_FIRST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How long another thread that fails too leaves the first alone with its report. Not for ever: the
+/// first can stand at a lock the other holds.
+const FAILED_FIRST_REPORTS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A card that is lost fails several threads at once, and the first of them to be through ended the
+/// process while another still wrote why into the log. So `thread` waits `limit` here if another came
+/// first (`first`). Whether it waited.
+fn leave_report_to_first(first: &std::sync::atomic::AtomicU32, thread: u32, limit: std::time::Duration) -> bool {
+    let waits = first.compare_exchange(0, thread, Ordering::AcqRel, Ordering::Acquire).is_err_and(|id| id != thread);
+    if waits {
+        std::thread::sleep(limit);
+    }
+    waits
+}
+
+#[cfg(test)]
+#[test]
+fn a_second_failure_leaves_the_first_time_to_report() {
+    let first = std::sync::atomic::AtomicU32::new(0);
+    let limit = std::time::Duration::from_millis(20);
+    let began = std::time::Instant::now();
+    assert!(!leave_report_to_first(&first, 7, limit));
+    assert!(!leave_report_to_first(&first, 7, limit), "a failure while the first reports its own");
+    assert!(leave_report_to_first(&first, 8, limit));
+    assert!(began.elapsed() >= limit);
+}
+
 fn fail_with_retirement(what: std::fmt::Arguments, retirement: Option<RetirementWait>) -> ! {
     HOST_FAILING.store(true, Ordering::Release);
+    // SAFETY: a call without arguments.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if leave_report_to_first(&FAILED_FIRST, thread, FAILED_FIRST_REPORTS) {
+        tracing::error!("{what} (another thread's failure came first and did not end the run in time)");
+    }
     let mut text = what.to_string();
     let mut removed = false;
-    if let Some(host) = host() {
+    // (Not made here: a failure while it is being made would wait for itself.)
+    if let Some(host) = host_if_initialized() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
@@ -11133,8 +11187,9 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if crate::cardmem::may_place(size)
-        && let Some((buffer, data)) = host.card_mapped_scratch(Pool::Bind, size)
+    // Checked and counted once: what is reserved goes back where no such buffer comes.
+    if let Some(reservation) = crate::cardmem::reserve_committed_card(size)
+        && let Some((buffer, data)) = host.card_mapped_scratch_with_reservation(Pool::Bind, size, reservation)
     {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
@@ -11142,6 +11197,23 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
         return Some((buffer, data, true));
     }
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
+}
+
+/// Scratch buffers count against the card's room once, by their reservation:
+/// counted in the look's placements too, they took twice their size of it until
+/// the next look, and all of it where the host has no such buffer.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn a_scratch_buffer_is_counted_once_against_the_cards_room() {
+    let name = "a_scratch_buffer_is_counted_once_against_the_cards_room";
+    alone_in_process::alone(module_path!(), name, &[], || {
+        let host = host().expect("a D3D12 device");
+        assert!(crate::cardmem::figures().is_some(), "the system reports the card's memory");
+        let made = scratch_buffer(host, SCRATCH_CHUNK).expect("a scratch buffer");
+        assert_eq!(crate::cardmem::placed_since_look(), 0);
+        drop(made);
+    });
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -14665,9 +14737,13 @@ struct Shared {
     /// title's own fences are to order between its queues.
     textures: bool,
     ranges: bool,
-    /// Both name a copy of memory the GPU owns or a buffer object (reads
-    /// and writes not told apart).
-    held: bool,
+}
+
+/// Whether both name a copy of memory the GPU owns or a buffer object (reads
+/// and writes not told apart). Only counted, and thousands of lookups where
+/// they share none: asked only by who counts it.
+fn both_hold(a: &Touch, b: &Touch) -> bool {
+    a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k))
 }
 
 /// Whether submission `a` must go behind flight `b` of the other host
@@ -14907,7 +14983,7 @@ fn lane_conflict(a: &LaneTouch<'_>, b: &LaneTouch<'_>) -> bool {
     let traced = (a.rt_inputs && b.touch.rt_read) || (b.rt_inputs && a.touch.rt_read);
     let owned = || a.seen.zip(b.seen).is_some_and(|(a, b)| crate::lane_guard::meets(a, b));
     let order = shared.order || moved() || aliased() || passes() || owned() || traced;
-    if !order && shared.held {
+    if !order && both_hold(&a.touch, &b.touch) {
         crate::lanes::shares();
     }
     order
@@ -14998,7 +15074,6 @@ fn meet_with(a: &Touch, b: &Touch, dynamic_order: bool, trust: [bool; 2]) -> Sha
     if (a.rt_write && (b.rt_read || b.rt_write)) || (b.rt_write && a.rt_read) {
         s.order = true;
     }
-    s.held = a.held.iter().any(|k| b.names(*k)) || b.held.iter().any(|k| a.names(*k));
     s
 }
 
@@ -15110,7 +15185,10 @@ fn across_with(
         if s.order {
             shared = fence;
         }
-        for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
+        // (The pairs are counted in a diagnostics build alone, and this runs
+        // under the line's lock.)
+        let held = cfg!(feature = "diagnostics") && both_hold(t, other);
+        for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, held]) {
             *n += u64::from(on);
         }
         if fence > waited {
@@ -17846,20 +17924,57 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    // (Kept: a list may be submitted again without a reset.)
+    let backs = list.deferred().backs.clone();
+    for (buffer, at, rows) in backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
+        // run, with every row of the copy in it.
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                buffer.Unmap(0, None);
+                rows_back(data.cast::<u8>().cast_const(), at, rows);
+                buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
             }
         }
+    }
+}
+
+/// The rows of a read back, 256-byte pitched at `from`, into title memory at
+/// `at`, as every other write of ours there: pages the title has given back
+/// since it recorded the copy are left alone (this runs on the thread that
+/// lands flights, any time after the submission), and the consumers of title
+/// memory are told of the bytes.
+fn rows_back(from: *const u8, at: usize, [row, rows, pitch]: [usize; 3]) {
+    if row == 0 || rows == 0 {
+        return;
+    }
+    crate::watch::our_write(at, (rows - 1) * pitch + row, || {
+        for line in 0..rows {
+            write_mapped((at + line * pitch) as *mut u8, from.wrapping_add(line * row.next_multiple_of(256)), row);
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn a_read_back_leaves_pages_the_title_gave_back_alone() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    let from: Vec<u8> = (0..3 * 256).map(|i| (i / 256) as u8 + 1).collect();
+    // SAFETY: private pages, the middle one given back, freed below.
+    unsafe {
+        let at = VirtualAlloc(std::ptr::null_mut(), 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+        assert!(!at.is_null());
+        assert_ne!(VirtualFree(at.add(4096).cast(), 4096, MEM_DECOMMIT), 0);
+        rows_back(from.as_ptr(), at as usize, [100, 3, 4096]);
+        for (page, value) in [(0, 1u8), (2, 3)] {
+            let bytes = std::slice::from_raw_parts(at.add(page * 4096), 128);
+            assert!(bytes[..100].iter().all(|&b| b == value), "row {page}");
+            assert!(bytes[100..].iter().all(|&b| b == 0), "behind row {page}");
+        }
+        rows_back(from.as_ptr(), at as usize, [100, 0, 4096]);
+        assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0);
     }
 }
 
@@ -20358,6 +20473,7 @@ impl Host {
         }
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
+                CARD_DONE_SINCE_US.store(0, Ordering::Relaxed);
                 let stood = since.elapsed().as_micros() as u64;
                 CARD_CLOCK_US[0].fetch_add(stood, Ordering::Relaxed);
                 crate::reflex::hold::card_stood(stood);
@@ -21616,6 +21732,7 @@ impl Host {
             }
             crate::descriptor::wake_slot_upkeep_after_landing();
             presents_landed(last);
+            crate::freeze::submissions_landed(last);
         }
         self.log_messages();
         {
@@ -23675,7 +23792,9 @@ impl Host {
         let was_working = working(true);
         // (The clock was read a moment ago, by `working`.)
         let held = WORKING.since.load(Ordering::Relaxed).saturating_sub(1);
-        crate::frame_links::ahead_of_lock(held.saturating_sub(us_of(prep.called)));
+        let ahead = held.saturating_sub(us_of(prep.called));
+        crate::frame_links::ahead_of_lock(ahead);
+        crate::freeze::prepares(ahead, held);
         submitting(1, runs.len());
         // The frame's heap pass refresh, if these lists rely on one that has
         // not gone up: counted, and with `XIAOHU_HEAP_PASS_AT_SUBMIT` asked
@@ -24172,6 +24291,7 @@ impl Host {
                                 rep.again && rep.syncs
                             },
                             released: r.released(),
+                            copies_scratch: scratch_twin(),
                         }
                     });
                     for r in &runs[i + 1..span] {
@@ -24581,7 +24701,9 @@ impl Host {
                 prepared.saturating_duration_since(t0),
             );
         }
-        SUBMISSION_US[0].fetch_add(prep.preparing_us(prepared), Ordering::Relaxed);
+        let preparing = prep.preparing_us(prepared);
+        SUBMISSION_US[0].fetch_add(preparing, Ordering::Relaxed);
+        crate::freeze::sends(preparing.saturating_sub(ahead), us_of(prepared));
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -24626,6 +24748,7 @@ impl Host {
                 }
                 res
             });
+            crate::freeze::sent(prepared.elapsed().as_micros() as u64);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -24741,6 +24864,7 @@ impl Host {
             unsafe {
                 let exec_t0 = subphase.then(std::time::Instant::now);
                 let signal = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base, drop_plan);
+                crate::freeze::sent(started.elapsed().as_micros() as u64);
                 if let Some(t0) = exec_t0 {
                     crate::hitch_subphase::add_submit_phase(crate::hitch_subphase::SubmitPhase::Exec, t0.elapsed());
                 }
@@ -27772,6 +27896,10 @@ impl HostList {
     pub(crate) fn mark(&self, repeat: Repeat) {
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
+        // The host list of a title list submitted again was given back and not
+        // opened since. What this submission leaves on it (these bits, the
+        // refreshes asked on its first list) is cleared when it is given back.
+        self.dirty.store(true, Ordering::Relaxed);
     }
 
     /// What [`HostList::mark`] was told.
@@ -29121,6 +29249,8 @@ impl HostList {
             }
             if !fresh.is_empty() {
                 *rebound_from = Some(copies.len());
+                // (Of a list given back too: [`HostList::mark`].)
+                self.dirty.store(true, Ordering::Relaxed);
             }
         }
         // Shadow::refresh takes deferred again and deduplicates identical
@@ -30683,6 +30813,18 @@ fn wait_card_with_retirement(event: HANDLE, what: &'static str, retirement: Opti
     let started = std::time::Instant::now();
     let initial_ms = initial_card_wait_ms(fence_stall_s());
     let mut feed = WaitFeed::NotYet;
+    // The relay, at one submission for longer than a frame ever is on the card.
+    // (A bare wait: `card_event_signaled` asks the device for its state when one
+    // runs out, and that call could stand where the card does. The slices below
+    // ask it after a second, as ever, and tell of a wait that failed.)
+    if retirement.is_some() {
+        // SAFETY: an event of ours.
+        match WaitSlice::from_win32(unsafe { WaitForSingleObject(event, crate::freeze::HELD.as_millis() as u32) }) {
+            WaitSlice::Signaled => return,
+            WaitSlice::TimedOut => crate::freeze::still_out(us_of(started)),
+            WaitSlice::Failed(_) => {}
+        }
+    }
     // SAFETY: an event of ours.
     for _ in 0..initial_ms.div_ceil(1_000) {
         if card_event_signaled(event, 1_000, what, retirement) || reached_without_event(what, retirement) {
@@ -31295,6 +31437,17 @@ fn invalidate_monitor_pixels() {
     MONITOR_PIXELS_CACHE.store(0, Ordering::Relaxed);
 }
 
+/// Forgets the size kept in `cache` if the monitor's is `now` by now. Windows can move a window to
+/// another screen while its size is being read: the old one, stored after the move had cleared it,
+/// stayed for the run (the picture was made for the screen left behind).
+fn forget_old_monitor(cache: &std::sync::atomic::AtomicU64, now: (u32, u32)) {
+    let kept = cache.load(Ordering::Relaxed);
+    if kept != 0 && kept != u64::from(now.0) << 32 | u64::from(now.1) {
+        // Not `now` stored: that can be the old one too, by the time it is.
+        cache.store(0, Ordering::Relaxed);
+    }
+}
+
 /// Active picture size when cover or borderless-match expands the swap chain
 /// beyond the picture, or `None` when the picture fills the whole swap chain.
 pub(crate) fn picture_size() -> Option<[u32; 2]> {
@@ -31420,10 +31573,18 @@ fn kept_buffers(pic: (u32, u32), made: (u32, u32), monitor: Option<(u32, u32)>) 
 /// [`kept_buffers`] of a window with a frame. Its buffers are as large as the largest
 /// of the planes' shape the monitor holds ([`crate::output_mode`]), not always the
 /// monitor's own size (2560x1440 on a screen of 3440x1440, 4K on one of 5K); once it
-/// was moved to a smaller screen they are made again.
-fn kept_in_frame(pic: (u32, u32), made: (u32, u32), monitor: Option<(u32, u32)>) -> Option<(u32, u32)> {
+/// was moved to a smaller screen they are made again. So they are where they were made
+/// larger than the picture (`expanded`: cover, or `XIAOHU_BORDERLESS_MATCH=scale`, which
+/// have [`picture_size`] say so) and the window has its frame back: kept, they would stay
+/// the monitor's size for good, on a 5K or 8K screen 100 to 400 MB of the card's memory.
+fn kept_in_frame(
+    pic: (u32, u32),
+    made: (u32, u32),
+    monitor: Option<(u32, u32)>,
+    expanded: bool,
+) -> Option<(u32, u32)> {
     let (w, h) = monitor?;
-    if made.0 > w || made.1 > h { None } else { kept_buffers(pic, made, Some(made)) }
+    if expanded || made.0 > w || made.1 > h { None } else { kept_buffers(pic, made, Some(made)) }
 }
 
 /// `XIAOHU_WINDOW_KEEP_BUFFERS` (alias `VICTORY_WINDOW_KEEP_BUFFERS`), on by default.
@@ -32297,6 +32458,13 @@ fn resolved_flip_cover_mode() -> FlipCoverMode {
     resolved_flip_cover_decision().mode
 }
 
+/// The cover mode that is on the screen: `mode`, but none while the player has chosen a window.
+/// ([`resolved_flip_cover_mode`] is what stands ready then, and what a switch back to the window
+/// takes its marks off for.)
+fn cover_on_screen(mode: FlipCoverMode, live: Option<WindowChoice>) -> FlipCoverMode {
+    if cover_shows(mode, live) { mode } else { FlipCoverMode::Off }
+}
+
 /// Swap-chain size for `XIAOHU_FLIP_COVER`: expands to `monitor` when active
 /// and the picture fits inside the monitor (respecting the oversize rule),
 /// otherwise keeps `pic`.
@@ -32308,6 +32476,30 @@ fn flip_cover_swap_size(pic: (u32, u32), monitor: Option<(u32, u32)>, active: bo
         Some((mw, mh)) if mw >= pic.0 && mh >= pic.1 && mw > 0 && mh > 0 => (mw, mh),
         _ => pic,
     }
+}
+
+/// The last picture cover showed with the title's interface over it (`w << 32 | h`).
+static COVER_WHOLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The size cover shows a picture of `pic` at, on a screen of `target`. The interface is a plane of
+/// its own, 4K: with it the picture is as large as the screen holds, a present without it only as
+/// large as the scene (1920x1080 of 2560x1440 on a screen of 3440x1440), and shown one to one it
+/// would be a small picture with bars on all four sides until the interface is back. It goes where
+/// the last one with the interface was (`whole`), as [`kept_buffers`] has it without cover.
+fn cover_picture(
+    pic: (u32, u32),
+    with_interface: bool,
+    target: (u32, u32),
+    whole: &std::sync::atomic::AtomicU64,
+) -> (u32, u32) {
+    if with_interface {
+        whole.store(u64::from(pic.0) << 32 | u64::from(pic.1), Ordering::Relaxed);
+        return pic;
+    }
+    let packed = whole.load(Ordering::Relaxed);
+    let large = ((packed >> 32) as u32, packed as u32);
+    let same_shape = u64::from(pic.0) * u64::from(large.1) == u64::from(pic.1) * u64::from(large.0);
+    if pic.0 > 0 && pic.0 < large.0 && same_shape && !is_oversized(large, target) { large } else { pic }
 }
 
 /// Swap-chain size for `XIAOHU_FLIP_WINDOWED`: matches the window's physical
@@ -32711,19 +32903,56 @@ mod oversized_generation_tests {
             let mut made = (0, 0);
             let mut times = 0;
             for pic in [large, hd, large, hd, hd, large] {
-                let next = kept_in_frame(pic, made, Some(monitor)).unwrap_or(pic);
+                let next = kept_in_frame(pic, made, Some(monitor), false).unwrap_or(pic);
                 times += u32::from(next != made);
                 made = next;
             }
             assert_eq!((times, made), (1, large), "{monitor:?}");
         }
         // Moved to a smaller screen, no screen known, another shape, no buffers yet.
-        assert_eq!(kept_in_frame(hd, uhd, Some(qhd)), None);
-        assert_eq!(kept_in_frame(hd, uhd, None), None);
-        assert_eq!(kept_in_frame(hd, (1920, 1200), Some(uhd)), None);
-        assert_eq!(kept_in_frame(hd, (0, 0), Some(uhd)), None);
+        assert_eq!(kept_in_frame(hd, uhd, Some(qhd), false), None);
+        assert_eq!(kept_in_frame(hd, uhd, None, false), None);
+        assert_eq!(kept_in_frame(hd, (1920, 1200), Some(uhd), false), None);
+        assert_eq!(kept_in_frame(hd, (0, 0), Some(uhd), false), None);
         // A picture of an ultrawide output is never smaller than its buffers.
-        assert_eq!(kept_in_frame(wide, wide, Some(wide)), None);
+        assert_eq!(kept_in_frame(wide, wide, Some(wide), false), None);
+    }
+
+    /// Alt+Enter from cover on a 5K screen: the 4K picture's window gets buffers of the picture's
+    /// size, once, and keeps those.
+    #[test]
+    fn a_window_does_not_keep_the_buffers_cover_made_for_the_screen() {
+        use super::kept_in_frame;
+        let (hd, uhd, five) = ((1920, 1080), (3840, 2160), (5120, 2880));
+        assert_eq!(kept_in_frame(uhd, five, Some(five), true), None);
+        // Made for the picture now: the interface may come and go.
+        assert_eq!(kept_in_frame(hd, uhd, Some(five), false), Some(uhd));
+    }
+
+    /// Cover on an ultrawide screen (its default) and on a 4K one: the interface comes and goes, the
+    /// picture stays where it is.
+    #[test]
+    fn a_picture_without_the_interface_plane_keeps_its_place_in_cover() {
+        use super::{cover_picture, flip_cover_swap_size};
+        let (hd, qhd, uhd, wide) = ((1920, 1080), (2560, 1440), (3840, 2160), (3440, 1440));
+        for (screen, large) in [(wide, qhd), (uhd, uhd), ((2560, 1600), qhd), ((5120, 2880), uhd)] {
+            let whole = std::sync::atomic::AtomicU64::new(0);
+            for (pic, with_interface) in [(large, true), (hd, false), (hd, false), (large, true), (hd, false)] {
+                let target = flip_cover_swap_size(pic, Some(screen), true);
+                assert_eq!(target, screen);
+                assert_eq!(cover_picture(pic, with_interface, target, &whole), large, "{screen:?}");
+            }
+        }
+        let whole = std::sync::atomic::AtomicU64::new(0);
+        // None with the interface yet: one to one, as before.
+        assert_eq!(cover_picture(hd, false, wide, &whole), hd);
+        assert_eq!(cover_picture(qhd, true, wide, &whole), qhd);
+        // Another shape, and a screen the larger one does not fit: its own size.
+        assert_eq!(cover_picture((1920, 1200), false, wide, &whole), (1920, 1200));
+        assert_eq!(cover_picture(hd, false, (1920, 1200), &whole), hd);
+        // The interface as large as the scene (an exact output): nothing changes.
+        assert_eq!(cover_picture(hd, true, wide, &whole), hd);
+        assert_eq!(cover_picture(hd, false, wide, &whole), hd);
     }
 
     #[test]
@@ -33222,6 +33451,23 @@ mod swap_chain_policy_tests {
         let native = SwapChainPolicy::new(output, Some(output), true);
         assert_eq!(native.resize_action(false, false), ResizeAction::Recreate);
         assert_eq!(native.resize_action(true, false), ResizeAction::Keep);
+    }
+
+    #[test]
+    fn the_size_of_a_screen_left_behind_is_forgotten() {
+        use super::{Ordering, forget_old_monitor};
+        let packed = |(w, h): (u32, u32)| u64::from(w) << 32 | u64::from(h);
+        let (left, now) = ((1920, 1080), (3440, 1440));
+        let cache = std::sync::atomic::AtomicU64::new(packed(left));
+        forget_old_monitor(&cache, now);
+        assert_eq!(cache.load(Ordering::Relaxed), 0, "read anew at the next picture");
+        // The right one stays, and none is not made one.
+        cache.store(packed(now), Ordering::Relaxed);
+        forget_old_monitor(&cache, now);
+        assert_eq!(cache.load(Ordering::Relaxed), packed(now));
+        cache.store(0, Ordering::Relaxed);
+        forget_old_monitor(&cache, now);
+        assert_eq!(cache.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -34257,6 +34503,7 @@ impl Meter {
                 crate::alloc_bg::heap_grow_status_line();
                 crate::heaps::grow_ahead_status_line();
                 crate::heaps::waited_creates_line();
+                crate::texevents::readers_share_line();
                 crate::alloc_bg::tex_obj_ahead_status_line(false);
                 crate::descriptor::stage::submit_sweep_budget_status_line();
                 crate::descriptor::stage::epoch_narrow_window_line(line_frames);
@@ -38647,7 +38894,7 @@ impl Host {
             if borderless_now {
                 kept_buffers(pic, made_size(), monitor_pixels())
             } else if window_keeps_buffers() {
-                kept_in_frame(pic, made_size(), monitor_pixels())
+                kept_in_frame(pic, made_size(), monitor_pixels(), picture_size().is_some())
             } else {
                 None
             }
@@ -38658,8 +38905,9 @@ impl Host {
             && borderless_scale_asked();
         let (width, height, desired_picture_size, desired_scale_fit) = if cover_active {
             let target = flip_cover_swap_size(pic, mon_for_cover, true);
-            let packed = if target != pic {
-                u64::from(pic.0) << 32 | u64::from(pic.1)
+            let drawn = cover_picture(pic, !over.is_empty(), target, &COVER_WHOLE);
+            let packed = if target != drawn {
+                u64::from(drawn.0) << 32 | u64::from(drawn.1)
             } else {
                 0
             };
@@ -38688,7 +38936,7 @@ impl Host {
             } else {
                 (pic.0, pic.1, 0, false)
             }
-        } else if windowed_opt.is_on() && !cover.is_on() && !is_borderless() {
+        } else if windowed_opt.is_on() && !cover_wanted && !is_borderless() {
             let target = flip_windowed_swap_size(pic, window_client_pixels(), monitor_pixels(), true);
             (target.0, target.1, 0, false)
         } else if let Some(made) = kept {
@@ -38895,11 +39143,15 @@ impl Host {
         } else if let Some(p) = presenter.as_ref() {
             let buffers_changed = (p.width, p.height, p.format) != (width, height, format);
             // Recheck periodically too: an unhooked title window does not forward move/display messages.
-            let display_changed = MONITOR_CHANGED.load(Ordering::Relaxed);
+            // (Taken in one step: a message in between would be lost.)
+            let display_changed = MONITOR_CHANGED.swap(false, Ordering::Relaxed);
             if buffers_changed || display_changed || frame.is_multiple_of(64) {
-                MONITOR_CHANGED.store(false, Ordering::Relaxed);
-                let policy = match monitor_rect_pixels(p.hwnd) {
-                    Some(rect) => SwapChainPolicy::new((width, height), Some(pixel_size(rect)), p.allow_tearing),
+                let monitor = monitor_rect_pixels(p.hwnd).map(pixel_size);
+                if let Some(size) = monitor {
+                    forget_old_monitor(&MONITOR_PIXELS_CACHE, size);
+                }
+                let policy = match monitor {
+                    Some(size) => SwapChainPolicy::new((width, height), Some(size), p.allow_tearing),
                     None => SwapChainPolicy { oversized: OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed), tearing: p.tearing },
                 };
                 match policy.resize_action(p.tearing, buffers_changed) {
@@ -38945,6 +39197,10 @@ impl Host {
                     // A monitor move can change only the size comparison when tearing is disabled.
                     ResizeAction::Keep => {
                         OVERSIZED_SWAPCHAIN.store(policy.oversized, Ordering::Relaxed);
+                        if let Some((mw, mh)) = monitor {
+                            let under = !policy.oversized && (width < mw || height < mh);
+                            UNDERSIZED_SWAPCHAIN.store(under, Ordering::Relaxed);
+                        }
                         // (Made again, its colours are named with it.)
                         if display_changed {
                             crate::hdr::display_changed(&p.swap_chain, p.format);
@@ -39034,7 +39290,12 @@ impl Host {
         let sl_title_hudless = streamline && crate::slfg::title_hudless_now();
         let mut hudless = if !streamline || sl_title_hudless || (MODS && xiaohu_core::mod_api::PRE_VIEW.active()) {
             crate::hudless::presented(texture, hide_ui.then_some(frame))
-        } else { None };
+        } else {
+            // Paused or switched off since this frame's copy was made: a later present must not take it,
+            // and the copies' textures are only given back once none is left.
+            crate::hudless::discard_skipped_present(texture);
+            None
+        };
         let clean = if hide_ui { hudless.take() } else { None };
         let sl_title = if sl_title_hudless { hudless.take() } else { None };
         // Nothing is drawn for it while a minimized game rests: it generates nothing then.
@@ -39449,6 +39710,21 @@ impl Host {
                                 hr
                             })
                         });
+                        let used_tearing = flags == DXGI_PRESENT_ALLOW_TEARING;
+                        let hr = if matches!(
+                            crate::dxgi::classify_present_result(hr, used_tearing),
+                            crate::dxgi::PresentOutcome::TearingRefused(_)
+                        ) {
+                            // As `present_swap_chain_from`: once more without tearing, or the picture stands still.
+                            let retry = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                            crate::dxgi::note_tearing_refusal(hr, retry, frame);
+                            retry
+                        } else {
+                            if used_tearing && hr.0 == 0 {
+                                crate::dxgi::tearing_present_taken();
+                            }
+                            hr
+                        };
                         presented(hr);
                         if pre_qpc != 0 {
                             let fence_seq = if hr.is_ok() {
@@ -39644,7 +39920,7 @@ impl Host {
                 !is_oversized((width, height), (mw, mh)) && (width < mw || height < mh)
             });
             let cover_decision = resolved_flip_cover_decision();
-            let cover_mode = cover_decision.mode;
+            let cover_mode = cover_on_screen(cover_decision.mode, live_choice());
             let windowed_mode = flip_windowed_mode();
             let match_mode = borderless_match_mode();
             let (scaling, alpha_mode, flip_no_tearing) =
@@ -39948,7 +40224,7 @@ pub(crate) fn shown_minimized() -> bool {
 
 /// Whether a framed window is made so that Windows can show it directly (`XIAOHU_FLIP_WINDOWED`).
 pub(crate) fn window_promoted() -> bool {
-    flip_windowed_mode().is_on() && !resolved_flip_cover_mode().is_on()
+    flip_windowed_mode().is_on() && !cover_shows(resolved_flip_cover_mode(), live_choice())
 }
 
 /// The monitor the picture's window is on (an `HMONITOR` as a number): the title's window
@@ -41470,6 +41746,21 @@ mod title_window_tests {
     }
 }
 
+/// Whether [`Host::shared_scratch`] may make a heap of ours on the thread that asks: only for the
+/// pool that serves every such buffer (`XIAOHU_BUF_COMMIT_POOL=1`). The standalone one
+/// (`XIAOHU_SHARED_BUF_POOL`, on) makes its heaps on a thread apart, and without either no
+/// buffer lies in one.
+const fn shared_scratch_makes_heaps(buf_commit_pool: bool) -> bool {
+    buf_commit_pool
+}
+
+#[cfg(test)]
+#[test]
+fn a_scratch_buffer_makes_no_heap_on_the_recording_thread() {
+    assert!(!shared_scratch_makes_heaps(false));
+    assert!(shared_scratch_makes_heaps(true));
+}
+
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -41893,18 +42184,22 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     /// [`Host::shared_buffer`] for a taker that writes every byte it later
-    /// reads: a piece of a heap of ours (`crate::heaps`), not zeroed; a
-    /// committed one where none can be placed.
+    /// reads: not zeroed under `XIAOHU_BUF_COMMIT_POOL=1`. Otherwise it is one
+    /// of those: a recording thread asks here every frame, and making a heap
+    /// for it held the frame for 5 to 7 ms, again and again on a PC short of
+    /// memory, where the empty heap goes at the next sweep.
     #[track_caller]
     pub(crate) fn shared_scratch(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        if let Some(buffer) = crate::heaps::buffer(
-            &self.device,
-            crate::heaps::Kind::Shared,
-            pool,
-            size,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        ) {
+        if shared_scratch_makes_heaps(crate::perf_flags::buf_commit_pool())
+            && let Some(buffer) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::Shared,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+        {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live buffer in memory the CPU maps, mapped whole.
             if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
@@ -42033,6 +42328,7 @@ impl Host {
             // One made and not mapped goes before it is made again.
             buffer = None;
             let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommitShared);
+            let _stand = crate::freeze::committing();
             // SAFETY: plain creation and mapping of a CPU-visible buffer.
             unsafe {
                 self.device
@@ -42161,6 +42457,17 @@ impl Host {
         self.card_mapped_buffer_inner(pool, size, false, false, true, None)
     }
 
+    /// [`Host::card_mapped_scratch`] consuming an already checked card-memory
+    /// reservation from `crate::cardmem` so committed bytes are not reserved twice.
+    fn card_mapped_scratch_with_reservation(
+        &self,
+        pool: Pool,
+        size: u64,
+        reservation: crate::admission::Reservation<'static>,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_inner(pool, size, false, false, true, Some(reservation))
+    }
+
     /// [`Host::card_mapped_buffer`] for a self-pooled arena (`staging::Staging`)
     /// that overwrites every byte it reads and manages its own arena lifecycle:
     /// bypasses `heaps::Kind::GpuUpload` so enabling both `XIAOHU_CARD_STAGING_32MB`
@@ -42285,6 +42592,7 @@ impl Host {
         let made = unsafe {
             crate::hitch::note_cardmap_commit(size, uav);
             let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommitCardMap);
+            let _stand = crate::freeze::committing();
             let created = match kind {
                 CardMappedKind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
@@ -42375,7 +42683,7 @@ impl Host {
                 };
                 let mut buffer: Option<ID3D12Resource> = None;
                 // SAFETY: plain creation of a read-only zeroed device-local buffer.
-                let made = unsafe {
+                let made = crate::heaps::again_if_refused(|| size, || unsafe {
                     self.device.CreateCommittedResource(
                         &heap,
                         D3D12_HEAP_FLAG_NONE,
@@ -42384,7 +42692,7 @@ impl Host {
                         None,
                         &mut buffer,
                     )
-                };
+                });
                 match made {
                     Ok(()) => buffer.inspect(|b| {
                         crate::hostmem::committed(Pool::Copies, &heap, b);
@@ -42500,6 +42808,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let made = crate::heaps::again_if_refused(|| size, || {
             let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommitUav);
+            let _stand = crate::freeze::committing();
             // SAFETY: plain creation of a device-local buffer.
             unsafe {
                 self.device.CreateCommittedResource(
@@ -42565,16 +42874,21 @@ impl Host {
                     Some(crate::admission::begin_committed_buffer(crate::hostmem::Place::Card, size)?);
                 let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
                 let _hitch = crate::hitch::alloc(crate::hitch::AllocKind::BufCommitOwned);
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
+                let _stand = crate::freeze::committing();
+                // (Once more without the empty upload heaps: a refusal here leaves a draw without
+                // its vertices.)
+                crate::heaps::again_if_refused(|| size, || {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    )
+                }).map(|()| {
                     if let Some(buffer) = &buffer {
                         if let Some(reservation) = committed_reservation.take() {
                             reservation.commit();
@@ -44450,6 +44764,20 @@ mod alt_enter_tests {
         assert!(!cover_shows(FlipCoverMode::Off, Some(WindowChoice::Automatic)));
     }
 
+    /// The window's swap chain, made anew, is a window's and not cover's: with
+    /// `XIAOHU_FLIP_COVER=none` it would be cut off at the window's edge instead of fitted.
+    #[test]
+    fn a_window_chosen_in_cover_gets_a_windows_swap_chain() {
+        use super::{DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, FlipCoverMode, FlipWindowedMode, WindowChoice};
+        use super::{cover_on_screen, flip_swap_chain_params};
+        let scaling = |live| {
+            flip_swap_chain_params(cover_on_screen(FlipCoverMode::ScalingNone, live), FlipWindowedMode::Off).0
+        };
+        assert_eq!(scaling(Some(WindowChoice::Window)), DXGI_SCALING_STRETCH);
+        assert_eq!(scaling(Some(WindowChoice::Automatic)), DXGI_SCALING_NONE);
+        assert_eq!(scaling(None), DXGI_SCALING_NONE);
+    }
+
     /// Decided anew only where the window was too large for the monitor and is not any more.
     #[test]
     fn cover_is_decided_anew_on_a_monitor_that_shows_the_picture_whole() {
@@ -45894,6 +46222,23 @@ mod lazy_touch_and_submit_tests {
     }
 
     #[test]
+    fn a_copy_both_hold_is_told_and_asks_no_order() {
+        let holds = |keys: &[usize]| {
+            let mut t = Touch::default();
+            t.held.extend(keys.iter().copied());
+            t
+        };
+        let (a, b, c) = (holds(&[1, 2]), holds(&[2, 3]), holds(&[4]));
+        let mut writes = Touch::default();
+        writes.writes.insert(1, vec![(2, 6)]);
+        for (x, y, both) in [(&a, &b, true), (&a, &c, false), (&a, &writes, true), (&c, &writes, false)] {
+            assert_eq!((both_hold(x, y), both_hold(y, x)), (both, both));
+            assert!(!meet_with(x, y, false, [false; 2]).order);
+            assert!(!meet_with(y, x, false, [false; 2]).order);
+        }
+    }
+
+    #[test]
     fn what_is_left_to_the_titles_fences_is_the_titles_alone() {
         let with = |write, bracket| {
             let mut t = Touch::default();
@@ -47148,6 +47493,47 @@ mod run_holds_tests {
         list.refresh_rebound(&mut Vec::new());
         assert!(!list.holds_copy_checked(&copy));
         assert_eq!(Arc::strong_count(&copy), 1);
+    }
+
+    /// The title submits a list again with no reset: its host list, given back
+    /// and empty, is the first of a submission that has slots to refresh. It is
+    /// given back once more, and the next recording on it keeps its own steps
+    /// and holds at its submission.
+    #[test]
+    fn a_list_given_back_takes_nothing_of_a_submission_into_its_next_recording() {
+        use std::sync::Arc;
+        let heap = crate::bufobj::Heap::WcHeap;
+        let copy_at = |at| {
+            let object = crate::bufobj::Object::new(at, 0x1000, 0, 0, heap, false, false);
+            (object.start as u64, crate::shadow::Shadow::test_uploaded(object))
+        };
+        let (start, rebound) = copy_at(0x7931_0000_0000);
+        let (_, used) = copy_at(0x7932_0000_0000);
+        // As `list::taking` says it, and by the refresh alone.
+        for marked in [true, false] {
+            let (list, _log) = pix_test_support::mock_host_list();
+            list.release();
+            assert!(list.released());
+            if marked {
+                list.mark(Repeat { syncs: true, again: true, worked: false });
+            }
+            list.refresh_rebound(&mut vec![(rebound.clone(), start, 64)]);
+            list.release();
+            assert!(!list.repeat().again && !list.repeat().syncs, "marked {marked}: said of the list before");
+            assert_eq!(Arc::strong_count(&rebound), 1, "marked {marked}: held by a list in the idle pool");
+            // The next recording, and its submission with nothing to refresh.
+            list.hold_copy(&used);
+            list.defer_copy(0x1000 as *mut u8, 0x9000 as *const u8, 64, StepFrom::CopyRegion);
+            list.refresh_rebound(&mut Vec::new());
+            assert!(list.holds_copy_checked(&used), "marked {marked}: its hold is gone");
+            assert!(list.has_deferred_write_to(0x1000, 16), "marked {marked}: its step is gone");
+        }
+        // The bits alone (no refresh) do not stay either.
+        let (list, _log) = pix_test_support::mock_host_list();
+        list.release();
+        list.mark(Repeat { syncs: true, again: true, worked: false });
+        list.release();
+        assert!(!list.repeat().again);
     }
 }
 

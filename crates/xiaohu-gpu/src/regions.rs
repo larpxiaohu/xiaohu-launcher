@@ -1523,10 +1523,12 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
 }
 
 /// The alias pool's reservations the title has made ([`own`]): one for each
-/// time it places the pool, the first and at every frame reset.
+/// time it places the pool, the first and at every frame reset, and one for
+/// each other reservation found over a pool it had given back.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
 
-/// How many times the title has reserved its alias pool: a reservation at
+/// How many times the title has reserved its alias pool, or had given it back
+/// when something else took its addresses: a reservation at
 /// addresses an earlier one had is another placement, with other pages
 /// under them. Who reads the pool's ranges after this has those of this
 /// placement at least.
@@ -1830,8 +1832,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
     }
-    // After the ranges: who sees the new count finds them.
-    if pool {
+    // After the ranges: who sees the new count finds them. A pool the title freed
+    // counts too: the memory of its layout (`crate::poolheap`) goes by this alone.
+    if pool || changed {
         POOL_PLACEMENTS.fetch_add(1, Release);
     }
 }
@@ -2652,6 +2655,29 @@ mod tests {
         let second = pool_placements();
         assert!(before < first && first < second, "{before} {first} {second}");
         assert_eq!(pool_range_of(base + 0x1000), Some((base, base + len)));
+    }
+
+    /// The title gave its pool back, which nothing tells us, and something else
+    /// gets the addresses before the next pool is placed: a new placement, or the
+    /// layout of the pool that is gone keeps its heap (764 MB on a 12 GB card)
+    /// until then (`crate::poolheap` `replaced_due` goes by the count alone).
+    #[test]
+    fn a_reservation_over_a_pool_given_back_is_a_new_placement() {
+        let name = "a_reservation_over_a_pool_given_back_is_a_new_placement";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let (base, len) = (0x7130_0000_0000usize, 0x1000_0000usize);
+            let (kind, flags, protect) = POOL;
+            own(base, len, kind, flags, protect, false);
+            let placed = pool_placements();
+            // Beside it, and a part the title places itself: the pool stands.
+            own(base + len, 0x1_0000, 0x2000, GRAPHICS_HEAP, 0x4, false);
+            own(base, 0x1_0000, 0x2000, GRAPHICS_HEAP, 0x4, true);
+            assert_eq!((pool_placements(), pool_ranges()), (placed, vec![(base, base + len)]));
+            // Over its first half.
+            own(base, len / 2, 0x2000, GRAPHICS_HEAP, 0x4, false);
+            assert_eq!(pool_ranges(), [(base + len / 2, base + len)]);
+            assert_eq!(pool_placements(), placed + 1, "the layout of the pool given back is never replaced");
+        });
     }
 
     /// The player lowers the resolution: the title gives its pool back, which

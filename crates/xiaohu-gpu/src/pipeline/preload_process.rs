@@ -296,6 +296,8 @@ impl Lane {
         let mut process = Command::new(std::env::current_exe()?)
             .arg("preload")
             .arg("--used")
+            // Whose `settings.ini` the shaders follow, as here.
+            .args(crate::pipeline::archive::given_game_dir())
             .env("XIAOHU_INTERNAL_PRELOAD_CHILD", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

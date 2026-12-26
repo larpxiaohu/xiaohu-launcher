@@ -18,7 +18,7 @@ pub const RTSS_HOOKS: &str = "RTSSHooks64.dll";
 
 /// File names of DLLs that draw into games, count or hold their frames, or
 /// change their picture or sound.
-pub const KNOWN: [&str; 21] = [
+pub const KNOWN: [&str; 23] = [
     // Overlays and recorders: Steam, Discord, Epic, EA, Overwolf, Medal, OBS,
     // NVIDIA's, AMD's, Fraps, Bandicam, Mumble.
     "GameOverlayRenderer64.dll",
@@ -41,6 +41,8 @@ pub const KNOWN: [&str; 21] = [
     "nvngx_truehdr.dll",
     "ReShade64.dll",
     "OptiScaler.dll",
+    "MochizukiNrRuntime.dll",
+    "LmxxfNrRuntime.dll",
     // Sound tools with a display of their own.
     "NahimicOSD.dll",
     "Nahimic2OSD.dll",

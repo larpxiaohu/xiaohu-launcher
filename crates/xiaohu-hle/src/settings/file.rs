@@ -240,6 +240,11 @@ impl File {
 }
 
 pub(super) fn values(setting: &Setting) -> String {
+    if setting.slider().is_some()
+        && let [first, .., last, none] = setting.choices
+    {
+        return format!("default, a whole number from {} to {}, {}", first.text, last.text, none.text);
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()
@@ -296,6 +301,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "the weather cycle is patched once before the title runs" => "setting.start_reason.weather",
+        "the title's camera controls are changed before it runs" => "setting.start_reason.camera_menu",
         super::STREAMLINE_MAKES_FRAMES => "setting.start_reason.streamline",
         _ => return None,
     };

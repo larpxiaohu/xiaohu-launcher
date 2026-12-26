@@ -44,6 +44,11 @@ fn configured(mut pool: RecordPool, value: Option<&std::ffi::OsStr>) -> Option<R
 
 static POOL: OnceLock<RecordPool> = OnceLock::new();
 
+/// The records the pool grows to; 0 where it keeps the title's number.
+pub(crate) fn most() -> usize {
+    POOL.get().map_or(0, |r| r.most)
+}
+
 impl Plan {
     fn from_allocator(pool: RecordPool, code: &[u8]) -> Option<Self> {
         // Include even the longest x86 instruction at the store.
@@ -140,9 +145,12 @@ fn laid_out(_: usize, base: usize) {
         let read = |rva| ((base + rva) as *const usize).read_volatile();
         let size = (base + r.bytes) as *mut u32;
         let old = size.read_volatile();
-        if let Some(new) =
-            expanded_bytes(r, read(r.records), old, read(r.region), read(r.region_size))
-        {
+        // A slab made larger for materials is the known one behind that part:
+        // the materials lie before the records.
+        let grown = crate::material_room::grown();
+        let region = read(r.region).wrapping_add(grown);
+        let known = read(r.region_size).wrapping_sub(grown);
+        if let Some(new) = expanded_bytes(r, read(r.records), old, region, known) {
             size.write_volatile(new);
             tracing::info!(
                 "record pool: expanded from {} to {} records",

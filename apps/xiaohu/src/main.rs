@@ -26,20 +26,25 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod amd_try;
+mod amdnr;
 mod bare_vehicle;
 mod bvh_batch;
 mod census;
 mod console_mode;
 mod copyback;
+mod driver_cache_ahead;
 mod face_net;
+mod full_pool;
 mod fgtools;
 mod header;
 mod heap_events;
 mod hooks;
 mod lighting_after_prepass;
 mod load_polls;
+mod loading_screen;
 mod load_tip;
 mod load_tip_trace;
+mod saved_place;
 mod script_natives;
 #[cfg(test)]
 mod hook_bytes;
@@ -56,14 +61,17 @@ mod native_scene;
 #[cfg(windows)]
 mod nvprofile;
 mod own_log;
+mod phone_light;
 #[cfg(windows)]
 mod p1_ops;
 mod pieces;
+mod playthrough_cmd;
 mod preload;
 mod privacy;
 mod process_priority;
 mod puddle_map;
 mod instance_room;
+mod material_room;
 mod record_room;
 mod ring_wait;
 mod road_ahead;
@@ -72,14 +80,17 @@ mod save_import;
 mod saved_framegen;
 mod shader;
 mod stale_job;
+mod start_priority;
 mod structure_room;
 mod subrender;
 mod subrender_async;
 mod sunshadow;
 #[cfg(windows)]
 mod tdr_cmd;
+mod texture_room;
 mod test_drive;
 mod translate;
+mod wait_events;
 mod wine_start;
 mod water_rest;
 mod wind_grid;
@@ -537,6 +548,15 @@ enum Command {
         /// Override the 8-hex Xbox title ID (defaults to `7952987A`).
         #[arg(long = "title-id", value_name = "ID", default_value = save_import::DEFAULT_TITLE_ID)]
         title_id: String,
+    },
+    /// List the playthroughs (groups of saves), make one, or choose the one the next start plays.
+    /// Only while the game is not running; no save is moved or deleted.
+    Playthrough {
+        #[command(subcommand)]
+        action: playthrough_cmd::Action,
+        /// Override Xiaohu's data directory (defaults to `config.data_dir`).
+        #[arg(long = "data-dir", value_name = "DIR", global = true)]
+        data_dir: Option<PathBuf>,
     },
     /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
     /// frames are not reset as a hung GPU. Setting needs Administrator and a
@@ -1321,6 +1341,10 @@ fn run_cli() -> Result<()> {
         let _ = std::io::stdout().write_all(json.as_bytes());
         return Ok(());
     }
+    // As quick and quiet: the launcher asks at every opening, and reads the answer.
+    if let Command::Playthrough { action, data_dir } = &cli.command {
+        return playthrough_cmd::run(action, data_dir.as_deref());
+    }
 
     // 2. Apply single-threaded startup overrides for `play` / `run --execute`
     //    (CLI --set, hardware <20 GB RAM / <8.5 GB & 10 GB VRAM safe defaults,
@@ -1846,6 +1870,7 @@ fn run_cli() -> Result<()> {
             data_dir,
             title_id,
         } => save_import::run(&path, data_dir.as_deref(), &title_id),
+        Command::Playthrough { .. } => unreachable!("handled before startup logging"),
         #[cfg(windows)]
         Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
@@ -3039,6 +3064,9 @@ mod budget_tests {
             &["xiaohu", "settings-schema"],
             &["xiaohu", "zip-logs"],
             &["xiaohu", "import-save", "backup.zip"],
+            &["xiaohu", "playthrough", "list"],
+            &["xiaohu", "playthrough", "new", "--name=--odd \"name\""],
+            &["xiaohu", "playthrough", "choose", "first", "--data-dir", "D:\\data"],
             #[cfg(windows)]
             &["xiaohu", "nv-profile"],
         ];

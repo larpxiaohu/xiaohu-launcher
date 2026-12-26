@@ -725,7 +725,7 @@ fn frame_warp_stamp() -> xiaohu_gpu::framewarp::FrameStamp {
         pad,
         // SAFETY: `IMAGE_BASE` is set only for the matched build's image.
         player: if base == 0 { None } else { unsafe { crate::vehicle::player_on_foot_at(base) } },
-        first_person: crate::firstperson::on(),
+        first_person: crate::firstperson::in_view(),
     }
 }
 

@@ -1280,11 +1280,14 @@ fn append_zlib_entry(
     if record_len > files.zlib.cap {
         return Ok(WriteOutcome::OverCap);
     }
+    // With less room than a segment may hold, the active one is closed when it
+    // has all of it: only a closed one can be given up for new entries.
+    let segment_bytes = store.segment_bytes.min(files.zlib.cap);
     let fits_active = files
         .zlib
         .segments
         .last()
-        .is_some_and(|seg| seg.data_end.saturating_add(record_len) <= HEADER + store.segment_bytes);
+        .is_some_and(|seg| seg.data_end.saturating_add(record_len) <= HEADER + segment_bytes);
     if !fits_active {
         // Closing the current active segment makes all existing segments
         // eligible for LRU eviction before opening the next generation.
@@ -3128,6 +3131,27 @@ mod tests {
 
         let w_bc = Wanted { key: bc_entry.key, file: &file };
         assert_eq!(w_bc.get_from(&store).expect("bcpack intact").bytes(), bc_payload.as_slice());
+    }
+
+    #[test]
+    fn zlib_store_smaller_than_a_segment_goes_on_storing() {
+        let dir = TempDir::new("zlib-small-cap");
+        let file = fake_file("G:\\data\\small.rpf");
+        let payload_len = 2048usize;
+        let rec_len = (RECORD_HEAD + file.path.len() + payload_len) as u64;
+        let store = Store::with_zlib(&dir.0, 64 << 20, true, Some(rec_len * 2), rec_len * 8);
+        let mut files = load(&store, &dir.0).expect("load store");
+        let mut write_buf = Vec::new();
+        for i in 1..=5u64 {
+            let entry = make_zlib_entry(&file, i * 0x1000, vec![i as u8; payload_len]);
+            assert!(
+                matches!(append_entry(&store, &mut files, &entry, &mut write_buf).expect("write"), WriteOutcome::Stored),
+                "entry {i}"
+            );
+            let wanted = Wanted { key: entry.key, file: &file };
+            assert_eq!(wanted.get_from(&store).expect("the newest is served").bytes(), entry.bytes.as_slice());
+            assert!(files.zlib.used <= files.zlib.cap);
+        }
     }
 
     #[test]

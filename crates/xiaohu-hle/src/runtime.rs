@@ -82,6 +82,9 @@ pub struct Title {
     /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    /// The title folder of the playthrough being played, when it is not the first
+    /// (`crate::playthroughs`): its saves are there.
+    pub playthrough: Option<PathBuf>,
 }
 
 impl Title {
@@ -120,13 +123,23 @@ impl Title {
                 .unwrap_or(0_u64)
                 .checked_mul(1_u64 << 20)
                 .unwrap_or(u64::MAX & !((1_u64 << 20) - 1)),
+            playthrough: None,
         }
     }
 
     /// Where game saves live: next to persistent local storage, under the
     /// data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
-        self.storage.with_file_name("saves")
+        match &self.playthrough {
+            Some(folder) => folder.join("saves"),
+            None => self.storage.with_file_name("saves"),
+        }
+    }
+
+    /// Where the containers are that all playthroughs share, when that is not in
+    /// [`Title::saves`].
+    pub fn common_saves(&self) -> Option<PathBuf> {
+        self.playthrough.is_some().then(|| self.storage.with_file_name("saves"))
     }
 
     /// The layer's settings file for the title (`crate::settings`): beside

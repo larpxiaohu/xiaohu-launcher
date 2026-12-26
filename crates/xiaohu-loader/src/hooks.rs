@@ -68,6 +68,16 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "restore that file from a complete game package, and check that game_dir.txt names the complete game folder",
     },
     KnownEnd {
+        rvas: &[0x3e425da],
+        cause: "the title's pool of texture records ran empty, which a long session or a mission change can bring about; xiaohu makes the pool half as large again (XIAOHU_TEXTURE_ROOM)",
+        what_helps: "start again from the last save; if play.log has no line `texture records: the title's pool holds 60000`, remove XIAOHU_TEXTURE_ROOM=0 from your settings, and if it has one, add your zip-logs to a report",
+    },
+    KnownEnd {
+        rvas: &[0xfa05d, 0xf9f58],
+        cause: "the title's pool for the constants and texture tables of materials (18 MiB) had no room left, which its allocator does not check; a very long session may bring that about",
+        what_helps: "start again from the last save; if it comes again, set XIAOHU_MATERIAL_POOL_MIB=64, which makes the pool larger for 46 MB more of memory and of card memory, and please add your zip-logs to a report",
+    },
+    KnownEnd {
         rvas: &[0x247af2d],
         cause: "the title's check of its UI render-target pool, after `resolution` was set to an output size this build has no pool for",
         what_helps: "delete the `resolution` line from data\\7952987A\\settings.ini, or pick one of the sizes F1 lists under Picture, Resolution",
@@ -103,14 +113,19 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "start again from the last save; if XIAOHU_STALE_JOB_GUARD=0 is in your settings, remove it, and if it is not, add your zip-logs to a report",
     },
     KnownEnd {
-        rvas: &[0x4aad563],
-        cause: "a script of the title looked for a vehicle near a place while a vehicle there had no seats; xiaohu passes such vehicles over (XIAOHU_BARE_VEHICLE_GUARD), so here the guard is off or could not be placed",
-        what_helps: "start again from the last save; if XIAOHU_BARE_VEHICLE_GUARD=0 is in your settings, remove it, and if it is not, add your zip-logs to a report",
+        rvas: &[0x4aad563, 0x4bebb60],
+        cause: "a script of the title looked for a vehicle near a place while a vehicle there, or somebody in it, was not finished (no seats, or no mind); xiaohu passes such vehicles over (XIAOHU_BARE_VEHICLE_GUARD) (XIAOHU_EMPTY_READS=1 also answers the read itself), so here the guard is off, could not be placed, or a part went as it was read",
+        what_helps: "start again from the last save; if XIAOHU_BARE_VEHICLE_GUARD=0 is in your settings, remove it; if it comes again, XIAOHU_EMPTY_READS=1 answers the read, and please add your zip-logs to a report",
     },
     KnownEnd {
         rvas: &[0x8f67e7],
         cause: "a parallel batch of the title's job system found its small pool of contexts empty and broke at once instead of waiting; under Proton the pool is full most seconds of play, and a batch started during a hitch can find it empty a few milliseconds before a context comes back",
         what_helps: "xiaohu catches the empty-pool form of this break and waits up to 5 s for a context. A crash here means none came back in time, or the break came another way (for example with rsi zero), which xiaohu leaves alone. A timeout can be summarized in play.log as `frame batch pool: N empty takes timed out after 5000 ms`, but a background reporter writes that line and the game may end first. Add your zip-logs to issue #2989",
+    },
+    KnownEnd {
+        rvas: &[0xc32642],
+        cause: "the title makes copies of things of the world in a pool with a fixed number of slots and stops itself when none is free; xiaohu leaves such a copy out and lets the game go on (XIAOHU_FULL_POOL_GUARD), so here the guard is off or could not be placed",
+        what_helps: "start again from the last save; if XIAOHU_FULL_POOL_GUARD=0 is in your settings, remove it, and if it is not, add your zip-logs to a report",
     },
     KnownEnd {
         rvas: &[0x2279daa],

@@ -70,9 +70,14 @@ fn on() -> bool {
     crate::hitch::enabled()
 }
 
+/// [`tsc_rate_at`] measures from here on (the first call counts).
+pub(crate) fn counter_starts() {
+    let _ = TSC0.get_or_init(|| (Instant::now(), tsc()));
+}
+
 /// Called once from [`crate::hitch::init`] when the explainer is on.
 pub(crate) fn init() {
-    let _ = TSC0.get_or_init(|| (Instant::now(), tsc()));
+    counter_starts();
     tracing::info!(
         "hitch explainer: also logs per hitch frame the card's idle time, title thread processor time, DXGI frame \
          statistics and memory budget (\"hitch explainer: card, title threads, display\"), and nearby audio endpoint \
@@ -153,7 +158,7 @@ pub(crate) fn role_of_tid(tid: u32) -> Option<Role> {
 /// when off or already known.
 #[inline]
 pub(crate) fn title_thread(role: Role) {
-    if !on() && !crate::threads_look::on() {
+    if !on() && !crate::threads_look::on() && !crate::late::on() {
         return;
     }
     // SAFETY: no preconditions.

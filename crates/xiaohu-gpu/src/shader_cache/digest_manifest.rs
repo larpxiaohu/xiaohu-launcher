@@ -36,8 +36,12 @@ const SWITCH_READER: &str = include_str!("../../../xiaohu-core/src/switch.rs");
 /// change. Only the list is bound to this text; no file's name holds it.
 const ENTRY_CODE: &str = include_str!("../shader_cache.rs");
 /// Kept beside the shaders once a canary has refused a manifest: the build and
-/// the profile it was refused for. That pair stays off on later starts too.
+/// the profile it was refused for, the newest pair first. Those pairs stay off
+/// on later starts too.
 const REFUSED_FILE: &str = "digest-refused.bin";
+const REFUSAL_BYTES: usize = 64;
+/// More pairs than one PC has settings and versions in use.
+const MAX_REFUSALS: usize = 32;
 const CORPUS_DIGEST_DOMAIN: &[u8] = b"xiaohu-shader-digest-corpus-v1\n";
 const RECORD_BYTES: usize = 32 + 4 + 16 + 16;
 const CHECKSUM_BYTES: usize = 16;
@@ -62,6 +66,33 @@ const FLAG_VALID_MASK: u32 = FLAG_HAS_BASE | FLAG_HAS_QUAD;
 /// manifest; runtime also supports external verified manifests via
 /// `XIAOHU_SHADER_DIGEST_MANIFEST` or `<exe_dir>/shader-digests.bin`).
 const EMBEDDED_MANIFEST: &[u8] = &[];
+
+/// Whether shaders are kept over an update where nobody set a switch. Turned
+/// to `true`, together with the row in `docs/environment-variables.md`, once a
+/// start after a real update has shown it; a build without a list beside it
+/// keys everything as before either way.
+pub const KEEP_BY_DEFAULT: bool = false;
+
+/// `(XIAOHU_SHADER_DIGEST_KEEP, XIAOHU_WARM_MAP_CARRY)` as the game and the
+/// launcher both read them, each from its name and its `VICTORY_` alias. The
+/// names of the last version's pipelines are of use only with its shaders, so
+/// the second switch follows the first where it is not set: one switch turns
+/// the whole on or off.
+pub fn kept_over_an_update(
+    keep: (Option<&str>, Option<&str>),
+    carry: (Option<&str>, Option<&str>),
+) -> (bool, bool) {
+    let or = |(name, alias): (Option<&str>, Option<&str>), unset: bool| {
+        [name, alias]
+            .into_iter()
+            .flatten()
+            .find(|v| !v.trim().is_empty())
+            .and_then(|v| xiaohu_core::switch::on_off(xiaohu_core::switch::unquoted(v)))
+            .unwrap_or(unset)
+    };
+    let keep = or(keep, KEEP_BY_DEFAULT);
+    (keep, or(carry, keep))
+}
 
 /// Shader translation variant covered by the output-digest manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +188,73 @@ impl DigestProfile {
             DigestVariant::Quad => entry.quad_digest,
         }
     }
+
+    /// The digest listed for the translation of a program that the cache keeps
+    /// under `id`. The two every start asks for by the thousand have a column
+    /// each; the few made in another way (a replaced program's interface, list
+    /// words) are rows under a name of their own ([`other_form`]).
+    pub(crate) fn expected(&self, container_hash: &[u8; 32], id: &str) -> Option<[u8; 16]> {
+        match DigestVariant::from_cache_id(id) {
+            Some(variant) => self.lookup(container_hash, variant),
+            None => self.lookup(&other_form(container_hash, id), DigestVariant::Base),
+        }
+    }
+}
+
+/// The name of a list's row for the translation of a program kept under the
+/// cache id `id`, where that is not the program's ordinary one: nothing listed
+/// for one form can be taken for another.
+fn other_form(container_hash: &[u8; 32], id: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"xiaohu-shader-digest-form-v1\n");
+    h.update(&(id.len() as u64).to_le_bytes());
+    h.update(id.as_bytes());
+    h.update(container_hash);
+    *h.finalize().as_bytes()
+}
+
+/// The row that lists `digest` for the form of a program kept under `id`.
+#[cfg(test)]
+pub(crate) fn listed(container_hash: &[u8; 32], id: &str, digest: [u8; 16]) -> DigestEntry {
+    let (container_hash, base_digest, quad_digest) = match DigestVariant::from_cache_id(id) {
+        Some(DigestVariant::Base) => (*container_hash, Some(digest), None),
+        Some(DigestVariant::Quad) => (*container_hash, None, Some(digest)),
+        None => (other_form(container_hash, id), Some(digest), None),
+    };
+    DigestEntry { container_hash, base_digest, quad_digest }
+}
+
+/// The program's translations beside the ordinary one that a start asks for,
+/// each made the way the game makes it (`pipeline.rs`, `Shader::translated`)
+/// and named by the id the game keeps it under. A program with a replacement is
+/// translated for its interface alone, without ray query lifting: among them
+/// are the longest programs of the title. The heavy ones have a form with list
+/// words, which a player may ask for.
+fn other_translations(container_hash: &[u8; 32], container: &[u8]) -> Vec<DigestEntry> {
+    use xiaohu_shader::emit;
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&container_hash[..8]);
+    let program = u64::from_be_bytes(head);
+    let mut made = Vec::new();
+    if crate::shader_replace::names_program(program) {
+        made.push(emit::with_direct_bindings(emit::DirectBindings::Off, || {
+            emit::with_hw_rt_lift(false, || (super::plain_id(), emit::translate(container)))
+        }));
+    }
+    // (also of a program with a replacement: on another card or setting it may have none)
+    if crate::pipeline::may_take_list_words(program) {
+        made.push((super::list_words_id(), emit::with_list_words(|| emit::translate(container))));
+    }
+    made.into_iter()
+        .filter(|(id, _)| DigestVariant::from_cache_id(id).is_none())
+        .filter_map(|(id, shader)| {
+            Some(DigestEntry {
+                container_hash: other_form(container_hash, id),
+                base_digest: Some(output_digest_of(&super::encode(&shader.ok()?))),
+                quad_digest: None,
+            })
+        })
+        .collect()
 }
 
 /// Computes the 128-bit `VSH1` output digest for encoded shader cache bytes.
@@ -286,12 +384,26 @@ fn short_hex(digest: &[u8; 32]) -> String {
 /// Whether the manifest of this build was refused for this profile on an
 /// earlier start ([`trip_canary`]).
 fn refused_before(root: &Path, sources: &[u8; 32], settings: &[u8; 32]) -> bool {
-    std::fs::read(root.join(REFUSED_FILE))
-        .is_ok_and(|b| b.len() == 64 && b[..32] == sources[..] && b[32..] == settings[..])
+    std::fs::read(root.join(REFUSED_FILE)).is_ok_and(|b| {
+        b.chunks_exact(REFUSAL_BYTES)
+            .any(|pair| pair[..32] == sources[..] && pair[32..] == settings[..])
+    })
 }
 
+/// Adds the pair to those refused before: a player who changes a setting back
+/// (ray tracing on, off, on), or goes back a version, must not get a list that
+/// was refused there because another one was refused since.
 fn note_refused(root: &Path, sources: &[u8; 32], settings: &[u8; 32]) {
-    let bytes = [&sources[..], &settings[..]].concat();
+    let own = [&sources[..], &settings[..]].concat();
+    let before = std::fs::read(root.join(REFUSED_FILE)).unwrap_or_default();
+    let mut bytes = own.clone();
+    for pair in before
+        .chunks_exact(REFUSAL_BYTES)
+        .filter(|pair| *pair != own.as_slice())
+        .take(MAX_REFUSALS - 1)
+    {
+        bytes.extend_from_slice(pair);
+    }
     if let Err(error) = write_manifest_atomic(&root.join(REFUSED_FILE), &bytes) {
         tracing::warn!(%error, "shader cache (XIAOHU_SHADER_DIGEST_KEEP): the refusal could not be kept for the next start");
     }
@@ -829,6 +941,11 @@ pub(crate) fn active_profile() -> Option<&'static ActiveDigestProfile> {
     state.active.as_ref()
 }
 
+/// Whether kept shaders are taken by a list on this PC now.
+pub(crate) fn in_use() -> bool {
+    active_profile().is_some()
+}
+
 /// Whether the program with this container hash is one of those a start with
 /// `salt` may check.
 fn spot_check_pick(container_hash: &[u8; 32], salt: u64) -> bool {
@@ -1258,6 +1375,7 @@ pub fn build_manifest_from_shaders_file(
                                 quad_digest,
                             });
                         }
+                        entries.extend(other_translations(full_hash.as_bytes(), bytes));
                     }
                     (entries, b_ok, b_err, q_ok, q_err)
                 }));
@@ -1450,6 +1568,17 @@ mod tests {
         assert!(refused_before(&dir, &build, &profile));
         assert!(!refused_before(&dir, &[3; 32], &profile), "the next release is tried again");
         assert!(!refused_before(&dir, &build, &[3; 32]));
+
+        // Another one refused since (the player changed a setting) leaves the first refused.
+        note_refused(&dir, &build, &[4; 32]);
+        note_refused(&dir, &build, &[4; 32]);
+        assert!(refused_before(&dir, &build, &profile));
+        assert!(refused_before(&dir, &build, &[4; 32]));
+        assert_eq!(std::fs::read(dir.join(REFUSED_FILE)).unwrap().len(), 2 * REFUSAL_BYTES);
+        for i in 0..2 * MAX_REFUSALS as u8 {
+            note_refused(&dir, &[i; 32], &[5; 32]);
+        }
+        assert_eq!(std::fs::read(dir.join(REFUSED_FILE)).unwrap().len(), MAX_REFUSALS * REFUSAL_BYTES);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1615,5 +1744,60 @@ mod tests {
                 "profile flag {bit} must partition digest manifest profiles"
             );
         }
+    }
+
+    #[test]
+    fn one_switch_turns_on_all_that_is_kept_over_an_update() {
+        let of = |keep, carry| kept_over_an_update((keep, None), (carry, None));
+        assert_eq!(of(None, None), (KEEP_BY_DEFAULT, KEEP_BY_DEFAULT));
+        assert_eq!(of(Some("1"), None), (true, true));
+        assert_eq!(of(Some("0"), None), (false, false));
+        assert_eq!(of(Some("on"), Some("off")), (true, false));
+        assert_eq!(of(Some("no"), Some("yes")), (false, true));
+        // An empty name leaves the word to its alias, a word that is no answer changes nothing.
+        assert_eq!(kept_over_an_update((Some(" "), Some("1")), (None, None)), (true, true));
+        assert_eq!(kept_over_an_update((Some("0"), Some("1")), (None, None)), (false, false));
+        assert_eq!(of(Some("maybe"), None), of(None, None));
+        assert_eq!(of(Some("1"), Some("maybe")), (true, true));
+        let table = include_str!("../../../../docs/environment-variables.md");
+        let row = table.lines().find(|l| l.starts_with("| `XIAOHU_SHADER_DIGEST_KEEP` |")).unwrap();
+        let says = if KEEP_BY_DEFAULT { "`1` (on)" } else { "`0` (off)" };
+        assert_eq!(row.split(" | ").nth(2), Some(says));
+    }
+
+    #[test]
+    fn each_form_of_a_program_has_a_row_of_its_own() {
+        let program = *blake3::hash(b"program").as_bytes();
+        let ids = [
+            "shader.dxil",
+            "shader-quad-mask.dxil",
+            "shader-unlifted.dxil",
+            "shader-list-words.dxil",
+            "shader-list-words-hot.dxil",
+        ];
+        for listed_id in ids {
+            let profile = DigestProfile {
+                settings_digest: [1; 32],
+                entries: vec![listed(&program, listed_id, [7; 16])],
+            };
+            for id in ids {
+                let want = (id == listed_id).then_some([7; 16]);
+                assert_eq!(profile.expected(&program, id), want, "{listed_id} for {id}");
+                assert_eq!(profile.expected(&[9; 32], id), None);
+            }
+        }
+        // What the list tool makes beside the ordinary form goes by the ids the game asks with.
+        use xiaohu_shader::emit;
+        let id = emit::with_direct_bindings(emit::DirectBindings::Off, || {
+            emit::with_hw_rt_lift(false, super::super::plain_id)
+        });
+        assert!(DigestVariant::from_cache_id(id).is_none() && id.starts_with("shader-unlifted"), "{id}");
+        assert!(super::super::list_words_id().starts_with("shader-list-words"));
+        let game = include_str!("../pipeline.rs");
+        let (_, made) = game
+            .split_once("let unlifted = crate::shader_replace::has_active_replacement")
+            .unwrap();
+        let (made, _) = made.split_once("drop(zone);").unwrap();
+        assert!(made.contains("emit::DirectBindings::Off") && made.contains("emit::with_hw_rt_lift(false, run)"));
     }
 }

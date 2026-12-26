@@ -3851,7 +3851,7 @@ enum Placed {
 fn place(list: &crate::host::HostList, resource: This) -> Placed {
     match crate::resource::alias_of(resource) {
         None => Placed::No,
-        Some(source) if crate::texture::alias(list, resource, source) => Placed::Current,
+        Some(source) if crate::texture::alias(list, resource, &source) => Placed::Current,
         Some(_) => Placed::Stale,
     }
 }

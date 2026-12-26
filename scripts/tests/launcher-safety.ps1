@@ -15,7 +15,7 @@ function Get-TestFunctions([string]$Name, [string[]]$Functions) {
         $node.Extent.Text
     }
 }
-. ([scriptblock]::Create((Get-TestFunctions launch-checks @('Split-RunningGameProcesses','Resolve-RunningGameProcesses','Get-LeftoverGameDecision')) -join "`n"))
+. ([scriptblock]::Create((Get-TestFunctions launch-checks @('Get-StableTarget','ConvertFrom-StablePath','Split-RunningGameProcesses','Resolve-RunningGameProcesses','Get-LeftoverGameDecision')) -join "`n"))
 & {
     $repo = 'E:\fake'
     function Get-Process { [pscustomobject]@{ MainWindowHandle = [IntPtr]::Zero; StartTime = [datetime]::UtcNow.AddMinutes(-1) } }

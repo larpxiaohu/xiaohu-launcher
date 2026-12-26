@@ -10,6 +10,8 @@
 //!   title's lists go before its job threads.
 //! - `copy_early` (`XIAOHU_COPY_PRE_SEND`): uploads go to the copy queue at the
 //!   start of a submission.
+//! - `staging_keep` (`XIAOHU_STAGING_KEEP`): one idle upload arena stays beside
+//!   the one in use.
 //! - `thin_light` and `overlap` hold off, or let go on, what
 //!   `XIAOHU_THIN_LISTS=lighting` and `XIAOHU_DISPATCH_OVERLAP` have set up at
 //!   the start. Without that they are not known.
@@ -63,6 +65,7 @@ pub(crate) static RECORD_FIRST: Word = Word::new();
 pub(crate) static COPY_EARLY: Word = Word::new();
 pub(crate) static THIN_LIGHT: Word = Word::new();
 pub(crate) static OVERLAP: Word = Word::new();
+pub(crate) static STAGING_KEEP: Word = Word::new();
 
 /// What the switches of `small` did that have no count of their own.
 static SMALL: AtomicU64 = AtomicU64::new(0);
@@ -112,6 +115,7 @@ pub(crate) fn ask(what: &str, value: &str) -> bool {
         "small" => ask_small(on),
         "record_first" => RECORD_FIRST.ask(on),
         "copy_early" => COPY_EARLY.ask(on),
+        "staging_keep" => STAGING_KEEP.ask(on),
         "thin_light" if crate::list::phases_deferred() => THIN_LIGHT.ask(on),
         "overlap" if crate::overlap::there() => OVERLAP.ask(on),
         _ => return false,

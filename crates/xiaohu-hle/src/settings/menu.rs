@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use xiaohu_game::settings::{Page, Target, When};
-use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab};
+use xiaohu_gpu::overlay::{self, MenuIcon, MenuRow, MenuView, PageTab, RowControl, SidebarTab, SliderHit};
 
+use super::slider::{self, At, Bar, Moved};
 use super::{
     Pick, QUEUED, State, apply_extra, clear_controller_bindings, file,
     save_controller_binding, save_share, state, sync_victory_for_opt,
@@ -32,6 +33,8 @@ pub const TOGGLE: u32 = 0x100;
 pub const FIRST_PERSON: u32 = 0x200;
 /// Jumps selection to Save & Restart without restarting.
 pub const JUMP_RESTART: u32 = 0x400;
+/// F3 asks for an autosave while the `fresh_autosave` option is on, menu open or not.
+pub const AUTOSAVE: u32 = 0x800;
 
 /// Keyboard key (`R`) that jumps selection to Save & Restart while a main settings page is open.
 const JUMP_RESTART_VK: u8 = b'R';
@@ -238,6 +241,7 @@ pub(super) enum Action {
     ExitGame,
     PreloadShaders,
     ResetDefaults,
+    AutosaveNow,
     ExportSave,
     ImportSave,
     RecordReflections,
@@ -296,6 +300,8 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("console_pace"),
     Page0Item::Extra("skip_intro"),
     Page0Item::Extra("load_tip"),
+    Page0Item::Extra("fresh_autosave"),
+    Page0Item::Extra("saved_place"),
     Page0Item::Section("menu.section.display"),
     Page0Item::Extra("display_mode"),
     Page0Item::Opt("vsync"),
@@ -305,7 +311,9 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Extra("fps_pill"),
     Page0Item::Extra("perf_panel"),
     Page0Item::Opt("first_person"),
+    Page0Item::Opt("view_menu"),
     Page0Item::Opt("weather"),
+    Page0Item::Extra("phone_photos"),
     Page0Item::Opt("language"),
     Page0Item::Section("menu.section.controls"),
     Page0Item::Extra("mnk_mode"),
@@ -314,6 +322,7 @@ pub(super) const PAGE0_LAYOUT: &[Page0Item] = &[
     Page0Item::Section("menu.section.actions"),
     Page0Item::Action(Action::Close),
     Page0Item::Action(Action::SaveAndRestart),
+    Page0Item::Action(Action::AutosaveNow),
     Page0Item::Action(Action::ExportSave),
     Page0Item::Action(Action::ImportSave),
     Page0Item::Action(Action::ResetDefaults),
@@ -542,9 +551,31 @@ pub(super) struct Menu {
     /// Raw keyboard virtual keys from the current poll (for targeted close swallow).
     last_vks: Vec<u8>,
     repeat: Option<(u32, Instant)>,
+    /// How often the direction held now was repeated.
+    repeats: u32,
+    /// The slider that was moved and whose value waits, or that the mouse holds.
+    slider: Option<Moved>,
+    /// When a drag was last shown, and whether it went on since.
+    slider_shown: Option<Instant>,
+    slider_unshown: bool,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
     swallow: Option<Swallow>,
     note: Option<String>,
+}
+
+/// What the left mouse button did over the open menu since the last poll. Points
+/// are parts of the window's client area.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Pointer {
+    /// Where it went down.
+    pub(crate) pressed: Option<[f32; 2]>,
+    /// Where it was last while down, once it moved.
+    pub(crate) at: Option<[f32; 2]>,
+    pub(crate) down: bool,
+}
+
+impl Pointer {
+    pub(crate) const AWAY: Pointer = Pointer { pressed: None, at: None, down: false };
 }
 
 fn find_opt(s: &State, key: &str) -> Option<usize> {
@@ -637,6 +668,7 @@ fn entries_of(s: &State, layout: &[Page0Item]) -> Vec<Entry> {
             }
             Page0Item::Action(Action::RestoreLegacyPreset) if !performance_backup_available(s) => {}
             Page0Item::Action(Action::RecordReflections) if !recorder_offered() => {}
+            Page0Item::Action(Action::AutosaveNow) if !crate::fresh_autosave::on() => {}
             Page0Item::Action(action) => out.push(Entry::Action(action)),
         }
     }
@@ -800,6 +832,13 @@ fn take_in(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputT
         // The row says what the upscaler does now.
         show(s);
     }
+    let rested = s.menu.slider.is_some_and(|moved| moved.due.is_some_and(|due| now >= due));
+    if rested {
+        give_slider(s);
+    }
+    if rested || (s.menu.slider_unshown && s.menu.slider_shown.is_none_or(|at| now >= at + slider::REDRAW)) {
+        show_slider(s, now, true);
+    }
     // The pad's fresh presses, for the binding editors alone.
     let pad_pressed = if pad_in_editors() { pad_buttons & !s.menu.last_pad_buttons } else { 0 };
     s.menu.last_pad_buttons = pad_buttons;
@@ -824,13 +863,24 @@ fn take_in(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputT
     let pressed = held & !s.menu.held;
     s.menu.held = held;
 
-    if pressed & FIRST_PERSON != 0
+    // By F7, or off after third person was picked in the title's own controls.
+    let first_person = if crate::firstperson::left() {
+        Some(false)
+    } else if pressed & FIRST_PERSON != 0 {
+        crate::firstperson::toggled()
+    } else {
+        None
+    };
+    if let Some(on) = first_person
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
-        change_opt(s, o, Some(usize::from(!crate::firstperson::on())));
+        change_opt(s, o, Some(usize::from(on)));
         if s.menu.open {
             show(s);
         }
+    }
+    if pressed & AUTOSAVE != 0 && crate::fresh_autosave::on() {
+        crate::fresh_autosave::press();
     }
     let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
     if open_requested || pressed & TOGGLE != 0 {
@@ -942,11 +992,13 @@ fn take_in(s: &mut State, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> InputT
         _ if pressed & DIRECTIONS != 0 => {
             let d = pressed & DIRECTIONS;
             s.menu.repeat = Some((d & d.wrapping_neg(), now + REPEAT_AFTER));
+            s.menu.repeats = 0;
         }
         Some((d, _)) if held & d == 0 => s.menu.repeat = None,
         Some((d, at)) if now >= at => {
             act |= d;
             s.menu.repeat = Some((d, now + REPEAT_EVERY));
+            s.menu.repeats = s.menu.repeats.saturating_add(1);
         }
         _ => {}
     }
@@ -1028,6 +1080,196 @@ fn wheel_in(s: &mut State, steps: i32, keep: bool) -> bool {
     moved
 }
 
+/// The left mouse button over the open menu: it moves the sliders, and nothing
+/// else.
+pub(crate) fn pointer(did: Pointer) {
+    if let Some(s) = state().as_mut() {
+        pointer_in(s, did, overlay::menu_point, Instant::now());
+    }
+}
+
+/// [`pointer`], where `point` gives the menu's point under one of the window.
+fn pointer_in(s: &mut State, did: Pointer, point: impl Fn([f32; 2]) -> Option<[f32; 2]>, now: Instant) {
+    if !s.menu.open {
+        return;
+    }
+    if let Some(at) = did.pressed.and_then(&point)
+        && press_slider(s, at, now)
+    {
+        show_slider(s, now, true);
+    }
+    let Some(held) = s.menu.slider.filter(|moved| moved.dragged) else {
+        return;
+    };
+    if let Some([x, _]) = did.at.and_then(&point)
+        && let Some(bar) = bar_of(s, held.opt)
+    {
+        let part = overlay::slider_part(x);
+        if held.taken_at.is_none_or(|from| (part - from).abs() > slider::GRIP) {
+            let to = bar.pick(bar.under(part));
+            if to != held.to {
+                s.menu.slider = Some(Moved { to, due: Some(now + slider::REST), taken_at: None, ..held });
+                show_slider(s, now, false);
+            }
+        }
+    }
+    if !did.down {
+        let_slider_go(s);
+        show_slider(s, now, true);
+    }
+}
+
+/// A press at the point `at` of the menu: on a slider it selects the row and
+/// takes the knob there, or steps by one on the arrow at an end. Returns whether
+/// it met one.
+fn press_slider(s: &mut State, at: [f32; 2], now: Instant) -> bool {
+    let sub_screen =
+        s.menu.controls_editor.is_some() || s.menu.pad_bindings_editor.is_some() || s.menu.import_picker.is_some();
+    if sub_screen {
+        return false;
+    }
+    let view = build_menu_view(s);
+    let Some((slot, hit)) = overlay::slider_hit(&view, at) else {
+        return false;
+    };
+    let page = s.menu.page;
+    let above = usize::from(!pending_restarts(s).is_empty());
+    let Some(flat) = (view.scroll_top + slot).checked_sub(above) else {
+        return false;
+    };
+    let entries = entries_for_page(s, page);
+    let Some(&Entry::Opt(o)) = entries.get(flat) else {
+        return false;
+    };
+    let Some(bar) = bar_of(s, o) else {
+        return false;
+    };
+    if s.menu.slider.is_some_and(|moved| moved.opt != o) {
+        let_slider_go(s);
+    }
+    if let Some(cursor) = selectable_rows(&entries).iter().position(|&row| row == flat) {
+        s.menu.cursor[page] = cursor;
+        s.menu.on_pending_restart[page] = false;
+    }
+    s.menu.confirm_action = None;
+    s.menu.note = None;
+    s.menu.last_input = InputDevice::Keyboard;
+    match hit {
+        SliderHit::Step { right } => {
+            s.menu.repeats = 0;
+            step_slider(s, o, &bar, right);
+        }
+        SliderHit::Bar(part) => {
+            let stands = bar_pick(s, o);
+            let on_knob = (part - bar.part(bar.at(stands))).abs() <= slider::GRIP;
+            let to = if on_knob { stands } else { bar.pick(bar.under(part)) };
+            let due = Some(now + slider::REST);
+            s.menu.slider = Some(Moved { opt: o, to, due, dragged: true, taken_at: Some(part) });
+        }
+    }
+    true
+}
+
+/// Shows the menu after a slider moved. While the mouse drags not each time:
+/// the menu is drawn on the thread that presents.
+fn show_slider(s: &mut State, now: Instant, at_once: bool) {
+    if at_once || s.menu.slider_shown.is_none_or(|at| now >= at + slider::REDRAW) {
+        s.menu.slider_shown = Some(now);
+        s.menu.slider_unshown = false;
+        show(s);
+    } else {
+        s.menu.slider_unshown = true;
+    }
+}
+
+/// The rate of the screen the game is on, in Hz.
+#[cfg(not(test))]
+fn screen_hz() -> u32 {
+    xiaohu_gpu::shown_screen_hz()
+}
+
+/// How many pictures are shown for each frame of the game's.
+#[cfg(not(test))]
+fn times_shown() -> u32 {
+    xiaohu_gpu::dlssfg::times_shown()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The screen's rate and the pictures shown for each frame, for the tests.
+    static SCREEN: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((60, 1)) };
+}
+
+#[cfg(test)]
+fn screen_hz() -> u32 {
+    SCREEN.get().0
+}
+
+#[cfg(test)]
+fn times_shown() -> u32 {
+    SCREEN.get().1
+}
+
+/// The bar of the row `o`, if it is a slider.
+fn bar_of(s: &State, o: usize) -> Option<Bar> {
+    let def = s.opts[o].def;
+    def.slider()?;
+    Bar::of(def, screen_hz())
+}
+
+/// The choice the slider `o` stands at: not given yet while it is moved.
+fn bar_pick(s: &State, o: usize) -> Pick {
+    s.menu.slider.filter(|moved| moved.opt == o).map_or(s.opts[o].wanted, |moved| moved.to)
+}
+
+/// One step of a key, or of an arrow of the slider's: bigger while it is held or
+/// with Shift. A held key pauses at the stops.
+fn step_slider(s: &mut State, o: usize, bar: &Bar, right: bool) {
+    let shift = s.menu.last_vks.iter().any(|vk| matches!(vk, 0x10 | 0xA0 | 0xA1));
+    let by = slider::held_step(s.menu.repeats).max(if shift { bar.big_step() } else { 1 });
+    let at = bar.step(bar.at(bar_pick(s, o)), right, by);
+    let now = Instant::now();
+    if s.menu.repeats > 0
+        && bar.is_stop(at)
+        && let Some((_, next)) = &mut s.menu.repeat
+    {
+        *next = now + slider::PAUSE;
+    }
+    let due = Some(now + slider::REST);
+    s.menu.slider = Some(Moved { opt: o, to: bar.pick(at), due, dragged: false, taken_at: None });
+}
+
+/// Gives the value a moved slider stands at: saved, and in force at once. One
+/// the mouse still holds stays in its hand.
+fn give_slider(s: &mut State) {
+    let Some(moved) = s.menu.slider else {
+        return;
+    };
+    s.menu.slider = moved.dragged.then_some(Moved { due: None, ..moved });
+    if moved.due.is_some() {
+        change_opt(s, moved.opt, moved.to);
+    }
+}
+
+/// [`give_slider`], out of the mouse's hand too.
+fn let_slider_go(s: &mut State) {
+    if let Some(moved) = &mut s.menu.slider {
+        moved.dragged = false;
+    }
+    give_slider(s);
+}
+
+/// The number of a slider as the menu shows it. The cap is for the frames the game
+/// draws itself; with frame generation what is then shown stands behind it.
+fn slider_value(opt: &super::Opt, bar: &Bar, pick: Pick, times: u32) -> String {
+    match bar.at(pick) {
+        At::Number(n) if times > 1 => {
+            xiaohu_core::i18n::format("menu.slider.shown", &[&n, &(n * times), &times])
+        }
+        _ => opt.display_text(pick),
+    }
+}
+
 /// The selection is on the first (`up`) or the last row of the list shown,
 /// where one more Up / Down would wrap round ([`act_on`]).
 fn at_list_end(s: &State, up: bool) -> bool {
@@ -1061,11 +1303,27 @@ fn playtime_line() -> Option<String> {
     let minutes = crate::playtime::minutes(Instant::now())?;
     let time = |minutes: u64| format!("{}:{:02}", minutes / 60, minutes % 60);
     let total = minutes.total.map_or_else(|| "?".to_owned(), time);
-    Some(xiaohu_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]))
+    let time = xiaohu_core::i18n::format("menu.playtime", &[&time(minutes.session), &total]);
+    Some(match crate::playthroughs::played() {
+        Some(name) => format!("{}   {time}", playthrough_shown(name)),
+        None => time,
+    })
+}
+
+/// The name of the playthrough, short enough for the header.
+fn playthrough_shown(name: &str) -> String {
+    const LETTERS: usize = 24;
+    if name.chars().count() <= LETTERS {
+        return name.to_owned();
+    }
+    let short: String = name.chars().take(LETTERS - 1).collect();
+    format!("{}\u{2026}", short.trim_end())
 }
 
 fn close(s: &mut State) {
     s.menu.wheel_remaining = 0;
+    let_slider_go(s);
+    s.menu.slider_unshown = false;
     crate::modules::gameinput::mouse::set_capturing_rebind(false);
     s.menu.open = false;
     s.menu.reset_hold_until = None;
@@ -1812,6 +2070,7 @@ fn step_entry(s: &mut State, current: Entry, delta: isize) {
             let to = usize::from(!s.opts[o].toggle_on());
             change_opt(s, o, Some(to));
         }
+        Entry::Opt(o) if let Some(bar) = bar_of(s, o) => step_slider(s, o, &bar, delta > 0),
         Entry::Opt(o) => {
             let n = s.opts[o].def.choices.len() + 1;
             let cur = index(s.opts[o].wanted);
@@ -1899,14 +2158,20 @@ const RESTART_CLEAR_ENV: &[&str] = &[
     "VICTORY_SKIP_INTRO",
     "XIAOHU_LOAD_TIP",
     "VICTORY_LOAD_TIP",
+    "XIAOHU_SAVED_PLACE",
+    "VICTORY_SAVED_PLACE",
     "XIAOHU_BRAIN",
     "VICTORY_BRAIN",
     "XIAOHU_BRAIN_NEURAL",
     "VICTORY_BRAIN_NEURAL",
     "XIAOHU_SKIP_HIDDEN",
     "VICTORY_SKIP_HIDDEN",
+    "XIAOHU_PHONE_PHOTOS",
+    "VICTORY_PHONE_PHOTOS",
     "XIAOHU_TUNE",
     "VICTORY_TUNE",
+    "XIAOHU_FRESH_AUTOSAVE",
+    "VICTORY_FRESH_AUTOSAVE",
 ];
 
 /// The variables cleared before the F1 "Save & Restart" shell starts:
@@ -2187,6 +2452,11 @@ fn act_on(s: &mut State, act: u32) {
         act_on_import_picker(s, act);
         return;
     }
+    // Whatever is no step of it finds the slider's value given: a row left, a
+    // restart, a reset.
+    if act & (LEFT | RIGHT) == 0 {
+        let_slider_go(s);
+    }
 
     let page = s.menu.page;
     let has_pending = !pending_restarts(s).is_empty();
@@ -2284,7 +2554,9 @@ fn act_on(s: &mut State, act: u32) {
             Entry::Opt(o) => {
                 s.menu.confirm_action = None;
                 s.menu.note = None;
-                if s.opts[o].is_toggle() {
+                if bar_of(s, o).is_some() {
+                    // "Apply" is all of it: the value was given above.
+                } else if s.opts[o].is_toggle() {
                     let next_on = !s.opts[o].toggle_on();
                     change_opt(s, o, Some(usize::from(next_on)));
                 } else {
@@ -2365,6 +2637,13 @@ fn act_on(s: &mut State, act: u32) {
                 }
                 s.menu.confirm_action = Some(Action::ResetDefaults);
                 s.menu.note = Some(xiaohu_core::i18n::text("menu.reset.confirm").to_owned());
+                return;
+            }
+            Entry::Action(Action::AutosaveNow) => {
+                s.menu.confirm_action = None;
+                // The title is asked once the menu is gone; a notice says what came of it.
+                crate::fresh_autosave::press();
+                close(s);
                 return;
             }
             Entry::Action(Action::ExportSave) => {
@@ -3066,7 +3345,7 @@ fn opt_icon(key: &str, target: Target) -> MenuIcon {
         "antilag2" => MenuIcon::Wave,
         "frame_warp" => MenuIcon::Wave,
         "frame_rate" => MenuIcon::Gauge,
-        "first_person" => MenuIcon::Eye,
+        "first_person" | "view_menu" => MenuIcon::Eye,
         "weather" => MenuIcon::Sun,
         "language" => MenuIcon::Globe,
         "nvapi_cvv" => MenuIcon::Bolt,
@@ -3089,10 +3368,11 @@ fn extra_icon(key: &str) -> MenuIcon {
         "ray_tracing" | "dlss_rr_shadows" | "steady_shadows" | "room_light" => MenuIcon::Sun,
         "reflection_rays" => MenuIcon::Spark,
         "even_frames" | "fg_by_load" | "adaptive_frame" | "neural_forecast" => MenuIcon::Wave,
-        "skip_hidden" => MenuIcon::Eye,
+        "skip_hidden" | "phone_photos" => MenuIcon::Eye,
         "tune_pc" => MenuIcon::StarGear,
         "graphics_preset" | "steady_fps" | "fast_detail" | "road_ahead" | "console_pace" => MenuIcon::Gauge,
-        "skip_intro" | "load_tip" => MenuIcon::Bolt,
+        "skip_intro" | "load_tip" | "saved_place" => MenuIcon::Bolt,
+        "fresh_autosave" => MenuIcon::Export,
         "hdr" | "hdr_peak" | "hdr_paper_white" => MenuIcon::Spark,
         "display_mode" => MenuIcon::Fullscreen,
         "fps_pill" => MenuIcon::FpsBadge,
@@ -3115,6 +3395,7 @@ fn action_icon(a: Action) -> MenuIcon {
         Action::ExitGame => MenuIcon::Power,
         Action::PreloadShaders => MenuIcon::Bolt,
         Action::ResetDefaults => MenuIcon::Reset,
+        Action::AutosaveNow => MenuIcon::Export,
         Action::ExportSave => MenuIcon::Export,
         Action::ImportSave => MenuIcon::Import,
         Action::RecordReflections => MenuIcon::Eye,
@@ -3135,6 +3416,8 @@ fn action_label(a: Action) -> &'static str {
         Action::ExitGame => "Exit Game",
         Action::PreloadShaders => "Preload Shaders",
         Action::ResetDefaults => "Reset to Defaults",
+        Action::AutosaveNow => xiaohu_core::i18n::lookup("menu.action.autosave_now")
+            .unwrap_or("Autosave Now (F3)"),
         Action::ExportSave => xiaohu_core::i18n::lookup("menu.action.export_save")
             .unwrap_or("Export Save"),
         Action::ImportSave => xiaohu_core::i18n::lookup("menu.action.import_save")
@@ -3163,6 +3446,7 @@ fn action_badge(a: Action, confirming: bool) -> &'static str {
         Action::ExitGame => "Enter Exits",
         Action::PreloadShaders => "Enter Runs",
         Action::ResetDefaults => "Enter Resets",
+        Action::AutosaveNow => "Enter Saves",
         Action::ExportSave => "Enter Exports",
         Action::ImportSave => "Enter Opens",
         Action::RecordReflections => "Enter Records",
@@ -3182,6 +3466,7 @@ fn action_about(a: Action) -> String {
             "Saves, closes cleanly, and runs {brand} shader/pipeline preload before restarting the game. Press Enter/A twice."
         ),
         Action::ResetDefaults => xiaohu_core::i18n::text("menu.reset.about").to_owned(),
+        Action::AutosaveNow => xiaohu_core::i18n::text("autosave.now_about").to_owned(),
         Action::ExportSave => "Creates a timestamped .zip of your save in Saves beside the game exe (excludes local profile settings).".to_owned(),
         Action::RecordReflections => "Records what the reflections are made of, to find a flicker: closes the menu, 30 frames while you stand still, then 60 while you turn the camera slowly. Notices say when. Up to 3 GB, into the folder the last notice names.".to_owned(),
         Action::ImportSave => "Pick a save .zip or folder from Saves; backs up your current save first and stages the import for next start.".to_owned(),
@@ -3979,6 +4264,16 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                         amber_dot: pending_restart,
                         pending_tag,
                     }
+                } else if let Some(bar) = bar_of(s, o) {
+                    let pick = bar_pick(s, o);
+                    let place = |part: f32| (part * f32::from(u16::MAX)).round() as u16;
+                    RowControl::Slider {
+                        value: slider_value(opt, &bar, pick, times_shown()),
+                        live,
+                        amber_dot: pending_restart || opt.env.is_some(),
+                        at: place(bar.part(bar.at(pick))),
+                        marks: bar.marks().into_iter().map(place).collect(),
+                    }
                 } else {
                     let native_clamped = series_s_native_clamped_for_opt(opt, is_series_s);
                     let base_value = if let Some((text, _)) = &opt.env {
@@ -4149,8 +4444,13 @@ fn build_menu_view_for_console(s: &State, is_series_s: bool) -> MenuView {
                     } else {
                         file::when_localized(when)
                     };
+                    let hint = if opt.def.slider().is_some() {
+                        format!("{} ", xiaohu_core::i18n::text("menu.slider.hint"))
+                    } else {
+                        String::new()
+                    };
                     (
-                        format!("{} {}", setting_about(opt.def), suffix),
+                        format!("{} {hint}{suffix}", setting_about(opt.def)),
                         fg_needs_upscaler || native_clamped,
                     )
                 }
@@ -4507,7 +4807,7 @@ mod tests {
         }
     }
 
-    fn write_composited_preview(path: &std::path::Path, mw: u32, mh: u32, rgba: &[u8]) {
+    pub(super) fn write_composited_preview(path: &std::path::Path, mw: u32, mh: u32, rgba: &[u8]) {
         // Composite the translucent glass menu onto a subtle dark game-like dusk backdrop.
         let pad = 28u32;
         let cw = mw + pad * 2;
@@ -6971,6 +7271,239 @@ mod swallow_tests {
         super::super::ours(Target::Upscaler, None);
         super::super::ours(Target::UpscalerScale, None);
         super::super::ours(Target::Sharpening, None);
+    }
+
+    /// The slider's row in the menu as it is shown.
+    fn shown_slider(s: &State) -> (String, u16, Vec<u16>) {
+        let mut sliders = build_menu_view(s).rows.into_iter().filter_map(|row| match row {
+            MenuRow::Item { control: RowControl::Slider { value, at, marks, .. }, .. } => Some((value, at, marks)),
+            _ => None,
+        });
+        let slider = sliders.next().expect("the slider's row is in view");
+        assert!(sliders.next().is_none());
+        slider
+    }
+
+    /// The menu with the frame-rate cap (60) selected and in view; the row.
+    fn at_the_slider() -> (State, usize) {
+        let mut s = sample_state();
+        let o = find_opt(&s, "frame_rate").unwrap();
+        select(&mut s, o);
+        s.menu.top[0] = entries_for_page(&s, 0).iter().position(|&e| e == Entry::Opt(o)).unwrap() - 4;
+        (s, o)
+    }
+
+    #[test]
+    fn keys_move_the_slider_and_its_value_is_given_once_it_rests() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let home = xiaohu_core::test_home::TestHome::new("menu-slider-keys");
+        let queued = QUEUED.load(Ordering::Relaxed);
+        let (mut s, o) = at_the_slider();
+        let text = |s: &State| s.opts[o].wanted.map(|i| s.opts[o].def.choices[i].text);
+
+        // Three steps: shown at once, given to nobody yet.
+        for _ in 0..3 {
+            act_on(&mut s, LEFT);
+        }
+        assert_eq!(shown_slider(&s).0, "57");
+        assert_eq!((text(&s), s.file.get("frame_rate")), (Some("60"), None));
+        // The poll after the rest gives the last one, once.
+        s.menu.slider.as_mut().unwrap().due = Some(Instant::now());
+        assert_eq!(take_in(&mut s, 0, 0, &[]), InputTake::All);
+        assert_eq!((text(&s), s.file.get("frame_rate")), (Some("57"), Some("57")));
+        assert!(s.menu.slider.is_none());
+        let saved = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(saved.contains("VICTORY_MENU_FPS=57\r\n"), "{saved:?}");
+
+        // Shift goes by tens and stops at a stop.
+        s.menu.last_vks = vec![0x10];
+        act_on(&mut s, RIGHT);
+        assert_eq!(shown_slider(&s).0, "60");
+        act_on(&mut s, RIGHT);
+        assert_eq!(shown_slider(&s).0, "70");
+        s.menu.last_vks.clear();
+        // Enter applies and moves nothing; so does going to another row.
+        act_on(&mut s, CONFIRM);
+        assert_eq!((text(&s), shown_slider(&s).0.as_str()), (Some("70"), "70"));
+        act_on(&mut s, LEFT);
+        act_on(&mut s, DOWN);
+        assert_eq!(text(&s), Some("69"));
+        act_on(&mut s, UP);
+
+        // Both ends: no going round.
+        let far = Bar::of(s.opts[o].def, 60).unwrap();
+        s.opts[o].wanted = far.pick(At::Number(240));
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, RIGHT);
+        assert_eq!(shown_slider(&s).0, "Unlimited");
+        assert_eq!(shown_slider(&s).1, u16::MAX);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(text(&s), Some("uncapped"));
+        let saved = std::fs::read_to_string(home.victory_settings()).unwrap();
+        assert!(saved.contains("VICTORY_MENU_FPS=1000\r\n"), "{saved:?}");
+        s.opts[o].wanted = far.pick(At::Number(30));
+        act_on(&mut s, LEFT);
+        act_on(&mut s, LEFT);
+        assert_eq!((shown_slider(&s).0.as_str(), shown_slider(&s).1), ("Title", 0));
+
+        // Closing the menu does not wait.
+        close(&mut s);
+        assert_eq!((text(&s), s.file.get("frame_rate")), (None, Some("default")));
+        super::super::apply_frame_rate_pacing(None, false);
+        QUEUED.store(queued, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_held_key_goes_faster_and_pauses_at_a_stop() {
+        let _guard = crate::settings::test_globals();
+        let _home = xiaohu_core::test_home::TestHome::new("menu-slider-held");
+        let (mut s, o) = at_the_slider();
+        s.opts[o].wanted = Bar::of(s.opts[o].def, 60).unwrap().pick(At::Number(61));
+        s.menu.held = RIGHT;
+        let mut polls = 0;
+        // Each poll here finds the next repeat due.
+        while shown_slider(&s).0 != "120" {
+            s.menu.repeat = Some((RIGHT, Instant::now()));
+            if let Some(moved) = &mut s.menu.slider {
+                moved.due = None;
+            }
+            take_in(&mut s, RIGHT, 0, &[]);
+            polls += 1;
+            assert!(polls < 30, "{}", shown_slider(&s).0);
+        }
+        assert!((10..20).contains(&polls), "{polls}");
+        let (_, next) = s.menu.repeat.unwrap();
+        assert!(next > Instant::now() + REPEAT_EVERY, "a pause at 120");
+        // A fresh press begins with one again.
+        s.menu.held = 0;
+        take_in(&mut s, RIGHT, 0, &[]);
+        assert_eq!(shown_slider(&s).0, "121");
+    }
+
+    #[test]
+    fn the_mouse_drags_the_slider_and_gives_the_value_when_it_lets_go() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let _home = xiaohu_core::test_home::TestHome::new("menu-slider-mouse");
+        let queued = QUEUED.load(Ordering::Relaxed);
+        let (mut s, o) = at_the_slider();
+        let text = |s: &State| s.opts[o].wanted.map(|i| s.opts[o].def.choices[i].text);
+        // The points here are the menu's own already.
+        let y = (0..826).map(|y| y as f32).find(|&y| {
+            matches!(overlay::slider_hit(&build_menu_view(&s), [900.0, y]), Some((_, SliderHit::Bar(_))))
+        });
+        let y = y.expect("the slider's row") + 6.0;
+        let (x0, x1) = {
+            let at = |part: f32| (700..1100).find(|&x| overlay::slider_part(x as f32) >= part).unwrap() as f32;
+            (at(0.0), at(1.0))
+        };
+        let bar = Bar::of(s.opts[o].def, 60).unwrap();
+        let x_of = |n: u32| x0 + (x1 - x0) * bar.part(At::Number(n));
+        let now = Instant::now();
+        let press = |x: f32| Pointer { pressed: Some([x, y]), at: None, down: true };
+        let drag = |x: f32, down: bool| Pointer { pressed: None, at: Some([x, y]), down };
+
+        // Another row is selected: the press selects the slider's.
+        act_on(&mut s, UP);
+        pointer_in(&mut s, press(x_of(100)), Some, now);
+        assert_eq!(shown_slider(&s).0, "100");
+        assert_eq!(text(&s), Some("60"), "not given while the button is down");
+        let entries = entries_for_page(&s, 0);
+        assert_eq!(entries[selectable_rows(&entries)[s.menu.cursor[0]]], Entry::Opt(o));
+        // Along the bar: shown at most every 40 ms, the last place in any case.
+        SHOW_COUNT.set(0);
+        for n in 101..=160 {
+            pointer_in(&mut s, drag(x_of(n), true), Some, now + Duration::from_millis(u64::from(n - 100)));
+        }
+        assert!((1..=3).contains(&SHOW_COUNT.get()), "{}", SHOW_COUNT.get());
+        // Caught by a stop close by, and past the end no number.
+        pointer_in(&mut s, drag(x_of(121), true), Some, now);
+        assert_eq!(shown_slider(&s).0, "120");
+        pointer_in(&mut s, drag(x1 + 300.0, true), Some, now);
+        assert_eq!(shown_slider(&s).0, "Unlimited");
+        assert_eq!(text(&s), Some("60"));
+        pointer_in(&mut s, drag(x_of(150), false), Some, now);
+        assert!(s.menu.slider.is_none());
+        let given: u32 = text(&s).unwrap().parse().unwrap();
+        assert!((149..=151).contains(&given), "{given}");
+
+        // A click on the knob changes nothing, not by a hand that trembles either.
+        pointer_in(&mut s, press(x_of(given) + 1.0), Some, now);
+        pointer_in(&mut s, drag(x_of(given) + 2.0, false), Some, now);
+        assert_eq!(text(&s), Some(given.to_string().as_str()));
+        // The arrows at the ends go by one.
+        pointer_in(&mut s, Pointer { down: false, ..press(1074.0) }, Some, now);
+        assert_eq!(shown_slider(&s).0, (given + 1).to_string());
+        // Held still, it is given after the rest and stays in the hand.
+        pointer_in(&mut s, press(x_of(200)), Some, now);
+        s.menu.slider.as_mut().unwrap().due = Some(Instant::now());
+        take_in(&mut s, 0, 0, &[]);
+        let given: u32 = text(&s).unwrap().parse().unwrap();
+        assert!((199..=201).contains(&given), "{given}");
+        assert!(s.menu.slider.is_some_and(|moved| moved.dragged && moved.due.is_none()));
+        // The menu closes under it: nothing is left in the hand.
+        close(&mut s);
+        pointer_in(&mut s, drag(x_of(50), true), Some, now);
+        assert!(s.menu.slider.is_none());
+        assert_eq!(text(&s), Some(given.to_string().as_str()));
+        super::super::apply_frame_rate_pacing(None, false);
+        QUEUED.store(queued, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_press_beside_the_slider_moves_nothing() {
+        let _guard = crate::settings::test_globals();
+        let (mut s, _) = at_the_slider();
+        let cursor = s.menu.cursor;
+        for at in [[300.0, 400.0], [900.0, 20.0], [900.0, 2000.0], [-5.0, -5.0]] {
+            pointer_in(&mut s, Pointer { pressed: Some(at), at: Some(at), down: false }, Some, Instant::now());
+            assert!(s.menu.slider.is_none(), "{at:?}");
+        }
+        assert_eq!(s.menu.cursor, cursor);
+        // Before the menu was in a picture there is no point of it.
+        pointer_in(&mut s, Pointer { pressed: Some([0.5, 0.5]), at: None, down: true }, |_| None, Instant::now());
+        assert!(s.menu.slider.is_none());
+    }
+
+    #[test]
+    fn the_slider_says_what_is_shown_with_frame_generation() {
+        let _guard = crate::settings::test_globals();
+        let _lang_guard = super::super::I18N_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        xiaohu_core::i18n::set_language(Some("en"));
+        let (mut s, o) = at_the_slider();
+        assert_eq!(shown_slider(&s).0, "60");
+        SCREEN.set((165, 2));
+        let (value, _, marks) = shown_slider(&s);
+        assert_eq!((value.as_str(), marks.len()), ("60 (120 shown with 2x)", 5));
+        SCREEN.set((60, 3));
+        s.opts[o].wanted = s.opts[o].def.choices.iter().position(|c| c.text == "47");
+        assert_eq!(shown_slider(&s).0, "47 (141 shown with 3x)");
+        // No cap, and the title's own: no number to multiply.
+        s.opts[o].wanted = Some(s.opts[o].def.choices.len() - 1);
+        assert_eq!(shown_slider(&s).0, "Unlimited");
+        s.opts[o].wanted = None;
+        s.opts[o].title = Some(30.0);
+        assert_eq!(shown_slider(&s).0, "Title (30)");
+
+        // In every language it fits beside its label, and the picture is drawn.
+        SCREEN.set((165, 2));
+        s.opts[o].wanted = s.opts[o].def.choices.iter().position(|c| c.text == "60");
+        let tags: Vec<&'static str> = xiaohu_core::i18n::languages().map(|(tag, _)| tag).collect();
+        let out = std::env::var("XIAOHU_MENU_PREVIEW_SLIDER_OUT").ok().filter(|v| !v.trim().is_empty());
+        for tag in tags {
+            xiaohu_core::i18n::set_language(Some(tag));
+            let value = shown_slider(&s).0;
+            assert!(value.contains("60") && value.contains("120") && value.contains("2x"), "{tag}: {value}");
+            let (w, h, rgba) = overlay::render_menu_rgba(&build_menu_view(&s), 1920, 1080);
+            if let Some(out) = &out {
+                super::tests::write_composited_preview(&std::path::Path::new(out.trim()).join(format!("slider-{tag}.png")), w, h, &rgba);
+            }
+        }
+        xiaohu_core::i18n::set_language(Some("en"));
+        SCREEN.set((60, 1));
     }
 
     #[test]

@@ -1383,6 +1383,15 @@ pub(super) fn warm_map_fingerprint() -> [u8; 32] {
 static WARM_MAP: OnceLock<Option<WarmMap>> = OnceLock::new();
 static WARM_MAP_CARRY: OnceLock<Option<WarmMapCarryHints>> = OnceLock::new();
 
+/// Whether the names of the version before are looked up again during the load:
+/// only while a list keeps the shaders over the update. Without one (Intel
+/// cards, a refused list) every name costs a new translation on the loading
+/// screen, up to thousands more than the start makes otherwise, to spare
+/// first draws later.
+fn carry_wanted(asked: bool, list_in_use: impl FnOnce() -> bool) -> bool {
+    asked && list_in_use()
+}
+
 fn warm_map() -> Option<&'static WarmMap> {
     if !warm_manifest_on() {
         return None;
@@ -1395,7 +1404,11 @@ fn warm_map() -> Option<&'static WarmMap> {
                 dir,
                 fp,
                 !driver_changed(),
-                crate::perf_flags::warm_map_carry(),
+                // (after the fingerprint, which makes the device: the list is chosen by the card)
+                carry_wanted(
+                    crate::perf_flags::warm_map_carry(),
+                    crate::shader_cache::digest_manifest::in_use,
+                ),
             );
             let loaded = wm.loaded_entries;
             let _ = WARM_MAP_CARRY.set(carry);
@@ -1616,6 +1629,7 @@ impl Drop for Call {
 /// crash record.
 pub(super) fn thread_parked(owner: u32) {
     abandon_flights_of(owner);
+    super::permits::thread_parked(owner);
     for slot in CALL_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         if slot.thread.load(Relaxed) == owner {
             slot.state.store(CALL_IDLE, Release);
@@ -3349,7 +3363,9 @@ fn pipeline_inner_with_ir<T>(
                         if mode.active && skip_kind && !driver_changed() {
                             drop(guard);
                             WARMING.set(WarmMode { passed: true, ..mode });
-                            PASSED_OVER.fetch_add(1, Relaxed);
+                            if !mode.quiet_pass {
+                                PASSED_OVER.fetch_add(1, Relaxed);
+                            }
                             return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
                         }
                         if let Some(blob) = rec.get(HEADER..) {
@@ -3366,6 +3382,7 @@ fn pipeline_inner_with_ir<T>(
                                     note_created(true, driver);
                                     COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                                     LOADED.fetch_add(1, Relaxed);
+                                    WARMING.set(WarmMode { from_blob: true, ..WARMING.get() });
                                     if !is_warming() {
                                         crate::host::trail(|| {
                                             format!(
@@ -3393,7 +3410,9 @@ fn pipeline_inner_with_ir<T>(
                     }
                     if mode.active && skip_kind && !driver_changed() && on_disk_key(&key) {
                         WARMING.set(WarmMode { passed: true, ..mode });
-                        PASSED_OVER.fetch_add(1, Relaxed);
+                        if !mode.quiet_pass {
+                            PASSED_OVER.fetch_add(1, Relaxed);
+                        }
                         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
                     }
                     let retry = read_entry();
@@ -3410,6 +3429,7 @@ fn pipeline_inner_with_ir<T>(
                                 note_created(true, driver);
                                 COUNTS.blob_bytes[kind_idx].fetch_add(blob.len() as u64, Relaxed);
                                 LOADED.fetch_add(1, Relaxed);
+                                WARMING.set(WarmMode { from_blob: true, ..WARMING.get() });
                                 if !is_warming() {
                                     crate::host::trail(|| {
                                         format!(
@@ -5175,6 +5195,21 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn names_are_carried_only_where_a_list_keeps_the_shaders() {
+        assert!(carry_wanted(true, || true));
+        assert!(!carry_wanted(true, || false), "each name would be translated during the load");
+        assert!(!carry_wanted(false, || unreachable!("no list is read for a switch that is off")));
+        let src = include_str!("blobs.rs");
+        let body = src
+            .split_once("\nfn warm_map()")
+            .and_then(|(_, rest)| rest.split_once("\n}"))
+            .map(|(body, _)| body)
+            .expect("warm_map body");
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("no `{what}` in warm_map"));
+        assert!(at("warm_map_fingerprint()") < at("carry_wanted("), "the device comes first");
+    }
+
+    #[test]
     fn warm_map_carry_picks_newest_previous_as_hint_without_trusting_stale_blobs() {
         let dir = unique_temp_dir("warm-map-carry");
         let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
@@ -5310,6 +5345,26 @@ pub(super) mod tests {
         assert_eq!(shown(), 0);
         drop(go);
         worker.join().unwrap();
+    }
+
+    /// Its twin queued the blob between the look on disk and the claim.
+    #[test]
+    fn a_blob_a_twin_queued_counts_as_one_from_disk() {
+        let key = key_for(0x5505);
+        let record = build_record(b"queued-by-a-twin");
+        queued_shard(&key).write().unwrap().insert(key, (record, 0));
+        let (made, outcome) = run_with_mode(false, false, false, false, || {
+            pipeline_inner(
+                Some(key),
+                "graphics",
+                || Found::Absent,
+                |cached| Ok(cached.map(<[u8]>::to_vec)),
+                |_, _, _| panic!("it is there already"),
+            )
+        });
+        queued_shard(&key).write().unwrap().remove(&key);
+        assert_eq!(made.unwrap().as_deref(), Some(&b"queued-by-a-twin"[..]));
+        assert!(outcome.from_blob && !outcome.passed);
     }
 
     #[test]

@@ -1621,3 +1621,134 @@ fn an_entry_kept_by_its_output_is_found_without_the_programs_rules() {
     flush_writer();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What an update may never do: show a picture made by the translator before. Whatever that one
+/// left on the disk, and under whatever name the new version can look, a program whose translation
+/// changed is translated; one whose translation did not is not.
+#[test]
+fn a_changed_translation_is_made_anew_wherever_the_old_one_lies() {
+    use std::sync::atomic::AtomicUsize;
+
+    // The ordinary form, the quad mask variant, a replaced program's interface, list words.
+    for id in ["shader.dxil", "shader-quad-mask.dxil", "shader-unlifted.dxil", "shader-list-words.dxil"] {
+        for changed in [true, false] {
+            // Which names the old bytes lie under: the older versions' (1), the new version's own
+            // by its sources (2), the one the new list looks for (4).
+            for places in 1..8u32 {
+                let dir = std::env::temp_dir()
+                    .join(format!("xiaohu-shader-anew-{}-{id}-{changed}-{places}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+                let cache = Cache::open(&dir).unwrap();
+                let (older, oldest, now) = ([0xA0u8; 32], [0xA1u8; 32], [0xB0u8; 32]);
+                let (rules, program) = ([0x31u8; 32], b"console program");
+                let old = encode(&dummy_host_shader(b"OLD CODE".to_vec()));
+                let new_code: &[u8] = if changed { b"NEW CODE" } else { b"OLD CODE" };
+                let expected = digest_manifest::output_digest_of(&encode(&dummy_host_shader(new_code.to_vec())));
+                let by_sources = |build: &[u8; 32]| {
+                    CacheKey::from_parts(
+                        id,
+                        SHADER_CACHE_VERSION,
+                        &[&build[..], &[1u8], &[0u8], &rules[..], &program[..]],
+                    )
+                };
+                if places & 1 != 0 {
+                    cache.write_bytes(&by_sources(&older), &old).unwrap();
+                    cache.write_bytes(&by_sources(&oldest), &old).unwrap();
+                }
+                if places & 2 != 0 {
+                    cache.write_bytes(&by_sources(&now), &old).unwrap();
+                }
+                if places & 4 != 0 {
+                    cache.write_bytes(&digest_cache_key(id, &expected), &old).unwrap();
+                }
+                let active = digest_manifest::ActiveDigestProfile {
+                    prev_sources: Vec::new(),
+                    profile: digest_manifest::DigestProfile {
+                        settings_digest: [0x21; 32],
+                        entries: vec![digest_manifest::listed(blake3::hash(program).as_bytes(), id, expected)],
+                    },
+                };
+                let calls = AtomicUsize::new(0);
+                let ask = || {
+                    cached_with_manifest(
+                        &cache,
+                        id,
+                        &now,
+                        true,
+                        false,
+                        &rules,
+                        program,
+                        Some(&active),
+                        &[older, oldest],
+                        |_| false,
+                        |_, _, _| panic!("{id}: the list is right"),
+                        |_| {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(dummy_host_shader(new_code.to_vec()))
+                        },
+                    )
+                    .unwrap()
+                    .dxil
+                };
+                let what = format!("{id}, changed {changed}, old files at {places}");
+                assert_eq!(ask(), new_code, "{what}");
+                // (a file by the new version's sources is not asked for where a list names the program)
+                let made = usize::from(changed || places == 2);
+                assert_eq!(calls.load(Ordering::Relaxed), made, "{what}");
+                flush_writer();
+                // The next start.
+                assert_eq!(ask(), new_code, "{what}, again");
+                assert_eq!(calls.load(Ordering::Relaxed), made, "{what}, again");
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// The same with a list that is not of this translator: it says the old bytes are right. No list
+/// of another build gets this far (`sources_mismatch`); if one did, the first program translated
+/// or checked shows it.
+#[test]
+fn a_list_that_still_names_the_old_translation_is_found_out() {
+    let dir = std::env::temp_dir().join(format!("xiaohu-shader-old-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _space_bypass = crate::cache_space::bypass_for_test_dir(&dir);
+    let cache = Cache::open(&dir).unwrap();
+    let id = "shader-unlifted.dxil";
+    let program = b"console program";
+    let old = encode(&dummy_host_shader(b"OLD CODE".to_vec()));
+    let expected = digest_manifest::output_digest_of(&old);
+    let active = digest_manifest::ActiveDigestProfile {
+        prev_sources: Vec::new(),
+        profile: digest_manifest::DigestProfile {
+            settings_digest: [0x21; 32],
+            entries: vec![digest_manifest::listed(blake3::hash(program).as_bytes(), id, expected)],
+        },
+    };
+    for on_disk in [false, true] {
+        if on_disk {
+            cache.write_bytes(&digest_cache_key(id, &expected), &old).unwrap();
+        }
+        let mut refused = false;
+        let got = cached_with_manifest(
+            &cache,
+            id,
+            &[0xB0; 32],
+            true,
+            false,
+            &[0x31; 32],
+            program,
+            Some(&active),
+            &[],
+            |_| true,
+            |_, _, _| refused = true,
+            |_| Ok(dummy_host_shader(b"NEW CODE".to_vec())),
+        )
+        .unwrap();
+        assert_eq!(got.dxil, b"NEW CODE", "on disk {on_disk}");
+        assert!(refused, "on disk {on_disk}");
+        flush_writer();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

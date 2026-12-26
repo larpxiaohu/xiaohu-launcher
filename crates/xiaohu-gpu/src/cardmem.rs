@@ -559,16 +559,26 @@ fn card12_env_override() -> Option<bool> {
 static CARD12_PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn latch_card12_profile(raw_system_budget: Option<u64>) -> bool {
+    if let Some(&on) = CARD12_PROFILE.get() {
+        return on;
+    }
+    let env_override = card12_env_override();
+    let console = crate::console::current();
+    let asked = ASKED.load(Relaxed);
+    let effective_budget = match (raw_system_budget, asked) {
+        (Some(sys), 0) => Some(sys),
+        (Some(sys), cap) => Some(sys.min(cap)),
+        (None, 0) => None,
+        (None, cap) => Some(cap),
+    };
+    // It hangs on the budget, and the system gave none yet: not for the run.
+    if env_override.is_none()
+        && console == crate::console::Console::SeriesX
+        && effective_budget.is_none_or(|b| b == 0)
+    {
+        return false;
+    }
     *CARD12_PROFILE.get_or_init(|| {
-        let env_override = card12_env_override();
-        let console = crate::console::current();
-        let asked = ASKED.load(Relaxed);
-        let effective_budget = match (raw_system_budget, asked) {
-            (Some(sys), 0) => Some(sys),
-            (Some(sys), cap) => Some(sys.min(cap)),
-            (None, 0) => None,
-            (None, cap) => Some(cap),
-        };
         let on = decide_card12_profile(env_override, console, effective_budget);
         let budget_mb = effective_budget.map_or(0, |b| b >> 20);
         let c_name = match console {
@@ -603,6 +613,7 @@ fn latch_card12_profile(raw_system_budget: Option<u64>) -> bool {
 
 /// Latches the 12 GB Series X profile decision once right after the D3D12 host
 /// initializes, using the live DXGI local budget (capped by `--card-budget`).
+/// Without one (the query failed, or said 0) [`card12_profile`] decides later.
 pub(crate) fn init_card12_profile(raw_system_budget: Option<u64>) -> bool {
     crate::perf_flags::init_async_paging();
     latch_card12_profile(raw_system_budget)
@@ -618,10 +629,9 @@ pub(crate) fn card12_profile() -> bool {
     if env_override.is_some() || crate::console::current() != crate::console::Console::SeriesX {
         return latch_card12_profile(figures().map(|f| f.system));
     }
-    if let Some(f) = figures() {
-        return latch_card12_profile(Some(f.system));
-    }
-    false
+    // By the last look, without taking one: this is asked under the locks a look
+    // takes ([`reserve_committed_card`]).
+    last_used_and_budget().is_some_and(|(_, budget)| latch_card12_profile(Some(budget)))
 }
 
 /// Optional override (`XIAOHU_FG_HEADROOM_IN_TARGET=1|0`): whether to subtract
@@ -1586,6 +1596,13 @@ pub(crate) fn snapshot() -> Option<Snapshot> {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     snapshot().map(|s| s.local)
+}
+
+/// `figures`, if they tell how large the card is. A budget of 0 (the system's
+/// first answers may be that, [`BudgetSmoother`]) does not: what is decided by
+/// the budget for the whole run waits for one.
+fn sized(figures: Option<Figures>) -> Option<Figures> {
+    figures.filter(|f| f.budget != 0)
 }
 
 fn figures_with_look() -> (Option<Snapshot>, u64) {
@@ -2788,6 +2805,12 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     reserve_place(bytes).is_some()
 }
 
+/// Bytes [`may_place`] allowed since the last look.
+#[cfg(test)]
+pub(crate) fn placed_since_look() -> u64 {
+    (PLACED_SINCE.load_acquire() & PLACED_UNITS_MASK) * PLACED_UNIT
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`], on native Windows when live commit
@@ -2880,7 +2903,7 @@ fn share_by_card_why() -> Option<&'static str> {
     if card12_profile() {
         return *DECIDED.get_or_init(|| Some("12 GB profile"));
     }
-    let f = figures()?;
+    let f = sized(figures())?;
     let wine = crate::host::on_wine();
     let commit_headroom = (!wine).then(live_commit_headroom).flatten();
     *DECIDED.get_or_init(|| {
@@ -3065,7 +3088,7 @@ pub(crate) fn pack_copies() -> bool {
     static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_CARD.get() {
         Some(&pack) => pack,
-        None => figures().is_some_and(|f| {
+        None => sized(figures()).is_some_and(|f| {
             *BY_CARD.get_or_init(|| {
                 packs_on(
                     crate::host::host().is_some_and(|h| h.is_amd()),
@@ -4403,6 +4426,30 @@ mod tests {
         assert_eq!(pool_growth_room(f, [1000 * SPARE_MB, 990 * SPARE_MB], 64 * SPARE_MB), 0);
         let over = local_sample(8 * SPARE_GB, 8000 * SPARE_MB).local;
         assert_eq!(pool_growth_room(over, [1000 * SPARE_MB, 700 * SPARE_MB], 64 * SPARE_MB), 172 * SPARE_MB);
+    }
+
+    /// A first budget of 0, or none, says nothing of the card: neither the 12 GB
+    /// profile nor what goes by [`sized`] is decided by it for the run.
+    #[test]
+    fn a_first_budget_of_zero_decides_nothing_for_the_run() {
+        let name = "a_first_budget_of_zero_decides_nothing_for_the_run";
+        let envs = [("XIAOHU_CARD12_PROFILE", ""), ("VICTORY_CARD12_PROFILE", "")];
+        crate::host::alone_in_process::alone(module_path!(), name, &envs, || {
+            let look = |budget| publish_last_local(Some(local_sample(budget, 0).local));
+            assert!(!init_card12_profile(None));
+            assert!(!init_card12_profile(Some(0)));
+            assert!(!card12_profile(), "no look yet");
+            look(BudgetSmoother::new().push(0));
+            assert!(!card12_profile());
+            look(11 * SPARE_GB);
+            assert!(card12_profile(), "a 12 GB card, and its first budget was 0");
+            // Decided now, whatever the budget does.
+            look(15 * SPARE_GB);
+            assert!(card12_profile());
+        });
+        assert!(sized(None).is_none());
+        assert!(sized(Some(local_sample(0, SPARE_GB).local)).is_none());
+        assert!(sized(Some(local_sample(15 * SPARE_GB, 0).local)).is_some_and(|f| f.budget >= SHARE_UNDER));
     }
 
     #[test]

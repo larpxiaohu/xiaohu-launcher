@@ -422,6 +422,90 @@ function Reset-SettingsFile([string]$Path, [string]$DataDir = '', [string]$OldFi
     return $done
 }
 
+# $Text, the game's settings.ini, with these rows as chosen: $Choices, key -> @{ Value; Default }. The last choice made
+# by hand counts, wherever it was made, and victory-settings.txt stays behind in this folder when a new version comes in a
+# new one: an older choice of the F1 menu would count again there. Only the last line of each row changes, and its comment
+# stays, as with the menu's own save; a row the file does not have is added in [xiaohu] (the game reads every section alike),
+# unless the choice is its default.
+function ConvertTo-ChosenGameIni([string]$Text, $Choices) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.AddRange([string[]]($Text -split "`n"))
+    $cr = if ($Text.Contains("`r`n")) { "`r" } else { '' }
+    foreach ($key in @($Choices.Keys)) {
+        $want = $Choices[$key]
+        $at = -1; $head = -1; $end = -1; $inside = $false
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\s*\[([^\]]+)\]') { $inside = $Matches[1].Trim() -eq 'xiaohu'; if ($inside -and $head -lt 0) { $head = $i; $end = $i } }
+            elseif ($lines[$i] -match '^\s*([^=;#\[\s][^=]*?)\s*=') { if ($Matches[1] -ceq $key) { $at = $i }; if ($inside) { $end = $i } }
+        }
+        if ($at -ge 0) {
+            $old = $lines[$at].Substring($lines[$at].IndexOf('=') + 1).Trim()
+            $comment = if ($old.StartsWith('"')) { -1 } else { $old.IndexOfAny([char[]]';#') }
+            $was = if ($comment -ge 0) { $old.Substring(0, $comment).Trim() } else { $old.Trim('"') }
+            if ($was -ieq $want.Value) { continue }
+            $lines[$at] = "$key = $($want.Value)$(if ($comment -ge 0) { " $($old.Substring($comment))" })$(if ($lines[$at].EndsWith("`r")) { "`r" })"
+        } elseif ($want.Value -ine $want.Default) {
+            if ($head -lt 0) {
+                if ($lines.Count -and -not $lines[$lines.Count - 1].Trim()) { $lines.RemoveAt($lines.Count - 1) }
+                $lines.AddRange([string[]]($cr, "[xiaohu]$cr", "$key = $($want.Value)$cr", ''))
+            } else { $lines.Insert($end + 1, "$key = $($want.Value)$cr") }
+        }
+    }
+    return ($lines -join "`n")
+}
+
+# The rows of the F1 menu that lines named $Names say something of, as $Entries (victory-settings.txt) has them now, for
+# ConvertTo-ChosenGameIni. A line that is not among the choices of its row takes the row back to its default.
+function Get-ChosenRows($Schema, $Entries, [string[]]$Names) {
+    $rows = [ordered]@{}
+    $map = Get-EntriesKeyMap $Entries
+    foreach ($s in @($Schema.settings)) {
+        $reads = @(@($s.key) + @($s.read_keys) | Where-Object { $Names -contains $_ }).Count -gt 0
+        $writes = @($s.values | ForEach-Object { $_.writes } | Where-Object { $Names -contains $_.key }).Count -gt 0
+        if (-not $reads -and -not $writes) { continue }
+        $now = [string](Get-F1SettingCurrentValue $s $map).ValueId
+        # What was typed counts, not an older line under another name of the row.
+        foreach ($n in @(@($s.key) + @($s.read_keys) | Where-Object { $Names -contains $_ -and "$($map[$_])".Trim() -and $_ -notlike '*_INTERVAL_MS' })) {
+            $now = [string](Find-MatchingChoiceId $s $map[$n])
+            if (-not $now) { $now = [string]$s.default }
+        }
+        # The line of the upscaler's mode says "off" for the upscaler, and nothing else of it.
+        if (-not $reads -and $now -ne 'off') { continue }
+        $rows[[string]$s.id] = @{ Value = $now; Default = [string]$s.default }
+    }
+    return $rows
+}
+
+# Writes such rows into the game's settings.ini at $Path, with a copy of it beside it first (settings.before-launcher.ini, always
+# of the last change). Nothing where there is no file yet, or a byte in it that is no text. Returns whether it changed.
+function Set-GameIniChoices([string]$Path, $Choices) {
+    # The menu writes the controller's buttons in words of its own there, and their lines in the file stay the player's.
+    foreach ($k in @($Choices.Keys -match '^bind_')) { $Choices.Remove($k) }
+    if ($script:ReadOnlyMode -or -not $Path -or -not $Choices.Count -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $text = Read-VictorySettingsText $Path
+    # A mode chosen after "off" turns the upscaler on again, as in the F1 menu.
+    if ($Choices.Contains('upscaler_mode') -and $Choices['upscaler_mode'].Value -ne 'default' -and -not $Choices.Contains('upscaler') -and $text -match '(?m)^\s*upscaler\s*=\s*(?:off|0)\s*(?:[;#].*)?$') {
+        $Choices['upscaler'] = @{ Value = 'default'; Default = 'default' }
+    }
+    $new = ConvertTo-ChosenGameIni $text $Choices
+    if ($new -ceq $text -or $text.Contains([string][char]0xFFFD)) { return $false }
+    Copy-Item -LiteralPath $Path -Destination (Join-Path ([IO.Path]::GetDirectoryName($Path)) 'settings.before-launcher.ini') -Force
+    Write-AtomicUtf8File $Path $new
+    return $true
+}
+
+# The game's settings.ini of a start from this window; none for the self-test and for pictures of the window.
+function Get-WindowGameIni {
+    if ($SelfTest -or $Snapshot -or $script:ReadOnlyMode -or -not (Get-Command Get-TitleIniPath -ErrorAction SilentlyContinue)) { return '' }
+    return (Get-TitleIniPath (Read-VictorySettingsMap (Get-SettingsPath)) $repo)
+}
+
+# What the player has just chosen here, into the game's settings.ini. Returns words for the status line where that failed.
+function Save-GameIniChoices($Choices) {
+    try { $null = Set-GameIniChoices (Get-WindowGameIni) $Choices; return '' }
+    catch { return " (The game's settings.ini could not be changed: $($_.Exception.Message))" }
+}
+
 # Settings files the game never reads: the names Windows' hidden extensions and Notepad make, or the right name in the
 # scripts folder.
 function Find-StraySettings([string]$Dir) {
@@ -1062,6 +1146,10 @@ function Resolve-LauncherPlayLaunch {
             # Player's hand-edited scale/DLSS line wins when Render Scale was not changed in this session.
             if ($envOut.ContainsKey('GTA6_RENDER_SCALE')) { $envOut.Remove('GTA6_RENDER_SCALE') }
         }
+    } elseif ($cmd.RenderScale -eq 'medium' -and -not $RenderScaleChangedInSession) {
+        # Medium where nobody chose: the start scripts take it by themselves. Handed on it would count as the player's, over an
+        # upscaler mode chosen in F1 that only the game's settings.ini has.
+        $envOut.Remove('GTA6_RENDER_SCALE')
     }
 
     # 3. Mode 16 / RAM16 (VICTORY_RAM16_PROFILE / XIAOHU_RAM16_PROFILE).
@@ -1104,7 +1192,7 @@ function Resolve-LauncherPlayLaunch {
         if (-not (& $hasKey @('XIAOHU_FRAME_GENERATION', 'VICTORY_FRAME_GENERATION', 'VICTORY_MENU_FRAMEGEN', 'VICTORY_FRAMEGEN'))) { $envOut['XIAOHU_FRAME_GENERATION'] = 'off' }
         if (-not (& $hasKey @('XIAOHU_TEXTURE_DETAIL', 'VICTORY_TEXTURE_DETAIL'))) { $envOut['XIAOHU_TEXTURE_DETAIL'] = '1' }
         if (-not (& $hasKey @('XIAOHU_STREAM_BUDGET', 'VICTORY_STREAM_BUDGET'))) { $envOut['XIAOHU_STREAM_BUDGET'] = '2500' }
-        if (-not (& $hasKey @('XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE', 'VICTORY_MENU_DLSS'))) { $envOut['GTA6_RENDER_SCALE'] = '0.58' }
+        if ($envOut.ContainsKey('GTA6_RENDER_SCALE') -and -not (& $hasKey @('XIAOHU_UPSCALER_SCALE', 'VICTORY_UPSCALER_SCALE', 'VICTORY_MENU_DLSS'))) { $envOut['GTA6_RENDER_SCALE'] = '0.58' }
     }
 
     $wrote = $false
@@ -1339,6 +1427,76 @@ function Get-EntriesKeyMap($Entries) {
     return $map
 }
 
+# The bar of a row of whole numbers (the schema's "slider"), $null for every other row. $Hz: the screen's rate, 0 if unknown.
+# Its places: Min for the default, the numbers from Least to Most, Max for the last choice (no number: "Unlimited").
+function Get-F1Slider($SettingSpec, [int]$Hz = 0) {
+    if (-not $SettingSpec.PSObject.Properties['slider'] -or -not $SettingSpec.slider) { return $null }
+    $s = $SettingSpec.slider
+    if (-not $s.by_screen) { $Hz = 0 }
+    $least = [int]$s.least
+    $most = [Math]::Min([int]$s.to, [Math]::Max([int]$s.most, $Hz))
+    $stops = @(@($s.stops) + $Hz + [int][Math]::Floor($Hz / 2) | ForEach-Object { [int]$_ } | Where-Object { $_ -ge $least -and $_ -le $most } | Sort-Object -Unique)
+    $gap = [Math]::Max(2, [int](($most - $least) * 0.055))
+    return [pscustomobject]@{
+        Least = $least; Most = $most; Min = $least - $gap; Max = $most + $gap; Stops = $stops; BigStep = [int]$s.big_step
+        EndId = [string]@($SettingSpec.values | Where-Object { [string]$_.id -notmatch '^\d+$' -and [string]$_.id -ne [string]$SettingSpec.default })[-1].id
+    }
+}
+
+function Get-F1SliderAt($Bar, [string]$Id) {
+    if ($Id -match '^\d+$') { return [Math]::Max($Bar.Least, [Math]::Min($Bar.Most, [int]$Id)) }
+    if ($Id -ieq $Bar.EndId) { return $Bar.Max }
+    return $Bar.Min
+}
+
+function Get-F1SliderId($Bar, [double]$At, [string]$DefaultId = 'default') {
+    if ($At -lt $Bar.Least) { return $DefaultId }
+    if ($At -gt $Bar.Most) { return $Bar.EndId }
+    return [string][int]$At
+}
+
+# Where a slider that went from $Old to $New comes to stand. The mouse is caught by a stop close by; a key that leaves the
+# numbers goes to the end behind them.
+function Get-F1SliderPlace($Bar, [double]$New, [double]$Old, [bool]$ByMouse) {
+    if ($New -le $Bar.Min) { return $Bar.Min }
+    if ($New -ge $Bar.Max) { return $Bar.Max }
+    if (-not $ByMouse) {
+        if ($Old -le $Bar.Min) { return $Bar.Least }
+        if ($Old -ge $Bar.Max) { return $Bar.Most }
+        if ($New -lt $Bar.Least -and $Old -eq $Bar.Least) { return $Bar.Min }
+        if ($New -gt $Bar.Most -and $Old -eq $Bar.Most) { return $Bar.Max }
+    } else {
+        if ($New -lt ($Bar.Min + $Bar.Least) / 2) { return $Bar.Min }
+        if ($New -gt ($Bar.Max + $Bar.Most) / 2) { return $Bar.Max }
+    }
+    # (As [double]: with whole numbers beside it PowerShell would round $New to the even one first.)
+    $n = [int][Math]::Floor([Math]::Max([double]$Bar.Least, [Math]::Min([double]$Bar.Most, $New)) + 0.5)
+    if ($ByMouse) {
+        $near = [Math]::Max(1, [int](($Bar.Most - $Bar.Least) * 0.012))
+        foreach ($stop in $Bar.Stops) { if ([Math]::Abs($stop - $n) -le $near) { return $stop } }
+    }
+    return $n
+}
+
+# What stands beside the slider: the number, and with frame generation what is then shown. $Times: pictures for each frame.
+function Get-F1SliderText($Item, [string]$Id, [int]$Times = 1) {
+    if ($Id -match '^\d+$') {
+        if ($Times -le 1) { return $Id }
+        return $Item.SliderShown.Replace('{0}', $Id).Replace('{1}', [string]([int]$Id * $Times)).Replace('{2}', [string]$Times)
+    }
+    return [string]@($Item.Choices | Where-Object { $_.Id -ieq $Id })[0].Label
+}
+
+# The schema's entry of a choice. A slider's numbers are not all in it: another one is written as the listed ones are.
+function Get-F1ChoiceSpec($SettingSpec, [string]$ChoiceId) {
+    foreach ($v in @($SettingSpec.values)) { if ([string]$v.id -ieq $ChoiceId) { return $v } }
+    if ($null -eq (Find-MatchingChoiceId $SettingSpec $ChoiceId)) { return $null }
+    $like = @($SettingSpec.values | Where-Object { [string]$_.id -match '^\d+$' })[0]
+    if ($null -eq $like) { return $null }
+    $writes = @($like.writes | ForEach-Object { [pscustomobject]@{ key = $_.key; value = $(if ([string]$_.value -eq [string]$like.id) { $ChoiceId } else { $_.value }) } })
+    return [pscustomobject]@{ id = $ChoiceId; value = $ChoiceId; writes = $writes }
+}
+
 function Find-MatchingChoiceId($SettingSpec, [string]$RawValue) {
     $t = "$RawValue".Trim()
     foreach ($v in $SettingSpec.values) {
@@ -1351,11 +1509,14 @@ function Find-MatchingChoiceId($SettingSpec, [string]$RawValue) {
             }
         }
     }
+    if ($t -match '^\d{1,6}$' -and $SettingSpec.PSObject.Properties['slider'] -and $SettingSpec.slider -and
+        [int]$t -ge [int]$SettingSpec.slider.from -and [int]$t -le [int]$SettingSpec.slider.to) { return [string][int]$t }
     return $null
 }
 
 # Resolves a setting's current choice from victory-settings.txt (with a one-time fallback to legacy launcher.ini).
-function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni = @{}) {
+# $GameIni: the rows of the game's settings.ini, which count where the file says nothing of a row.
+function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni = @{}, [hashtable]$GameIni = @{}) {
     $primary = [string]$SettingSpec.key
     $primarySetNonEmpty = $KeyMap.ContainsKey($primary) -and "$($KeyMap[$primary])".Trim() -ne ''
 
@@ -1365,6 +1526,8 @@ function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni 
         if ($KeyMap.ContainsKey([string]$rk)) {
             $anyReadKeyPresent = $true
             $val = "$($KeyMap[[string]$rk])".Trim()
+            # The time of a frame is no rate; only 0, no wait, is one of the row's choices.
+            if ([string]$rk -like '*_INTERVAL_MS' -and $val -ne '0') { continue }
             if ($val -ne '') {
                 $matched = Find-MatchingChoiceId $SettingSpec $val
                 if ($null -ne $matched) {
@@ -1416,6 +1579,12 @@ function Get-F1SettingCurrentValue($SettingSpec, $KeyMap, [hashtable]$LegacyIni 
                 }
             }
         }
+    }
+
+    # 5. Chosen in the F1 menu of another version's folder.
+    if ($GameIni -and $GameIni[[string]$SettingSpec.id]) {
+        $matched = Find-MatchingChoiceId $SettingSpec $GameIni[[string]$SettingSpec.id]
+        if ($null -ne $matched) { return @{ ValueId = $matched; FromLegacyIni = $false; LegacyKey = '' } }
     }
 
     return @{ ValueId = [string]$SettingSpec.default; FromLegacyIni = $false; LegacyKey = '' }
@@ -1473,7 +1642,7 @@ function Get-FgSmallCardHint([string]$FrameGenId, [int64]$CardMB, [int64]$Card6B
 }
 
 # Builds the structured settings model from the JSON schema, victory-settings.txt entries, locale catalog, and launcher.ini.
-function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000, [string]$XessRoot = '') {
+function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtable]$LegacyIni = @{}, [string]$GpuName = '', [int64]$CardMB = 0, [int64]$Card8BelowMB = 10000, [string]$XessRoot = '', [int]$ScreenHz = -1) {
     $msgs = $LocaleInfo.Messages
     $keyMap = Get-EntriesKeyMap $Entries
     $managed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -1491,6 +1660,8 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
     $isGtx16 = [bool]($GpuName -and (Get-Command Test-Gtx16Card -ErrorAction SilentlyContinue) -and (Test-Gtx16Card $GpuName))
 
     $itemsById = @{}
+    # The main screen's rate, as victory.exe wrote it beside its rows.
+    $barHz = if ($ScreenHz -ge 0) { $ScreenHz } elseif ($Schema.PSObject.Properties['screen_hz']) { [int]$Schema.screen_hz } else { 0 }
     $allItems = New-Object System.Collections.ArrayList
     $legacyMigrations = New-Object System.Collections.ArrayList
 
@@ -1510,7 +1681,7 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
             if ($notNvidia -and $sid -in @('reflex', 'dlss_preset', 'mfg_unlocker')) { continue }
             if ($isIntelGpu -and $sid -eq 'antilag2') { continue }
             if ($isGtx16 -and $sid -in @('dlss_preset', 'mfg_unlocker', 'ray_tracing', 'dlss_rr_shadows', 'steady_shadows', 'reflection_rays')) { continue }
-            $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni
+            $curInfo = Get-F1SettingCurrentValue $s $keyMap $LegacyIni $script:GameIniRows
             $choices = New-Object System.Collections.ArrayList
             foreach ($v in @($s.values)) {
                 $vid = [string]$v.id
@@ -1535,7 +1706,10 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
                         Spec  = $v
                     })
             }
+            $bar = Get-F1Slider $s $barHz
             $item = [pscustomobject]@{
+                Slider        = $bar
+                SliderShown   = if ($bar) { Resolve-LocaleText $msgs 'menu.slider.shown' '{0} ({1} shown with {2}x)' } else { '' }
                 Id            = [string]$s.id
                 Page          = $pageId
                 Section       = if ($s.section) { [string]$s.section } else { '' }
@@ -1619,15 +1793,14 @@ function New-F1SettingsModel($Schema, $Entries, [hashtable]$LocaleInfo, [hashtab
         ManagedKeys         = $managed
         LegacyMigrations    = @($legacyMigrations)
         FgNeedsUpscalerHint = $fgNeedsUpscalerHint
+        # The pictures shown for each frame of the game's, as frame generation is saved.
+        TimesShown          = if (-not $fgNeedsUpscalerHint -and $fgCurId -match '^([2-6])x$') { [int]$Matches[1] } else { 1 }
     }
 }
 
 # Writes a setting choice into $Entries using the exact key(s) from the schema while keeping foreign lines & comments.
 function Apply-F1SettingToEntries($SettingSpec, [string]$ChoiceId, $Entries, [string]$Header = '') {
-    $chosen = $null
-    foreach ($v in @($SettingSpec.values)) {
-        if ([string]$v.id -ieq $ChoiceId) { $chosen = $v; break }
-    }
+    $chosen = Get-F1ChoiceSpec $SettingSpec $ChoiceId
     if ($null -eq $chosen) {
         throw "unknown choice '$ChoiceId' for setting '$($SettingSpec.id)'"
     }
@@ -1707,7 +1880,7 @@ function Get-SelfTestSchemaFixture {
     "VICTORY_MENU_FPS", "VICTORY_MENU_FRAMEGEN", "VICTORY_MENU_RES", "VICTORY_MNK",
     "VICTORY_NIS_SHARPEN", "VICTORY_PANEL", "VICTORY_PC_FSR", "VICTORY_REFLEX",
     "VICTORY_RESOLUTION", "VICTORY_UPSCALER", "XIAOHU_DISPLAY_MODE", "XIAOHU_LANGUAGE",
-    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_TUNE", "XIAOHU_CONSOLE_PACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
+    "XIAOHU_BRAIN", "XIAOHU_BRAIN_NEURAL", "XIAOHU_SKIP_HIDDEN", "XIAOHU_PHONE_PHOTOS", "XIAOHU_TUNE", "XIAOHU_FRESH_AUTOSAVE", "XIAOHU_CONSOLE_PACE", "XIAOHU_SAVED_PLACE", "XIAOHU_FAST_DETAIL", "XIAOHU_FG_AUTO", "XIAOHU_LOAD_GOVERNOR", "XIAOHU_PRESET_KEY", "XIAOHU_ROAD_AHEAD",
     "XIAOHU_AMBIENT_ROOM_NEAR", "XIAOHU_FG_EVEN_SHOW", "XIAOHU_GI_FRESH", "XIAOHU_REFL_RAYS_HIGH", "XIAOHU_SETTING_GRASS_LOD",
     "XIAOHU_HDR", "XIAOHU_HDR_MAX_NITS", "XIAOHU_HDR_PAPER_WHITE", "XIAOHU_LOAD_TIP",
     "XIAOHU_MFG_UNLOCKER", "XIAOHU_MNK_PRESET", "XIAOHU_SETTING_GAMMA", "XIAOHU_SETTING_WATER_QUALITY", "XIAOHU_SKIP_INTRO", "XIAOHU_VSYNC"
@@ -1917,6 +2090,7 @@ function Get-SelfTestSchemaFixture {
       "about_key": "setting.frame_rate.about", "about_fallback": "Frame-rate cap.",
       "key": "VICTORY_MENU_FPS", "read_keys": ["VICTORY_MENU_FPS", "XIAOHU_FRAME_RATE", "XIAOHU_FRAME_INTERVAL_MS"],
       "kind": "choice", "default": "default", "restart_needed": false,
+      "slider": {"least": 30, "most": 240, "by_screen": true, "stops": [30, 60, 120], "big_step": 10, "from": 10, "to": 999},
       "values": [
         {"id": "default", "value": "", "label_key": "menu.value.default", "label_detail_key": "menu.value.title", "label_detail_fallback": "Title", "label_fallback": "Default (Title)", "aliases": ["", "default"], "writes": [{"key": "VICTORY_MENU_FPS", "value": ""}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "30", "value": "30", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "30", "aliases": ["30"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "30"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
@@ -1924,7 +2098,7 @@ function Get-SelfTestSchemaFixture {
         {"id": "60", "value": "60", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "60", "aliases": ["60"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "60"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "90", "value": "90", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "90", "aliases": ["90"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "90"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
         {"id": "120", "value": "120", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "120", "aliases": ["120"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "120"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": ""}]},
-        {"id": "uncapped", "value": "1000", "label_key": null, "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
+        {"id": "uncapped", "value": "1000", "label_key": "menu.choice.uncapped", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Uncapped", "aliases": ["1000", "uncapped", "0"], "writes": [{"key": "VICTORY_MENU_FPS", "value": "1000"}, {"key": "VICTORY_FRAME_INTERVAL_MS", "value": "0"}]}
       ]
     },
     {
@@ -1961,6 +2135,18 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_SKIP_HIDDEN", "value": "0"}]},
         {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_SKIP_HIDDEN", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "phone_photos", "page": "xiaohu", "section": "display",
+      "section_label_key": "menu.section.display", "section_label_fallback": "DISPLAY / OVERLAYS",
+      "label_key": "setting.phone_photos.label", "label_fallback": "Phone photos as files",
+      "about_key": "setting.phone_photos.about", "about_fallback": "Photos you take with the phone in the game are also saved as picture files, in Pictures\\Grand Theft Auto VI\\Phone photos. The game keeps 32 for each character; delete some there when it is full, your files stay. The first time, the photos you already have are saved too. Changes at once.",
+      "key": "XIAOHU_PHONE_PHOTOS", "read_keys": ["XIAOHU_PHONE_PHOTOS", "VICTORY_PHONE_PHOTOS"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_PHONE_PHOTOS", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_PHONE_PHOTOS", "value": "1"}]}
       ]
     },
     {
@@ -2003,7 +2189,7 @@ function Get-SelfTestSchemaFixture {
       "id": "road_ahead", "page": "xiaohu", "section": "framegen",
       "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
       "label_key": "setting.road_ahead.label", "label_fallback": "Load ahead while driving",
-      "about_key": "setting.road_ahead.about", "about_fallback": "The game asks for buildings and objects around you and does not look at your speed. On also asks for those where you will be in about 3 seconds, from 36 km/h on, so that they can be there sooner. Needs 700 MB of free graphics memory or more, and loads more at once. If things ahead of you flicker or stand there twice, turn it off. What it gains is not measured yet. Takes effect after a restart.",
+      "about_key": "setting.road_ahead.about", "about_fallback": "The game asks for buildings and objects around you and does not look at your speed. On also asks for those where you will be in about 2 seconds, from 36 km/h on, so that they can be there sooner. Needs 700 MB of free graphics memory or more, and loads more at once. If things ahead of you flicker or stand there twice, turn it off. What it gains is not measured yet. Takes effect after a restart.",
       "key": "XIAOHU_ROAD_AHEAD", "read_keys": ["XIAOHU_ROAD_AHEAD", "VICTORY_ROAD_AHEAD"],
       "kind": "toggle", "default": "off", "restart_needed": true,
       "values": [
@@ -2046,6 +2232,30 @@ function Get-SelfTestSchemaFixture {
       "values": [
         {"id": "short", "value": "", "label_key": "menu.choice.short", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Short", "aliases": ["", "short"], "writes": [{"key": "XIAOHU_LOAD_TIP", "value": ""}]},
         {"id": "keep", "value": "keep", "label_key": "menu.choice.full_length", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Full Length", "aliases": ["keep", "full length"], "writes": [{"key": "XIAOHU_LOAD_TIP", "value": "keep"}]}
+      ]
+    },
+    {
+      "id": "fresh_autosave", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.fresh_autosave.label", "label_fallback": "Fresh autosave before missions (experimental)",
+      "about_key": "setting.fresh_autosave.about", "about_fallback": "Keeps the game's own autosave young, so that there is one from shortly before when a mission or an encounter begins. While you play freely, the game is asked for its autosave once the last save is 10 minutes old, or 4 minutes when you get out of a vehicle. F3 asks for one at any time. Never in a mission and never over a save you made yourself; the autosave from before is copied to save-backups first. Changes at once.",
+      "key": "XIAOHU_FRESH_AUTOSAVE", "read_keys": ["XIAOHU_FRESH_AUTOSAVE", "VICTORY_FRESH_AUTOSAVE"],
+      "kind": "toggle", "default": "off", "restart_needed": false,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_FRESH_AUTOSAVE", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_FRESH_AUTOSAVE", "value": "1"}]}
+      ]
+    },
+    {
+      "id": "saved_place", "page": "xiaohu", "section": "framegen",
+      "section_label_key": "menu.section.framegen", "section_label_fallback": "FRAME GEN / PERFORMANCE",
+      "label_key": "setting.saved_place.label", "label_fallback": "Stand where I saved (experimental)",
+      "about_key": "setting.saved_place.about", "about_fallback": "After loading a save you stand where you saved, not at the game's spawn point near it. For your own saves and the fresh autosaves (F3) made while this is on, on foot under the open sky: in buildings, vehicles, water and missions, and whenever something does not fit, the game's own place stays. The save itself is not changed. Takes effect after a restart.",
+      "key": "XIAOHU_SAVED_PLACE", "read_keys": ["XIAOHU_SAVED_PLACE", "VICTORY_SAVED_PLACE"],
+      "kind": "toggle", "default": "off", "restart_needed": true,
+      "values": [
+        {"id": "off", "value": "0", "label_key": "menu.choice.off", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "Off", "aliases": ["0", "off", "false", "no"], "writes": [{"key": "XIAOHU_SAVED_PLACE", "value": "0"}]},
+        {"id": "on", "value": "1", "label_key": "menu.choice.on", "label_detail_key": null, "label_detail_fallback": null, "label_fallback": "On", "aliases": ["1", "on", "true", "yes"], "writes": [{"key": "XIAOHU_SAVED_PLACE", "value": "1"}]}
       ]
     },
     {
@@ -3920,6 +4130,13 @@ function Get-ShaderKey([string]$VictoryExe, [string]$SettingsFile, [string]$Repo
             Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '1080'; VICTORY_MENU_CONSOLE = 'series-s'; __ARGS = '*--console series-s*' } }
         @{ Card = $arc; Ram = 32600; What = 'mode 2, 2560x1440 chosen in F1'; Launcher = "mode=2`r`nmode_chosen=1"; File = "VICTORY_MENU_RES=1440`r`nVICTORY_RESOLUTION=2560x1440"; Want = '*'
             Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '1440'; VICTORY_RESOLUTION = '2560x1440'; __ARGS = '*--console series-s*' } }
+        # A size chosen in F1 that stands in settings.ini alone (a new version's folder) beats the mode's: scripts\tests\chosen-size.ps1.
+        @{ Card = $n4070; Ram = 32600; What = 'mode 1, 4K chosen in F1 of the version before'; Launcher = "mode=1`r`nmode_chosen=1"; Ini = 'resolution = 3840x2160'; Want = '*'
+            Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '4k'; VICTORY_RESOLUTION = '3840x2160'; __ARGS = '*--console series-x*' } }
+        @{ Card = $n5070; Ram = 65200; What = 'nothing chosen but 4K in F1 of the version before'; Ini = 'resolution = 3840x2160'; Want = '*'
+            Start = @{ VICTORY_MENU_RES = '4k'; VICTORY_RESOLUTION = '3840x2160'; __ARGS = '*--console series-s*' } }
+        @{ Card = $n4070; Ram = 32600; What = 'mode 1, choices of F1 in settings.ini alone'; Launcher = "mode=1`r`nmode_chosen=1"; Ini = "upscaler_mode = quality`r`nframe_generation = off`r`nreflex = off"; Want = '*'
+            Start = @{ VICTORY_MENU_DLSS = 'quality'; XIAOHU_UPSCALER_SCALE = ''; VICTORY_MENU_FRAMEGEN = '0'; VICTORY_FRAMEGEN = ''; VICTORY_REFLEX = 'off'; VICTORY_REFLEX_BOOST = '' } }
         @{ Card = $n4050; Ram = 32600; What = 'mode 1 with the 6 GB profile by hand'; Launcher = "mode=1`r`nmode_chosen=1"; File = 'XIAOHU_CARD6_PROFILE=1'; Want = '*'
             Start = @{ VICTORY_NATIVE_1440P = ''; VICTORY_MENU_RES = '1080'; VICTORY_FRAMEGEN = ''; VICTORY_MENU_FRAMEGEN = '0'; XIAOHU_UPSCALER_SCALE = '0.5'; XIAOHU_CARD6_PROFILE = '1'; __ARGS = '*--console series-s*' } }
         @{ Card = $n4050; Ram = 32600; What = 'the 6 GB profile, and what the player named'; File = "VICTORY_CARD6_PROFILE=1`r`nVICTORY_MENU_CONSOLE=series-x`r`nVICTORY_MENU_FRAMEGEN=2`r`nXIAOHU_UPSCALER_SCALE=0.67"; Want = '*'
@@ -4038,6 +4255,7 @@ function Test-WindowStart([string]$Root) {
 
     # Play: what is built already is told to the start.
     . (& $part 'Start-Game')
+    . (& $part 'Test-PlaythroughReady')
     $told = @{}
     $wasStatus = $script:ShaderStatus
     try {
@@ -4046,6 +4264,7 @@ function Test-WindowStart([string]$Root) {
         function Save-RenderScale { }
         function Save-FlipCover { }
         function Test-ShaderStatusFitsMode { $true }
+        function Get-SettingsPath { '' }
         function Get-SavedPrebuildChoice { $told.Saved }
         function Start-PrebuildOverlay([string]$Choice) { $told.Got = "build $Choice" }
         function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode) { $told.Got = "start $PrebuildMode" }
@@ -4054,6 +4273,45 @@ function Test-WindowStart([string]$Root) {
             $told.Saved = $c[1]; $told.Got = ''
             Start-Game
             & $row "Play with '$($c[0])' built and '$($c[1])' remembered: $($c[2])" $told.Got $c[2]
+        }
+        # Playthroughs: PLAY starts the one that is shown, or nothing and says why.
+        & {
+            function Get-SavePaths { @{ DataDir = 'x' } }
+            function Read-ChosenPlaythrough([string]$DataDir) { $told.File }
+            function Start-Playthrough { $told.Asked = $true }
+            function Set-Status([string]$Text) { $told.Status = $Text }
+            $script:ShaderStatus = @{ PrebuildScope = 'all'; WarmCount = 8600; ListedTotal = 0; V3Listed = 0; DriverChanged = $false }
+            $told.Saved = 'common'
+            try {
+                foreach ($c in @('is off', $false, 'first', '', 'p1', 'start all, ask False'), @('is the one shown', $true, 'p1', '', 'p1', 'start all, ask False'), @('cannot be read just now', $true, 'p1', '', '', 'start all, ask False'),
+                    @('was changed in a second launcher', $true, 'p1', '', 'first', ', ask True'), @('is in trouble', $true, 'first', 'gone', 'p1', ', ask True')) {
+                    $script:Playthroughs = @{ On = $c[1]; Chosen = $c[2]; Trouble = $c[3]; Items = @() }
+                    $told.File = $c[4]; $told.Got = ''; $told.Asked = $false; $told.Status = ''
+                    Start-Game
+                    & $row "Play when the playthrough $($c[0]): $($c[5])" "$($told.Got), ask $($told.Asked)" $c[5]
+                    & $row "Play when the playthrough $($c[0]): the player is told" ([bool]$told.Status) $told.Asked
+                }
+            } finally { $script:Playthroughs = $null }
+        }
+        # XIAOHU_LAUNCH_FAST: nothing is asked where the common shaders are built and the status holds; one that no longer
+        # holds is read again first. $told.Holds: whether it holds, before and after that.
+        & {
+            function Get-ReadGpuName { '' }
+            function Show-ShaderStatus { }
+            function Show-PrebuildChoiceDialog { $told.Got = 'question' }
+            function Test-ShaderStatusFresh { $h = $told.Holds[0]; $told.Holds = @($told.Holds | Select-Object -Skip 1); $h }
+            function Get-ShaderCacheStatus { $told.Read++; @{ PrebuildScope = $told.Then; WarmCount = 8600; ListedTotal = 0; V3Listed = 1; DriverChanged = $false; DriverStamp = 'd' } }
+            $wasFast = $env:XIAOHU_LAUNCH_FAST
+            try {
+                foreach ($c in @('0', 'used', @($true), 'used', 'question, read 0'), @('1', 'used', @($true), 'used', 'start common, read 0'), @('1', 'used', @($false, $true), 'used', 'start common, read 1'),
+                    @('1', 'used', @($false, $true), 'none', 'question, read 1'), @('1', 'used', @($false, $false), 'used', 'question, read 1'), @('1', 'none', @($false), 'none', 'question, read 0')) {
+                    $env:XIAOHU_LAUNCH_FAST = $c[0]
+                    $script:ShaderStatus = @{ PrebuildScope = $c[1]; WarmCount = 8600; ListedTotal = 0; V3Listed = 1; DriverChanged = $false; DriverStamp = 'd' }
+                    $told.Saved = 'ask'; $told.Got = ''; $told.Holds = @($c[2]); $told.Then = $c[3]; $told.Read = 0
+                    Start-Game
+                    & $row "Play with XIAOHU_LAUNCH_FAST=$($c[0]), '$($c[1])' built, status holds $($c[2] -join ' then '), then '$($c[3])': $($c[4])" "$($told.Got), read $($told.Read)" $c[4]
+                }
+            } finally { [Environment]::SetEnvironmentVariable('XIAOHU_LAUNCH_FAST', $wasFast) }
         }
     } finally { $script:ShaderStatus = $wasStatus }
 
@@ -4257,6 +4515,8 @@ function Send-PadKey($To, [string]$Key) {
     $To.RaiseEvent($e)
 }
 
+$script:PadSlide = @{ Way = ''; At = [datetime]::MinValue; Times = 0 }
+
 # One press. $Room: what the focus may not leave (the window, or the question over it). True: done here; false: the
 # caller's (B with nothing open, a page further, a scroll).
 function Invoke-PadPress([string]$Press, $Room) {
@@ -4270,6 +4530,14 @@ function Invoke-PadPress([string]$Press, $Room) {
     if ($Press -notin 'Up', 'Down', 'Left', 'Right', 'Choose') { return $false }
     if (-not ($at -is [Windows.UIElement]) -or -not ($at -eq $Room -or $Room.IsAncestorOf($at))) {
         [void]$Room.MoveFocus((New-Object Windows.Input.TraversalRequest([Windows.Input.FocusNavigationDirection]::First)))
+        return $true
+    }
+    if ($at -is [Windows.Controls.Slider] -and $Press -in 'Left', 'Right') {
+        # By one; held it goes faster, as in the game's own menu.
+        $held = $script:PadSlide.Way -eq $Press -and ([datetime]::Now - $script:PadSlide.At).TotalMilliseconds -lt 250
+        $script:PadSlide = @{ Way = $Press; At = [datetime]::Now; Times = $(if ($held) { $script:PadSlide.Times + 1 } else { 0 }) }
+        $by = if ($script:PadSlide.Times -le 6) { 1 } elseif ($script:PadSlide.Times -le 14) { 5 } else { 10 }
+        $at.Value += $(if ($Press -eq 'Left') { -$by } else { $by })
         return $true
     }
     if ($Press -ne 'Choose') {
@@ -4322,18 +4590,19 @@ function Test-PadParts([scriptblock]$check) {
         $source = New-Object Windows.Interop.HwndSource((New-Object Windows.Interop.HwndSourceParameters('xiaohu pad self-test', 400, 400) -Property @{ WindowStyle = 0 }))
         $page = [Windows.Markup.XamlReader]::Parse('<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="300" KeyboardNavigation.DirectionalNavigation="Cycle">
 <UniformGrid Name="Cards" Columns="2" KeyboardNavigation.DirectionalNavigation="Contained"><RadioButton Name="One" Content="1"/><RadioButton Name="Two" Content="2"/></UniformGrid>
-<CheckBox Name="Tick" Content="t"/><ComboBox Name="Drop"><ComboBoxItem Content="a" IsSelected="True"/><ComboBoxItem Content="b"/><ComboBoxItem Content="c"/></ComboBox>
+<Slider Name="Bar" Minimum="0" Maximum="100" Value="50"/><CheckBox Name="Tick" Content="t"/><ComboBox Name="Drop"><ComboBoxItem Content="a" IsSelected="True"/><ComboBoxItem Content="b"/><ComboBoxItem Content="c"/></ComboBox>
 <StackPanel Name="Ask"><Button Name="Yes" Content="y"/><Button Name="No" Content="n"/></StackPanel></StackPanel>')
         $source.RootVisual = $page
         $page.UpdateLayout()
-        $el = @{}; foreach ($n in 'Cards', 'One', 'Two', 'Tick', 'Drop', 'Ask', 'Yes', 'No') { $el[$n] = $page.FindName($n) }
+        $el = @{}; foreach ($n in 'Cards', 'One', 'Two', 'Bar', 'Tick', 'Drop', 'Ask', 'Yes', 'No') { $el[$n] = $page.FindName($n) }
         $at = { [Windows.Input.Keyboard]::FocusedElement.Name }
         $settle = { $page.Dispatcher.Invoke([action] { }, [Windows.Threading.DispatcherPriority]::Background) }
         $clicks = New-Object System.Collections.ArrayList
         $el.No.Add_Click({ [void]$clicks.Add('No') })
         [void]$el.One.Focus()
-        $way = foreach ($p in 'Right', 'Choose', 'Down', 'Choose', 'Down') { [void](Invoke-PadPress $p $page); & $at }
-        & $check (($way -join ',') -eq 'Two,Two,Tick,Tick,Drop' -and $el.Two.IsChecked -and $el.Tick.IsChecked) "controller: moves between the cards, out of their grid, and chooses ($($way -join ','))"
+        $way = foreach ($p in 'Right', 'Choose', 'Down', 'Right', 'Right', 'Left', 'Down', 'Choose', 'Down') { [void](Invoke-PadPress $p $page); & $at }
+        & $check ($el.Bar.Value -eq 51) "controller: left and right move a slider ($($el.Bar.Value))"
+        & $check (($way -join ',') -eq 'Two,Two,Bar,Bar,Bar,Bar,Tick,Tick,Drop' -and $el.Two.IsChecked -and $el.Tick.IsChecked) "controller: moves between the cards, out of their grid, and chooses ($($way -join ','))"
         & $check ([string][Windows.Input.KeyboardNavigation]::GetDirectionalNavigation($el.Cards) -eq 'Contained') 'controller: the grid keeps the arrow keys as before'
         [void](Invoke-PadPress 'Choose' $page); & $settle
         $open = $el.Drop.IsDropDownOpen
@@ -4626,7 +4895,10 @@ function Invoke-SelfTestHeadless {
                 @('steady_fps', 'XIAOHU_LOAD_GOVERNOR', 'VICTORY_LOAD_GOVERNOR', 'off', 'on', $true, 'Steady frame rate'),
                 @('fast_detail', 'XIAOHU_FAST_DETAIL', 'VICTORY_FAST_DETAIL', 'off', 'on', $false, 'Less detail while driving fast'),
                 @('road_ahead', 'XIAOHU_ROAD_AHEAD', 'VICTORY_ROAD_AHEAD', 'off', 'on', $true, 'Load ahead while driving'),
-                @('console_pace', 'XIAOHU_CONSOLE_PACE', 'VICTORY_CONSOLE_PACE', 'off', 'on', $true, 'Console pace for hidden work'))) {
+                @('console_pace', 'XIAOHU_CONSOLE_PACE', 'VICTORY_CONSOLE_PACE', 'off', 'on', $true, 'Console pace for hidden work'),
+                @('phone_photos', 'XIAOHU_PHONE_PHOTOS', 'VICTORY_PHONE_PHOTOS', 'off', 'on', $false, 'Phone photos as files'),
+                @('fresh_autosave', 'XIAOHU_FRESH_AUTOSAVE', 'VICTORY_FRESH_AUTOSAVE', 'off', 'on', $false, 'Fresh autosave before missions (experimental)'),
+                @('saved_place', 'XIAOHU_SAVED_PLACE', 'VICTORY_SAVED_PLACE', 'off', 'on', $true, 'Stand where I saved (experimental)'))) {
             $swId, $swVar, $swAlias, $swOff, $swOn, $swRestart, $swLabel, $swStart = $sw
             if (-not $swStart) { $swStart = $swOff }
             [IO.File]::WriteAllText($spIntro, "", (New-Object Text.UTF8Encoding($false)))
@@ -4742,13 +5014,42 @@ function Invoke-SelfTestHeadless {
             ($aliasLines -ccontains 'VICTORY_FRAME_INTERVAL_MS=0') -and ($aliasLines -ccontains 'XIAOHU_FRAME_INTERVAL_MS=') -and
             ($aliasLines -ccontains 'XIAOHU_RT_COUNTERS=1')) 'Apply-F1SettingToEntries clears stale XIAOHU_FPS_LINE, XIAOHU_FRAMEGEN/_X, and XIAOHU_FRAME_INTERVAL_MS on save'
         # A frame-rate cap by number is written as that number, takes back the wait-free interval of "uncapped", and reads back.
-        foreach ($capId in @('40', '90', '120')) {
+        foreach ($capId in @('40', '90', '120', '10', '47', '97', '144', '999')) {
             Apply-F1SettingToEntries $model0.ItemsById['frame_rate'].Spec $capId $aliasEntries $model0.Header
             Write-SettingsFile $spAlias $aliasEntries
             $capLines = @(([IO.File]::ReadAllText($spAlias)) -split "`r`n")
             $capBack = (New-F1SettingsModel $schema (Read-SettingsFile $spAlias) $locEn @{}).ItemsById['frame_rate'].CurrentId
             & $check (($capLines -ccontains "VICTORY_MENU_FPS=$capId") -and ($capLines -cnotcontains 'VICTORY_FRAME_INTERVAL_MS=0') -and $capBack -eq $capId) "frame_rate=$capId is written and reads back"
         }
+        # The slider of the cap: its ends, its stops, where a key and the mouse come to stand, and what it says.
+        $capSpec = $model0.ItemsById['frame_rate'].Spec
+        $bars = foreach ($hz in 0, 60, 144, 360, 5000) { $b = Get-F1Slider $capSpec $hz; "$($b.Least)-$($b.Most):$($b.Stops -join '/')" }
+        & $check (($bars -join ' ') -ceq '30-240:30/60/120 30-240:30/60/120 30-240:30/60/72/120/144 30-360:30/60/120/180/360 30-999:30/60/120') "slider: 30 to 240 or the screen's rate, stops at it, half of it, 30, 60 and 120 ($($bars -join ' '))"
+        & $check (@($model0.AllItems | Where-Object { $_.Slider } | ForEach-Object { $_.Id } | Sort-Object -Unique) -join ',' -ceq 'frame_rate') 'slider: the frame-rate cap alone has one'
+        $bar = Get-F1Slider $capSpec 144
+        $ids = foreach ($id in 'default', '30', '47', '240', 'uncapped') { Get-F1SliderId $bar (Get-F1SliderAt $bar $id) }
+        & $check (($ids -join ',') -ceq 'default,30,47,240,uncapped' -and (Get-F1SliderAt $bar '15') -eq 30 -and (Get-F1SliderAt $bar '500') -eq 240) "slider: every place is its choice ($($ids -join ','))"
+        $keys = foreach ($m in @(61, 60), @(59, 60), @(29, 30), @(($bar.Min + 1), $bar.Min), @(25, 35), @(241, 240), @(($bar.Max - 1), $bar.Max)) { Get-F1SliderId $bar (Get-F1SliderPlace $bar $m[0] $m[1] $false) }
+        & $check (($keys -join ',') -ceq '61,59,default,30,30,uncapped,240') "slider: keys go by one and past an end to the default or to no cap ($($keys -join ','))"
+        $drags = foreach ($at in -50, $bar.Min, 28, 32.4, 47.4, 61.6, 74, 100.5, 243, $bar.Max, 900) { Get-F1SliderId $bar (Get-F1SliderPlace $bar $at 100 $true) }
+        & $check (($drags -join ',') -ceq 'default,default,30,30,47,60,72,101,240,uncapped,uncapped') "slider: the mouse is caught by a stop close by ($($drags -join ','))"
+        $sayEntries = Read-SettingsFile $spAlias
+        Apply-F1SettingToEntries $capSpec '60' $sayEntries $model0.Header
+        $says = foreach ($fg in 'default', 'off', '2x', '3x') {
+            Apply-F1SettingToEntries $model0.ItemsById['frame_generation'].Spec $fg $sayEntries $model0.Header
+            $m = New-F1SettingsModel $schema $sayEntries $locEn @{} -ScreenHz 60
+            Get-F1SliderText $m.ItemsById['frame_rate'] $m.ItemsById['frame_rate'].CurrentId $m.TimesShown
+        }
+        & $check (($says -join '|') -ceq '60|60|60 (120 shown with 2x)|60 (180 shown with 3x)' -and (Get-F1SliderText $model0.ItemsById['frame_rate'] 'uncapped' 2) -ceq 'Unlimited' -and
+            (Get-F1SliderText $model0.ItemsById['frame_rate'] 'default' 2) -ceq 'Default (Title)') "slider: says what is shown with frame generation ($($says -join '|'))"
+        $capReads = foreach ($line in 'VICTORY_MENU_FPS=1000', 'VICTORY_MENU_FPS=uncapped', 'VICTORY_MENU_FPS=3', 'VICTORY_MENU_FPS=1001', 'VICTORY_MENU_FPS=25', 'XIAOHU_FRAME_RATE=47', 'XIAOHU_FRAME_INTERVAL_MS=40', 'XIAOHU_FRAME_INTERVAL_MS=0') {
+            [IO.File]::WriteAllText($spAlias, "$line`r`n", (New-Object Text.UTF8Encoding($false)))
+            (New-F1SettingsModel $schema (Read-SettingsFile $spAlias) $locEn @{} -ScreenHz 60).ItemsById['frame_rate'].CurrentId
+        }
+        & $check (($capReads -join ',') -ceq 'uncapped,uncapped,default,default,25,47,default,uncapped') "frame_rate: saved values read back, under 10 and over 1000 count for nothing, a frame's time is no rate ($($capReads -join ','))"
+        $threw = try { Apply-F1SettingToEntries $capSpec '9' $sayEntries $model0.Header; $false } catch { $true }
+        & $check $threw 'frame_rate=9 is not written'
+
         $spLegacy = Join-Path $tmp 'legacy-tearing.txt'
         [IO.File]::WriteAllText($spLegacy, "XIAOHU_TEARING=0`r`n", (New-Object Text.UTF8Encoding($false)))
         $mLegacyVsync = New-F1SettingsModel $schema (Read-SettingsFile $spLegacy) $locEn @{}
@@ -6387,6 +6688,7 @@ function Invoke-SelfTestHeadless {
                 'cache\pipelines\pipe1.bin'            = 'MY_PIPELINE_CACHE'
                 'nvidia-sdk\Streamline\nvngx_dlss.dll' = 'MY_DLSS_DLL'
                 'nvidia-sdk\DLSS5\nvngx_dlssnr.dll'    = 'MY_DLSS5_DLL'
+                'amd-sdk\AMDNR\OptiScaler.dll'         = 'MY_AMDNR_COPY'
                 'fsr\ffx_fsr3.dll'                     = 'MY_FSR_DLL'
                 'xess\libxess.dll'                     = 'MY_XESS_DLL'
                 'logs\run-1.log'                       = 'MY_LOG_DATA'
@@ -6762,6 +7064,34 @@ function Invoke-SelfTestHeadless {
         & $check ($bk.run3.Files -eq 3 -and -not $bk.none) '00000000 is left out once its saves were brought over, and where there is none'
         & $check ($bk.low -eq 'True||' -and $bk.full -eq 'True||' -and $bk.other -eq 'True||before-nvidia-incomplete' -and $bk.enough -like 'False|*|before-nvidia' -and $bk.unknown -eq $bk.enough) "a backup needs room, and leaves nothing behind on a full drive ($($bk.low); $($bk.full); $($bk.other); $($bk.enough); $($bk.unknown))"
         & $check ($bk.root.Count -eq 2 -and $bk.root[0].Contains("$bkRoot\a-file (") -and $bk.root[0].Contains("$bkRoot\second") -and $bk.root[1] -eq "$bkRoot\second" -and ($bk.rootNamed -join '|') -eq "$bkRoot\first") "a backup folder that cannot be used is named to the player ($($bk.root -join '; '))"
+        # A second playthrough: its saves, its name and the choice are in the backup, its older copies are not.
+        $ptId = 'p20261226-133712'
+        & $bkPut 'pt\7952987A\saves\1\slot.bin' 'first'
+        & $bkPut 'pt\7952987A\playthroughs\chosen.txt' $ptId
+        & $bkPut "pt\7952987A\playthroughs\$ptId\name.txt" 'Second'
+        & $bkPut "pt\7952987A\playthroughs\$ptId\7952987A\saves\1\slot.bin" 'second'
+        & $bkPut "pt\7952987A\playthroughs\$ptId\7952987A\save-backups\saves-20261226-101010\1\slot.bin" 'old'
+        & $bkPut "pt\7952987A\playthroughs\$ptId\7952987A\save-backups\saves-backup-2026-12-26_10-10-10.zip" 'zip'
+        & $bkPut 'pt\7952987A\playthroughs\.new-1\name.txt' 'half made'
+        $pt = & {
+            param($script, $root)
+            . $script
+            $r = @{ bytes = Get-SaveBackupBytes (Join-Path $root 'pt') }
+            $r.run = Backup-GameSaves -DataDir (Join-Path $root 'pt') -Destination (Join-Path $root 'out\pt') -KeptRoot (Join-Path $root 'out\ptkept')
+            $save = [IO.File]::Open((Join-Path $root 'pt\7952987A\playthroughs\p20261226-133712\7952987A\saves\1\slot.bin'), 'Open', 'ReadWrite', 'None')
+            try { $null = Backup-GameSaves -DataDir (Join-Path $root 'pt') -Destination (Join-Path $root 'out\pt2') -KeptRoot ''; $r.save = 'went on' } catch { $r.save = 'stopped' } finally { $save.Dispose() }
+            # The backup after the game closes is made when only the second one was played.
+            $digest = Get-SaveTreeDigest -DataDir (Join-Path $root 'pt')
+            $r.same = $digest -and $digest -ceq (Get-SaveTreeDigest -DataDir (Join-Path $root 'pt'))
+            [IO.File]::WriteAllText((Join-Path $root 'pt\7952987A\playthroughs\p20261226-133712\7952987A\saves\1\slot.bin'), 'played')
+            $r.played = $digest -cne (Get-SaveTreeDigest -DataDir (Join-Path $root 'pt'))
+            $r
+        } (Join-Path $scripts 'play-gta6-framegen.ps1') $bkRoot
+        & $check ($pt.same -and $pt.played) 'play in the second playthrough alone is seen by the backup after the game'
+        & $check (-not (Test-GameCommandLine '"C:\a b\victory.exe" playthrough list') -and (Test-GameCommandLine '"C:\a b\victory.exe" play')) 'asking for the playthroughs is no running game'
+        $ptGot = @(Get-ChildItem -LiteralPath (Join-Path $bkRoot 'out\pt') -Recurse -File | ForEach-Object { $_.FullName.Substring("$bkRoot\out\pt\".Length) } | Sort-Object) -join '|'
+        $ptWant = @("playthroughs\$ptId\7952987A\saves\1\slot.bin", "playthroughs\$ptId\name.txt", 'playthroughs\chosen.txt', 'saves\1\slot.bin' | Sort-Object) -join '|'
+        & $check ($ptGot -eq $ptWant -and $pt.run.Files -eq 4 -and $pt.run.Bad -eq 0 -and $pt.run.Other -eq 0 -and $pt.save -eq 'stopped' -and $pt.bytes -eq ('first' + $ptId + 'Second' + 'second').Length -and (& $bkRead "out\ptkept\7952987A-imports\$ptId\saves-backup-2026-12-26_10-10-10.zip") -eq 'zip') "a backup holds every playthrough, without its older copies ($ptGot; $($pt.run.Files) files, $($pt.bytes) bytes, $($pt.save))"
         & $check ($bk.deep.Files -eq 1 -and $bk.deep.Bad -eq 0) 'saves under a path of more than 260 characters are backed up'
         & $check ($bk.log.Bad -eq 0 -and $bk.log.Other -eq 1 -and $bk.save -eq 'stopped') 'a settings file that is held open is only named; a save that cannot be copied makes no backup'
         & $check ((& $bkRead 'out\7952987A-20261201-101010-before-nvidia\saves\1\slot.bin') -eq 'a backup of before' -and @(Get-ChildItem -LiteralPath (Join-Path $bkRoot 'data\7952987A\save-backups')).Count -eq 7) 'no backup a player has is deleted or changed'
@@ -6965,7 +7295,7 @@ try {
 $ReadPc = {
     param([string]$Scripts, [string]$Repo, [string]$SettingsFile, [string]$ExplicitExe = '', [int]$OverrideWinBuild = 0, [string]$OverrideDriver = '', [string]$OverrideCard = '', [bool]$Ram16 = $false, [string]$Mode = '', [string]$RunLog = '')
     $ErrorActionPreference = 'Continue'
-    $o = @{ Dlss5 = $null; Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsGtx16 = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
+    $o = @{ Dlss5 = $null; AmdnrSaid = $null; Checks = $false; GpuName = ''; DriverVersion = ''; WindowsBuild = 0; DriverAdvice = $null; CardMB = [int64]0; Card6BelowMB = 7000; Card8BelowMB = 10000; Card6ProfileOn = $false; NoDlss = $false; IsGtx16 = $false; NeedsHags = $true; AmdFsr4 = $false; IsIntel = $false; HasXess = $false; RamMB = [int64]0; CommitMB = [int64]0
         Hags = ''; Avx2 = ''; GameDir = ''; GameFrom = ''; GameTxtBad = ''; GameExeState = ''; GameExeBytes = [int64]0; TomlGame = ''; Dlss = $false; Fsr = $false; NeedsFsr = $false; D3d12 = $false
         Built = ''; BuiltPath = ''; BuiltFullPath = ''; Version = ''; CheckLines = @(); NvHeap = $null; Errors = @() }
     try { . (Join-Path $Scripts 'launch-checks.ps1'); $o.Checks = [bool](Get-Command Format-LaunchChecks -ErrorAction SilentlyContinue) }
@@ -7073,6 +7403,7 @@ $ReadPc = {
             }
         }
         if ($o.GameDir -and (Get-Command Get-GameExeHealth -ErrorAction SilentlyContinue)) {
+            Set-FoundGameDir $o.GameDir
             $ge = Get-GameExeHealth $o.GameDir
             $o.GameExeState = [string]$ge.State
             $o.GameExeBytes = [int64]$ge.Bytes
@@ -7125,6 +7456,7 @@ $ReadPc = {
             $o.Dlss5 = Get-Dlss5State $Repo $o.DriverVersion $said5
         } catch { $o.Errors += "DLSS 5: $($_.Exception.Message)" }
     }
+    if ($o.Checks) { try { $o.AmdnrSaid = Read-AmdnrAnswer (Get-Dlss5LogLines $RunLog 'AMDNR: ') } catch { } }
     $o.NeedsFsr = if ($o.Checks -and $o.GpuName -and (Get-Command Test-NeedsFsrFiles -ErrorAction SilentlyContinue)) {
         [bool](Test-NeedsFsrFiles $o.GpuName 'auto')
     } else { [bool]$o.NoDlss }
@@ -7164,7 +7496,9 @@ $ReadPc = {
             if ($nvExe -and (Get-Command Test-StablePathEnabled -ErrorAction SilentlyContinue) -and (Test-StablePathEnabled -Repo $Repo) -and (Get-Command Get-StableExe -ErrorAction SilentlyContinue)) {
                 $nvExe = Get-StableExe $nvExe $Repo
             }
+            $nvStamp = if (Test-LaunchFast (Read-VictorySettingsMap $SettingsFile)) { Get-NvidiaHeapStamp $nvExe $Repo $o.CardMB } else { '' }
             $o.NvHeap = Get-NvidiaShaderHeapStatus -VictoryExe $nvExe -GpuName $o.GpuName -CardMB $o.CardMB
+            if ($nvStamp -and $o.NvHeap -and $o.NvHeap.Checked -and $o.NvHeap.IsNvidia -and -not $o.NvHeap.NeedsFix) { Save-LaunchReady 'nv-heap' $nvStamp }
             if ($o.NvHeap -and $o.NvHeap.NeedsFix -and $o.NvHeap.Detail) {
                 $o.CheckLines = @($o.CheckLines) + @([string]$o.NvHeap.Detail)
             }
@@ -7301,6 +7635,16 @@ $RunDlss5Import = {
     catch { return @{ Ok = $false; Text = $_.Exception.Message } }
 }
 
+# Copies the player's AMDNR into its slot, or empties the slot (launch-checks.ps1 Import-AmdnrCopy, Remove-AmdnrCopy).
+$RunAmdnr = {
+    param([string]$Scripts, [string]$Repo, [string]$Source)
+    try {
+        . (Join-Path $Scripts 'launch-checks.ps1')
+        if ($Source) { return Import-AmdnrCopy $Source $Repo }
+        return Remove-AmdnrCopy $Repo
+    } catch { return @{ Ok = $false; Key = 'err_copy'; Args = @($_.Exception.Message) } }
+}
+
 # Spawns an SDK helper .cmd (Get-NVIDIA-DLSS.cmd, Get-AMD-FSR.cmd, Get-D3D12.cmd, Get-NVIDIA-VFG.cmd)
 # in its own visible console window and waits for it to exit so This PC can refresh automatically.
 $RunSdkCmd = {
@@ -7353,6 +7697,46 @@ $RunImportSave = {
     } catch {
         return @{ Ok = $false; Code = -1; Output = $_.Exception.Message }
     }
+}
+
+# Runs `victory.exe playthrough ...`, one line of $Commands after the other until one fails, and then asks for the list.
+# Text and Error: what that one said. List: the answer of the list, empty from a program that does not know playthroughs.
+$RunPlaythrough = {
+    param([string]$ExePath, [string]$Commands, [string]$Repo, [string]$GameDir, [string]$DataDir, [string]$Switch, [int]$Turn)
+    $ErrorActionPreference = 'Continue'
+    $ask = {
+        param([string]$Line)
+        $psi = New-Object Diagnostics.ProcessStartInfo($ExePath, "playthrough $Line")
+        $psi.WorkingDirectory = $Repo
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        if ($GameDir) {
+            $psi.EnvironmentVariables['XIAOHU_GAME_DIR'] = $GameDir
+            $psi.EnvironmentVariables['VICTORY_GAME_DIR'] = $GameDir
+        }
+        if ($DataDir) { $psi.EnvironmentVariables['XIAOHU_DATA_DIR'] = $DataDir }
+        if ($Switch) { $psi.EnvironmentVariables['XIAOHU_PLAYTHROUGHS'] = $Switch }
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+        $p = [Diagnostics.Process]::Start($psi)
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        # (Ended at any moment it leaves the old choice or the new one.)
+        if (-not $p.WaitForExit(60000)) { try { $p.Kill() } catch { }; return @{ Ok = $false; Out = ''; Err = 'victory.exe did not answer.' } }
+        return @{ Ok = ($p.ExitCode -eq 0); Out = $out.Result; Err = $err.Result.Trim() }
+    }
+    $said = @{ Ok = $true; Error = ''; List = ''; Turn = $Turn }
+    try {
+        foreach ($line in @($Commands -split "`n" | Where-Object { $_ })) {
+            $r = & $ask $line
+            if (-not $r.Ok) { $said.Ok = $false; $said.Error = ($r.Err -replace '^Error:\s*', ''); break }
+        }
+        $r = & $ask 'list'
+        if ($r.Ok) { $said.List = $r.Out }
+    } catch { $said.Ok = $false; $said.Error = $_.Exception.Message }
+    return $said
 }
 
 # Checks the latest GitHub release in the background (generic User-Agent only, never blocks UI).
@@ -7468,6 +7852,7 @@ $SysRows = @(
     @{ Id = 'Game'; Label = 'GAME FOLDER' }
     @{ Id = 'Dlss'; Label = 'DLSS / FSR FILES' }
     @{ Id = 'Dlss5'; Label = 'DLSS 5 (YOUR OWN FILE)' }
+    @{ Id = 'Amdnr'; Label = 'AMDNR (YOUR OWN COPY)' }
     @{ Id = 'D3d12'; Label = 'D3D12 AGILITY SDK' }
     @{ Id = 'Built'; Label = $(if ($script:XiaohuVersion) { "XIAOHU v$($script:XiaohuVersion) ENGINE" } else { 'XIAOHU ENGINE' }) }
 )
@@ -7481,6 +7866,9 @@ function New-SysRowXaml($r) {
         $extra = '<WrapPanel x:Name="SdkActions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="DlssGet" Style="{StaticResource AccentBtn}" Content="Get NVIDIA DLSS" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-DLSS.cmd to download NVIDIA Streamline and DLSS files (about 70 MB, once)"/><Button x:Name="FsrGet" Style="{StaticResource AccentBtn}" Content="Get AMD FSR" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-AMD-FSR.cmd to download AMD FidelityFX FSR 3 / FSR 4 files (about 85 MB, once)"/><Button x:Name="VfgGet" Content="Get NVIDIA VFG" Padding="12,5" Margin="0,0,6,6" Visibility="Collapsed" ToolTip="Run Get-NVIDIA-VFG.cmd to fetch optional NVIDIA VFG files (about 210 MB, once; Ada/Blackwell only)"/></WrapPanel>'
     } elseif ($r.Id -eq 'Dlss5') {
         $extra = '<WrapPanel x:Name="Dlss5Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="Dlss5Pick" Content="DLSS 5: use your own file..." Padding="12,5" Margin="0,0,6,6" ToolTip="Pick your own nvngx_dlssnr.dll. It is checked for NVIDIA''s signature and copied into nvidia-sdk\DLSS5 in this folder; updates of the launcher leave it there"/><Button x:Name="Dlss5Open" Style="{StaticResource GhostBtn}" Content="Open folder" Padding="10,5" Margin="0,0,6,6" ToolTip="Open nvidia-sdk\DLSS5 in this folder"/></WrapPanel>'
+    } elseif ($r.Id -eq 'Amdnr') {
+        # The words are set by Show-Amdnr, in the player's language.
+        $extra = '<TextBlock x:Name="AmdnrNote" Style="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12.5" Margin="0,4,0,0"/><StackPanel x:Name="AmdnrActions" Margin="0,8,0,0" IsEnabled="False"><CheckBox x:Name="AmdnrUse" Style="{StaticResource DarkCheck}" IsChecked="False" Margin="0,0,0,8"/><WrapPanel><Button x:Name="AmdnrPick" Padding="12,5" Margin="0,0,6,6"/><Button x:Name="AmdnrRemove" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/><Button x:Name="AmdnrOpen" Style="{StaticResource GhostBtn}" Padding="10,5" Margin="0,0,6,6"/></WrapPanel></StackPanel>'
     } elseif ($r.Id -eq 'D3d12') {
         $extra = '<WrapPanel x:Name="D3d12Actions" Margin="0,8,0,0" Visibility="Collapsed"><Button x:Name="D3d12Get" Style="{StaticResource AccentBtn}" Content="Get D3D12" Padding="12,5" ToolTip="Run Get-D3D12.cmd to download Microsoft Direct3D 12 Agility SDK (D3D12Core.dll, about 25 MB, once)"/></WrapPanel>'
     } elseif ($r.Id -eq 'NvHeap') {
@@ -7491,7 +7879,7 @@ function New-SysRowXaml($r) {
   <Grid.ColumnDefinitions><ColumnDefinition Width="20"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
   <Ellipse x:Name="Dot$($r.Id)" Width="10" Height="10" Fill="#4A5266" VerticalAlignment="Top" HorizontalAlignment="Left" Margin="0,5,0,0"/>
   <StackPanel Grid.Column="1">
-    <TextBlock Text="$(ConvertTo-XmlText $r.Label)" Style="{StaticResource Caps}"/>
+    <TextBlock x:Name="Lab$($r.Id)" Text="$(ConvertTo-XmlText $r.Label)" Style="{StaticResource Caps}"/>
     <TextBlock x:Name="Val$($r.Id)" Text="reading..." TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,2,0,0"/>
     <TextBlock x:Name="Sub$($r.Id)" Style="{StaticResource Muted}" TextWrapping="Wrap" FontSize="12.5" Visibility="Collapsed" Margin="0,2,0,0"/>
     $extra
@@ -7827,6 +8215,34 @@ $Xaml = @'
           </ControlTemplate.Triggers>
         </ControlTemplate></Setter.Value></Setter>
       </Style>
+      <Style x:Key="F1SliderSide" TargetType="RepeatButton">
+        <Setter Property="Focusable" Value="False"/><Setter Property="IsTabStop" Value="False"/><Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton">
+          <Border Background="Transparent"><Border Height="4" CornerRadius="2" Background="{TemplateBinding Background}" VerticalAlignment="Center"/></Border>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
+      <Style x:Key="F1Slider" TargetType="Slider">
+        <Setter Property="Width" Value="248"/><Setter Property="Height" Value="28"/><Setter Property="HorizontalAlignment" Value="Right"/>
+        <Setter Property="Cursor" Value="Hand"/><Setter Property="FocusVisualStyle" Value="{x:Null}"/><Setter Property="IsMoveToPointEnabled" Value="True"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Slider">
+          <Grid Background="Transparent">
+            <Border Height="4" CornerRadius="2" Background="#273042" VerticalAlignment="Center" Margin="7,0"/>
+            <TickBar Height="10" VerticalAlignment="Center" Placement="Top" Fill="#6B7385"/>
+            <Track x:Name="PART_Track">
+              <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource F1SliderSide}" Background="#F59E0B" Command="{x:Static Slider.DecreaseLarge}"/></Track.DecreaseRepeatButton>
+              <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource F1SliderSide}" Command="{x:Static Slider.IncreaseLarge}"/></Track.IncreaseRepeatButton>
+              <Track.Thumb><Thumb>
+                <Thumb.Template><ControlTemplate TargetType="Thumb"><Ellipse Width="16" Height="16" Fill="#FCD34D" Stroke="#1A150D" StrokeThickness="2"/></ControlTemplate></Thumb.Template>
+              </Thumb></Track.Thumb>
+            </Track>
+            <Border x:Name="Focus" CornerRadius="8" BorderBrush="Transparent" BorderThickness="1" IsHitTestVisible="False"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Focus" Property="BorderBrush" Value="#FBBF24"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+      </Style>
       <Style x:Key="F1ComboItem" TargetType="ComboBoxItem">
         <Setter Property="Foreground" Value="#E9ECF2"/><Setter Property="Background" Value="Transparent"/><Setter Property="Padding" Value="10,6"/><Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
@@ -8081,6 +8497,29 @@ $Xaml = @'
                   </Button>
                 </WrapPanel>
               </Grid>
+
+              <!-- Playthroughs: groups of saves (victory.exe playthrough). Not shown until the program says they are on. -->
+              <Border x:Name="PlaythroughBox" Background="#121722" BorderBrush="#1F2738" BorderThickness="1" CornerRadius="12" Padding="14,9" Margin="0,0,0,12" Visibility="Collapsed"
+                      ToolTip="Each playthrough has its own saves and its own autosave: a new game never writes over an old one. The game's settings are the same in all.">
+                <StackPanel>
+                  <Grid>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="PLAYTHROUGH" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,12,0"/>
+                    <ComboBox x:Name="PlaythroughCombo" Grid.Column="1" Style="{StaticResource F1Combo}" Width="Auto" HorizontalAlignment="Stretch" VerticalAlignment="Center" AutomationProperties.Name="Playthrough"/>
+                    <Button x:Name="PlaythroughNameBtn" Grid.Column="2" Style="{StaticResource GhostBtn}" Content="Rename" Padding="11,6" Margin="10,0,0,0" VerticalAlignment="Center" AutomationProperties.Name="Rename this playthrough"/>
+                    <Button x:Name="PlaythroughNewBtn" Grid.Column="3" Content="New playthrough" Padding="12,6" Margin="8,0,0,0" VerticalAlignment="Center" AutomationProperties.Name="New playthrough"
+                            ToolTip="Before you start a new game: it gets saves of its own, and those you have stay as they are"/>
+                  </Grid>
+                  <Grid x:Name="PlaythroughAsk" Margin="0,9,0,0" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock Text="NAME" Style="{StaticResource Caps}" VerticalAlignment="Center" Margin="2,0,12,0"/>
+                    <TextBox x:Name="PlaythroughText" Grid.Column="1" MaxLength="40" VerticalContentAlignment="Center" AutomationProperties.Name="Name of the playthrough"/>
+                    <Button x:Name="PlaythroughOkBtn" Grid.Column="2" Style="{StaticResource AccentBtn}" Content="Save name" Padding="12,6" Margin="10,0,0,0"/>
+                    <Button x:Name="PlaythroughCancelBtn" Grid.Column="3" Style="{StaticResource GhostBtn}" Content="Cancel" Padding="11,6" Margin="8,0,0,0"/>
+                  </Grid>
+                  <TextBlock x:Name="PlaythroughNote" Style="{StaticResource Muted}" FontSize="12.5" Margin="2,7,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+                </StackPanel>
+              </Border>
 
               <!-- Status at a glance strip: Card + Driver, Shader Cache, RAM Mode, Last Run FPS -->
               <UniformGrid x:Name="StatusStripGrid" Columns="4" Margin="0,0,-12,8">
@@ -9107,10 +9546,15 @@ function Get-SavePaths {
         $trouble = Get-FolderTrouble $said $repo
     } catch { }
     $titleDir = if ($dataDir) { Join-Path $dataDir '7952987A' } else { '' }
+    # A save under way is looked for in every playthrough: which one a running game plays need not be the one chosen now.
+    $watch = if ($titleDir) { Join-Path $titleDir 'saves' } else { '' }
+    if ($titleDir -and [IO.Directory]::Exists((ConvertTo-LongPath "$titleDir\playthroughs"))) { $watch = $titleDir }
+    if ($titleDir -and $script:Playthroughs -and $script:Playthroughs.On -and $script:Playthroughs.Chosen -notin '', 'first') { $titleDir = "$titleDir\playthroughs\$($script:Playthroughs.Chosen)\7952987A" }
     return @{
         DataDir    = $dataDir
         Trouble    = $trouble
         TitleDir   = $titleDir
+        WatchDir   = $watch
         SavesDir   = if ($titleDir) { Join-Path $titleDir 'saves' } else { '' }
         BackupsDir = if ($titleDir) { Join-Path $titleDir 'save-backups' } else { '' }
     }
@@ -9158,7 +9602,177 @@ function Update-SavesUi {
     }
     $saveNote = if ($containers -gt 0) { "$containers save container(s) found" } elseif ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { 'Save folder exists (no containers yet)' } else { 'No saves yet (created at first launch or import)' }
     $bakNote = if ($backups -gt 0) { "$backups backup(s) in save-backups" } else { 'no backups yet' }
-    $ui.SavesInfoText.Text = "$saveNote; $bakNote."
+    $of = Get-PlaythroughName
+    $of = if ($of) { "Playthrough ""$of"": " } else { '' }
+    $ui.SavesInfoText.Text = "$of$saveNote; $bakNote."
+}
+
+# ---- Playthroughs (crates\xiaohu-hle\src\playthroughs.rs): the program lists, makes, names and chooses them, the launcher
+# only shows and asks. ----
+
+# One argument for a program, in quotes as Windows programs read them: any character, a quote and backslashes at the end too.
+function ConvertTo-ProgramArgument([string]$Text) {
+    return '"' + (($Text -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
+# The answer of `victory.exe playthrough list`: On, Trouble, Chosen (an id) and Items (Id, Name, Saves, Last). $null for
+# anything else.
+function ConvertFrom-PlaythroughList([string]$Text) {
+    $lines = @($Text -split '\r?\n' | Where-Object { $_ })
+    if (-not $lines.Count -or $lines[0] -notmatch '^playthroughs\t(on|off)$') { return $null }
+    $got = @{ On = $Matches[1] -eq 'on'; Trouble = ''; Chosen = ''; Items = @() }
+    foreach ($line in $lines | Select-Object -Skip 1) {
+        $f = $line -split "`t", 5
+        if ($f[0] -eq 'trouble') { $got.Trouble = $line.Substring(8); continue }
+        if ($f.Count -ne 5) { return $null }
+        $last = if ($f[3] -match '^\d+$') { ([datetime]'1970-01-01').AddSeconds([double]$f[3]).ToLocalTime() } else { $null }
+        if ($f[1] -eq 'chosen') { $got.Chosen = $f[0] }
+        $got.Items += @{ Id = $f[0]; Name = $f[4]; Saves = [int]$f[2]; Last = $last }
+    }
+    if (-not $got.Chosen) { return $null }
+    return $got
+}
+
+# The name of the chosen playthrough where there is more than one; empty otherwise.
+function Get-PlaythroughName {
+    $p = $script:Playthroughs
+    if (-not $p -or -not $p.On -or @($p.Items).Count -lt 2) { return '' }
+    return "$(@($p.Items | Where-Object { $_.Id -eq $p.Chosen })[0].Name)"
+}
+
+$script:Playthroughs = $null
+$script:PlaythroughTurn = 0
+$script:PlaythroughBusy = $false
+$script:PlaythroughFilling = $false
+$script:PlaythroughAsked = $null
+$script:PlaythroughDone = ''
+
+function Get-PlaythroughLine($Item) {
+    $saves = if ($Item.Saves -eq 1) { '1 save' } elseif ($Item.Saves) { "$($Item.Saves) saves" } else { 'no saves yet' }
+    $last = if ($Item.Last) { ", last played $($Item.Last.ToString('d MMM yyyy'))" } else { '' }
+    $name = if ($Item.Name) { $Item.Name } else { '(its name is lost: give it a new one)' }
+    return "$name  -  $saves$last"
+}
+
+function Set-PlaythroughNote([string]$Text, $Color = $null) {
+    $ui.PlaythroughNote.Text = $Text
+    $ui.PlaythroughNote.Foreground = if ($Color) { $Color } else { $Brush.muted }
+    $ui.PlaythroughNote.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
+}
+
+function Update-PlaythroughUi {
+    $p = $script:Playthroughs
+    $ui.PlaythroughBox.Visibility = if ($p -and $p.On) { 'Visible' } else { 'Collapsed' }
+    if (-not $p -or -not $p.On) { return }
+    $script:PlaythroughFilling = $true
+    try {
+        $ui.PlaythroughCombo.Items.Clear()
+        foreach ($item in $p.Items) {
+            $row = New-Object Windows.Controls.ComboBoxItem
+            $row.Content = Get-PlaythroughLine $item
+            $row.Tag = $item
+            [void]$ui.PlaythroughCombo.Items.Add($row)
+            # With trouble none is shown as chosen: a click on any one mends it.
+            if ($item.Id -eq $p.Chosen -and -not $p.Trouble) { $ui.PlaythroughCombo.SelectedItem = $row }
+        }
+    } finally { $script:PlaythroughFilling = $false }
+    $ui.PlaythroughNameBtn.IsEnabled = -not $p.Trouble
+}
+
+function Hide-PlaythroughAsk {
+    $script:PlaythroughAsked = $null
+    $ui.PlaythroughAsk.Visibility = 'Collapsed'
+}
+
+# Asks for a name. $Id: of the one that gets it, empty for a new one. $Choose: it is chosen as well.
+function Show-PlaythroughAsk([string]$Id, [string]$Text, [bool]$Choose, [string]$Note) {
+    $script:PlaythroughAsked = @{ Id = $Id; Choose = $Choose }
+    $ui.PlaythroughText.Text = $Text
+    $ui.PlaythroughOkBtn.Content = if ($Id) { 'Save name' } else { 'Make it' }
+    $ui.PlaythroughAsk.Visibility = 'Visible'
+    Set-PlaythroughNote $Note
+    [void]$ui.PlaythroughText.Focus()
+    $ui.PlaythroughText.SelectAll()
+}
+
+# Runs $Commands (none: only the list is read again). PLAY waits for it, or it could start the playthrough of before.
+function Start-Playthrough([string]$Commands = '', [string]$Done = '') {
+    if ($script:PlaythroughBusy -or $SelfTest) { return }
+    if ($Commands -and $script:ReadOnlyMode) { return }
+    $exe = Resolve-VictoryBinary
+    $into = Get-SavePaths
+    if (-not $exe -or -not $into.DataDir -or $into.Trouble) {
+        if ($Commands) { Set-PlaythroughNote "Nothing was changed. $(if ($into.Trouble) { $into.Trouble } else { 'victory.exe or the folder of the saves was not found.' })" $Brush.warn }
+        return
+    }
+    if ($Commands -and @(Get-GameProcesses).Count) {
+        Set-PlaythroughNote 'Close the game first: a playthrough is changed only while it is not running.' $Brush.warn
+        Update-PlaythroughUi
+        return
+    }
+    $said = $null
+    try { $said = Read-VictorySettingsMap (Get-SettingsPath) } catch { }
+    $switch = ''
+    foreach ($key in 'XIAOHU_PLAYTHROUGHS', 'VICTORY_PLAYTHROUGHS') { if (-not $switch -and $said) { $switch = "$($said[$key])".Trim().Trim('"') } }
+    $gameDir = if ($script:Readings -and $script:Readings.GameDir) { [string]$script:Readings.GameDir } else { '' }
+    if ($Commands) {
+        $script:PlaythroughDone = $Done
+        # Its answer alone counts from now on: a list asked for before it would show the old choice.
+        $script:PlaythroughTurn++
+        $script:PlaythroughBusy = $true
+        $ui.PlaythroughBox.IsEnabled = $false
+        Set-LaunchButtonsEnabled $false
+    }
+    Start-Background $RunPlaythrough @($exe, $Commands, $repo, $gameDir, [string]$into.DataDir, $switch, [int]$script:PlaythroughTurn) {
+        param($res, $err)
+        Complete-Playthrough $res $err
+    }
+}
+
+function Complete-Playthrough($Res, $Err) {
+    if ($Res -and [int]$Res.Turn -ne $script:PlaythroughTurn) { return }
+    $change = $script:PlaythroughBusy
+    if ($change) {
+        $script:PlaythroughBusy = $false
+        $ui.PlaythroughBox.IsEnabled = $true
+        Set-LaunchButtonsEnabled $true
+    }
+    $got = if ($Res) { ConvertFrom-PlaythroughList ([string]$Res.List) } else { $null }
+    # Without an answer what was shown stays, unless there was never one (an older program): then nothing is shown.
+    if ($got) { $script:Playthroughs = $got }
+    Update-PlaythroughUi
+    if ($change -and (-not $Res -or -not $Res.Ok)) {
+        Set-PlaythroughNote "$(if ($Res -and $Res.Error) { $Res.Error } elseif ($Err) { $Err } else { 'victory.exe did not answer.' })" $Brush.bad
+    } elseif ($got -and $got.On -and $got.Trouble) {
+        Set-PlaythroughNote "The chosen playthrough cannot be used, so PLAY starts nothing until you choose one here: $($got.Trouble)." $Brush.warn
+    } elseif ($change) {
+        Set-PlaythroughNote $script:PlaythroughDone
+    }
+    Update-SavesUi
+}
+
+# The id in the program's file of the choice, 'first' without one; '' when it cannot be read now (the program looks itself).
+function Read-ChosenPlaythrough([string]$DataDir) {
+    $file = ConvertTo-LongPath "$($DataDir.TrimEnd('\'))\7952987A\playthroughs\chosen.txt"
+    try {
+        if (-not [IO.File]::Exists($file)) { return 'first' }
+        if ([IO.File]::ReadAllText($file) -match '(?m)^playthrough=(\S+)\s*$') { return $Matches[1] }
+    } catch { }
+    return ''
+}
+
+# Whether PLAY starts the playthrough that is shown: a second launcher may have chosen another one since. $false: the
+# player was told, and the row is read again.
+function Test-PlaythroughReady {
+    if ($script:PlaythroughBusy) { Set-Status 'The playthrough is being changed: one moment, then click PLAY again.'; return $false }
+    $p = $script:Playthroughs
+    if (-not $p -or -not $p.On) { return $true }
+    $now = Read-ChosenPlaythrough ([string](Get-SavePaths).DataDir)
+    if (-not $p.Trouble -and $now -in '', $p.Chosen) { return $true }
+    Start-Playthrough
+    if ($p.Trouble) { Set-Status 'The chosen playthrough cannot be used. Choose one in the row PLAYTHROUGH, then click PLAY again.' }
+    else { Set-Status 'Another playthrough was chosen in a second launcher. Look at the row PLAYTHROUGH, then click PLAY again.' }
+    return $false
 }
 
 function Start-SdkTool([string]$CmdFile, [string]$Label, [string]$ButtonName) {
@@ -9982,12 +10596,57 @@ function Show-NvidiaHeapStatus($nv, [bool]$HasExe = $true, [int64]$CardMB = 0) {
     $ui.NvHeapActions.Visibility = 'Visible'
 }
 
+# One text of the AMDNR row, in the player's language.
+function Get-AmdnrText([string]$Key, [object[]]$With = @()) {
+    $t = Resolve-LocaleText $script:AmdnrWords "launcher.amdnr.$Key" ([string]$amdnrEnglish[$Key])
+    for ($i = 0; $i -lt $With.Count; $i++) { $t = $t.Replace("{$i}", [string]$With[$i]) }
+    return $t
+}
+
+# The row of the player's own AMDNR: greyed out, with the reason, on a card it is not made for.
+function Show-Amdnr {
+    if (-not (Get-Command Get-AmdnrState -ErrorAction SilentlyContinue)) { Set-Row 'Amdnr' 'none' 'not read' ''; return }
+    $entries = Read-SettingsFile (Get-SettingsPath)
+    $tag = 'en'
+    try { $loc = Read-LocaleCatalog $repo (Get-DesiredLocaleTag $entries); $script:AmdnrWords = $loc.Messages; $tag = $loc.Tag } catch { $script:AmdnrWords = @{} }
+    $map = @{}
+    foreach ($e in $entries) { if ($e.Kind -eq 'setting') { $map[$e.Name.ToUpperInvariant()] = $e.Value } }
+    $card = if ($script:Readings) { [string]$script:Readings.GpuName } else { '' }
+    $said = if ($script:Readings) { $script:Readings.AmdnrSaid } else { $null }
+    $s = Get-AmdnrState $repo $card $map $said
+    $script:AmdnrState = $s
+    Set-Row 'Amdnr' $s.Dot (Get-AmdnrText $s.Value.Key $s.Value.Args) (@($s.Subs | ForEach-Object { Get-AmdnrText $_.Key $_.Args }) -join ' ')
+    $ui.LabAmdnr.Text = (Get-AmdnrText 'label').ToUpper([Globalization.CultureInfo]::GetCultureInfo($tag))
+    $ui.AmdnrNote.Text = Get-AmdnrText 'not_ours'
+    $ui.AmdnrPick.Content = Get-AmdnrText 'pick'
+    $ui.AmdnrRemove.Content = Get-AmdnrText 'remove'
+    $ui.AmdnrOpen.Content = Get-AmdnrText 'open'
+    $ui.AmdnrUse.Content = Get-AmdnrText 'use'
+    $ui.AmdnrActions.IsEnabled = [bool]$s.Usable
+    $grey = if ($s.Usable) { 1.0 } else { 0.5 }
+    foreach ($n in 'AmdnrActions', 'AmdnrNote', 'ValAmdnr') { $ui[$n].Opacity = $grey }
+    $ui.AmdnrRemove.IsEnabled = [bool]$s.HasCopy
+    # On with no usable copy: it can still be switched off.
+    $ui.AmdnrUse.IsEnabled = [bool]($s.CanSwitch -or $s.On)
+    $script:Selecting = $true
+    try { $ui.AmdnrUse.IsChecked = [bool]$s.On } finally { $script:Selecting = $false }
+}
+
+function Set-AmdnrUse([bool]$On) {
+    $path = Get-SettingsPath
+    $entries = Read-SettingsFile $path
+    [void](Set-SettingEntry $entries 'XIAOHU_AMDNR' $(if ($On) { '1' } else { '0' }))
+    Write-SettingsFile $path $entries
+    # What the last start said was of the choice before.
+    if ($script:Readings) { $script:Readings.AmdnrSaid = $null }
+}
+
 function Start-Readings {
     foreach ($r in $SysRows) { Set-Row $r.Id 'none' 'reading...' '' }
     $ui.Card6Actions.Visibility = 'Collapsed'; $ui.Card6ApplyBtn.IsEnabled = $false
     $ui.NvHeapActions.Visibility = 'Collapsed'; $ui.NvHeapFixBtn.IsEnabled = $false
     $ui.SdkActions.Visibility = 'Collapsed'; $ui.DlssGet.Visibility = 'Collapsed'; $ui.FsrGet.Visibility = 'Collapsed'; $ui.VfgGet.Visibility = 'Collapsed'
-    $ui.D3d12Actions.Visibility = 'Collapsed'; $ui.Dlss5Actions.Visibility = 'Collapsed'
+    $ui.D3d12Actions.Visibility = 'Collapsed'; $ui.Dlss5Actions.Visibility = 'Collapsed'; $ui.AmdnrActions.IsEnabled = $false
     $ui.RecTitle.Text = 'Reading this PC...'; $ui.RecWhy.Text = ''; $ui.RecUse.IsEnabled = $false
     $ui.CheckList.ItemsSource = $null
     $ui.DriverNoticeCard.Visibility = 'Collapsed'
@@ -9999,6 +10658,7 @@ function Start-Readings {
     $ovCard = if ($Snapshot) { $SnapshotCard } else { '' }
     $runLog = if ($Snapshot) { $SnapshotLog } else { try { "$(Find-LatestRunLog -LocalAppData $env:LOCALAPPDATA -CheckEnvLog)" } catch { '' } }
     Start-Background $ReadPc @($scripts, $repo, (Get-SettingsPath), (Resolve-VictoryBinary), $ovBuild, $ovDrv, $ovCard, ($script:Mode -eq '16'), $(if ($script:ModeFromUser -or $script:ModeSaved) { $script:Mode } else { '' }), $runLog) { param($r, $err) Show-Readings $r $err }
+    Start-Playthrough
 }
 
 function Show-Readings($r, $err) {
@@ -10121,6 +10781,7 @@ function Show-Readings($r, $err) {
         Set-Row 'Dlss5' 'none' 'Not for this card' 'DLSS 5 needs an NVIDIA RTX card (RTX 50 so far).'
         $ui.Dlss5Actions.Visibility = 'Collapsed'
     }
+    Show-Amdnr
     # Direct3D 12 Agility SDK (D3D12Core.dll, SDK 620)
     $ui.D3d12Actions.Visibility = if ($r.D3d12) { 'Collapsed' } else { 'Visible' }
     if ($r.D3d12) {
@@ -10193,6 +10854,12 @@ $script:PadBuilt = $false
 $script:F1Syncing = $false
 $script:F1LocaleTag = ''
 
+# The rows of the game's settings.ini for what the window shows (Get-F1SettingCurrentValue).
+$script:GameIniRows = @{}
+function Update-GameIniRows {
+    $script:GameIniRows = @{}
+    if (Get-WindowGameIni) { $script:GameIniRows = Read-GameIniRows (Read-VictorySettingsMap (Get-SettingsPath)) $repo }
+}
 function Get-SettingsPath {
     if ($script:SettingsFileOverride) { return $script:SettingsFileOverride }
     Join-Path $script:SettingsDir $SettingsName
@@ -10221,6 +10888,70 @@ function Show-F1Unavailable([string]$Reason) {
 
 # One setting's row. Its control goes into $Controls (setting id -> controls), which Sync-F1ControlsFromEntries keeps
 # current. -NoAbout leaves the text under the name out (it is in the tooltip still).
+# Saves where a slider stands, if it was moved since it was last saved.
+function Save-F1Slider($Slider) {
+    $row = $Slider.Tag
+    if (-not $row.Rest.IsEnabled) { return }
+    $row.Rest.Stop()
+    $id = Get-F1SliderId $row.Item.Slider $Slider.Value ([string]$row.Item.DefaultId)
+    $saved = if ($script:F1Model -and $script:F1Model.ItemsById.ContainsKey($row.Item.Id)) { [string]$script:F1Model.ItemsById[$row.Item.Id].CurrentId } else { [string]$row.Item.CurrentId }
+    if ($id -ine $saved) { Invoke-F1SettingChange $row.Item $id }
+}
+
+# The slider of a row, its number above it. Saved when the mouse lets go, the focus leaves, or 450 ms after the last step.
+function New-F1SliderControl($Item) {
+    $bar = $Item.Slider
+    $text = New-Object Windows.Controls.TextBlock
+    $text.FontSize = 13
+    $text.FontWeight = 'SemiBold'
+    $text.Foreground = $Brush.text
+    $text.HorizontalAlignment = 'Right'
+    $text.Text = Get-F1SliderText $Item $Item.CurrentId $(if ($script:F1Model) { $script:F1Model.TimesShown } else { 1 })
+    $sl = New-Object Windows.Controls.Slider
+    $sl.Style = $ui.RootBorder.FindResource('F1Slider')
+    $sl.Minimum = $bar.Min
+    $sl.Maximum = $bar.Max
+    $sl.SmallChange = 1
+    $sl.LargeChange = $bar.BigStep
+    $sl.Ticks = New-Object Windows.Media.DoubleCollection(, [double[]]@($bar.Stops))
+    $sl.Value = Get-F1SliderAt $bar $Item.CurrentId
+    $sl.ToolTip = "$($Item.Key) ($($Item.About))"
+    [Windows.Automation.AutomationProperties]::SetName($sl, [string]$Item.Label)
+    $rest = New-Object Windows.Threading.DispatcherTimer
+    $rest.Interval = [TimeSpan]::FromMilliseconds(450)
+    $rest.Tag = $sl
+    $rest.Add_Tick({ param($s, $e) Save-F1Slider $s.Tag })
+    $sl.Tag = @{ Item = $Item; Text = $text; Rest = $rest }
+    $sl.Add_ValueChanged({
+            param($s, $e)
+            if ($script:F1Syncing) { return }
+            $row = $s.Tag
+            $to = Get-F1SliderPlace $row.Item.Slider $e.NewValue $e.OldValue ([Windows.Input.Mouse]::LeftButton -eq 'Pressed')
+            # (Comes here again with the place it goes to.)
+            if ($to -ne $e.NewValue) { $s.Value = $to; return }
+            $row.Text.Text = Get-F1SliderText $row.Item (Get-F1SliderId $row.Item.Slider $to ([string]$row.Item.DefaultId)) $(if ($script:F1Model) { $script:F1Model.TimesShown } else { 1 })
+            $row.Rest.Stop()
+            $row.Rest.Start()
+        })
+    $sl.Add_LostKeyboardFocus({ param($s, $e) Save-F1Slider $s })
+    $sl.Add_PreviewMouseLeftButtonUp({ param($s, $e) Save-F1Slider $s })
+    # A press on the bar moves the knob there, and from there it is dragged on.
+    $sl.AddHandler([Windows.UIElement]::PreviewMouseLeftButtonDownEvent, [Windows.Input.MouseButtonEventHandler] {
+            param($s, $e)
+            $track = $s.Template.FindName('PART_Track', $s)
+            if (-not $track -or -not $track.Thumb -or $track.Thumb.IsMouseOver) { return }
+            $s.UpdateLayout()
+            $press = New-Object Windows.Input.MouseButtonEventArgs($e.MouseDevice, $e.Timestamp, [Windows.Input.MouseButton]::Left)
+            $press.RoutedEvent = [Windows.UIElement]::MouseLeftButtonDownEvent
+            $track.Thumb.RaiseEvent($press)
+        }, $true)
+    $box = New-Object Windows.Controls.StackPanel
+    $box.VerticalAlignment = 'Center'
+    [void]$box.Children.Add($text)
+    [void]$box.Children.Add($sl)
+    return @{ Box = $box; Slider = $sl; Text = $text }
+}
+
 function New-F1SettingRowControl($Item, [hashtable]$Controls, [switch]$NoAbout) {
     $grid = New-Object Windows.Controls.Grid
     $grid.Margin = New-Object Windows.Thickness(0, 6, 0, 6)
@@ -10301,6 +11032,12 @@ function New-F1SettingRowControl($Item, [hashtable]$Controls, [switch]$NoAbout) 
         [void]$grid.Children.Add($tb)
         if (-not $Controls.ContainsKey($Item.Id)) { $Controls[$Item.Id] = New-Object System.Collections.ArrayList }
         [void]$Controls[$Item.Id].Add(@{ Kind = 'toggle'; Control = $tb; OnLabel = $onLabel; OffLabel = $offLabel; HintBlock = $hintBlock })
+    } elseif ($Item.Slider) {
+        $made = New-F1SliderControl $Item
+        [Windows.Controls.Grid]::SetColumn($made.Box, 1)
+        [void]$grid.Children.Add($made.Box)
+        if (-not $Controls.ContainsKey($Item.Id)) { $Controls[$Item.Id] = New-Object System.Collections.ArrayList }
+        [void]$Controls[$Item.Id].Add(@{ Kind = 'slider'; Control = $made.Slider; Text = $made.Text; HintBlock = $hintBlock })
     } else {
         $cb = New-Object Windows.Controls.ComboBox
         $cb.Style = $ui.RootBorder.FindResource('F1Combo')
@@ -10477,6 +11214,7 @@ function Set-ResetTexts($Locale) {
 
 function Build-F1SettingsUi($Entries) {
     if (-not $script:F1Schema) { return }
+    Update-GameIniRows
     $langReq = Get-DesiredLocaleTag $Entries
     $loc = Read-LocaleCatalog $repo $langReq
     $script:F1LocaleTag = $loc.Tag
@@ -10538,6 +11276,7 @@ function Sync-F1ControlsFromEntries($Entries) {
         Build-F1SettingsUi $Entries
         return
     }
+    Update-GameIniRows
     $loc = Read-LocaleCatalog $repo $wantLang
     $ini = Read-LauncherIni $script:SettingsDir
     $gpuNameForUi = if ($script:Readings -and $script:Readings.GpuName) { [string]$script:Readings.GpuName } else { '' }
@@ -10554,6 +11293,11 @@ function Sync-F1ControlsFromEntries($Entries) {
                     $on = $item.CurrentId -ieq 'on'
                     $entry.Control.IsChecked = $on
                     $entry.Control.Content = if ($on) { $entry.OnLabel } else { $entry.OffLabel }
+                } elseif ($entry.Kind -eq 'slider') {
+                    # (Not under a hand that moves it on: what it stands at is saved next.)
+                    if ($entry.Control.Tag.Rest.IsEnabled) { continue }
+                    $entry.Control.Value = Get-F1SliderAt $entry.Control.Tag.Item.Slider $item.CurrentId
+                    $entry.Text.Text = Get-F1SliderText $item $item.CurrentId $script:F1Model.TimesShown
                 } else {
                     for ($i = 0; $i -lt $entry.Control.Items.Count; $i++) {
                         $cbi = $entry.Control.Items[$i]
@@ -10582,6 +11326,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         $hdr = if ($script:F1Model) { $script:F1Model.Header } else { $DefaultSettingsHeader }
         Apply-F1SettingToEntries $Item.Spec $ChoiceId $entries $hdr
         Write-SettingsFile $path $entries
+        $iniNote = Save-GameIniChoices ([ordered]@{ ([string]$Item.Id) = @{ Value = $ChoiceId; Default = [string]$Item.Spec.default } })
         # Clean up any legacy key copy in launcher.ini if one still exists.
         $ini = Read-LauncherIni $script:SettingsDir
         $iniDirty = $false
@@ -10594,6 +11339,7 @@ function Invoke-F1SettingChange($Item, [string]$ChoiceId) {
         Update-SettingsUi
         $fgHint = if ($script:F1Model -and $Item.Id -in @('upscaler', 'frame_generation')) { [string]$script:F1Model.FgNeedsUpscalerHint } else { '' }
         $ui.SetStatus.Text = if ($fgHint) { "$($Item.Label) -> $ChoiceId saved to $path. $fgHint" } else { "$($Item.Label) -> $ChoiceId saved to $path." }
+        $ui.SetStatus.Text += $iniNote
         Start-ShaderStatusRefresh
     } catch {
         $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not saved: '
@@ -10667,15 +11413,17 @@ function Update-SettingsUi([switch]$IfChanged) {
     } else { $ui.StrayBox.Visibility = 'Collapsed' }
 }
 
-# A change: the file read again (the F1 menu may have saved since), changed, written, shown.
-function Invoke-SettingsChange([scriptblock]$Change) {
+# A change: the file read again (the F1 menu may have saved since), changed, written, shown. $Names: the lines the player has
+# written or taken out by hand; a profile's are none.
+function Invoke-SettingsChange([scriptblock]$Change, [string[]]$Names = @()) {
     $path = Get-SettingsPath
     try {
         $entries = Read-SettingsFile $path
         $msg = & $Change $entries
         Write-SettingsFile $path $entries
+        $iniNote = if ($Names.Count -and $script:F1Schema) { Save-GameIniChoices (Get-ChosenRows $script:F1Schema $entries $Names) } else { '' }
         Update-SettingsUi
-        $ui.SetStatus.Text = "$msg Saved to $path."
+        $ui.SetStatus.Text = "$msg Saved to $path.$iniNote"
         Start-ShaderStatusRefresh
         $script:SettingsSaved = $true
     } catch { $ui.SetStatus.Text = Get-SaveFailureText $_ 'Not saved: '; $script:SettingsSaved = $false }
@@ -11171,7 +11919,7 @@ function Confirm-ClearLeftoverGameProcesses {
     $running = @(Get-GameProcesses)
     if ($running.Count -eq 0) { return $true }
     $savesDir = ''
-    try { $savesDir = [string](Get-SavePaths).SavesDir } catch { $savesDir = '' }
+    try { $savesDir = [string](Get-SavePaths).WatchDir } catch { $savesDir = '' }
     $split = Resolve-RunningGameProcesses -Processes $running -RepoRoot $repo
     $saving = Test-SaveCommitInFlight -SavesDir $savesDir
     $dec = Get-LeftoverGameDecision -Split $split -SaveInFlight $saving
@@ -11343,6 +12091,7 @@ function Get-NeuralSwitches {
 }
 
 function Start-GameNow([switch]$PrebuildHandled, [string]$PrebuildMode = '') {
+    if (-not (Test-PlaythroughReady)) { return }
     $neural = $null
     if ($script:WithNeural) {
         try { $neural = Get-NeuralSwitches } catch { Set-Status "The neural network's switches could not be read ($($_.Exception.Message)). Click PLAY for the usual start."; return }
@@ -11680,6 +12429,7 @@ $PbTimer.Add_Tick({
     })
 
 function Start-Game {
+    if (-not (Test-PlaythroughReady)) { return }
     if ($script:PreloadCmd -and -not $script:PreloadCmd.HasExited) { Set-Status 'Wait for shader preload to finish before starting the game.'; return }
     if ($script:PbProc -and -not $script:PbProc.HasExited) { Set-Status 'Shader build is already running.'; return }
     $c = Get-PlayCommand $script:Mode -RenderScale $script:RenderScale -FlipCover $script:FlipCover
@@ -11706,12 +12456,17 @@ function Start-Game {
 
     if (Get-Command Resolve-PrebuildDecision -ErrorAction SilentlyContinue) {
         $st = $script:ShaderStatus
-        if ((-not $st -or -not (Test-ShaderStatusFitsMode $st)) -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
+        # XIAOHU_LAUNCH_FAST: only a status that holds now lets the question and the second look through the shaders go. One
+        # that says the shaders are built, but was read before something changed, is read again.
+        $fast = (Get-Command Test-LaunchFast -ErrorAction SilentlyContinue) -and (Test-LaunchFast (Read-VictorySettingsMap (Get-SettingsPath)))
+        $fresh = $fast -and (Test-ShaderStatusFresh $st $repo (Get-SettingsPath))
+        if ((-not $st -or -not (Test-ShaderStatusFitsMode $st) -or ($fast -and -not $fresh -and $st.PrebuildScope -eq 'used')) -and (Get-Command Get-ShaderCacheStatus -ErrorAction SilentlyContinue)) {
             $st = Get-ShaderCacheStatus -Repo $repo -SettingsFile (Get-SettingsPath) -Ram16:($script:Mode -eq '16') -GpuName (Get-ReadGpuName)
             if ($st) { Show-ShaderStatus $st }
+            $fresh = $fast -and (Test-ShaderStatusFresh $st $repo (Get-SettingsPath))
         }
         $saved = Get-SavedPrebuildChoice $script:SettingsDir
-        $dec = Resolve-PrebuildDecision $st $saved
+        $dec = Resolve-PrebuildDecision $st $saved $fresh
         switch ($dec.Action) {
             # What is built already, 'all' or 'common': 'all' for both made every pipeline at the start on a PC with no list yet.
             'launch'       { Start-GameNow -PrebuildHandled -PrebuildMode $dec.Choice; return }
@@ -11861,6 +12616,8 @@ foreach ($rsBtn in @($ui.ScaleMedium, $ui.ScaleHigh)) {
             $script:RenderScaleChangedInSession = $true
             Select-RenderScale ([string]$s.Tag)
             Save-RenderScale
+            # An upscaler mode chosen in F1 before is not the last choice any more.
+            $null = Save-GameIniChoices ([ordered]@{ upscaler_mode = @{ Value = 'default'; Default = 'default' } })
         })
 }
 $ui.FlipCoverChk.Add_Click({
@@ -12061,7 +12818,77 @@ $ui.Dlss5Open.Add_Click({
         try { [void][IO.Directory]::CreateDirectory($dir); Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null }
         catch { Set-Status "Could not open ${dir}: $($_.Exception.Message)" }
     })
+$ui.AmdnrUse.Add_Click({
+        if ($script:Selecting -or $script:ReadOnlyMode) { return }
+        try { Set-AmdnrUse ([bool]$ui.AmdnrUse.IsChecked); $text = Get-AmdnrText 'saved' }
+        catch { $text = Get-SaveFailureText $_ 'Not saved: ' }
+        Show-Amdnr
+        Set-Status $text
+    })
+$script:AmdnrDone = {
+    param($res, $err)
+    $text = if ($err) { Get-AmdnrText 'err_copy' @("$err") } else { Get-AmdnrText $res.Key $res.Args }
+    # With the box ticked already the new copy is on at once.
+    if (-not $err -and $res.Key -eq 'copied' -and $script:AmdnrState.On) { $text = Get-AmdnrText 'saved' }
+    if (-not $err -and $res.Ok -and $script:Readings) { $script:Readings.AmdnrSaid = $null }
+    Show-Amdnr
+    if ($err -or -not $res.Ok) { [void][System.Windows.MessageBox]::Show($window, $text, $script:LauncherTitle, 'OK', 'Information') }
+    Set-Status $text
+}
+$ui.AmdnrPick.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $dlg = New-Object Microsoft.Win32.OpenFileDialog
+        $dlg.Title = Get-AmdnrText 'none_sub'
+        $dlg.Filter = "$amdnrFile|$amdnrFile"
+        if ($dlg.ShowDialog($window) -ne $true) { return }
+        $ui.AmdnrActions.IsEnabled = $false
+        Start-Background $RunAmdnr @($scripts, $repo, $dlg.FileName) $script:AmdnrDone
+    })
+$ui.AmdnrRemove.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $ask = Get-AmdnrText 'ask' @($amdnrFolder)
+        if ([System.Windows.MessageBox]::Show($window, $ask, $script:LauncherTitle, 'YesNo', 'Question') -ne 'Yes') { return }
+        $ui.AmdnrActions.IsEnabled = $false
+        # An empty slot has nothing to switch on.
+        try { if ($script:AmdnrState.On) { Set-AmdnrUse $false } } catch { }
+        Start-Background $RunAmdnr @($scripts, $repo, '') $script:AmdnrDone
+    })
+$ui.AmdnrOpen.Add_Click({
+        if ($script:ReadOnlyMode) { return }
+        $dir = Join-Path $repo $amdnrFolder
+        try { [void][IO.Directory]::CreateDirectory($dir); Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$dir`"" | Out-Null }
+        catch { Set-Status "Could not open ${dir}: $($_.Exception.Message)" }
+    })
 $ui.D3d12Get.Add_Click({ Start-SdkTool 'Get-D3D12.cmd' 'D3D12 Agility SDK' 'D3d12Get' })
+$ui.PlaythroughCombo.Add_SelectionChanged({
+        if ($script:PlaythroughFilling -or -not $ui.PlaythroughCombo.SelectedItem) { return }
+        $item = $ui.PlaythroughCombo.SelectedItem.Tag
+        Hide-PlaythroughAsk
+        if (-not $item.Name) { Show-PlaythroughAsk $item.Id '' $true 'Its saves are there, only its name is lost.'; return }
+        Start-Playthrough "choose $($item.Id)" "PLAY starts ""$($item.Name)"" with its own saves."
+    })
+$ui.PlaythroughNewBtn.Add_Click({ Show-PlaythroughAsk '' '' $false 'A new one has no saves: start a new game in it. The saves you have stay as they are.' })
+$ui.PlaythroughNameBtn.Add_Click({
+        if (-not $ui.PlaythroughCombo.SelectedItem) { return }
+        $item = $ui.PlaythroughCombo.SelectedItem.Tag
+        Show-PlaythroughAsk $item.Id $item.Name $false ''
+    })
+$ui.PlaythroughCancelBtn.Add_Click({ Hide-PlaythroughAsk; Set-PlaythroughNote ''; Update-PlaythroughUi })
+$ui.PlaythroughOkBtn.Add_Click({
+        $asked = $script:PlaythroughAsked
+        $name = $ui.PlaythroughText.Text.Trim()
+        if (-not $asked) { return }
+        if (-not $name) { Set-PlaythroughNote 'Type a name first.' $Brush.warn; return }
+        $arg = ConvertTo-ProgramArgument "--name=$name"
+        Hide-PlaythroughAsk
+        if (-not $asked.Id) { Start-Playthrough "new $arg" "PLAY starts ""$name"", which has no saves yet: choose a new game in the game's menu. To go on with another one, choose it here." }
+        elseif ($asked.Choose) { Start-Playthrough "name $($asked.Id) $arg`nchoose $($asked.Id)" "PLAY starts ""$name"" with its own saves." }
+        else { Start-Playthrough "name $($asked.Id) $arg" '' }
+    })
+$ui.PlaythroughText.Add_KeyDown({
+        param($s, $e)
+        if ($e.Key -eq [Windows.Input.Key]::Enter) { $e.Handled = $true; $ui.PlaythroughOkBtn.RaiseEvent((New-Object Windows.RoutedEventArgs([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
+    })
 $ui.SavesOpenBtn.Add_Click({
         $p = Get-SavePaths
         $target = if ($p.SavesDir -and (Test-Path -LiteralPath $p.SavesDir -PathType Container)) { $p.SavesDir }
@@ -12179,7 +13006,7 @@ $ui.SetList.Add_SelectionChanged({
 $ui.SetAdd.Add_Click({
         $r = ConvertFrom-SettingLine ("$($ui.SetName.Text)=$($ui.SetValue.Text)")
         if (-not $r.Ok) { $ui.SetStatus.Text = "Not added: $($r.Why)."; return }
-        Invoke-SettingsChange { param($en) $how = Set-SettingEntry $en $r.Name $r.Value; "$($r.Name) $how$(if ($r.Value -eq '') { ' (empty: back to the default)' })$(if ($r.Notes.Count) { " ($($r.Notes -join ', '))" })." }
+        Invoke-SettingsChange { param($en) $how = Set-SettingEntry $en $r.Name $r.Value; "$($r.Name) $how$(if ($r.Value -eq '') { ' (empty: back to the default)' })$(if ($r.Notes.Count) { " ($($r.Notes -join ', '))" })." } $r.Name
     })
 $ui.SetRemove.Add_Click({
         $row = $ui.SetList.SelectedItem
@@ -12192,14 +13019,14 @@ $ui.SetRemove.Add_Click({
                 'emptied' { "$name is back at its default. The empty line stays: it keeps out what was chosen earlier in the F1 menu." }
                 default { "$name was no longer in the file." }
             }
-        }
+        } $name
     })
 $ui.SetClear.Add_Click({ $ui.SetName.Text = ''; $ui.SetValue.Text = ''; $ui.SetList.SelectedItem = $null })
 $ui.PasteCheck.Add_Click({ Show-PasteResult (ConvertFrom-PastedLines $ui.PasteBox.Text) })
 $ui.PasteAdd.Add_Click({
         $p = ConvertFrom-PastedLines $ui.PasteBox.Text
         if (-not $p.Good.Count) { Show-PasteResult $p; $ui.SetStatus.Text = 'Nothing to add.'; return }
-        Invoke-SettingsChange { param($en) foreach ($g in $p.Good) { [void](Set-SettingEntry $en $g.Name $g.Value) }; "$($p.Good.Count) line(s) added or changed." }
+        Invoke-SettingsChange { param($en) foreach ($g in $p.Good) { [void](Set-SettingEntry $en $g.Name $g.Value) }; "$($p.Good.Count) line(s) added or changed." } @($p.Good | ForEach-Object { $_.Name })
         Show-PasteResult $p -Added
         if (-not $p.Bad.Count) { $ui.PasteBox.Text = '' }
     })
@@ -12451,16 +13278,40 @@ function Invoke-SelfTest {
     Write-Host "self-test under $(if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'Windows PowerShell' }) $($PSVersionTable.PSVersion)"
     $realStampsBefore = Get-RealSettingsWatchStamps $repo
     & $check ($null -ne $window) 'window built from the XAML'
+    # Playthroughs: the program's answer, the row, and a name with any character on a command line.
+    $ptText = "playthroughs`ton`nfirst`t-`t3`t1766700000`tThe long one`np20261226-133712`tchosen`t1`t-`t$([char]0x5468)$([char]0x76EE) ""2""`np20261226-133713`t-`t0`t-`t`n"
+    $ptList = ConvertFrom-PlaythroughList $ptText
+    $script:Playthroughs = $ptList
+    Update-PlaythroughUi
+    & $check ($ui.PlaythroughBox.Visibility -eq 'Visible' -and $ui.PlaythroughCombo.Items.Count -eq 3 -and $ui.PlaythroughCombo.SelectedItem.Tag.Id -eq 'p20261226-133712' -and (Get-PlaythroughName) -eq "$([char]0x5468)$([char]0x76EE) ""2""" -and (Get-SavePaths).SavesDir -like '*\7952987A\playthroughs\p20261226-133712\7952987A\saves') "the playthroughs are listed, and the chosen one's saves are the ones shown"
+    $script:Playthroughs = ConvertFrom-PlaythroughList $ptText.Replace("`ton`n", "`ton`ntrouble`tits name is lost`n")
+    Update-PlaythroughUi
+    & $check ($script:Playthroughs.Trouble -eq 'its name is lost' -and $null -eq $ui.PlaythroughCombo.SelectedItem -and -not (Test-PlaythroughReady)) 'a choice that cannot be read is not shown as one, and PLAY starts nothing'
+    $ptDir = Join-Path ([IO.Path]::GetTempPath()) "victory-launcher-chosen-$PID"
+    $ptChosen = @(Read-ChosenPlaythrough $ptDir)
+    $null = [IO.Directory]::CreateDirectory("$ptDir\7952987A\playthroughs")
+    foreach ($t in "xiaohu playthrough chosen 1`r`nplaythrough=p20261226-133712`r`nend`r`n", '') { [IO.File]::WriteAllText("$ptDir\7952987A\playthroughs\chosen.txt", $t); $ptChosen += Read-ChosenPlaythrough $ptDir }
+    Remove-Item -LiteralPath $ptDir -Recurse -Force
+    & $check (($ptChosen -join '|') -ceq 'first|p20261226-133712|') "the choice of a second launcher is seen before PLAY ($($ptChosen -join '|'))"
+    $script:Playthroughs = ConvertFrom-PlaythroughList $ptText.Replace("`ton`n", "`toff`n")
+    Update-PlaythroughUi
+    $ptOff = $ui.PlaythroughBox.Visibility -eq 'Collapsed' -and (Get-SavePaths).SavesDir -notlike '*playthroughs*'
+    $script:Playthroughs = ConvertFrom-PlaythroughList "error: unrecognized subcommand 'playthrough'"
+    Update-PlaythroughUi
+    & $check ($ptOff -and (Test-PlaythroughReady) -and $null -eq $script:Playthroughs -and $ui.PlaythroughBox.Visibility -eq 'Collapsed') 'switched off, or with an older program, there is no row and the saves are those of always'
+    $ptArgs = foreach ($t in '--name=a b', 'a"b\', 'a\\"b', '\', '') { ConvertTo-ProgramArgument $t }
+    & $check (($ptArgs -join '|') -ceq '"--name=a b"|"a\"b\\"|"a\\\\\"b"|"\\"|""') "a name reaches the program as it was typed ($($ptArgs -join '|'))"
     $need = @('NeuralBtn', 'RootBorder', 'HeaderAppIcon', 'HeaderBrandText', 'VersionText', 'NavPlay', 'NavSystem', 'NavSaves', 'NavMods', 'NavController', 'NavSettings', 'NavReport', 'NavHelp', 'PlayBtn', 'PlayPrepareBtn', 'PlayReportQuickBtn', 'CheckBtn', 'SysRefreshBtn', 'RecTitle', 'RecUse', 'CheckList', 'ModeGrid',
         'PrebuildPreparePanel', 'PrepEstTime', 'PrepDiskSpace', 'PrepRamCap', 'PrepSkipBtn', 'PrepStartBtn',
         'UpdateCheckBtn', 'UpdateBanner', 'UpdateBannerTitle', 'UpdateBannerSub', 'UpdateProgressBar', 'UpdateNowBtn', 'UpdateNotesBtn', 'UpdateLaterBtn',
         'StatusStripGrid', 'GlanceGpuBtn', 'GlanceGpuVal', 'GlanceShaderBtn', 'GlanceShaderVal', 'GlanceRamBtn', 'GlanceRamVal', 'GlanceFpsBtn', 'GlanceFpsVal',
         'RenderScaleBox', 'ScaleGrid', 'ScaleMedium', 'ScaleHigh', 'FlipCoverChk', 'PipeLruCapChk', 'PipeLruCapReason',
+        'PlaythroughBox', 'PlaythroughCombo', 'PlaythroughNameBtn', 'PlaythroughNewBtn', 'PlaythroughAsk', 'PlaythroughText', 'PlaythroughOkBtn', 'PlaythroughCancelBtn', 'PlaythroughNote',
         'PageSystem', 'ShaderCard', 'ShaderDot', 'ShaderPill', 'ShaderPillText', 'ShaderHashPill', 'ShaderHashText', 'ShaderTitle', 'ShaderDetail', 'PreloadBtn',
         'PageSaves', 'SavesPathText', 'BackupsPathText', 'SavesOpenBtn', 'BackupsOpenBtn', 'SavesInfoText', 'SavesImportFolderBtn', 'SavesImportZipBtn', 'SavesStatus', 'SavesOutput',
         'PageMods', 'ModsLoadToggle', 'ModsDisabledBanner', 'ModsFailBox', 'ModsFailTitle', 'ModsFailHost', 'ModsPathText', 'ModsOpenFolderBtn', 'ModsAddBtn', 'ModsRefreshBtn', 'ModsActionStatus', 'ModsCountText', 'ModsEmptyText', 'ModsListHost',
         'PageController', 'PadTitle', 'PadAbout', 'PadUnavailableBox', 'PadUnavailableText', 'PadSectionsHost', 'PadStatus',
-        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'D3d12Actions', 'D3d12Get',
+        'SdkActions', 'DlssGet', 'FsrGet', 'VfgGet', 'Dlss5Actions', 'Dlss5Pick', 'Dlss5Open', 'LabAmdnr', 'AmdnrNote', 'AmdnrActions', 'AmdnrUse', 'AmdnrPick', 'AmdnrRemove', 'AmdnrOpen', 'D3d12Actions', 'D3d12Get',
         'SetShaderBox', 'SetShaderDot', 'SetShaderText', 'SetPreloadBtn', 'CloseOnPlayBox', 'CloseOnPlayChk',
         'LastRunCard', 'LastRunDot', 'LastRunTitle', 'LastRunDetail', 'LastRunReportBtn',
         'F1UnavailableBox', 'F1UnavailableText', 'F1RetryBtn', 'F1MirrorPanel', 'F1TabBar', 'F1SearchBox', 'F1SearchHint', 'F1SearchClear', 'F1SearchCount', 'F1SearchEmpty', 'F1PageAbout', 'F1SectionsHost', 'AdvancedExpander',
@@ -12794,6 +13645,24 @@ function Invoke-SelfTest {
             $script:F1Schema = ConvertFrom-F1SchemaJson (Get-SelfTestSchemaFixture)
             Build-F1SettingsUi (Read-SettingsFile (Get-SettingsPath))
             & $check (@($ui.F1TabBar.Children | Where-Object { [string]$_.Tag -eq 'controller' }).Count -eq 0) 'the Settings tab leaves the controller page to its own tab'
+            # The slider of the frame-rate cap: said at once, saved once it rests, and kept current with the file.
+            $capRow = $script:F1Controls['frame_rate'][0]
+            $capBar = $capRow.Control
+            $capBar.Value += 1
+            $first = "$($capRow.Kind)/$($capRow.Text.Text)/$(Test-Path -LiteralPath (Get-SettingsPath))"
+            $capBar.Value = 47
+            Save-F1Slider $capBar
+            $capSaved = [IO.File]::ReadAllText((Get-SettingsPath))
+            & $check ($first -ceq 'slider/30/False' -and $capSaved -like '*VICTORY_MENU_FPS=47*' -and -not $capBar.Tag.Rest.IsEnabled) "the frame-rate slider goes from the default to 30, and what it rests at is written ($first)"
+            Save-F1Slider $capBar
+            [IO.File]::WriteAllText((Get-SettingsPath), "VICTORY_MENU_FPS=25`r`nVICTORY_MENU_FRAMEGEN=2`r`n", (New-Object Text.UTF8Encoding($false)))
+            $script:SetStamp = ''
+            Update-SettingsUi
+            Save-F1Slider $capBar
+            & $check ($capRow.Text.Text -ceq '25 (50 shown with 2x)' -and $capBar.Value -eq 30 -and [IO.File]::ReadAllText((Get-SettingsPath)) -like '*VICTORY_MENU_FPS=25*') "the frame-rate slider follows the file and leaves a number beside its bar as it is ($($capRow.Text.Text))"
+            $capBar.Value = $capBar.Maximum
+            Save-F1Slider $capBar
+            & $check ($capRow.Text.Text -ceq 'Unlimited' -and [IO.File]::ReadAllText((Get-SettingsPath)) -like '*VICTORY_MENU_FPS=1000*') 'the right end of the frame-rate slider is no cap'
             Show-Page 'Controller'
             & $check ($ui.PageController.Visibility -eq 'Visible' -and $ui.PadUnavailableBox.Visibility -eq 'Collapsed' -and $ui.PadSectionsHost.Children.Count -eq 3 -and $script:PadControls.Count -eq 5) "the Controller tab shows its rows ($($script:PadControls.Count) in $($ui.PadSectionsHost.Children.Count) cards)"
             $padCombo = $script:PadControls['bind_a'][0].Control

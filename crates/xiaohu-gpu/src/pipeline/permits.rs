@@ -343,6 +343,8 @@ impl PermitMetrics {
 
 pub(crate) struct PermitGate {
     state: Mutex<GateState>,
+    /// Who holds what of `state`: thread and request.
+    held: Mutex<Vec<(u32, CompileRequest)>>,
     cv: Condvar,
     metrics: PermitMetrics,
 }
@@ -359,6 +361,7 @@ impl PermitGate {
                 active_bytes: 0,
                 urgent_waiting: 0,
             }),
+            held: Mutex::new(Vec::new()),
             cv: Condvar::new(),
             metrics: PermitMetrics::new(),
         }
@@ -397,6 +400,8 @@ impl PermitGate {
                     let active = g.active_total as u64;
                     let bytes = g.active_bytes;
                     drop(g);
+                    let owner = crate::host::thread_id();
+                    self.held.lock().unwrap_or_else(|e| e.into_inner()).push((owner, req));
 
                     self.metrics.acquired.fetch_add(1, Ordering::Relaxed);
                     match req.tier {
@@ -422,7 +427,7 @@ impl PermitGate {
                         let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                         self.metrics.wait_us.fetch_add(us, Ordering::Relaxed);
                     }
-                    return CompilePermit { gate: self, req };
+                    return CompilePermit { gate: self, owner, req };
                 }
                 reason => {
                     if waited_started.is_none() {
@@ -465,12 +470,31 @@ impl PermitGate {
         }
     }
 
-    fn release(&self, req: CompileRequest) {
+    /// The thread `owner` never comes back from the driver: what it holds is
+    /// given back for it, or whoever waits here waits for good.
+    fn thread_parked(&self, owner: u32) {
+        while self.give_back(|held| held.0 == owner) {}
+    }
+
+    fn release(&self, owner: u32, req: CompileRequest) {
+        self.give_back(|held| *held == (owner, req));
+    }
+
+    /// Ends one permit `which` picks; `false` where it picks none.
+    fn give_back(&self, which: impl FnMut(&(u32, CompileRequest)) -> bool) -> bool {
+        let req = {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(at) = held.iter().position(which) else {
+                return false;
+            };
+            held.swap_remove(at).1
+        };
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.leave(req);
         // Notify all so waiting urgent callers immediately preempt background
         // threads, and multiple small shaders can wake when a heavy one ends.
         self.cv.notify_all();
+        true
     }
 
     #[cfg(test)]
@@ -481,16 +505,22 @@ impl PermitGate {
 
 pub(crate) struct CompilePermit<'a> {
     gate: &'a PermitGate,
+    owner: u32,
     req: CompileRequest,
 }
 
 impl Drop for CompilePermit<'_> {
     fn drop(&mut self) {
-        self.gate.release(self.req);
+        self.gate.release(self.owner, self.req);
     }
 }
 
 static GLOBAL_GATE: PermitGate = PermitGate::new();
+
+/// [`PermitGate::thread_parked`] of the gate all compiles go through.
+pub(super) fn thread_parked(owner: u32) {
+    GLOBAL_GATE.thread_parked(owner);
+}
 
 fn read_host_memory() -> Option<MemorySnapshot> {
     super::make::host_memory_status().map(|(total_phys, avail_phys, avail_commit)| MemorySnapshot {
@@ -705,6 +735,26 @@ mod tests {
         state.urgent_waiting = 0;
         state.leave(heavy_bg);
         assert_eq!(state, GateState::default());
+    }
+
+    #[test]
+    fn a_thread_parked_in_the_driver_gives_its_permit_back() {
+        let gate = PermitGate::new();
+        let limits = GateLimits::compute(8, 16, Some(16 * GIB));
+        let heavy = CompileRequest::new(CompileKind::Compute, 256 * 1024, CompileLane::Background);
+        let mem = Some(MemorySnapshot { total_phys: 32 * GIB, avail_phys: 24 * GIB, avail_commit: 24 * GIB });
+        let take = || gate.acquire_with(heavy, limits, || mem, || true);
+        let (parked, other) = (take(), take());
+        // As those of a parked thread: never dropped.
+        std::mem::forget(parked);
+        std::mem::forget(other);
+        assert_eq!(gate.snapshot_state().active_heavy, 2);
+        gate.thread_parked(crate::host::thread_id() + 1);
+        assert_eq!(gate.snapshot_state().active_heavy, 2, "another thread's stay");
+        gate.thread_parked(crate::host::thread_id());
+        assert_eq!(gate.snapshot_state(), GateState::default());
+        drop(take());
+        assert_eq!(gate.snapshot_state(), GateState::default());
     }
 
     #[test]

@@ -630,6 +630,69 @@ pub(crate) fn take_menu_wheel_steps() -> i32 {
     steps
 }
 
+/// The left button over the open F1/F10 menu since its last poll
+/// ([`take_menu_pointer`]).
+static MENU_POINTER: Mutex<crate::settings::Pointer> = Mutex::new(crate::settings::Pointer::AWAY);
+static MENU_POINTER_NEWS: AtomicBool = AtomicBool::new(false);
+
+/// A mouse message while the settings menu is open. Moves count only with the
+/// button down; one without it ends a press whose end another window got. The
+/// title's window goes on getting them all, as before.
+#[cfg(windows)]
+fn menu_pointer_message(hwnd: windows_sys::Win32::Foundation::HWND, message: u32, wparam: usize, lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    /// `MK_LBUTTON`.
+    const LEFT_DOWN: usize = 1;
+    if !matches!(message, wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK | wm::WM_MOUSEMOVE | wm::WM_LBUTTONUP) {
+        return;
+    }
+    let mut p = MENU_POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    match message {
+        wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => {
+            p.pressed = client_part(hwnd, lparam);
+            p.at = None;
+            p.down = p.pressed.is_some();
+        }
+        _ if !p.down => return,
+        wm::WM_MOUSEMOVE if wparam & LEFT_DOWN == 0 => p.down = false,
+        _ => {
+            p.at = client_part(hwnd, lparam).or(p.at);
+            p.down = message == wm::WM_MOUSEMOVE;
+        }
+    }
+    MENU_POINTER_NEWS.store(true, Ordering::Release);
+}
+
+/// A mouse message's point as parts of the window's client area (under 0 or
+/// over 1 outside it); `None` without such an area.
+#[cfg(windows)]
+fn client_part(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> Option<[f32; 2]> {
+    let mut area = windows_sys::Win32::Foundation::RECT::default();
+    // SAFETY: a plain query with a local out value.
+    let known = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut area) } != 0;
+    if !known || area.right <= 0 || area.bottom <= 0 {
+        return None;
+    }
+    let (x, y) = (lparam as u16 as i16, (lparam >> 16) as u16 as i16);
+    Some([f32::from(x) / area.right as f32, f32::from(y) / area.bottom as f32])
+}
+
+/// What the left button did over the open settings menu since the last call;
+/// `None`: nothing, or the menu is closed.
+pub(crate) fn take_menu_pointer() -> Option<crate::settings::Pointer> {
+    if !MENU_POINTER_NEWS.swap(false, Ordering::Acquire) {
+        return None;
+    }
+    let mut p = MENU_POINTER.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::settings::is_open() {
+        *p = crate::settings::Pointer::AWAY;
+        return None;
+    }
+    let did = *p;
+    (p.pressed, p.at) = (None, None);
+    Some(did)
+}
+
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 /// WndProc key-down latch (256 bits, one per Windows virtual key `0..=255`).
 ///
@@ -6710,6 +6773,7 @@ fn handle_mnk_window_message(
             menu_wheel_message(wparam);
             return WindowAction::Handled(0);
         }
+        menu_pointer_message(hwnd, message, wparam, lparam);
         return WindowAction::PassThrough;
     }
 
@@ -7591,6 +7655,72 @@ fn eval_buttons_latched(
         }
     }
     buttons
+}
+
+/// Whether the handbrake key is down as the handbrake, at the wheel with the gameplay camera and no
+/// radial wheel open (where [`eval_buttons_latched`] sends A for it).
+fn handbrake_held(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    seat: Seat,
+    wheel_open: bool,
+    lb_held: bool,
+) -> bool {
+    seat == Seat::Driver
+        && !wheel_open
+        && !lb_held
+        && cfg.handbrake_vk != 0
+        && input_held(keys, mb, cfg.handbrake_vk)
+}
+
+/// A press of the handbrake key: what the prompts on the screen asked for when it began
+/// (`super::prompted`). So a held handbrake does not answer one that comes later, and an answer
+/// that is to be held is not cut off when its prompt changes.
+struct HandbrakePress {
+    held: AtomicBool,
+    asked: AtomicU32,
+}
+
+static HANDBRAKE_PRESS: HandbrakePress = HandbrakePress::new();
+
+impl HandbrakePress {
+    const fn new() -> Self {
+        Self { held: AtomicBool::new(false), asked: AtomicU32::new(0) }
+    }
+
+    fn asked_at_its_beginning(&self, held: bool, asked_now: u32) -> u32 {
+        let was_held = self.held.swap(held, Ordering::Relaxed);
+        if !held {
+            return 0;
+        }
+        if !was_held {
+            self.asked.store(asked_now, Ordering::Relaxed);
+        }
+        self.asked.load(Ordering::Relaxed)
+    }
+}
+
+/// `buttons` with the handbrake key's on-foot button where a prompt `asked` for it. The handbrake
+/// (A) stays with it, but where the prompts ask for A as well: the key is to answer the one it
+/// names, not both. (An A of another key stays.)
+fn answer_prompt(cfg: &Bindings, keys: &[KeyState], mb: u32, asked: u32, buttons: u32) -> u32 {
+    let on_foot = cfg
+        .buttons
+        .iter()
+        .filter(|&&(vk, _)| vk == cfg.handbrake_vk)
+        .fold(0, |all, &(_, bit)| all | bit);
+    let answer = asked & on_foot;
+    if answer == 0 {
+        return buttons;
+    }
+    let other_a = || {
+        cfg.buttons
+            .iter()
+            .any(|&(vk, bit)| bit == A && vk != cfg.handbrake_vk && input_held(keys, mb, vk))
+    };
+    let kept = if asked & A != 0 && !other_a() { buttons & !A } else { buttons };
+    kept | answer
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8525,6 +8655,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             radio_latched,
         )
     };
+    let braking = driving && !cinematic && handbrake_held(&cfg, keys, mb, driving_seat, wheel_open, lb_held);
+    let asked = HANDBRAKE_PRESS.asked_at_its_beginning(braking, super::prompted::asked_for());
+    buttons = answer_prompt(&cfg, keys, mb, asked, buttons);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     let wheel_mode = WheelMode::from_u8(WHEEL_MODE.load(Ordering::Relaxed));
@@ -9406,6 +9539,39 @@ mod tests {
         assert_eq!(press(false, Seat::Driver), X);
         assert_eq!(driving_seat(true, Seat::BoatDriver), Seat::BoatDriver);
         assert_eq!(driving_seat(false, Seat::BoatDriver), Seat::None);
+    }
+
+    /// Space at the wheel, over a prompt: its on-foot button (X) goes with the handbrake (A), or in
+    /// its place where the prompts ask for both. Without a prompt for X nothing changes.
+    #[test]
+    fn the_handbrake_key_answers_a_prompt_for_its_on_foot_button() {
+        let mut cfg = default_bindings();
+        cfg.handbrake_vk = 0x20;
+        cfg.buttons.retain(|&(vk, _)| vk != 0x20 && vk != b'K');
+        cfg.buttons.extend([(0x20, X), (b'K', A)]);
+        let space = [ks(0x20)];
+        let press = |asked| answer_prompt(&cfg, &space, 0, asked, A);
+        assert_eq!(press(0), A);
+        assert_eq!(press(Y | B), A, "another button's prompt");
+        assert_eq!(press(A), A);
+        assert_eq!(press(X), X | A);
+        assert_eq!(press(X | A), X);
+        assert_eq!(answer_prompt(&cfg, &[ks(0x20), ks(b'K')], 0, X | A, A), X | A, "A by a key of its own");
+        // A key that is only the handbrake answers nothing.
+        cfg.handbrake_vk = 0xDE;
+        assert_eq!(answer_prompt(&cfg, &[ks(0xDE)], 0, X | A, A), A);
+    }
+
+    #[test]
+    fn a_press_of_the_handbrake_keeps_what_it_was_at_its_beginning() {
+        let press = HandbrakePress::new();
+        assert_eq!(press.asked_at_its_beginning(false, X), 0);
+        assert_eq!(press.asked_at_its_beginning(true, 0), 0);
+        assert_eq!(press.asked_at_its_beginning(true, X), 0, "a prompt that comes while it is held");
+        assert_eq!(press.asked_at_its_beginning(false, X), 0);
+        assert_eq!(press.asked_at_its_beginning(true, X), X);
+        assert_eq!(press.asked_at_its_beginning(true, 0), X, "held on after the prompt has gone");
+        assert_eq!(press.asked_at_its_beginning(false, 0), 0);
     }
 
     #[test]
@@ -10700,6 +10866,47 @@ mod tests {
         assert_eq!(take_menu_wheel_steps(), 0);
         crate::settings::set_menu_open_for_test(false);
         MENU_WHEEL.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_left_button_over_the_open_menu_is_told_to_it_and_to_the_title() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        const AWAY: crate::settings::Pointer = crate::settings::Pointer::AWAY;
+        let hwnd = 0x1003usize as windows_sys::Win32::Foundation::HWND;
+        let put = |p| {
+            *MENU_POINTER.lock().unwrap_or_else(|e| e.into_inner()) = p;
+            MENU_POINTER_NEWS.store(true, Ordering::Relaxed);
+        };
+        let (here, there) = (Some([0.5, 0.5]), Some([0.6, 0.5]));
+
+        crate::settings::set_menu_open_for_test(true);
+        // A press and what followed it are told once; the button stays down.
+        put(crate::settings::Pointer { pressed: here, at: there, down: true });
+        assert_eq!(take_menu_pointer(), Some(crate::settings::Pointer { pressed: here, at: there, down: true }));
+        assert_eq!(take_menu_pointer(), None);
+        // Let go over another window: the next move here has no button. The title gets it as before.
+        assert!(!handle_presenter_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert_eq!(take_menu_pointer(), Some(AWAY));
+        // A move or a release without a press is nothing.
+        assert!(!handle_presenter_message(hwnd, wm::WM_MOUSEMOVE, 1, 0));
+        assert!(!handle_presenter_message(hwnd, wm::WM_LBUTTONUP, 0, 0));
+        assert_eq!(take_menu_pointer(), None);
+
+        // The menu closed before the poll: dropped, and nothing is held at the next one.
+        put(crate::settings::Pointer { pressed: here, at: None, down: true });
+        crate::settings::set_menu_open_for_test(false);
+        assert_eq!(take_menu_pointer(), None);
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_presenter_message(hwnd, wm::WM_MOUSEMOVE, 1, 0));
+        assert_eq!(take_menu_pointer(), None);
+        crate::settings::set_menu_open_for_test(false);
     }
 
     #[cfg(windows)]

@@ -146,6 +146,49 @@ try {
     New-SizedFile (Join-Path $oldest 'temp\last.dmp') 1024
     $null = Clear-OldBackupTempDumps -BackupRoot $manyRoot -MaxMilliseconds 0
     Check (-not (Test-Path -LiteralPath (Join-Path $oldest 'temp\last.dmp'))) 'a dump behind many cleared backups is reached'
+
+    # 5. The backup after play: off, its digest, and that it is whole or says that it is not.
+    Check (-not (Test-AfterPlayBackupEnabled '' '')) 'the backup after play is off by default'
+    Check ((Test-AfterPlayBackupEnabled '1' '') -and (Test-AfterPlayBackupEnabled '' 'on') -and -not (Test-AfterPlayBackupEnabled '0' '1')) 'either name turns it on, and the first one wins'
+
+    $closeData = Join-Path $root 'close-data'
+    $closeOut = Join-Path $root 'close-out'
+    $null = New-Item -ItemType Directory -Force -Path $closeOut
+    $names = { @(Get-ChildItem -LiteralPath $closeOut -Directory | ForEach-Object { $_.Name -replace '^7952987A-\d{8}-\d{6}-', '' } | Sort-Object) }
+    $slot = Join-Path $closeData '7952987A\saves\1\slot.bin'
+    Check ((Get-SaveTreeDigest -DataDir $closeData) -eq '') 'no saves have an empty digest'
+    New-SizedFile $slot 128
+    New-SizedFile (Join-Path $closeData '7952987A\storage\meta.bin') 64
+    [IO.File]::WriteAllText($slot, 'save-v1')
+    $d1 = Get-SaveTreeDigest -DataDir $closeData
+    Check ($d1.Length -eq 64) 'the digest of saves is a SHA-256'
+
+    $close = @{ DataDir = $closeData; Root = $closeOut; PreviousDigest = $d1; IsRunning = { $false } }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $still = New-CloseBackup -DataDir $closeData -Root $closeOut -Seconds 0.3 -IsRunning { $true }
+    Check ($still.Skipped -like '*still running*' -and $clock.Elapsed.TotalSeconds -lt 2 -and -not (& $names)) 'none is made while a game runs, and nobody waits long for that'
+    Check ((New-CloseBackup @close).Same -and -not (& $names)) 'saves that did not change are not copied twice'
+    [IO.File]::WriteAllText($slot, 'save-v2')
+    Check ((New-CloseBackup @close -MostBytes 10).Skipped -and (New-CloseBackup @close -FreeBytes 1MB).Skipped -and -not (& $names)) 'none is made of too much, or without room for it'
+
+    $under = $null
+    $first = New-CloseBackup @close -AfterCopy { param($try, $folder) $script:under = Split-Path -Leaf $folder }
+    Check ($under -like '*-after-play-incomplete' -and $first.Folder -like '*-after-play' -and [IO.File]::ReadAllText((Join-Path $first.Folder 'saves\1\slot.bin')) -eq 'save-v2') 'changed saves are copied, and the copy has its name only once it is whole'
+
+    # The saves change during the first try: that copy stays, as an unfinished one, and the second try is whole.
+    $second = New-CloseBackup @close -Seconds 30 -AfterCopy { param($try, $folder) if ($try -eq 1) { [IO.File]::WriteAllText($slot, 'save-v3') } }
+    Check ($second.Folder -and [IO.File]::ReadAllText((Join-Path $second.Folder 'saves\1\slot.bin')) -eq 'save-v3') 'saves that changed under the copy are copied again'
+    # They change during every try: none passes for whole, and no more tries are made when the time is over.
+    $never = New-CloseBackup @close -Seconds 0 -AfterCopy { param($try, $folder) [IO.File]::WriteAllText($slot, [guid]::NewGuid().ToString()) }
+    $all = & $names
+    Check ($never.Skipped -like '*changed*' -and @($all -notlike '*-incomplete*').Count -eq 2 -and @($all -like '*-incomplete*').Count -eq 2) "a copy that is not whole says so in its name ($($all -join ', '))"
+    # One that stops in the middle (here at a save that cannot be read) keeps that name too.
+    [IO.File]::WriteAllText($slot, 'save-v4')
+    $held = [IO.File]::Open($slot, 'Open', 'ReadWrite', 'None')
+    try { $stopped = New-CloseBackup @close } finally { $held.Dispose() }
+    $all = & $names
+    Check ($stopped.Skipped -and @($all -notlike '*-incomplete*').Count -eq 2) "a copy that is cut short never passes for a whole one ($($all -join ', '))"
+    Check ([IO.File]::ReadAllText((Join-Path $first.Folder 'saves\1\slot.bin')) -eq 'save-v2' -and [IO.File]::ReadAllText($slot) -eq 'save-v4') 'the earlier copies and the saves are as they were'
 } finally {
     # Remove junctions first without recursing into targets.
     for ($i = $createdLinks.Count - 1; $i -ge 0; $i--) {

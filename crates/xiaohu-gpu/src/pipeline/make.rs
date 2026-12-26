@@ -692,6 +692,15 @@ fn warm_place(key: &str, cap: u64) -> (bool, u64) {
         ),
     }
 }
+
+/// Whether an `early` pipeline (or one drawn before) that was `placed` takes a
+/// warm place of the graphics pipelines. Not a quad mask variant, which has
+/// its base's `early`: it has places of its own, and past those (only under
+/// `XIAOHU_PIPELINE_LRU_CAP`) it is let go.
+fn takes_warm_place(early: bool, quad_variant: bool, placed: bool) -> bool {
+    early && !quad_variant && placed
+}
+
 /// Unasked quad-mask variants kept resident during menu warmup (bounded under LRU).
 static KEPT_WARM_QUAD: AtomicU64 = AtomicU64::new(0);
 
@@ -1505,6 +1514,16 @@ impl Pending {
         }
     }
 
+    /// Where something asked for it, being made counts as a use, or the next
+    /// sweep ([`evict_lru_pass`]) takes it from the thread that waits for it: one
+    /// used never, or long ago, goes first. Asked after it stands in its slot: who
+    /// asks later finds it there.
+    fn use_if_asked(&self, frame: u64) {
+        if self.asked.load(Ordering::Acquire) != u64::MAX {
+            self.record_use(frame);
+        }
+    }
+
     fn finish_world_publish(&self, available: bool) {
         if self.computes() {
             return;
@@ -1779,7 +1798,7 @@ impl Pending {
             && !world
             && !ahead
             && !sibling
-            && (((self.early || keep_drawn) && placed)
+            && (takes_warm_place(self.early || keep_drawn, self.base.is_some(), placed)
                 || (ahead_on && self.lasting())
                 || is_carry_resident)
             && !commit_low
@@ -2029,6 +2048,7 @@ impl Pending {
                         match made {
                             Some(hp) => {
                                 *slot = EvictSlot::Live(Arc::new(hp));
+                                self.use_if_asked(crate::frame::current());
                             }
                             None => {
                                 *slot = EvictSlot::Failed;
@@ -3656,7 +3676,7 @@ fn pipeline_wait_once() -> bool {
         let raw = std::env::var("XIAOHU_PIPELINE_WAIT_ONCE")
             .or_else(|_| std::env::var("VICTORY_PIPELINE_WAIT_ONCE"))
             .ok();
-        let on = !matches!(raw.as_deref().map(str::trim), Some("0"));
+        let on = parse_opt_bool(raw.as_deref(), true);
         tracing::info!(
             on,
             "pipelines: budgeted waits wait at most one frame per pipeline (VICTORY_PIPELINE_WAIT_ONCE=0 disables)"
@@ -3886,7 +3906,7 @@ fn two_tier() -> bool {
         let raw = std::env::var("XIAOHU_TWO_TIER")
             .or_else(|_| std::env::var("VICTORY_TWO_TIER"))
             .ok();
-        let on = !matches!(raw.as_deref().map(str::trim), Some("0"));
+        let on = parse_opt_bool(raw.as_deref(), true);
         tracing::info!(
             on,
             "pipelines: two-tier compilation mode (VICTORY_TWO_TIER=0 disables)"
@@ -3936,11 +3956,7 @@ fn compile_memory_pacing() -> bool {
         let env = std::env::var("XIAOHU_COMPILE_MEMORY")
             .or_else(|_| std::env::var("VICTORY_COMPILE_MEMORY"))
             .ok();
-        let on = match env.as_deref().map(str::trim) {
-            Some("1") => true,
-            Some("0") => false,
-            _ => is_low_ram_host(),
-        };
+        let on = parse_opt_bool(env.as_deref(), is_low_ram_host());
         if on {
             tracing::info!(
                 low_ram = is_low_ram_host(),
@@ -5585,7 +5601,10 @@ static WORLD_LOAD_MARKED: AtomicU64 = AtomicU64::new(0);
 /// Reserves one retention place per unfinished creation, under the same lock
 /// as a worker deciding to release it.
 fn mark_for_world_load(p: &Pending) {
-    if p.is_resolved() {
+    // While memory is short none is marked, so the count stands still: on a
+    // stride every creation would read the system commit. The progress thread
+    // reads it every 30 s and ends the pause.
+    if p.is_resolved() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
     // Only contenders for a sampling stride serialize here. Hold SAMPLE through
@@ -10034,7 +10053,8 @@ fn next_urgent(slot: usize) -> Option<(Arc<Pending>, bool, bool)> {
         } else if !queue.requested.is_empty() {
             COLD_RESERVED_URGENT_HOLDS.fetch_add(1, Ordering::Relaxed);
         }
-        if hold_or_phases {
+        let others = WORKERS.load(Ordering::Relaxed) > urgent_total;
+        if hold_or_phases && !leaves_the_list(hold_priority(), AT_PHASES.load(Ordering::Relaxed), others) {
             let bg_cap = background_cap_for_pressure(
                 WORKERS.load(Ordering::Relaxed) as usize,
                 crate::commit_pressure::current(),
@@ -10049,6 +10069,13 @@ fn next_urgent(slot: usize) -> Option<(Arc<Pending>, bool, bool)> {
         }
         queue = URGENT_AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+/// Whether the urgent workers, always at normal priority, leave what nobody asked
+/// for to the background ones: with [`HoldPriority::Menu`] until the title waits for
+/// all of it ([`AT_PHASES`], which wakes them), if there are `others` to make it.
+fn leaves_the_list(hold: HoldPriority, at_phases: bool, others: bool) -> bool {
+    hold == HoldPriority::Menu && !at_phases && others
 }
 
 /// Pure predicate deciding whether a background worker may pop a speculative
@@ -10794,6 +10821,9 @@ fn parse_hold_priority(value: Option<&str>) -> HoldPriority {
 fn hold_priority() -> HoldPriority {
     static CHOSEN: OnceLock<HoldPriority> = OnceLock::new();
     *CHOSEN.get_or_init(|| {
+        if explicit_worker_priority().is_some() {
+            return HoldPriority::Normal; // That one holds all the time.
+        }
         let raw = std::env::var("XIAOHU_PIPELINE_HOLD_PRIORITY")
             .or_else(|_| std::env::var("VICTORY_PIPELINE_HOLD_PRIORITY"))
             .ok();
@@ -13169,12 +13199,21 @@ mod amd_guard {
 
     /// What is not tried where nobody asks for it: one crash is enough.
     pub(super) fn struck() -> HashSet<String> {
-        if !installed() {
+        if installed() { struck_before() } else { HashSet::new() }
+    }
+
+    /// [`struck`] for the preparation from the launcher (`preload`). No guard is
+    /// in place there: a crash in the compiler ends it, at the same pipeline
+    /// every time. The game makes these when it needs them, with the guard.
+    pub(super) fn struck_before() -> HashSet<String> {
+        if !crate::amdgen::amd_compiler_guard() {
             return HashSet::new();
         }
-        warm_bad_path()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map_or_else(HashSet::new, |text| parse_struck(&text, &fingerprint()))
+        warm_bad_path().map_or_else(HashSet::new, |path| struck_in(&path, &fingerprint()))
+    }
+
+    pub(super) fn struck_in(path: &std::path::Path, fp: &str) -> HashSet<String> {
+        std::fs::read_to_string(path).map_or_else(|_| HashSet::new(), |text| parse_struck(&text, fp))
     }
 
     pub(super) fn is_quarantined(key: &str) -> bool {
@@ -13606,6 +13645,26 @@ pub use preload_process::run_child as run_preload_child;
 #[cfg(test)]
 pub(super) fn frees_hung() -> bool {
     prepare_watch::frees_hung()
+}
+
+/// `XIAOHU_PREPARE_LET_LIST_GO` (alias `VICTORY_PREPARE_LET_LIST_GO`), off until
+/// its run: the preparation frees its copy of the pipeline list once it is read
+/// (60 MB on a PC with 103,000 pipelines), not at its end.
+fn lets_list_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        xiaohu_core::switch::asked_either("XIAOHU_PREPARE_LET_LIST_GO", "VICTORY_PREPARE_LET_LIST_GO").unwrap_or(false)
+    })
+}
+
+/// The preparation's copy of the pipeline list after its scan: what the child
+/// processes are given of it, and what is held though nothing reads it.
+fn list_after_scan(list: Vec<u8>, for_children: bool, let_go: bool) -> (Vec<u8>, Vec<u8>) {
+    match (for_children, let_go) {
+        (true, _) => (list, Vec::new()),
+        (false, true) => (Vec::new(), Vec::new()),
+        (false, false) => (Vec::new(), list),
+    }
 }
 
 pub(super) fn intel_preload_processes() -> Option<usize> {
@@ -14712,7 +14771,7 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         }
     });
     drop(states);
-    let recipe_bytes = if recipes.is_empty() { Vec::new() } else { list_bytes };
+    let (recipe_bytes, _unread_list) = list_after_scan(list_bytes, !recipes.is_empty(), lets_list_go());
     drop(stored);
     drop(bytes);
 
@@ -14927,6 +14986,8 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     let mut warm_hits = 0usize;
     let mut skipped_left_out = 0usize;
     let mut too_long_before = 0usize;
+    let struck = amd_guard::struck_before();
+    let mut crashed_before = 0usize;
     let mut stage1_total = 0usize;
     let mut stage1_work: Vec<(Arc<Pending>, u8)> = Vec::new();
     let mut stage2_work: Vec<(Arc<Pending>, u8)> = Vec::new();
@@ -14942,6 +15003,9 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
         } else if watch.as_ref().is_some_and(|w| w.left_out(p.key())) {
             skipped_left_out += 1;
             too_long_before += 1;
+        } else if struck.contains(p.key()) {
+            skipped_left_out += 1;
+            crashed_before += 1;
         } else if !opts.force && super::blobs::warm_map_hit(p.key()) {
             warm_hits += 1;
         } else if !use_tiered || tier <= PRELOAD_TIER_COMMON {
@@ -14953,6 +15017,11 @@ pub fn preload(opts: PreloadOptions) -> Result<PreloadReport, String> {
     if too_long_before > 0 {
         println!(
             "[preload] left out: {too_long_before} pipelines the driver did not finish in an earlier preparation (tried again after a driver update)"
+        );
+    }
+    if crashed_before > 0 {
+        println!(
+            "[preload] left out: {crashed_before} pipelines the driver's compiler crashed at before (the game makes them when it needs them; tried again after a driver update)"
         );
     }
     if warm_hits > 0 {
@@ -15750,6 +15819,48 @@ mod tests {
         );
     }
 
+    /// Each is read once a run: a process of its own for each word.
+    #[test]
+    fn two_tier_wait_once_and_compile_memory_take_every_word() {
+        const CHILD: &str = "XIAOHU_TEST_MAKE_WORDS";
+        const NAMES: [&str; 3] = ["XIAOHU_TWO_TIER", "XIAOHU_PIPELINE_WAIT_ONCE", "XIAOHU_COMPILE_MEMORY"];
+        if let Ok(want) = std::env::var(CHILD) {
+            assert_eq!([two_tier(), pipeline_wait_once(), compile_memory_pacing()], [want == "on"; 3]);
+            return;
+        }
+        let thread = std::thread::current();
+        let name = thread.name().expect("named libtest thread");
+        for (word, want) in [("0", "off"), ("off", "off"), ("False", "off"), ("no", "off"), ("on", "on"), ("1", "on")] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, want)
+                .envs(NAMES.map(|n| (n, word)))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("test result: ok. 1 passed;"), "{word}: {stdout}");
+        }
+    }
+
+    #[test]
+    fn a_quad_variant_past_its_cap_takes_no_graphics_place() {
+        assert!(takes_warm_place(true, false, true));
+        assert!(!takes_warm_place(true, true, true));
+        assert!(!takes_warm_place(false, false, true));
+        assert!(!takes_warm_place(true, false, false));
+    }
+
+    #[test]
+    fn the_preparation_holds_the_list_only_for_its_children_once_let_go() {
+        let list = vec![7u8; 64];
+        for let_go in [false, true] {
+            assert_eq!(list_after_scan(list.clone(), true, let_go), (list.clone(), Vec::new()));
+        }
+        assert_eq!(list_after_scan(list.clone(), false, false), (Vec::new(), list.clone()), "as before");
+        assert_eq!(list_after_scan(list, false, true), (Vec::new(), Vec::new()));
+        assert!(!lets_list_go(), "off where nobody asks");
+    }
+
     #[test]
     fn a_full_world_load_stops_reading_the_commit() {
         assert!(world_load_reads_commit(0, 1024));
@@ -16039,6 +16150,27 @@ mod tests {
                 mark_for_world_load(&p);
                 assert!(p.world.load(Ordering::Relaxed));
                 assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), 2);
+            });
+        }
+
+        #[test]
+        fn a_load_short_of_memory_does_not_read_the_commit_at_every_creation() {
+            isolated(|| {
+                let refreshes = || GUARD_REFRESHES.with(std::cell::Cell::get);
+                // On a stride, where each creation would read it.
+                WORLD_LOAD_MARKED.store(0, Ordering::Relaxed);
+                DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+                let before = refreshes();
+                for _ in 0..3 {
+                    let p = making();
+                    mark_for_world_load(&p);
+                    assert!(!p.world.load(Ordering::Relaxed));
+                }
+                assert_eq!(refreshes(), before);
+                assert_eq!(WORLD_LOAD_MARKED.load(Ordering::Relaxed), 0);
+                DRAWN_COMMIT_LOW.store(false, Ordering::Relaxed);
+                mark_for_world_load(&making());
+                assert_eq!(refreshes(), before + 1, "with memory it is read there");
             });
         }
 
@@ -17150,6 +17282,53 @@ mod tests {
     }
 
     #[test]
+    fn with_menu_the_urgent_workers_take_only_what_is_asked_for_until_the_phases() {
+        crate::pipeline::isolated_pipeline_test(&[("XIAOHU_PIPELINE_HOLD_PRIORITY", "menu")], || {
+            let put = |priority| {
+                let p = Arc::new(Pending::new(Vec::new(), None));
+                QUEUE.lock().unwrap().push(&p, priority);
+                URGENT_AVAILABLE.notify_all();
+                p
+            };
+            HOLD.store(true, Ordering::Release);
+            URGENT_WORKERS.store(1, Ordering::Relaxed);
+            WORKERS.store(2, Ordering::Relaxed);
+            let (took, seen) = std::sync::mpsc::channel();
+            let next = || {
+                let took = took.clone();
+                std::thread::spawn(move || took.send(next_urgent(0).map(|(p, asked, _)| (p, asked))));
+            };
+            let soon = Duration::from_secs(30);
+            let listed = put(QUEUED);
+            next();
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err(), "it took one of the list");
+            // What a draw asks for it takes at once, before the list.
+            let asked = put(REQUESTED);
+            let (p, by_a_draw) = seen.recv_timeout(soon).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&p, &asked) && by_a_draw);
+            // The title waits for the list: it helps again.
+            next();
+            assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
+            {
+                let _queue = QUEUE.lock().unwrap();
+                AT_PHASES.store(true, Ordering::Release);
+                URGENT_AVAILABLE.notify_all();
+            }
+            let (p, by_a_draw) = seen.recv_timeout(soon).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&p, &listed) && !by_a_draw);
+            // Without a background worker nobody else would make the list.
+            AT_PHASES.store(false, Ordering::Release);
+            WORKERS.store(1, Ordering::Relaxed);
+            let alone = put(QUEUED);
+            next();
+            assert!(Arc::ptr_eq(&seen.recv_timeout(soon).unwrap().unwrap().0, &alone));
+        });
+        for hold in [HoldPriority::Normal, HoldPriority::Below, HoldPriority::Files] {
+            assert!(!leaves_the_list(hold, false, true), "{hold:?}: as before");
+        }
+    }
+
+    #[test]
     fn a_thread_that_waits_is_seen_by_the_worker_that_takes_its_pipeline() {
         let p = Pending::new(Vec::new(), None);
         let stands = || p.blocked.load(Ordering::SeqCst) > 0;
@@ -18163,8 +18342,14 @@ mod leave_out_tests {
         append_line(&path, &entry(&listed)).unwrap();
         append_line(&path, &entry(&after)).unwrap();
 
+        // The launcher's preparation leaves out each that crashed, by the same file.
+        let struck = super::amd_guard::struck_in(&path, fp);
+        assert_eq!(struck, HashSet::from([listed.clone(), after.clone()]));
+        assert!(super::amd_guard::struck_in(&path, "another driver").is_empty());
+
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
+        assert!(super::amd_guard::struck_in(&path, fp).is_empty(), "no file, none left out");
         assert_eq!(parse_bad_keys(&text, fp), HashSet::from([listed.clone(), after]));
         assert!(has_strike(&text, &listed, fp));
         assert!(!has_strike(&text, &cut, fp));
@@ -19288,6 +19473,21 @@ mod lru_tests {
         ];
         // At or below cap -> evict nothing.
         assert!(select_lru_evictions(&cands, 1000, 1000, 1000, 180, 256).is_empty());
+
+        // One just made for a thread that waits is no victim; one nobody asked for is.
+        for (asked, evicted) in [(u64::MAX, vec![0]), (99_990, vec![])] {
+            let p = Pending::new_with_key(Vec::new(), None, "compute:just-made".to_owned());
+            p.asked.store(asked, Ordering::Relaxed);
+            p.use_if_asked(100_000);
+            let made = LruCandidate {
+                idx: 0,
+                last_used: p.last_used_frame.load(Ordering::Relaxed),
+                kind: KIND_COMPUTE,
+                has_disk_blob: true,
+                protected: false,
+            };
+            assert_eq!(select_lru_evictions(&[made], 1001, 1000, 100_001, LRU_COOLDOWN_FRAMES, 256), evicted);
+        }
         // Resident=1004, cap=1000 -> target=900 -> wants 104, only 5 eligible:
         // expected order: unasked compute (6), unasked graphics (5), idle compute (4), idle graphics (3), idle mesh (2).
         let victims = select_lru_evictions(&cands, 1004, 1000, 1000, 180, 256);

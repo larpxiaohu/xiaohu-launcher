@@ -515,7 +515,7 @@ enum KeyInputs {
     Runtime,
 }
 
-fn parse_warm_map_carry(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
+fn parse_opt_in(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
     let raw = xiaohu
         .map(str::trim)
         .filter(|v| !v.is_empty())
@@ -524,6 +524,13 @@ fn parse_warm_map_carry(xiaohu: Option<&str>, victory: Option<&str>) -> bool {
         raw.map(|v| v.to_ascii_lowercase()).as_deref(),
         Some("1" | "on" | "true" | "yes")
     )
+}
+
+/// Whether a release's digest list can hold a card of this maker. None is made
+/// for Intel's (`HostCard`): its shaders are translated again after an update
+/// whatever the list says, so its key goes by the translator's sources.
+fn digest_list_covers(vendor: Option<u32>) -> bool {
+    vendor != Some(0x8086)
 }
 
 fn fingerprint(inputs: KeyInputs) -> String {
@@ -575,14 +582,11 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
         "XIAOHU_USER_TABLE_HOT" => hot.then(|| "1".to_owned()),
         _ => raw(key),
     };
-    let digest_keep_on = parse_warm_map_carry(
-        get("XIAOHU_SHADER_DIGEST_KEEP").as_deref(),
-        get("VICTORY_SHADER_DIGEST_KEEP").as_deref(),
+    let (digest_keep_on, carry_on) = xiaohu_gpu::shader_cache::digest_manifest::kept_over_an_update(
+        (get("XIAOHU_SHADER_DIGEST_KEEP").as_deref(), get("VICTORY_SHADER_DIGEST_KEEP").as_deref()),
+        (get("XIAOHU_WARM_MAP_CARRY").as_deref(), get("VICTORY_WARM_MAP_CARRY").as_deref()),
     );
-    let omit_pkg_version = parse_warm_map_carry(
-        get("XIAOHU_WARM_MAP_CARRY").as_deref(),
-        get("VICTORY_WARM_MAP_CARRY").as_deref(),
-    ) || parse_warm_map_carry(
+    let omit_pkg_version = carry_on || parse_opt_in(
         get("XIAOHU_CACHE_KEY_SCOPED").as_deref(),
         get("VICTORY_CACHE_KEY_SCOPED").as_deref(),
     ) || digest_keep_on;
@@ -599,7 +603,9 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
                 !v.is_empty() && !xiaohu_gpu::shader_cache::switch_value_is_default(sw, v.as_bytes())
             })
         });
-        if has_custom_switch {
+        if has_custom_switch
+            || !digest_list_covers(xiaohu_gpu::dxgi::selected_adapter().map(|a| a.vendor_id))
+        {
             None
         } else {
             let manifest_override = get("XIAOHU_SHADER_DIGEST_MANIFEST")
@@ -619,8 +625,8 @@ fn fingerprint_with_ini(inputs: KeyInputs, ini: &IniRows, pkg_version: &str) -> 
     // content-keyed `blobs-*.pak` PSO keys; omitting it under
     // `XIAOHU_WARM_MAP_CARRY=1`, `XIAOHU_CACHE_KEY_SCOPED=1`, or
     // `XIAOHU_SHADER_DIGEST_KEEP=1` avoids spurious launcher "Changed" preload
-    // prompts after non-shader updates while keeping default-off v2 keys
-    // byte-for-byte identical. When `XIAOHU_SHADER_DIGEST_KEEP=1` has a
+    // prompts after non-shader updates; with all three off the v2 keys are
+    // byte for byte as before. When `XIAOHU_SHADER_DIGEST_KEEP=1` has a
     // build-verified `XSD1` output-digest manifest, key on the manifest's
     // output `corpus_digest()` instead of raw translator source text.
     if let Some(corpus) = digest_corpus {
@@ -1303,14 +1309,14 @@ pub fn run(
         xiaohu_hle::modules::d3d12x::run_preload_child(shaders_dir)?;
         return Ok(PreloadOutcome::Completed);
     }
-    if archive_on {
-        if let Some(dir) = game_dir {
-            xiaohu_gpu::pipeline::set_game_dir(dir);
-        } else if let Ok(cfg) = xiaohu_core::Config::load()
-            && let Some(dir) = cfg.game_dir
-        {
-            xiaohu_gpu::pipeline::set_game_dir(dir);
-        }
+    // (Without the archive too: a child process of Intel's preparation is given it.)
+    if let Some(dir) = game_dir {
+        xiaohu_gpu::pipeline::set_game_dir(dir);
+    } else if archive_on
+        && let Ok(cfg) = xiaohu_core::Config::load()
+        && let Some(dir) = cfg.game_dir
+    {
+        xiaohu_gpu::pipeline::set_game_dir(dir);
     }
     xiaohu_gpu::shader_cache::reuse_preload_entries(&shaders_dir);
     xiaohu_hle::modules::d3d12x::use_shader_cache(shaders_dir, pipelines_dir.clone());
@@ -2313,6 +2319,15 @@ mod tests {
     }
 
     #[test]
+    fn a_card_no_list_is_made_for_goes_by_the_translators_sources() {
+        assert!(!digest_list_covers(Some(0x8086)));
+        assert!(xiaohu_gpu::shader_cache::digest_manifest::HostCard::parse("intel").is_err());
+        for vendor in [Some(0x10de), Some(0x1002), None] {
+            assert!(digest_list_covers(vendor));
+        }
+    }
+
+    #[test]
     fn warm_map_carry_omits_pkg_version_from_shader_key() {
         let dir = test_dir("warm-map-carry-version");
         let file = dir.join("settings.env");
@@ -2324,14 +2339,22 @@ mod tests {
             )
         };
 
-        // Default OFF: package version still changes the v2 shader key (legacy behavior intact).
-        assert_ne!(key_for("", "3.3.9"), key_for("", "3.4.0"));
-        assert_ne!(
-            key_for("XIAOHU_WARM_MAP_CARRY=0", "3.3.9"),
-            key_for("XIAOHU_WARM_MAP_CARRY=0", "3.4.0")
+        // Both switches off: the package version still changes the v2 shader key, as before.
+        let off = "XIAOHU_WARM_MAP_CARRY=0\nXIAOHU_SHADER_DIGEST_KEEP=0";
+        assert_ne!(key_for(off, "3.3.9"), key_for(off, "3.4.0"));
+        assert_eq!(
+            key_for(off, "3.3.9"),
+            key_for("VICTORY_WARM_MAP_CARRY=off\nVICTORY_SHADER_DIGEST_KEEP=no", "3.3.9")
         );
-        assert_eq!(key_for("", "3.3.9"), key_for("XIAOHU_WARM_MAP_CARRY=0", "3.3.9"));
-        assert_eq!(key_for("", "3.3.9"), key_for("VICTORY_WARM_MAP_CARRY=off", "3.3.9"));
+
+        // Off by default, and a word that is no answer leaves them so, as in the game. The one
+        // follows the other.
+        assert_eq!(key_for("", "3.3.9"), key_for(off, "3.3.9"));
+        assert_eq!(key_for("XIAOHU_WARM_MAP_CARRY=maybe", "3.3.9"), key_for(off, "3.3.9"));
+        assert_eq!(
+            key_for("XIAOHU_SHADER_DIGEST_KEEP=1", "3.3.9"),
+            key_for("XIAOHU_WARM_MAP_CARRY=1", "3.4.0")
+        );
 
         // Switch ON (either XIAOHU_ or VICTORY_ alias): package version is omitted so
         // non-shader updates keep the exact same shader key.
@@ -2344,9 +2367,12 @@ mod tests {
         assert_eq!(v339, v341_alias);
         assert_eq!(v339, scoped_339);
         assert_eq!(v339, scoped_340);
-        assert_eq!(key_for("", "3.3.9"), key_for("XIAOHU_CACHE_KEY_SCOPED=0", "3.3.9"));
+        assert_eq!(
+            key_for(off, "3.3.9"),
+            key_for(&format!("{off}\nXIAOHU_CACHE_KEY_SCOPED=0"), "3.3.9")
+        );
         // Domain-separated from v2 versioned key.
-        assert_ne!(v339, key_for("", "3.3.9"));
+        assert_ne!(v339, key_for(off, "3.3.9"));
         // Real shader translation switches still invalidate the key.
         let hoist_on = key_for("XIAOHU_WARM_MAP_CARRY=1\nXIAOHU_SHADER_HOIST=1", "3.4.0");
         assert_ne!(v340, hoist_on);
@@ -2435,6 +2461,14 @@ mod tests {
             ),
             "3.4.3",
         ));
+
+        // Nothing set, or a clear no: off, and no manifest counts.
+        let manifest = format!("XIAOHU_SHADER_DIGEST_MANIFEST={}", manifest_path.display());
+        assert_ne!(key_for(&manifest, "3.4.3"), k_v1);
+        assert_eq!(
+            key_for(&manifest, "3.4.3"),
+            key_for(&format!("XIAOHU_SHADER_DIGEST_KEEP=0\n{manifest}"), "3.4.3")
+        );
 
         // Any output digest change in the manifest invalidates the key.
         let k_changed = key_for(

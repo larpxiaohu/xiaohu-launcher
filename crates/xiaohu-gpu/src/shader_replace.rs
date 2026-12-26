@@ -662,6 +662,15 @@ pub(crate) fn has(hash: &str, stage: &str) -> bool {
         .is_some_and(|map| map.contains_key(&(hash, stage)))
 }
 
+/// Whether the folder has a file for this program, of whichever stage: on some
+/// card or with some setting it can be replaced.
+pub(crate) fn names_program(hash: u64) -> bool {
+    FOLDER
+        .get()
+        .and_then(|f| f.as_ref().ok())
+        .is_some_and(|map| STAGES.iter().any(|s| map.contains_key(&(ReplacementHash(hash), s.0))))
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;

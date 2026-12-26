@@ -1099,7 +1099,7 @@ function Get-MatchingOverlays([string[]]$ProcessNames) {
 $script:guestNames = @(
     'GameOverlayRenderer64.dll', 'DiscordHook64.dll', 'EOSOVH-Win64-Shipping.dll', 'igo64.dll', 'OWClient.dll', 'medal-hook64.dll',
     'graphics-hook64.dll', 'nvspcap64.dll', 'amdihk64.dll', 'fraps64.dll', 'bdcap64.dll', 'mumble_ol_x64.dll', 'RTSSHooks64.dll',
-    'SpecialK64.dll', 'NvCamera64.dll', 'nvngx_truehdr.dll', 'ReShade64.dll', 'OptiScaler.dll', 'NahimicOSD.dll', 'Nahimic2OSD.dll',
+    'SpecialK64.dll', 'NvCamera64.dll', 'nvngx_truehdr.dll', 'ReShade64.dll', 'OptiScaler.dll', 'MochizukiNrRuntime.dll', 'LmxxfNrRuntime.dll', 'NahimicOSD.dll', 'Nahimic2OSD.dll',
     'SS2OSD.dll', "dxgi.dll (not Windows' own)", "d3d12.dll (not Windows' own)")
 function Read-GuestNames([string]$Msg) {
     if ($Msg -notmatch "^other programs' modules in the game's process: ([^;]+);") { return }
@@ -1206,6 +1206,7 @@ foreach ($n in 'cardclock', 'reflex', 'long_frames', 'screenpath', 'picturewatch
     $script:newsTargets["victory_gpu::$n"] = $true
 }
 $script:newsTargets['victory_gpu::dlss_nr'] = $true
+$script:newsTargets['victory::amdnr'] = $true
 
 function Get-RunNews($Run) {
     if (-not $Run.News) {
@@ -1298,7 +1299,15 @@ function Read-NewsLine($Run, [string]$Target, [string]$Msg, $At) {
             $w = Get-RunNews $Run
             if ($Msg -match '; since the start (\d+), (\d+) ms: memory or pipelines made on a frame thread (\d+) \((\d+) ms\), the card (\d+) \((\d+) ms\), the rest of the PC on the processors (\d+) \((\d+) ms\), unnamed (\d+) \((\d+) ms\)') {
                 $w.Long = @{ N = [int]$Matches[1]; Ms = [int]$Matches[2]; Made = [int]$Matches[3]; MadeMs = [int]$Matches[4]; Card = [int]$Matches[5]; CardMs = [int]$Matches[6]
-                    Others = [int]$Matches[7]; OthersMs = [int]$Matches[8]; Unnamed = [int]$Matches[9]; UnnamedMs = [int]$Matches[10] }
+                    Others = [int]$Matches[7]; OthersMs = [int]$Matches[8]; Unnamed = [int]$Matches[9]; UnnamedMs = [int]$Matches[10]; More = '' }
+                # Newer builds name three more: here they stay among the unnamed, and the numbers say how many they are.
+                if ($Msg -match '; since the start .*?, our work on submissions (\d+) \((\d+) ms\), the present call (\d+) \((\d+) ms\), a PC as full as ever (\d+) \((\d+) ms\)') {
+                    $w.Long.Unnamed += [int]$Matches[1] + [int]$Matches[3] + [int]$Matches[5]
+                    $w.Long.UnnamedMs += [int]$Matches[2] + [int]$Matches[4] + [int]$Matches[6]
+                    if ([int]$Matches[1] + [int]$Matches[3] + [int]$Matches[5]) {
+                        $w.Long.More = ", of them our submissions $($Matches[1]) ($($Matches[2])), present $($Matches[3]) ($($Matches[4])), full PC $($Matches[5]) ($($Matches[6]))"
+                    }
+                }
             }
             if ($Msg -match '; of (\d+) processors the game held ([\d.]+) in them and the rest of the PC \([^)]*\) ([\d.]+), in all frames ([\d.]+) and ([\d.]+)') {
                 $w.Held = @{ Of = [int]$Matches[1]; Game = & $num $Matches[2]; Rest = & $num $Matches[3]; GameAll = & $num $Matches[4]; RestAll = & $num $Matches[5] }
@@ -1371,6 +1380,13 @@ function Read-NewsLine($Run, [string]$Target, [string]$Msg, $At) {
             $kind = if ($t -match '^nvngx_dlssnr|^no nvngx_dlssnr') { 'file' } elseif ($t.StartsWith("NVIDIA's answer")) { 'answer' } elseif ($t.StartsWith('the feature was')) { 'made' }
                 elseif ($t.StartsWith('running')) { 'first' } elseif ($t.StartsWith('the last minute')) { 'minute' } else { 'stopped' }
             $Run.Dlss5[$kind] = $t.Trim()
+        }
+        'victory::amdnr' {
+            # The player's own AMDNR: the last line of each kind (apps\xiaohu\src\amdnr.rs).
+            if ($Msg -notmatch '^AMDNR: (.+)$') { return }
+            $t = $Matches[1]
+            $kind = if ($t.StartsWith('found in')) { 'found' } elseif ($t -match '^(loaded|not loaded|switched off)') { 'loaded' } elseif ($t.StartsWith('the start came')) { 'through' } else { 'frames' }
+            $Run.Amdnr[$kind] = $t.Trim()
         }
         'victory_gpu::cardclock' {
             if ($Msg -notmatch '^card clock: (\d+) looks: (\d+) of (\d+) MHz in the middle, lowest \d+; power (\d+|\?) of (\d+|\?) W allowed; (\d+|\?) C at most; state P(\d+|\?); held back by power (\d+), heat (\d+), the power supply (\d+), set clocks (\d+), nothing to do (\d+); link generation (\d+|\?) x(\d+|\?)$') { return }
@@ -1483,6 +1499,7 @@ function Read-RunLog([string]$Path) {
         # Frame-rate cap & pacing
         FpsCapEffective = ''; FpsCapSource = ''; TitleFrameRateCap = ''; FrameIntervalMs = $null; FrameIntervalTitleMs = $null; FrameIntervalOverridden = $false; LowFpsCapWarning = ''
         # Audio endpoint / WASAPI stall detection
+        Playthrough = ''
         AudioEndpoint = ''; AudioStalled = $false; AudioFallback = $false; AudioCameBack = 0; AudioDry = 0; AudioDryMs = 0; AudioDryWhy = ''; AudioDryWorst = -1; AudioLateVoices = 0; AudioCutVoices = 0
         # Button icons: what the start picked and why the title may keep its Xbox icons
         Prompts = ''; PromptsWarn = ''
@@ -1540,7 +1557,7 @@ function Read-RunLog([string]$Path) {
         # What versions from 3.4.8 on say (Read-NewsLine), and the lines of it that older ones write too
         News = $null; LoadSecs = 0.0; LoadDrive = ''; LoadDrivePct = 0; ViewHighest = [int64]0; ViewLimit = [int64]0; ViewsPast = [int64]0; ViewsRefused = [int64]0; ViewsStagedFull = $false
         # Every five-second look at the world (Read-SpeedLook), and what the driver says of the card's clock (cardclock.rs)
-        SpeedLooks = (New-Object System.Collections.Generic.List[object]); SpeedLookOpen = $false; CardClock = $null; Dlss5 = @{}
+        SpeedLooks = (New-Object System.Collections.Generic.List[object]); SpeedLookOpen = $false; CardClock = $null; Dlss5 = @{}; Amdnr = @{}
         # Other programs' DLLs inside the game (Read-GuestNames)
         Guests = @() }
     $stampRe = [regex]'^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)Z\s+([A-Z]+)\s+(\S+?):\s(.*)$'
@@ -2305,6 +2322,11 @@ function Read-RunLog([string]$Path) {
             $r.Prompts = "controls $($Matches[1]), icons $($Matches[2])"
         } elseif ($msg -match 'prompts: (unknown game build, no icon hook|icon hook refused)') {
             $r.PromptsWarn = $Matches[1]
+        }
+        # (Its id, never the name the player gave it.)
+        if ($nt -eq 'victory::run' -and $msg.StartsWith('saves: ')) {
+            if ($msg -match '^saves: a playthrough of its own is played\b.*\bplaythrough=(p[\d-]+)') { $r.Playthrough = "playthrough $($Matches[1]), with its own saves" }
+            elseif ($msg.StartsWith('saves: the first playthrough is played instead')) { $r.Playthrough = 'the first playthrough, because the chosen one could not be used' }
         }
         if ($nt -eq 'victory_hle::modules::wasapi') {
             $audioName = ''
@@ -3650,28 +3672,28 @@ VICTORY_FRAME_RATE VICTORY_FSR_FRAMEGEN VICTORY_GAME_DIR VICTORY_HOME VICTORY_HW
 VICTORY_LOG_FILE VICTORY_MENU_ARGS VICTORY_MENU_DLSS VICTORY_MENU_FPS VICTORY_MENU_FRAMEGEN
 VICTORY_MENU_PLAY VICTORY_MENU_RES VICTORY_MESH_REST VICTORY_PC_FSR VICTORY_READ_BOUNCE
 VICTORY_REFLEX VICTORY_REPORT_DETAILS VICTORY_STREAMLINE_DIR VICTORY_TEARING VICTORY_TEST_VENDOR
-VICTORY_UPSCALER VICTORY_VFG_X VICTORY_VSYNC XIAOHU_ADAPTER XIAOHU_AMD_BVH_FENCES
+VICTORY_UPSCALER VICTORY_VFG_X VICTORY_VSYNC XIAOHU_ADAPTER XIAOHU_AMDNR XIAOHU_AMD_BVH_FENCES
 XIAOHU_AMD_COHERENT_VIEWS XIAOHU_AMD_COMPARE_SPLIT XIAOHU_AMD_COMPILER_GUARD
 XIAOHU_AMD_GLASS_PREPASS XIAOHU_AMD_HEAP_FIRST_LANE XIAOHU_AMD_HEAP_INDEX_SPLIT
 XIAOHU_AMD_JOIN_EDGES XIAOHU_AMD_LEAVE_OUT XIAOHU_AMD_LOOP_EXIT XIAOHU_AMD_NO_LIVE_QUADS
 XIAOHU_AMD_SAMPLER_GUARD XIAOHU_AMD_TRY XIAOHU_AMD_WAVE32_FALLBACK XIAOHU_AMD_WAVE32_LANE_MASK
 XIAOHU_AMD_WORKER_CAP XIAOHU_CORES XIAOHU_HYBRID_POOLS XIAOHU_HYBRID_POOL_ROOM XIAOHU_HYBRID_ANY_PROCESSOR XIAOHU_ANY_PROCESSOR_WRAP XIAOHU_KEEP_LIGHT_PRIORITY XIAOHU_KEEP_ONE_SHOT_YIELD XIAOHU_MAP_LOCK_CEILING XIAOHU_FEW_CORES_COMPILERS XIAOHU_FEW_CORES_QUIET XIAOHU_FEW_CORES_RECORDERS XIAOHU_FEW_CORES_READERS XIAOHU_FEW_CORES_BURSTS XIAOHU_DSTORAGE_LOAD_PRIORITY XIAOHU_CONSOLE_QUICK_EDIT XIAOHU_HYBRID_PIN_ROOM XIAOHU_KEEP_PRIORITY_BOOST XIAOHU_ALIAS_SHARE XIAOHU_KEPT_TRIM_BOUND XIAOHU_PRESSURE_STEP_TIME XIAOHU_LOCK_CEILING
 XIAOHU_AMD_SCALAR_CLAMP XIAOHU_AMD_RQ_LANE_GUARD XIAOHU_AMD_GUARD_WAITS XIAOHU_COMPILE_JOURNAL XIAOHU_AMD_WHOLE_TILES XIAOHU_AMD_CAP_LAUNCHER XIAOHU_RT_MAX_BATCH XIAOHU_HEAP_PASS_PRERESOLVE XIAOHU_TEX_OBJ_AHEAD XIAOHU_BARRIER_KEEP_INDIRECT_READS XIAOHU_INDIRECT_SEPARATE_COUNT XIAOHU_GEOMETRY_WHOLE XIAOHU_REPLACE_LOOP_BOUNDS XIAOHU_FOLIAGE_SHORT_WIND XIAOHU_PASSES_AHEAD XIAOHU_FIRST_START XIAOHU_FSR_FG_VERSION XIAOHU_FSR_VERSION XIAOHU_REPLACE_SHORT_CHAIN XIAOHU_GROUP_VOTE XIAOHU_REPLACE_PAIR_HALVES
-XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
-XIAOHU_CLEAR_BARS_ONLY XIAOHU_FG_BESIDE XIAOHU_FG_HOLD XIAOHU_HOLD_RULE XIAOHU_LET_GO_JOINED XIAOHU_LIST_WORDS XIAOHU_MESH_FLAT XIAOHU_USER_TABLE_HOT XIAOHU_SHIFT_WORDS XIAOHU_QUEUE_BESIDE XIAOHU_GI_FILL_FAST XIAOHU_GI_FILL_SKIP XIAOHU_TWIN_ONE_PLANE XIAOHU_DEPTH_UPSCALE_LAZY XIAOHU_DEPTH_COPY_LISTS XIAOHU_DEPTH_COPY_DIRECT XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_BRAIN_NEURAL XIAOHU_TICK_TRACE XIAOHU_SKIP_HIDDEN XIAOHU_UNSEEN_WHERE XIAOHU_UNSEEN_CHECK XIAOHU_TIGHT_WHERE XIAOHU_TIGHT_CHECK XIAOHU_CONSOLE_PACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD XIAOHU_FUSE_GROUPS XIAOHU_REPLACE_CANDIDATES XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_ALL XIAOHU_FG_EVEN_KEEP XIAOHU_FG_EVEN_MVFG XIAOHU_FG_EVEN_MISSED XIAOHU_FG_EVEN_FOLLOW XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH XIAOHU_BUS_BESIDE XIAOHU_EMPTY_INTERFACE XIAOHU_FILL_WAITS XIAOHU_LANES XIAOHU_LANE_GUARD XIAOHU_LONG_FIRST XIAOHU_SHADER_REPLACE_MATCH XIAOHU_TUNE
+XIAOHU_PHONE_PHOTOS XIAOHU_UPLOAD_HEAP_AHEAD XIAOHU_REPLACE_AMD_SET XIAOHU_CACHE_DIR XIAOHU_CARD_TIMES XIAOHU_DIAG_DRAWPAIRS XIAOHU_DIAG_FENCE
+XIAOHU_CLEAR_BARS_ONLY XIAOHU_FG_BESIDE XIAOHU_FG_HOLD XIAOHU_HOLD_RULE XIAOHU_LIMIT_AT_TICK XIAOHU_LET_GO_JOINED XIAOHU_LIST_WORDS XIAOHU_MESH_FLAT XIAOHU_USER_TABLE_HOT XIAOHU_SHIFT_WORDS XIAOHU_QUEUE_BESIDE XIAOHU_GI_FILL_FAST XIAOHU_GI_FILL_SKIP XIAOHU_TWIN_ONE_PLANE XIAOHU_DEPTH_UPSCALE_LAZY XIAOHU_DEPTH_COPY_LISTS XIAOHU_DEPTH_COPY_DIRECT XIAOHU_BRAIN XIAOHU_BRAIN_PARTS XIAOHU_BRAIN_NEURAL XIAOHU_TICK_TRACE XIAOHU_SKIP_HIDDEN XIAOHU_FRESH_AUTOSAVE XIAOHU_FRESH_AUTOSAVE_MINUTES XIAOHU_FRESH_AUTOSAVE_AT_START XIAOHU_UNSEEN_WHERE XIAOHU_UNSEEN_CHECK XIAOHU_TIGHT_WHERE XIAOHU_TIGHT_CHECK XIAOHU_CONSOLE_PACE XIAOHU_SAVED_PLACE XIAOHU_FAST_DETAIL XIAOHU_LOAD_GOVERNOR XIAOHU_PRESET_KEY XIAOHU_ROAD_AHEAD XIAOHU_FUSE_GROUPS XIAOHU_REPLACE_CANDIDATES XIAOHU_AMBIENT_ROOM_NEAR XIAOHU_FG_AUTO XIAOHU_FG_EVEN_ALL XIAOHU_FG_EVEN_KEEP XIAOHU_FG_EVEN_MVFG XIAOHU_FG_EVEN_MISSED XIAOHU_FG_EVEN_FOLLOW XIAOHU_FG_EVEN_SHOW XIAOHU_FG_EVEN_SHOW_MULTI XIAOHU_FG_EVEN_SHOW_QUICK XIAOHU_FG_EVEN_SHOW_VSYNC XIAOHU_GI_FRESH XIAOHU_REFL_RAYS_HIGH XIAOHU_BUS_BESIDE XIAOHU_EMPTY_INTERFACE XIAOHU_FILL_WAITS XIAOHU_LANES XIAOHU_LANE_GUARD XIAOHU_LONG_FIRST XIAOHU_SHADER_REPLACE_MATCH XIAOHU_TUNE
 XIAOHU_DIAG_HLE_CALLS XIAOHU_DIAG_MAINWAKE XIAOHU_DIAG_P1_OPS XIAOHU_DIAG_PAGING
 XIAOHU_VIS_AUDIT XIAOHU_DIAG_PSO_FIRST XIAOHU_DIAG_THINQUEUE XIAOHU_DIAG_TOPOLOGY XIAOHU_FPS_CAP
 XIAOHU_FRAME_GENERATION XIAOHU_FRAME_INTERVAL_MS XIAOHU_FRAME_INTERVAL_US XIAOHU_FRAME_RATE
 XIAOHU_HITCH_EXPLAIN XIAOHU_HOME XIAOHU_HW_RT XIAOHU_HYBRID_JOB_ROOM XIAOHU_INTEL_CMD_SIG_UNLOCK XIAOHU_INTEL_COPY_GUARD
 XIAOHU_INTEL_IGC_LOCK XIAOHU_INTEL_MAX_CS_DXIL_KB XIAOHU_INTEL_MESH_REST
-XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_RELAY_FETCH_TRIM XIAOHU_IDLE_RELEASE_APART XIAOHU_RELEASE_OVERFLOW_APART XIAOHU_PLACED_FREE_UNLOCKED XIAOHU_WC_HEAP_APART XIAOHU_PAGER_COMMIT_APART XIAOHU_CARD_CLOCK_LEAN XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_MINIMISED_FPS XIAOHU_COVER_FOLLOW XIAOHU_CLIP_REAL_PIXELS XIAOHU_SL_SAME_CARD XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
+XIAOHU_TEX_LEND XIAOHU_TEX_WORKER_ROOM XIAOHU_BORDERLESS_FOLLOW XIAOHU_BORDERLESS_FOLLOW_CORNER XIAOHU_RELAY_FETCH_TRIM XIAOHU_IDLE_RELEASE_APART XIAOHU_RELEASE_OVERFLOW_APART XIAOHU_PLACED_FREE_UNLOCKED XIAOHU_WC_HEAP_APART XIAOHU_PAGER_COMMIT_APART XIAOHU_CARD_CLOCK_LEAN XIAOHU_TEARING_REFUSALS XIAOHU_SESSION_END XIAOHU_MINIMISED_FPS XIAOHU_LOADING_FPS XIAOHU_FULL_POOL_GUARD XIAOHU_PHONE_LIGHT XIAOHU_HANDBRAKE_PROMPTS XIAOHU_COVER_FOLLOW XIAOHU_CLIP_REAL_PIXELS XIAOHU_SL_SAME_CARD XIAOHU_DLSS_NR XIAOHU_DLSS_NR_SCALE
 XIAOHU_INTEL_NO_BACKGROUND_WORK XIAOHU_INTEL_SINGLE_SUBMIT XIAOHU_LOG XIAOHU_LOG_FILE
 XIAOHU_MENU_ARGS XIAOHU_NO_MODS XIAOHU_REFLEX XIAOHU_REPORT_DIAGNOSTICS XIAOHU_TEARING XIAOHU_POOL_MAKE_APART XIAOHU_OWNED_UPLOAD_SLOTS
-XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VSYNC' -split '\s+'
+XIAOHU_TEST_VENDOR XIAOHU_UPSCALER XIAOHU_VIEW_MENU XIAOHU_VSYNC' -split '\s+'
 $reportSettingNames = 'aniso_16 display_mode dlss_nr dlss_rr_shadows draw_scale film_grain frame_warp lens_flares load_tip
 even_frames steady_shadows reflection_rays room_light
-graphics_preset fg_by_load adaptive_frame neural_forecast skip_hidden tune_pc steady_fps fast_detail road_ahead console_pace
-performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise vignette
+graphics_preset fg_by_load adaptive_frame neural_forecast skip_hidden phone_photos tune_pc steady_fps fast_detail road_ahead console_pace fresh_autosave saved_place
+performance_preset reflection_calm screen_gradient shadow_sharpness skip_intro upscaler_stabilise view_menu vignette
 alpha_transmission antilag2 async_compute_enabled bvh_quality damage_models_enabled decal_quality
 decoration_texture_shift deepsurface_quality desired_fps directional_screen_space_shadow_quality
 directional_shadow_quality dlss_preset ds5_icons ds5_triggers exposure first_person fps_pill
@@ -4349,9 +4371,13 @@ function Format-NewsNumbers($Run, $Link = $null) {
         $said5 = foreach ($kind in 'file', 'answer', 'made', 'first', 'minute', 'stopped') { if ($Run.Dlss5[$kind]) { $Run.Dlss5[$kind] } }
         $out.Add("  DLSS 5: $($said5 -join ' | ')")
     }
+    if ($Run.Amdnr -and $Run.Amdnr.Count) {
+        $saidA = foreach ($kind in 'found', 'loaded', 'frames', 'through') { if ($Run.Amdnr[$kind]) { $Run.Amdnr[$kind] } }
+        $out.Add("  AMDNR: $($saidA -join ' | ')")
+    }
     if ($w.Long) {
         $l = $w.Long
-        $out.Add("  long frames: $($l.N) in $(& $f1 (Get-WorldMinutes $Run)) min, $($l.Ms) ms lost: others $($l.Others) ($($l.OthersMs)), card $($l.Card) ($($l.CardMs)), made $($l.Made) ($($l.MadeMs)), unnamed $($l.Unnamed) ($($l.UnnamedMs))")
+        $out.Add("  long frames: $($l.N) in $(& $f1 (Get-WorldMinutes $Run)) min, $($l.Ms) ms lost: others $($l.Others) ($($l.OthersMs)), card $($l.Card) ($($l.CardMs)), made $($l.Made) ($($l.MadeMs)), unnamed $($l.Unnamed) ($($l.UnnamedMs))$($l.More)")
         if ($w.Longest) {
             $o = $w.Longest
             $out.Add("  longest: $(& $f1 $o.Ms) ms: heaps $(& $f1 $o.Heaps), pipelines $(& $f1 $o.Pipes), card $(& $f1 $o.Card), submissions $(& $f1 $o.Subs), $($o.Reads) reads $(& $f1 $o.ReadMs)$(if ($o.Textures -ge 0) { ", $($o.Textures) textures" })$(if ($o.After -ge 0) { "; $(& $f1 $o.After) s after a load" })")
@@ -4854,6 +4880,7 @@ function Get-ReportLines([string]$LogPath, [string]$Game, [int]$OverrideWinBuild
         $settingsLine = Get-SettingsSummary $run
         if ($settingsLine) { & $say "Settings:  $settingsLine" }
     } catch { }
+    if ($run.Playthrough) { & $say "Playing:   $($run.Playthrough)" }
     try {
         if ($run.AudioEndpoint -or $run.AudioStalled) {
             $aName = Format-SoundDevice $run.AudioEndpoint
@@ -6384,6 +6411,14 @@ function Invoke-SelfTest {
         if ($audioDryRep.IndexOf('Audio:     speakers (ok; ran dry 3x, 100 ms in all; the longest: all processors were taken; decoder late 7x; single sounds cut 2x)') -lt 0) {
             $bad++; Write-Host "a sound device that ran dry is not reported:`n$audioDryRep"
         }
+        $ptLog = Join-Path $dir 'victory-nvidia-playthrough.log'
+        $ptHead = '# xiaohu=v3.0 exe=victory.exe console=series-s build=release switches: VICTORY_DLSS=1'
+        foreach ($pt in @(@(' INFO xiaohu::run: saves: a playthrough of its own is played playthrough=p20261226-133712', 'Playing:   playthrough p20261226-133712, with its own saves'),
+                @(' WARN xiaohu::run: saves: the first playthrough is played instead of the chosen one: its name is lost', 'Playing:   the first playthrough, because'))) {
+            [IO.File]::WriteAllLines($ptLog, @($ptHead, "$(& $st 1) $($pt[0])"), (New-Object Text.UTF8Encoding($false)))
+            $script:Log = $ptLog; $script:GameDir = ''; $script:NoSave = $true
+            if (((@(Invoke-Report)) -join "`n").IndexOf($pt[1]) -lt 0) { $bad++; Write-Host "the playthrough is not in the report: $($pt[1])" }
+        }
         # Unquoted tracing Display (%name) format emitted by wasapi.rs on real runs.
         $audioOkLog = Join-Path $dir 'victory-nvidia-audiook.log'
         $audioOkRows = @(
@@ -7182,7 +7217,7 @@ function Invoke-SelfTest {
         }
         # The line of long_frames.rs: frames and ms by cause (made, card, others, unnamed), processors held, the longest's heaps and pipelines.
         $nwLong = { param([int[]]$n, [double[]]$held = @(8.0, 1.5, 8.7, 1.3), [string]$heaps = '0.0', [string]$pipes = '0.0', [string]$landed = '1.2')
-            $t = "memory or pipelines made on a frame thread $($n[0]) ($($n[0] * 40) ms), the card $($n[1]) ($($n[1] * 40) ms), the rest of the PC on the processors $($n[2]) ($($n[2] * 40) ms), unnamed $($n[3]) ($($n[3] * 40) ms)"
+            $t = "memory or pipelines made on a frame thread $($n[0]) ($($n[0] * 40) ms), the card $($n[1]) ($($n[1] * 40) ms), the rest of the PC on the processors $($n[2]) ($($n[2] * 40) ms), unnamed $($n[3]) ($($n[3] * 40) ms), our work on submissions 0 (0 ms), the present call 0 (0 ms), a PC as full as ever 0 (0 ms)"
             $sum = $n[0] + $n[1] + $n[2] + $n[3]
             $h = @($held | ForEach-Object { $_.ToString('0.0', $inv) })
             & $nwRow 500 ("INFO xiaohu_gpu::long_frames: long frames: $sum over 40 ms, $($sum * 40) ms lost over the usual 25.0; $t; the longest, frame 4200, took 105.0 ms: $heaps ms heaps made, $pipes ms pipelines waited for, 0.0 ms waiting for the card, 6.5 ms work on submissions, 3 storage reads (7.0 ms); since the start $sum, $($sum * 40) ms: $t; " +
@@ -7242,6 +7277,9 @@ function Invoke-SelfTest {
                     (& $nwRow 301 "INFO xiaohu_gpu::dlss_nr: DLSS 5: NVIDIA's answer: it can run here available=Some(1) driver=`"621.47`"")
                     (& $nwRow 302 'INFO xiaohu_gpu::dlss_nr: DLSS 5: the last minute pictures=100 card_ms=9.00'); (& $nwRow 303 'INFO xiaohu_gpu::dlss_nr: DLSS 5: the last minute pictures=3000 card_ms=8.10')); Want = @()
                 Numbers = @("  DLSS 5: nvngx_dlssnr.dll found, signed by NVIDIA version=`"310.9.16.0`" ms=900 | NVIDIA's answer: it can run here available=Some(1) driver=`"621.47`" | the last minute pictures=3000 card_ms=8.10") }
+            @{ Name = 'AMDNR with a copy of the player'; Rows = @((& $nwRow 2 'INFO xiaohu::amdnr: AMDNR: found in the slot (a copy of the player''s, not part of xiaohu): OptiScaler.dll named=true')
+                    (& $nwRow 2 'WARN xiaohu::amdnr: AMDNR: not loaded: the last 2 starts with it ended early')); Want = @()
+                Numbers = @("  AMDNR: found in the slot (a copy of the player's, not part of xiaohu): OptiScaler.dll named=true | not loaded: the last 2 starts with it ended early") }
             @{ Name = 'no resizable bar'; Rows = @(); Fps = '30.0'; Busy = 97; Bar = $true; Want = @('1. The graphics card sets the pace*at 30 rendered*', '2. Resizable BAR is off.*BIOS*') }
             @{ Name = 'over the budget, slower then'; Rows = @(& $nwSwing); Want = @("1. The graphics card's memory was full*A frame took 25% longer then than at other times of this run*smaller output size*") }
             @{ Name = 'our own long frames'; Rows = @(& $nwLong @(0, 0, 2, 40) @(5.0, 1.5, 8.7, 1.3) '0.0' '0.0' '9.0'); Want = @('1. The game had 42 long frames*nothing on your PC explains most of them. Many textures were loaded during them. You need not change anything*') }

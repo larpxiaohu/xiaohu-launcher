@@ -1776,8 +1776,10 @@ enum SpatialPass {
     Null,
 }
 
-/// Whether the title's end of a pass goes to the host's stream.
-fn end_reaches_host(pass: SpatialPass, null_active: bool) -> bool {
+/// Whether what the title asks for within a pass, and its end, goes to the
+/// host's stream: where the pass was begun. The host refuses objects outside a
+/// pass of its own, and the sink can change under the title at any moment.
+fn pass_reaches_host(pass: SpatialPass, null_active: bool) -> bool {
     match pass {
         SpatialPass::Host => true,
         SpatialPass::Null => false,
@@ -2755,7 +2757,7 @@ extern "system" fn ss_get_avail_dynamic(this: *mut SpatialStreamProxy, out: *mut
     }
     {
         let st = lock(unsafe { &(*this).state });
-        if st.null_active.load(Ordering::Acquire) {
+        if !pass_reaches_host(st.pass, st.null_active.load(Ordering::Acquire)) {
             unsafe { out.write(st.max_dynamic) };
             return S_OK;
         }
@@ -2813,33 +2815,35 @@ extern "system" fn ss_start(this: *mut SpatialStreamProxy) -> HRESULT {
     hr
 }
 
-extern "system" fn ss_stop(this: *mut SpatialStreamProxy) -> HRESULT {
-    let bypass = {
-        let st = lock(unsafe { &(*this).state });
-        st.watchdog_stop.store(true, Ordering::Release);
-        st.null_active.load(Ordering::Acquire)
-    };
-    if bypass {
+/// `Stop` (slot 6) or `Reset` (7) of the host's stream. It was started unless
+/// silence was asked for from the beginning, so it gets them behind the silent
+/// stand-in too: one left running refuses the title's next `Start`. What a
+/// stalled one answers does not concern the title, which had its silence.
+fn halt_host_stream(host: *mut Host, slot: usize, mode: FallbackMode, null_active: bool) -> HRESULT {
+    if mode == FallbackMode::ForceNull {
         return S_OK;
     }
     let _hitch = xiaohu_gpu::hitch_audio();
-    let host = unsafe { (*this).host };
-    let f: extern "system" fn(*mut Host) -> HRESULT = unsafe { Host::method(host, 6) };
-    f(host)
+    let f: extern "system" fn(*mut Host) -> HRESULT = unsafe { Host::method(host, slot) };
+    let hr = f(host);
+    if null_active { S_OK } else { hr }
+}
+
+extern "system" fn ss_stop(this: *mut SpatialStreamProxy) -> HRESULT {
+    let (mode, null_active) = {
+        let st = lock(unsafe { &(*this).state });
+        st.watchdog_stop.store(true, Ordering::Release);
+        (st.mode, st.null_active.load(Ordering::Acquire))
+    };
+    halt_host_stream(unsafe { (*this).host }, 6, mode, null_active)
 }
 
 extern "system" fn ss_reset(this: *mut SpatialStreamProxy) -> HRESULT {
-    let bypass = {
+    let (mode, null_active) = {
         let st = lock(unsafe { &(*this).state });
-        st.null_active.load(Ordering::Acquire)
+        (st.mode, st.null_active.load(Ordering::Acquire))
     };
-    if bypass {
-        return S_OK;
-    }
-    let _hitch = xiaohu_gpu::hitch_audio();
-    let host = unsafe { (*this).host };
-    let f: extern "system" fn(*mut Host) -> HRESULT = unsafe { Host::method(host, 7) };
-    f(host)
+    halt_host_stream(unsafe { (*this).host }, 7, mode, null_active)
 }
 
 extern "system" fn ss_begin_updating(
@@ -2890,7 +2894,7 @@ extern "system" fn ss_end_updating(this: *mut SpatialStreamProxy) -> HRESULT {
     {
         let mut st = lock(unsafe { &(*this).state });
         let pass = std::mem::replace(&mut st.pass, SpatialPass::None);
-        if !end_reaches_host(pass, st.null_active.load(Ordering::Acquire)) {
+        if !pass_reaches_host(pass, st.null_active.load(Ordering::Acquire)) {
             return S_OK;
         }
     }
@@ -2910,7 +2914,7 @@ extern "system" fn ss_activate_object(
     }
     {
         let st = lock(unsafe { &(*this).state });
-        if st.null_active.load(Ordering::Acquire) {
+        if !pass_reaches_host(st.pass, st.null_active.load(Ordering::Acquire)) {
             let byte_len = (st.max_frames as usize)
                 .saturating_mul(st.bytes_per_sample as usize)
                 .max(1920);
@@ -3266,9 +3270,9 @@ mod tests {
     #[test]
     fn the_end_of_a_spatial_pass_goes_where_it_began() {
         for null_active in [false, true] {
-            assert!(end_reaches_host(SpatialPass::Host, null_active));
-            assert!(!end_reaches_host(SpatialPass::Null, null_active));
-            assert_eq!(end_reaches_host(SpatialPass::None, null_active), !null_active);
+            assert!(pass_reaches_host(SpatialPass::Host, null_active));
+            assert!(!pass_reaches_host(SpatialPass::Null, null_active));
+            assert_eq!(pass_reaches_host(SpatialPass::None, null_active), !null_active);
         }
     }
 
@@ -3615,6 +3619,108 @@ mod tests {
         ss_release(stream);
         assert_eq!(signalled, WAIT_OBJECT_0);
         assert!(OwnEvent::of(0).is_none());
+    }
+
+    /// The watchdog changes the sink in the middle of the title's pass: what the
+    /// title asks for until its end still goes where the pass was begun. And the
+    /// host's stream is stopped and reset behind the silent stand-in too.
+    #[test]
+    fn a_change_of_the_sink_does_not_reach_into_a_pass() {
+        static OBJECTS: AtomicU32 = AtomicU32::new(0);
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static HALTS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn object(_: *mut c_void, _: u32, out: *mut *mut c_void) -> HRESULT {
+            OBJECTS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the caller passes a local.
+            unsafe { out.write(std::ptr::null_mut()) };
+            S_OK
+        }
+        extern "system" fn available(_: *mut c_void, out: *mut u32) -> HRESULT {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the caller passes a local.
+            unsafe { out.write(7) };
+            S_OK
+        }
+        extern "system" fn halt(_: *mut c_void) -> HRESULT {
+            HALTS.fetch_add(1, Ordering::Relaxed);
+            0x8889_0004_u32 as i32 // AUDCLNT_E_DEVICE_INVALIDATED
+        }
+        extern "system" fn stream(
+            _: *mut c_void,
+            _: *const c_void,
+            _: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            static STREAM: Fake<11> = Fake {
+                vtable: &Vtable([
+                    fake_ok as *const c_void,
+                    fake_ok as *const c_void,
+                    fake_ok as *const c_void,
+                    available as *const c_void,
+                    fake_ok as *const c_void,
+                    fake_ok as *const c_void,
+                    halt as *const c_void,
+                    halt as *const c_void,
+                    fake_ok as *const c_void,
+                    fake_ok as *const c_void,
+                    object as *const c_void,
+                ]),
+            };
+            // SAFETY: the shipped code passes a local, and nobody writes to the object.
+            unsafe { out.write((&raw const STREAM).cast_mut().cast()) };
+            S_OK
+        }
+        static HOST: Fake<11> = Fake {
+            vtable: &Vtable([
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                fake_frames as *const c_void,
+                fake_ok as *const c_void,
+                fake_ok as *const c_void,
+                stream as *const c_void,
+            ]),
+        };
+        let (hr, stream) = open_stream(&HOST, std::ptr::null_mut());
+        assert!(hr >= 0 && !stream.is_null());
+        // SAFETY: the stream just made, released at the end.
+        let state = Arc::clone(unsafe { &(*stream).state });
+        let null = |on: bool| lock(&state).null_active.store(on, Ordering::Release);
+        let mut count = 0u32;
+        for begun_null in [true, false] {
+            null(begun_null);
+            OBJECTS.store(0, Ordering::Relaxed);
+            ASKED.store(0, Ordering::Relaxed);
+            let none = std::ptr::null_mut();
+            assert_eq!(ss_begin_updating(stream, none, none), S_OK);
+            null(!begun_null);
+            let mut made: *mut c_void = std::ptr::null_mut();
+            assert_eq!(ss_activate_object(stream, 2, &mut made), S_OK);
+            assert_eq!(ss_get_avail_dynamic(stream, &mut count), S_OK);
+            let host_asked = u32::from(!begun_null);
+            assert_eq!(OBJECTS.load(Ordering::Relaxed), host_asked, "begun null: {begun_null}");
+            assert_eq!(ASKED.load(Ordering::Relaxed), host_asked, "begun null: {begun_null}");
+            assert_eq!(made.is_null(), !begun_null);
+            if !made.is_null() {
+                nso_release(made.cast());
+            }
+            assert_eq!(ss_end_updating(stream), S_OK);
+        }
+
+        null(true);
+        assert_eq!([ss_stop(stream), ss_reset(stream)], [S_OK; 2]);
+        assert_eq!(HALTS.load(Ordering::Relaxed), 2);
+        null(false);
+        assert!(ss_stop(stream) < 0, "without the stand-in the title is told");
+        // Never started, so never stopped.
+        lock(&state).mode = FallbackMode::ForceNull;
+        assert_eq!([ss_stop(stream), ss_reset(stream)], [S_OK; 2]);
+        assert_eq!(HALTS.load(Ordering::Relaxed), 3);
+        ss_release(stream);
     }
 
     /// A device from our own list is given to the title inside our proxies, and

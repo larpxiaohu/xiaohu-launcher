@@ -1305,6 +1305,35 @@ impl Stage {
         self.shader.native_meta()
     }
 
+    /// A compute stage of a program translated to `host`, with these root
+    /// constant buffer views (title root parameter, ours) and nothing else.
+    #[cfg(test)]
+    pub(crate) fn for_test(mut host: xiaohu_shader::emit::HostShader, root_cbvs: Vec<(u8, u32)>) -> Stage {
+        let translated = Translated {
+            code: super::Code::take(&mut host),
+            host,
+            replaced: false,
+            plan: std::sync::OnceLock::new(),
+        };
+        let shader = Shader::for_test("compute", "00000000000000d8", translated, None);
+        let plan = shader.translated().expect("given above").plan(&shader);
+        Stage {
+            shader,
+            user_data: None,
+            root_cbvs,
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            lean: false,
+            plan,
+        }
+    }
+
     /// Its host code (DXIL), made again if `super::evict_dxil` let it go.
     #[cfg(test)]
     pub(crate) fn dxil(&self) -> Result<Arc<[u8]>, String> {
@@ -3992,7 +4021,7 @@ fn pretranslate_pair_if_cold(stage_refs: &[(&Arc<Shader>, D3D12_SHADER_VISIBILIT
 /// thread), so even a fail-fast (`0xC0000409`) exit leaves the shader names in
 /// the log.
 #[inline]
-fn track_pipeline_call<T>(
+pub(super) fn track_pipeline_call<T>(
     pipeline_kind: &str,
     cached_blob: bool,
     blob_key: &[u8; 16],

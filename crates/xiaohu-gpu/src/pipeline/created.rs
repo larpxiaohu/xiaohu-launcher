@@ -85,7 +85,8 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn new(stream: bool) -> Record {
-        Record { shaders: Vec::new(), count: 0, state: stream.then(Vec::new) }
+        // Room for a usual creation (some 600 bytes), so that it grows no more.
+        Record { shaders: Vec::new(), count: 0, state: stream.then(|| Vec::with_capacity(1024)) }
     }
 
     pub(crate) fn shader(&mut self, s: &Shader) {
@@ -104,13 +105,18 @@ impl Record {
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
-        let mut data = Vec::new();
+        // The data goes in behind its type and a length written when it is known.
+        let start = state.len();
+        state.extend_from_slice(&kind.to_le_bytes());
+        state.extend_from_slice(&[0; 4]);
+        let data = &mut *state;
         if kind == INPUT_LAYOUT {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
             unsafe {
                 let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
                 if layout.pInputElementDescs.is_null() {
+                    state.truncate(start);
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
@@ -135,9 +141,8 @@ impl Record {
             // SAFETY: the caller's subobject; its data begins at +4.
             data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
         }
-        state.extend_from_slice(&kind.to_le_bytes());
-        state.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        state.extend_from_slice(&data);
+        let len = (state.len() - start - 8) as u32;
+        state[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
     }
 
     fn body(&self) -> Vec<u8> {
@@ -189,6 +194,30 @@ fn merge_sets<T: Eq + std::hash::Hash>(target: &mut HashSet<T>, mut incoming: Ha
 enum FileFingerprint {
     Missing,
     Present { len: u64, hash: blake3::Hash },
+    /// [`SHADERS_FILE`], by the hashes its containers have anyway: a hash
+    /// over them, in the file's order ([`containers_hash`]).
+    Containers { len: u64, hash: blake3::Hash },
+}
+
+/// One hash over those of the containers of a store, in its order. With the
+/// store's length it says every byte: a container's length goes before it.
+fn containers_hash<'a>(of: impl Iterator<Item = &'a blake3::Hash>) -> blake3::Hash {
+    let mut all = blake3::Hasher::new();
+    for hash in of {
+        all.update(hash.as_bytes());
+    }
+    all.finalize()
+}
+
+/// `XIAOHU_CATALOG_QUICK_CHECK=1`: a warm start hashes the containers' store
+/// once, not twice, and a save reads through only the catalog it appends to.
+fn quick_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON,
+        "XIAOHU_CATALOG_QUICK_CHECK",
+        "hash the stored shader containers once at a start and check only the catalog a save appends to",
+    )
 }
 
 impl FileFingerprint {
@@ -242,7 +271,41 @@ impl FileFingerprint {
                 }
                 read_total == len && hasher.finalize() == hash
             }
+            Self::Containers { len, hash } => {
+                len == whole && Self::containers_at(path, len).is_ok_and(|at| at == Some(hash))
+            }
         }
+    }
+
+    /// [`containers_hash`] of the store at `path`, one container in memory at
+    /// a time; `None` where it is no whole store of `len` bytes.
+    fn containers_at(path: &Path, len: u64) -> std::io::Result<Option<blake3::Hash>> {
+        let file = std::fs::File::open(path)?;
+        if file.metadata()?.len() != len {
+            return Ok(None);
+        }
+        let mut file = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut tag = [0; SHADERS_TAG.len()];
+        file.read_exact(&mut tag)?;
+        if tag != *SHADERS_TAG {
+            return Ok(None);
+        }
+        let mut left = len - tag.len() as u64;
+        let mut hashes = Vec::new();
+        let mut container = Vec::new();
+        while left > 0 {
+            let mut size = [0; 4];
+            file.read_exact(&mut size)?;
+            let size = u32::from_le_bytes(size);
+            let Some(rest) = left.checked_sub(4 + u64::from(size)) else {
+                return Ok(None);
+            };
+            left = rest;
+            container.resize(size as usize, 0);
+            file.read_exact(&mut container)?;
+            hashes.push(blake3::hash(&container));
+        }
+        Ok(Some(containers_hash(hashes.iter())))
     }
 }
 
@@ -382,6 +445,10 @@ struct Disk {
     whole: u64,
     pipeline_count: usize,
     shaders_whole: u64,
+    /// Whether each catalog was found to be as this run read it (or was read
+    /// again), which goes before its first append.
+    pipelines_checked: bool,
+    shaders_checked: bool,
     drawn: HashSet<String>,
     drawn_whole: u64,
     dispatched: HashSet<String>,
@@ -636,6 +703,19 @@ fn save_to(
     disk_guard: &mut Option<Disk>,
     noted_lock: &Mutex<Option<Noted>>,
 ) -> Option<std::io::Result<(usize, usize)>> {
+    save_in(dir, disk_guard, noted_lock, quick_check())
+}
+
+/// [`save_to`]. With `quick` each catalog is checked at the first save that
+/// has something to append to it, else both at the first save.
+fn save_in(
+    dir: &Path,
+    disk_guard: &mut Option<Disk>,
+    noted_lock: &Mutex<Option<Noted>>,
+    quick: bool,
+) -> Option<std::io::Result<(usize, usize)>> {
+    let (mut pipelines_checked, mut shaders_checked) =
+        disk_guard.as_ref().map_or((false, false), |d| (d.pipelines_checked, d.shaders_checked));
     let (
         has_work,
         mut need_pipelines,
@@ -644,6 +724,8 @@ fn save_to(
         need_drawn,
         pipelines_check,
         shaders_check,
+        check_pipelines,
+        check_shaders,
     ) = {
         let guard = noted_lock.lock().unwrap_or_else(|e| e.into_inner());
         let noted = guard.as_ref()?;
@@ -660,36 +742,36 @@ fn save_to(
             !noted.seeded_drawn,
             (noted.seeded_pipelines_fp, noted.seeded_whole),
             (noted.seeded_shaders_fp, noted.seeded_shaders_whole),
+            !pipelines_checked && (!quick || !noted.fresh.is_empty()),
+            !shaders_checked && (!quick || !noted.fresh_shaders.is_empty()),
         )
     };
     if !has_work {
         return None;
     }
 
-    // On the first save, verify that files seeded at startup still match what
+    // Before the first append, verify that files seeded at startup still match what
     // was read (no external append, truncation, torn tail, or same-length
     // replacement); if either changed, re-read it so `append` never truncates
     // another instance's records or misses containers.
     let mut force_pipelines = false;
     let mut force_shaders = false;
-    if disk_guard.is_none() {
-        if !need_pipelines {
-            let still_matches = pipelines_check
-                .0
-                .is_some_and(|fp| fp.matches_at(&dir.join(FILE), pipelines_check.1));
-            if !still_matches {
-                need_pipelines = true;
-                force_pipelines = true;
-            }
+    if check_pipelines && !need_pipelines {
+        let still_matches = pipelines_check
+            .0
+            .is_some_and(|fp| fp.matches_at(&dir.join(FILE), pipelines_check.1));
+        if !still_matches {
+            need_pipelines = true;
+            force_pipelines = true;
         }
-        if !need_shaders {
-            let still_matches = shaders_check
-                .0
-                .is_some_and(|fp| fp.matches_at(&dir.join(SHADERS_FILE), shaders_check.1));
-            if !still_matches {
-                need_shaders = true;
-                force_shaders = true;
-            }
+    }
+    if check_shaders && !need_shaders {
+        let still_matches = shaders_check
+            .0
+            .is_some_and(|fp| fp.matches_at(&dir.join(SHADERS_FILE), shaders_check.1));
+        if !still_matches {
+            need_shaders = true;
+            force_shaders = true;
         }
     }
 
@@ -732,6 +814,8 @@ fn save_to(
     if need_drawn {
         seed_drawn_in(noted_lock, &read_key_file(dir, DRAWN_FILE));
     }
+    pipelines_checked |= check_pipelines;
+    shaders_checked |= check_shaders;
 
     let (
         new,
@@ -745,9 +829,13 @@ fn save_to(
     ) = {
         let mut guard = noted_lock.lock().unwrap_or_else(|e| e.into_inner());
         let noted = guard.as_mut()?;
+        // What was put aside since the look above, for a catalog not checked
+        // yet, is left for the next save; no record goes before its containers.
+        let hold_shaders = !shaders_checked && !noted.fresh_shaders.is_empty();
+        let hold_pipelines = hold_shaders || !pipelines_checked;
         (
-            std::mem::take(&mut noted.fresh),
-            std::mem::take(&mut noted.fresh_shaders),
+            if hold_pipelines { Vec::new() } else { std::mem::take(&mut noted.fresh) },
+            if hold_shaders { Vec::new() } else { std::mem::take(&mut noted.fresh_shaders) },
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
             std::mem::take(&mut noted.fresh_dispatched),
@@ -760,11 +848,23 @@ fn save_to(
         whole: seeded_whole,
         pipeline_count: seeded_count,
         shaders_whole: seeded_shaders_whole,
+        pipelines_checked,
+        shaders_checked,
         drawn: HashSet::new(),
         drawn_whole: 0,
         dispatched: HashSet::new(),
         dispatched_loaded: false,
     });
+    // Checked just now, so nothing is appended yet: the lengths found there.
+    if check_pipelines {
+        disk.pipelines_checked = true;
+        disk.whole = seeded_whole;
+        disk.pipeline_count = seeded_count;
+    }
+    if check_shaders {
+        disk.shaders_checked = true;
+        disk.shaders_whole = seeded_shaders_whole;
+    }
     if new.is_empty()
         && new_shaders.is_empty()
         && new_quads.is_empty()
@@ -1104,12 +1204,20 @@ impl<'a> ListedShaders<'a> {
         let hashed = hash_shader_entries(&raw_entries);
         let mut entries = HashMap::with_capacity(hashed.len());
         let mut disk_shaders = HashSet::with_capacity(hashed.len());
+        let fp = if quick_check() && !bytes.is_empty() {
+            FileFingerprint::Containers {
+                len: bytes.len() as u64,
+                hash: containers_hash(hashed.iter().map(|(full, _, _)| full)),
+            }
+        } else {
+            FileFingerprint::from_bytes(bytes)
+        };
         for (full, offset, container) in hashed {
             let short = short_hash(full);
             disk_shaders.insert(short);
             entries.insert(short, (full, container, None, offset));
         }
-        seed_shaders_in(&NOTED, disk_shaders, whole, FileFingerprint::from_bytes(bytes), false);
+        seed_shaders_in(&NOTED, disk_shaders, whole, fp, false);
         Self(entries)
     }
 
@@ -2023,6 +2131,8 @@ mod tests {
             whole: 0,
             pipeline_count: 0,
             shaders_whole: 0,
+            pipelines_checked: true,
+            shaders_checked: true,
             drawn: HashSet::new(),
             drawn_whole: 0,
             dispatched: HashSet::new(),
@@ -2155,6 +2265,43 @@ mod tests {
         });
         assert_eq!(seen, 1);
         assert_eq!(whole, file.len() as u64);
+    }
+
+    /// What a record holds of each subobject, byte by byte: the files of
+    /// earlier runs are read by it.
+    #[test]
+    fn a_record_writes_type_length_and_data_of_each_subobject() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let name = CString::new("UV").unwrap();
+        let element = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+            SemanticIndex: 1,
+            Format: DXGI_FORMAT(2),
+            InputSlot: 3,
+            AlignedByteOffset: 4,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+            InstanceDataStepRate: 6,
+        };
+        let mut record = Record::new(true);
+        let mut layout = [0u64; 3];
+        let mut mask = [0u8; 8];
+        mask[4..].copy_from_slice(&0x55aa_u32.to_le_bytes());
+        // SAFETY: whole subobjects, the layout's elements alive over the calls.
+        unsafe {
+            record.subobject(9, mask.as_ptr(), 8);
+            // No elements: nothing of it is taken down.
+            record.subobject(INPUT_LAYOUT, layout.as_ptr().cast(), 24);
+            layout.as_mut_ptr().add(1).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: &element,
+                NumElements: 1,
+            });
+            record.subobject(INPUT_LAYOUT, layout.as_ptr().cast(), 24);
+            record.subobject(9, mask.as_ptr(), 8);
+        }
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mask = words(&[9, 4, 0x55aa]);
+        let state = [&mask[..], &words(&[INPUT_LAYOUT, 34, 1, 2]), b"UV", &words(&[1, 2, 3, 4, 1, 6]), &mask[..]].concat();
+        assert_eq!(record.body(), [&[0u8, 1][..], &state].concat());
     }
 
     #[test]
@@ -2434,6 +2581,62 @@ mod tests {
         assert_eq!(recs.len(), 3, "seeded record, externally appended record, and ours all kept");
     }
 
+    /// With `quick`, a save with nothing for a catalog leaves it unread (here
+    /// it could not be read), and the one that appends to it checks it first.
+    #[test]
+    fn a_quick_save_checks_a_catalog_only_before_it_appends_to_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch = DrawnTestDir::new();
+        let dir = &scratch.0;
+        let shaders: Vec<_> = [&b"quick container 1"[..], b"quick container 2", b"quick container 3"]
+            .iter()
+            .map(|bytes| super::super::shader("compute", bytes))
+            .collect();
+        let listed = |s: &Arc<Shader>| {
+            let mut r = Record::new(false);
+            r.shader(s);
+            let key = super::super::make::key_of(std::iter::once((s.stage, s.hash.as_str())), None);
+            let short = parse_shader_hash(&s.hash).unwrap();
+            ((parse_hex16(&key).unwrap(), r.body()), (short, s.container.to_vec()))
+        };
+        let [(r1, c1), (r2, c2), (r3, c3)] = [0, 1, 2].map(|i| listed(&shaders[i]));
+        let (list, store) = (dir.join(FILE), dir.join(SHADERS_FILE));
+        let list_whole = append(&list, 0, TAG, &[r1.clone()]).unwrap();
+        let store_whole = append(&store, 0, SHADERS_TAG, &[c1.clone()]).unwrap();
+        let noted = Mutex::new(Some(Noted::default()));
+        let list_fp = FileFingerprint::from_bytes(&std::fs::read(&list).unwrap());
+        seed_pipelines_in(&noted, HashSet::from([r1.0]), list_whole, list_fp, false);
+        let store_fp =
+            FileFingerprint::Containers { len: store_whole, hash: containers_hash([blake3::hash(&c1.1)].iter()) };
+        seed_shaders_in(&noted, HashSet::from([c1.0]), store_whole, store_fp, false);
+
+        // Only a drawn key: neither catalog is opened, though both are shut.
+        let mut disk = None;
+        noted.lock().unwrap().as_mut().unwrap().fresh_drawn.push("ab".repeat(16));
+        {
+            let shut = |path| std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+            let _shut = (shut(&list), shut(&store));
+            assert!(matches!(save_in(dir, &mut disk, &noted, true), Some(Ok((0, 1)))));
+        }
+        let state = disk.as_ref().unwrap();
+        assert!(!state.pipelines_checked && !state.shaders_checked);
+
+        // Another run's record and container, then ours: all are kept.
+        append(&list, list_whole, TAG, &[r2]).unwrap();
+        append(&store, store_whole, SHADERS_TAG, &[c2]).unwrap();
+        {
+            let mut noted = noted.lock().unwrap();
+            let noted = noted.as_mut().unwrap();
+            noted.fresh.push(r3);
+            noted.fresh_shaders.push(c3);
+        }
+        assert!(matches!(save_in(dir, &mut disk, &noted, true), Some(Ok((1, 3)))));
+        let (raw, stored) = (std::fs::read(&list).unwrap(), std::fs::read(&store).unwrap());
+        assert_eq!((parse(&raw).0.len(), parse(&raw).1), (3, raw.len() as u64));
+        let (kept, kept_whole) = scan_shader_entries(&stored);
+        assert_eq!((kept.len(), kept_whole), (3, stored.len() as u64));
+    }
+
     #[test]
     fn a_first_save_rereads_when_a_file_is_replaced_with_same_length_contents() {
         let a = super::super::shader("pixel", b"stored shader container A");
@@ -2451,6 +2654,10 @@ mod tests {
             let seeded_raw = std::fs::read(&path).unwrap();
             let fp = FileFingerprint::from_bytes(&seeded_raw);
             assert!(fp.matches_at(&path, whole), "mode={mode}: untouched seed matches");
+            let by_containers =
+                FileFingerprint::Containers { len: whole, hash: containers_hash([blake3::hash(&a.container)].iter()) };
+            assert!(by_containers.matches_at(&path, whole), "mode={mode}: and by its containers");
+            assert!(!by_containers.matches_at(&path, whole - 1), "a torn tail never matches");
 
             let replaced_path = dir.join("staged.bin");
             let replaced_whole = append(&replaced_path, 0, SHADERS_TAG, &[(hash_b, b.container.to_vec())]).unwrap();
@@ -2481,6 +2688,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(!fp.matches_at(&path, whole), "mode={mode}: same-length replacement detected");
+            assert!(!by_containers.matches_at(&path, whole), "mode={mode}: and by its containers");
 
             let noted = Mutex::new(Some(Noted::default()));
             seed_shaders_in(&noted, HashSet::from([hash_a]), whole, fp, false);

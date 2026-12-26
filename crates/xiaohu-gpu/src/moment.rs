@@ -523,6 +523,7 @@ pub fn sample(input: Input) {
     let view = if fresh(VIEW_MADE.load(Relaxed)) { unpack_view(VIEW.load(Relaxed)) } else { None };
     let signs = estimator.signs_before(input);
     let moment = estimator.step(input, view, f32::from_bits(CARD_SHARE.load(Relaxed)), dt);
+    crate::tick_trace::note_place(input.place, estimator.velocity);
     let signs = signs | if moment.jumped { crate::guard::sign::TELEPORT } else { 0 };
     if signs != 0 {
         crate::guard::note(signs);

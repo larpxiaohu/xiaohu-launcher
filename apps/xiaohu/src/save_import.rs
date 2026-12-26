@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use xiaohu_core::host_files::{copy_writable, remove_dir_all};
+use xiaohu_hle::playthroughs;
 use xiaohu_hle::settings::save_share;
 
 /// Default Xbox title ID (`7952987A`).
@@ -58,6 +59,10 @@ pub enum ImportError {
     GameRunning,
     /// The player's saves are still in `00000000`: the game would not show an import made here.
     PlaysOnZeroId,
+    /// Nobody can say which playthrough it would go into.
+    Playthrough(String),
+    /// The folder has the saves of several playthroughs, but not of the chosen one.
+    OtherPlaythrough,
     /// Filesystem, archive, or atomic swap failure.
     Failed(String),
 }
@@ -93,6 +98,12 @@ impl ImportError {
                 "Refused: the game is running and may save at any moment (or another import is not through yet). Close the game, then import again.".to_owned()
             }
             ImportError::PlaysOnZeroId => xiaohu_core::i18n::text("saves.import_on_zero_id").to_owned(),
+            ImportError::Playthrough(why) => {
+                format!("Refused: the chosen playthrough cannot be used ({why}). Choose one in the launcher, then import again.")
+            }
+            ImportError::OtherPlaythrough => {
+                "Refused: that folder holds several playthroughs, but not the one chosen now. Choose the playthrough it belongs to first, or select the one saves folder in it that you want.".to_owned()
+            }
             ImportError::Failed(why) if why.contains(save_share::RECOVERY_AT) => {
                 format!("Save import failed: {why}. The saves from before the import are in that folder.")
             }
@@ -448,9 +459,25 @@ pub fn import_save(
     title_id: &str,
     source: &Path,
 ) -> Result<ImportReport, ImportError> {
+    import_save_when(playthroughs::enabled(), data_dir, title_id, source)
+}
+
+/// [`import_save`], into the playthrough the next start plays when `grouped`.
+fn import_save_when(
+    grouped: bool,
+    data_dir: &Path,
+    title_id: &str,
+    source: &Path,
+) -> Result<ImportReport, ImportError> {
     let title_id = normalize_title_id(title_id)?;
-    let discovered = find_source(source, &title_id)?;
-    let title_dir = data_dir.join(&title_id);
+    let playthrough = playthroughs::chosen_when(grouped, data_dir, &title_id);
+    if grouped && let Some(why) = &playthrough.trouble {
+        return Err(ImportError::Playthrough(why.clone()));
+    }
+    // A copy made with several playthroughs: only the one that is chosen now, never the first in its place.
+    let own = playthroughs::in_a_copy(source, &title_id, &playthrough.id).map_err(|()| ImportError::OtherPlaythrough)?;
+    let discovered = find_source(own.as_deref().unwrap_or(source), &title_id)?;
+    let title_dir = playthrough.data_dir.join(&title_id);
     let backups_dir = title_dir.join(BACKUPS);
     let user = target_user();
     let scid = target_scid(&title_id);
@@ -458,6 +485,10 @@ pub fn import_save(
     let _in_use = save_share::import_beside_no_game(data_dir)
         .map_err(|e| ImportError::Failed(format!("could not lock the saves for import: {e}")))?
         .ok_or(ImportError::GameRunning)?;
+    // With the lock nobody chooses another one any more; somebody may have just before.
+    if playthroughs::chosen_when(grouped, data_dir, &title_id) != playthrough {
+        return Err(ImportError::GameRunning);
+    }
 
     match discovered {
         Source::Containers(from) => {
@@ -577,6 +608,10 @@ pub fn run(source: &Path, data_dir: Option<&Path>, title_id: &str) -> Result<()>
             if let Some(place) = &report.set_aside {
                 let said = xiaohu_core::i18n::format("saves.import_overtaken", &[&place.display()]);
                 println!("F1 import    : {said}");
+            }
+            let playthrough = playthroughs::chosen(&resolved_data, &title_id.trim().to_ascii_uppercase());
+            if !playthrough.is_first() {
+                println!("Playthrough  : {}", playthrough.name);
             }
             println!("Game settings: existing SettingsProfileSettings preserved.");
             Ok(())
@@ -886,6 +921,69 @@ mod tests {
         }
     }
 
+    /// With another playthrough chosen an import goes there and the first one stays as it
+    /// is; a backup made with both gives each its own.
+    #[test]
+    fn an_import_goes_into_the_chosen_playthrough() {
+        let root = TempDir::new("playthrough");
+        let data = root.path().join("data");
+        let ours = |data: &Path| {
+            data.join(DEFAULT_TITLE_ID).join("saves").join(target_user()).join(target_scid(DEFAULT_TITLE_ID))
+        };
+        make_container(&ours(&data), PLAYER, 5, "first player");
+        make_container(&ours(&data), SLOT_15, 9, "100 hours");
+        let id = playthroughs::make(&data, DEFAULT_TITLE_ID, "Zweite Runde").unwrap();
+        let second = playthroughs::chosen_when(true, &data, DEFAULT_TITLE_ID);
+        assert_eq!((second.id.as_str(), second.trouble), (id.as_str(), None));
+        let first_before = text_files(&data.join(DEFAULT_TITLE_ID).join("saves"));
+
+        let friend = root.path().join("friend/saves").join(target_user()).join(target_scid(DEFAULT_TITLE_ID));
+        make_container(&friend, PLAYER, 1, "their player");
+        make_container(&friend, SLOT_15, 1, "their autosave");
+        let report = import_save_when(true, &data, DEFAULT_TITLE_ID, &root.path().join("friend")).unwrap();
+        assert_eq!(report.destination, second.data_dir.join(DEFAULT_TITLE_ID).join("saves"));
+        assert_eq!(read_file(&ours(&second.data_dir).join(SLOT_15).join("v1/0")), "their autosave");
+        assert_eq!(text_files(&data.join(DEFAULT_TITLE_ID).join("saves")), first_before);
+
+        // A copy of the whole title folder, as the launcher backs it up.
+        let copy = root.path().join("backup");
+        copy_dir_counted(&data.join(DEFAULT_TITLE_ID), &copy).unwrap();
+        std::fs::write(ours(&second.data_dir).join(SLOT_15).join("v1/0"), "played on").unwrap();
+        import_save_when(true, &data, DEFAULT_TITLE_ID, &copy).unwrap();
+        assert_eq!(read_file(&ours(&second.data_dir).join(SLOT_15).join("v1/0")), "their autosave");
+        assert_eq!(text_files(&data.join(DEFAULT_TITLE_ID).join("saves")), first_before);
+
+        // One without the chosen playthrough never gives the first one's saves for it.
+        let third = playthroughs::make(&data, DEFAULT_TITLE_ID, "Third").unwrap();
+        assert_eq!(
+            import_save_when(true, &data, DEFAULT_TITLE_ID, &copy),
+            Err(ImportError::OtherPlaythrough)
+        );
+        assert!(!data.join(DEFAULT_TITLE_ID).join("playthroughs").join(third).join(DEFAULT_TITLE_ID).join("saves").exists());
+
+        // Back in the first one the backup gives the first one's saves.
+        playthroughs::choose(&data, DEFAULT_TITLE_ID, playthroughs::FIRST).unwrap();
+        std::fs::write(ours(&data).join(SLOT_15).join("v9/0"), "spoilt").unwrap();
+        import_save_when(true, &data, DEFAULT_TITLE_ID, &copy).unwrap();
+        assert_eq!(text_files(&data.join(DEFAULT_TITLE_ID).join("saves")), first_before);
+        // While the game runs: refused, as ever.
+        let _game = save_share::play_with_saves(&data, std::time::Duration::ZERO).unwrap();
+        assert_eq!(import_save_when(true, &data, DEFAULT_TITLE_ID, &copy), Err(ImportError::GameRunning));
+    }
+
+    fn text_files(dir: &Path) -> Vec<(PathBuf, String)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            if entry.path().is_dir() {
+                found.extend(text_files(&entry.path()));
+            } else {
+                found.push((entry.path(), String::from_utf8_lossy(&std::fs::read(entry.path()).unwrap()).into_owned()));
+            }
+        }
+        found.sort();
+        found
+    }
+
     #[test]
     fn restores_pre_start_and_zero_id_backup_folders_inside_save_backups() {
         let dest_home = TempDir::new("restore-backup-dir");
@@ -1104,6 +1202,22 @@ mod tests {
                 "refused before anything is staged"
             );
         }
+    }
+
+    #[test]
+    fn a_zip_with_two_playthroughs_is_refused_and_never_mixed() {
+        let below = format!("saves/{}/{}/", target_user(), target_scid(DEFAULT_TITLE_ID));
+        let other = format!("7952987A/playthroughs/p20261226-133712/7952987A/{below}");
+        let home = TempDir::new("two-playthroughs");
+        let (data_dir, ours) = home_with_saves(&home);
+        let mut entries = entries_of(&other, SLOT_15, 1, "the second one's autosave");
+        // One of them alone is taken as ever.
+        import_zip(&home, &data_dir, &entries).unwrap();
+        let before = text_files(&ours);
+        // No save is in both.
+        entries.extend(entries_of(&format!("7952987A/{below}"), SLOT_0, 9, "the first one's"));
+        assert_eq!(import_zip(&home, &data_dir, &entries), Err(ImportError::ManySets));
+        assert_eq!(text_files(&ours), before);
     }
 
     #[test]

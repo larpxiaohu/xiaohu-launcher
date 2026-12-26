@@ -552,7 +552,11 @@ fn record_adapter_metadata(
         device_id = desc.DeviceId;
         is_software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
     }
-    let told = adapter.and_then(crate::adapter_ids::told_ids).unwrap_or((vendor_id, device_id));
+    // The player's AMDNR is fed by our FSR: it names an NVIDIA card too, but nothing of NVIDIA's is there.
+    let told = adapter
+        .filter(|_| !crate::mfg::radeon_tool())
+        .and_then(crate::adapter_ids::told_ids)
+        .unwrap_or((vendor_id, device_id));
     ADAPTER_TOLD_VENDOR_ID.store(told.0, Relaxed);
     ADAPTER_TOLD_DEVICE_ID.store(told.1, Relaxed);
     ADAPTER_VENDOR_ID.store(vendor_id, Relaxed);

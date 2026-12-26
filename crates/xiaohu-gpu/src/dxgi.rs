@@ -1392,8 +1392,11 @@ pub fn mark_tearing_refused() {
 
 /// Queries whether the swap chain should enable `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`,
 /// honoring `XIAOHU_VSYNC` / `XIAOHU_TEARING` / `settings.ini` and `IDXGIFactory5::CheckFeatureSupport`.
+/// Not asked: whether tearing presents are refused at the moment ([`present_tearing_refused`]). The
+/// presents mind that themselves ([`effective_present_flags`]) until it is over, and a swap chain made
+/// without the flag in between would never tear again: no variable refresh for the rest of the run.
 pub fn tearing_allowed(factory: &IDXGIFactory2) -> bool {
-    if vsync_requested() || present_tearing_refused() {
+    if vsync_requested() {
         return false;
     }
     let Ok(factory5) = factory.cast::<IDXGIFactory5>() else {
@@ -1919,6 +1922,30 @@ mod tests {
         // As before.
         assert!(refusal_step(taken, 0, 1).1 && refusal_step(occluded, 0, 1).1);
         assert!(!refusal_step(refused, 0, 1).1);
+    }
+
+    /// A swap chain made while tearing is refused (the screens go dark or come back) can tear once it
+    /// is not refused any more.
+    #[test]
+    fn a_swap_chain_made_during_a_refusal_keeps_the_way_back_to_tearing() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "a_swap_chain_made_during_a_refusal_keeps_the_way_back_to_tearing",
+            &[("XIAOHU_VSYNC", "0"), ("XIAOHU_TEARING_REFUSALS", "3")],
+            || {
+                // SAFETY: plain object creation.
+                let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory2>() }) else {
+                    eprintln!("skipped: no DXGI here");
+                    return;
+                };
+                let supported = tearing_allowed(&factory);
+                mark_tearing_refused();
+                assert_eq!(tearing_allowed(&factory), supported, "the flag of the swap chain");
+                assert_eq!(effective_present_flags(true), DXGI_PRESENT(0), "refused: presented without");
+                forget_tearing_refusal();
+                assert_eq!(effective_present_flags(true), DXGI_PRESENT_ALLOW_TEARING, "and with it again");
+            },
+        );
     }
 
     #[test]

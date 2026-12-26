@@ -143,7 +143,7 @@ fn current_view(held: Option<FovView>) -> Option<FovView> {
     // (Asked either way, for the log.)
     let behind = || vehicle::play_stands_behind() || !play_only();
     let state = vehicle::gameplay_state();
-    view_now(state, crate::firstperson::on, held, behind)
+    view_now(state, crate::firstperson::in_view, held, behind)
 }
 
 /// [`current_view`] of `state`. Out of play the view `held` stays as long as play

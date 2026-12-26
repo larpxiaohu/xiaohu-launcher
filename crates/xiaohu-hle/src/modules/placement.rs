@@ -1147,22 +1147,43 @@ fn hint_background_worker() {
 
 /// Thread IDs of registered title and frame threads that the runtime compile
 /// watcher must never steer onto background offload cores.
-static PROTECTED_TIDS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+static PROTECTED_TIDS: Mutex<ProtectedTids> = Mutex::new(ProtectedTids { tids: BTreeMap::new(), registered: 0 });
+
+/// The protected threads, each with the number of its registration.
+struct ProtectedTids {
+    tids: BTreeMap<u32, u64>,
+    registered: u64,
+}
+
+impl ProtectedTids {
+    fn register(&mut self, tid: u32) {
+        self.registered += 1;
+        self.tids.insert(tid, self.registered);
+    }
+
+    /// Forgets the threads that have ended: Windows gives their ids to new
+    /// ones, a driver's compile thread among them. `live` is a list of the
+    /// process's threads taken after `before` registrations; a thread
+    /// registered since may be missing in it and stays.
+    fn forget_ended(&mut self, live: &BTreeSet<u32>, before: u64) {
+        if !live.is_empty() {
+            self.tids.retain(|tid, registration| *registration > before || live.contains(tid));
+        }
+    }
+}
+
+fn protected_tids() -> std::sync::MutexGuard<'static, ProtectedTids> {
+    PROTECTED_TIDS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn register_protected_tid(tid: u32) {
     if tid != 0 {
-        PROTECTED_TIDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(tid);
+        protected_tids().register(tid);
     }
 }
 
 fn is_protected_tid(tid: u32) -> bool {
-    PROTECTED_TIDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&tid)
+    protected_tids().tids.contains_key(&tid)
 }
 
 fn current_thread_id() -> u32 {
@@ -1408,6 +1429,7 @@ fn sweep_runtime_compile_threads(
     };
 
     let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
+    let registered = protected_tids().registered;
     let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
     let invalid = (-1isize) as *mut c_void;
     if snapshot.is_null() || snapshot == invalid {
@@ -1479,6 +1501,7 @@ fn sweep_runtime_compile_threads(
     steered.retain(|tid| live_tids.contains(tid));
     ignored.retain(|tid| live_tids.contains(tid));
     pending.retain(|tid| live_tids.contains(tid));
+    protected_tids().forget_ended(&live_tids, registered);
 
     newly_steered
 }
@@ -1729,6 +1752,7 @@ fn driver_bg_pass(watch: &mut DriverBgWatch, self_tid: u32, target: Option<u64>,
         return;
     };
     let own_pid = host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)();
+    let registered = protected_tids().registered;
     let snapshot = snap_fn(TH32CS_SNAPTHREAD, 0);
     if snapshot.is_null() || snapshot == (-1isize) as *mut c_void {
         return;
@@ -1742,8 +1766,8 @@ fn driver_bg_pass(watch: &mut DriverBgWatch, self_tid: u32, target: Option<u64>,
     while more {
         let tid = entry.th32_thread_id;
         if entry.th32_owner_process_id == own_pid
-            && tid != self_tid
             && live.insert(tid)
+            && tid != self_tid
             && !watch.matched.contains_key(&tid)
             && !watch.ignored.contains(&tid)
             && !is_protected_tid(tid)
@@ -1790,6 +1814,7 @@ fn driver_bg_pass(watch: &mut DriverBgWatch, self_tid: u32, target: Option<u64>,
     });
     watch.ignored.retain(|tid| live.contains(tid));
     watch.unnamed.retain(|tid, _| live.contains(tid));
+    protected_tids().forget_ended(&live, registered);
 
     let set_affinity =
         host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
@@ -3746,9 +3771,9 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    // Run title threads through `title_start` so MXCSR FTZ|DAZ is enabled
-    // before any title code executes.
-    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+    // Run title threads through `title_start`, whatever `XIAOHU_DENORMALS`
+    // says: it does more than the float mode, and that asks for itself.
+    let (start, parameter, wrapped) = if !start.is_null() {
         // SAFETY: the title passes a thread start routine.
         let routine = unsafe {
             std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start)
@@ -5494,6 +5519,28 @@ mod tests {
         // SAFETY: the test passes a `[u32; 2]` that outlives the thread.
         unsafe { out.cast::<[u32; 2]>().write([csr, prod]) };
         7
+    }
+
+    #[test]
+    fn an_ended_threads_id_is_no_longer_protected() {
+        let mut protected = ProtectedTids { tids: BTreeMap::new(), registered: 0 };
+        let ids = |p: &ProtectedTids| p.tids.keys().copied().collect::<Vec<_>>();
+        protected.register(4);
+        protected.register(8);
+        protected.register(16);
+        let before = protected.registered;
+        // Made after the list of threads was taken, one with an ended thread's id.
+        protected.register(12);
+        protected.register(8);
+        protected.forget_ended(&BTreeSet::from([16]), before);
+        assert_eq!(ids(&protected), [8, 12, 16]);
+        // At the next look all of them were there to be seen.
+        let before = protected.registered;
+        protected.forget_ended(&BTreeSet::from([12]), before);
+        assert_eq!(ids(&protected), [12]);
+        // No list: none forgotten.
+        protected.forget_ended(&BTreeSet::new(), before);
+        assert_eq!(ids(&protected), [12]);
     }
 
     /// A title thread created via `CreateThread` starts with MXCSR `FTZ|DAZ`

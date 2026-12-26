@@ -245,13 +245,19 @@ fn whole_heap_size(kind: Kind) -> u64 {
     }
 }
 
+/// Whether `XIAOHU_HEAP_PARTS` cuts the heaps of `kind`.
+fn in_parts_asked(kind: Kind) -> bool {
+    match kind {
+        Kind::Card => crate::perf_flags::heap_parts(),
+        Kind::Upload => crate::perf_flags::heap_parts_uploads(),
+        _ => false,
+    }
+}
+
 /// How many heaps of `kind` take the place of one: 1 without `XIAOHU_HEAP_PARTS`.
 /// What is kept and made ahead is counted in heaps, and is multiplied by this.
 fn parts_of(kind: Kind) -> usize {
-    if !crate::perf_flags::heap_parts() || !matches!(kind, Kind::Card | Kind::Upload) {
-        return 1;
-    }
-    in_parts(whole_heap_size(kind)).1
+    if in_parts_asked(kind) { in_parts(whole_heap_size(kind)).1 } else { 1 }
 }
 
 /// The room asked for before a heap of `kind` is made ahead or kept: the whole
@@ -282,8 +288,7 @@ const PARTS_REFUSED_SPAN_US: u64 = 1_000_000;
 /// for `GpuUpload`).
 fn heap_size_for(kind: Kind, len: u64) -> u64 {
     match kind {
-        Kind::Card if crate::perf_flags::heap_parts() => in_parts(whole_heap_size(kind)).0.max(len),
-        Kind::Upload if crate::perf_flags::heap_parts() => in_parts(whole_heap_size(kind)).0.max(len),
+        Kind::Card | Kind::Upload if in_parts_asked(kind) => in_parts(whole_heap_size(kind)).0.max(len),
         Kind::Card | Kind::Brief => {
             card_heap_size_for_profile(len, card_heap_override(), crate::cardmem::card12_profile())
         }
@@ -2138,6 +2143,10 @@ fn create_heap_raw(
         unsafe { device.CreateHeap(&desc, &mut heap) }.map(|()| heap)
     };
     let took = began.elapsed();
+    // (One made on a frame's own thread: `waited_creates_us_total`.)
+    if crate::hitch::in_bg_alloc() {
+        crate::freeze::add(crate::freeze::Stand::Background, took.as_micros() as u64);
+    }
     if took >= SLOW_CREATE {
         note_slow_create(kind, heap_size, took);
     }
@@ -2154,6 +2163,7 @@ const SLOW_CREATE: Duration = Duration::from_millis(8);
 fn note_slow_create(kind: Kind, bytes: u64, took: Duration) {
     static TOLD: AtomicU64 = AtomicU64::new(0);
     let times = TOLD.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::late::add(crate::late::Count::SlowHeaps, took.as_micros() as u64);
     if times <= 256 {
         tracing::info!(
             kind = kind.name(),
@@ -3295,6 +3305,9 @@ fn take_inner(
         );
         let mut gate_scrub = false;
         let mut gate_refill = false;
+        // The storage readers run below normal priority, and a burst of upload
+        // heaps is theirs: normal while the others wait for this one.
+        let _raised = (kind == Kind::Upload).then(crate::ceiling::raise_to_be_waited_for);
         let (taken, waited) = take_from_pool_maker(
             len,
             shared_dirty_mode,
@@ -6172,7 +6185,9 @@ mod card12_tests {
         assert!(parts_short(0, 4) && parts_short(1, 4) && !parts_short(2, 4));
         assert!(!parts_short(0, 1));
         if !crate::perf_flags::heap_parts() {
-            assert_eq!(parts_of(Kind::Card), 1, "off");
+            assert_eq!(parts_of(Kind::Card), 1, "off, or for uploads alone");
+        }
+        if !crate::perf_flags::heap_parts_uploads() {
             assert_eq!(parts_of(Kind::Upload), 1, "off");
         }
         assert_eq!(parts_of(Kind::ReadBack), 1);
@@ -7737,6 +7752,11 @@ mod shared_buf_pool_tests {
         std::thread::spawn(|| {
             assert!(may_be_waited_for());
             crate::work_queue::set_below_normal_priority();
+            assert!(!may_be_waited_for());
+            // One that makes an upload heap (`take_inner`).
+            let raised = crate::ceiling::raise_to_be_waited_for();
+            assert!(may_be_waited_for());
+            drop(raised);
             assert!(!may_be_waited_for());
         })
         .join()

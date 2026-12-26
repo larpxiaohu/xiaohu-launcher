@@ -78,6 +78,8 @@ pub(crate) fn asked() -> bool {
         "VICTORY_FG_PACE_FIX",
         "frame generation: swap chain and frame generation's lists on a present queue of their own",
     )
+    // A tool that makes the frames reads the upscaler's pictures on the queue the swap chain is on.
+    && !crate::mfg::radeon_tool_holds_frames()
 }
 
 /// The present queue and the two fences that order it against the host

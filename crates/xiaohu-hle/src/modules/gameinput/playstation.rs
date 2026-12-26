@@ -2797,37 +2797,72 @@ mod host {
         }
     }
 
+    /// Asks every open pad to stop its motors and calls `wake` with the handle of
+    /// each that has something to let go; whether there was one. `wake` runs under
+    /// [`PADS`]: a reader that ends takes its pad out under the same lock before it
+    /// closes the handle, whose number Windows may give to another file at once.
+    fn rest_and_wake(wake: impl Fn(HANDLE)) -> bool {
+        let mut pads = lock();
+        let mut woken = false;
+        let trig_on = enabled();
+        for pad in pads.iter_mut() {
+            let needs_flush =
+                pad.rumble != (0, 0) || pad.rumble_active || pad.triggers_active || trig_on;
+            pad.rumble = (0, 0);
+            if needs_flush && pad.handle != 0 {
+                wake(pad.handle as HANDLE);
+                woken = true;
+            }
+        }
+        RUMBLE_GEN.fetch_add(1, Ordering::Release);
+        woken
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_reader_is_woken_while_its_pad_cannot_be_closed() {
+        // No device: the number of no handle, never used as one.
+        let (id, handle) = (u64::MAX, 3usize);
+        lock().push(Pad {
+            family: Sony::DualSense,
+            id,
+            handle,
+            path: Vec::new(),
+            mac: None,
+            state: None,
+            mute: false,
+            rumble: (1, 1),
+            rumble_active: true,
+            triggers_active: false,
+        });
+        let woken = std::cell::Cell::new(0);
+        let any = rest_and_wake(|asked| {
+            if asked as usize == handle {
+                woken.set(woken.get() + 1);
+                assert!(PADS.try_lock().is_err(), "its reader could close it now");
+            }
+        });
+        let mut pads = lock();
+        let at = pads.iter().position(|pad| pad.id == id).unwrap();
+        let pad = pads.remove(at);
+        assert!(any && woken.get() == 1 && pad.rumble == (0, 0));
+    }
+
     /// Asks every open pad to stop its motors and release any active
     /// DualSense adaptive-trigger effects, cancelling blocked HID reads so
     /// reader threads flush `effect_off()` (`0x05`) immediately (with retries
     /// over Bluetooth), and waits briefly (up to 200 ms) for them to finish.
     pub(in super::super) fn stop_rumble_and_wait() {
         clear_triggers_for_exit();
-        let handles_to_wake: Vec<usize> = {
-            let mut pads = lock();
-            let mut wake = Vec::new();
-            let trig_on = enabled();
-            for pad in pads.iter_mut() {
-                let needs_flush =
-                    pad.rumble != (0, 0) || pad.rumble_active || pad.triggers_active || trig_on;
-                pad.rumble = (0, 0);
-                if needs_flush && pad.handle != 0 {
-                    wake.push(pad.handle);
-                }
-            }
-            RUMBLE_GEN.fetch_add(1, Ordering::Release);
-            wake
-        };
-        if handles_to_wake.is_empty() {
-            return;
-        }
-        for handle in handles_to_wake {
-            // SAFETY: open HID handle owned by the reader thread; cancelling
-            // pending I/O wakes a blocked `ReadFile` so the reader writes its
-            // exit release report without racing on the handle.
+        let woken = rest_and_wake(|handle| {
+            // SAFETY: an open HID handle; cancelling pending I/O wakes a blocked
+            // `ReadFile` so the reader writes its exit release report.
             unsafe {
-                CancelIoEx(handle as HANDLE, std::ptr::null());
+                CancelIoEx(handle, std::ptr::null());
             }
+        });
+        if !woken {
+            return;
         }
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {

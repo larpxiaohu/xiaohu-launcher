@@ -347,6 +347,14 @@ fn saves_lock() -> Held {
     ORDER.place().lock()
 }
 
+/// Does `work` while no save is written or deleted: after all that were asked
+/// for before, and those asked for meanwhile wait. For the menu's copies of the
+/// save folders. `work` must not ask for a save operation itself.
+pub(crate) fn with_saves_at_rest<T>(work: impl FnOnce() -> T) -> T {
+    let _saves = saves_lock();
+    work()
+}
+
 /// An update or a deletion from the moment the title asks for it: it has its
 /// place in the order, and the process does not end in an orderly way before
 /// it is done.
@@ -965,6 +973,46 @@ pub(crate) fn holds_a_save(dir: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Copies the newest whole version of container `name` in `root` into its
+/// folder under `into`, as it lies there, and looks at the copy once more.
+/// False: there is no whole save under that name. Reads the saves alone.
+pub(crate) fn copy_container(root: &Path, name: &str, into: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind::{InvalidData, NotFound};
+    let _saves = saves_lock();
+    let io = SaveIo::for_submit();
+    let version = match look(&io, &container_dir(root, name), false) {
+        Ok(Some(version)) if version.name == name => version,
+        Ok(_) => return Ok(false),
+        Err(e) if matches!(e.kind(), NotFound | InvalidData) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let copy = container_dir(into, name);
+    let to = copy.join(format!("v{}", version.number));
+    std::fs::create_dir_all(&to)?;
+    let blobs = (0..version.blobs.len()).map(|i| i.to_string());
+    for file in blobs.chain([BLOB_COUNT, MANIFEST].map(str::to_owned)) {
+        let (from, to) = (version.dir.join(&file), to.join(&file));
+        // A version written before the count has none.
+        if file == BLOB_COUNT && !io.retry(|| from.try_exists())? {
+            continue;
+        }
+        io.retry(|| copy_writable(&from, &to))?;
+        std::fs::OpenOptions::new().write(true).open(&to)?.sync_all()?;
+    }
+    match look(&io, &copy, false)? {
+        Some(made) if made.blobs == version.blobs => Ok(true),
+        _ => Err(std::io::Error::new(InvalidData, "the copy of the save is not whole")),
+    }
+}
+
+/// Writes a save with one blob; its container's folder.
+#[cfg(test)]
+pub(crate) fn write_for_test(root: &Path, name: &str, data: &[u8]) -> PathBuf {
+    let dir = container_dir(root, name);
+    commit(&SaveIo::default(), &dir, 1, name, "", &[("Save Game Data", Source::Data(data))]).unwrap();
+    dir
+}
+
 /// Where a crash test stops the process (test builds only).
 fn step() {
     #[cfg(test)]
@@ -1404,6 +1452,9 @@ fn used_bytes(
 
 struct Provider {
     root: PathBuf,
+    /// The folder of the containers all playthroughs share, when it is not `root`
+    /// (`crate::playthroughs`).
+    common: Option<PathBuf>,
 }
 struct Container {
     name: String,
@@ -1448,10 +1499,67 @@ impl Provider {
             io.retry(|| std::fs::create_dir_all(&root)).map_err(|_| NO_ACCESS)?;
         }
         let _saves = saves_lock();
+        crate::fresh_autosave::saves_in(&root);
         if let Err(e) = containers(&io, &root, None) {
             tracing::warn!(root = %root.display(), %e, "game save: some containers could not be scanned during provider open");
         }
-        Ok(Provider { root })
+        Ok(Provider { root, common: None })
+    }
+
+    /// [`Provider::open`] for a playthrough other than the first: `common` has the
+    /// first one's saves, and of these only the containers shared by all are used.
+    fn open_beside(saves: &Path, common: Option<&Path>, config: Option<&str>) -> Result<Provider, HRESULT> {
+        let mut provider = Provider::open(saves, config)?;
+        if let Some(common) = common {
+            let below = provider.root.strip_prefix(saves).map_err(|_| NO_ACCESS)?;
+            let common = common.join(below);
+            if writes() {
+                let io = SaveIo::default();
+                io.retry(|| std::fs::create_dir_all(&common)).map_err(|_| NO_ACCESS)?;
+            }
+            provider.common = Some(common);
+        }
+        Ok(provider)
+    }
+
+    /// The folder the container `name` is in.
+    fn root_of(&self, name: &str) -> &Path {
+        match &self.common {
+            Some(common) if crate::playthroughs::is_common(name) => common,
+            _ => &self.root,
+        }
+    }
+
+    /// Every container the title may see, in exact name order. The other containers
+    /// beside the shared ones are not even looked at: they are another playthrough's.
+    fn containers(&self, io: &SaveIo) -> std::io::Result<Vec<Summary>> {
+        let mut all = containers(io, &self.root, None)?;
+        let Some(common) = &self.common else { return Ok(all) };
+        all.retain(|v| !crate::playthroughs::is_common(&v.name));
+        let entries = match io.retry(|| std::fs::read_dir(common)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(all),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            if !crate::playthroughs::is_common(&file) || !file.contains('~') || file.contains('.') {
+                continue;
+            }
+            match current(io, &entry.path()) {
+                Ok(version) => all.extend(version.as_ref().map(Summary::from)),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                    ) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(all)
     }
 
     fn remaining(&self) -> u64 {
@@ -1462,7 +1570,7 @@ impl Provider {
     fn container(&self, name: &str) -> Container {
         Container {
             name: name.to_owned(),
-            dir: container_dir(&self.root, name),
+            dir: container_dir(self.root_of(name), name),
         }
     }
 }
@@ -1510,6 +1618,15 @@ impl Update {
     #[cfg(test)]
     fn submit(&self) -> HRESULT {
         Commit::asked().map_or(NO_ACCESS, |commit| self.submit_as(commit))
+    }
+
+    /// `place`: where the player stood when the title asked ([`crate::saved_place`]).
+    fn submit_with(&self, commit: Commit, place: Option<crate::saved_place::Known>) -> HRESULT {
+        let hr = self.submit_as(commit);
+        if let Some(place) = place.filter(|_| hr >= 0 && writes()) {
+            crate::saved_place::written(&self.name, &place, &self.changes);
+        }
+        hr
     }
 
     fn submit_as(&self, commit: Commit) -> HRESULT {
@@ -1610,6 +1727,7 @@ impl Update {
             return io_error(&self.dir, &e);
         }
         crate::weather::saved(&self.name);
+        crate::fresh_autosave::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             if old.number < old.highest {
@@ -2065,7 +2183,7 @@ fn enumerating_the_blobs_of_a_locked_container_is_an_error() {
         true
     }
     let root = crash_tests::scratch("enum-blobs-locked");
-    let c = Provider { root: root.clone() }.container("Slot");
+    let c = Provider { root: root.clone(), common: None }.container("Slot");
     let blobs = || {
         let mut seen = 0u32;
         let hr = enumerate_blobs(
@@ -2191,7 +2309,7 @@ fn enumerate_containers_returns_no_access_on_root_enumeration_error() {
     let parent = crash_tests::scratch("enum-root-error");
     let root = parent.join("not-a-directory");
     std::fs::write(&root, b"not a directory").unwrap();
-    let provider = Provider { root };
+    let provider = Provider { root, common: None };
     let mut seen: Vec<(String, String, u32, u64)> = Vec::new();
     let hr = enumerate_containers(
         std::ptr::null(),
@@ -2244,7 +2362,7 @@ fn container_info_and_enumeration_handle_locked_container() {
         .open(locked.join("v1/manifest"))
         .unwrap();
 
-    let provider = Provider { root: root.clone() };
+    let provider = Provider { root: root.clone(), common: None };
     let enum_while_locked = || {
         let mut seen: Vec<(String, String, u32, u64)> = Vec::new();
         let hr = enumerate_containers(
@@ -2355,7 +2473,7 @@ fn migration_commit_succeeds_when_legacy_folder_cleanup_is_blocked() {
 
     let after = containers(&SaveIo::default(), &root, None);
     let old_after_rescan = old.exists();
-    let provider = Provider { root: root.clone() };
+    let provider = Provider { root: root.clone(), common: None };
     let migrated_blobs = read(&provider.container("slot"), None);
     let _ = std::fs::remove_dir_all(&root);
 
@@ -2478,6 +2596,65 @@ fn autosave_at_quota_credits_replaced_bytes_only_once() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Another playthrough: its own slots and `Player`, the shared settings of the first one,
+/// and nothing of the first one's saves seen, changed, tidied or deleted.
+#[cfg(test)]
+#[test]
+fn a_playthrough_of_its_own_shares_only_the_settings() {
+    let title = crash_tests::scratch("playthrough");
+    let (first, second) = (title.join("saves"), title.join("playthroughs/p1/title/saves"));
+    let write = |provider: &Provider, name: &str, text: &str| {
+        let Container { name, dir } = provider.container(name);
+        let changes = vec![("data".to_owned(), Some(text.as_bytes().to_vec()))];
+        assert_eq!(Update { name, dir, display: None, changes }.submit(), S_OK);
+    };
+    let text = |provider: &Provider, name: &str| {
+        read(&provider.container(name), None).map(|blobs| String::from_utf8(blobs[0].1.clone()).unwrap())
+    };
+    let names = |provider: &Provider| -> Vec<String> {
+        provider.containers(&SaveIo::default()).unwrap().into_iter().map(|v| v.name).collect()
+    };
+    fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { found.extend(tree(&path)) } else { found.push((path.clone(), std::fs::read(path).unwrap())) }
+        }
+        found.sort();
+        found
+    }
+    const SETTINGS: &str = "SettingsProfileSettings";
+
+    let old = Provider::open_beside(&first, None, Some("scid")).unwrap();
+    for name in ["Player", "SARC0000", "SARC0015", SETTINGS] {
+        write(&old, name, "first");
+    }
+    let slots = |all: Vec<(PathBuf, Vec<u8>)>| -> Vec<_> {
+        all.into_iter().filter(|(path, _)| !path.to_string_lossy().contains(SETTINGS)).collect()
+    };
+    let before = slots(tree(&first));
+
+    let new = Provider::open_beside(&second, Some(&first), Some("scid")).unwrap();
+    assert_eq!(names(&new), [SETTINGS]);
+    assert_eq!(text(&new, "SARC0015"), Err(BLOB_NOT_FOUND));
+    assert_eq!(text(&new, SETTINGS).unwrap(), "first");
+    write(&new, "SARC0015", "second");
+    write(&new, "Player", "second");
+    write(&new, SETTINGS, "changed");
+    assert_eq!(names(&new), ["Player", "SARC0015", SETTINGS]);
+    assert_eq!(delete(new.root_of("SARC0000"), "SARC0000"), S_OK);
+    assert_eq!(delete(new.root_of("Player"), "Player"), S_OK);
+    assert_eq!(slots(tree(&first)), before);
+    assert!(tree(&second).iter().all(|(path, _)| !path.to_string_lossy().contains(SETTINGS)));
+
+    let old = Provider::open_beside(&first, None, Some("scid")).unwrap();
+    assert_eq!(names(&old), ["Player", "SARC0000", "SARC0015", SETTINGS]);
+    assert_eq!(text(&old, "SARC0015").unwrap(), "first");
+    assert_eq!(text(&old, SETTINGS).unwrap(), "changed");
+    assert_eq!(text(&new, "SARC0015").unwrap(), "second");
+    std::fs::remove_dir_all(&title).unwrap();
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 #[cfg(test)]
 fn delete(root: &Path, name: &str) -> HRESULT {
@@ -2491,10 +2668,12 @@ fn delete_as(root: &Path, name: &str, commit: Commit) -> HRESULT {
 /// Call with [`SAVES`] held.
 fn remove(root: &Path, name: &str) -> HRESULT {
     let dir = container_dir(root, name);
-    let io = SaveIo::default();
+    // As patient as an update: a deletion given up leaves the player with it.
+    let io = SaveIo::for_submit();
     match current_named(&io, &dir, name) {
         Ok(Some(_)) => {}
         Ok(None) => return S_OK,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return set_damaged_aside(&io, &dir),
         Err(e) => return io_error(&dir, &e),
     }
     let gone = gone_path(&dir);
@@ -2505,6 +2684,31 @@ fn remove(root: &Path, name: &str) -> HRESULT {
     }
     step();
     let _ = io.tidy(&gone);
+    S_OK
+}
+
+/// Deletes a container without a readable version as far as the title can see:
+/// its folder gets another name, which no scan takes for a container or a
+/// leftover. Nobody can say what was in it, so its files stay on the drive.
+fn set_damaged_aside(io: &SaveIo, dir: &Path) -> HRESULT {
+    let mut n = 1u32;
+    let aside = loop {
+        let mut aside = dir.as_os_str().to_os_string();
+        aside.push(format!(".damaged-{n}"));
+        let aside = PathBuf::from(aside);
+        match io.retry(|| aside.try_exists()) {
+            Ok(false) => break aside,
+            Ok(true) => n += 1,
+            Err(e) => return io_error(dir, &e),
+        }
+    };
+    if let Err(e) = io.retry(|| std::fs::rename(dir, &aside)) {
+        return io_error(dir, &e);
+    }
+    tracing::warn!(
+        dir = %aside.display(),
+        "game save: the deleted save had no readable version; its files are kept here"
+    );
     S_OK
 }
 
@@ -2723,11 +2927,13 @@ extern "system" fn initialize_async(
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    let saves = runtime::title().saves();
+    let title = runtime::title();
+    let saves = title.saves();
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+        Provider::open_beside(&saves, title.common_saves().as_deref(), text(config).as_deref())
+            .map(|p| xasync::bytes(give(p)))
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }
@@ -2767,12 +2973,12 @@ extern "system" fn delete_async(
         (Some(p), Some(name)) if valid_container(&name) => {
             let Some(commit) = Commit::asked() else { return NO_ACCESS };
             if on_a_thread_of_its_own() {
-                let root = p.root.clone();
+                let root = p.root_of(&name).to_path_buf();
                 return xasync::pending_surely(block, identity, move || {
                     no_bytes(delete_as(&root, &name, commit))
                 });
             }
-            delete_as(&p.root, &name, commit)
+            delete_as(p.root_of(&name), &name, commit)
         }
         (Some(_), Some(_)) => INVALID_CONTAINER_NAME,
         _ => E_INVALIDARG,
@@ -2800,10 +3006,11 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    let dir = container_dir(&p.root, &name);
+    let root = p.root_of(&name);
+    let dir = container_dir(root, &name);
     report(
         &dir,
-        |io| Ok(container_summary(io, &p.root, &name)?.into_iter().collect()),
+        |io| Ok(container_summary(io, root, &name)?.into_iter().collect()),
         context,
         callback,
     )
@@ -2818,7 +3025,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |io| containers(io, &p.root, None), context, callback)
+    report(&p.root, |io| p.containers(io), context, callback)
 }
 
 /// The container exists once an update to it is submitted.
@@ -2916,6 +3123,7 @@ extern "system" fn read_blobs(
     }
     // SAFETY: the buffer holds `size` bytes, checked above.
     unsafe { out.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+    crate::saved_place::read(&c.name, &blobs);
     put(count, blobs.len() as u32)
 }
 
@@ -2929,7 +3137,9 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count))
+            .inspect(|blobs| crate::saved_place::read(&c.name, blobs))
+            .and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -3053,11 +3263,12 @@ extern "system" fn submit_async(_: This, update: *const Update, block: *mut Asyn
         return xasync::finished(block, identity, E_INVALIDARG);
     };
     let Some(commit) = Commit::asked() else { return NO_ACCESS };
+    let place = crate::saved_place::taken(&update.name);
     if !on_a_thread_of_its_own() {
-        return xasync::finished(block, identity, update.submit_as(commit));
+        return xasync::finished(block, identity, update.submit_with(commit, place));
     }
     let update = update.clone();
-    xasync::pending_surely(block, identity, move || no_bytes(update.submit_as(commit)))
+    xasync::pending_surely(block, identity, move || no_bytes(update.submit_with(commit, place)))
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -3287,6 +3498,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The title may delete a slot none of whose versions can be read. Its files
+    /// are not removed, by the deletion or by any later scan.
+    #[test]
+    fn a_corrupt_slot_can_be_deleted_and_its_files_stay() {
+        let io = SaveIo::default();
+        let root = temp_save_dir("delete-corrupt");
+        let (dir, other) = (container_dir(&root, "slot"), container_dir(&root, "other"));
+        commit(&io, &other, 1, "other", "", &[("save", Source::Data(b"mine"))]).unwrap();
+        let aside = |n: u32| PathBuf::from(format!("{}.damaged-{n}", dir.display()));
+        for n in [1, 2] {
+            let data = format!("data {n}");
+            commit(&io, &dir, 1, "slot", "", &[("save", Source::Data(data.as_bytes()))]).unwrap();
+            std::fs::write(dir.join("v1").join(MANIFEST), b"torn").unwrap();
+            assert_eq!(delete(&root, "slot"), S_OK);
+            assert!(!dir.exists());
+            assert_eq!(delete(&root, "slot"), S_OK, "there is none any more");
+        }
+        let names: Vec<_> = containers(&io, &root, None).unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["other"]);
+        // A new save under the name has nothing to do with them.
+        let update = Update {
+            name: "slot".into(),
+            dir: dir.clone(),
+            display: None,
+            changes: vec![("save".into(), Some(b"new".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert_eq!(delete(&root, "slot"), S_OK);
+        for n in [1, 2] {
+            assert_eq!(std::fs::read(aside(n).join("v1/0")).unwrap(), format!("data {n}").as_bytes());
+        }
+        assert_eq!(std::fs::read(other.join("v1/0")).unwrap(), b"mine");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Another program holds a file of the slot for longer than a question of
+    /// the title's waits.
+    #[cfg(windows)]
+    #[test]
+    fn a_deletion_waits_for_a_held_file_as_long_as_a_save_does() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let root = temp_save_dir("delete-held");
+        let dir = container_dir(&root, "slot");
+        commit(&SaveIo::default(), &dir, 1, "slot", "", &[("save", Source::Data(b"x"))]).unwrap();
+        let manifest = dir.join("v1").join(MANIFEST);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(manifest).unwrap();
+        let scanner = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(held);
+        });
+        assert_eq!(delete(&root, "slot"), S_OK);
+        scanner.join().unwrap();
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn non_canonical_leading_zero_version_names_ignored() {
         let io = SaveIo::default();
@@ -3426,7 +3693,7 @@ mod crash_tests {
 
     /// The container `Slot`: display name and blobs.
     fn state(root: &Path) -> Option<(String, Vec<(String, String)>)> {
-        let c = Provider { root: root.into() }.container("Slot");
+        let c = Provider { root: root.into(), common: None }.container("Slot");
         let display = current_named(&SaveIo::default(), &c.dir, "Slot").unwrap()?.display;
         let blobs = read(&c, None).unwrap();
         let text = |(n, d): (String, Vec<u8>)| (n, String::from_utf8(d).unwrap());
@@ -3442,7 +3709,7 @@ mod crash_tests {
     /// The same operations as the title asks for them, on a thread of their own:
     /// waits until the call ends and says so.
     fn as_the_title(root: &Path, op: &str) -> HRESULT {
-        let provider = Provider { root: root.into() };
+        let provider = Provider { root: root.into(), common: None };
         let mut block = async_tests::block();
         let hr = if op == "delete-async" {
             delete_async(std::ptr::null(), &provider, c"Slot".as_ptr(), &mut *block)
@@ -3698,7 +3965,7 @@ mod async_tests {
     }
 
     fn slot(root: &Path) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-        read(&Provider { root: root.into() }.container("Slot"), None)
+        read(&Provider { root: root.into(), common: None }.container("Slot"), None)
     }
 
     fn one(blob: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
@@ -3758,7 +4025,7 @@ mod async_tests {
     #[test]
     fn a_delete_after_a_save_deletes_it_and_a_save_after_a_delete_stays() {
         let root = crash_tests::scratch("async-delete");
-        let provider = Provider { root: root.clone() };
+        let provider = Provider { root: root.clone(), common: None };
         let delete = |block: &mut AsyncBlock| delete_async(null(), &provider, c"Slot".as_ptr(), block);
         let (mut saved, mut deleted) = (block(), block());
         let held = Holds::new(&root, Drive::Stands);
@@ -3795,7 +4062,7 @@ mod async_tests {
             used_bytes(&SaveIo::default(), &at, None).unwrap()
         });
         let at = root.clone();
-        let left = asked(move || Provider { root: at }.remaining());
+        let left = asked(move || Provider { root: at, common: None }.remaining());
         drop(held);
         assert_eq!(read.recv_timeout(LONG).unwrap(), one("a", &data));
         assert_eq!(used.recv_timeout(LONG).unwrap(), 4096);
@@ -3928,7 +4195,7 @@ mod async_tests {
         drop(held);
         assert!(exit.recv_timeout(LONG).unwrap());
         writer.join().unwrap();
-        let provider = Provider { root: root.clone() };
+        let provider = Provider { root: root.clone(), common: None };
         assert_eq!(submit(&root, "a", b"late", &mut *block()), NO_ACCESS);
         assert_eq!(delete_async(null(), &provider, c"Slot".as_ptr(), &mut *block()), NO_ACCESS);
         assert_eq!(slot(&root), one("a", b"last"));
@@ -4048,7 +4315,7 @@ mod read_tests {
 
     fn check_reads(case: &str, read: impl Fn(&Container, &mut u32, &mut [u8]) -> HRESULT) {
         let root = crash_tests::scratch(case);
-        let c = Provider { root: root.clone() }.container("Slot");
+        let c = Provider { root: root.clone(), common: None }.container("Slot");
         commit(&SaveIo::default(), &c.dir, 1, "Slot", "", &[("a", Source::Data(b"abc"))]).unwrap();
         let path = c.dir.join("v1/0");
         let mut count = 0;

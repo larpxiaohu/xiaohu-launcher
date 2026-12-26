@@ -98,11 +98,20 @@ pub(crate) fn raise() -> Raised {
     Raised { back_to: if here { raise_this_thread() } else { None }, _here: PhantomData }
 }
 
+/// [`raise`] on any thread and whatever the switch says: for one call that
+/// others are about to wait for (`crate::heaps`, `crate::texevents`).
+pub(crate) fn raise_to_be_waited_for() -> Raised {
+    Raised { back_to: raise_this_thread(), _here: PhantomData }
+}
+
 impl Drop for Raised {
     #[inline]
     fn drop(&mut self) {
-        if let Some(priority) = self.back_to {
-            set_priority(priority);
+        // (Not if it was set anew meanwhile, by the title or a [`Lendable`].)
+        if let Some(own) = self.back_to
+            && priority() == NORMAL
+        {
+            set_priority(own);
         }
     }
 }
@@ -289,6 +298,26 @@ mod tests {
             (inside, priority())
         });
         assert_eq!(seen, (1, 1));
+    }
+
+    #[test]
+    fn one_that_is_waited_for_is_raised_whatever_the_switch_says() {
+        let seen = |at, meanwhile: Option<i32>| {
+            on_a_thread(0, Work::Lands, at, move || {
+                let inside = {
+                    let _raised = raise_to_be_waited_for();
+                    let inside = priority();
+                    if let Some(new) = meanwhile {
+                        assert!(set_priority(new));
+                    }
+                    inside
+                };
+                (inside, priority())
+            })
+        };
+        assert_eq!(seen(BELOW, None), (NORMAL, BELOW));
+        assert_eq!(seen(1, None), (1, 1));
+        assert_eq!(seen(BELOW, Some(1)), (NORMAL, 1), "set anew meanwhile: that stays");
     }
 
     /// One that never joined: the title's threads, the submitting one.

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Threading::{
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
-use crate::crash::{MAX_FRAMES, locate, unwind_copy};
+use crate::crash::{MAX_FRAMES, locate, module_handle_and_offset, unwind_copy};
 
 /// The most of a stack copied for a walk ([`frames_of`]), and the zeros after.
 const COPY_BYTES: usize = 512 << 10;
@@ -145,6 +145,32 @@ pub fn dump_stacks() {
     }
 }
 
+/// The ids of this process's threads except the caller's.
+pub fn threads() -> Vec<u32> {
+    other_threads()
+}
+
+/// The stack of thread `id` of this process, innermost first, into `frames`; how many it has
+/// there. 0 for the caller's own and for one that is gone.
+pub fn stack_of(id: u32, frames: &mut [u64]) -> usize {
+    // SAFETY: a plain query, and a handle to a thread of our own process.
+    let thread = unsafe {
+        if id == GetCurrentThreadId() {
+            return 0;
+        }
+        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id)
+    };
+    if thread.is_null() {
+        return 0;
+    }
+    let (found, _) = frames_of(thread);
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+    let n = found.len().min(frames.len());
+    frames[..n].copy_from_slice(&found[..n]);
+    n
+}
+
 /// The thread's frames and its current priority, base priority (0-31), and
 /// affinity mask.
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
@@ -223,6 +249,93 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32, usize)) {
     (frames, (info.priority, info.base_priority, info.affinity))
 }
 
+/// The exported functions of a module: where each begins (from the module's start) and its name.
+type Exports = Vec<(u32, String)>;
+
+/// Further from the last exported name than this, an address is in another function.
+const FAR: usize = 0x4000;
+
+/// `module!function+offset` by the module's exports, where it has one at or shortly before
+/// `address`; else as [`locate`]. Our own program always as [`locate`].
+pub fn name_at(address: usize) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+    static KNOWN: Mutex<Option<HashMap<usize, Arc<Exports>>>> = Mutex::new(None);
+    let Some((module, name, rva)) = module_handle_and_offset(address) else { return locate(address) };
+    // SAFETY: the handle of the program itself.
+    let own = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) };
+    if module == own {
+        return locate(address);
+    }
+    let known = KNOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .entry(module as usize)
+        .or_insert_with(|| Arc::new(exports(module as usize)))
+        .clone();
+    match known.partition_point(|(at, _)| *at as usize <= rva).checked_sub(1).map(|i| &known[i]) {
+        Some((at, function)) if rva - (*at as usize) < FAR => format!("{name}!{function}+{:#x}", rva - *at as usize),
+        _ => format!("{name}+{rva:#x}"),
+    }
+}
+
+/// Read through the kernel: a module that is unloaded meanwhile gives nothing and no fault.
+fn exports(module: usize) -> Exports {
+    let bytes = |rva: usize, n: usize| -> Option<Vec<u8>> {
+        let (mut out, mut read) = (vec![0u8; n], 0usize);
+        // SAFETY: the buffer has `n` bytes; the kernel checks the source.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                module.wrapping_add(rva) as *const c_void,
+                out.as_mut_ptr().cast(),
+                n,
+                &mut read,
+            )
+        };
+        (ok != 0 && read == n).then_some(out)
+    };
+    let words = |rva: usize, n: usize| -> Option<Vec<u32>> {
+        let all = bytes(rva, n.checked_mul(4)?)?;
+        Some(all.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    };
+    let found = || -> Option<Exports> {
+        let header = words(0x3c, 1)?[0] as usize;
+        // The first data directory of a 64-bit image: the exports.
+        let [at, size] = words(header + 0x88, 2)?[..] else { return None };
+        if at == 0 {
+            return None;
+        }
+        // (from +0x14: functions, names, and where each table lies)
+        let [functions, names, functions_at, names_at, ordinals_at] = words(at as usize + 0x14, 5)?[..] else {
+            return None;
+        };
+        let (functions, names) = (functions.min(1 << 16) as usize, names.min(1 << 16) as usize);
+        let starts = words(functions_at as usize, functions)?;
+        let texts = words(names_at as usize, names)?;
+        let ordinals = bytes(ordinals_at as usize, names * 2)?;
+        // The names lie inside the directory.
+        let all = bytes(at as usize, size as usize)?;
+        let mut out = Exports::with_capacity(names);
+        for (text, ordinal) in texts.iter().zip(ordinals.chunks_exact(2)) {
+            let Some(&start) = starts.get(usize::from(u16::from_le_bytes([ordinal[0], ordinal[1]]))) else { continue };
+            // (one that begins inside the directory names a function of another module)
+            if (at..at.saturating_add(size)).contains(&start) {
+                continue;
+            }
+            let Some(text) = text.checked_sub(at).and_then(|from| all.get(from as usize..)) else { continue };
+            let end = text.iter().position(|&b| b == 0).unwrap_or(0);
+            out.push((start, String::from_utf8_lossy(&text[..end]).into_owned()));
+        }
+        // Of two names of one function `Nt...` stands before `Zw...`, and is kept.
+        out.sort();
+        out.dedup_by_key(|(start, _)| *start);
+        Some(out)
+    };
+    found().unwrap_or_default()
+}
+
 fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
@@ -283,6 +396,32 @@ mod tests {
         dump_stacks();
         stop_tx.send(()).unwrap();
         parked.join().unwrap();
+    }
+
+    #[test]
+    fn a_waiting_thread_is_seen_in_the_systems_call_by_name() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sleeper = std::thread::spawn(move || {
+            // SAFETY: plain query.
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        });
+        let id = rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(threads().contains(&id));
+        let mut frames = [0u64; 24];
+        let n = stack_of(id, &mut frames);
+        assert!(n >= 3);
+        let innermost = name_at(frames[0] as usize);
+        assert!(innermost.starts_with("ntdll.dll!Nt"), "{innermost}");
+        // The caller itself is not stopped, a thread that never was gives nothing.
+        // SAFETY: plain query.
+        assert_eq!(stack_of(unsafe { GetCurrentThreadId() }, &mut frames), 0);
+        assert_eq!(stack_of(3, &mut frames), 0);
+        // Our own code by its offset, no module by the bare address.
+        assert!(name_at(name_at as *const () as usize).contains("+0x"));
+        assert_eq!(name_at(0x10), "0x10");
+        sleeper.join().unwrap();
     }
 
     #[test]

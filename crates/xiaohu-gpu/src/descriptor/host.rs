@@ -414,7 +414,7 @@ impl BufferPass<'_> {
         let mut pick = BufferPick::default();
         let view = self
             .0
-            .make_from_inner(index, handle, By::HeapPass, Again::Pick(&mut pick), false, true, false, false, batch)
+            .make_from_inner(index, handle, By::HeapPass, Again::Pick(&mut pick), false, true, false, false, batch, &mut None)
             .0;
         (view, pick)
     }
@@ -2962,8 +2962,8 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => {
+        match super::view_held(key as u32, (key >> 32) as u32) {
+            Some((view, _pin)) => {
                 null_for_with_slot(&view, self.cpu(index), Some(self.classify_standin_slot(index)));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
@@ -3158,8 +3158,8 @@ impl HostHeap {
             return false;
         }
         let [tag, i, generation] = super::read_record::<3>(handle);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        view.as_ref().and_then(buffer_watch).is_some_and(|watch| watch.read.0 != 0)
+        let view = (tag == VIEW_TAG).then(|| super::view_held(i, generation)).flatten();
+        view.and_then(|(view, _pin)| buffer_watch(&view)).is_some_and(|watch| watch.read.0 != 0)
     }
 
     /// The key of the record title slot `index` was last made from (0: null,
@@ -4034,6 +4034,10 @@ pub(crate) enum PreResolveSlot {
     /// write lock on a buffer object, un-mirrored non-buffer view, or null
     /// fallback); left untouched for a later retry or foreground `heap_buffers`.
     Deferred,
+    /// As `Deferred`, of a view the worker never makes: a writable buffer's, or
+    /// one of no buffer. Nothing but a new record in the slot changes that
+    /// (`XIAOHU_PRERESOLVE_ASIDE`).
+    Never,
 }
 
 /// Result of mirroring one title slot for `draw::State::heap_buffers`
@@ -4086,7 +4090,7 @@ impl HostHeap {
     fn remake_retired(&self, index: u32, handle: u64) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from_inner(index, handle, By::Drain, Again::Yes, false, false, true, false, None);
+        let _ = self.make_from_inner(index, handle, By::Drain, Again::Yes, false, false, true, false, None, &mut None);
     }
 
     pub(super) fn rebind_pending(&self, heap: &super::Heap, fresh: &mut Refreshes) {
@@ -4132,7 +4136,7 @@ impl HostHeap {
 
     /// [`HostHeap::mirror_by`] when the caller does not need the returned `View`.
     pub(crate) fn mirror_by_discard(&self, index: u32, handle: u64, by: By) {
-        let _ = self.make_from_inner(index, handle, by, Again::No, false, false, false, false, None);
+        let _ = self.make_from_inner(index, handle, by, Again::No, false, false, false, false, None, &mut None);
     }
 
     /// Whether a title `copy_simple` writing identical 32 bytes at `index` can
@@ -4170,6 +4174,7 @@ impl HostHeap {
     /// Mirrors slot `index` for `draw::State::heap_buffers` and resolves its
     /// table entry and watched buffer copy without a second `read_record`,
     /// `buffer_range`, `buffer_extent`, or `shadow::found`.
+    #[allow(dead_code)]
     pub(crate) fn mirror_heap_slot(&self, index: u32, handle: u64) -> HeapSlotMirrored {
         self.mirror_heap_slot_with_batch(index, handle, None)
     }
@@ -4193,8 +4198,9 @@ impl HostHeap {
         handle: u64,
         batch: Option<&mut HeapResolveBatch>,
     ) -> HeapSlotMirrored {
+        let mut pin = None;
         let (view, entry, prefound, _) =
-            self.make_from_inner(index, handle, By::HeapPass, Again::No, true, true, false, false, batch);
+            self.make_from_inner(index, handle, By::HeapPass, Again::No, true, true, false, false, batch, &mut pin);
         let Some(view) = view else {
             return HeapSlotMirrored {
                 alive: false,
@@ -4316,6 +4322,7 @@ impl HostHeap {
         if self.preresolve_closed() {
             return PreResolveSlot::Deferred;
         }
+        let mut pin = None;
         let (view, entry, prefound, deferred) = self.make_from_inner(
             index,
             handle,
@@ -4326,9 +4333,17 @@ impl HostHeap {
             true,
             true,
             Some(batch),
+            &mut pin,
         );
         if deferred {
-            return PreResolveSlot::Deferred;
+            let never = view.is_some_and(|view| {
+                matches!(view, View::Unordered(..) | View::Placed(true, ..)) || !view.is_buffer()
+            });
+            return if never && crate::perf_flags::preresolve_aside() {
+                PreResolveSlot::Never
+            } else {
+                PreResolveSlot::Deferred
+            };
         }
         let Some(view) = view else {
             return PreResolveSlot::Resolved(HeapSlotMirrored {
@@ -4374,7 +4389,7 @@ impl HostHeap {
     /// [`HostHeap::mirror_by`]; `again`: whether the record is taken for
     /// changed though it is not ([`Again`]).
     fn make_from(&self, index: u32, handle: u64, by: By, again: Again<'_>) -> Option<View> {
-        self.make_from_inner(index, handle, by, again, false, true, false, false, None).0
+        self.make_from_inner(index, handle, by, again, false, true, false, false, None, &mut None).0
     }
 
     /// The record at `handle`, for a making of slot `index` on a thread that
@@ -4425,6 +4440,9 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
+    ///
+    /// `pin`: given what keeps the title's object of the view returned
+    /// (`super::view_held`), for as long as the caller reads that view.
     #[allow(clippy::too_many_arguments)]
     fn make_from_inner(
         &self,
@@ -4437,6 +4455,7 @@ impl HostHeap {
         clear_made_if_null: bool,
         preresolve_only: bool,
         mut batch: Option<&mut HeapResolveBatch>,
+        pin: &mut Option<crate::resource::Pinned>,
     ) -> (Option<View>, Option<u32>, Option<PrefoundBuffer>, bool) {
         let _zone = xiaohu_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = matches!(by, By::Draw | By::HeapPass);
@@ -4493,9 +4512,10 @@ impl HostHeap {
                             if !stores && super::view_generation_alive(i, generation) {
                                 return (None, entry, None, false);
                             }
-                        } else if let Some(view) = view_at(i, generation)
+                        } else if let Some((view, held)) = super::view_held(i, generation)
                             && !(stores && matches!(view, View::Unordered(..) | View::Placed(true, ..)))
                         {
+                            *pin = held;
                             return (Some(view), entry, None, false);
                         }
                     } else if !need_view
@@ -4562,7 +4582,10 @@ impl HostHeap {
                 }
             }
         }
-        let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let mut view = (tag == VIEW_TAG).then(|| super::view_held(i, generation)).flatten().map(|(view, held)| {
+            *pin = held;
+            view
+        });
         let placed_pass = matches!(again, Again::Placed(..));
         if let Again::Placed(heaps, _) = again {
             // (Asked under the lock: the slot may have been made again, by
@@ -4617,7 +4640,7 @@ impl HostHeap {
         // (which may have open write locks) and never publishes an uploaded copy
         // for a writable buffer UAV; defer it to the foreground pass.
         if preresolve_only && writable && view.as_ref().is_some_and(View::is_buffer) {
-            return (None, None, None, true);
+            return (view, None, None, true);
         }
         let find_slot = |base, width| {
             resolve_buffer_slot(None, base, width, writable, crate::shadow::find)
@@ -4821,7 +4844,7 @@ impl HostHeap {
             // (`crate::texevents::hold`; made then by the drain).
             let is_buffer = if mirror_fast || preresolve_only { view.is_buffer() } else { false };
             if preresolve_only && !is_buffer {
-                return (None, None, None, true);
+                return (Some(view), None, None, true);
             }
             let event = if mirror_fast && is_buffer {
                 false
@@ -8399,7 +8422,8 @@ pub(crate) struct TextureSide {
     pub(crate) twin: Option<std::sync::Arc<crate::resource::Twin>>,
     /// Of a shader view of a texture made for a placed view: the texture the
     /// host writes in the same memory, whose texels it shows
-    /// (`crate::resource::alias_of`).
+    /// (`crate::resource::alias_of`). Which it is, not to be read by: a use
+    /// asks for it again, pinned.
     pub(crate) alias: Option<usize>,
 }
 
@@ -8415,7 +8439,7 @@ impl TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
                     copy: crate::resource::host_side(this).map(|(copy, _)| copy),
                     twin: None,
-                    alias: crate::resource::alias_of(this).map(|source| source as usize),
+                    alias: crate::resource::alias_of(this).map(|source| source.get() as usize),
                 }
             }
             View::Unordered(resource, ..) => {
@@ -9542,11 +9566,13 @@ fn release_dynamic_batch_bitmap<T>(
                 }
             }
         }
+        // Under the lock the slots are given back in: a taker that comes
+        // before the kept ones are drained finds them free.
+        if given_now > 0 {
+            free.fetch_add(given_now, Relaxed);
+            too_long.store(u32::MAX, Relaxed);
+        }
         if kept_slots.is_empty() {
-            if given_now > 0 {
-                free.fetch_add(given_now, Relaxed);
-                too_long.store(u32::MAX, Relaxed);
-            }
             return Vec::new();
         }
     }
@@ -9575,9 +9601,8 @@ fn release_dynamic_batch_bitmap<T>(
                 given_after += 1;
             }
         }
-        let total = given_now + given_after;
-        if total > 0 {
-            free.fetch_add(total, Relaxed);
+        if given_after > 0 {
+            free.fetch_add(given_after, Relaxed);
             too_long.store(u32::MAX, Relaxed);
         }
     }
@@ -9662,6 +9687,74 @@ mod tests {
         // Made null since: no copy is recorded for it.
         users.publish(&mut installed, 7, None, None, None);
         assert!(!installed.shows(7, &replaced));
+    }
+
+    /// The title lets go of a buffer while a thread of ours makes a slot of a
+    /// view of it: the pre-resolve worker, a submission (`super::make_waiting`),
+    /// a drain, the heap pass. The buffer outlives the making.
+    #[test]
+    fn a_buffer_let_go_while_its_slot_is_made_outlives_the_making() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        for way in 0..4u32 {
+            let buffer = crate::resource::test_buffer(4096);
+            let mut record = [0u32; 8];
+            let handle = record.as_mut_ptr() as u64;
+            // (With no description no host copy of the buffer is asked for.)
+            assert!(super::super::write_record(handle, View::Shader(buffer as usize, None)));
+            let left = std::rc::Rc::new(std::cell::Cell::new(None));
+            let told = left.clone();
+            super::super::VIEW_FOUND
+                .set(Some(Box::new(move || told.set(Some(crate::resource::test_release(buffer))))));
+            let index = 5 + way;
+            match way {
+                0 => {
+                    let mut batch = HeapResolveBatch::default();
+                    let _ = heap.mirror_heap_slot_preresolve(index, handle, &mut batch);
+                    batch.flush(&heap);
+                }
+                1 => drop(heap.mirror(index, handle, true)),
+                2 => heap.remake_apart(index, handle, By::Drain),
+                _ => drop(heap.mirror_heap_slot(index, handle)),
+            }
+            assert_eq!(left.get(), Some(1), "way {way}: the buffer was freed under the making (None: not read held)");
+        }
+    }
+
+    /// A list's slots are given back while one of them still holds a resource:
+    /// the others are counted free from the moment they can be taken, not from
+    /// when that resource is let go.
+    #[test]
+    fn slots_given_back_count_as_free_while_a_kept_one_is_drained() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+        let next = Mutex::new((0u32, vec![true; 8]));
+        let (free, too_long) = (AtomicU32::new(0), AtomicU32::new(2));
+        let kept: Vec<Mutex<Option<u32>>> = (0..8).map(|_| Mutex::new(None)).collect();
+        *kept[7].lock().unwrap() = Some(7);
+        let bits = [AtomicU64::new(1 << 7)];
+        std::thread::scope(|scope| {
+            // The release waits at the kept slot.
+            let held = kept[7].lock().unwrap();
+            let release = scope.spawn(|| release_dynamic_batch_bitmap(&next, &free, &too_long, 0, 8, &kept, &bits, [(0, 8)]));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let found = loop {
+                let ring = next.lock().unwrap();
+                if !ring.1[0] || std::time::Instant::now() > until {
+                    break (ring.1.iter().filter(|taken| !**taken).count(), free.load(Relaxed), too_long.load(Relaxed));
+                }
+                drop(ring);
+                std::thread::yield_now();
+            };
+            // (Let go before anything is asserted: the release waits for it.)
+            drop(held);
+            assert_eq!(release.join().unwrap(), [7]);
+            assert_eq!(found, (7, 7, u32::MAX));
+        });
+        assert_eq!(free.load(Relaxed), 8);
+        assert!(next.lock().unwrap().1.iter().all(|taken| !taken));
     }
 
     #[test]

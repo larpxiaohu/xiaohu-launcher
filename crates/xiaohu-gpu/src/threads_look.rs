@@ -89,6 +89,8 @@ struct Look {
 const PROCESS_BYTES: usize = 0x100;
 const THREADS: usize = 0x04;
 const PROCESS_ID: usize = 0x50;
+/// A `UNICODE_STRING`: bytes (u16), and at +8 the address.
+const IMAGE_NAME: usize = 0x38;
 const THREAD_BYTES: usize = 0x50;
 const THREAD_ID: usize = 0x30;
 const PRIORITY: usize = 0x38;
@@ -157,11 +159,114 @@ unsafe extern "system" {
     fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
 }
 
-/// Asks Windows for every thread. `buffer` is kept between calls and grows.
+/// Who has the processors at one moment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Others {
+    ours_running: u32,
+    ours_ready: u32,
+    /// Windows' own, by name, and how many of its threads ran.
+    windows: Vec<(String, u32)>,
+    /// Threads of all other programs. (No names: a log may be sent away.)
+    programs: u32,
+}
+
+/// Windows' own programs, as far as they are told by name.
+const WINDOWS: [&str; 12] = [
+    "system",
+    "svchost.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "msmpeng.exe",
+    "audiodg.exe",
+    "searchindexer.exe",
+    "tiworker.exe",
+    "compattelrunner.exe",
+    "wmiprvse.exe",
+    "services.exe",
+    "explorer.exe",
+];
+
+impl std::fmt::Display for Others {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (running, ready, programs) = (self.ours_running, self.ours_ready, self.programs);
+        write!(f, "the processors then: {running} threads of the game running, {ready} ready without one")?;
+        write!(f, "; of other programs {programs} running")?;
+        for (name, n) in &self.windows {
+            write!(f, ", of {name} {n}")?;
+        }
+        Ok(())
+    }
+}
+
+/// `bytes`: what Windows wrote at `base`, `me` the thread that asks.
+fn who(bytes: &[u8], base: usize, own: u64, me: u64) -> Option<Others> {
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes(b.try_into().expect("two bytes")));
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("four bytes")));
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")));
+    let mut found = Others::default();
+    let mut process = 0usize;
+    loop {
+        let next = u32_at(process)? as usize;
+        let id = u64_at(process + PROCESS_ID)?;
+        let threads = if id == 0 { 0 } else { u32_at(process + THREADS)? as usize };
+        let (mut running, mut ready) = (0, 0);
+        for i in 0..threads {
+            let thread = process + PROCESS_BYTES + i * THREAD_BYTES;
+            let (Some(tid), Some(state)) = (u64_at(thread + THREAD_ID), u32_at(thread + STATE)) else { break };
+            match At::from(state) {
+                At::Running if id != own || tid != me => running += 1,
+                At::Ready => ready += 1,
+                _ => {}
+            }
+        }
+        if id == own {
+            (found.ours_running, found.ours_ready) = (running, ready);
+        } else if running != 0 {
+            // The name lies behind the entry, by its address.
+            let units = usize::from(u16_at(process + IMAGE_NAME)?) / 2;
+            let at = (u64_at(process + IMAGE_NAME + 8)? as usize).wrapping_sub(base);
+            let name: Vec<u16> = (0..units.min(64)).map_while(|i| u16_at(at.wrapping_add(2 * i))).collect();
+            let name = String::from_utf16_lossy(&name).to_ascii_lowercase();
+            if !WINDOWS.contains(&name.as_str()) {
+                found.programs += running;
+            } else if let Some((_, n)) = found.windows.iter_mut().find(|(known, _)| *known == name) {
+                *n += running;
+            } else {
+                found.windows.push((name, running));
+            }
+        }
+        if next == 0 {
+            return Some(found);
+        }
+        process += next;
+    }
+}
+
+/// Who has the processors now. Takes some milliseconds; `buffer` as in [`ask`].
+pub(crate) fn others(buffer: &mut Vec<u64>) -> Option<Others> {
+    let length = ask(buffer)?;
+    // SAFETY: the buffer holds at least `length` bytes, all of them written; any byte is a `u8`.
+    let written = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length) };
+    // SAFETY: a plain query.
+    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    who(written, buffer.as_ptr() as usize, u64::from(std::process::id()), u64::from(me))
+}
+
 fn look(buffer: &mut Vec<u64>, me: u32, roles: [u32; ROLES]) -> Option<Look> {
+    let began = Instant::now();
+    let length = ask(buffer)?;
+    // SAFETY: the buffer holds at least `length` bytes, all of them written; any byte is a `u8`.
+    let written = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), length) };
+    let mut look = count(written, u64::from(std::process::id()), u64::from(me), roles)?;
+    look.took_us = began.elapsed().as_micros() as u64;
+    Some(look)
+}
+
+/// Asks Windows for every thread; the bytes it wrote. `buffer` is kept between
+/// calls and grows.
+fn ask(buffer: &mut Vec<u64>) -> Option<usize> {
     const SYSTEM_PROCESS_INFORMATION: u32 = 5;
     const LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
-    let began = Instant::now();
     for _ in 0..3 {
         let bytes = buffer.len() * 8;
         let length = u32::try_from(bytes).ok()?;
@@ -179,11 +284,7 @@ fn look(buffer: &mut Vec<u64>, me: u32, roles: [u32; ROLES]) -> Option<Look> {
         if status < 0 {
             return None;
         }
-        // SAFETY: the buffer holds `bytes` bytes, all of them written at some time; any byte is a `u8`.
-        let written = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), (returned as usize).min(bytes)) };
-        let mut look = count(written, u64::from(std::process::id()), u64::from(me), roles)?;
-        look.took_us = began.elapsed().as_micros() as u64;
-        return Some(look);
+        return Some((returned as usize).min(bytes));
     }
     None
 }
@@ -416,6 +517,39 @@ mod tests {
         assert!(text.contains("of all else 13.0 running, 12.0 of them below"), "{text}");
         assert!(text.contains("render thread ready in 50 %, running in 50 %, waiting in 0 %"), "{text}");
         assert!(text.ends_with("a look took 2.0 ms, its thread of the highest priority woke up to 0.3 ms late"), "{text}");
+    }
+
+    #[test]
+    fn windows_own_programs_are_named_and_others_only_counted() {
+        const BASE: usize = 0x10_0000;
+        let mut b = Vec::new();
+        let mut starts = Vec::new();
+        for (id, threads) in [
+            (4, &[(8, 16, 2)][..]),
+            (700, &[(701, 8, 2), (702, 8, 2)][..]),
+            (710, &[(711, 8, 2)][..]),
+            (900, &[(1, 10, 1), (2, 10, 2), (6, 15, 2)][..]),
+        ] {
+            starts.push(b.len());
+            process(&mut b, id, threads, id == 900);
+        }
+        for (start, name) in starts.iter().zip(["System", "someones-program.exe", "svchost.exe"]) {
+            let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let at = b.len();
+            b[start + IMAGE_NAME..start + IMAGE_NAME + 2].copy_from_slice(&(text.len() as u16).to_le_bytes());
+            b[start + IMAGE_NAME + 8..start + IMAGE_NAME + 16].copy_from_slice(&((BASE + at) as u64).to_le_bytes());
+            b.extend(text);
+        }
+        let found = who(&b, BASE, 900, 6).unwrap();
+        let text = found.to_string();
+        assert_eq!(
+            text,
+            "the processors then: 1 threads of the game running, 1 ready without one; of other programs 2 running, \
+             of system 1, of svchost.exe 1"
+        );
+        assert_eq!(who(&b[..40], BASE, 900, 6), None);
+        // The offsets, against the Windows this runs on: this test's own thread is left out.
+        assert!(others(&mut vec![0u64; 16]).is_some());
     }
 
     /// The offsets, against the Windows this runs on.

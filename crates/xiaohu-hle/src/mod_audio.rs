@@ -59,6 +59,42 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completion_Impl {
     }
 }
 
+/// `params` as Windows takes them. Never dropped: a `PROPVARIANT` frees the
+/// memory its blob points at, and that is the caller's own variable here.
+fn activation(params: &mut AUDIOCLIENT_ACTIVATION_PARAMS) -> ManuallyDrop<PROPVARIANT> {
+    ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of_val(params) as u32,
+                        pBlobData: std::ptr::from_mut(params).cast(),
+                    },
+                },
+                ..Default::default()
+            }),
+        },
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn the_activation_parameters_are_not_freed() {
+    fn freed_at_the_end<T>(_: &T) -> bool {
+        std::mem::needs_drop::<T>()
+    }
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS::default();
+    let at = std::ptr::from_mut(&mut params).cast();
+    let variant = activation(&mut params);
+    assert!(freed_at_the_end(&PROPVARIANT::default()));
+    assert!(!freed_at_the_end(&variant));
+    // SAFETY: a blob was just put in.
+    let blob = unsafe { variant.Anonymous.Anonymous.Anonymous.blob };
+    assert_eq!(blob.pBlobData, at);
+    assert_eq!(blob.cbSize as usize, size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>());
+}
+
 unsafe fn capture(stop: &AtomicBool) -> Result<()> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -69,27 +105,14 @@ unsafe fn capture(stop: &AtomicBool) -> Result<()> {
             },
         },
     };
-    let variant = PROPVARIANT {
-        Anonymous: PROPVARIANT_0 {
-            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
-                vt: VT_BLOB,
-                Anonymous: PROPVARIANT_0_0_0 {
-                    blob: BLOB {
-                        cbSize: size_of_val(&params) as u32,
-                        pBlobData: std::ptr::from_mut(&mut params).cast(),
-                    },
-                },
-                ..Default::default()
-            }),
-        },
-    };
+    let variant = activation(&mut params);
     let (sent, ready) = mpsc::sync_channel(1);
     let handler: IActivateAudioInterfaceCompletionHandler = Completion(sent).into();
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
-            Some(&variant),
+            Some(&*variant),
             &handler,
         )?
     };

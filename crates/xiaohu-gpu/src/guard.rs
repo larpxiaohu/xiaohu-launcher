@@ -403,6 +403,9 @@ static TICKS: AtomicU32 = AtomicU32::new(0);
 static TICK_AT_US: AtomicU64 = AtomicU64::new(0);
 /// [`TICKS`] as the last frame began.
 static TICKS_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// What the last game tick read, for the log alone ([`note_read`]).
+static READ: AtomicU32 = AtomicU32::new(0);
+static READ_NAMES: OnceLock<&'static [&'static str]> = OnceLock::new();
 /// Signs from elsewhere, for the next frame that begins.
 static LATER: AtomicU32 = AtomicU32::new(0);
 
@@ -524,11 +527,42 @@ pub fn own_way_in_tick() -> bool {
 /// guarded: the hold of the next tick (`crate::reflex::hold`), which begins
 /// before the render thread has settled the frame of the last one.
 pub(crate) fn own_way_before_tick() -> bool {
-    own_way_with(
-        settled(),
-        (TICKS.load(Ordering::Acquire) != 0
-            && now_us().saturating_sub(TICK_AT_US.load(Ordering::Relaxed)) < DEAD_US)
-            .then(|| TICK.load(Ordering::Relaxed)),
+    own_way_with(settled(), last_tick())
+}
+
+/// The signs of the last game tick; `None`: there was none lately.
+fn last_tick() -> Option<u32> {
+    (TICKS.load(Ordering::Acquire) != 0
+        && now_us().saturating_sub(TICK_AT_US.load(Ordering::Relaxed)) < DEAD_US)
+        .then(|| TICK.load(Ordering::Relaxed))
+}
+
+/// What a game tick read of the title that makes it the title's own, a bit for
+/// each thing with its name: four of them are one [`sign::CUTSCENE`], and which
+/// it was the signs do not say. Nothing goes by it but the log.
+pub fn note_read(bits: u32, names: &'static [&'static str]) {
+    READ_NAMES.get_or_init(|| names);
+    READ.store(bits, Ordering::Relaxed);
+}
+
+/// The name of bit `i` of [`note_read`].
+pub(crate) fn read_name(i: usize) -> &'static str {
+    READ_NAMES
+        .get()
+        .and_then(|names| names.get(i))
+        .copied()
+        .unwrap_or("not named")
+}
+
+/// Why the coming tick is the title's own ([`own_way_before_tick`]), for the
+/// log: what the last one read, and the signs of [`OWN_WAY`] with those the
+/// render thread saw itself. Neither: one of them was there shortly before.
+pub(crate) fn why_own() -> (u32, u32) {
+    let tick = last_tick();
+    let signs = tick.unwrap_or(sign::UNKNOWN) | settled().map_or(sign::UNKNOWN, |v| v.signs);
+    (
+        tick.map_or(0, |_| READ.load(Ordering::Relaxed)),
+        signs & OWN_WAY,
     )
 }
 
@@ -893,6 +927,44 @@ mod tests {
                     "{name}: not given back"
                 );
             }
+        }
+    }
+
+    /// The hold of the tick by signs as in the logs of 26 Dec 2026: a cutscene
+    /// (a cut every four seconds, each seen in both camera records), a fade and
+    /// a menu let go from their first frame to their last; play never does.
+    #[test]
+    fn scenes_and_menus_let_the_tick_go_from_their_first_frame_and_play_does_not() {
+        let cut = |i: usize| match i % 180 {
+            90 => sign::CUT_AHEAD,
+            91 => sign::CUT,
+            _ => 0,
+        };
+        let said = |signs: &dyn Fn(usize) -> u32| -> Vec<Verdict> {
+            let mut guard = Guard::default();
+            (0..400)
+                .map(|i| guard.step(signs(i), i as u64 * FRAME_US))
+                .collect()
+        };
+        for state in [sign::CUTSCENE, sign::FADE, sign::MENU] {
+            let name = sign::text(state);
+            let over = 300;
+            let v = said(&|i| if i < over { state | cut(i) } else { 0 });
+            assert!(v[..over].iter().all(|v| v.own_way && !v.hold), "{name}");
+            assert!(v[399].hold && !v[399].own_way, "{name}: not given back");
+        }
+        let play: [(&str, &[u32]); 4] = [
+            ("a fast turn", &[sign::SWING; 12]),
+            ("a cut in play", &[sign::CUT_AHEAD, sign::CUT]),
+            ("a hitch", &[sign::HITCH]),
+            ("into a car and off", &[sign::RIDE]),
+        ];
+        for (name, signs) in play {
+            let v = said(&|i| signs.get(i).copied().unwrap_or(0));
+            assert!(v.iter().all(|v| !v.own_way), "{name}");
+            // (Only the time of a hitch says nothing, for half a second.)
+            assert_eq!(v[0].hold, name != "a hitch", "{name}");
+            assert!(v[30..].iter().all(|v| v.hold), "{name}");
         }
     }
 

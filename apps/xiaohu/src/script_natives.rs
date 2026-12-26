@@ -1,12 +1,15 @@
 //! The one place where the title's scripts call its natives, for those of ours that need to know
-//! which script asks what: [`crate::load_tip`] and the trace [`crate::load_tip_trace`]. With
-//! neither asked for, nothing is changed.
+//! which script asks what: [`crate::load_tip`], [`crate::saved_place`] and the trace
+//! [`crate::load_tip_trace`]. And for [`fresh_autosave`], which calls natives of the title's and has
+//! to do so from its scripts' thread.
 //!
 //! No script and no file is touched, and no native: in the running image, the six bytes with which
 //! the script interpreter calls a native lead through [`dispatch`], which calls the same native.
 //! Only in the one build whose bytes are known.
 
 use std::sync::OnceLock;
+
+use xiaohu_hle::fresh_autosave;
 
 /// `vzeroupper; call r15` in the script interpreter: `rcx` = the call's context, `r15` = the
 /// native, `rbp` = the script thread, whose frame already holds the address of this instruction,
@@ -38,9 +41,21 @@ static BASE: OnceLock<usize> = OnceLock::new();
 unsafe extern "system" fn dispatch(context: *mut Context, native: usize, thread: usize, script: usize) {
     let native_at = native.wrapping_sub(BASE.get().copied().unwrap_or(0));
     let (tip, trace) = (crate::load_tip::wants(native_at), crate::load_tip_trace::looking());
+    if native_at == fresh_autosave::SCRIPT_REQUEST {
+        // SAFETY: the context the interpreter made for this call; its arguments are `arg_count` words.
+        let script = unsafe { ((*context).arg_count > 0).then(|| *(*context).args as u32) };
+        if let Some(script) = script {
+            fresh_autosave::script_asked_for(script);
+        }
+    }
+    if native_at == fresh_autosave::CLOCK && fresh_autosave::due() {
+        // SAFETY: a script calls a native here, on the thread that runs them all.
+        unsafe { fresh_autosave::look() };
+    }
+    let ours = crate::saved_place::wants(native_at);
     // SAFETY: the native the script asked for, with the context the interpreter made for it.
     let call = || unsafe { std::mem::transmute::<usize, Native>(native)(context) };
-    if !tip && !trace {
+    if !tip && !trace && !ours {
         return call();
     }
     // SAFETY: the interpreter has just stored the instruction's address in the thread's frame
@@ -50,7 +65,7 @@ unsafe extern "system" fn dispatch(context: *mut Context, native: usize, thread:
         let frame = *((thread + 0x48) as *const usize);
         let at = *(frame as *const usize);
         let code = *((script + 0xE8) as *const usize);
-        let mut args = [0u64; 4];
+        let mut args = [0u64; 5];
         for (i, arg) in args.iter_mut().enumerate().take((*context).arg_count as usize) {
             *arg = *(*context).args.add(i);
         }
@@ -71,7 +86,12 @@ unsafe extern "system" fn dispatch(context: *mut Context, native: usize, thread:
         seen = Some(other);
     }
     if trace {
-        crate::load_tip_trace::note(place, args, seen);
+        let [a, b, c, d, _] = args;
+        crate::load_tip_trace::note(place, [a, b, c, d], seen);
+    }
+    // Last: the script has its answer, and ours may ask the title for more.
+    if ours {
+        crate::saved_place::called(place, args, answer);
     }
 }
 
@@ -84,13 +104,16 @@ fn stub(hook: usize) -> Vec<u8> {
     stub
 }
 
-/// Puts the hook in if a user of it is asked for; `load_tip` is the setting in `settings.ini`.
-/// Call before the title runs.
+/// Puts the hook in if a user of it is asked for, and for the known build always: the menu may
+/// ask for an autosave at any time. `load_tip` is the setting in `settings.ini`. Call before the
+/// title runs.
 pub fn install(hash: &str, base: usize, load_tip: Option<&str>) {
     let known = hash.eq_ignore_ascii_case(crate::hooks::RETAIL_BUILD);
     let tip = crate::load_tip::asked(load_tip, known);
     let trace = crate::load_tip_trace::asked(base, known);
-    if !tip && !trace {
+    // SAFETY: the mapped title image.
+    let saved_place = unsafe { crate::saved_place::asked(base, known) };
+    if !known {
         return;
     }
     let _ = BASE.set(base);
@@ -99,7 +122,14 @@ pub fn install(hash: &str, base: usize, load_tip: Option<&str>) {
     match unsafe {
         xiaohu_loader::call_stub(base + DISPATCH, &DISPATCH_BYTES, &stub(dispatch as *const () as usize))
     } {
-        Ok(()) => tracing::info!(load_tip = tip, trace, "scripts' native calls: watched"),
+        Ok(()) => {
+            tracing::info!(load_tip = tip, trace, saved_place, "scripts' native calls: watched");
+            if saved_place {
+                crate::saved_place::ready();
+            }
+            // SAFETY: the mapped image of the known build; no title code runs yet.
+            unsafe { fresh_autosave::install(base) };
+        }
         Err(e) => tracing::warn!("scripts' native calls: title+{DISPATCH:#x} left as it is: {e}"),
     }
 }

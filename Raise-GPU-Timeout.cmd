@@ -12,5 +12,7 @@ if not exist "%~dp0scripts\raise-gpu-timeout.ps1" (
   pause
   exit /b 1
 )
+rem Started from PowerShell 7, Windows PowerShell would look for its own commands (Get-FileHash) in the wrong place.
+set "PSModulePath="
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\raise-gpu-timeout.ps1" %*
 exit /b %errorlevel%

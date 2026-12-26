@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use xiaohu_loader::callhook::Regs;
 
-use course::{Course, Handle, Plan, RECKLESS, Seat, Where, World};
+use course::{Course, Handle, Near, Plan, RECKLESS, Seat, Where, World};
 use route::{Link, Node, NodeId, Point, Roads, flat};
 use sky::{Heavens, Kind, Sky, SkyPlan, Weather};
 
@@ -191,34 +191,34 @@ fn asked(known: bool, env: impl Fn(&str) -> Option<String>) -> Option<Result<Ask
 
 /// One of the title's natives: where its handler is, and the number the handler carries.
 #[derive(Clone, Copy)]
-struct Native {
-    at: usize,
+pub(crate) struct Native {
+    pub(crate) at: usize,
     number: u64,
 }
 
-const fn native(at: usize, number: u64) -> Native {
+pub(crate) const fn native(at: usize, number: u64) -> Native {
     Native { at, number }
 }
 
 // An entity and a vector take two arguments each, everything else one. Angles are radians.
 /// `() -> frames`
-const FRAME_COUNT: Native = native(0x3E8_5700, 0x030E_FF3E_8820_56A7);
+pub(crate) const FRAME_COUNT: Native = native(0x3E8_5700, 0x030E_FF3E_8820_56A7);
 /// `() -> ped`
-const PLAYER_PED: Native = native(0x450_4480, 0x6471_F11F_F69D_8A77);
+pub(crate) const PLAYER_PED: Native = native(0x450_4480, 0x6471_F11F_F69D_8A77);
 /// `(entity) -> bool`
-const EXISTS: Native = native(0x3C0_7510, 0xD1F0_E988_2BD4_2914);
+pub(crate) const EXISTS: Native = native(0x3C0_7510, 0xD1F0_E988_2BD4_2914);
 /// `(entity, bool) -> vector`
-const COORDS: Native = native(0x3C0_9D00, 0x6C66_0BB2_5792_A0F9);
+pub(crate) const COORDS: Native = native(0x3C0_9D00, 0x6C66_0BB2_5792_A0F9);
 /// `(entity, vector, heading, bool, bool, float)`
-const SET_COORDS_AND_HEADING: Native = native(0x3C1_35B0, 0xA3DF_0FC3_F6E7_1CA9);
+pub(crate) const SET_COORDS_AND_HEADING: Native = native(0x3C1_35B0, 0xA3DF_0FC3_F6E7_1CA9);
 /// `(entity, bool)`
-const FREEZE: Native = native(0x3C0_8A00, 0x294E_68AB_8261_0485);
+pub(crate) const FREEZE: Native = native(0x3C0_8A00, 0x294E_68AB_8261_0485);
 /// `(entity, bool)`
 const SET_INVINCIBLE: Native = native(0x3C1_4370, 0x3BD9_0347_5A3C_78C9);
 /// `(entity, bool)`
 const SET_CAN_BE_DAMAGED: Native = native(0x3C1_3310, 0x46F1_79E0_F2F9_2ADD);
 /// `(ped, bool the last one too) -> vehicle`
-const VEHICLE_OF: Native = native(0x4BF_5050, 0xE5D1_5782_9F6B_52FE);
+pub(crate) const VEHICLE_OF: Native = native(0x4BF_5050, 0xE5D1_5782_9F6B_52FE);
 /// `(ped, vehicle, seat)`, at once; seat -1 is the driver's
 const SET_INTO_VEHICLE: Native = native(0x4BF_8EA0, 0x61E3_F9C2_08A4_F29D);
 /// `(vehicle, bool on, bool at once, bool)`
@@ -232,7 +232,7 @@ const DRIVE_TO: Native = native(0x44C_9390, 0x69A0_F5D6_F760_0D04);
 /// `(ped, bool, bool)`
 const CLEAR_TASKS: Native = native(0x44B_D630, 0xE950_0D32_1E10_C3ED);
 /// `(vector, float *height, vector *normal) -> bool`
-const GROUND: Native = native(0x3E8_5910, 0x9CE6_1954_D5D6_3565);
+pub(crate) const GROUND: Native = native(0x3E8_5910, 0x9CE6_1954_D5D6_3565);
 
 /// `() -> hours`, and minutes: of the title's calendar.
 const CLOCK_HOURS: Native = native(0x3CD_0E10, 0x3D4E_6E66_37D3_0DF7);
@@ -246,7 +246,7 @@ const SET_WEATHER: Native = native(0x3E9_20D0, 0x01F6_A4A5_A6E8_B0E5);
 /// `(u32 *from, u32 *to, float *part)`
 const WEATHER_NOW: Native = native(0x3E8_89D0, 0xCBD0_EB0D_F539_864D);
 /// `()`: the player's camera straight behind them.
-const RESET_CAMERA: Native = native(0x3CD_6210, 0x9594_1094_E5DD_8264);
+pub(crate) const RESET_CAMERA: Native = native(0x3CD_6210, 0x9594_1094_E5DD_8264);
 /// `() -> bool`: the camera that wanders about a player who does nothing.
 const IDLE_CAMERA: Native = native(0x3CD_3DC0, 0x7A1B_32DF_74B5_2D9A);
 /// `()`: sends it away.
@@ -281,11 +281,11 @@ const ALL: [Native; 25] = [
 ];
 
 /// The longest of these handlers has its number 136 bytes in.
-const HANDLER: usize = 0x140;
+pub(crate) const HANDLER: usize = 0x140;
 
 impl Native {
     /// Whether the handler's code carries this native's number.
-    fn is_itself(&self, code: &[u8]) -> bool {
+    pub(crate) fn is_itself(&self, code: &[u8]) -> bool {
         code.windows(8).any(|w| w == self.number.to_le_bytes())
     }
 }
@@ -351,7 +351,7 @@ const MOST_KINDS: u32 = 4096;
 
 /// The arguments and the answers of a native; the title reads vectors from here as they are.
 #[repr(C, align(16))]
-struct Words([u64; 16]);
+pub(crate) struct Words(pub(crate) [u64; 16]);
 
 #[repr(C)]
 struct Context {
@@ -362,19 +362,19 @@ struct Context {
 }
 
 /// The running title, on its script thread.
-struct Title {
-    base: usize,
+pub(crate) struct Title {
+    pub(crate) base: usize,
 }
 
-fn float(v: f32) -> u64 {
+pub(crate) fn float(v: f32) -> u64 {
     u64::from(v.to_bits())
 }
 
-fn vector(p: Point) -> [u64; 2] {
+pub(crate) fn vector(p: Point) -> [u64; 2] {
     [float(p[0]) | float(p[1]) << 32, float(p[2])]
 }
 
-fn point_of(words: [u64; 2]) -> Point {
+pub(crate) fn point_of(words: [u64; 2]) -> Point {
     [
         f32::from_bits(words[0] as u32),
         f32::from_bits((words[0] >> 32) as u32),
@@ -399,9 +399,10 @@ fn pointer(p: usize) -> Option<usize> {
 impl Title {
     /// Calls a native as the title's scripts do.
     ///
-    /// Only from [`run_script`] (the script thread, no script inside its interpreter), after
-    /// [`install`] found every native to be the one meant.
-    fn call(&self, native: Native, args: &[u64], answers: u32) -> [u64; 2] {
+    /// Only from [`run_script`] (the script thread, no script inside its interpreter) or from a
+    /// native's own place in the interpreter (`crate::script_natives`), after the native was
+    /// found to be the one meant.
+    pub(crate) fn call(&self, native: Native, args: &[u64], answers: u32) -> [u64; 2] {
         let (mut given, mut answer) = (Words([0; 16]), Words([0; 16]));
         given.0[..args.len()].copy_from_slice(args);
         let mut context = Context {
@@ -419,7 +420,7 @@ impl Title {
         [answer.0[0], answer.0[1]]
     }
 
-    fn entity(&self, native: Native, args: &[u64]) -> Option<Handle> {
+    pub(crate) fn entity(&self, native: Native, args: &[u64]) -> Option<Handle> {
         let handle = self.call(native, args, 2);
         (handle != [0, 0] && self.call(EXISTS, &handle, 1)[0] as u8 != 0).then_some(handle)
     }
@@ -538,10 +539,16 @@ impl World for Title {
         self.entity(VEHICLE_OF, &[a, b, 0])
     }
 
-    fn car_near(&self, at: Point, within: f32) -> Option<Handle> {
+    fn car_near(&self, at: Point, within: f32) -> Near {
         // 2: also those of scripts, 4: those of the street. Without a class it finds cars only.
         let [x, y] = vector(at);
-        self.entity(CLOSEST_VEHICLE, &[x, y, float(within), 0, 2 | 4])
+        // The guard passes over what the title could not be asked about without ending.
+        let before = crate::bare_vehicle::passed_over();
+        let car = self.entity(CLOSEST_VEHICLE, &[x, y, float(within), 0, 2 | 4]);
+        Near {
+            car,
+            unfinished: crate::bare_vehicle::passed_over() != before,
+        }
     }
 
     fn seat(&self, [a, b]: Handle, [c, d]: Handle) {
@@ -857,6 +864,11 @@ pub unsafe fn install(hash: &str, base: usize) {
         scene,
         "test drive: {plan:?}, {sky:?}; no game save is written in this run"
     );
+    if !crate::bare_vehicle::guards() {
+        tracing::warn!(
+            "test drive: the guard XIAOHU_BARE_VEHICLE_GUARD is not in place: looking for a car while the world still fills may end the title"
+        );
+    }
     xiaohu_hle::modules::xgamesave::write_no_more();
     let _ = RUNNING.set(Mutex::new(Running {
         title: Title { base },

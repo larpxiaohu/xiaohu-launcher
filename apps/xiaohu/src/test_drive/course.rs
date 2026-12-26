@@ -10,13 +10,22 @@ use super::route::{Grown, Point, Roads, Walk, flat, heading};
 /// An entity's handle as the title's natives take it.
 pub(super) type Handle = [u64; 2];
 
+/// What the title says to the question for a car near a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Near {
+    /// The closest one that is finished.
+    pub car: Option<Handle>,
+    /// It passed over at least one that is not finished yet.
+    pub unfinished: bool,
+}
+
 /// What the drive needs of the title, besides its roads.
 pub(super) trait World: Roads {
     fn player(&self) -> Option<Handle>;
     fn at(&self, entity: Handle) -> Point;
     /// The car the character sits in.
     fn car_of(&self, ped: Handle) -> Option<Handle>;
-    fn car_near(&self, at: Point, within: f32) -> Option<Handle>;
+    fn car_near(&self, at: Point, within: f32) -> Near;
     /// Puts the character behind the wheel, at once.
     fn seat(&self, ped: Handle, car: Handle);
     fn start_engine(&self, car: Handle);
@@ -101,6 +110,10 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const GROUND_WAIT: Duration = Duration::from_secs(2);
 /// So long getting into the car may take.
 const BOARDING: Duration = Duration::from_secs(3);
+/// So long the vehicles near the player may take to be finished: the closest one may be among
+/// them, and another car is another drive. Asked again so often.
+const UNFINISHED: Duration = Duration::from_secs(20);
+const ASK_AGAIN: Duration = Duration::from_millis(500);
 /// So long the place where it begins may take to load.
 const ARRIVING: Duration = Duration::from_secs(60);
 /// Only so far back from its end the known way may still change (metres). By the way alone, not
@@ -185,6 +198,8 @@ pub(super) struct Course {
     /// Since when it has been at the end of the known way.
     at_end: Option<Duration>,
     no_roads: Option<Duration>,
+    /// Since when a vehicle near the player was not finished, and when to ask again.
+    unfinished: Option<(Duration, Duration)>,
     ready: bool,
 }
 
@@ -214,6 +229,7 @@ impl Course {
             calmed: Duration::ZERO,
             at_end: None,
             no_roads: None,
+            unfinished: None,
             ready: false,
         }
     }
@@ -297,7 +313,48 @@ impl Course {
         Some(Walk::from_node(id, world.node(id)?.at, compass))
     }
 
+    /// The car the player sits in, or else the closest one. `None`: the vehicles there are still
+    /// being made, ask again later.
+    fn car(
+        &mut self,
+        now: Duration,
+        world: &impl World,
+        ped: Handle,
+        at: Point,
+        say: Say,
+    ) -> Option<Option<Handle>> {
+        if let Some(car) = world.car_of(ped) {
+            return Some(Some(car));
+        }
+        let near = world.car_near(at, 60.0);
+        let since = self.unfinished.map(|(since, _)| since);
+        let waited = now - since.unwrap_or(now);
+        if near.unfinished && waited < UNFINISHED {
+            if since.is_none() {
+                say("test drive: WAITS: a vehicle near the player is not finished yet".into());
+            }
+            self.unfinished = Some((now - waited, now + ASK_AGAIN));
+            return None;
+        }
+        if since.is_some() {
+            say(format!(
+                "test drive: {} after {:.1} s",
+                if near.unfinished {
+                    "a vehicle near the player is STILL not finished, the closest finished one is taken"
+                } else {
+                    "the vehicles near the player are finished"
+                },
+                waited.as_secs_f32()
+            ));
+        }
+        self.unfinished = None;
+        Some(near.car)
+    }
+
     fn begin(&mut self, now: Duration, world: &impl World, ped: Handle, at: Point, say: Say) {
+        if self.unfinished.is_some_and(|(_, again)| now < again) {
+            return;
+        }
         if self.plan.to == Where::Stay {
             world.protect(ped);
             say(format!("test drive: the player stays at {}", point(at)));
@@ -319,16 +376,19 @@ impl Course {
         if self.walk.last() == 0 {
             return self.without_roads(now, at, say);
         }
+        let car = if self.plan.driver {
+            let Some(car) = self.car(now, world, ped, at, say) else {
+                return;
+            };
+            car
+        } else {
+            None
+        };
         self.began = now;
         self.ready = true;
         let first = self.walk.points()[0];
         world.protect(ped);
         world.calm();
-        let car = if self.plan.driver {
-            world.car_of(ped).or_else(|| world.car_near(at, 60.0))
-        } else {
-            None
-        };
         say(format!(
             "test drive: START at {}, {:.0} m of the way known, {:.0} m/s, {}",
             point(first),
@@ -363,14 +423,17 @@ impl Course {
     fn board(&mut self, now: Duration, world: &impl World, ped: Handle, at: Point, say: Say) {
         world.protect(ped);
         world.calm();
-        let sits_in = world.car_of(ped);
-        let car = match self.plan.seat {
-            Seat::Foot => None,
-            _ => sits_in.or_else(|| world.car_near(at, 60.0)),
+        let car = if self.plan.seat == Seat::Foot {
+            None
+        } else {
+            let Some(car) = self.car(now, world, ped, at, say) else {
+                return;
+            };
+            car
         };
         match car {
             Some(car) => {
-                if sits_in != Some(car) {
+                if world.car_of(ped) != Some(car) {
                     world.seat(ped, car);
                 }
                 world.protect(car);
@@ -780,6 +843,9 @@ mod tests {
         car: Cell<Option<Point>>,
         seated: Cell<bool>,
         lets_in: bool,
+        /// The car is finished after so many questions.
+        unfinished: Cell<u32>,
+        asked: Cell<u32>,
         drives: Cell<bool>,
         goal: Cell<Option<(Point, f32)>>,
         held: Cell<bool>,
@@ -798,6 +864,8 @@ mod tests {
                 car: Cell::new(Some([25.0, 0.0, 3.0])),
                 seated: Cell::new(false),
                 lets_in: true,
+                unfinished: Cell::new(0),
+                asked: Cell::new(0),
                 drives: Cell::new(true),
                 goal: Cell::new(None),
                 held: Cell::new(false),
@@ -859,11 +927,14 @@ mod tests {
         fn car_of(&self, _: Handle) -> Option<Handle> {
             self.seated.get().then_some(CAR)
         }
-        fn car_near(&self, at: Point, within: f32) -> Option<Handle> {
-            self.car
-                .get()
-                .filter(|&c| flat(c, at) < within)
-                .map(|_| CAR)
+        fn car_near(&self, at: Point, within: f32) -> Near {
+            self.asked.set(self.asked.get() + 1);
+            let near = self.car.get().filter(|&c| flat(c, at) < within);
+            let unfinished = near.is_some() && self.asked.get() <= self.unfinished.get();
+            Near {
+                car: near.filter(|_| !unfinished).map(|_| CAR),
+                unfinished,
+            }
         }
         fn seat(&self, _: Handle, _: Handle) {
             self.seated.set(self.lets_in);
@@ -1124,6 +1195,39 @@ mod tests {
             1,
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn vehicles_that_are_still_made_are_waited_for() {
+        for driver in [false, true] {
+            let mut must = plan(Where::City(None), driver);
+            must.seat = Seat::Must;
+            // Four questions in vain, half a second apart, and the fifth is answered.
+            let world = Fake::new(Map::road(41));
+            world.unfinished.set(4);
+            let (log, _) = run(&world, must.clone(), 200);
+            assert_eq!(world.asked.get(), 5, "{log:?}");
+            assert_eq!(has(&log, "WAITS: a vehicle near the player"), 1);
+            assert_eq!(has(&log, "are finished after 2.0 s"), 1, "{log:?}");
+            assert_eq!(has(&log, "START at 0.0/0.0/3.0"), 1, "{log:?}");
+            assert!(world.seated.get());
+            // One that never is: it goes by what is there then, here by none.
+            let world = Fake::new(Map::road(41));
+            world.unfinished.set(u32::MAX);
+            let (log, _) = run(&world, must, 60);
+            assert_eq!(has(&log, "STILL not finished"), 1, "{log:?}");
+            assert_eq!(has(&log, "after 20.0 s"), 1, "{log:?}");
+            let none = if driver {
+                "NO CAR within 60 m"
+            } else {
+                "NONE: no car within 60 m"
+            };
+            assert_eq!(has(&log, none), 1, "{log:?}");
+        }
+        // Who finds all of them finished asks once, at once.
+        let world = Fake::new(Map::road(41));
+        let (log, _) = run(&world, plan(Where::City(None), true), 200);
+        assert_eq!((world.asked.get(), has(&log, "finished")), (1, 0));
     }
 
     #[test]

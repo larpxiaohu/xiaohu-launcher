@@ -2160,7 +2160,9 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// With `crate::formatviews` such a view of a pair its table casts is a
 /// view of the written texture itself ([`cast_at`]), and has no texture of
 /// its own.
-pub(crate) fn alias_of(this: This) -> Option<This> {
+///
+/// The texture is given pinned: the title may release it on another thread.
+pub(crate) fn alias_of(this: This) -> Option<Pinned> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return None;
@@ -2169,10 +2171,8 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    let other = target_at(r.data() as u64)?;
+    same_shape(&resource(other.get()).desc, &r.desc).then_some(other)
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -2248,8 +2248,7 @@ pub(crate) fn cast_at(
 fn target_at(address: u64) -> Option<Pinned> {
     // Under the table's lock: a texture leaves it before it is freed.
     let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let written = *targets.get(&address)? as This;
-    object::try_add_ref(written).then(|| Pinned(written))
+    pin_listed(*targets.get(&address)?)
 }
 
 /// Whether `texture` is the host copy of the title texture the host writes
@@ -3541,6 +3540,19 @@ impl Drop for Pinned {
     }
 }
 
+/// Pins the title resource at `addr`, which the caller read from a table a
+/// resource leaves before it is freed, and whose lock the caller still holds
+/// (the targets by address, the views by their resource,
+/// `crate::descriptor`): so the object is there to be asked. `None`: the title
+/// let go of it, and its end waits for that lock.
+///
+/// The way to read a title resource on a thread the title does not know of:
+/// it may release the resource on another at any time.
+pub(crate) fn pin_listed(addr: usize) -> Option<Pinned> {
+    let this = addr as This;
+    object::try_add_ref(this).then(|| Pinned(this))
+}
+
 /// Pins a live title texture by raw address if it is still registered in
 /// [`TEXTURES`] and has a non-zero reference count.
 pub(crate) fn held_texture(addr: usize) -> Option<Held> {
@@ -3928,7 +3940,7 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 /// Whether `at` can plausibly point to a live runtime resource object: above
 /// the unmapped low-memory guard (`0x10000`), canonical user-mode (below the
 /// 47-bit boundary), and pointer-aligned.
-fn plausible_object(at: usize) -> bool {
+pub(crate) fn plausible_object(at: usize) -> bool {
     at >= 0x10000 && (at >> 47) == 0 && at.is_multiple_of(std::mem::align_of::<usize>())
 }
 
@@ -5086,6 +5098,36 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
+
+/// A buffer of the title's, `width` bytes, for the tests of other modules.
+#[cfg(test)]
+pub(crate) fn test_buffer(width: u64) -> This {
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let desc = ResourceDesc {
+        dimension: BUFFER,
+        alignment: 0,
+        width,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 0,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 1,
+        flags: 0,
+    };
+    let mut this = std::ptr::null();
+    let made = create_committed(std::ptr::null(), &heap, 0, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+    assert_eq!(made, S_OK);
+    this
+}
+
+/// The title's release of `this`, a resource.
+#[cfg(test)]
+pub(crate) fn test_release(this: This) -> u32 {
+    resource_release(this)
+}
+
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
@@ -7592,6 +7634,42 @@ mod host_init_tests {
         assert!(!textures().contains(&key), "it ends");
         assert!(!ended_here.get(), "not on this thread");
         assert!(target_at(address).is_none());
+        assert_eq!(heap_release(caller), 0);
+    }
+
+    /// The title lets go of a target while a list copies it into a view placed
+    /// in its memory in another format (`crate::texture::alias`): the target
+    /// stays until the copy is recorded, and is not found after.
+    #[test]
+    fn an_aliased_target_let_go_during_its_copy_outlives_it() {
+        let _alone = alone();
+        // (Textures made for views stay for the run, and so their memory.)
+        let address = vec![0u8; 1 << 16].leak().as_ptr() as u64;
+        let mut desc = copyable_footprints_tests::tex2d_desc(42, 64, 16, 1, 1); // R32_UINT
+        desc.flags = 4; // unordered access
+        let desc = ResourceDesc1::from_desc(desc);
+        let read = ResourceDesc1::from_desc(copyable_footprints_tests::tex2d_desc(67, 64, 16, 1, 1)); // R9G9B9E5
+        // SAFETY: a whole description.
+        let words = unsafe { desc1_words(&read) };
+        let caller = heap();
+        let mut target = std::ptr::null();
+        let made = create_at_address(caller, address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut target);
+        assert_eq!(made, S_OK);
+        let key = target as usize;
+        let seen = texture_at(address, &words).expect("a texture for the view");
+
+        let source = alias_of(seen).expect("the target in another format");
+        assert_eq!(source.get(), target);
+        assert_eq!(resource_release(target), 1, "the copy has the last reference");
+        assert!(textures().contains(&key));
+        assert_eq!(resource(source.get()).desc.format, 42);
+        drop(source);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while textures().contains(&key) && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(!textures().contains(&key), "it ends");
+        assert!(alias_of(seen).is_none());
         assert_eq!(heap_release(caller), 0);
     }
 

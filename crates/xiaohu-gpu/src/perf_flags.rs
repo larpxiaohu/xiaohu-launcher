@@ -5175,6 +5175,20 @@ pub(crate) fn upload_singleflight() -> bool {
     )
 }
 
+/// Whether the storage readers that find the texture upload arena used up at
+/// once have one made for all (`XIAOHU_UPLOAD_READERS_SHARE`, alias
+/// `VICTORY_UPLOAD_READERS_SHARE`, default OFF until a run has shown the gain).
+#[inline]
+pub(crate) fn upload_readers_share() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_UPLOAD_READERS_SHARE",
+        "VICTORY_UPLOAD_READERS_SHARE",
+        "one upload arena made for all storage readers that want one at once",
+    )
+}
+
 /// Whether disjoint card-before copies merge into the dirty card-update
 /// command list (`XIAOHU_CARD_BEFORE_COALESCE`, alias
 /// `VICTORY_CARD_BEFORE_COALESCE`, default OFF).
@@ -6034,6 +6048,21 @@ pub(crate) fn texture_stated_fast() -> bool {
     )
 }
 
+/// `XIAOHU_PRERESOLVE_ASIDE` (alias `VICTORY_PRERESOLVE_ASIDE`, default off):
+/// the pre-resolve worker puts a slot it can never make (a writable buffer's
+/// view, one of no buffer) aside for the first pass over the heap, and looks at
+/// it again only when the title writes it, not at every change of any copy.
+#[inline]
+pub(crate) fn preresolve_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off_with_alias(
+        &ON,
+        "XIAOHU_PRERESOLVE_ASIDE",
+        "VICTORY_PRERESOLVE_ASIDE",
+        "slots the pre-resolve worker never makes wait aside for the first pass",
+    )
+}
+
 /// `XIAOHU_PRERESOLVE_KEEPS_WRITTEN` (alias `VICTORY_PRERESOLVE_KEEPS_WRITTEN`,
 /// default on): with `XIAOHU_PRERESOLVE_WORLD_GATE`, a buffer view the title
 /// wrote during a loading gap and the pre-resolve worker left for the first pass
@@ -6779,7 +6808,7 @@ pub(crate) fn cold_smooth() -> bool {
 }
 
 /// Cross-update warm-map hint carry-over (`XIAOHU_WARM_MAP_CARRY` /
-/// `VICTORY_WARM_MAP_CARRY`, default OFF): when the current build's
+/// `VICTORY_WARM_MAP_CARRY`; unset, as the switch below): when the current build's
 /// `warm-map-<16hex>.bin` is missing and the GPU driver has not changed,
 /// carries over the newest previous warm map as a hint and re-resolves each
 /// entry through the content-keyed `blobs-*.pak` lookup during the loading hold
@@ -6787,19 +6816,7 @@ pub(crate) fn cold_smooth() -> bool {
 #[inline]
 pub(crate) fn warm_map_carry() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let x = std::env::var("XIAOHU_WARM_MAP_CARRY").ok();
-        let v = std::env::var("VICTORY_WARM_MAP_CARRY").ok();
-        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
-        if let Some(raw) = bad {
-            tracing::warn!(
-                var = "XIAOHU_WARM_MAP_CARRY",
-                value = raw,
-                "unrecognized switch value; leaving off"
-            );
-        }
-        on
-    })
+    *ON.get_or_init(|| kept_over_an_update().1)
 }
 
 /// Scoped pipeline warm-manifest identity (`XIAOHU_CACHE_KEY_SCOPED` /
@@ -6826,7 +6843,8 @@ pub(crate) fn cache_key_scoped() -> bool {
 }
 
 /// Per-program verified shader output-digest manifest lookup
-/// (`XIAOHU_SHADER_DIGEST_KEEP` / `VICTORY_SHADER_DIGEST_KEEP`, default OFF):
+/// (`XIAOHU_SHADER_DIGEST_KEEP` / `VICTORY_SHADER_DIGEST_KEEP`, default OFF; a
+/// build without a manifest beside it keys as it did before):
 /// when a verified output-digest manifest matches the current translator build
 /// and live translation settings, keys covered base/quad shader translations
 /// by their verified 128-bit `VSH1` output digest so translator edits keep
@@ -6834,19 +6852,18 @@ pub(crate) fn cache_key_scoped() -> bool {
 #[inline]
 pub(crate) fn shader_digest_keep() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let x = std::env::var("XIAOHU_SHADER_DIGEST_KEEP").ok();
-        let v = std::env::var("VICTORY_SHADER_DIGEST_KEEP").ok();
-        let (on, bad) = parse_default_off_bool(x.as_deref(), v.as_deref());
-        if let Some(raw) = bad {
-            tracing::warn!(
-                var = "XIAOHU_SHADER_DIGEST_KEEP",
-                value = raw,
-                "unrecognized switch value; leaving off"
-            );
-        }
-        on
-    })
+    *ON.get_or_init(|| kept_over_an_update().0)
+}
+
+/// The two switches above, read as the launcher reads them
+/// (`shader_cache::digest_manifest::kept_over_an_update`).
+fn kept_over_an_update() -> (bool, bool) {
+    let keep = (std::env::var("XIAOHU_SHADER_DIGEST_KEEP").ok(), std::env::var("VICTORY_SHADER_DIGEST_KEEP").ok());
+    let carry = (std::env::var("XIAOHU_WARM_MAP_CARRY").ok(), std::env::var("VICTORY_WARM_MAP_CARRY").ok());
+    crate::shader_cache::digest_manifest::kept_over_an_update(
+        (keep.0.as_deref(), keep.1.as_deref()),
+        (carry.0.as_deref(), carry.1.as_deref()),
+    )
 }
 
 /// Whether a translated shader kept by its output (`XIAOHU_SHADER_DIGEST_KEEP`)
@@ -7249,6 +7266,22 @@ pub(crate) fn archive_precompile_mode() -> &'static ArchivePrecompileMode {
     })
 }
 
+/// Whether the archive is ruled out by name (`XIAOHU_ARCHIVE_PRECOMPILE=0`),
+/// so that [`first_start`] does not read it either.
+pub(crate) fn archive_precompile_ruled_out() -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    *OUT.get_or_init(|| {
+        let x = std::env::var("XIAOHU_ARCHIVE_PRECOMPILE").ok();
+        let v = std::env::var("VICTORY_ARCHIVE_PRECOMPILE").ok();
+        archive_ruled_out(x.as_deref(), v.as_deref())
+    })
+}
+
+fn archive_ruled_out(primary: Option<&str>, alias: Option<&str>) -> bool {
+    let said = |raw: Option<&str>| raw.is_some_and(|raw| !xiaohu_core::switch::unquoted(raw).is_empty());
+    (said(primary) || said(alias)) && parse_archive_precompile_mode(primary, alias) == ArchivePrecompileMode::Off
+}
+
 /// Whether `XIAOHU_ARCHIVE_PRECOMPILE` is enabled (built-in or explicit recipe path).
 #[inline]
 pub fn archive_precompile() -> bool {
@@ -7314,11 +7347,49 @@ pub(crate) fn upload_heap_stock() -> bool {
     *ON.get_or_init(|| xiaohu_core::switch::asked("XIAOHU_UPLOAD_HEAP_STOCK").unwrap_or(true))
 }
 
-/// Make the card's and the upload buffers' heaps of 32 MiB, four in the place
-/// of one (`XIAOHU_HEAP_PARTS`, default OFF; `crate::heaps`).
+/// Which heaps of placed buffers are made of 32 MiB, four in the place of one
+/// (`XIAOHU_HEAP_PARTS`, default OFF; `crate::heaps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeapParts {
+    Off,
+    /// `upload`: those for uploads alone.
+    Uploads,
+    /// An on word: the card's too.
+    Both,
+}
+
+fn heap_parts_in(value: Option<&std::ffi::OsStr>) -> HeapParts {
+    let uploads = value.is_some_and(|v| xiaohu_core::switch::match_word(&v.to_string_lossy(), &["upload"]).is_some());
+    if uploads {
+        HeapParts::Uploads
+    } else if xiaohu_core::switch::value_on("XIAOHU_HEAP_PARTS", value) {
+        HeapParts::Both
+    } else {
+        HeapParts::Off
+    }
+}
+
+pub(crate) fn heap_parts_asked() -> HeapParts {
+    static ASKED: OnceLock<HeapParts> = OnceLock::new();
+    *ASKED.get_or_init(|| heap_parts_in(std::env::var_os("XIAOHU_HEAP_PARTS").as_deref()))
+}
+
+/// The card's heaps in parts (those for uploads are then too).
 pub(crate) fn heap_parts() -> bool {
+    heap_parts_asked() == HeapParts::Both
+}
+
+/// The heaps for uploads in parts.
+pub(crate) fn heap_parts_uploads() -> bool {
+    heap_parts_asked() != HeapParts::Off
+}
+
+/// Keep one idle upload arena beside the one in use while there is memory to
+/// spare (`XIAOHU_STAGING_KEEP`, alias `VICTORY_STAGING_KEEP`, default OFF;
+/// `crate::staging`).
+pub(crate) fn staging_keep() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| xiaohu_core::switch::on("XIAOHU_HEAP_PARTS"))
+    *ON.get_or_init(|| xiaohu_core::switch::on_either("XIAOHU_STAGING_KEEP", "VICTORY_STAGING_KEEP"))
 }
 
 /// Step the streaming pressure by time, not by every frame of a loading
@@ -7963,7 +8034,8 @@ pub(crate) fn log_warm_switches() {
         tracing::info!(enabled = entry_binds_compute(), "XIAOHU_ENTRY_BINDS_COMPUTE");
         tracing::info!(enabled = upload_heap_stock(), "XIAOHU_UPLOAD_HEAP_STOCK");
         tracing::info!(enabled = upload_stock_early(), "XIAOHU_UPLOAD_STOCK_EARLY");
-        tracing::info!(enabled = heap_parts(), "XIAOHU_HEAP_PARTS");
+        tracing::info!(enabled = heap_parts_uploads(), of = ?heap_parts_asked(), "XIAOHU_HEAP_PARTS");
+        tracing::info!(enabled = staging_keep(), "XIAOHU_STAGING_KEEP");
         tracing::info!(enabled = recorder_fast(), "XIAOHU_RECORDER_FAST");
         recorder_fast_check();
         tracing::info!(enabled = copy_pre_send(), "XIAOHU_COPY_PRE_SEND");
@@ -8391,6 +8463,16 @@ mod tests {
             super::parse_archive_precompile_mode(Some("0"), Some("1")),
             super::ArchivePrecompileMode::Off
         );
+        for (x, v, out) in [
+            (None, None, false),
+            (Some(""), None, false),
+            (Some("0"), None, true),
+            (Some(" off "), Some("1"), true),
+            (None, Some("no"), true),
+            (Some("1"), Some("0"), false),
+        ] {
+            assert_eq!(super::archive_ruled_out(x, v), out, "{x:?} {v:?}");
+        }
         assert_eq!(
             super::parse_archive_precompile_mode(None, Some("on")),
             super::ArchivePrecompileMode::Default

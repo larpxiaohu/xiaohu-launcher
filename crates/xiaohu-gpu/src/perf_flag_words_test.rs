@@ -214,6 +214,7 @@ const SWITCHES: &[Row] = &[
     ("XIAOHU_POOL_SLOT_MARKS", true, pool_slot_marks),
     ("XIAOHU_PREPARE_MESH_FAST", true, prepare_mesh_fast),
     ("XIAOHU_PREPARE_SAME_NAMES", true, prepare_same_names),
+    ("XIAOHU_PRERESOLVE_ASIDE", true, preresolve_aside),
     ("XIAOHU_PRERESOLVE_KEEPS_WRITTEN", true, preresolve_keeps_written),
     ("XIAOHU_PRERESOLVE_WORLD_GATE", true, || after(init_preresolve_world_gate, preresolve_world_gate)),
     ("XIAOHU_PRESSURE_NEW_SPELL", true, pressure_new_spell),
@@ -271,6 +272,7 @@ const SWITCHES: &[Row] = &[
     ("XIAOHU_STAGE_RANGED_FAST", true, stage_ranged_fast),
     ("XIAOHU_STAGE_RANGED_ORDERED", true, stage_ranged_ordered),
     ("XIAOHU_STAGE_REAP_WEIGHTED", true, stage_reap_weighted),
+    ("XIAOHU_STAGING_KEEP", true, staging_keep),
     ("XIAOHU_STAND_PREFETCH", true, || after(init_stand_prefetch, stand_prefetch)),
     ("XIAOHU_STAND_SINGLE_READ", true, stand_single_read),
     ("XIAOHU_STATE_CLEAR_FAST", false, state_clear_fast),
@@ -306,6 +308,7 @@ const SWITCHES: &[Row] = &[
     ("XIAOHU_UPLOAD_HEAP_AHEAD", false, upload_heap_ahead),
     ("XIAOHU_UPLOAD_HEAP_KEEP", true, || after(init_upload_heap_keep, upload_heap_keep)),
     ("XIAOHU_UPLOAD_HEAP_STOCK", false, upload_heap_stock),
+    ("XIAOHU_UPLOAD_READERS_SHARE", true, upload_readers_share),
     ("XIAOHU_UPLOAD_RESERVE", true, upload_reserve),
     ("XIAOHU_UPLOAD_SINGLEFLIGHT", true, upload_singleflight),
     ("XIAOHU_UPLOAD_STOCK_EARLY", true, upload_stock_early),
@@ -390,6 +393,7 @@ const UNPROVEN: &[(&str, fn() -> bool)] = &[
     ("XIAOHU_FG_COME_BACK", || crate::fgroom::on_for(None, false)),
     ("XIAOHU_FG_SAVED_X", crate::cardmem::mvfg_by_pictures),
     ("XIAOHU_IDLE_RELEASE_APART", || crate::host::idle_release_apart_of(None)),
+    ("XIAOHU_LOADING_FPS", || crate::loading_rest::fps_of(None).is_some()),
     ("XIAOHU_MINIMISED_FPS", || crate::minimised::fps_of(None).is_some()),
     ("XIAOHU_MIP_MAKE_APART", mip_make_apart),
     ("XIAOHU_MIP_TEX_WAIT", mip_tex_wait),
@@ -408,6 +412,7 @@ const UNPROVEN: &[(&str, fn() -> bool)] = &[
     ("XIAOHU_SLOT_TAKE_OVER", slot_take_over),
     ("XIAOHU_SL_FG_ROOM", crate::cardmem::streamline_counts),
     ("XIAOHU_SL_REFLEX_FPS", crate::reflex::limits_through_streamline),
+    ("XIAOHU_STAGING_KEEP", staging_keep),
     ("XIAOHU_STAGE_RANGED_ORDERED", stage_ranged_ordered),
     ("XIAOHU_TEX_SKIP_IDLE", tex_skip_idle),
     ("XIAOHU_VIEW_KEEPS_TARGET", view_keeps_target),
@@ -427,6 +432,14 @@ fn what_has_not_been_run_is_off_until_asked_for() {
     for mb in [None, Some(4_096), Some(7_895), Some(12_010)] {
         assert_eq!(decide_card_staging(card_staging_said(None, None), mb), (true, "on"), "{mb:?}");
     }
+}
+
+#[test]
+fn heap_parts_can_be_for_uploads_alone() {
+    let of = |text: &str| heap_parts_in(Some(std::ffi::OsStr::new(text)));
+    assert_eq!((of("upload"), of(" Upload "), of("1"), of("0")), (HeapParts::Uploads, HeapParts::Uploads, HeapParts::Both, HeapParts::Off));
+    // (A word nobody knows is read as on, as for every switch: `switch::value_on`.)
+    assert_eq!((heap_parts_in(None), of(""), of("some")), (HeapParts::Off, HeapParts::Off, HeapParts::Both));
 }
 
 /// The table says of each of them that it is off.

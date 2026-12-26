@@ -152,6 +152,14 @@ pub(crate) fn heavy_list_words() -> bool {
         && !xiaohu_shader::emit::user_data_layout().0
 }
 
+/// Whether this program takes list words on this card once `XIAOHU_LIST_WORDS` asks for them.
+pub(crate) fn may_take_list_words(hash: u64) -> bool {
+    xiaohu_shader::emit::host_nvidia()
+        && xiaohu_shader::emit::nvidia_user_zero()
+        && !xiaohu_shader::emit::user_data_layout().0
+        && HEAVY.binary_search_by(|h| h.0.cmp(&hash)).is_ok()
+}
+
 /// What the [`HEAVY`] programs add to a key of prepared pipelines: nothing while they keep the
 /// console layout.
 pub fn heavy_key() -> Vec<u8> {
@@ -258,7 +266,54 @@ pub(crate) fn kept() -> [u64; 4] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    shader_hashed(stage, bytes, blake3::hash(bytes))
+    if known_containers_on() {
+        shader_known(&KNOWN, stage, bytes)
+    } else {
+        shader_hashed(stage, bytes, blake3::hash(bytes))
+    }
+}
+
+/// Containers the title has passed, by their length and first 32 bytes (the
+/// container's own tag and digest): where to look before a hash.
+type Known = std::sync::RwLock<Option<HashMap<(usize, [u8; 32]), Arc<Shader>>>>;
+
+static KNOWN: Known = std::sync::RwLock::new(None);
+
+/// `XIAOHU_KNOWN_CONTAINERS=1`: a container the title passes again is found
+/// by comparing its bytes with the ones kept, not by hashing them. A start and a
+/// world's load pass 195,000 of them, of 19,000 different ones.
+fn known_containers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(
+        &ON,
+        "XIAOHU_KNOWN_CONTAINERS",
+        "find a shader container the title passes again by comparing it, not by hashing it",
+    )
+}
+
+/// The one [`shader_hashed`] gives for `bytes`. What `known` holds only says
+/// which kept container to compare with: every byte is compared, and one that
+/// differs is hashed as ever.
+fn shader_known(known: &Known, stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+    let mut head = [0; 32];
+    let n = bytes.len().min(head.len());
+    head[..n].copy_from_slice(&bytes[..n]);
+    let at = (bytes.len(), head);
+    let kept = {
+        let known = known.read().unwrap_or_else(|e| e.into_inner());
+        known.as_ref().and_then(|known| known.get(&at)).cloned()
+    };
+    if let Some(kept) = &kept
+        && kept.container[..] == *bytes
+    {
+        return kept.clone();
+    }
+    let shader = shader_hashed(stage, bytes, blake3::hash(bytes));
+    if kept.is_none() {
+        let mut known = known.write().unwrap_or_else(|e| e.into_inner());
+        known.get_or_insert_with(HashMap::new).entry(at).or_insert_with(|| shader.clone());
+    }
+    shader
 }
 
 /// Returns an already-loaded shared shader container by full content hash
@@ -2511,6 +2566,32 @@ fn a_translation_panic_is_cached_as_a_failed_shader_once() {
     });
     assert!(second.is_none());
     assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn a_container_found_by_comparing_is_the_one_its_hash_names() {
+    let known = Known::new(None);
+    let entries = || known.read().unwrap().as_ref().map_or(0, HashMap::len);
+    let by_hash = |bytes: &[u8]| shader_hashed("pixel", bytes, blake3::hash(bytes));
+    let one: Vec<u8> = (0..200u8).collect();
+    let first = shader_known(&known, "pixel", &one);
+    assert!(Arc::ptr_eq(&first, &by_hash(&one)));
+    // The same bytes from elsewhere.
+    assert!(Arc::ptr_eq(&first, &shader_known(&known, "pixel", &one.clone())));
+    assert_eq!(entries(), 1);
+    // The same length and head and another last byte: another container, each time.
+    let mut other = one.clone();
+    other[199] ^= 1;
+    for _ in 0..2 {
+        let found = shader_known(&known, "pixel", &other);
+        assert_eq!(found.container[..], other[..]);
+        assert!(Arc::ptr_eq(&found, &by_hash(&other)) && !Arc::ptr_eq(&found, &first));
+    }
+    assert!(Arc::ptr_eq(&first, &shader_known(&known, "pixel", &one)), "the first keeps its place");
+    // Shorter than a head: a zero more is not the same container.
+    let (short, longer) = (shader_known(&known, "pixel", &[7, 7]), shader_known(&known, "pixel", &[7, 7, 0]));
+    assert_eq!((&short.container[..], &longer.container[..]), (&[7u8, 7][..], &[7u8, 7, 0][..]));
 }
 
 // Process-wide counters and cached switches need a fresh test process.
