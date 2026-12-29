@@ -55,6 +55,7 @@ mod touchpad;
 pub mod truekeys;
 mod vehicle;
 pub mod vibration;
+mod vise_input;
 pub mod ways;
 mod xinput;
 
@@ -149,8 +150,14 @@ fn hold(controls: &[u32]) {
     }
 }
 
+/// Enables or disables per-frame VISE menu input suppression. Called by the host only
+/// after optional VISE bootstrap succeeds so users without VISE pay zero overhead.
+pub fn set_vise_enabled(on: bool) {
+    vise_input::set_enabled(on);
+}
+
 fn held_out() -> bool {
-    HOST.get().is_some_and(|host| (host.held_out)())
+    vise_input::active() || HOST.get().is_some_and(|host| (host.held_out)())
 }
 
 fn ask(what: Asked) {
@@ -329,6 +336,7 @@ pub fn imports() -> Vec<(&'static str, &'static str, usize)> {
 /// way out of the program, while its threads still run; more than once does no harm. A pad that does not answer is waited for a quarter of a
 /// second.
 pub fn shut_down() {
+    vise_input::shut_down();
     xiaohu_native_grips::stop();
     haptics::stop();
     rumble::stop();

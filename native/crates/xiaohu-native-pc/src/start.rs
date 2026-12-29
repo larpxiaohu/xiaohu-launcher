@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{achievements, advice, engine, impulse, panels, player, render, rows, scale, scene, script_watch, scripthook, session, settings, title};
+use crate::{achievements, advice, engine, impulse, panels, player, render, rows, scale, scene, script_watch, scripthook, session, settings, title, vise};
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -114,6 +114,11 @@ fn room_back(folder: &std::path::Path) {
     }
 }
 
+fn stop_all() {
+    xiaohu_native_input::shut_down();
+    vise::shut_down();
+}
+
 /// The game as the system is told of it.
 fn game(at: &Folders) -> Result<Game, String> {
     // The engine has its settings for two consoles, and asks which of them it is on: the larger one's are the usual, `XIAOHU_NATIVE_CONSOLE=series-s` asks for
@@ -137,7 +142,7 @@ fn game(at: &Folders) -> Result<Game, String> {
         copies: at.made("images")?,
         answers: xiaohu_native_input::imports().into_iter().chain(xiaohu_native_sound::imports()).collect(),
         messages: |window, message, wparam, lparam| xiaohu_native_input::window_message(window as isize, message, wparam, lparam),
-        stop: xiaohu_native_input::shut_down,
+        stop: stop_all,
         says: xiaohu_native_sound::line,
         stream_budget: variable("XIAOHU_NATIVE_STREAM_BUDGET_MB").and_then(|text| text.trim().parse::<u64>().ok()).map(|mb| mb << 20),
     })
@@ -229,8 +234,11 @@ fn set_up() -> Result<Option<usize>, String> {
     system::census::install(&programs)?;
     tracing::info!("everything is in place; the game begins");
     xiaohu_native_core::logging::write_behind();
+    let (original_size_of_image, original_timestamp) = (image.info().size_of_image, image.info().timestamp);
     // SAFETY: all that the program and its libraries ask for is filled in.
-    unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
+    let entry = unsafe { image.enter(libraries, || {}) }.map_err(said)?;
+    vise::start(&at.program, &at.game, base, own.hash, original_size_of_image, original_timestamp);
+    Ok(Some(entry))
 }
 
 /// What a crash leaves behind for whoever looks for its cause.

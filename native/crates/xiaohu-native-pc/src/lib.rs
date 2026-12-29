@@ -39,3 +39,4 @@ pub mod system;
 // (Only with `XIAOHU_TEST_SCENE`: the bench's way through the world, the same as Classic's.)
 mod test_drive;
 pub mod title;
+mod vise;

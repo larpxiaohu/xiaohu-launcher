@@ -273,6 +273,7 @@ pub(crate) fn begin(script: Option<Scripted>) {
 pub(crate) fn next() -> Keys {
     let window = keys::window();
     let focused = window.is_some();
+    let trainer = crate::vise_input::refresh();
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
     crate::key_places::frame(window);
@@ -294,8 +295,8 @@ pub(crate) fn next() -> Keys {
     let pads_wanted = !pads::left_out() && (focused || !pads::only_in_front());
     let Pads { all, used } = reader.pads(playstation::mode(), pads_wanted, now, playstation::pads_into);
     rumble::route(&reader.motors);
-    let (all, asked) = reader.asks(out, all, Instant::now());
-    *lock(&PADS_NOW) = all;
+    let (all, asked) = if trainer { (all, Vec::new()) } else { reader.asks(out, all, Instant::now()) };
+    *lock(&PADS_NOW) = if trainer { PadState::REST } else { all };
     if let Some(input) = used
         && !out
     {
@@ -375,7 +376,7 @@ pub(crate) fn next() -> Keys {
         Some(Hand::Mouse) => note_mouse(),
         None => {}
     }
-    let mut pad = with_keys(pad, &typed);
+    let mut pad = if trainer { PadState::REST } else { with_keys(pad, &typed) };
     // (Mods that sit in the console's controller library have their say, but not while a panel of ours is open.)
     if let Some(theirs) = crate::library::through(pad, keyboard).filter(|_| !out) {
         (pad, keyboard) = theirs;
@@ -610,6 +611,31 @@ mod tests {
         reader.pads[0] = Some(PadState { buttons: X, ..PadState::REST });
         let pads = reader.pads(Mode::Auto, true, 0, |_| {});
         assert_eq!((pads.all.buttons, pads.used), (A | X, Some(LastInput::Pad)));
+    }
+
+    #[test]
+    fn vise_menu_suppresses_controller_and_blocks_held_directions_after_close() {
+        use crate::pad::{DOWN, LEFT, LEFT_SHOULDER, RIGHT, RIGHT_SHOULDER, UP};
+        let mut reader = Reader::new(None);
+        let nav = PadState {
+            buttons: UP | DOWN | LEFT | RIGHT | B | LEFT_SHOULDER | RIGHT_SHOULDER,
+            left_x: -0.8,
+            left_y: 0.7,
+            ..PadState::REST
+        };
+        // Normal gameplay before opening VISE menu, then neutral when menu opens.
+        let play = PadState { buttons: A, ..PadState::REST };
+        assert_eq!(reader.game_pad(false, play), play);
+        assert_eq!(reader.game_pad(false, PadState::REST), PadState::REST);
+        // While VISE menu is open (`out = true`), all controller navigation is suppressed.
+        assert_eq!(reader.game_pad(true, nav), PadState::REST);
+        // Immediately after closing VISE menu, still-held directional and close buttons do not leak.
+        let held_on_close = PadState { buttons: UP | RIGHT | B, ..PadState::REST };
+        assert_eq!(reader.game_pad(false, held_on_close).buttons, 0);
+        // Releasing buttons and pressing again restores normal gameplay controls.
+        assert_eq!(reader.game_pad(false, PadState::REST), PadState::REST);
+        let restored = PadState { buttons: UP | RIGHT, ..PadState::REST };
+        assert_eq!(reader.game_pad(false, restored), restored);
     }
 
     #[test]
