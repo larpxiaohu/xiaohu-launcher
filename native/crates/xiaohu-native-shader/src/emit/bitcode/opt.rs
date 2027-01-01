@@ -147,6 +147,7 @@ pub const ALL: u32 = MODULE | FIRST;
 pub const DEFAULT: u32 = ALL & !MORE & !LICM & !GUARDS;
 
 mod guards;
+mod halves;
 mod lean;
 mod more;
 mod nests;

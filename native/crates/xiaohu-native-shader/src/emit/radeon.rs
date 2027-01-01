@@ -157,6 +157,11 @@ pub(crate) fn holds_scalar_reads() -> bool {
     rx_9000_has(CURES)
 }
 
+/// Whether the halves of a word are widened without a mask that says nothing (`bitcode/opt/halves.rs`): an RX 9000's compiler loses one of them over it.
+pub(crate) fn bare_halves() -> bool {
+    rx_9000_has(CURES)
+}
+
 /// How far the bodies of people moved since the frame before, for what rays hit. It looks for a record, asks whether it found one, and then asks once more
 /// whether there were any to look through.
 const MOVING_PEOPLE: u64 = 0xdd24_ff46_af3a_e6ee;
