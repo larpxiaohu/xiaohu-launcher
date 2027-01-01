@@ -69,8 +69,9 @@ pub(super) const STEPS: [Step; 1] = [
     // wide builds of pairs. They run for nobody who does not ask, and a file made before has none of them: there the two switches do nothing.
     // 9 on NVIDIA's: the ground's plants and two of the leaves' programs ask the renderer for a word, the two that choose the groups of triangles are there
     // in a form of ours, the three of the probes' light can leave out every other point; and with them come the jobs of the rays and the march through fog,
-    // which a file of 8 made before them has not. Every other is taken from the file before. The others' cards have nothing of it and stay at 13.)
-    Step { file: "render.pack", tag: b"XNATIVE2", version: 13, nvidia: 9, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
+    // which a file of 8 made before them has not. Every other is taken from the file before. The others' cards have nothing of it. 15 on the others, 14 left out as 6 was: a
+    // computed row of a root constant buffer stays within it, and on an RX 9000 a half is widened without a mask.)
+    Step { file: "render.pack", tag: b"XNATIVE2", version: 15, nvidia: 9, label: "native.step.programs", room: 2 << 30, make: Some(super::programs::make) },
 ];
 
 /// The raw forms of the programs behind the reflections, for players who want those (`rr_raw`): the program does without. The other pack stays as it
