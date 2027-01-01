@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use xiaohu_native_shader::emit::sites::{RTAS_VIEWS, SLOT_RTAS};
 use xiaohu_native_shader::emit::{
-    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, USER_GROUP_BASE, USER_HALVES, USER_RAW_SHIFTS, UserData,
+    self, EVERY_ENTRY, HostShader, ROOT_CBV_SPACE, ROOTED_CBV, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler, TABLE_SPACE, USER_GROUP_BASE, USER_HALVES, USER_RAW_SHIFTS, UserData,
 };
 use xiaohu_native_shader::{Container, FourCC, HwStage, NativeProgram, ResourceType, RootType};
 
@@ -262,6 +262,84 @@ pub(crate) fn in_place(mut host: HostShader, code: &[u8]) -> Result<HostShader, 
     Ok(host)
 }
 
+/// The registers `code` takes that no line of `registers` names, but for the renderer's own: kind, space, first and last.
+#[cfg(test)]
+pub(crate) fn unlisted(registers: &str, code: &[u8]) -> Result<Vec<[u32; 4]>, String> {
+    // (As HLSL has them: `b`, `t` or `u`, and the space.)
+    let named = lines(registers).filter_map(|l| match l[..] {
+        ["constants", n, ..] => Some(('b', ROOT_CBV_SPACE, n)),
+        ["raw", n, ..] => Some(('t', ROOT_CBV_SPACE, n)),
+        ["view", n, ..] => Some(('t', TABLE_SPACE, n)),
+        ["unordered", n, ..] | ["asks", "unordered", n, ..] => Some(('u', TABLE_SPACE, n)),
+        _ => None,
+    });
+    let named = named.map(|(class, space, n)| Ok((class, space, number(n)?))).collect::<Result<BTreeSet<_>, String>>()?;
+    let class = |kind: u32| match kind {
+        2 => 'b',
+        3..=5 => 't',
+        _ => 'u',
+    };
+    let renderers = |b: &[u32; 4]| b[1] == 0 || b[1] == ROOT_CBV_SPACE && b[2] >= u32::from(SLOT_RTAS);
+    Ok(bound(code)?.into_iter().filter(|b| !renderers(b) && !(b[2] == b[3] && named.contains(&(class(b[0]), b[1], b[2])))).collect())
+}
+
+/// `host`, the translation with its views at registers, with `code` in the place of its own, which was written for the lines of `registers`. An error
+/// where one of those shows something else.
+pub(crate) fn at_registers(mut host: HostShader, registers: &str, code: &[u8]) -> Result<HostShader, String> {
+    for line in lines(registers) {
+        let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
+        let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
+        let there = match line[0] {
+            "user" => {
+                let at = n(1)?;
+                host.user_data.iter().any(|u| {
+                    u.index == at
+                        && match line.get(2) {
+                            Some(&"constant") => u.root == RootType::Constants,
+                            Some(&"group") => u.root == RootType::Other(USER_GROUP_BASE),
+                            Some(&"shifts") => u.root == RootType::Other(USER_RAW_SHIFTS),
+                            _ => false,
+                        }
+                })
+            }
+            // (A view the translation takes out of its table's list, for it picks one of several there: ours has each at a register.)
+            "asks" if line.get(1) == Some(&"unordered") => {
+                let row = (b(2)?, b(3)?, n(4)?, b(5)?);
+                let free = host.slot_views.contains(&(row.1, row.2)) && host.tables.unordered.iter().all(|u| u.0 < row.0);
+                if free {
+                    host.tables.unordered.push(row);
+                }
+                free
+            }
+            // (A word the translation has no use for: the renderer fills it for ours.)
+            "asks" => {
+                let index = n(1)?;
+                let free = line.get(2) == Some(&"halves") && host.user_data.iter().all(|u| u.index != index);
+                if free {
+                    host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_HALVES), dword: 0 });
+                    host.user_data.sort_by_key(|u| u.index);
+                }
+                free
+            }
+            "constants" => host.rooted.get(usize::from(b(1)?).wrapping_sub(usize::from(ROOTED_CBV))) == Some(&(b(2)?, n(3)?)),
+            "raw" => {
+                let (row, end) = ((b(1)?, b(2)?, n(3)?), n(4)?);
+                let found = host.tables.raw.iter_mut().find(|r| (r.0, r.1, r.2) == row);
+                // (Ours reads whole rows, and says how far.)
+                found.map(|r| r.3 = r.3.max(end)).is_some()
+            }
+            "view" => host.tables.views.contains(&(b(1)?, b(2)?, n(3)?, b(4)?)),
+            "unordered" => host.tables.unordered.contains(&(b(1)?, b(2)?, n(3)?, b(4)?)),
+            other => return Err(format!("a register's kind: {other}")),
+        };
+        if !there {
+            return Err(format!("our code was written for `{}`, which the translation does not have so", line.join(" ")));
+        }
+    }
+    host.dxil = code.to_vec();
+    Ok(host)
+}
+
 impl Ours {
     /// The form with its views at registers, for a pack that binds so.
     pub(crate) fn has_registers(&self) -> bool {
@@ -270,51 +348,9 @@ impl Ours {
 
     /// `host`, the translation with its views at registers, with our code of that form in the place of its own. An error where a register our
     /// code was written for shows something else.
-    pub(crate) fn put_into_registers(&self, mut host: HostShader) -> Result<HostShader, String> {
+    pub(crate) fn put_into_registers(&self, host: HostShader) -> Result<HostShader, String> {
         let (code, registers) = self.tabled.zip(self.registers).ok_or("ours has no form with registers")?;
-        for line in lines(registers) {
-            let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
-            let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
-            let there = match line[0] {
-                "user" => {
-                    let at = n(1)?;
-                    host.user_data.iter().any(|u| {
-                        u.index == at
-                            && match line.get(2) {
-                                Some(&"constant") => u.root == RootType::Constants,
-                                Some(&"group") => u.root == RootType::Other(USER_GROUP_BASE),
-                                Some(&"shifts") => u.root == RootType::Other(USER_RAW_SHIFTS),
-                                _ => false,
-                            }
-                    })
-                }
-                // (A word the translation has no use for: the renderer fills it for ours.)
-                "asks" => {
-                    let index = n(1)?;
-                    let free = line.get(2) == Some(&"halves") && host.user_data.iter().all(|u| u.index != index);
-                    if free {
-                        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_HALVES), dword: 0 });
-                        host.user_data.sort_by_key(|u| u.index);
-                    }
-                    free
-                }
-                "constants" => host.rooted.get(usize::from(b(1)?).wrapping_sub(usize::from(ROOTED_CBV))) == Some(&(b(2)?, n(3)?)),
-                "raw" => {
-                    let (row, end) = ((b(1)?, b(2)?, n(3)?), n(4)?);
-                    let found = host.tables.raw.iter_mut().find(|r| (r.0, r.1, r.2) == row);
-                    // (Ours reads whole rows, and says how far.)
-                    found.map(|r| r.3 = r.3.max(end)).is_some()
-                }
-                "view" => host.tables.views.contains(&(b(1)?, b(2)?, n(3)?, b(4)?)),
-                "unordered" => host.tables.unordered.contains(&(b(1)?, b(2)?, n(3)?, b(4)?)),
-                other => return Err(format!("a register's kind: {other}")),
-            };
-            if !there {
-                return Err(format!("our code was written for `{}`, which the translation does not have so", line.join(" ")));
-            }
-        }
-        host.dxil = code.to_vec();
-        Ok(host)
+        at_registers(host, registers, code)
     }
 
     /// What our code binds, for a program that does not translate.

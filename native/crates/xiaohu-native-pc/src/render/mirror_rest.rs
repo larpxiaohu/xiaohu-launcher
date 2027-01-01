@@ -47,7 +47,7 @@ const NOTES: Place = (1, 17);
 const PROGRAM: &[u8] = include_bytes!("../../shaders/programs/71883e40620a567a.rested.dxil");
 const TABLED: &[u8] = include_bytes!("../../shaders/programs/71883e40620a567a.rested.tabled.dxil");
 /// As the translations have them. (The first: as a frame of 30 Dec 2026 had them with NVIDIA's pack number 9.)
-static FORMS: [StandIn; 2] = [
+static FORMS: [StandIn; 3] = [
     StandIn::new(
         "the reflections",
         TABLED,
@@ -70,6 +70,19 @@ static FORMS: [StandIn; 2] = [
             written: &[(1, 14), (1, 15), (1, 17), (1, 18), (1, 16)],
             shifts: 11,
             table_1: None,
+        },
+    ),
+    // (As the first, beside the quick program of an RX 9000's pack (`shaders/radeon`), which has both outputs at registers too. They stay in the tables' lists.)
+    StandIn::new(
+        "the reflections",
+        TABLED,
+        Wants {
+            constants: &[(0, 129), (1, 19)],
+            raw: &[(0, 22), (1, 1), (0, 34)],
+            read: &[(1, 13), (0, 94), (1, 6), (1, 9), (1, 10), (0, 56), (0, 66), (0, 86), (1, 0), (1, 2), (1, 5), (1, 7), (1, 8), (1, 11)],
+            written: &[(1, 14), (1, 15), (1, 17), (1, 18), (1, 16)],
+            shifts: 11,
+            table_1: Some(5),
         },
     ),
 ];
@@ -292,7 +305,7 @@ mod tests {
         let number = |text: &str| text.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<usize>().ok();
         let forms = SOURCE.split_once("#if TABLED").and_then(|(_, rest)| rest.split_once("#endif")).and_then(|(both, _)| both.split_once("#else"));
         let (tabled, plain) = forms.expect("the registers of the two forms");
-        for (form, text) in FORMS.iter().zip([tabled, plain]) {
+        for (form, text) in FORMS.iter().zip([tabled, plain, tabled]) {
             for (name, place) in [("FLAG", (1, 7)), ("CLASS", (0, 56)), ("PAST_NOTE", (1, 5))] {
                 let register = text.split_once(&format!("#define {name} t")).and_then(|(_, rest)| number(rest));
                 assert_eq!(register.and_then(|n| form.reads(n)), Some(place), "{name}");

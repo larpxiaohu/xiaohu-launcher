@@ -347,6 +347,7 @@ Darner's own contributors are in the git history.
 - **Me** (pull request 1385 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): the window whose screen is gone (`system/window.rs`).
 - **Coroq** 1.6.0 (InternalEXE/coroq, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: the engine's busiest loops, eight at a time, with their tests, taken over into `engine/hot_loops.rs` and `engine/hot_loops/` and changed on 30 December 2026.
 - **Coroq** 1.6.0 (InternalEXE/coroq, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: a processor core for the lighting alone, taken over into `engine/own_core.rs` and changed on 30 December 2026.
+- **Coroq** (InternalEXE/coroq, GPL-3.0-or-later), copyright (C) 2026 the Coroq contributors: seven compute programs written by hand, taken over into `shaders/radeon` for an RX 9000; four of them changed on 1 January 2027 (`docs/RADEON.md`, "The quick programs").
 - **dude-VIctory-lmao** (pull request 1292 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): only pages somebody wrote to go to the card (`render/cached.rs`).
 - **relaymlg** (pull request 1331 to Darner (TrustNo1/Darner, GPL-3.0-or-later)): targets nobody uses go beside a full card (`render/textures.rs`).
 - **relaymlg** (pull request 1283 to Darner (TrustNo1/Darner, GPL-3.0-or-later)), the program from **Tequila** 0.7.2 by recompdev: the sun's shadows through leaves (`shaders/programs`).
