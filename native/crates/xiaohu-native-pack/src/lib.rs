@@ -380,6 +380,9 @@ fn form(hash: u64, container: &[u8], raw: bool, behind_mesh: bool) -> Vec<Result
             let finish = |host: HostShader, structures: &[bindings::Structure], ours| {
                 Ok(Made { hash, stage, bindings: bindings::written(&host, &native, structures)?, code: host.dxil, ours, form: USUAL })
             };
+            if !raw && let Some(host) = radeon::quick(hash, || translated(false, true)) {
+                return finish(host, &[], true);
+            }
             // (With the quad mask it is the translation's: ours leave no pixels out.)
             let own = match radeon::chosen(hash, native.stage) {
                 _ if stage == Stage::Quad => None,

@@ -30,7 +30,8 @@ the descriptor heap layout.
 `<hash>.<stage>.tabled` beside a source says that it can also be compiled with `XIAOHU_NATIVE_PACK_TABLES`: its views, constants and raw
 buffers are then at registers the root signature serves, in place of the descriptor heap. The file lists those registers as the
 translator chooses them for the program; `crates/xiaohu-native-pack` compiles this form too, takes it for NVIDIA's cards and refuses it where the
-translation has something else at one of them. Xiaohu Native's own renderer compiles the source without it.
+translation has something else at one of them. (`shaders/radeon` has such lists too, and there
+`asks unordered` is for a view the translation takes out of its table's list.) Xiaohu Native's own renderer compiles the source without it.
 
 ## The one rule: you replace the code, not the interface
 

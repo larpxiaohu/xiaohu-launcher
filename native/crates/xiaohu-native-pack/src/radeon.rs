@@ -7,6 +7,8 @@
 //! 3. **By hand for a Radeon** (`OWN`): the probes' light and the mask of the reflections.
 //! 4. **What no Radeon has run yet** (`TEST`, off): four more programs that trace rays by the converter, and the light of the frames before.
 //! 5. **Rays without boxes** (`NO_BOXES`, off): those of 1. that looked for boxes, too, told not to. The game's structures hold triangles alone.
+//! 6. **Quick ones** (`QUICK`): programs by hand of the Coroq contributors (`shaders/radeon`), with their views at the registers the translation has them
+//!    in, so they run with its binding data. They go before what is chosen otherwise ([`quick`]).
 //!
 //! **Not by Classic's translator.** It finds the rays in fifteen more programs, and a Radeon's compiler makes up to four tenths less of those than of the
 //! ones by hand. But for the six where that is most it has no corners of the triangle a ray hit, and makes some up whose face looks back along the ray:
@@ -14,11 +16,12 @@
 use std::sync::LazyLock;
 
 use xiaohu_native_shader::HwStage;
-use xiaohu_native_shader::emit::{self, radeon};
+use xiaohu_native_shader::emit::{self, HostShader, radeon};
 
 use crate::ours::{self, Ours};
 
 include!(concat!(env!("OUT_DIR"), "/radeon.rs"));
+include!(concat!(env!("OUT_DIR"), "/radeon_quick.rs"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -33,6 +36,21 @@ struct Form {
     hash: u64,
     kind: Kind,
     code: &'static [u8],
+}
+
+/// A program of `shaders/radeon`.
+struct Quick {
+    hash: u64,
+    /// The registers it takes its views from (`.tabled`).
+    registers: &'static str,
+    code: &'static [u8],
+}
+
+/// `translation` with the code of the quick program for `hash` in the place of its own; none where this card's pack takes none, or where the translation
+/// shows something else at a register: the program would read one view as another.
+pub(crate) fn quick(hash: u64, translation: impl FnOnce() -> Result<HostShader, String>) -> Option<HostShader> {
+    let own = QUICK.iter().find(|q| q.hash == hash).filter(|_| radeon::has(radeon::QUICK))?;
+    translation().and_then(|host| ours::at_registers(host, own.registers, own.code)).ok()
 }
 
 /// Each with what else is known of the program ([`Ours`]).
@@ -113,6 +131,17 @@ mod tests {
             assert!(std::ptr::eq(careful_form(hash, true).unwrap(), boxless.unwrap_or(usual)), "{hash:016x}");
             assert!(boxless.is_none_or(|own| own.code != usual.code), "{hash:016x}: the compiler made the same of both");
         }
+    }
+
+    #[test]
+    fn the_quick_programs_list_every_register_they_take() {
+        assert_eq!(QUICK.len(), 7);
+        for q in QUICK {
+            assert!(!ours::traces(q.code));
+            assert_eq!(ours::unlisted(q.registers, q.code), Ok(Vec::new()), "{:016x}", q.hash);
+        }
+        // (No Radeon is set here: nobody asks for the translation.)
+        assert!(QUICK.iter().all(|q| quick(q.hash, || panic!("asked for")).is_none()));
     }
 
     #[test]

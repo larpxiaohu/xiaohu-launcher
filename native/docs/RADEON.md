@@ -4,7 +4,7 @@ Everything here is on by itself for AMD's cards and does nothing for any other: 
 programs are byte for byte what they are without this file. (To see it again: `crates/xiaohu-native-pack/tests/forms.rs`, once before and once after.)
 
 ## Groups, each with a switch
-`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE` and `KILLS_GO_ON` are on: they are what Radeons run with in our classic engine. What is
+`0`, `off`, `false` or `no` turns one off, `1` and the like on. All but `TEST`, `NO_BOXES`, `PEOPLE`, `KILLS_GO_ON` and `QUICK` are on everywhere: they are what Radeons run with in our classic engine. What is
 otherwise stands in the word for the kind of card (`amd-64-later-other4`), so the pack is made again with it.
 
 | Switch `XIAOHU_NATIVE_RADEON_...` | What | Where |
@@ -17,10 +17,28 @@ otherwise stands in the word for the kind of card (`amd-64-later-other4`), so th
 | `WAVES` | RX 9000 alone: waves of 64 lanes for 23 compute programs | `emit/radeon.rs` |
 | `OWN` | The probes' light and the mask of the reflections, by hand for a Radeon | `pack/build_radeon.rs` |
 | `LONGER` | The converter's where the program by hand is longer in a Radeon's code | `pack/src/radeon.rs` |
+| `QUICK` (on with an RX 9000, off with the others) | Seven compute programs by hand of the Coroq contributors: the sky, the reflections over the frames, the filter of the sun's shadows, the light of the frames before, and which groups of triangles are drawn (three). Below | `shaders/radeon`, `pack/src/radeon.rs`, `quick` |
 | `TEST` (off) | What no Radeon has run: four more programs with rays by the converter, and the light of the frames before by hand | `pack/src/radeon.rs` |
 | `NO_BOXES` (off) | The rays of the programs by hand are told that there are only triangles (`RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), as the converter's always are: 53 of the 64 looked for boxes, too. Needs `CURES`; `TEST` goes before it for its four | `pack/build_radeon.rs`, `boxless` |
 | `PEOPLE` (off) | RX 7000 and 9000: in `dd24ff46af3ae6ee` (how people's bodies moved, with rays) a test made twice is made once. AMD's compiler for the RX 7000 is reported to take the wrong side of the second | `emit/bitcode/opt/people.rs` |
 | `KILLS_GO_ON` (on with an RX 9000, off with an RX 7000) | Killed lanes of a pixel program go on to its end, but for the seven programs cards were lost over. Off, they leave at the kill as on an RX 6000. An RX 9060 XT ran 36,000 frames with it on | `emit/radeon.rs`, `kills_go_on` |
+
+## The quick programs (`shaders/radeon`)
+They take their views from the registers the translation has them in, which the `.tabled` beside each lists (`shaders/replace/README.md` has its lines). Where the
+translation shows something else at one of them, the translation runs. `asks unordered` is a view the translation takes out of its table's list, for it writes to one
+of two there; the program has both at registers. Four have other registers than in Coroq's text, and two of those differ in more:
+- `191ecaed66eea3b1` reads the column of a tile from 9 bits, as all programs here write it. With 8 the sun's light comes in stripes.
+- `71883e40620a567a` keeps what its group looks at in 64 places. That is enough while two pixels or more share a reflection; with one for each
+  ("Global illumination quality" at Ultra) 144 are wanted, and there each pixel reads its own.
+
+On an RX 9060 XT (driver 32.0.32031.5009, Ryzen 5 9600X, an output of 2560x1440), over the same 2,445 frames of a fixed way through the city, twice each, in turns:
+
+| | Frames a second | 1 % low | 0.1 % low |
+|---|---|---|---|
+| Without | 62.5, 62.5 | 37.3, 38.0 | 32.9, 34.6 |
+| With | 64.1, 64.0 | 38.1, 38.0 | 34.6, 35.3 |
+
+The mean gains 2.5 %; the lows are within what two runs differ by. No other card has been tried.
 
 ## The cures
 - No ray with an infinity or a NaN in it, without a direction, or that ends before it begins, reaches the card: `emit_ray_sound` in `emit/rayquery.rs` for the converter's,
