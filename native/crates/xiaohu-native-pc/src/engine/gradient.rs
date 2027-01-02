@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Smooth mesh-to-mesh LOD transitions (`XIAOHU_NATIVE_LOD_GRADIENT=1`, or [`super::far_detail`]; off by default).
+//! Smooth mesh-to-mesh LOD transitions (on by itself; `XIAOHU_NATIVE_LOD_GRADIENT=0` turns it off, and [`super::far_detail`] turns it on as ever).
 //!
 //! Replaces the 5-step static 2x2 dither mask at `+0x4E58060` with a precomputed 16-step rotating
 //! mask that slips one phase every 32 pictures so it never phase-locks to DLSS jitter; blends
@@ -479,7 +479,7 @@ unsafe fn put_in(base: usize) -> Result<bool, String> {
 /// # Safety
 /// Retail image for [`crate::title::BUILD`] mapped at `base`; no title threads running.
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    if !super::far_detail::softer(SWITCH) {
+    if !wanted(std::env::var_os(SWITCH).as_deref()) {
         return Ok(());
     }
     // SAFETY: caller guarantees verified idle image.
@@ -489,15 +489,20 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// On by itself; our own switch (`=0`) goes before `XIAOHU_NATIVE_FAR_DETAIL`.
+fn wanted(value: Option<&std::ffi::OsStr>) -> bool {
+    xiaohu_native_core::switch::default_on_in(SWITCH, value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn gradient_is_off_by_default() {
-        if std::env::var_os(SWITCH).is_none() {
-            assert!(!xiaohu_native_core::switch::on(SWITCH));
-        }
+    fn gradient_is_on_by_itself_and_its_switch_turns_it_off() {
+        let on = |v: Option<&str>| wanted(v.map(std::ffi::OsStr::new));
+        assert!(on(None) && on(Some("1")) && on(Some(" on ")));
+        assert!(!on(Some("0")) && !on(Some("off")) && !on(Some("false")));
     }
 
     #[test]

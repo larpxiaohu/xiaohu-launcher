@@ -222,7 +222,7 @@ taken over and read, not measured: nobody has seen them in the game yet, and all
 | Switch | With the row | What it does |
 |---|---|---|
 | `XIAOHU_NATIVE_TREE_CHANGE` | off | by its own switch alone (`=1`), for it writes to the stack of a function of the game's and it is not shown that there is room for that: a tree's flat picture stays until the real tree has faded in (12 frames), small things in one batch fade each for itself, and flat pictures of large trees stay a little nearer (`engine/tree_change.rs`) |
-| `XIAOHU_NATIVE_LOD_GRADIENT` | on | a model goes over to a finer or coarser one within 400 ms, in 16 steps in place of 5, and does not jump to and fro at the border (`engine/gradient.rs`) |
+| `XIAOHU_NATIVE_LOD_GRADIENT` | on | on by itself, `=0` turns it off: a model goes over to a finer or coarser one within 400 ms, in 16 steps in place of 5, and does not jump to and fro at the border (`engine/gradient.rs`) |
 | `XIAOHU_NATIVE_FADE_IN`, `XIAOHU_NATIVE_TREE_FADE` | on | as with "Sharper while driving fast" |
 | `XIAOHU_NATIVE_TREE_REACH=1.5` or `2` | 1.5 | trees are real ones so many times as far, and their flat pictures begin where those end (`engine/tree_quality.rs`) |
 | `XIAOHU_NATIVE_TREE_DISTANCE=1.5` or `2` | off; 1.5 where `XIAOHU_NATIVE_MODEL_DETAIL=0` stands | real trees keep their finer models so many times as far; `auto`: by the game's own quality of trees |
