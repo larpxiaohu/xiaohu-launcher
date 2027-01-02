@@ -576,7 +576,7 @@ fn halton(mut index: i32, base: i32) -> f32 {
 
 const PHASES_MIN_SR: i32 = 16;
 const PHASES_WITH_RAYS: i32 = 32;
-/// Wall-clock gap after which temporal history is reset when `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1`.
+/// Wall-clock gap after which temporal history is reset (`XIAOHU_NATIVE_DLSS_CLEAN_INPUTS`).
 const MAX_HISTORY_GAP: Duration = Duration::from_secs(1);
 
 /// Opt-in `XIAOHU_NATIVE_DLSS_MIN_PHASES=1` (default off): floors DLSS SR jitter phases to 16
@@ -592,15 +592,15 @@ fn min_phases() -> bool {
     })
 }
 
-/// Opt-in `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1` (default off): nulls `ExposureTexture` when
+/// `XIAOHU_NATIVE_DLSS_CLEAN_INPUTS` (on by itself; `=0` turns it off): nulls `ExposureTexture` when
 /// `DLSS_AUTO_EXPOSURE` is set, sanitizes non-finite/non-positive scalars for DLSS and FSR,
 /// and resets temporal history after a >1 s pause or failed dispatch.
 fn clean_inputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = xiaohu_native_core::switch::on("XIAOHU_NATIVE_DLSS_CLEAN_INPUTS");
+        let on = xiaohu_native_core::switch::default_on("XIAOHU_NATIVE_DLSS_CLEAN_INPUTS");
         if on {
-            tracing::info!("DLSS/FSR: sanitized inputs, auto-exposure exclusion and pause-gap reset active (XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=1)");
+            tracing::info!("DLSS/FSR: sanitized inputs, auto-exposure exclusion and pause-gap reset active (XIAOHU_NATIVE_DLSS_CLEAN_INPUTS=0: off)");
         }
         on
     })
@@ -1796,6 +1796,9 @@ mod tests {
         assert!(!history_gap_reset(None, t0));
         assert!(!history_gap_reset(Some(t0), t0 + Duration::from_millis(500)));
         assert!(history_gap_reset(Some(t0), t0 + Duration::from_millis(1001)));
+        if std::env::var_os("XIAOHU_NATIVE_DLSS_CLEAN_INPUTS").is_none() {
+            assert!(clean_inputs(), "on by itself");
+        }
     }
 
     #[test]

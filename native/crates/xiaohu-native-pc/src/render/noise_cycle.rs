@@ -6,7 +6,7 @@
 //! sub-pixel positions. Extending the counter to 0..63 while keeping its low 3 bits unchanged lets temporal
 //! accumulators converge cleanly without disturbing 2x2/4x2 checker shaders.
 //!
-//! Switch: `XIAOHU_NATIVE_LONG_NOISE` (off by default; `=1` always on, `=rr` only while Ray Reconstruction is active).
+//! Switch: `XIAOHU_NATIVE_LONG_NOISE` (on by itself; `=0` or `=off` turns it off, `=rr` only while Ray Reconstruction is active, `=1` always on).
 //! Whom it is from stands in `native/NOTICE.md`.
 
 use std::sync::{Mutex, OnceLock};
@@ -31,9 +31,13 @@ enum Mode {
 
 fn parse_mode(raw: Option<&str>) -> Mode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "always") => Mode::Always,
+        None | Some("1" | "on" | "true" | "yes" | "always") => Mode::Always,
         Some("rr") => Mode::RayReconstructionOnly,
-        _ => Mode::Off,
+        Some("0" | "off" | "false" | "no" | "") => Mode::Off,
+        Some(other) => {
+            tracing::warn!("{SWITCH}: {other:?} is not a switch word, read as on; use 1 or 0");
+            Mode::Always
+        }
     }
 }
 
@@ -114,10 +118,10 @@ mod tests {
     }
 
     #[test]
-    fn default_is_off_and_modes_respect_rr() {
-        assert_eq!(parse_mode(None), Mode::Off);
-        assert_eq!(parse_mode(Some("0")), Mode::Off);
-        assert_eq!(parse_mode(Some("1")), Mode::Always);
+    fn default_is_always_and_modes_respect_rr() {
+        assert_eq!(parse_mode(None), Mode::Always);
+        assert_eq!([Some("0"), Some(" off "), Some(""), Some("false")].map(parse_mode), [Mode::Off; 4]);
+        assert_eq!([Some("1"), Some("on"), Some("maybe")].map(parse_mode), [Mode::Always; 3]);
         assert_eq!(parse_mode(Some(" RR ")), Mode::RayReconstructionOnly);
 
         assert!(!active_for(Mode::Off, || true));

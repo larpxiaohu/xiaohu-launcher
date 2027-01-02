@@ -6,7 +6,7 @@
 //! neighbours (`shaders/rr_energy.hlsl`); the mean is the engine's then, and each point still has a sample of its own.
 //!
 //! The engine's numbers leave a lone ray that met a lamp far above a dark floor around it, and Ray Reconstruction may show it as a spark that twinkles.
-//! With `XIAOHU_NATIVE_RR_HOLD_SPARKS` both numbers are taken some times as strong ([`press`]). Off by itself.
+//! With `XIAOHU_NATIVE_RR_HOLD_SPARKS` both numbers are taken some times as strong ([`press`]). On by itself (four times); `=0` turns it off.
 //!
 //! A point without a ray of this picture keeps what the engine wrote. From Xiaohu Native's `dlss/rr/energy.rs` (GPL-3.0-or-later).
 use super::super::rays;
@@ -48,15 +48,20 @@ pub(super) struct Lit<'a> {
     pub(super) words: [u32; WORDS],
 }
 
-/// How many times as strong lone bright rays are held down, by the switch's value. `None`: as the engine does it.
+/// How many times as strong lone bright rays are held down, by the switch's value: unset or `1`: four times; `=0`/`=off`: as the engine
+/// does it.
 fn harder(value: Option<&str>) -> Option<f32> {
-    match value?.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(4.0),
-        text => text.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 1.0).map(|n| n.min(64.0)),
+    match value {
+        None => Some(4.0),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(4.0),
+            "" | "0" | "off" | "false" | "no" => None,
+            text => text.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 1.0).map(|n| n.min(64.0)),
+        },
     }
 }
 
-/// `XIAOHU_NATIVE_RR_HOLD_SPARKS=1` (four times) or a number from 2 to 64; off if not set.
+/// `XIAOHU_NATIVE_RR_HOLD_SPARKS=1` (four times) or a number from 2 to 64; unset: four times (on by itself); `=0`: as the engine.
 fn asked_harder() -> Option<f32> {
     static ASKED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| harder(std::env::var("XIAOHU_NATIVE_RR_HOLD_SPARKS").ok().as_deref()))
@@ -198,8 +203,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparks_are_held_down_only_if_asked() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("-3"), Some("NaN"), Some("inf"), Some("much")] {
+    fn sparks_are_held_down_by_itself_and_can_be_turned_off() {
+        assert_eq!(harder(None), Some(4.0), "unset: on by itself");
+        for off in [Some(""), Some("0"), Some("off"), Some("-3"), Some("NaN"), Some("inf"), Some("much")] {
             assert_eq!(harder(off), None, "{off:?}");
         }
         assert_eq!([Some("1"), Some(" ON "), Some("8"), Some("1000")].map(harder), [Some(4.0), Some(4.0), Some(8.0), Some(64.0)]);
